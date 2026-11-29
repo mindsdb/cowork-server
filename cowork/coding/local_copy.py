@@ -410,7 +410,13 @@ class LocalCopyManager:
     ) -> bool:
         if left is None or right is None:
             return left is right
-        if left.kind != right.kind or left.mode != right.mode or left.target != right.target:
+        # Only the owner's execute bit counts, as in git. Read and write bits
+        # change without an edit, such as when Cowork makes its home private.
+        if (
+            left.kind != right.kind
+            or left.mode & stat.S_IXUSR != right.mode & stat.S_IXUSR
+            or left.target != right.target
+        ):
             return False
         if left.kind != "file":
             return True

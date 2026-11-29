@@ -2,6 +2,8 @@
 This module defines the memory stores for canonical slot files on disk.
 """
 
+import functools
+import logging
 import os
 import re
 import stat
@@ -23,7 +25,7 @@ from cowork.common.paths import (
     opened_subdir_nofollow,
     pinned_dir,
 )
-from cowork.common.private_project import private_project_folder
+from cowork.common.private_project import first_entry_not_the_users, pinned_project, private_project_folder
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope, scoped_user_storage_root
@@ -46,6 +48,8 @@ MEMORY_STORE = "memory"
 # os.unlink is provably one of a handful of constants, never attacker-shaped.
 _KNOWN_SLOT_FILENAMES = frozenset(spec.filename for spec in SLOT_REGISTRY.values())
 
+_log = logging.getLogger(__name__)
+
 
 def _undo_text_mode_double_cr(text: str) -> str:
     """Collapse the ``\\r\\r\\n`` that Windows slots got before ENG-2950.
@@ -60,6 +64,15 @@ def _undo_text_mode_double_cr(text: str) -> str:
 
 
 _LINE_BREAK = re.compile(r"\r\r\n|\r\n|\r")
+
+
+@functools.cache
+def _warn_tier_refused(root: str, reason: str) -> None:
+    """Warn, once per folder and case, that the desktop's global memory tier holds an entry that isn't the user's."""
+    _log.warning(
+        "Cowork won't use the global memory folder while an entry in it isn't yours; remove it and try again",
+        extra={"event": "memory_folder_refused", "reason": reason},
+    )
 
 
 @dataclass(frozen=True)
@@ -85,6 +98,7 @@ class MemoryStore:
         nofollow_base: Path | None = None,
         nofollow_tail: tuple[str, ...] = (),
         private_project: bool = False,
+        users_home_folder: bool = False,
     ) -> None:
         self._root = root
         # When set, slot I/O opens the store directory by walking
@@ -96,6 +110,9 @@ class MemoryStore:
         self._nofollow_base = nofollow_base
         self._nofollow_tail = nofollow_tail
         self._private_project = private_project
+        # The desktop's global tier: a folder in the home from before the
+        # upgrade, used only while every entry in it is the user's.
+        self._users_home_folder = users_home_folder
 
     @property
     def root(self) -> Path:
@@ -127,11 +144,23 @@ class MemoryStore:
     def _root_fd(self, *, create: bool) -> Iterator[PinnedDir]:
         """A handle for the store root. With a nofollow base, no symlink in the
         `.anton`/`memory` chain can redirect the caller; slot files are then
-        opened O_NOFOLLOW relative to it."""
+        opened O_NOFOLLOW relative to it.
+
+        A desktop project's store is read, as it is written, only through
+        private_project_folder, so a read never reaches a slot another account
+        put in an older `.anton`. A read makes neither folder: a store with
+        none raises FileNotFoundError, as a missing store does.
+
+        The desktop's global tier is a folder the user had before the
+        upgrade, which an older build left open to other accounts where the
+        umask allowed it. It is used only while every entry in it is the
+        user's (first_entry_not_the_users); otherwise each use raises
+        PrivateFolderRefused naming the entry, which a read takes as an
+        unreadable slot and a write as a refusal, logged once."""
         if self._nofollow_base is not None:
-            if self._private_project and create:
-                with pinned_dir(self._nofollow_base, nofollow_base=True) as project:
-                    with private_project_folder(project, memory=True) as d:
+            if self._private_project:
+                with pinned_project(self._nofollow_base) as project:
+                    with private_project_folder(project, memory=True, create=create) as d:
                         yield d
                 return
             with opened_subdir_nofollow(
@@ -140,6 +169,12 @@ class MemoryStore:
                 yield d
             return
         with pinned_dir(self._root, create=create) as d:
+            if self._users_home_folder:
+                found = first_entry_not_the_users(self._root)
+                if found is not None:
+                    refusal = found.refusal()
+                    _warn_tier_refused(str(self._root), refusal.reason)
+                    raise refusal
             yield d
 
     def read(self, slot_id: MemorySlot | str) -> str:
@@ -229,10 +264,20 @@ class MemoryStore:
         self._write_bytes(name, content.replace("\n", os.linesep).encode("utf-8"))
 
     def _write_bytes(self, name: str, payload: bytes) -> None:
+        """Write ``payload`` as the slot file ``name``, creating the store folder.
+
+        A desktop project's store, and the desktop's global tier, replace the
+        slot with a new 0600 file, and refuse anything at the name but a
+        regular file. Every other store truncates the slot file in place,
+        refusing a link at the name.
+        """
         with self._root_fd(create=True) as root:
-            if self._private_project:
+            if self._private_project or self._users_home_folder:
                 # Replace the entry so even an existing hard link can't direct
-                # private memory into a file outside this project.
+                # private memory into a file outside this store. The global
+                # tier's slots have fixed names in a folder an older build
+                # left open to other accounts, which could have given one a
+                # second name there.
                 try:
                     existing = dir_lstat(root, name)
                 except FileNotFoundError:
@@ -292,17 +337,27 @@ class GlobalMemoryStore(MemoryStore):
     Per-(org, user) in org mode, not per-org: anton overwrites identity by key, so
     a shared tier would let one member's turn replace another's (ADR-0002).
     In org mode an explicit ``root`` is inert — org-first resolution wins.
+
+    On the desktop (protect_desktop_project_dirs) the tier, ``~/.cowork/memory``
+    by default, is used only while every entry in it is the user's own
+    (MemoryStore._root_fd). A desktop turn checks it the same way before
+    anton reads it (check_the_users_folder in the anton harness's
+    _build_turn_session).
     """
 
     def __init__(
         self, root: Path | None = None, scope: TenantScope | None = None
     ) -> None:
+        settings = get_app_settings()
         base = (
             root.expanduser()
             if root is not None
-            else Path(get_app_settings().memory.root_dir).expanduser()
+            else Path(settings.memory.root_dir).expanduser()
         )
-        super().__init__(scoped_user_storage_root(base, scope, store=MEMORY_STORE))
+        super().__init__(
+            scoped_user_storage_root(base, scope, store=MEMORY_STORE),
+            users_home_folder=settings.protect_desktop_project_dirs,
+        )
 
     def list_slots(self) -> list[MemorySlot]:
         return list(SLOT_REGISTRY.keys())

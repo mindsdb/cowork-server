@@ -391,13 +391,13 @@ class OAuthService:
             raise HTTPException(status_code=400, detail=f"OAuth credentials not configured for {service}.")
         return client_id, client_secret
 
-    def get_outcome(self, state: str, settings: OAuthSettings) -> dict | None:
-        return self._store(settings).get_outcome(state)
-
-    def clear_outcome(self, state: str, settings: OAuthSettings) -> None:
-        self._store(settings).clear_outcome(state)
-
     def poll_status(self, state: str, settings: OAuthSettings) -> dict:
+        """The local sign-in ``state``'s outcome for the status poll.
+
+        A finished outcome (success or error) is answered once and removed in
+        the same locked change, so two polls never both see it. An outcome
+        that is missing or older than its lifetime reads as expired.
+        """
         outcome = self._store(settings).get_outcome(state, consume_terminal=True)
         return outcome if outcome is not None else {"status": "expired"}
 
@@ -540,7 +540,9 @@ class OAuthService:
                         f"That {service_label} sign-in request took too long. Start the connection again.",
                         success=False,
                     )
-            except ValueError:
+            except (ValueError, TypeError):
+                # A start time that isn't ISO, or has no time zone, can't be
+                # compared, so the sign-in isn't timed out on it.
                 pass
 
         oauth_cfg = self._oauth_config_for(cfg.engine)

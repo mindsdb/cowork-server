@@ -10,6 +10,7 @@ import os
 import shutil
 from pathlib import Path
 
+from cowork.common.paths import create_exclusively
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.harnesses.memory.adapter import BaseMemoryAdapter
 from cowork.harnesses.memory.registry import SLOT_REGISTRY
@@ -30,13 +31,16 @@ class MemoryLayout:
         return self._memory_root
 
     def ensure_canonical_files(self) -> Path:
-        """Create the canonical memory directory and empty slot files if missing."""
+        """Create the canonical memory directory and empty slot files if missing.
+
+        Each slot file is made by an exclusive create, so a link at its name,
+        one to nothing included, is never followed to make its target. The
+        mode is the one a plain create gives under the umask.
+        """
         self._memory_root.mkdir(parents=True, exist_ok=True)
 
         for meta in SLOT_REGISTRY.values():
-            path = self._memory_root / meta.filename
-            if not path.exists():
-                path.write_text("", encoding="utf-8")
+            create_exclusively(self._memory_root / meta.filename, mode=0o666)
 
         return self._memory_root
 

@@ -36,7 +36,8 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
-from cowork.common.paths import open_fd
+from cowork.common.paths import atomic_write_file
+from cowork.common.settings.app_settings import settings_file_may_be_read
 
 logger = logging.getLogger(__name__)
 
@@ -93,15 +94,17 @@ def ensure_auth_token(env_path: Path) -> str:
     """Return the COWORK_AUTH_TOKEN from env_path, generating one if absent.
 
     If a new token is generated it is appended to env_path so both the server
-    and the desktop app can read it from disk on the next cold start.
+    and the desktop app can read it from disk on the next cold start. A file
+    the server may not read or change (_read_token) keeps the token out:
+    it stays in memory for this start.
     """
     token = _read_token(env_path)
     if token:
         return token
 
     token = secrets.token_urlsafe(32)
-    _write_token(env_path, token)
-    logger.info("auth: generated COWORK_AUTH_TOKEN and wrote to %s", env_path)
+    if _write_token(env_path, token):
+        logger.info("auth: generated COWORK_AUTH_TOKEN and wrote to %s", env_path)
     return token
 
 
@@ -110,7 +113,9 @@ def sync_auth_token(env_path: Path, token: str) -> None:
 
     The server may resolve COWORK_AUTH_TOKEN from a real environment variable
     or ~/.anton/.env, but the desktop app only reads ~/.cowork/.env — write the
-    resolved value there so both sides validate against the same secret.
+    resolved value there so both sides validate against the same secret. A
+    file the server may not read or change is left as it is, unread
+    (_read_token, _write_token).
     """
     if token and _read_token(env_path) != token:
         _write_token(env_path, token)
@@ -125,8 +130,14 @@ def remove_auth_token(env_path: Path) -> bool:
     temporary file beside it, with the file's mode, flushed to disk and moved
     over it: a kill midway never leaves a torn .env, and a link or second
     name at env_path is replaced rather than written through.
+
+    A file the server may not read or change (settings_file_may_be_read),
+    such as one another account planted in the desktop's Cowork home while
+    an older build left it open, is left as it is, unread, with the settings
+    chain's warning. Rewriting it would make it the user's own file, which
+    the chain would then read from the next start on.
     """
-    if not env_path.exists():
+    if not env_path.exists() or not settings_file_may_be_read(env_path):
         return False
     existing = env_path.read_text(encoding="utf-8")
     kept = _TOKEN_LINE_RE.sub("", existing)
@@ -168,16 +179,27 @@ _TOKEN_LINE_RE = re.compile(
 
 
 def _read_token(env_path: Path) -> str:
-    """Extract COWORK_AUTH_TOKEN from env_path; return '' if not found."""
-    if not env_path.exists():
+    """Extract COWORK_AUTH_TOKEN from env_path; return '' if not found.
+
+    Also '' for a file the server may not read (settings_file_may_be_read),
+    as remove_auth_token leaves one.
+    """
+    if not env_path.exists() or not settings_file_may_be_read(env_path):
         return ""
     text = env_path.read_text(encoding="utf-8")
     m = _TOKEN_RE.search(text)
     return m.group(1).strip().strip('"').strip("'") if m else ""
 
 
-def _write_token(env_path: Path, token: str) -> None:
-    """Append COWORK_AUTH_TOKEN=<token> to env_path (creating the file if needed)."""
+def _write_token(env_path: Path, token: str) -> bool:
+    """Append COWORK_AUTH_TOKEN=<token> to env_path (creating the file if needed). Returns whether it did.
+
+    A file the server may not read or change (settings_file_may_be_read) is
+    left as it is, with the settings chain's warning, and the token isn't
+    written: another account could read it there.
+    """
+    if not settings_file_may_be_read(env_path):
+        return False
     env_path.parent.mkdir(parents=True, exist_ok=True)
     existing = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
 
@@ -188,14 +210,7 @@ def _write_token(env_path: Path, token: str) -> None:
         sep = "\n" if existing and not existing.endswith("\n") else ""
         new_text = existing + sep + f"COWORK_AUTH_TOKEN={token}\n"
 
-    # Open with O_CREAT and mode 0o600 so a freshly created file is private
-    # from the start — never world-readable in the gap between write and chmod.
-    # For a pre-existing file the mode arg is ignored, so still chmod to tighten
-    # any looser permissions.
-    fd = open_fd(env_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(new_text)
-    try:
-        env_path.chmod(0o600)
-    except OSError:
-        pass
+    # A new 0600 file renamed over the name: private from the start, and a
+    # link or a second name at .env is replaced, never written through.
+    atomic_write_file(env_path, content=new_text.encode("utf-8"))
+    return True

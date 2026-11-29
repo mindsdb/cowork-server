@@ -30,7 +30,8 @@ from cowork.api.v1.permissions import (
     WindowProof,
     require,
 )
-from cowork.common.paths import cowork_home
+from cowork.common.paths import atomic_write_file, cowork_home
+from cowork.common.private_project import shown_from_home
 from cowork.db.scoped import ScopedSession, TenantScope, get_tenant_scope, unsafe_unscoped_session
 from cowork.db.session import get_session
 from cowork.db.units import run_db
@@ -71,6 +72,7 @@ from cowork.common.settings.app_settings import (
     RECOMMENDED_MODELS,
     RECOMMENDED_PAIR,
     default_minds_api_host,
+    settings_file_may_be_read,
 )
 from cowork.common.settings.user_settings import (
     Provider,
@@ -1150,7 +1152,8 @@ def _parse_dotenv_content(content: str) -> dict[str, str]:
 
 
 def _read_env_dict() -> dict[str, str]:
-    if not _ENV_PATH.exists():
+    """The dotenv's keys, or none for a missing file or one the server may not read (settings_file_may_be_read)."""
+    if not _ENV_PATH.exists() or not settings_file_may_be_read(_ENV_PATH):
         return {}
     try:
         return _parse_dotenv_content(_ENV_PATH.read_text(encoding="utf-8"))
@@ -1191,6 +1194,19 @@ async def write_raw_settings(body: _RawSettingsBody, session: SessionDep):
 
     from cowork.migrations import sync_env_vars_to_db
 
+    if not settings_file_may_be_read(_ENV_PATH):
+        # Another account's file, or a link to one, that an older build let
+        # it plant in the desktop's Cowork home. The merge would read its keys
+        # into the database and write the file back as the user's own, which
+        # the settings chain then reads from the next start on.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"{shown_from_home(_ENV_PATH)} belongs to another account on this computer, or is a link "
+                "to a file that isn't yours, so Cowork won't change it. Remove it, or ask an "
+                "administrator to, and try again."
+            ),
+        )
     incoming = _parse_dotenv_content(body.content)
 
     try:
@@ -1203,11 +1219,9 @@ async def write_raw_settings(body: _RawSettingsBody, session: SessionDep):
 
         _ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
         lines = [f"{k}={v}" for k, v in existing.items()]
-        _ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        try:
-            _ENV_PATH.chmod(0o600)
-        except OSError:
-            pass
+        # A new 0600 file renamed over the name, so a link or a second name
+        # at .env is replaced, never written through.
+        atomic_write_file(_ENV_PATH, content=("\n".join(lines) + "\n").encode("utf-8"))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:

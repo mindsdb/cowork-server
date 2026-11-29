@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from cowork.common.private_project import PrivateFolderRefused, check_before_reading
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import ScopedSession, TenantScope
 from cowork.services.artifact_identity import may_not_read
@@ -117,6 +118,9 @@ def _storage_components_are_safe(workspace: Path, *, may_be_absent: bool, strict
     use time too. With `strict`, a stat error other than FileNotFoundError,
     NotADirectoryError or one that says the server may not read the entry
     (may_not_read) raises instead of answering False.
+
+    On the desktop, the project's `.anton` must also pass its own checks
+    (_anton_may_be_read), since an older build left it open to other accounts.
     """
     for component in (workspace / _ARTIFACTS_SUBPATH[0], workspace.joinpath(*_ARTIFACTS_SUBPATH)):
         try:
@@ -131,6 +135,34 @@ def _storage_components_are_safe(workspace: Path, *, may_be_absent: bool, strict
             return False
         if not stat.S_ISDIR(mode):
             return False
+    return _anton_may_be_read(workspace, strict=strict)
+
+
+def _anton_may_be_read(workspace: Path, *, strict: bool = False) -> bool:
+    """Whether the server may read the artifacts in ``workspace``'s `.anton`.
+
+    On the desktop its `.anton` is checked first (check_before_reading): an
+    artifact another account put in an older `.anton` would otherwise be
+    listed, previewed, opened with the system's app, or started as a backend
+    with the user's connections before any turn checked the folder. A
+    `.anton` the checks refuse leaves the project's artifacts out, logged with
+    the refusal's case (PrivateFolderRefused.reason), such as another
+    account's entry, a link or a read-only disk; the project's next turn
+    names the entry. Elsewhere it is True. With `strict`, an error other
+    than a refusal raises as the stat errors above do.
+    """
+    try:
+        check_before_reading(workspace)
+    except PrivateFolderRefused as refused:
+        logger.warning(
+            "artifacts: Cowork won't use a project's .anton, so its artifacts are left out",
+            extra={"event": "artifact_folder_refused", "reason": refused.reason},
+        )
+        return False
+    except OSError as exc:
+        if strict and not may_not_read(exc=exc):
+            raise
+        return False
     return True
 
 
@@ -525,7 +557,7 @@ def project_roots(
 
     roots = [root(_artifacts_base(project.path))]
     if not _org_mode():
-        return roots
+        return roots if _anton_may_be_read(project_path, strict=strict) else []
     if owned is not None and not owned:
         # No workspace can pass the owner filter.
         return roots

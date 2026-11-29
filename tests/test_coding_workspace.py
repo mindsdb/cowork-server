@@ -686,6 +686,31 @@ def test_a_same_size_source_edit_still_stops_handoff(tmp_path: Path) -> None:
     assert (source / "notes.txt").read_text(encoding="utf-8") == "v3\n"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_a_source_made_private_outside_the_task_still_hands_off(tmp_path: Path) -> None:
+    # Cowork's one-time pass makes a source under its home 0600. Only the
+    # owner's execute bit counts, as in git, so the task's edit still lands.
+    source, workspace, manager = prepared_copy(tmp_path, "stat-5")
+    (workspace / "notes.txt").write_text("v2\n", encoding="utf-8")
+    shift_mtime(workspace / "notes.txt")
+    (source / "notes.txt").chmod(0o600)
+
+    assert manager.local_copies.apply(source, workspace) == ["notes.txt"]
+    assert (source / "notes.txt").read_text(encoding="utf-8") == "v2\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_a_source_made_executable_outside_the_task_still_stops_handoff(tmp_path: Path) -> None:
+    source, workspace, manager = prepared_copy(tmp_path, "stat-6")
+    (workspace / "notes.txt").write_text("v2\n", encoding="utf-8")
+    shift_mtime(workspace / "notes.txt")
+    (source / "notes.txt").chmod(0o755)
+
+    with pytest.raises(LocalCopyError, match="changed outside the task: notes.txt"):
+        manager.local_copies.apply(source, workspace)
+    assert (source / "notes.txt").read_text(encoding="utf-8") == "v1\n"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="sockets and FIFOs are POSIX")
 def test_a_local_copy_skips_entries_a_copy_cannot_reproduce(tmp_path: Path) -> None:
     source = tmp_path / "plain"

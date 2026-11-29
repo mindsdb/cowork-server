@@ -162,6 +162,48 @@ def app_settings_rebuilt_after_a_test_replaced_them():
 
 
 @pytest.fixture(autouse=True)
+def anton_env_files_put_back():
+    """Put anton's ``.env`` chain back after each test.
+
+    A desktop create_app edits the chain in place
+    (keep_anton_settings_to_the_users_files), and a test that makes a file
+    report another owner would otherwise leave it out for every later test.
+    """
+    from anton.config.settings import AntonSettings
+
+    files = AntonSettings.model_config["env_file"]
+    before = list(files)
+    yield
+    files[:] = before
+
+
+@pytest.fixture(autouse=True)
+def anton_private_home_put_back():
+    """Put anton's private-home state back after each test.
+
+    A desktop create_app asks anton for a private ~/.anton
+    (make_anton_home_private), which anton records for the whole process, as
+    it records a ~/.anton it refused. Left set, every later test's anton
+    writer would check ~/.anton as the desktop does. The anton uv.lock pins
+    has neither yet, so this does nothing there.
+    """
+    try:
+        from anton.utils import private_dir
+    except ImportError:
+        yield
+        return
+    if not hasattr(private_dir, "set_private_home"):
+        yield
+        return
+    requested = private_dir._private_home_requested
+    refused = set(private_dir._REFUSED_ANTON_DIRS)
+    yield
+    private_dir.set_private_home(enabled=requested)
+    private_dir._REFUSED_ANTON_DIRS.clear()
+    private_dir._REFUSED_ANTON_DIRS.update(refused)
+
+
+@pytest.fixture(autouse=True)
 def close_coding_services():
     yield
     from tests.support.coding.service_fakes import close_services

@@ -199,7 +199,14 @@ jobs:
     # watch and wall clock are the limits there. These tests prove, on each
     # desktop OS, that export reads only the artifact's own files, fetches
     # nothing, and that a conversion past its limits is killed and leaves no
-    # process behind.
+    # process behind. They also prove that a desktop project's .anton gets the
+    # owner-only access list, and that a folder or entry another account owns
+    # is refused: the runner is elevated, so icacls /setowner gives one another
+    # owner for real. A conversation folder the server holds open that becomes
+    # a junction in place is refused, and the file made through it removed.
+    # No other open may rename a folder the server holds, and a write that
+    # stays in it passes the check by handle. An adopted project's skills
+    # folder gets the owner-only list.
     strategy:
       fail-fast: false
       matrix:
@@ -242,8 +249,14 @@ jobs:
           tests/test_export_child.py
           tests/test_publish_markdown.py
           tests/test_projects_tenancy.py::test_desktop_first_write_protects_adopted_project_data
+          tests/test_private_project.py
+          tests/test_sharepoint_import.py::test_an_import_under_the_short_name_of_anton_is_refused_on_windows
+          tests/test_oauth_state_private.py::test_a_missing_folder_takes_the_default_mode_on_windows
           tests/test_oauth_state_private.py::test_invalid_destination_raises_before_publishing
           tests/test_oauth_state_private.py::test_local_oauth_disk_work_uses_workers_and_terminal_status_is_consumed_once
+          tests/test_fixed_name_writes.py::test_a_desktop_turn_buffer_refuses_a_junction_at_its_conversation_folder_on_windows
+          tests/test_fixed_name_writes.py::test_a_turn_buffer_is_refused_and_removed_where_its_held_folder_became_a_junction_on_windows
+          tests/test_fixed_name_writes.py::test_no_other_open_may_rename_or_delete_a_folder_the_server_holds_on_windows
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"
           --junitxml="$TEST_REPORT_DIR/junit.xml"

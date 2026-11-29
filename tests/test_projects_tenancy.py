@@ -20,6 +20,7 @@ from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResourc
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
 from cowork.models.project import Project
 from cowork.services.projects import GENERAL_PROJECT, GENERAL_PROJECT_ID, ProjectService
+from tests._private_folders import icacls, report_folders_as_another_accounts, windows_grants, windows_user_sid
 
 ORG_A = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 ORG_B = "0f7f0b6a-3f0f-4c58-9e0c-6dbb3ac0f0a1"
@@ -668,9 +669,7 @@ def test_desktop_first_write_protects_adopted_project_data(db, tmp_path, monkeyp
     repo = tmp_path / "adopted"
     repo.mkdir()
     if os.name == "nt":
-        import subprocess
-        icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
-        subprocess.run([icacls, repo, "/grant", "*S-1-5-32-545:(OI)(CI)RX"], check=True)
+        icacls(repo, "/grant", "*S-1-5-32-545:(OI)(CI)RX")
     folder = repo / ".anton"
     if initial != "new":
         folder.mkdir()
@@ -679,13 +678,10 @@ def test_desktop_first_write_protects_adopted_project_data(db, tmp_path, monkeyp
     repo_mode = stat.S_IMODE(repo.stat().st_mode)
     def refused(*args, **kwargs):
         raise PermissionError("cannot protect project data")
-    if initial == "protection-fails":
-        # Windows: the access list fails on a volume that keeps one. POSIX: another account owns the folder.
-        if os.name == "nt":
-            monkeypatch.setattr(private_project, "_protect_windows_directory", refused)
-        else:
-            other_uid = os.geteuid() + 1
-            monkeypatch.setattr(os, "geteuid", lambda: other_uid)
+    if initial == "protection-fails" and os.name == "nt":
+        # The access list fails on a volume that keeps one. On POSIX, another
+        # account owns the folder (below, once the project is adopted).
+        monkeypatch.setattr(private_project, "_protect_windows_directory", refused)
     if initial == "keeps-no-modes":
         # A FAT or exFAT drive on Windows; WSL's /mnt/c, exFAT or SMB elsewhere, which report success and keep the mode.
         if os.name == "nt":
@@ -698,6 +694,8 @@ def test_desktop_first_write_protects_adopted_project_data(db, tmp_path, monkeyp
     with Session(db) as session, expected:
         scoped = ScopedSession(session, LOCAL_SCOPE)
         project = ProjectService(scoped).create_project("adopted", path=repo)
+        if initial == "protection-fails" and os.name != "nt":
+            report_folders_as_another_accounts(monkeypatch)
         if resource == "instructions":
             project_files._write_project_file(
                 scoped, project_name=project.name, path=project_files._validated_project_path(".anton/anton.md"),
@@ -717,14 +715,12 @@ def test_desktop_first_write_protects_adopted_project_data(db, tmp_path, monkeyp
             assert stat.S_IMODE(folder.stat().st_mode) == 0o755
         return
     if os.name == "nt":
-        import win32security as security
-        def grants(path):
-            descriptor = security.GetNamedSecurityInfo(str(path), security.SE_FILE_OBJECT, security.DACL_SECURITY_INFORMATION)
-            acl = descriptor.GetSecurityDescriptorDacl()
-            return {security.ConvertSidToStringSid(acl.GetAce(i)[-1]) for i in range(acl.GetAceCount())}
-        assert "S-1-5-32-545" in grants(repo)
-        assert "S-1-5-32-545" not in grants(folder) | grants(target)
-        assert {"S-1-5-18", "S-1-5-32-544"} <= grants(folder)
+        owner_only = {"S-1-5-18", "S-1-5-32-544", windows_user_sid()}
+        assert "S-1-5-32-545" in windows_grants(repo)[0]
+        # Exactly SYSTEM, Administrators and the user, with the parent's
+        # entries cut off, and the file below takes the same three.
+        assert windows_grants(folder) == (owner_only, True)
+        assert windows_grants(target)[0] == owner_only
     else:
         assert stat.S_IMODE(folder.stat().st_mode) == 0o700
         assert stat.S_IMODE(target.stat().st_mode) == 0o600

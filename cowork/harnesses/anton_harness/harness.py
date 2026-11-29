@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -25,8 +26,17 @@ from cowork.code_sandbox import (
 from cowork.common.chat_session import build_chat_session, close_session_scratchpads
 from cowork.common.history_scrub import scrub_credentials, scrubbed_openai_dump
 from cowork.common.logger import get_logger, log_context
-from cowork.common.paths import cowork_home, makedirs_below_nofollow, pinned_dir, pod_local_only
-from cowork.common.private_project import private_project_folder
+from cowork.common.paths import cowork_home, makedirs_below_nofollow, pod_local_only
+from cowork.common.private_project import (
+    EntryNotTheUsers,
+    PrivateFolderRefused,
+    check_the_users_folder,
+    first_entry_not_the_users,
+    pinned_project,
+    private_project_folder,
+    shown_from_home,
+    warn_of_folders_others_can_change,
+)
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import current_settings_scope, effective_turn_limits
 from cowork.deployment_identity import identity_for_turn, learned_memory_scope
@@ -68,7 +78,12 @@ from cowork.services.live_apps import (
     turn_live_apps,
 )
 from cowork.services.projects import display_label, is_comparison_sandbox
-from cowork.services.skill_links import links_apply_to, sync_turn_skill_links
+from cowork.services.skill_links import (
+    checks_project_skills,
+    links_apply_to,
+    make_private_skills_folder,
+    sync_turn_skill_links,
+)
 from cowork.services.skills import artifact_skill_dirs, link_turn_skills, reads_shared_skills
 from cowork.streaming.addons import AddonChannel, addons
 from cowork.streaming.liveness import ModelWaitTicker
@@ -399,6 +414,39 @@ def _apply_overlay_fallback(workspace, overlay: dict[str, str], overlay_kwargs: 
     return True
 
 
+def _initialize_workspace(workspace, *, base: Path, protect: bool, sandboxed: bool) -> None:
+    """Run anton's ``Workspace.initialize`` for the project at ``base``.
+
+    Under the code sandbox, .anton, .anton/memory, anton.md and .env never
+    follow a link. refuse_links is passed directly, never through
+    supported_kwargs: create_app refuses the sandbox on an anton without it
+    (_anton_sandbox_gap). Off the sandbox a project may link them on purpose,
+    such as anton.md to ../AGENTS.md, and they are followed.
+
+    With ``protect`` (the desktop), .anton and its memory folder are made
+    private and their entries checked first (private_project_folder), since the
+    installed anton may predate project privacy, and both stay pinned through
+    the call. A link the user made to the user's own file passes those checks.
+    A project folder or .anton that is itself a link is refused, saying so.
+    Those checks hold through the turn only while no other account can
+    change the project folder or a folder above it. Such a folder is the
+    user's sharing model: the turn goes on, and on POSIX one warning names
+    it (warn_of_folders_others_can_change).
+
+    The harness runs it on run_efs: on Windows, the first list applied to an
+    existing .anton passes down to every file below it before returning.
+    """
+    with ExitStack() as held:
+        if protect:
+            project = held.enter_context(pinned_project(base))
+            warn_of_folders_others_can_change(base)
+            held.enter_context(private_project_folder(project, memory=True))
+        if sandboxed:
+            workspace.initialize(refuse_links=True)
+        else:
+            workspace.initialize()
+
+
 def _make_project_folder(base: Path, folder: Path, *, sandboxed: bool) -> None:
     """Create ``folder``, one of the server's own folders in the project at
     ``base`` (its ``skills/`` and ``.anton/*``).
@@ -413,6 +461,54 @@ def _make_project_folder(base: Path, folder: Path, *, sandboxed: bool) -> None:
         makedirs_below_nofollow(base, target=folder)
     else:
         folder.mkdir(parents=True, exist_ok=True)
+
+
+def _warn_project_skill_left_out(entry: Path, found: EntryNotTheUsers) -> None:
+    """Warn that the turn leaves the project's skills entry at ``entry`` out of its skills, since ``found``, at or below it, isn't the user's."""
+    logger.warning(
+        "Left %s out of the project's skills: %s isn't yours. Remove it, or ask an administrator to",
+        shown_from_home(entry),
+        shown_from_home(found.path),
+        extra={"event": "project_skill_left_out", "reason": found.refusal().reason},
+    )
+
+
+def _the_users_project_skills(skills_dir: Path) -> list[str] | None:
+    """The names in the project's ``skills_dir`` that a turn keeps when it leaves any out; None when it keeps the folder as it is.
+
+    For a project checks_project_skills names. anton reads its skills root by
+    name at each list and each recall, all through the turn, so the check
+    closes the folder to other accounts first (first_entry_not_the_users with
+    ``close_as``): on POSIX ``skills_dir`` and each folder below it that the
+    check enters lose their group and other bits, and on Windows
+    ``skills_dir`` gets the owner-only list a project's .anton gets. While no
+    other account can change the project folder or a folder above it, none
+    can then add an entry or swap one the check kept while the turn runs. On
+    POSIX the turn warns where one can (warn_of_folders_others_can_change in
+    _initialize_workspace). An entry counts only while it, and everything
+    below it, is the user's own, as the server's canonical skill store counts
+    a skill (SkillService._is_the_users_skill). A link counts by its own owner and is
+    never followed, so the links this server makes there to the user's skills
+    (reconcile_skill_links) count, and so does a link the user made. Each
+    entry left out gets a warning that names it, and when ``skills_dir``
+    itself isn't the user's, every entry in it is left out. A missing folder
+    leaves nothing out. A folder whose mode or list can't be changed raises
+    PrivateFolderRefused naming it.
+    """
+    found = first_entry_not_the_users(skills_dir, close_as="skills")
+    if found is None:
+        return None
+    if found.path == skills_dir:
+        _warn_project_skill_left_out(skills_dir, found)
+        return []
+    kept: list[str] = []
+    for name in sorted(os.listdir(skills_dir)):
+        below = first_entry_not_the_users(skills_dir / name)
+        if below is None:
+            kept.append(name)
+        else:
+            _warn_project_skill_left_out(skills_dir / name, below)
+    return kept
 
 
 def _inside_project(base: Path, *, folder: Path) -> Path:
@@ -1315,6 +1411,10 @@ class AntonHarness:
         # go back unless the turn finishes, so the person's next turn tells them.
         built: BuiltChatSession | None = None
         turn_finished = False
+        # True when the turn's checks refused a folder it would use
+        # (PrivateFolderRefused), such as the project's .anton: the turn end
+        # then reads nothing in .anton, where the refused entry may be.
+        folders_refused = False
         # Where this turn's part of session.history starts, once known: the
         # turn end reads its edits and reply there for the revision labels.
         turn_seed_len: int | None = None
@@ -1347,6 +1447,10 @@ class AntonHarness:
                         "[anton_harness] failed to persist history compaction",
                         extra=log_context(conversation_id=conv_id),
                     )
+            if folders_refused:
+                # No turn ran, so it made no artifact and no skill draft, and
+                # the listing below would read the refused .anton.
+                return
             try:
                 summaries = _turn_revision_summaries(session, turn_seed_len, prompt_text(input))
                 # It waits on each touched artifact's lock and parses its
@@ -1392,17 +1496,21 @@ class AntonHarness:
             skill_drafts = finalize_turn_skill_drafts(project_path, before_drafts, before_strays)
 
         try:
-            built = await self._build_chat_session(
-                conversation,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                disabled_connections=disabled_connections or [],
-                channel_context=channel_context,
-                tool_messages=tool_messages,
-                interactive=interactive,
-                ui_locale=ui_locale,
-                docs=docs,
-            )
+            try:
+                built = await self._build_chat_session(
+                    conversation,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    disabled_connections=disabled_connections or [],
+                    channel_context=channel_context,
+                    tool_messages=tool_messages,
+                    interactive=interactive,
+                    ui_locale=ui_locale,
+                    docs=docs,
+                )
+            except PrivateFolderRefused:
+                folders_refused = True
+                raise
             session, turn_scratch_dir, seed_info = built.session, built.turn_scratch_dir, built.seed_info
             if model_wait is not None:
                 model_wait.attach(session=session)
@@ -1867,8 +1975,12 @@ class AntonHarness:
         if sandboxed:
             refuse_a_linked_project(base)
 
-        # Per-project skills
+        # Per-project skills. A desktop project outside the Cowork home gets
+        # its skills/ closed and checked here (checks_project_skills), and one
+        # the server makes there is 0700.
         project_skills_dir = base / "skills"
+        skills_checked = checks_project_skills(base)
+        make_private_skills_folder(base)
         _make_project_folder(base, project_skills_dir, sandboxed=sandboxed)
         anton_settings.skills_root = project_skills_dir
 
@@ -1916,19 +2028,16 @@ class AntonHarness:
         _apply_user_credentials(anton_settings, user)
 
         workspace = Workspace(base)
-        if get_app_settings().protect_desktop_project_dirs:
-            # The installed Anton may predate project privacy. Secure the
-            # directory before its first write with every supported release.
-            with pinned_dir(base, nofollow_base=True) as project:
-                with private_project_folder(project, memory=True):
-                    workspace.initialize(refuse_links=True)
-        elif sandboxed:
-            # .anton, .anton/memory, anton.md and .env never follow a link.
-            # Passed directly, never through supported_kwargs: create_app
-            # refuses the sandbox on an anton without it (_anton_sandbox_gap).
-            workspace.initialize(refuse_links=True)
-        else:
-            workspace.initialize()
+        await run_efs(
+            partial(
+                _initialize_workspace,
+                workspace,
+                base=base,
+                protect=get_app_settings().protect_desktop_project_dirs,
+                sandboxed=sandboxed,
+            ),
+            scope=_units_scope(),
+        )
         workspace_env_overlay = _load_workspace_env_if_safe(workspace)
 
         overlay_kwargs = supported_kwargs(
@@ -2250,6 +2359,15 @@ class AntonHarness:
                 # empty tiers in its scratch folder and uses no stored tier.
                 for tier in (memory_layout.global_dir, memory_layout.project_dir):
                     refuse_planted_links(tier)
+                if get_app_settings().protect_desktop_project_dirs:
+                    # anton reads every file in the global tier into the
+                    # prompt. On the desktop it is a folder from before the
+                    # upgrade, so a file another account planted there while
+                    # it was open refuses the turn, naming it. The project
+                    # tier passed its checks in _initialize_workspace.
+                    await run_efs(
+                        partial(check_the_users_folder, memory_layout.global_dir), scope=_units_scope()
+                    )
             memory_layout.global_dir.mkdir(parents=True, exist_ok=True)
             memory_layout.project_dir.mkdir(parents=True, exist_ok=True)
             cortex = _turn_cortex(
@@ -2340,6 +2458,23 @@ class AntonHarness:
                 if turn_skills_dir != project_skills_dir:
                     read_only_dirs.append(turn_skills_dir)
                 anton_settings.skills_root = turn_skills_dir
+            if skills_checked and anton_settings.skills_root == project_skills_dir:
+                # The folder is closed to other accounts, then checked. An
+                # entry there that isn't the user's is left out: the turn's
+                # skills root is then a folder in its scratch folder that
+                # links only the user's own entries.
+                kept = await run_efs(
+                    partial(_the_users_project_skills, project_skills_dir), scope=_units_scope()
+                )
+                if kept is not None:
+                    if turn_scratch_dir is None:
+                        turn_scratch_dir = _new_turn_scratch_dir()
+                    kept_skills_dir = turn_scratch_dir / "project-skills"
+                    sync_turn_skill_links(
+                        skills_dir=kept_skills_dir, wanted={name: project_skills_dir / name for name in kept}
+                    )
+                    read_only_dirs.append(kept_skills_dir)
+                    anton_settings.skills_root = kept_skills_dir
             # The skills an artifact build follows without a recall (anton's
             # SkillStore.list_for_artifacts): the host's, the managed folder's
             # and the asker's own, never one another person shares, whose text

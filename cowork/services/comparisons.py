@@ -23,6 +23,8 @@ import logging
 import os
 import re
 import stat as stat_module
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +33,8 @@ from uuid import UUID
 from sqlalchemy.orm import defer
 
 from cowork.common.logger import log_context
+from cowork.common.private_project import check_before_reading, private_project_folder
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.paths import (
     O_NOFOLLOW,
     PinnedDir,
@@ -1218,17 +1222,17 @@ def _copy_subdir(
 
 
 def _copy_anton_dir(src: PinnedDir, dst: PinnedDir, budget: _CopyBudget, *, org_mode: bool) -> None:
+    # On the desktop the source's .anton is checked first: the side would own
+    # its copy of an instruction or memory file another account put in an
+    # older .anton, and no later check could tell it from the user's. A
+    # refusal names the entry and stops the comparison.
+    check_before_reading(src.path)
     try:
         anton_src = open_pinned_child(src, ".anton")
     except OSError:
         return
     try:
-        try:
-            dir_mkdir(dst, ".anton")
-        except FileExistsError:
-            pass
-        anton_dst = open_pinned_child(dst, ".anton")
-        try:
+        with _side_anton(dst) as anton_dst:
             with dir_scandir(anton_src) as scan:
                 names = sorted(entry.name for entry in scan if entry.name in _ANTON_KEPT)
             for name in names:
@@ -1240,10 +1244,33 @@ def _copy_anton_dir(src: PinnedDir, dst: PinnedDir, budget: _CopyBudget, *, org_
                     _copy_subdir(anton_src, anton_dst, name, budget, depth=1, org_mode=org_mode)
                 elif stat_module.S_ISREG(st.st_mode):
                     _copy_file(anton_src, anton_dst, name, budget)
-        finally:
-            anton_dst.close()
     finally:
         anton_src.close()
+
+
+@contextmanager
+def _side_anton(dst: PinnedDir) -> Iterator[PinnedDir]:
+    """The comparison side's .anton in ``dst``, made if missing, for the copy into it.
+
+    On the desktop (protect_desktop_project_dirs) it is made private and
+    checked first (private_project_folder), as every desktop write into a
+    project's .anton is, so the instructions and memory copied into it are
+    the user's alone wherever the projects folder is. Elsewhere it takes the
+    default mode.
+    """
+    if get_app_settings().protect_desktop_project_dirs:
+        with private_project_folder(dst) as anton:
+            yield anton
+        return
+    try:
+        dir_mkdir(dst, ".anton")
+    except FileExistsError:
+        pass
+    anton = open_pinned_child(dst, ".anton")
+    try:
+        yield anton
+    finally:
+        anton.close()
 
 
 def _copy_file(

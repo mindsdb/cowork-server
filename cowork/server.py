@@ -53,7 +53,13 @@ from cowork.db.units import (
 from cowork.common.loop_watchdog import LoopWatchdog
 from cowork.draft_host.listener import start_draft_listener, stop_draft_listener
 from cowork.handlers.turn_errors import SERVER_BUSY_CODE, server_busy_message
-from cowork.harnesses.anton_harness.settings import AntonHarnessSettings, check_write_approval_startup
+from cowork.harnesses.anton_harness.settings import (
+    AntonHarnessSettings,
+    check_write_approval_startup,
+    keep_anton_datasources_to_the_users_file,
+    keep_anton_settings_to_the_users_files,
+    make_anton_home_private,
+)
 from cowork.harnesses.memory.policy import memory_start_warning
 from cowork.managed import (
     ManagedFolder,
@@ -74,6 +80,7 @@ from cowork.streaming.turn_claim import TurnClaimUnavailable
 from cowork.common.request_logging import RequestLoggingApp
 from cowork.common.logger import find_database_error, relayed_error, setup_logging
 from cowork.common.paths import O_NONBLOCK, dir_open, dir_scandir, dir_stat, pinned_dir
+from cowork.common.private_project import PrivateFolderRefused
 from cowork.common.launch_environment import launch_value
 from cowork.common.paths import cowork_home
 from cowork.common.settings.app_settings import (
@@ -991,6 +998,15 @@ def create_app() -> FastAPI:
     """
 
     settings = get_app_settings()
+    # On the desktop, anton keeps ~/.anton private and checks it, from before
+    # anything builds an AntonSettings (make_anton_home_private). Its own
+    # settings then read only the user's .env files
+    # (keep_anton_settings_to_the_users_files), and its data sources only the
+    # user's own definitions (keep_anton_datasources_to_the_users_file).
+    if settings.protect_desktop_project_dirs:
+        make_anton_home_private()
+        keep_anton_settings_to_the_users_files()
+        keep_anton_datasources_to_the_users_file()
     # PDF export settings come from the process environment alone. An engine
     # other than "render", or "render" without an http(s) URL, stops the start.
     get_export_pdf_settings()
@@ -1117,6 +1133,13 @@ def create_app() -> FastAPI:
             "A saved connection can't be opened",
             extra={"event": "sealed_connection_unopenable", "connection": exc.connection, "reason": exc.cause},
         )
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    # A desktop project's .anton, or an entry in it, that a write refused
+    # (private_project_folder). Its message names the folder or entry
+    # relative to the project and what to do about it.
+    @app.exception_handler(PrivateFolderRefused)
+    async def _private_folder_refused(request, exc: PrivateFolderRefused):
         return JSONResponse({"detail": str(exc)}, status_code=409)
 
     # A save whose sealed record would be larger than the vault reads back

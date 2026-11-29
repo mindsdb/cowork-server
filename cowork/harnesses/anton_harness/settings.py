@@ -1,8 +1,16 @@
+import logging
+import os
+from pathlib import Path
+
 from pydantic import Field
 
 from cowork.common.paths import cowork_home
+from cowork.common.private_project import env_file_may_be_read, is_the_users_file, shown_from_home
 from cowork.common.settings import Settings
 from cowork.common.settings.app_settings import default_publish_url
+
+
+logger = logging.getLogger(__name__)
 
 
 class AntonHarnessSettings(Settings):
@@ -41,6 +49,154 @@ _ONLY_ANTON_READS_IT = (
     "read it as on, from a .env file anton reads: .env or .anton/.env in the working "
     "folder, ~/.anton/.env or ~/.cowork/.env. Remove it there to leave the setting off."
 )
+
+
+def make_anton_home_private() -> None:
+    """Ask anton to keep ``~/.anton`` private to the user, and check it, before anything builds an AntonSettings.
+
+    The desktop calls it first at start, on every platform. anton then
+    treats ``~/.anton`` as its command line does (set_private_home): 0700 on
+    macOS and Linux, and on Windows the owner-only list for a ``~/.anton``
+    whose real path is outside the profile. Every anton writer that adds a
+    file there, such as a custom engine, the default data vault and the
+    installation id, goes through the same check (host_anton_home). The
+    check runs here once, before anything reads ``~/.anton/.env`` or
+    ``datasources.md``: it checks each entry anton reads or writes there,
+    then every entry below it, once, behind anton's marker. A ``~/.anton``
+    the check refuses, such as one holding a ``datasources.md`` another
+    account owns, is left out of every later read and write, as the command
+    line leaves it (refuse_anton_dir_env), with a warning that gives anton's
+    message, which names the entry. A missing ``~/.anton`` is made private by
+    the first writer that needs it.
+
+    It takes effect once uv.lock pins an anton release that has
+    set_private_home, a pin that moves at release time, anton's release
+    first. An anton without it, such as the release uv.lock pins
+    today, does none of this, and the server's own checks of
+    ``~/.anton/.env`` and ``datasources.md`` are what cover it
+    (keep_anton_settings_to_the_users_files,
+    keep_anton_datasources_to_the_users_file).
+    """
+    try:
+        from anton.config.settings import refuse_anton_dir_env
+        from anton.utils.private_dir import host_anton_home, set_private_home
+    except ImportError:
+        return
+    set_private_home(enabled=True)
+    home = Path.home() / ".anton"
+    if not home.is_dir():
+        return
+    try:
+        host_anton_home()
+    except OSError as exc:
+        # Never fatal, as for anton's command line: the desktop still starts,
+        # without ~/.anton's settings, data sources and data vault.
+        logger.warning(
+            "Left ~/.anton out of anton's settings and data: %s",
+            exc.strerror or str(exc),
+            extra={"event": "anton_home_left_out", "reason": type(exc).__name__},
+        )
+        refuse_anton_dir_env(home)
+
+
+def keep_anton_settings_to_the_users_files() -> None:
+    """Leave out of anton's own settings every ``.env`` file that isn't the user's.
+
+    anton builds its chain once, at import: the local ``.env``,
+    ``<cwd>/.anton/.env``, ``~/.anton/.env`` and ``~/.cowork/.env``. Every
+    AntonSettings this process builds, the harness's and anton's own inside a
+    turn, reads it. anton's command line checks ~/.anton before it reads the
+    chain, but this process never runs that check. So on the desktop the
+    server keeps only the chain's files that are the user's own
+    (env_file_may_be_read), in place, as anton's own ``refuse_anton_dir_env``
+    edits it. The local ``.env`` stays, as in the server's own chain. The
+    caller runs it once at start, before any AntonSettings is built.
+    """
+    from anton.config.settings import AntonSettings
+
+    files = AntonSettings.model_config.get("env_file")
+    if not isinstance(files, list):
+        return
+    files[:] = [name for name in files if not os.path.isabs(name) or env_file_may_be_read(Path(name))]
+
+
+def _users_datasources_file() -> Path:
+    """Where anton keeps the user's own engine definitions.
+
+    anton reads them there on every DatasourceRegistry()
+    (DatasourceRegistry._USER_PATH) and writes a new one there
+    (anton.utils.datasources.persist_custom_engine).
+    """
+    return Path("~/.anton/datasources.md").expanduser()
+
+
+def _another_accounts_datasources_file() -> Path | None:
+    """The user's datasources file when one is there that isn't the user's own (is_the_users_file), else None."""
+    path = _users_datasources_file()
+    return path if os.path.lexists(path) and not is_the_users_file(path) else None
+
+
+def keep_anton_datasources_to_the_users_file() -> None:
+    """Leave out of anton's data sources a ``~/.anton/datasources.md`` that isn't the user's.
+
+    A definition there overrides a built-in engine of the same slug, its
+    ``test_snippet`` included, and the connect tool runs that snippet in the
+    user's scratchpad with the credentials being saved. An older build left
+    ``~/.anton`` open to other accounts where the umask allowed it. anton's
+    command line checks ``~/.anton`` before it reads the file, but this
+    process never runs that check. So on the desktop a file there that isn't
+    the user's own is left as it is, unread, with a warning, and anton's
+    registry reads its built-in engines alone. The caller runs it once at
+    start, after make_anton_home_private. With an anton that has
+    set_private_home, that call has closed ``~/.anton`` to other accounts by
+    then on every platform: 0700 on macOS and Linux, and on Windows the
+    profile's own list, or the owner-only list for a ``~/.anton`` whose real
+    path is outside the profile. It has also refused a ``datasources.md``
+    another account owns, by name. With an older anton, only cowork's
+    one-time pass closes ``~/.anton`` (tightenLegacyHome), on macOS and
+    Linux alone: on Windows a ``~/.anton`` outside the profile keeps the
+    list its drive gave it, so an account that could write there before can
+    still put a file there after this check. A connect that would make
+    anton rewrite the file is refused
+    (refuse_rewriting_another_accounts_datasources).
+    """
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    if _another_accounts_datasources_file() is None:
+        return
+    logger.warning(
+        "Left anton's datasources.md out of the data sources: another account owns it, or it is a link to "
+        "a file that isn't yours. Remove it, or ask an administrator to, and restart Cowork",
+        extra={"event": "datasources_file_left_out", "reason": "not_the_users"},
+    )
+    # No file is ever there, so every registry reads only anton's own engines.
+    DatasourceRegistry._USER_PATH = Path(os.devnull)
+
+
+def refuse_rewriting_another_accounts_datasources(engine: str) -> str | None:
+    """The refusal for a desktop connect that would make anton rewrite a datasources file that isn't the user's, or None.
+
+    For an engine its registry doesn't know, anton's handle_connect_datasource
+    reads ``~/.anton/datasources.md`` and renames a copy with the new
+    definition over it (persist_custom_engine). A file another account put
+    there would become the user's own, every definition in it kept, and the
+    next start would load it. A known engine writes nothing there, so it
+    connects as usual.
+    """
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.common.settings.app_settings import get_app_settings
+
+    if not get_app_settings().protect_desktop_project_dirs:
+        return None
+    planted = _another_accounts_datasources_file()
+    if planted is None or DatasourceRegistry().find_by_name(engine) is not None:
+        return None
+    return (
+        f"{shown_from_home(planted)} belongs to another account on this computer, or is a link to a file "
+        f"that isn't yours, so Cowork won't add the {engine} engine to it. Remove it, or ask an "
+        "administrator to, and try again."
+    )
 
 
 def _anton_reads_write_approval() -> bool:
