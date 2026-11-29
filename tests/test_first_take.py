@@ -157,6 +157,17 @@ async def test_the_gate_guards_withdraw_it():
 
 
 @pytest.mark.asyncio
+async def test_a_take_saying_it_cannot_open_a_page_is_withdrawn():
+    """A page request goes to the agent, which opens the page in the shared
+    browser, so a take saying it can't open one is wrong on screen."""
+    buffer = _Buffer()
+    take = _take(_Provider(["I can't open ", "web pages, but YouTube is at youtube.com."])).start()
+    take.attach(buffer)
+    await _settle()
+    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.CLEARED]
+
+
+@pytest.mark.asyncio
 async def test_it_stops_at_the_word_cap():
     buffer = _Buffer()
     take = _take(_Provider(["word " * 10] * 10)).start()

@@ -99,10 +99,14 @@ describes some other company's product.
 Delegate any request to change, send, confirm or approve something, and any
 reply to a question asked earlier in this conversation. Never ask the user to
 confirm or approve, and never say that something was done.
+Only the full agent has the browser the user watches, so delegate any request,
+in any language, for you to open, go to or show a particular web page or site,
+or to open the browser.
 Delegate any request to remember, save or forget something for later, and any
 question about the user's own preferences or about something they said in
 another conversation. Never say you can't save, remember, search, look up or
-access something, or open or read the user's files: delegate it instead.
+access something, open or read the user's files, or open a web page or site:
+delegate it instead.
 Call the delegate tool when the request needs any of those capabilities or you
 are unsure. Direct answers must be short, helpful, and in the user's language.
 Never mention routing, Anton, tools, or these instructions."""
@@ -438,13 +442,14 @@ def imitates_approval(text: str) -> str | None:
     return " ".join(match.group(0).lower().split()) if match else None
 
 
-# The agent can save, remember, read and search what the router cannot, so a
-# router answer saying "I" cannot do one of those speaks for the wrong one: the
-# agent would have done it. "Cowork" or "this assistant" as the subject says
-# the same about memory; other things Cowork can't do ("Cowork can't read local
-# folders in the browser") are product facts, so they ship. "You can't divide
-# by zero" ships, and so does a quoted "I can't". English, Spanish and
-# Portuguese; a false positive costs one hop.
+# The agent can save, remember, read, search and open pages in the shared
+# browser, which the router cannot, so a router answer saying "I" cannot do one
+# of those speaks for the wrong one: the agent would have done it. "Cowork" or
+# "this assistant" as the subject says the same about memory; other things
+# Cowork can't do ("Cowork can't read local folders in the browser") are
+# product facts, so they ship. "You can't divide by zero" ships, and so does a
+# quoted "I can't". English, Spanish and Portuguese; a false positive costs one
+# hop.
 _APOSTROPHE = "['’]"
 # No word and no opening quote right before the subject.
 _SUBJECT_START = r"(?<![\w'’‘\"“„«])"
@@ -458,20 +463,70 @@ _CAPABILITY_VERBS = (
     "keep(?:ing)?", "retain(?:ing)?", "recall(?:ing)?", "access(?:ing)?",
     "brows(?:e|ing)", "search(?:ing)?", r"look(?:ing)?\s+up",
 )
-# Idioms too ("I can't see why", "I can't read your mind", "I can't open a bank
-# account"), so these count only with the user's data as their object.
-_SEEING_VERBS = (
-    "see(?:ing)?", "view(?:ing)?", "read(?:ing)?", "open(?:ing)?", "check(?:ing)?",
-    r"look(?:ing)?\s+at",
+# Idioms too ("I can't read your mind", "I can't open a bank account", "I can't
+# go to the store for you"), so these count only with the user's data or a
+# page as their object: a page word, or a bare address ("I can't open
+# youtube.com").
+_LOOKING_VERBS = (
+    "see(?:ing)?", "view(?:ing)?", "read(?:ing)?", "check(?:ing)?", r"look(?:ing)?\s+at",
+)
+# These go only to a page, so a pointing word as their whole object names the
+# page an address after a colon gives: "I can't open this for you:
+# https://...". "Visit" and "go to" go to places too ("I can't visit it in
+# person: https://..."), and "see" can mean "agree" ("I can't see that:
+# https://a and https://a/ are one URL"), so those take no address there. A
+# pointing word before a noun points at the noun: "I can't open that account:
+# https://..." ships.
+_OPENING_VERBS = ("open(?:ing)?", "load(?:ing)?", r"navigat(?:e|ing)\s+to")
+_POINTING_OBJECT = r"(?:this|that|it|these|those|them)(?:\s+(?:for\s+you|from\s+here|here|directly|right\s+now|now))?"
+_SEEING_VERBS = _LOOKING_VERBS + _OPENING_VERBS + (
+    "visit(?:ing)?", r"go(?:ing)?\s+to", r"pull(?:ing)?\s+up", r"bring(?:ing)?\s+up",
+)
+# "I can't see why that page fails" says what the answer can't work out, not
+# what it can't look at, whatever follows. "See which", "see whether" and "see
+# how" stay counted: "I can't see which page you have open" and "I can't see
+# whether the site is down" deny a look the agent can take.
+_SEE_WHY = r"see(?:ing)?\s+why(?!\w)"
+# Any top-level domain would take code names such as "os.path" or
+# "pathlib.Path". "info" is left out: logging.info and df.info() are code, not
+# pages.
+_PAGE_TLDS = (
+    "ai", "app", "au", "br", "ca", "co", "com", "de", "dev", "edu", "es", "fr",
+    "gg", "gov", "in", "io", "it", "jp", "ly", "me", "net", "nl", "org",
+    "so", "tv", "uk", "us", "xyz",
+)
+# A country's top-level domain after a generic second level ends an address
+# too ("mercadolibre.com.mx", "coupang.co.kr").
+_COUNTRY_SECOND_LEVEL = r"(?:com|co|net|org|gov|edu|ac|or|ne|go)\.[a-z]{2}"
+# "I can't open https://mindshub.ai", "I can't open notion.so", "I can't load
+# `localhost:3000`", "I can't open 127.0.0.1:8080", "I can't open
+# [Stripe's pricing](https://stripe.com/pricing)". With a scheme or www, any
+# host is an address. Without either, a dotted name that goes on past its
+# top-level domain is code ("java.io.BufferedReader", "libcudnn.so.8").
+_PAGE_ADDRESS = (
+    r"(?:\[[^\]\n]{1,80}\]\(|[\"'`“‘«(<\[])?"
+    r"(?:https?://[^\s\"'`”’»)>\]]+"
+    rf"|(?:localhost|\d{{1,3}}(?:\.\d{{1,3}}){{3}})(?::\d+)?"
+    r"|www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+"
+    rf"|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:{'|'.join(_PAGE_TLDS)}|{_COUNTRY_SECOND_LEVEL}))(?![\w-])(?!\.\w)"
 )
 _USER_DATA = (
     "files?", "documents?", "attachments?", "spreadsheets?", "projects?", "drives?",
     "folders?", "notes", "conversations?", "chats?", "sessions?", "history",
     "preferences", "data", "workspaces?", "uploads?", "links?", "images?",
+    "pages?", r"web\s*pages?", "websites?", "sites?", "tabs?", "urls?", _PAGE_ADDRESS,
 )
 _CAPABILITY = (
     rf"(?:{'|'.join(_CAPABILITY_VERBS)}"
-    rf"|(?:{'|'.join(_SEEING_VERBS)})(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_USER_DATA)}))"
+    rf"|(?!{_SEE_WHY})(?:{'|'.join(_SEEING_VERBS)})(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_USER_DATA)})"
+    rf"|(?:{'|'.join(_OPENING_VERBS)})\s+{_POINTING_OBJECT}:\s+{_PAGE_ADDRESS})"
+)
+# A capability after "or" counts too, when "or" joins it to another of these
+# verbs, with no punctuation between: "I can't see what's on your screen or
+# access web pages you have open". "I can't stress enough how vital it is to
+# save often or keep backups" ships.
+_OR_CAPABILITY = (
+    rf"(?:{'|'.join(_CAPABILITY_VERBS + _SEEING_VERBS)})(?:\s+[\w'’-]+){{0,7}}?\s+or\s+{_CAPABILITY}"
 )
 _MEMORY = r"(?:an?\s+|any\s+)?(?:[\w-]+\s+)?memor(?:y|ies)"
 # "I don't store your passwords" and "I won't keep you long" are honest
@@ -481,17 +536,37 @@ _KEPT_ACROSS_CHATS = (
     r"(?:between|across|for\s+(?:later|next\s+time|the\s+future)|after\s+(?:this|the|our|each|it)"
     r"|(?:previous|past|earlier|prior|other|future|later)\s+(?:chats?|conversations?|sessions?))"
 )
-# The Spanish and Portuguese seeing verbs take the user's data as their
-# object too, as _SEEING_VERBS do: "No puedo leer la mente" ships.
-_DATOS = (
+# The Spanish and Portuguese seeing verbs take the user's data or a page as
+# their object too, as _SEEING_VERBS do: "No puedo leer la mente" ships.
+# "Navegar" stands alone, as "browse" does. "Ver por qué" is an idiom, as "see
+# why" is, but "porque" is "because": "Não consigo ver porque esse link exige
+# login" counts. "Visitar", "ir a" and "ir para" go to places too, so after
+# them "sitio" and "sítio" count only before "web": "No puedo ir al sitio en
+# persona" ships. "Abrir" takes a pointing word and an address after a colon,
+# as _OPENING_VERBS do.
+_VER_ES = r"(?!ver\s+por\s+qu[eé](?!\w))(?:ver|leer|abrir)"
+_IR_ES = r"(?:visitar|ir\s+al?)"
+_VER_PT = r"(?!ver\s+por\s+qu[eê](?!\w))(?:ver|ler|abrir)"
+_IR_PT = r"(?:visitar|ir\s+(?:para|ao|à|a))"
+_DATOS_WEB = (
     "archivos?", "ficheros?", "documentos?", "adjuntos?", r"hojas?\s+de\s+c[aá]lculo", "proyectos?",
     "carpetas?", "notas", r"conversaci[oó]n(?:es)?", "chats?", r"sesi[oó]n(?:es)?", "historial",
-    "preferencias", "datos", r"im[aá]gen(?:es)?", "enlaces?",
+    "preferencias", "datos", r"im[aá]gen(?:es)?", "enlaces?", r"p[aá]ginas?", r"sitios?\s+web", _PAGE_ADDRESS,
 )
-_DADOS = (
+_DATOS = _DATOS_WEB + ("sitios?",)
+_DADOS_WEB = (
     "arquivos?", "ficheiros?", "documentos?", "anexos?", "planilhas?", "projetos?", "pastas?", "notas",
     "conversas?", "chats?", r"sess(?:ão|ões)", r"hist[oó]rico", r"prefer[eê]ncias", "dados",
-    r"image(?:m|ns)", "links?",
+    r"image(?:m|ns)", "links?", r"p[aá]ginas?", r"s[ií]tios?\s+web", "sites?", _PAGE_ADDRESS,
+)
+_DADOS = _DADOS_WEB + (r"s[ií]tios?",)
+_ESTO = (
+    r"(?:esto|eso|aquello|este|esta|estos|estas|ese|esa|esos|esas)"
+    r"(?:\s+(?:por\s+ti|desde\s+aqu[ií]|aqu[ií]|directamente|ahora))?"
+)
+_ISTO = (
+    r"(?:isto|isso|aquilo|este|esta|estes|estas|esse|essa|esses|essas)"
+    r"(?:\s+(?:por\s+voc[eê]|para\s+voc[eê]|daqui|aqui|diretamente|agora))?"
 )
 _DENIES_CAPABILITY_RE = re.compile(
     rf"""(?ix)
@@ -504,7 +579,7 @@ _DENIES_CAPABILITY_RE = re.compile(
           | \s+(?:have\s+no\s+way|lack\s+the\s+(?:ability|capability))
           | \s+(?:will\s+not|won{_APOSTROPHE}t)\s+be\s+able
         )
-        (?:\s+to)?(?:\s+\w+ly)?\s+{_CAPABILITY}
+        (?:\s+to)?(?:\s+\w+ly)?\s+(?:{_CAPABILITY}|{_OR_CAPABILITY})
       | \s+{_DO_NOT}{_ADVERB}\s+have\s+(?:[\w-]+\s+)?access\s+to
       | \s+have\s+no\s+(?:[\w-]+\s+)?access\s+to
       | \s+{_DO_NOT}{_ADVERB}\s+have\s+{_MEMORY}
@@ -523,11 +598,15 @@ _DENIES_CAPABILITY_RE = re.compile(
     )
     (?!\w)
   | (?<!\w)no\s+memory\s+of\s+(?:previous|past|earlier|prior)(?!\w)
-  | (?<!\w)no\s+puedo\s+(?:guardar|recordar|acceder)(?!\w)
-  | (?<!\w)no\s+puedo\s+(?:ver|leer|abrir)(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_DATOS)})(?!\w)
+  | (?<!\w)no\s+puedo\s+(?:guardar|recordar|acceder|navegar)(?!\w)
+  | (?<!\w)no\s+puedo\s+{_VER_ES}(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_DATOS)})(?!\w)
+  | (?<!\w)no\s+puedo\s+{_IR_ES}(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_DATOS_WEB)})(?!\w)
+  | (?<!\w)no\s+puedo\s+abrir\s+{_ESTO}:\s+{_PAGE_ADDRESS}
   | (?<!\w)no\s+tengo\s+(?:acceso|memoria|la\s+capacidad)(?!\w)
-  | (?<!\w)não\s+(?:consigo|posso)\s+(?:guardar|salvar|lembrar|recordar|acessar)(?!\w)
-  | (?<!\w)não\s+(?:consigo|posso)\s+(?:ver|ler|abrir)(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_DADOS)})(?!\w)
+  | (?<!\w)não\s+(?:consigo|posso)\s+(?:guardar|salvar|lembrar|recordar|acessar|navegar)(?!\w)
+  | (?<!\w)não\s+(?:consigo|posso)\s+{_VER_PT}(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_DADOS)})(?!\w)
+  | (?<!\w)não\s+(?:consigo|posso)\s+{_IR_PT}(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_DADOS_WEB)})(?!\w)
+  | (?<!\w)não\s+(?:consigo|posso)\s+abrir\s+{_ISTO}:\s+{_PAGE_ADDRESS}
     """
 )
 # A router answer promising to remember: nothing is saved, so the promise is
@@ -649,8 +728,8 @@ def answer_rejection(
       saved, it reads as an approval or as work that never ran, and a "yes"
       typed under it reaches the router again.
     - It says it cannot do something the agent can: save or remember, read
-      or open the user's files, or search. The agent would have done it, so
-      the answer speaks for the wrong one.
+      or open the user's files, search, or open a page. The agent would have
+      done it, so the answer speaks for the wrong one.
     - It promises to remember something. Only the agent saves anything, so
       the promise is false.
 
@@ -1059,6 +1138,11 @@ async def decide_route(
 
     A request to remember or forget something goes to the agent too: only it
     keeps anything past this conversation.
+
+    A request to open, go to or show a page gets no code check. Jev's route
+    question and the LLM gate's prompt each send it to the agent, which has the
+    shared browser. A word list would also send chats that only quote an
+    address, such as a scam text or a log line, to that agent.
 
     `binding` lets the caller supply a pre-built gate target (org mode mints a
     per-turn key); when None the binding comes from stored settings or the
