@@ -224,7 +224,7 @@ def _http_error(exc: Exception) -> HTTPException:
         # account's (CodingStore, the_users_folder). The message names the
         # folder from ~ and says what to do, as the app's own handler for
         # this refusal answers it.
-        return HTTPException(status_code=409, detail=str(exc))
+        return HTTPException(status_code=409, detail=redact_text(str(exc))[:4_000])
     return HTTPException(status_code=500, detail="Coding operation failed")
 
 

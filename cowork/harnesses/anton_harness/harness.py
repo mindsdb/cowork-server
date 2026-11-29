@@ -776,6 +776,18 @@ def _turn_memory_read(*, session: "ChatSession", learns: bool) -> TurnMemoryRead
     return TurnMemoryRead(read=read.learned and learns, entries=read.entries)
 
 
+def _left_out_connections_guidance(disabled_connections: list[dict]) -> str:
+    """Tell a scheduled run which connections its task leaves out, so a run
+    that needed one says which instead of failing vaguely."""
+    names = ", ".join(f"{d['name']} ({d['engine']})" for d in disabled_connections)
+    return (
+        "\n\n## Connections this task leaves out\n"
+        f"This scheduled task is set not to use: {names}. If the task needs one of them, "
+        "don't work around it: say which connection it needs, and that it can be turned back "
+        "on in the task's settings.\n"
+    )
+
+
 def _picked_files_guidance(picked_by_connection: dict[str, list[dict]]) -> str:
     """Prompt text naming the Google-Picker-granted Drive files, or "".
 
@@ -1507,6 +1519,7 @@ class AntonHarness:
                     interactive=interactive,
                     ui_locale=ui_locale,
                     docs=docs,
+                    **({"scheduled": True} if schedule_id is not None else {}),
                 )
             except PrivateFolderRefused:
                 folders_refused = True
@@ -1854,6 +1867,7 @@ class AntonHarness:
         interactive: bool = True,
         ui_locale: str | None = None,
         docs: bool = False,
+        scheduled: bool = False,
     ) -> BuiltChatSession:
         """Build the same core runtime the Anton CLI uses, scoped to one project
         (_build_turn_session). The live-app stops its prompt tells ride on the
@@ -1877,6 +1891,7 @@ class AntonHarness:
                 ui_locale=ui_locale,
                 live_app_notices=notices,
                 docs=docs,
+                scheduled=scheduled,
             )
         except BaseException:
             if notices:
@@ -1907,6 +1922,7 @@ class AntonHarness:
         live_app_notices: list[UUID],
         ui_locale: str | None = None,
         docs: bool,
+        scheduled: bool = False,
     ) -> BuiltChatSession:
         """_build_chat_session's work. ``live_app_notices`` gets the launch
         records whose stop the turn's prompt tells, which the turn claimed
@@ -1931,6 +1947,7 @@ class AntonHarness:
             build_cowork_create_skill_draft_tool,
             scope_usage_notes,
         )
+        from .schedule_connector_reporting import build_blocked_connector_tool
         from .schedule_tools import build_schedule_tools
         CONNECT_DATASOURCE_TOOL = build_cowork_connect_datasource_tool()
         PUBLISH_TOOL = build_cowork_publish_tool()
@@ -2024,6 +2041,8 @@ class AntonHarness:
             if interactive and elicitor is not None and channel_context is None
             else []
         )
+        if scheduled and not interactive and disabled_connections:
+            schedule_tools.append(build_blocked_connector_tool(disabled_connections))
 
         _apply_user_credentials(anton_settings, user)
 
@@ -2306,6 +2325,10 @@ class AntonHarness:
                 integration_guidance += describe_project_pages(
                     service.picked_files_by_project(data_vault, conversation.project.name, engine="notion")
                 )
+            if not interactive and disabled_connections:
+                # A scheduled task left these out, so they're hidden from the
+                # turn; without a word the agent would just say it can't.
+                integration_guidance += _left_out_connections_guidance(disabled_connections)
 
             cells = extract_scratchpad_cells(history.events)
             os.environ["ANTON_SCRATCHPAD_PERSIST_SESSION"] = "true"
