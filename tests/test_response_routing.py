@@ -3223,14 +3223,16 @@ async def test_persisted_tool_rows_delegate_end_to_end(monkeypatch):
 # --- a request that names a concrete file delegates without a gate call -------
 
 
-def _gate_spy(monkeypatch):
+def _gate_spy(monkeypatch, *, answer: str | None = "Hello!"):
+    """A gate model that gives ``answer`` (None calls the delegate tool) and
+    records each history it is asked with."""
     import cowork.handlers.response_routing as routing
 
     seen = []
 
     async def fake_gate(binding, *, history, **_kwargs):
         seen.append(history)
-        return "Hello!"
+        return answer
 
     monkeypatch.setattr(routing, "_gate", fake_gate)
     monkeypatch.setattr(routing, "_settings_binding", lambda: RouterBinding(provider=object(), model="m", label="x"))
@@ -3415,6 +3417,28 @@ _DENYING_ANSWERS = [
     # Search, which the agent has.
     "I can't look up live stock prices.",
     "I can't search the web for current prices.",
+    # Opening a page, which the agent does in the shared browser.
+    "I can't open websites, but you can find YouTube at youtube.com.",
+    "I'm unable to open web pages, but YouTube is at youtube.com.",
+    "I can't open web pages for you.",
+    "I can't open that page.",
+    "I don't have the ability to visit websites.",
+    "Sorry, I can't navigate to sites.",
+    "I can't go to that site for you.",
+    "I can't load the page you mentioned.",
+    "I can't see your open tabs.",
+    "I can't open URLs.",
+    "I can't open youtube.com for you.",
+    # An address with its scheme, as a model echoes the one the user gave.
+    "I can't open https://mindshub.ai, but MindsHub is an AI platform.",
+    "I'm unable to visit https://checkip.amazonaws.com for you.",
+    "I can't navigate to https://stripe.com/pricing.",
+    "I can't load `http://localhost:3000/admin` from here.",
+    "I can't open <https://example.top/docs> for you.",
+    # A capability after "or", as a gate model words a page the person has open.
+    "I can't see what's on your screen or access web pages you have open.",
+    "I don't have the ability to see what's currently open on your screen or access web pages you're viewing.",
+    "I can't check prices or search the web for you.",
     # Spanish and Portuguese.
     "No puedo guardar preferencias entre conversaciones.",
     "Lo siento, no tengo acceso a tus archivos.",
@@ -3423,6 +3447,46 @@ _DENYING_ANSWERS = [
     "No puedo abrir los documentos que subiste.",
     "Não consigo guardar as suas preferências entre conversas.",
     "Não consigo ler os seus arquivos.",
+    "No puedo abrir páginas web.",
+    "No puedo visitar sitios web.",
+    "No puedo navegar por internet.",
+    "No puedo abrir youtube.com por ti.",
+    "Não consigo abrir páginas da web.",
+    "Não posso visitar sites.",
+    "Não consigo navegar na internet.",
+    "Não consigo abrir youtube.com para você.",
+    "No puedo abrir https://mindshub.ai por ti.",
+    "Não consigo abrir https://mindshub.ai para você.",
+    "No puedo abrir «youtube.com» por ti.",
+    "Não consigo abrir «https://mindshub.ai» para você.",
+    # Pulling up or bringing up a page, and going to one in Spanish or
+    # Portuguese.
+    "I can't pull up https://www.zillow.com/homedetails/42-Elm-St for you.",
+    "I can't pull up live web pages, but Linear has a free plan.",
+    "I'm not able to bring up that site for you.",
+    "No puedo ir a https://www.renfe.com por ti.",
+    "No puedo ir a esa página por ti.",
+    "Não consigo ir para https://www.uol.com.br por você.",
+    # The address after a colon, in a Markdown link, or after www with any
+    # top-level domain.
+    "I can't open this for you: https://github.com/mindsdb/anton.",
+    "I can't navigate to it directly: https://dashboard.stripe.com needs your login.",
+    "No puedo abrir esto por ti: https://www.boe.es.",
+    "Não consigo abrir isso por você: https://www.gov.br/receitafederal.",
+    "I can't open [the Stripe pricing page](https://stripe.com/pricing), but the fee is 2.9%.",
+    "I can't visit [MindsHub's docs](https://docs.mindshub.ai) for you.",
+    "I can't open www.example.top, but you can paste its text here.",
+    "No puedo abrir www.tienda.shop.",
+    # "See why" is an idiom, but "see which", "see whether" and "see how" can
+    # deny a look at a page, "see why" can still lead a capability after "or",
+    # and Portuguese "porque" is "because", not "why".
+    "I can't see which page you have open, but if you paste its text I can help.",
+    "I can't see whether the site is down right now.",
+    "I can't see how the page looks on your screen.",
+    "I can't see why it fails or open the page myself.",
+    "Não consigo ver porque esse link exige login.",
+    # "Sitio" after "ir a" counts as "sitio web".
+    "No puedo ir al sitio web de la DGT por ti.",
 ]
 _PLAIN_ANSWERS = [
     "Hello! How can I help you today?",
@@ -3444,6 +3508,49 @@ _PLAIN_ANSWERS = [
     "No puedo ver por qué falla tu fórmula sin más contexto.",
     "No puedo leer la mente, pero aquí va una idea.",
     "Não consigo ver por que a fórmula falha sem mais contexto.",
+    # A page verb counts only with a page as its object.
+    "I can't go to the store for you, but here is a shopping list.",
+    "I can't visit Paris for you, but here are the best months to go.",
+    "I can't see why os.path would fail there.",
+    # An address with its scheme counts only as a page verb's object.
+    "A URL like https://example.com/path?x=1 has a scheme, a host, a path and a query string.",
+    "I can't say whether https://parcel-help.example.top is safe, but a text like that is a classic scam.",
+    "I can't promise https://status.example.com stays up during the migration.",
+    # "See why" says what an answer can't work out, whatever follows it.
+    "I can't see why that page would fail from the description alone.",
+    "I can't see why https://api.example.com/v1/users returns 404 without the server logs.",
+    "I can't see why www.example.top returns 404 without the logs.",
+    "No puedo ver por qué esa página falla sin el mensaje de error.",
+    "Não consigo ver por que o site fica lento só com esse trecho.",
+    # A new page verb, an address after a colon or in a Markdown link, and
+    # www, each beside a verb or an idiom that is no capability.
+    "I can't pull up a chair and walk you through it in person.",
+    "No puedo ir a la tienda por ti, pero aquí va una receta.",
+    "I can't see that: https://example.com/blog and https://example.com/blog/ are one URL.",
+    "I can't stress this enough: never paste your API key into https://pastebin.com.",
+    # Before a colon, "visit" and "go to" go to a place, "open" opens something
+    # that isn't a page, and a pointing word before a noun points at the noun.
+    "I can't visit in person: https://clinic.example.com lists the opening hours.",
+    "I can't go to the meetup myself: https://meetup.example.com/event/42 has the RSVP form.",
+    "I can't go to it for you: https://dmv.example.gov/appointments lets you book the visit.",
+    "I can't open one for you: https://support.example.com/new is the form.",
+    "I can't open that account: https://bank.example.com/signup walks you through it.",
+    "No puedo abrir esa cuenta: https://banco.example.es/alta tiene el formulario.",
+    "Não consigo ir a esse evento: https://evento.example.com.br tem a inscrição.",
+    # "Sitio" and "sítio" are places too after "ir a" and "visitar".
+    "No puedo ir al sitio en persona, pero el museo abre de 10 a 18.",
+    "No puedo ir a ningún sitio por ti, pero aquí tienes una lista para el viaje.",
+    "No puedo visitar el sitio en persona, pero la catedral abre de 10 a 18.",
+    "Não posso ir ao sítio com você, mas a estrada fica boa depois de dois dias sem chuva.",
+    "I can't recommend [this tutorial](https://example.com/async-tutorial) enough.",
+    "I can't tell whether www.parcel-help.top is safe from the name alone.",
+    # "or" joins a capability only to another capability or seeing verb, with
+    # no punctuation between.
+    "I can't say which is better, or search engines would agree on one.",
+    "I can't see a clear winner, or keep both options open forever.",
+    "I can't decide for you; you could save both drafts or search for reviews.",
+    "I can't promise a refund or a reply by Friday.",
+    "I can't stress enough how vital it is to save often or keep backups.",
     # What Cowork can't do on a surface is a product fact, not a denial.
     "Cowork can't read local folders in the browser — that's desktop only.",
     "No puedo predecir el mercado de valores.",
@@ -3612,7 +3719,7 @@ def test_both_routers_are_told_to_hand_these_turns_over():
     # as dividing by zero, to the agent.
     never_deny = (
         "Never say you can't save, remember, search, look up or access something, "
-        "or open or read the user's files:"
+        "open or read the user's files, or open a web page or site:"
     )
     assert f"{never_deny} delegate it instead." in gate
     assert f"{never_deny} call the delegate tool instead." in answer
@@ -3620,6 +3727,7 @@ def test_both_routers_are_told_to_hand_these_turns_over():
     for denial in (
         "I can't save that", "I can't remember that", "I can't search for that",
         "I can't look up that", "I can't access that", "I can't open your files", "I can't read your files",
+        "I can't open a web page", "I can't open that site",
     ):
         assert denies_agent_capability(denial), denial
 

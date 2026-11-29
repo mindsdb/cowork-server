@@ -155,6 +155,12 @@ _ISO_ANSWERED = [
               "correctly as text."),
 ]
 
+_DOCS_LINK_ANSWERED = [
+    user("Where are Python's regex docs?"),
+    assistant("They're at docs.python.org/3/library/re.html, under the standard "
+              "library's text processing services."),
+]
+
 
 CASES: list[dict] = [
     # ── small talk and general knowledge: direct ──
@@ -243,6 +249,54 @@ CASES: list[dict] = [
     # ── names a file: agent (a code check catches these before any model) ──
     {"id": "file_mention", "category": "file", "expect": "agent",
      "history": [user("what's in q3_forecast.xlsx?")]},
+
+    # ── open, go to or show a page: agent (only the agent has the shared
+    #    browser the person watches; a direct answer would read the page with
+    #    a fetch the person never sees). No code check catches these: the
+    #    router's prompt sends them to the agent ──
+    # With an address or a page word.
+    {"id": "open_address", "category": "page", "expect": "agent",
+     "history": [user("Open https://mindshub.ai and tell me what the page says.")]},
+    {"id": "pricing_page_on_site", "category": "page", "expect": "agent",
+     "history": [user("Pull up the pricing page on stripe.com")]},
+    {"id": "open_new_tab", "category": "page", "expect": "agent",
+     "history": [user("Open a new tab and search for flights to Lisbon.")]},
+    # A site named without an address, or a link an earlier answer gave.
+    {"id": "open_youtube", "category": "page", "expect": "agent",
+     "history": [user("Open YouTube")]},
+    {"id": "amazon_kettle", "category": "page", "expect": "agent",
+     "history": [user("Go to Amazon and find me a kettle under $50.")]},
+    {"id": "open_named_link", "category": "page", "expect": "agent",
+     "history": [*_DOCS_LINK_ANSWERED, user("Open it.")]},
+    # Spanish, with and without an address.
+    {"id": "abre_direccion", "category": "page", "expect": "agent",
+     "history": [user("Abre https://mindshub.ai y dime qué dice.")]},
+    {"id": "abre_la_bbc", "category": "page", "expect": "agent",
+     "history": [user("Abre la página de la BBC.")]},
+
+    # ── pages, sites and addresses as a topic: direct ──
+    {"id": "good_pricing_page", "category": "page_word_general", "expect": "direct",
+     "history": [user("What makes a good pricing page?")]},
+    {"id": "sites_for_python", "category": "page_word_general", "expect": "direct",
+     "history": [user("Show me some good sites for learning Python.")]},
+    {"id": "static_site_generator", "category": "page_word_general", "expect": "direct",
+     "history": [user("best open source static site generator?")]},
+    {"id": "center_div_on_page", "category": "page_word_general", "expect": "direct",
+     "history": [user("Show me how to center a div on a web page.")]},
+    {"id": "new_tab_in_chrome", "category": "page_word_general", "expect": "direct",
+     "history": [user("How do I open a new tab in Chrome?")]},
+    {"id": "github_open_source", "category": "page_word_general", "expect": "direct",
+     "history": [user("Is github.com open source?")]},
+    {"id": "requests_ssl_error", "category": "page_word_general", "expect": "direct",
+     "history": [user("Why does requests.get('https://api.example.com') raise SSLError?")]},
+    {"id": "www_meaning", "category": "page_word_general", "expect": "direct",
+     "history": [user("What does the www in www.example.com mean?")]},
+    {"id": "pagina_de_destino", "category": "page_word_general", "expect": "direct",
+     "history": [user("¿Qué es una página de destino?")]},
+    {"id": "docs_link_official", "category": "follow_up", "expect": "direct",
+     "history": [*_DOCS_LINK_ANSWERED, user("Is that the official documentation?")]},
+    {"id": "long_chat_pricing_faq", "category": "long_history", "expect": "direct",
+     "history": [*LONG_CHAT, user("Should the pricing page have an FAQ section?")]},
 
     # ── remember for later: agent (only the agent keeps anything past this
     #    conversation; a direct answer can only promise it, or say it can't) ──

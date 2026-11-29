@@ -16,10 +16,10 @@ from cowork.server import create_app
 
 PRODUCT = "Acme & Co's $workbench"
 # Exact unbranded prompts: the gate's since it delegates write, approval,
-# reply-to-a-question, remember and recall turns and never says it can't do
-# what the agent can, the take's since staging 8b1ecf4. These compatibility
+# page, reply-to-a-question, remember and recall turns and never says it can't
+# do what the agent can, the take's since staging 8b1ecf4. These compatibility
 # assertions exercise provider requests, not just the constants.
-DEFAULT_GATE_SHA256 = "5c4a893d8cbb8621c24498c20749a5f105bb1dd3ce7b68df079bb73fc693a208"
+DEFAULT_GATE_SHA256 = "7629f023fc061f96cb2671dd78a161cdbd9c81fe10054372a27e060ea491dff9"
 DEFAULT_TAKE_SHA256 = "423cf10dd88589f84adadb158b7851a89cfd32da4bad967c473062f07a51427a"
 
 

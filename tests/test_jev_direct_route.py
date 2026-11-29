@@ -515,7 +515,7 @@ def test_system_prompt_keeps_greetings_off_the_delegate_tool():
     assert "Reply to a greeting or small talk yourself, briefly." in prompt
     assert (
         "Never say you can't save, remember, search, look up or access something, "
-        "or open or read the user's files: call the delegate tool instead."
+        "open or read the user's files, or open a web page or site: call the delegate tool instead."
     ) in prompt
 
 
@@ -1218,6 +1218,7 @@ async def test_an_opening_the_gate_would_reject_delegates(text, why):
     "I can't save preferences for later chats here, but you can note: preferred chart color teal (#008080).",
     "I don't have access to information about specific staff members at the Riverside Auction House or other "
     "businesses... I'd recommend visiting their official website.",
+    "I can't open websites, but you can find YouTube at youtube.com.",
 ])
 async def test_an_opening_that_denies_what_the_agent_can_do_delegates(caplog, text):
     """The agent would have done it, so the turn goes to the agent and nothing is shown."""
