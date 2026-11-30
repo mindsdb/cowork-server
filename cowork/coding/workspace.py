@@ -298,7 +298,7 @@ class WorkspaceManager:
         root = self._git_root(path)
         if root is None:
             raise WorkspaceError(NOT_A_REPOSITORY, reason=WorkspaceReasonCode.not_a_repository)
-        if self._head_revision(root) is None:
+        if self._head_revision(root) is None and not self._has_staged_files(root):
             raise WorkspaceError(NO_COMMITS, reason=WorkspaceReasonCode.no_commits)
 
     def initialize_git(self, raw_path: str) -> None:
@@ -340,6 +340,31 @@ class WorkspaceManager:
             return next(path.iterdir(), None) is None
         return self.can_initialize_git(raw_path)
 
+    def _has_staged_files(self, root: Path, *, environment: dict[str, str] | None = None) -> bool:
+        # On an unborn branch Git compares the index against the empty tree.
+        diff = self.git.run(root, "diff", "--cached", "--quiet", "--no-ext-diff", environment=environment, check=False)
+        if diff.returncode not in (0, 1):
+            raise WorkspaceError(diff.stderr.strip() or "Could not inspect the staged files")
+        return diff.returncode == 1
+
+    def _staged_baseline(self, root: Path) -> str:
+        # write-tree may update the index cache. Take one coherent snapshot and
+        # only give Git the copy, leaving the user's staging area byte-identical.
+        index = root / self.git.run(root, "rev-parse", "--git-path", "index").stdout.strip()
+        with tempfile.TemporaryDirectory(prefix="cowork-staged-") as temporary:
+            snapshot = Path(temporary) / "index"
+            try:
+                shutil.copyfile(index, snapshot)
+            except FileNotFoundError:
+                raise WorkspaceError(NO_COMMITS, reason=WorkspaceReasonCode.no_commits) from None
+            environment = {"GIT_INDEX_FILE": str(snapshot)}
+            if not self._has_staged_files(root, environment=environment):
+                raise WorkspaceError(NO_COMMITS, reason=WorkspaceReasonCode.no_commits)
+            tree = self.git.run(root, "write-tree", environment=environment).stdout.strip()
+        if self._head_revision(root) is not None:
+            raise WorkspaceError("The source branch changed. Refresh repositories and try again")
+        return self._commit_tree(root, tree, "Snapshot staged files for Code Mode")
+
     def _nothing_to_commit(self, root: Path) -> bool:
         status = self.git.run(root, "status", "--porcelain", "--untracked-files=all", "-z")
         return not status.stdout.strip("\0")
@@ -348,18 +373,7 @@ class WorkspaceManager:
         # Plumbing rather than ``git commit``: no hooks run, no signing prompt,
         # and the index is never read, so nothing of the user's gets staged.
         empty_tree = self.git.run(root, "hash-object", "-t", "tree", "-w", "--stdin", input_text="").stdout.strip()
-        try:
-            self.check_git_identity(str(root))
-            identity: dict[str, str] = {}
-        except GitIdentityMissingError:
-            # The commit is empty, so naming Cowork as its author misattributes nothing.
-            identity = {
-                "GIT_AUTHOR_NAME": "Cowork", "GIT_AUTHOR_EMAIL": "cowork@localhost",
-                "GIT_COMMITTER_NAME": "Cowork", "GIT_COMMITTER_EMAIL": "cowork@localhost",
-            }
-        commit = self.git.run(
-            root, "commit-tree", "--no-gpg-sign", empty_tree, "-m", "Initial commit", environment=identity,
-        ).stdout.strip()
+        commit = self._commit_tree(root, empty_tree, "Initial commit")
         # HEAD names the unborn branch, so this creates that branch at the commit.
         try:
             self.git.run(root, "update-ref", "HEAD", commit, "")
@@ -367,6 +381,20 @@ class WorkspaceManager:
             # Another writer may already have supplied the first usable commit.
             if self._head_revision(root) is None:
                 raise
+
+    def _commit_tree(self, root: Path, tree: str, message: str) -> str:
+        try:
+            self.check_git_identity(str(root))
+            identity: dict[str, str] = {}
+        except GitIdentityMissingError:
+            # Cowork creates the worktree baseline even without a configured identity.
+            identity = {
+                "GIT_AUTHOR_NAME": "Cowork", "GIT_AUTHOR_EMAIL": "cowork@localhost",
+                "GIT_COMMITTER_NAME": "Cowork", "GIT_COMMITTER_EMAIL": "cowork@localhost",
+            }
+        return self.git.run(
+            root, "commit-tree", "--no-gpg-sign", tree, "-m", message, environment=identity,
+        ).stdout.strip()
 
     def in_place_root(self, raw_path: str) -> Path:
         """Return the folder an in-place task on ``raw_path`` works in.
@@ -430,9 +458,11 @@ class WorkspaceManager:
                 revision = self.branch_revision(repo, base_branch)
                 if revision is None:
                     raise WorkspaceError(f"Base branch is unavailable: {base_branch}")
-            # Git cannot create a worktree until the repository has a commit.
+            warning = inspection.warning
             if revision is None:
-                raise WorkspaceError(NO_COMMITS, reason=WorkspaceReasonCode.no_commits)
+                # Only the new worktree points at this commit.
+                revision = self._staged_baseline(repo)
+                warning = "The task starts from the staged files. Unstaged changes stay in the original folder."
 
             worktree = self.worktrees_root / managed_key(session_id)
             if worktree.exists():
@@ -443,7 +473,9 @@ class WorkspaceManager:
                 from cowork.coding.source_changes import copy_source_changes
 
                 try:
-                    copy_source_changes(self, repo, worktree, inspection.revision)
+                    copy_source_changes(
+                        self, repo, worktree, inspection.revision or revision, source_head=inspection.revision,
+                    )
                 except Exception:
                     self.git.run(repo, "worktree", "remove", "--force", str(worktree))
                     raise
@@ -454,7 +486,7 @@ class WorkspaceManager:
                 repository_root=repo,
                 base_revision=revision,
                 source_dirty=inspection.dirty,
-                warning=None if include_local_changes else inspection.warning,
+                warning=None if include_local_changes else warning,
             )
 
     def git_state(self, source_path: str, workspace_path: str) -> GitState:

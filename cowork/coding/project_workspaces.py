@@ -255,8 +255,8 @@ class ProjectWorkspaceManager:
     def worktree_problem(self, project: CodeProject) -> WorkspaceError | None:
         """Why a worktree task cannot use this project's folders, if it cannot.
 
-        A worktree needs each local folder to be a Git repository with a
-        commit; a repository without a checkout here is cloned instead.
+        A local checkout needs a commit or staged files for the worktree baseline.
+        A remote-only repository is cloned when the task starts.
         """
         for folder in self._local_worktree_folders(project):
             try:

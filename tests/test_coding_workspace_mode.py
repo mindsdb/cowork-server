@@ -281,13 +281,21 @@ def test_initializing_git_in_an_empty_folder_makes_a_starting_commit_a_worktree_
     wait_for_status(service, created.id, SessionStatus.completed)
 
 
-def test_a_repository_without_commits_gets_a_starting_commit_only_when_nothing_waits_to_be_committed(
+def test_an_empty_repository_can_be_initialized_for_a_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _windows_like(monkeypatch)
+    repo = tmp_path / "clean"
+    repo.mkdir()
+    git(repo, "init")
+    service = service_with(tmp_path, FakeEngine())
+    assert service.workspace_mode_options(None, None, str(repo)).can_initialize_git is True
+    assert service.initialize_git(str(repo)).supported == [WorkspaceMode.worktree]
+    assert _head_tree_is_empty(repo)
+
+
+def test_a_staged_project_starts_without_changing_its_unborn_branch_or_index(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _windows_like(monkeypatch)
-    clean = tmp_path / "clean"
-    clean.mkdir()
-    git(clean, "init")
     staged = tmp_path / "staged"
     staged.mkdir()
     git(staged, "init")
@@ -295,19 +303,27 @@ def test_a_repository_without_commits_gets_a_starting_commit_only_when_nothing_w
     git(staged, "add", "draft.md")
     service = service_with(tmp_path, FakeEngine())
 
-    assert service.workspace_mode_options(None, None, str(clean)).can_initialize_git is True
-    assert service.initialize_git(str(clean)).supported == [WorkspaceMode.worktree]
-    assert _head_tree_is_empty(clean)
-
     project = service.projects.create(ProjectCreateRequest(
-        name="Staged", folders=[ProjectFolder(id="draft", name="Draft", path=str(staged))],
+        name="Staged", default_engine_id="fake", default_model="fake-model",
+        folders=[ProjectFolder(id="draft", name="Draft", path=str(staged))],
     ))
-    # A worktree from an empty commit would hide draft.md from the task, so nothing is offered or changed.
-    assert service.workspace_mode_options(project.id, None).can_initialize_git is False
-    service.initialize_git(None, project.id)
-    assert subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=staged, capture_output=True).returncode != 0
-    status = subprocess.run(["git", "status", "--porcelain"], cwd=staged, check=True, capture_output=True, text=True)
-    assert status.stdout == "A  draft.md\n"
+    (staged / "draft.md").write_text("unstaged edit\n", encoding="utf-8")
+    (staged / "private.txt").write_text("untracked\n", encoding="utf-8")
+    run = service.workspaces.git.run
+    status_before = run(staged, "status", "--porcelain").stdout
+    index_before = (staged / ".git/index").read_bytes()
+    assert service.workspace_mode_options(project.id, None).supported == [WorkspaceMode.worktree]
+    created = service.create_session(SessionCreateRequest(project_id=project.id, prompt="Go"), CREDS, "fake", "fake-model")
+    task = wait_for_status(service, created.id, SessionStatus.completed)
+    worktree = Path(task.workspace_path)
+    assert (worktree / "draft.md").read_text() == "draft\n"
+    assert not (worktree / "private.txt").exists()
+    assert run(worktree, "status", "--porcelain").stdout == ""
+    assert run(staged, "rev-parse", "--verify", "HEAD", check=False).returncode != 0
+    assert (staged / ".git/index").read_bytes() == index_before
+    assert run(staged, "status", "--porcelain").stdout == status_before
+    assert (staged / "draft.md").read_text() == "unstaged edit\n"
+    assert (staged / "private.txt").read_text() == "untracked\n"
 
 
 def test_initialize_git_preserves_a_concurrent_first_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
