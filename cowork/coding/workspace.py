@@ -304,9 +304,11 @@ class WorkspaceManager:
     def initialize_git(self, raw_path: str) -> None:
         """Make a folder usable for a worktree task, as far as it can be without choosing files.
 
-        A new empty folder or an existing unborn repository gets an empty
-        starting commit. Staged and untracked files stay in the source folder.
-        A populated folder outside Git gets only git init on the first request.
+        A folder outside any repository gets ``git init``; repositories already
+        inside it stay separate. A repository with nothing to commit then gets
+        an empty starting commit, since a worktree needs one. A folder with
+        files gets no commit: a worktree from an empty commit would hide those
+        files from the task, and what the first commit holds is the user's call.
         """
         path = self._resolve_existing(raw_path)
         if path is None or not path.is_dir():
@@ -315,11 +317,10 @@ class WorkspaceManager:
         if root is None:
             self.git.run(path, "init")
             root = path.resolve()
-            if not self._nothing_to_commit(root):
-                return
-        elif self._head_revision(root) is not None:
+        elif self._head_revision(root) is not None or not self._nothing_to_commit(root):
             raise WorkspaceError("This folder is already in a Git repository")
-        self._make_starting_commit(root)
+        if self._nothing_to_commit(root):
+            self._make_starting_commit(root)
 
     def can_initialize_git(self, raw_path: str) -> bool:
         """Whether ``initialize_git`` would change anything for this folder."""
@@ -327,7 +328,7 @@ class WorkspaceManager:
         if path is None or not path.is_dir():
             return False
         root = self._git_root(path)
-        return root is None or self._head_revision(root) is None
+        return root is None or (self._head_revision(root) is None and self._nothing_to_commit(root))
 
     def ready_after_initialize_git(self, raw_path: str) -> bool:
         """Whether ``initialize_git`` would leave this folder ready for a worktree."""

@@ -199,7 +199,7 @@ def test_the_modes_offered_for_a_folder_are_the_modes_creation_accepts(
         assert options.can_initialize_git is True
     elif kind == "empty repository":
         assert "first commit" in (options.worktree_unavailable_reason or "")
-        assert options.can_initialize_git is True
+        assert options.can_initialize_git is False
         assert options.worktree_unavailable_code == WorkspaceReasonCode.no_commits
     if kind == "repository":
         assert options.worktree_unavailable_code is None
@@ -237,9 +237,12 @@ def test_initializing_git_offers_a_worktree_after_a_first_commit(
 
     assert (folder / ".git").is_dir()
     # Nothing is committed for the user, and the inner repository stays its own.
-    assert options.can_initialize_git is True
+    assert options.can_initialize_git is False
     assert "first commit" in (options.worktree_unavailable_reason or "")
     assert (inner / ".git").is_dir()
+    # A second request must not commit under the user's files and hide them from the task.
+    with pytest.raises(WorkspaceError, match="already in a Git repository"):
+        service.initialize_git(str(folder))
     with pytest.raises(WorkspaceError, match="already in a Git repository"):
         service.initialize_git(str(inner))
 
@@ -278,7 +281,7 @@ def test_initializing_git_in_an_empty_folder_makes_a_starting_commit_a_worktree_
     wait_for_status(service, created.id, SessionStatus.completed)
 
 
-def test_a_repository_without_commits_gets_an_empty_commit_and_preserves_the_index(
+def test_a_repository_without_commits_gets_a_starting_commit_only_when_nothing_waits_to_be_committed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _windows_like(monkeypatch)
@@ -299,9 +302,10 @@ def test_a_repository_without_commits_gets_an_empty_commit_and_preserves_the_ind
     project = service.projects.create(ProjectCreateRequest(
         name="Staged", folders=[ProjectFolder(id="draft", name="Draft", path=str(staged))],
     ))
-    assert service.workspace_mode_options(project.id, None).can_initialize_git is True
-    assert service.initialize_git(None, project.id).supported == [WorkspaceMode.worktree]
-    assert _head_tree_is_empty(staged)
+    # A worktree from an empty commit would hide draft.md from the task, so nothing is offered or changed.
+    assert service.workspace_mode_options(project.id, None).can_initialize_git is False
+    service.initialize_git(None, project.id)
+    assert subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=staged, capture_output=True).returncode != 0
     status = subprocess.run(["git", "status", "--porcelain"], cwd=staged, check=True, capture_output=True, text=True)
     assert status.stdout == "A  draft.md\n"
 
