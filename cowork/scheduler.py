@@ -521,9 +521,7 @@ def claim_manual_run(session: ScopedSession, schedule_id: UUID, *, trial: bool =
 
 def abandon_manual_run(session: ScopedSession, run_id: UUID, error: str) -> None:
     """Finish a claimed Run now whose request failed before handing it off."""
-    ScheduleRunService(session).finish_run(
-        run_id, status=RunStatus.failed, error=error, outcome=AttemptOutcome.failed_before_execution,
-    )
+    ScheduleRunService(session).finish_run(run_id, error=error, outcome=AttemptOutcome.failed_before_execution)
 
 
 def org_runs_full(session: ScopedSession, schedule: Schedule) -> bool:
@@ -725,7 +723,7 @@ def _record_turn_outcome(
 
     settle(schedule)
     run_service.finish_run(
-        run_id, conversation_id=conversation_id, error=outcome.error, status=outcome.status,
+        run_id, conversation_id=conversation_id, error=outcome.error,
         outcome=end.outcome, unavailable_model=unavailable_model, commit=False,
     )
     try:
@@ -767,19 +765,17 @@ def _record_schedule_error(
         if counts_toward_streak:
             count_settled_slot(session, schedule_id, failed=True)
     service.finish_run(
-        run_id, error=error, status=RunStatus.failed, outcome=outcome,
-        release_slot=not consumed, unavailable_model=unavailable_model, commit=False,
+        run_id, error=error, outcome=outcome, release_slot=not consumed, unavailable_model=unavailable_model, commit=False,
     )
     return consumed
 
 
 def _finish_run(
     session: ScopedSession, *, run_id: UUID, conversation_id: UUID | None, error: str | None,
-    status: RunStatus | None, release_slot: bool = False,
-    outcome: AttemptOutcome | None = None, unavailable_model: str | None = None,
+    release_slot: bool = False, outcome: AttemptOutcome | None = None, unavailable_model: str | None = None,
 ) -> None:
     ScheduleRunService(session).finish_run(
-        run_id, conversation_id=conversation_id, error=error, status=status, release_slot=release_slot,
+        run_id, conversation_id=conversation_id, error=error, release_slot=release_slot,
         outcome=outcome, unavailable_model=unavailable_model,
     )
 
@@ -902,7 +898,6 @@ async def _execute_schedule(
     lease = asyncio.create_task(_renew_lease(run_id, schedule_id=schedule_id, lost=lease_lost))
     slot_consumed = False
     error: str | None = None
-    final_status: RunStatus | None = None
     outcome: AttemptOutcome | None = None
     # The task's pinned model, when it could not be served and the run used
     # the account default instead.
@@ -1081,7 +1076,7 @@ async def _execute_schedule(
             ),
             schedule_id=schedule_id,
         )
-        final_status, error = recorded.status, recorded.error
+        error = recorded.error
         slot_consumed = not is_manual
         if end.outcome == AttemptOutcome.completed:
             push_succeeded = True
@@ -1199,7 +1194,7 @@ async def _execute_schedule(
                 await _until_it_lands(
                     partial(
                         _finish_run, run_id=run_id, conversation_id=conversation_id,
-                        error=error, status=final_status,
+                        error=error,
                         release_slot=slot_at is not None and not slot_consumed,
                         outcome=outcome, unavailable_model=unavailable_model,
                     ),
