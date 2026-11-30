@@ -267,6 +267,7 @@ class _ScheduledTurn:
     model: str | None
     project_id: UUID | None
     disabled_connections: list[dict] | None = None
+    timezone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -590,6 +591,7 @@ def _read_schedule(session: ScopedSession, *, schedule_id: UUID) -> _ScheduledTu
         model=schedule.model,
         project_id=schedule.project_id,
         disabled_connections=schedule.disabled_connections or None,
+        timezone=schedule.timezone,
     )
 
 
@@ -954,6 +956,7 @@ async def _execute_schedule(
             # request in flight. The handler opens its own short sessions.
             stream = await ResponsesHandler(
                 principal=scheduled.principal, interactive=False, schedule_id=str(schedule_id),
+                schedule_timezone=scheduled.timezone,
             ).handle(turn_request)
             # handle() returns once it has started the turn's producer, which
             # saves the question first. A refusal before that, such as the

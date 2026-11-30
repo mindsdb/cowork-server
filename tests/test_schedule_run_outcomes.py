@@ -81,7 +81,7 @@ def turns(monkeypatch):
     ending = SimpleNamespace(reason="completed", acted=True, stopped_by=None, handed_over=None)
 
     class CountingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
