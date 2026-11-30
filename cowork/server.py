@@ -32,6 +32,7 @@ from cowork.api.v1.router import api_router as v1_router
 from starlette.responses import JSONResponse
 
 from cowork import app_secret
+from cowork.launch_switches import ignored_env_lines
 from cowork.auth_middleware import (
     BearerTokenMiddleware,
     ensure_auth_token,
@@ -650,6 +651,14 @@ async def lifespan(app: FastAPI):
             extra={"event": "published_page_backfill_unavailable", "reason": str(exc)},
         )
     clock.begin("warm_agent_runtime")
+    # A .env line for a security switch the desktop app set in the launch
+    # environment has no effect, and agent code can write that file
+    # (cowork.launch_switches): name each file and switch.
+    for line in ignored_env_lines():
+        logger.warning(
+            "A .env line is ignored because the launch environment sets this security switch",
+            extra={"event": "env_line_ignored", "env_file": line.file, "env_name": line.name, "env_value": line.value},
+        )
     # After the clear, since resolving MEMORY_ENABLED where memory is shared
     # loads the stored settings.
     try:

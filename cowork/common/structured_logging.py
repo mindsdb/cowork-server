@@ -96,6 +96,11 @@ EVENT_FIELDS = frozenset(
         "purpose",
         "requested_ttl_seconds",
         "ttl_seconds",
+        # A .env line the launch environment overrides: its file, the name as
+        # the line spells it, and its value (cowork.server.lifespan).
+        "env_file",
+        "env_name",
+        "env_value",
     ]
 )
 HEALTH_PATHS = frozenset(
