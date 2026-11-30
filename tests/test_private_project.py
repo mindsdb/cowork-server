@@ -1657,9 +1657,23 @@ def test_a_share_folder_this_account_may_not_change_is_held_open_while_its_probe
             rename_refused.append(False)
         return SHARE_SID
 
-    # The open that asks to change the list is the one Windows denies; an
-    # account that may change it takes the main path, which proves nothing
-    # here.
+    # The open that asks to change the list is the one Windows denies to a
+    # desktop user, who isn't elevated; an account that may change it takes
+    # the main path, which proves nothing here. The CI runner is elevated, and
+    # its token gets WRITE_DAC despite the list above (a privilege such as
+    # SeRestorePrivilege grants it to an open with backup semantics), so the
+    # test denies that one open as Windows denies it to the desktop user.
+    import pywintypes
+    import win32con
+    import winerror
+
+    real_open_directory = private_project._open_windows_directory
+
+    def open_directory(path, *, access):
+        if access & win32con.WRITE_DAC:
+            raise pywintypes.error(winerror.ERROR_ACCESS_DENIED, "CreateFile", "Access is denied.")
+        return real_open_directory(path, access=access)
+
     opened_to_read: list[str] = []
     real_open = private_project._open_a_folder_this_account_may_not_change
 
@@ -1669,6 +1683,7 @@ def test_a_share_folder_this_account_may_not_change_is_held_open_while_its_probe
 
     monkeypatch.setattr(private_project, "_held_on_a_share", lambda held: True)
     monkeypatch.setattr(private_project, "_windows_probe_owner", probe)
+    monkeypatch.setattr(private_project, "_open_windows_directory", open_directory)
     monkeypatch.setattr(private_project, "_open_a_folder_this_account_may_not_change", open_to_read)
     caplog.set_level(logging.WARNING, logger=LOGGER)
     try:
@@ -1930,6 +1945,26 @@ def test_a_linked_project_folder_is_refused_saying_it_is_a_link(tmp_path):
 
     with pytest.raises(PrivateFolderRefused, match=r"^The project folder is a link"):
         _protect(linked)
+    assert not (real / ".anton").exists()
+
+
+@posix_only
+def test_a_linked_project_folder_in_a_folder_the_user_may_search_but_not_list_is_refused_saying_it_is_a_link(
+    tmp_path,
+):
+    real = tmp_path / "real"
+    real.mkdir()
+    holder = tmp_path / "holder"
+    holder.mkdir()
+    linked = holder / "linked"
+    linked.symlink_to(real, target_is_directory=True)
+    # Search without read: the project's open reaches the link, and the link is still named, though its parent can't be listed.
+    holder.chmod(0o311)
+    try:
+        with pytest.raises(PrivateFolderRefused, match=r"^The project folder is a link"):
+            _protect(linked)
+    finally:
+        holder.chmod(0o700)
     assert not (real / ".anton").exists()
 
 

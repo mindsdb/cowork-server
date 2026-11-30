@@ -2314,10 +2314,12 @@ def _open_windows_directory(path: Path, *, access: int):
 def _open_a_folder_this_account_may_not_change(path: Path, *, relative: str):
     """Open the Windows folder at ``path``, which this account may not open to change its list, to read its owner.
 
-    The handle opens a link itself and shares as _open_windows_directory
-    says, but its access stops no rename. A folder whose owner this account may not
-    even read belongs to another account, since only its owner can have kept
-    this account out, and is refused, named by ``relative``.
+    The handle opens a link itself and holds the folder as
+    _open_held_windows_directory says: where this account may list it, no
+    other open may rename it while its owner is read and its probe made. A
+    folder whose owner this account may not even read belongs to another
+    account, since only its owner can have kept this account out, and is
+    refused, named by ``relative``.
     """
     import ntsecuritycon
     import pywintypes
@@ -2325,7 +2327,7 @@ def _open_a_folder_this_account_may_not_change(path: Path, *, relative: str):
     import winerror
 
     try:
-        return _open_windows_directory(path, access=ntsecuritycon.FILE_READ_ATTRIBUTES | win32con.READ_CONTROL)
+        return _open_held_windows_directory(path, access=ntsecuritycon.FILE_READ_ATTRIBUTES | win32con.READ_CONTROL)
     except pywintypes.error as exc:
         if exc.winerror != winerror.ERROR_ACCESS_DENIED:
             raise
