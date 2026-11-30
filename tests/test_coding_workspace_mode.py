@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -247,6 +248,116 @@ def test_initializing_git_offers_a_worktree_after_a_first_commit(
     git(folder, "add", "notes.md")
     git(folder, "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-m", "first")
     assert WorkspaceMode.worktree in service.workspace_mode_options(None, None, str(folder)).supported
+
+
+def _windows_like(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Windows offers only worktrees, so a folder without a commit has no mode at all.
+    monkeypatch.setattr("cowork.coding.workspace_mode._IN_PLACE_PLATFORMS", frozenset())
+
+
+def _head_tree_is_empty(folder: Path) -> bool:
+    listed = subprocess.run(
+        ["git", "ls-tree", "HEAD"], cwd=folder, check=True, capture_output=True, text=True,
+    )
+    return listed.stdout == ""
+
+
+def test_initializing_git_in_an_empty_folder_makes_a_starting_commit_a_worktree_can_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _windows_like(monkeypatch)
+    folder = tmp_path / "new project"
+    folder.mkdir()
+    service = service_with(tmp_path, FakeEngine())
+    assert service.workspace_mode_options(None, None, str(folder)).can_initialize_git is True
+
+    options = service.initialize_git(str(folder))
+
+    assert options.supported == [WorkspaceMode.worktree]
+    assert options.can_initialize_git is False
+    assert _head_tree_is_empty(folder)
+    created = service.create_session(SessionCreateRequest(path=str(folder), prompt="Go"), CREDS, "fake", "fake-model")
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+
+def test_a_repository_without_commits_gets_a_starting_commit_only_when_nothing_waits_to_be_committed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _windows_like(monkeypatch)
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    git(clean, "init")
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    git(staged, "init")
+    (staged / "draft.md").write_text("draft\n", encoding="utf-8")
+    git(staged, "add", "draft.md")
+    service = service_with(tmp_path, FakeEngine())
+
+    assert service.workspace_mode_options(None, None, str(clean)).can_initialize_git is True
+    assert service.initialize_git(str(clean)).supported == [WorkspaceMode.worktree]
+    assert _head_tree_is_empty(clean)
+
+    # Which files the first commit holds is the user's call, so nothing is offered and the index stays as it was.
+    assert service.workspace_mode_options(None, None, str(staged)).can_initialize_git is False
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=staged, check=True, capture_output=True, text=True)
+    assert status.stdout == "A  draft.md\n"
+
+
+def test_initializing_git_for_a_project_unblocks_its_first_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _windows_like(monkeypatch)
+    folder = tmp_path / "MindsHub-analytics"
+    folder.mkdir()
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="mindshub analytics",
+        folders=[ProjectFolder(id="analytics", name="MindsHub-analytics", path=str(folder))],
+        default_engine_id="fake",
+        default_model="fake-model",
+    ))
+
+    before = service.workspace_mode_options(project.id, None)
+    assert before.supported == []
+    assert before.can_initialize_git is True
+
+    after = service.initialize_git(None, project.id)
+
+    assert after.supported == [WorkspaceMode.worktree]
+    assert after.can_initialize_git is False
+    created = service.create_session(
+        SessionCreateRequest(project_id=project.id, prompt="Create a README for this project"),
+        CREDS, "fake", "fake-model",
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+
+def test_a_project_is_offered_initialize_git_only_when_it_unblocks_every_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _windows_like(monkeypatch)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "todo.md").write_text("todo\n", encoding="utf-8")
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="Mixed",
+        folders=[
+            ProjectFolder(id="empty", name="Empty", path=str(empty)),
+            ProjectFolder(id="notes", name="Notes", path=str(notes)),
+        ],
+        default_engine_id="fake",
+        default_model="fake-model",
+    ))
+
+    assert service.workspace_mode_options(project.id, None).can_initialize_git is False
+    # The notes folder would still wait for a first commit, so nothing is changed.
+    service.initialize_git(None, project.id)
+    assert not (empty / ".git").exists()
+    assert not (notes / ".git").exists()
 
 
 def test_a_mode_this_computer_cannot_prepare_is_refused_with_a_code() -> None:

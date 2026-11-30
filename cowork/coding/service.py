@@ -365,22 +365,27 @@ class CodingService(
                 options = without_in_place(options, exc)
         if project is not None:
             problem = self.project_workspaces.worktree_problem(project)
-            return without_worktree(options, problem) if problem else options
+            if not problem:
+                return options
+            fixable = not _org_mode() and self.project_workspaces.folders_to_initialize(project) is not None
+            return without_worktree(options, problem, can_initialize_git=fixable)
         if not path:
             return options
         try:
             self.workspaces.check_source(path)
         except WorkspaceError as exc:
-            inspection = self.workspaces.inspect(path)
             options = without_worktree(
-                options,
-                exc,
-                can_initialize_git=inspection.is_directory and not inspection.is_git and not _org_mode(),
+                options, exc, can_initialize_git=not _org_mode() and self.workspaces.can_initialize_git(path),
             )
         return options
 
-    def initialize_git(self, path: str) -> WorkspaceModeOptions:
-        """Make a folder on this computer a Git repository, then say what it allows."""
+    def initialize_git(self, path: str | None, project_id: str | None = None) -> WorkspaceModeOptions:
+        """Make a folder, or a project's folders, ready for a worktree task, then say what they allow."""
+        if project_id:
+            self.project_workspaces.initialize_git(self.projects.get(project_id))
+            return self.workspace_mode_options(project_id, None)
+        if not path:
+            raise ValueError("Choose a folder or a project")
         self.workspaces.initialize_git(path)
         return self.workspace_mode_options(None, None, path)
 

@@ -302,18 +302,66 @@ class WorkspaceManager:
             raise WorkspaceError(NO_COMMITS, reason=WorkspaceReasonCode.no_commits)
 
     def initialize_git(self, raw_path: str) -> None:
-        """Run ``git init`` in a folder that isn't in a Git repository yet.
+        """Make a folder usable for a worktree task, as far as it can be without choosing files.
 
-        Nothing is committed: the user decides what the first commit holds, and
-        a worktree is offered once there is one. Repositories already inside
-        the folder stay separate repositories.
+        A folder outside any repository gets ``git init``; repositories already
+        inside it stay separate. A repository with nothing to commit then gets
+        an empty starting commit, since a worktree needs one and an empty
+        commit decides nothing for the user. Files waiting to be committed are
+        left alone: what the first commit holds is the user's choice.
         """
         path = self._resolve_existing(raw_path)
         if path is None or not path.is_dir():
             raise WorkspaceError("Choose an existing local folder")
-        if self._git_root(path) is not None:
+        root = self._git_root(path)
+        if root is None:
+            self.git.run(path, "init")
+            root = path.resolve()
+        elif self._head_revision(root) is not None or not self._nothing_to_commit(root):
             raise WorkspaceError("This folder is already in a Git repository")
-        self.git.run(path, "init")
+        if self._nothing_to_commit(root):
+            self._make_starting_commit(root)
+
+    def can_initialize_git(self, raw_path: str) -> bool:
+        """Whether ``initialize_git`` would change anything for this folder."""
+        path = self._resolve_existing(raw_path)
+        if path is None or not path.is_dir():
+            return False
+        root = self._git_root(path)
+        return root is None or (self._head_revision(root) is None and self._nothing_to_commit(root))
+
+    def ready_after_initialize_git(self, raw_path: str) -> bool:
+        """Whether ``initialize_git`` would leave this folder ready for a worktree."""
+        path = self._resolve_existing(raw_path)
+        if path is None or not path.is_dir():
+            return False
+        if self._git_root(path) is None:
+            # Any file at all would wait for the user's first commit.
+            return next(path.iterdir(), None) is None
+        return self.can_initialize_git(raw_path)
+
+    def _nothing_to_commit(self, root: Path) -> bool:
+        status = self.git.run(root, "status", "--porcelain", "--untracked-files=all", "-z")
+        return not status.stdout.strip("\0")
+
+    def _make_starting_commit(self, root: Path) -> None:
+        # Plumbing rather than ``git commit``: no hooks run, no signing prompt,
+        # and the index is never read, so nothing of the user's gets staged.
+        empty_tree = self.git.run(root, "hash-object", "-t", "tree", "-w", "--stdin", input_text="").stdout.strip()
+        try:
+            self.check_git_identity(str(root))
+            identity: dict[str, str] = {}
+        except GitIdentityMissingError:
+            # The commit is empty, so naming Cowork as its author misattributes nothing.
+            identity = {
+                "GIT_AUTHOR_NAME": "Cowork", "GIT_AUTHOR_EMAIL": "cowork@localhost",
+                "GIT_COMMITTER_NAME": "Cowork", "GIT_COMMITTER_EMAIL": "cowork@localhost",
+            }
+        commit = self.git.run(
+            root, "commit-tree", "--no-gpg-sign", empty_tree, "-m", "Initial commit", environment=identity,
+        ).stdout.strip()
+        # HEAD names the unborn branch, so this creates that branch at the commit.
+        self.git.run(root, "update-ref", "HEAD", commit)
 
     def in_place_root(self, raw_path: str) -> Path:
         """Return the folder an in-place task on ``raw_path`` works in.

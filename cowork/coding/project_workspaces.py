@@ -254,6 +254,31 @@ class ProjectWorkspaceManager:
                 return WorkspaceError.in_folder(folder.name, exc)
         return None
 
+    def folders_to_initialize(self, project: CodeProject) -> list[str] | None:
+        """The local folders Initialize Git would make ready for a worktree.
+
+        None when Initialize Git cannot clear every folder's problem, so the
+        action is only offered when it unblocks the whole project.
+        """
+        paths: list[str] = []
+        for resource in project.resources:
+            if not isinstance(resource, LocalFolderResource):
+                continue
+            path = resource_folder(resource).path
+            try:
+                self.workspaces.check_source(path)
+            except WorkspaceError as exc:
+                fixable = exc.reason in {WorkspaceReasonCode.not_a_repository, WorkspaceReasonCode.no_commits}
+                if not fixable or not self.workspaces.ready_after_initialize_git(path):
+                    return None
+                paths.append(path)
+        return paths or None
+
+    def initialize_git(self, project: CodeProject) -> None:
+        """Run Initialize Git on each project folder that needs it."""
+        for path in self.folders_to_initialize(project) or []:
+            self.workspaces.initialize_git(path)
+
     def in_place_roots(self, project: CodeProject) -> list[tuple[ProjectFolder, Path]]:
         """Each project folder and the repository an in-place task would work in.
 
