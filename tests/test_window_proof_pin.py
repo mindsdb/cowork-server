@@ -387,6 +387,17 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/projects/{project_name}/files/{path:path}", ("DELETE",)): CHANGE_A_PROJECTS_FILES,
     ("/api/v1/connectors/custom/{connector_id}", ("PATCH",)): CHANGE_A_CUSTOM_CONNECTOR,
     ("/api/v1/connectors/custom/{connector_id}", ("DELETE",)): CHANGE_A_CUSTOM_CONNECTOR,
+    # A project's repositories and local folders, which Code mode takes as its
+    # project's folders and commands, as /coding/projects asks the proof.
+    ("/api/v1/projects/{project_id}/repositories", ("POST",)): (
+        "add a repository or folder on this computer to a project, with the commands its Code tasks run"
+    ),
+    ("/api/v1/projects/{project_id}/repositories/{resource_id}", ("PATCH",)): (
+        "change a project repository's folder, remote or commands, which its Code tasks take"
+    ),
+    ("/api/v1/projects/{project_id}/repositories/{resource_id}", ("DELETE",)): (
+        "remove a repository or folder from a project"
+    ),
     # Anton: open a folder on this computer to a chat's turns.
     ("/api/v1/conversations/{conversation_id}/folders", ("POST",)): OPEN_A_FOLDER_TO_ANTON,
     ("/api/v1/tasks/{conversation_id}/folders", ("POST",)): OPEN_A_FOLDER_TO_ANTON,

@@ -593,7 +593,7 @@ All endpoints live under `/api/v1/`. Key resource groups:
 | `/health` | Server status: versions, capabilities and configuration state, which the desktop app and the web client poll |
 | `/health/live` | Liveness probe: answers whenever the event loop does, and reads no database, file store or settings |
 | `/health/ready` | Readiness probe: the same, for the kubelet's readiness check |
-| `/projects` | Project CRUD and working-folder management |
+| `/projects` | Project CRUD and working-folder management, and each project's repositories and local folders under `/projects/{project_id}/repositories`, which answer 403 to a body that names the server's machine wherever the caller isn't on it. See [A project's repositories](#a-projects-repositories) |
 | `/conversations` | Conversation threads and message history |
 | `/responses` | Streaming agent responses (SSE) |
 | `/files` | OpenAI-compatible file uploads |
@@ -609,6 +609,22 @@ All endpoints live under `/api/v1/`. Key resource groups:
 | `/hub/workspaces` | Which MindsHub workspace this person is working in |
 | `/hub/usage` | The organization's allowance as a proportion (Free's windows on Free, the plan's on Plus and Pro), subscription plan, balance, auto top up and credit spend, for the desktop's usage warnings. An organization with no free grant reads `freeTokens.limit` 0 and `freeTokens.resetsAt` null, since nothing refills. `plan` is `{tier, status, renewsAt, cancelAtPeriodEnd, windows: [{window, percentUsed, resetsAt}]}` from entitlements/me's `plan` block (ENG-4186), or null when auth sends none or one that does not parse |
 | `/hub/deletion-request` | The caller's request to delete their MindsHub account: `GET` answers the open request or 404, `POST` opens one (202). MindsHub's support deletes the account. 404 outside MindsHub mode |
+
+### A project's repositories
+
+A project holds up to 24 repositories and local folders. Each one is a `RepositoryResource` or `LocalFolderResource` (`cowork/coding/project_models.py`), the shapes Code mode's projects use, stored as a row of `project_repositories`.
+
+- `GET /api/v1/projects/{project_id}/repositories` lists them in order, and `POST` adds one at the end (201).
+- `PATCH .../repositories/{resource_id}` changes only the fields its body sets. A resource's `id` and `kind` never change, and a new `source_url` derives the provider and repository again.
+- `DELETE .../repositories/{resource_id}` removes one (204). Deleting the project deletes all of them.
+
+A resource `id` appears once per project, and so does a location: a repository's `source_url`, else its `local_path`, or a folder's `path`, compared case-insensitively. A 25th resource, or a repeated `id` or location, answers 422 and changes nothing.
+
+A body that names the server's machine answers 403 and changes nothing, wherever the caller isn't on that machine. Such a body carries a local folder, a `local_path`, a command, or a `source_url` that is a local path. A single-user server takes it only over loopback (`require_local`), so a server bound to `0.0.0.0` answers a network peer "local requests only". In MindsHub mode, and on a server that trusts identity headers, it is refused over loopback too. A remote repository with no command is accepted everywhere.
+
+The three writes declare `WindowProof`. In MindsHub mode a write also takes the creator-or-admin check a rename takes. Every route answers 404 for a project outside the caller's organization, or outside the caller's own partition on a server that trusts identity headers, and a shared project's recipients get 404 as on the other project routes.
+
+A project also keeps Code mode's settings in nullable `code_*` columns: connections, environment, skill sources, playbook, default engine, model, reasoning effort, permission mode and workspace mode. NULL reads as `CodeProject`'s default. No route writes them yet, and `/projects` responses leave them out.
 
 ### The desktop launch
 

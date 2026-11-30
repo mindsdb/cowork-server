@@ -1,3 +1,4 @@
+import sqlalchemy as sa
 from sqlmodel import Field, Relationship
 
 from cowork.models.base import BaseSQLModel
@@ -36,6 +37,49 @@ class Project(BaseSQLModel, table=True):
     schedules: list["Schedule"] = Relationship(
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
+    # The repositories and local folders the project holds, read and changed
+    # only through cowork.services.project_repositories. The cascade is what
+    # deletes them with the project on SQLite, for the reason above.
+    repositories: list["ProjectRepository"] = Relationship(
+        sa_relationship_kwargs={
+            "cascade": "all, delete-orphan",
+            "order_by": "ProjectRepository.position",
+        },
+    )
+
+    # Code mode's settings for the project, one column each. NULL means
+    # CodeProject's default; cowork.services.project_repositories reads and
+    # writes them through ProjectCodeSettings. No route writes them yet.
+    code_connections: list[dict] | None = Field(
+        default=None,
+        sa_type=sa.JSON,  # type: ignore
+        description="Code mode's connections, as ProjectConnection",
+    )
+    code_environment: dict | None = Field(
+        default=None,
+        sa_type=sa.JSON,  # type: ignore
+        description="Code mode's environment variables and port names, as ProjectEnvironment",
+    )
+    code_skill_sources: list[dict] | None = Field(
+        default=None,
+        sa_type=sa.JSON,  # type: ignore
+        description="Code mode's skill sources, as ProjectSkillSource",
+    )
+    code_playbook: dict | None = Field(
+        default=None,
+        sa_type=sa.JSON,  # type: ignore
+        description="Code mode's playbook, as PlaybookReference",
+    )
+    code_default_engine_id: str | None = Field(default=None, max_length=255, description="Code mode's default engine")
+    code_default_model: str | None = Field(default=None, max_length=255, description="Code mode's default model")
+    code_default_reasoning_effort: str | None = Field(
+        default=None, max_length=32, description="Code mode's default reasoning effort"
+    )
+    code_permission_mode: str | None = Field(default=None, max_length=32, description="Code mode's permission mode")
+    code_default_workspace_mode: str | None = Field(
+        default=None, max_length=32, description="Code mode's default workspace mode"
+    )
+
     org_id: str | None = Field(default=None, index=True, max_length=36, description="Owning organization; NULL on local/desktop rows")
     created_by: str | None = Field(default=None, max_length=36, description="User who created the row; NULL on local/desktop rows")
 
