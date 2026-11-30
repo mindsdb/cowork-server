@@ -222,14 +222,17 @@ class ScheduleService:
                 next_run_at=schedule.next_run_at, timezone_name=schedule.timezone,
                 changes=kwargs, now=now or datetime.now(timezone.utc),
             )
-        if (
-            state_of(schedule) in (ScheduleState.missed, ScheduleState.done)
-            and _utc(next_run_at) > datetime.now(timezone.utc)
-        ):
-            # A time still to come schedules the one-off again, including when
-            # this edit changes it to a recurring task. Read before the edit
-            # lands: a done one-off made daily would read as paused after it.
-            apply(schedule, ScheduleEvent.retime)
+            # The editor may resend the stored time on an unrelated edit.
+            # Check the old state before a cadence change alters how it reads.
+            if (
+                state_of(schedule) in (ScheduleState.missed, ScheduleState.done)
+                and _utc(next_run_at) > datetime.now(timezone.utc)
+                and (
+                    _utc(next_run_at) != _utc(schedule.next_run_at)
+                    or kwargs.get("cadence", schedule.cadence) != schedule.cadence
+                )
+            ):
+                apply(schedule, ScheduleEvent.retime)
         for field, value in kwargs.items():
             if value is not None and hasattr(schedule, field):
                 setattr(schedule, field, value)

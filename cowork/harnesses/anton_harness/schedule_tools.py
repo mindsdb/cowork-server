@@ -230,8 +230,12 @@ def _if_unchanged(session: ScopedSession, *, schedule_id: UUID, shown: dict, app
     that is gone is left to `apply`, which reports it.
     """
     current = ScheduleService(session).lock_schedule(schedule_id)
-    if current is not None and _summary(current) != shown:
-        raise _ChangedSinceCard(_summary(current))
+    if current is not None:
+        summary = _summary(current)
+        # Actions can expire while the card is open. The service checks
+        # eligibility when it applies the confirmed action.
+        if any(value != shown[key] for key, value in summary.items() if key != "actions"):
+            raise _ChangedSinceCard(summary)
     return apply(session)
 
 
