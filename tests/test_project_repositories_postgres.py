@@ -3,8 +3,9 @@
 The revision's downgrade and upgrade keep every project row, a project delete
 takes its rows with foreign keys on, and two writers to one project count its
 rows one after the other, so the project never passes MAX_PROJECT_RESOURCES.
-SQLite takes one writer at a time and ignores FOR UPDATE, so the SQLite suite
-(tests/test_project_repositories.py) can't show the last one. These run when
+SQLite ignores FOR UPDATE, and run_db gives it one unit slot
+(cowork.db.units._slots), so the SQLite suite (tests/test_project_repositories.py)
+can't show the last one. These run when
 COWORK_TEST_POSTGRES_URI points at a disposable database, as CI's service
 tests do.
 """

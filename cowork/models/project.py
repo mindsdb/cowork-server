@@ -49,25 +49,26 @@ class Project(BaseSQLModel, table=True):
 
     # Code mode's settings for the project, one column each. NULL means
     # CodeProject's default; cowork.services.project_repositories reads and
-    # writes them through ProjectCodeSettings. No route writes them yet.
+    # writes them through ProjectCodeSettings. No route writes them yet. The JSON
+    # ones store None as SQL NULL, as the columns the revision added hold.
     code_connections: list[dict] | None = Field(
         default=None,
-        sa_type=sa.JSON,  # type: ignore
+        sa_type=sa.JSON(none_as_null=True),  # type: ignore
         description="Code mode's connections, as ProjectConnection",
     )
     code_environment: dict | None = Field(
         default=None,
-        sa_type=sa.JSON,  # type: ignore
+        sa_type=sa.JSON(none_as_null=True),  # type: ignore
         description="Code mode's environment variables and port names, as ProjectEnvironment",
     )
     code_skill_sources: list[dict] | None = Field(
         default=None,
-        sa_type=sa.JSON,  # type: ignore
+        sa_type=sa.JSON(none_as_null=True),  # type: ignore
         description="Code mode's skill sources, as ProjectSkillSource",
     )
     code_playbook: dict | None = Field(
         default=None,
-        sa_type=sa.JSON,  # type: ignore
+        sa_type=sa.JSON(none_as_null=True),  # type: ignore
         description="Code mode's playbook, as PlaybookReference",
     )
     code_default_engine_id: str | None = Field(default=None, max_length=255, description="Code mode's default engine")

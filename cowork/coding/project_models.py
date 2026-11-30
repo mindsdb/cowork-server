@@ -260,23 +260,47 @@ class ProjectEnvironment(BaseModel):
         return self
 
 
+def refuse_repeated_settings(
+    connections: list[ProjectConnection], skill_sources: list[ProjectSkillSource]
+) -> None:
+    """CodeProject's rule for its settings lists: a connection and a skill
+    source each appear once. ProjectCodeSettings keeps the same rule."""
+    pairs = [(item.provider, item.name) for item in connections]
+    if len(pairs) != len(set(pairs)):
+        raise ValueError("the same connection cannot be added twice")
+    source_ids = [item.source_id for item in skill_sources]
+    if len(source_ids) != len(set(source_ids)):
+        raise ValueError("the same skill source cannot be added twice")
+
+
 class ProjectCodeSettings(BaseModel):
     """Code mode's settings for a project, apart from its resources.
 
-    The fields, types and defaults are CodeProject's own, so a project's
-    stored settings always build a CodeProject. tests/test_project_repositories.py
-    pins each default against CodeProject's.
+    The fields, types, defaults and rules are CodeProject's own, so a
+    project's stored settings always build a CodeProject. The engine and model
+    ids also stop at the 255 characters their project columns hold.
+    tests/test_project_repositories.py pins each default against CodeProject's.
     """
 
     connections: list[ProjectConnection] = Field(default_factory=list, max_length=24)
     environment: ProjectEnvironment = Field(default_factory=ProjectEnvironment)
     skill_sources: list[ProjectSkillSource] = Field(default_factory=list, max_length=24)
     playbook: PlaybookReference | None = None
-    default_engine_id: str = "codex"
-    default_model: str = "gpt"
+    default_engine_id: str = Field(default="codex", max_length=255)
+    default_model: str = Field(default="gpt", max_length=255)
     default_reasoning_effort: ReasoningEffort | None = None
     permission_mode: PermissionMode = PermissionMode.supervised
     default_workspace_mode: WorkspaceMode | None = None
+
+    @field_validator("default_model")
+    @classmethod
+    def canonicalize_default_model(cls, value: str) -> str:
+        return canonical_model_id(value)
+
+    @model_validator(mode="after")
+    def validate_unique_settings(self) -> ProjectCodeSettings:
+        refuse_repeated_settings(self.connections, self.skill_sources)
+        return self
 
 
 class CodeProject(BaseModel):
@@ -351,12 +375,7 @@ class CodeProject(BaseModel):
         if len(locations) != len(set(locations)):
             raise ValueError("the same folder cannot be added twice")
         self.folders = [resource_folder(resource) for resource in self.resources]
-        connections = [(item.provider, item.name) for item in self.connections]
-        if len(connections) != len(set(connections)):
-            raise ValueError("the same connection cannot be added twice")
-        source_ids = [item.source_id for item in self.skill_sources]
-        if len(source_ids) != len(set(source_ids)):
-            raise ValueError("the same skill source cannot be added twice")
+        refuse_repeated_settings(self.connections, self.skill_sources)
         return self
 
 

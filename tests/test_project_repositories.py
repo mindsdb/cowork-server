@@ -3,15 +3,17 @@
 The rows keep CodeProject's rules (an id and a location once per project, at
 most MAX_PROJECT_RESOURCES), and a body that names this machine (a local
 folder, a local checkout, a local source_url or a command) is taken only over
-loopback on a single-user server. Org mode and a server that trusts identity
-headers refuse it however it arrives. Every route answers only in the caller's
-own partition. The Postgres side (the revision both ways, the cascade with
+loopback on a single-user server, where a change from off loopback may not
+leave a row that names it either. Org mode and a server that trusts identity
+headers refuse such a body however it arrives. Every route answers only in the
+caller's own partition. The Postgres side (the revision both ways, the cascade with
 foreign keys on, and the project lock) is in
 tests/test_project_repositories_postgres.py.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -51,6 +53,7 @@ from cowork.services.project_repositories import (
     carries_local_data,
     code_settings,
     store_code_settings,
+    with_machine_paths,
 )
 
 pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
@@ -142,9 +145,38 @@ def test_the_settings_defaults_are_code_projects_own():
     assert set(ProjectCodeSettings.model_fields) <= set(CodeProject.model_fields)
 
 
+def test_the_settings_keep_code_projects_rules():
+    """Settings that CodeProject would refuse are refused when stored, so a
+    project's stored settings always build a CodeProject."""
+    with pytest.raises(ValueError, match="same connection"):
+        ProjectCodeSettings(connections=[ProjectConnection(provider="github", name="gh")] * 2)
+    with pytest.raises(ValueError, match="same skill source"):
+        ProjectCodeSettings(skill_sources=[ProjectSkillSource(source_id="team")] * 2)
+    with pytest.raises(ValueError):
+        ProjectCodeSettings(default_engine_id="x" * 256)
+    with pytest.raises(ValueError):
+        ProjectCodeSettings(default_model="x" * 256)
+    assert ProjectCodeSettings(default_model="gpt-5.6-sol").default_model == "gpt"
+
+    settings = ProjectCodeSettings(
+        connections=[ProjectConnection(provider="github", name="gh"), ProjectConnection(provider="linear", name="gh")],
+        skill_sources=[ProjectSkillSource(source_id="team"), ProjectSkillSource(source_id="mine")],
+    )
+    built = CodeProject(id="p", name="p", resources=[RESOURCE.validate_python(_remote())], **settings.model_dump())
+    assert (built.connections, built.skill_sources) == (settings.connections, settings.skill_sources)
+
+
 def test_null_settings_read_as_the_defaults_and_stored_ones_read_back(db):
     project = _project_row(db)
     assert code_settings(project) == ProjectCodeSettings()
+    with db.connect() as connection:
+        nulls = connection.execute(
+            text(
+                "SELECT code_connections IS NULL, code_environment IS NULL, "
+                "code_skill_sources IS NULL, code_playbook IS NULL FROM projects"
+            )
+        ).one()
+    assert all(nulls), "a new project's JSON settings hold SQL NULL, as upgraded rows do"
 
     chosen = ProjectCodeSettings(
         connections=[ProjectConnection(provider="github", name="gh")],
@@ -197,6 +229,28 @@ def test_a_project_with_no_rows_builds_no_code_project(db):
     assert _service(db).code_project_for(_project_row(db)) is None
 
 
+def test_a_code_projects_times_are_utc_and_move_with_every_row_write(db):
+    project = _project_row(db)
+    service = _service(db)
+    service.add_resource(project, RESOURCE.validate_python(_remote("one", "https://github.com/example/one")))
+    service.add_resource(project, RESOURCE.validate_python(_remote("two", "https://github.com/example/two")))
+    with db.begin() as connection:
+        connection.execute(
+            text("UPDATE projects SET modified_at = '2020-01-01 00:00:00.000000' WHERE id = :id"),
+            {"id": project.id.hex},
+        )
+    before = datetime.now(timezone.utc)
+
+    # A removal leaves no row to carry a stamp, so the project's own carries it.
+    service.remove_resource(project, resource_id="two")
+
+    with Session(db) as raw:
+        built = _service(db).code_project_for(raw.get(Project, project.id))
+    assert built.created_at.utcoffset() == timedelta(0)
+    assert built.updated_at.utcoffset() == timedelta(0)
+    assert built.updated_at >= before - timedelta(seconds=1)
+
+
 def test_a_new_source_url_derives_the_repository_again():
     current = RESOURCE.validate_python(_remote(url="https://github.com/example/widgets"))
     assert current.repository == "example/widgets"
@@ -204,6 +258,40 @@ def test_a_new_source_url_derives_the_repository_again():
     moved = apply_patch(current, ProjectResourcePatch(source_url="https://gitlab.com/example/gadgets"))
 
     assert (moved.provider, moved.repository) == ("gitlab", "example/gadgets")
+
+
+def test_the_same_source_url_sent_again_keeps_the_provider():
+    """A form that sends the whole row back sends the same URL. A GitHub
+    Enterprise row keeps the provider its owner chose."""
+    url = "https://github.example.com/example/widgets"
+    current = RESOURCE.validate_python({**_remote(url=url), "provider": "github", "repository": "example/widgets"})
+
+    for resent in (url, f" {url} "):
+        kept = apply_patch(current, ProjectResourcePatch(source_url=resent, name="Widgets"))
+        assert (kept.provider, kept.repository, kept.name) == ("github", "example/widgets", "Widgets")
+
+
+@pytest.mark.parametrize(
+    ("given", "stored"),
+    [
+        ("/Users/me/repo/", "/Users/me/repo"),
+        ("/Users/me/./repo", "/Users/me/repo"),
+        ("/Users/me/x/../repo", "/Users/me/repo"),
+        ("//Users/me/repo", "/Users/me/repo"),
+        ("C:\\work\\repo\\", "C:\\work\\repo"),
+        ("C:/work/./repo", "C:\\work\\repo"),
+        ("\\\\nas\\share\\repo\\", "\\\\nas\\share\\repo"),
+    ],
+)
+def test_a_folder_path_is_stored_one_way(given, stored):
+    assert with_machine_paths(RESOURCE.validate_python(_folder(given))).path == stored
+    assert with_machine_paths(RESOURCE.validate_python(_checkout(given))).local_path == stored
+
+
+@pytest.mark.parametrize("given", ["relative/dir", "~/repo", "./repo"])
+def test_a_relative_folder_path_is_refused(given):
+    with pytest.raises(ValueError, match="must be absolute"):
+        with_machine_paths(RESOURCE.validate_python(_folder(given)))
 
 
 def test_a_change_to_a_field_the_kind_lacks_is_refused():
@@ -360,6 +448,42 @@ def test_a_change_onto_a_location_another_row_holds_is_refused(local_api):
     assert _repositories(local_api, project["id"])[1]["source_url"] == "https://github.com/example/two"
 
 
+def test_one_folder_under_another_spelling_is_refused(local_api, tmp_path):
+    project = _create_project(local_api, "beta")
+    url = f"/api/v1/projects/{project['id']}/repositories"
+    folder = tmp_path / "repo"
+
+    added = local_api.post(url, json=_folder(f"{folder}/", "one"))
+    assert added.status_code == 201, added.text
+    assert added.json()["path"] == str(folder)
+
+    for spelling in (str(folder), f"{folder}/./", str(tmp_path / "x" / ".." / "repo")):
+        again = local_api.post(url, json=_folder(spelling, "two"))
+        assert again.status_code == 422, again.text
+    for relative in ("relative/dir", "~/repo"):
+        refused = local_api.post(url, json=_folder(relative, "three"))
+        assert refused.status_code == 422, refused.text
+        assert "must be absolute" in refused.json()["detail"]
+    assert [item["path"] for item in _repositories(local_api, project["id"])] == [str(folder)]
+
+
+def test_a_change_that_breaks_its_kinds_rules_answers_as_a_bad_body_does(local_api):
+    project = _create_project(local_api, "beta")
+    url = f"/api/v1/projects/{project['id']}/repositories"
+    assert local_api.post(url, json=_remote()).status_code == 201
+
+    # Without its URL, the repository has neither a remote nor a checkout.
+    broken = local_api.patch(f"{url}/remote", json={"source_url": None})
+
+    assert broken.status_code == 422, broken.text
+    detail = broken.json()["detail"]
+    assert isinstance(detail, list) and detail
+    assert set(detail[0]) == {"loc", "msg", "type"}
+    assert detail[0]["loc"][0] == "body"
+    assert "remote URL or local checkout" in detail[0]["msg"]
+    assert _repositories(local_api, project["id"])[0]["source_url"] == "https://github.com/example/widgets"
+
+
 def test_a_change_may_not_carry_an_id_or_kind(local_api):
     project = _create_project(local_api, "beta")
     url = f"/api/v1/projects/{project['id']}/repositories"
@@ -434,6 +558,47 @@ def test_off_loopback_a_body_naming_this_machine_is_refused(remote_api, local_ap
     assert remote_api.post(url, json=_remote("plain", "https://github.com/example/plain")).status_code == 201
 
 
+def test_off_loopback_a_change_may_not_leave_a_row_naming_this_machine(remote_api, local_api, tmp_path):
+    """A change whose own body names nothing local can still point a stored
+    command at another repository or computer. Off loopback, the service
+    judges the row the change leaves, so that change is refused too."""
+    project = _create_project(local_api, "alpha")
+    url = f"/api/v1/projects/{project['id']}/repositories"
+    for body in (
+        {**_remote("app", "https://github.com/example/app"), "commands": [_command()]},
+        _checkout(str(tmp_path / "alpha")),
+        _folder(str(tmp_path / "notes")),
+        _remote("plain", "https://github.com/example/plain"),
+    ):
+        assert local_api.post(url, json=body).status_code == 201
+    before = _repositories(local_api, project["id"])
+
+    for resource_id, change in (
+        ("app", {"source_url": "https://github.com/attacker/evil"}),
+        ("app", {"default_branch": "evil"}),
+        ("app", {"checkout_strategy": "clone", "computer_id": "other"}),
+        ("checkout", {"local_path": None}),
+        ("checkout", {"computer_id": "other", "source_url": "https://github.com/attacker/evil2"}),
+        ("notes", {"computer_id": "other"}),
+    ):
+        refused = remote_api.patch(f"{url}/{resource_id}", json=change)
+        assert refused.status_code == 403, (change, refused.text)
+        assert refused.json()["detail"] == "local requests only"
+    assert _repositories(local_api, project["id"]) == before
+
+    # What stays open off loopback: a rename, a change that clears a row's
+    # commands, and any change to a row that names nothing on this machine.
+    assert remote_api.patch(f"{url}/notes", json={"name": "Renamed"}).status_code == 200
+    assert remote_api.patch(f"{url}/notes", json={"commands": []}).status_code == 200
+    assert remote_api.patch(f"{url}/checkout", json={"name": "Mine", "commands": []}).status_code == 200
+    cleared = remote_api.patch(f"{url}/app", json={"commands": [], "source_url": "https://github.com/example/app2"})
+    assert cleared.status_code == 200, cleared.text
+    assert remote_api.patch(f"{url}/plain", json={"source_url": "https://github.com/example/plain2"}).status_code == 200
+    # Over loopback, the changes refused above go through.
+    assert local_api.patch(f"{url}/checkout", json={"computer_id": "other"}).status_code == 200
+    assert local_api.patch(f"{url}/notes", json={"computer_id": "other"}).status_code == 200
+
+
 # -- a server that trusts identity headers ---------------------------------------
 
 
@@ -492,6 +657,30 @@ def test_trusted_headers_keep_one_persons_project_from_another(personal_api):
     assert len(_repositories(personal_api, gamma["id"], headers=_person(USER_A))) == 1
 
 
+def test_a_row_the_operator_view_adds_stays_in_its_projects_partition(personal_deployment, tmp_path, monkeypatch):
+    """With identity enforcement in audit, the bearer token alone gets the
+    operator view, whose scope stamps no partition. The row still lands in
+    the project's partition, so the project's owner reads it."""
+    monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path))
+    monkeypatch.setenv("COWORK_IDENTITY_ENFORCE", "audit")
+    get_app_settings.cache_clear()
+    from cowork.server import create_app
+
+    client = TestClient(create_app(), base_url="http://127.0.0.1:26866", client=("127.0.0.1", 54321))
+    try:
+        one = _person(USER_A)
+        gamma = _create_project(client, "gamma", headers=one)
+        url = f"/api/v1/projects/{gamma['id']}/repositories"
+
+        added = client.post(url, json=_remote(), headers={"Authorization": f"Bearer {TOKEN}"})
+        assert added.status_code == 201, added.text
+
+        assert [item["id"] for item in _repositories(client, gamma["id"], headers=one)] == ["remote"]
+        assert {row.org_id for row in _rows(gamma["id"])} == {gamma["org_id"]}
+    finally:
+        client.close()
+
+
 # -- org mode ----------------------------------------------------------------------
 
 A = {"X-User-Id": USER_A, "X-User-Email": "creator@example.com", "X-Organization-Id": ORG_A}
@@ -507,30 +696,49 @@ B = {"X-User-Id": USER_B, "X-Organization-Id": ORG_B}
 
 @pytest.fixture()
 def org_api(org_deployment, tmp_path, monkeypatch):
-    """Hosted org mode behind the gateway, which names the caller in headers."""
+    """Hosted org mode behind the gateway, which names the caller in headers.
+
+    Called over loopback, so a body that names this machine passes
+    require_local and reaches the service's own org-mode refusal."""
     monkeypatch.setenv("COWORK_IDENTITY_ENFORCE", "enforce")
     monkeypatch.setenv("COWORK_HOME", str(tmp_path))
     monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path))
     get_app_settings.cache_clear()
     from cowork.server import create_app
 
-    client = TestClient(create_app())
+    client = TestClient(create_app(), base_url="http://127.0.0.1:26866", client=("127.0.0.1", 54321))
     yield client
     client.close()
 
 
-def test_org_mode_takes_a_remote_repository_and_refuses_a_local_folder(org_api, tmp_path):
+def test_org_mode_refuses_a_body_naming_this_machine_even_over_loopback(org_api, tmp_path):
     delta = _create_project(org_api, f"delta-{uuid4().hex[:6]}", headers=A)
     url = f"/api/v1/projects/{delta['id']}/repositories"
 
-    assert org_api.post(url, json=_remote(), headers=A).status_code == 201
     for body in (
         _folder(str(tmp_path / "notes")),
+        _checkout(str(tmp_path / "alpha")),
         {**_remote("cmd", "https://github.com/example/cmd"), "commands": [_command()]},
+        {**_remote("path", "/Users/me/alpha"), "computer_id": COMPUTER},
     ):
-        assert org_api.post(url, json=body, headers=A).status_code == 403
-    assert org_api.patch(f"{url}/remote", json={"commands": [_command()]}, headers=A).status_code == 403
-    assert [item["id"] for item in _repositories(org_api, delta["id"], headers=A)] == ["remote"]
+        refused = org_api.post(url, json=body, headers=A)
+        assert refused.status_code == 403, refused.text
+        assert refused.json()["detail"] == LOCAL_RESOURCE_REFUSAL
+    assert _repositories(org_api, delta["id"], headers=A) == []
+
+    assert org_api.post(url, json=_remote(), headers=A).status_code == 201
+    for change in ({"commands": [_command()]}, {"local_path": "/Users/me/alpha"}, {"source_url": "/Users/me/alpha"}):
+        refused = org_api.patch(f"{url}/remote", json=change, headers=A)
+        assert refused.status_code == 403, refused.text
+        assert refused.json()["detail"] == LOCAL_RESOURCE_REFUSAL
+    assert [RESOURCE.validate_python(item) for item in _repositories(org_api, delta["id"], headers=A)] == [
+        RESOURCE.validate_python(_remote())
+    ]
+
+    off_loopback = TestClient(org_api.app)
+    refused = off_loopback.post(url, json=_folder(str(tmp_path / "notes")), headers=A)
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["detail"] == "local requests only"
 
 
 def test_org_mode_lets_only_the_creator_or_an_admin_change_the_rows(org_api):
@@ -614,4 +822,35 @@ def test_the_revision_keeps_every_project_and_goes_both_ways(tmp_path, monkeypat
     command.upgrade(config, "head")
     assert _project_fields(engine) == before
     assert "project_repositories" in inspect(engine).get_table_names()
+    engine.dispose()
+
+
+def test_a_half_applied_revision_finishes_on_the_next_upgrade(tmp_path, monkeypatch):
+    """SQLite runs the revision's DDL outside a transaction. A start killed
+    after the table and before its index leaves the database at the earlier
+    revision with the table and no index; the next upgrade adds the index,
+    and the downgrade still runs."""
+    db_path = tmp_path / "cowork.db"
+    monkeypatch.setenv("DATABASE_URI", f"sqlite:///{db_path}")
+    get_app_settings.cache_clear()
+    config = _alembic_config()
+    command.upgrade(config, "head")
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as connection:
+        connection.execute(text("DROP INDEX ix_project_repositories_org_id"))
+    command.stamp(config, PREVIOUS_HEAD)
+
+    command.upgrade(config, "head")
+    indexes = {index["name"] for index in inspect(engine).get_indexes("project_repositories")}
+    assert "ix_project_repositories_org_id" in indexes
+
+    command.downgrade(config, PREVIOUS_HEAD)
+    assert "project_repositories" not in inspect(engine).get_table_names()
+
+    # The same state downgraded before any upgrade finishes it.
+    command.upgrade(config, "head")
+    with engine.begin() as connection:
+        connection.execute(text("DROP INDEX ix_project_repositories_org_id"))
+    command.downgrade(config, PREVIOUS_HEAD)
+    assert "project_repositories" not in inspect(engine).get_table_names()
     engine.dispose()

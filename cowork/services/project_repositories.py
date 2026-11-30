@@ -10,17 +10,22 @@ with at least one row always builds a valid CodeProject
 A row that names this machine, a local folder, a local checkout, a local
 ``source_url`` or a command, is refused wherever a scope can be one of many
 people (``tenant_scope_required``). The routes also accept such a body only
-over loopback (``require_local``, in cowork.api.v1.endpoints.project_repositories).
+over loopback (``require_local``, in cowork.api.v1.endpoints.project_repositories),
+and a change from elsewhere may not leave such a row behind
+(``refuse_local_data_off_this_machine``).
 """
 
 from __future__ import annotations
 
 import hashlib
+import ntpath
+import posixpath
+from datetime import datetime, timezone
 
 import sqlalchemy as sa
 from pydantic import TypeAdapter
 
-from cowork.coding.git_transport import is_local_git_source
+from cowork.coding.git_transport import is_absolute_machine_path, is_local_git_source
 from cowork.coding.project_models import (
     CODE_PROJECT_NAME_MAX_LEN,
     MAX_PROJECT_RESOURCES,
@@ -31,6 +36,8 @@ from cowork.coding.project_models import (
     RepositoryResource,
     resource_location,
 )
+from cowork.coding.contracts import utc_now
+from cowork.common.datetime_utils import ensure_utc
 from cowork.db.scoped import ScopedSession, tenant_scope_required
 from cowork.models.project import Project
 from cowork.models.project_repository import ProjectRepository
@@ -51,6 +58,10 @@ class ProjectResourceConflictError(ValueError):
 
 class ProjectResourceNotFoundError(LookupError):
     """The project holds no resource with that id."""
+
+
+class ProjectResourceLocalOnlyError(PermissionError):
+    """A change from off this machine would leave a row that names it."""
 
 
 def carries_local_data(body: RepositoryResource | LocalFolderResource | ProjectResourcePatch) -> bool:
@@ -80,6 +91,52 @@ def refuse_local_data_on_shared_deployments(
         raise ProjectPathNotAllowedError(LOCAL_RESOURCE_REFUSAL)
 
 
+def refuse_local_data_off_this_machine(
+    patch: ProjectResourcePatch, updated: ProjectResource, *, from_this_machine: bool
+) -> None:
+    """Refuse a change from off this machine that leaves a row naming it.
+
+    The route's guard (``require_local_for_local_change``) judges the change's
+    own body. A body that names nothing local can still point a row's command
+    at another repository, branch or computer, so this judges the row the
+    change leaves: off this machine, a row that holds a local folder, a local
+    checkout, a local ``source_url`` or a command can only be renamed or have
+    its commands cleared, which points nothing anywhere new.
+    """
+    if from_this_machine:
+        return
+    if patch.model_fields_set <= {"name", "commands"} and not patch.commands:
+        return
+    if carries_local_data(updated):
+        raise ProjectResourceLocalOnlyError
+
+
+def _machine_path(path: str) -> str:
+    """``path`` written one way, so two spellings of a folder share a location:
+    a trailing separator goes, ``.`` and ``..`` collapse, and so do repeated
+    leading slashes. A POSIX path, a Windows drive path and a Windows network
+    share (``\\\\server\\share``) are taken. A relative path or ``~`` is not,
+    since the row may name another computer, where this server can't resolve
+    it."""
+    if path.startswith("\\\\"):
+        return ntpath.normpath(path)
+    if not is_absolute_machine_path(path):
+        raise ValueError("A folder's path must be absolute on its computer")
+    if path.startswith("/"):
+        return posixpath.normpath("/" + path.lstrip("/"))
+    return ntpath.normpath(path)
+
+
+def with_machine_paths(resource: ProjectResource) -> ProjectResource:
+    """``resource`` with its folder's ``path`` or its checkout's ``local_path``
+    written as ``_machine_path`` writes it."""
+    if isinstance(resource, LocalFolderResource):
+        return resource.model_copy(update={"path": _machine_path(resource.path)})
+    if resource.local_path:
+        return resource.model_copy(update={"local_path": _machine_path(resource.local_path)})
+    return resource
+
+
 def location_key(resource: ProjectResource) -> str:
     return hashlib.sha256(resource_location(resource).encode("utf-8")).hexdigest()
 
@@ -89,14 +146,16 @@ def apply_patch(current: ProjectResource, patch: ProjectResourcePatch) -> Projec
 
     A field the resource's kind doesn't have is refused. A new ``source_url``
     drops the provider and repository taken from the old one, unless the
-    patch sets them, so RepositoryResource derives them from the new URL.
+    patch sets them, so RepositoryResource derives them from the new URL. The
+    same URL sent again keeps them.
     """
     changes = patch.model_dump(exclude_unset=True)
     foreign = sorted(set(changes) - set(type(current).model_fields))
     if foreign:
         raise ValueError(f"a {current.kind} has no {', '.join(foreign)}")
     merged = current.model_dump(mode="python")
-    if "source_url" in changes:
+    # RepositoryResource stores the URL stripped, so compare it stripped.
+    if "source_url" in changes and (changes["source_url"] or "").strip() != (merged.get("source_url") or ""):
         for derived in ("provider", "repository"):
             if derived not in changes:
                 merged.pop(derived, None)
@@ -114,6 +173,13 @@ def code_settings(project: Project) -> ProjectCodeSettings:
     )
 
 
+def _utc(stamp: datetime | None) -> datetime | None:
+    """``stamp`` in UTC. SQLite reads it back with no zone, and a Postgres
+    session whose TimeZone isn't UTC reads it back in that zone."""
+    stamp = ensure_utc(stamp)
+    return stamp.astimezone(timezone.utc) if stamp is not None else None
+
+
 def store_code_settings(project: Project, settings: ProjectCodeSettings) -> None:
     """Write ``settings`` onto the project's columns. The caller commits."""
     for name, value in settings.model_dump(mode="json").items():
@@ -129,7 +195,8 @@ class ProjectRepositoryService:
 
     def add_resource(self, project: Project, resource: ProjectResource) -> ProjectResource:
         refuse_local_data_on_shared_deployments(resource)
-        rows = self._locked_rows(project)
+        resource = with_machine_paths(resource)
+        locked, rows = self._lock(project)
         if len(rows) >= MAX_PROJECT_RESOURCES:
             raise ProjectResourceConflictError(
                 f"A project holds at most {MAX_PROJECT_RESOURCES} repositories and folders"
@@ -143,39 +210,53 @@ class ProjectRepositoryService:
                 position=max((row.position for row in rows), default=-1) + 1,
                 resource=resource.model_dump(mode="json"),
                 location_key=location_key(resource),
+                # The project's own partition, also where the scope stamps
+                # none (the operator view on a server that trusts identity
+                # headers), so the project's owner reads the row.
+                org_id=project.org_id,
             )
         )
-        self._commit()
+        self._commit(locked)
         return resource
 
     def update_resource(
-        self, project: Project, *, resource_id: str, patch: ProjectResourcePatch
+        self,
+        project: Project,
+        *,
+        resource_id: str,
+        patch: ProjectResourcePatch,
+        from_this_machine: bool,
     ) -> ProjectResource:
         refuse_local_data_on_shared_deployments(patch)
-        rows = self._locked_rows(project)
+        locked, rows = self._lock(project)
         row = self._row(rows, resource_id)
         updated = apply_patch(_RESOURCE.validate_python(row.resource), patch)
+        refuse_local_data_off_this_machine(patch, updated, from_this_machine=from_this_machine)
+        updated = with_machine_paths(updated)
         self._refuse_duplicates(updated, [other for other in rows if other is not row])
         row.resource = updated.model_dump(mode="json")
         row.location_key = location_key(updated)
         self.session.add(row)
-        self._commit()
+        self._commit(locked)
         return updated
 
     def remove_resource(self, project: Project, *, resource_id: str) -> None:
-        row = self._row(self._locked_rows(project), resource_id)
-        self.session.delete(row)
-        self._commit()
+        locked, rows = self._lock(project)
+        self.session.delete(self._row(rows, resource_id))
+        self._commit(locked)
 
     def code_project_for(self, project: Project) -> CodeProject | None:
         """The project as a CodeProject, or None while it holds no resource,
         since a CodeProject holds at least one."""
-        resources = self.list_resources(project)
-        if not resources:
+        rows = self._rows(project)
+        if not rows:
             return None
+        resources = [_RESOURCE.validate_python(row.resource) for row in rows]
+        # Every row write stamps the project's modified_at (_commit), so it is
+        # when the Code project last changed.
         times = {
             name: value
-            for name, value in (("created_at", project.created_at), ("updated_at", project.modified_at))
+            for name, value in (("created_at", _utc(project.created_at)), ("updated_at", _utc(project.modified_at)))
             if value is not None
         }
         return CodeProject(
@@ -194,13 +275,14 @@ class ProjectRepositoryService:
         )
         return list(self.session.exec(statement).all())
 
-    def _locked_rows(self, project: Project) -> list[ProjectRepository]:
-        """The project's rows, read after a lock on the project's own row.
+    def _lock(self, project: Project) -> tuple[Project, list[ProjectRepository]]:
+        """The project's own row, locked, and its rows, read after the lock.
 
         Every write takes it first, so two writers to one project on Postgres
         count and check the rows one after the other, and a project never ends
-        up past MAX_PROJECT_RESOURCES. SQLite takes one writer at a time anyway,
-        and SQLAlchemy renders no FOR UPDATE there.
+        up past MAX_PROJECT_RESOURCES. SQLAlchemy renders no FOR UPDATE on
+        SQLite. There the limit holds because run_db gives SQLite one unit slot
+        (cowork.db.units._slots), so only one of these writes runs at a time.
         """
         locked = self.session.exec(
             self.session.select(Project).where(Project.id == project.id).with_for_update()
@@ -208,7 +290,7 @@ class ProjectRepositoryService:
         if locked is None:
             # Deleted since the caller read it.
             raise ProjectResourceNotFoundError("Project not found")
-        return self._rows(project)
+        return locked, self._rows(project)
 
     @staticmethod
     def _row(rows: list[ProjectRepository], resource_id: str) -> ProjectRepository:
@@ -225,7 +307,10 @@ class ProjectRepositoryService:
         if any(row.location_key == key for row in others):
             raise ProjectResourceConflictError("The same folder cannot be added twice")
 
-    def _commit(self) -> None:
+    def _commit(self, locked: Project) -> None:
+        """Commit a change to the project's rows, stamping the project's own
+        modified_at as a rename does, so a removal moves it too."""
+        locked.modified_at = utc_now()
         try:
             self.session.commit()
         except sa.exc.IntegrityError as exc:

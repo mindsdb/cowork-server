@@ -10,8 +10,10 @@ from typing import TypeVar
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
 
-from cowork.api.v1.endpoints.guards import require_local
+from cowork.api.v1.endpoints.guards import LOCAL_REQUESTS_ONLY, require_local
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.coding.project_models import LocalFolderResource, ProjectResource, RepositoryResource
 from cowork.db.scoped import ScopedSession, TenantScopeDep
@@ -21,6 +23,7 @@ from cowork.principal import Principal, get_principal
 from cowork.schemas.project_repositories import ProjectResourcePatch
 from cowork.services.project_repositories import (
     ProjectRepositoryService,
+    ProjectResourceLocalOnlyError,
     ProjectResourceNotFoundError,
     carries_local_data,
 )
@@ -66,6 +69,23 @@ async def require_local_for_local_change(
         require_local(request)
 
 
+async def caller_on_this_machine(request: Request) -> bool:
+    """Whether ``require_local`` takes the request, without refusing it.
+
+    A change's own body can name nothing local and still leave a row that
+    does, such as a new remote under a stored command. The service refuses
+    that change from off this machine
+    (``refuse_local_data_off_this_machine``), so the route passes it this.
+    """
+    try:
+        require_local(request)
+    except HTTPException as exc:
+        if exc.status_code != status.HTTP_403_FORBIDDEN:
+            raise
+        return False
+    return True
+
+
 def _project(session: ScopedSession, project_id: UUID) -> Project:
     try:
         return ProjectService(session).get_project(project_id)
@@ -75,16 +95,26 @@ def _project(session: ScopedSession, project_id: UUID) -> Project:
 
 def _answered(fn: Callable[[], T]) -> T:
     """Run a repositories change and answer its refusals: 404 for a missing
-    resource, 403 for a local body on a shared deployment, 422 for a broken
-    rule (too many rows, a repeated id or location, an invalid merge)."""
+    resource, 403 for a local body on a shared deployment or a change from off
+    this machine that leaves a local row, and 422 for a broken rule (too many
+    rows, a repeated id or location, a relative folder path, an invalid merge)."""
     try:
         return fn()
     except ProjectResourceNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ProjectPathNotAllowedError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ProjectResourceLocalOnlyError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=LOCAL_REQUESTS_ONLY) from exc
+    except ValidationError as exc:
+        # A merged resource that breaks its kind's rules answers as a body
+        # that breaks them does: FastAPI's 422, shaped by cowork.server, with
+        # each location under "body".
+        raise RequestValidationError(
+            [{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]
+        ) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
 
 def _change(
@@ -173,6 +203,7 @@ async def update_project_repository(
     body: ProjectResourcePatch,
     scope: TenantScopeDep,
     principal: Principal | None = Depends(get_principal),
+    from_this_machine: bool = Depends(caller_on_this_machine),
 ):
     return await run_db(
         partial(
@@ -180,7 +211,7 @@ async def update_project_repository(
             project_id=project_id,
             principal=principal,
             apply=lambda service, project: service.update_resource(
-                project, resource_id=resource_id, patch=body
+                project, resource_id=resource_id, patch=body, from_this_machine=from_this_machine
             ),
         ),
         scope=scope,

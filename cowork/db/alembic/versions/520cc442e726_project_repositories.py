@@ -38,6 +38,10 @@ def _has_table(table_name: str) -> bool:
     return table_name in sa.inspect(op.get_bind()).get_table_names()
 
 
+def _has_index(table_name: str, index_name: str) -> bool:
+    return index_name in {index["name"] for index in sa.inspect(op.get_bind()).get_indexes(table_name)}
+
+
 def _project_columns() -> set[str]:
     return {column["name"] for column in sa.inspect(op.get_bind()).get_columns("projects")}
 
@@ -67,6 +71,10 @@ def upgrade() -> None:
             sa.UniqueConstraint("project_id", "resource_id", name="uq_project_repositories_resource_id"),
             sa.UniqueConstraint("project_id", "location_key", name="uq_project_repositories_location"),
         )
+    # Guarded apart from the table: SQLite runs this DDL outside a transaction,
+    # so a start killed between the two statements leaves the table without
+    # its index, and the next start adds it.
+    if not _has_index("project_repositories", "ix_project_repositories_org_id"):
         op.create_index("ix_project_repositories_org_id", "project_repositories", ["org_id"])
 
     # Plain add_column and drop_column, never batch_alter_table: batch mode
@@ -84,5 +92,6 @@ def downgrade() -> None:
         if name in existing:
             op.drop_column("projects", name)
     if _has_table("project_repositories"):
-        op.drop_index("ix_project_repositories_org_id", table_name="project_repositories")
+        if _has_index("project_repositories", "ix_project_repositories_org_id"):
+            op.drop_index("ix_project_repositories_org_id", table_name="project_repositories")
         op.drop_table("project_repositories")
