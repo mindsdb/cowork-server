@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import Field, computed_field, field_validator, model_validator
 
+from cowork.schedule_lifecycle import ScheduleState, allowed_actions
 from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.connectors import DisabledConnection
 
@@ -144,33 +145,6 @@ class AttemptOutcome(str, Enum):
     uncertain = "uncertain"
 
 
-class ScheduleState(str, Enum):
-    """What a schedule will do next, for display."""
-
-    active = "active"
-    # The user paused it: nothing starts on its own until it is resumed.
-    paused = "paused"
-    # Repeated failures paused it.
-    auto_paused = "auto_paused"
-    # A one-off whose time passed while the app could not run it, by too much
-    # to run on its own. Run now still runs it.
-    missed = "missed"
-    # A one-off that has run.
-    done = "done"
-
-
-def schedule_state(schedule) -> ScheduleState:
-    if schedule.auto_paused_at is not None:
-        return ScheduleState.auto_paused
-    if schedule.paused_at is not None:
-        return ScheduleState.paused
-    if schedule.missed_at is not None:
-        return ScheduleState.missed
-    if not schedule.enabled:
-        return ScheduleState.done if schedule.cadence == Cadence.once else ScheduleState.paused
-    return ScheduleState.active
-
-
 def _utc_next_run(value: datetime | None) -> datetime | None:
     # SQLite stores a datetime's clock time without its offset and reads it
     # back as UTC, so 09:00-07:00 would come back as 09:00 UTC. A naive time
@@ -230,7 +204,8 @@ class ScheduleResponse(CamelResponse):
     recurrence: RecurrenceResponse | None = None
     timezone: str
     next_run_at: datetime
-    enabled: bool
+    state: ScheduleState
+    state_changed_at: datetime | None = None
     project_id: UUID
     model: str
     disabled_connections: list[DisabledConnection] | None = None
@@ -239,9 +214,6 @@ class ScheduleResponse(CamelResponse):
     last_error: str | None
     missed_runs: int
     consecutive_failures: int = 0
-    auto_paused_at: datetime | None = None
-    paused_at: datetime | None = None
-    missed_at: datetime | None = None
     # Not a Schedule column — endpoints fill it from ScheduleRunService so the
     # UI can show an in-flight run (manual or cron).
     running: bool = False
@@ -254,8 +226,33 @@ class ScheduleResponse(CamelResponse):
 
     @computed_field
     @property
-    def state(self) -> ScheduleState:
-        return schedule_state(self)
+    def actions(self) -> list[Literal["pause", "resume"]]:
+        """Which of pause and resume the task allows now."""
+        return allowed_actions(self)
+
+    # Older clients read the state from these. Kept for one release.
+    def _since(self, state: ScheduleState) -> datetime | None:
+        return self.state_changed_at if self.state == state else None
+
+    @computed_field
+    @property
+    def enabled(self) -> bool:
+        return self.state == ScheduleState.active
+
+    @computed_field
+    @property
+    def paused_at(self) -> datetime | None:
+        return self._since(ScheduleState.paused)
+
+    @computed_field
+    @property
+    def auto_paused_at(self) -> datetime | None:
+        return self._since(ScheduleState.auto_paused)
+
+    @computed_field
+    @property
+    def missed_at(self) -> datetime | None:
+        return self._since(ScheduleState.missed)
 
 
 class RunTrigger(str, Enum):

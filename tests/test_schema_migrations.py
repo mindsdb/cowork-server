@@ -342,6 +342,9 @@ def test_schema_migrations_upgrade_pre_alembic_database(tmp_path, monkeypatch):
         _ops = Operations(MigrationContext.configure(connection))
         with _ops.batch_alter_table("settings") as _batch:
             _batch.drop_constraint("ck_settings_scope_shape", type_="check")
+        # It predates the schedule state column (e924bb0faa51) too, so it still
+        # has the `enabled` flag the earlier schedule migrations read.
+        connection.execute(text("ALTER TABLE schedules ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT 1"))
         for table, column in (
             ("projects", "org_id"), ("projects", "created_by"),
             ("conversations", "org_id"), ("conversations", "created_by"),

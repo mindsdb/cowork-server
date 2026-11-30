@@ -39,7 +39,9 @@ from cowork.schemas.schedules import (
     ScheduleUpdateRequest,
 )
 from cowork.schedule_timing import WEEKDAY_NAMES
-from cowork.services.schedules import _INFERRED_DAY, InvalidSchedule, ScheduleService, edited_timing, settled_timing
+from cowork.services.schedules import (
+    _INFERRED_DAY, InvalidSchedule, ScheduleConflict, ScheduleService, edited_timing, settled_timing,
+)
 
 logger = get_logger(__name__)
 
@@ -164,6 +166,7 @@ def _summary(schedule) -> dict:
         "disabled_connections": [entry.model_dump() for entry in schedule.disabled_connections or []],
         "state": schedule.state.value,
         "paused": schedule.state in {ScheduleState.paused, ScheduleState.auto_paused},
+        "actions": schedule.actions,
     }
 
 
@@ -619,14 +622,14 @@ async def _manage_task(session: Any, tc_input: dict, *, project_id: UUID | None)
             elif action == "pause":
                 if before["paused"]:
                     return _result("This task is already paused.", before)
+                if "pause" not in before["actions"]:
+                    return _result("This task has no upcoming run to pause.", before)
                 apply = partial(_pause_unit, schedule_id=schedule_id)
             elif action == "resume":
                 if not before["paused"]:
                     return _result("This task isn't paused.", before)
-                if before["cadence"] == Cadence.once.value and (
-                    datetime.fromisoformat(before["next_run_at"]) <= datetime.now(timezone.utc)
-                ):
-                    # The scheduler disables an overdue one-off again without running it.
+                if "resume" not in before["actions"]:
+                    # A one-off whose time has passed can't be resumed.
                     return _result(
                         "This one-off task's run time has passed. Update `next_run_at` to a future "
                         "time first, then resume it.", before,
@@ -654,9 +657,10 @@ async def _manage_task(session: Any, tc_input: dict, *, project_id: UUID | None)
             "Tell the user what it is now, and ask again if they still want the change.",
             changed.current,
         )
-    except ValueError as exc:
-        # The task was deleted, or its project went away, while the card waited.
-        return _result(f"Nothing was changed: {exc}.")
+    except (ValueError, ScheduleConflict) as exc:
+        # The task was deleted, its project went away, or its state stopped
+        # allowing the change, while the card waited.
+        return _result(f"Nothing was changed: {exc}")
     if action == "delete":
         if not outcome:
             return _result("Nothing was deleted: the task was already gone.")

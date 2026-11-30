@@ -176,7 +176,7 @@ async def test_a_turn_that_stops_at_a_limit_is_not_a_success(schedule_id, turns,
     # The slot is used up, and the run counts toward the failure streak: a
     # task that stops at its limit every time would keep spending otherwise.
     assert ensure_utc(schedule.next_run_at) > SLOT
-    assert (schedule.consecutive_failures, schedule.auto_paused_at) == (1, None)
+    assert (schedule.consecutive_failures, schedule.state) == (1, "active")
 
 
 async def test_a_task_that_keeps_stopping_at_a_limit_pauses_itself(schedule_id, turns):
@@ -194,7 +194,7 @@ async def test_a_task_that_keeps_stopping_at_a_limit_pauses_itself(schedule_id, 
 
     schedule = _schedule(schedule_id)
     assert schedule.consecutive_failures == 3
-    assert schedule.auto_paused_at is not None
+    assert schedule.state == "auto_paused"
 
 
 async def test_a_turn_that_handed_its_browser_over_is_not_a_success(schedule_id, turns):

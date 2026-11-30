@@ -247,7 +247,7 @@ async def test_an_uncertain_turn_neither_extends_nor_ends_a_failure_streak(sched
 
     schedule = _schedule(schedule_id)
     assert schedule.consecutive_failures == MAX_FAILED_SLOTS - 1
-    assert schedule.auto_paused_at is None
+    assert schedule.state == "active"
 
 
 async def test_an_uncertain_manual_run_does_not_suppress_the_next_slot(schedule_id, turns):

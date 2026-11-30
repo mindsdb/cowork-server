@@ -649,7 +649,7 @@ def test_delete_conversation_releases_its_schedule_and_binding(session):
         assert (kept_run.status, kept_run.duration_ms) == (run_status, run_duration)
         # So does the schedule, still on its cadence.
         kept_schedule = session.get(Schedule, schedule.id)
-        assert kept_schedule is not None and kept_schedule.enabled is True
+        assert kept_schedule is not None and kept_schedule.state == "active"
         assert kept_schedule.last_result_conversation_id is None
         # So does the binding, so the external chat stays bound to its project.
         kept_binding = session.get(ChannelBinding, binding.id)
