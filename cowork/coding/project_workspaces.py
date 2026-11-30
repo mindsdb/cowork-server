@@ -6,7 +6,7 @@ import shutil
 import socket
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -191,11 +191,13 @@ class ProjectWorkspaceManager:
         ports: PortAllocator | None = None,
         commands: ProjectCommandRunner | None = None,
         repository_credentials: Callable[[CodeProject, RepositoryResource], GitPushCredentials] | None = None,
+        computer_id: str | None = None,
     ) -> None:
         self.workspaces = workspaces
         self.ports = ports or PortAllocator()
         self.commands = commands or ProjectCommandRunner()
         self.repository_credentials = repository_credentials
+        self.computer_id = computer_id
         self._lock = threading.RLock()
 
     def prepare(
@@ -238,16 +240,25 @@ class ProjectWorkspaceManager:
                 self.ports.release(session_id)
                 raise
 
+    def _local_worktree_folders(self, project: CodeProject) -> Iterator[ProjectFolder]:
+        for resource in project.resources:
+            if isinstance(resource, LocalFolderResource):
+                yield resource_folder(resource)
+            elif (
+                not _org_mode() and resource.local_path and resource.computer_id in {None, self.computer_id}
+                and (Path(resource.local_path).expanduser() / ".git").exists()
+            ):
+                # Only an actual checkout on this computer is eligible for setup.
+                # A missing or replaced checkout follows the normal reconnect/clone path.
+                yield resource_folder(resource)
+
     def worktree_problem(self, project: CodeProject) -> WorkspaceError | None:
         """Why a worktree task cannot use this project's folders, if it cannot.
 
         A worktree needs each local folder to be a Git repository with a
         commit; a repository without a checkout here is cloned instead.
         """
-        for resource in project.resources:
-            if not isinstance(resource, LocalFolderResource):
-                continue
-            folder = resource_folder(resource)
+        for folder in self._local_worktree_folders(project):
             try:
                 self.workspaces.check_source(folder.path)
             except WorkspaceError as exc:
@@ -261,10 +272,8 @@ class ProjectWorkspaceManager:
         action is only offered when it unblocks the whole project.
         """
         paths: list[str] = []
-        for resource in project.resources:
-            if not isinstance(resource, LocalFolderResource):
-                continue
-            path = resource_folder(resource).path
+        for folder in self._local_worktree_folders(project):
+            path = folder.path
             try:
                 self.workspaces.check_source(path)
             except WorkspaceError as exc:

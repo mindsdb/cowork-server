@@ -304,11 +304,9 @@ class WorkspaceManager:
     def initialize_git(self, raw_path: str) -> None:
         """Make a folder usable for a worktree task, as far as it can be without choosing files.
 
-        A folder outside any repository gets ``git init``; repositories already
-        inside it stay separate. A repository with nothing to commit then gets
-        an empty starting commit, since a worktree needs one and an empty
-        commit decides nothing for the user. Files waiting to be committed are
-        left alone: what the first commit holds is the user's choice.
+        A new empty folder or an existing unborn repository gets an empty
+        starting commit. Staged and untracked files stay in the source folder.
+        A populated folder outside Git gets only git init on the first request.
         """
         path = self._resolve_existing(raw_path)
         if path is None or not path.is_dir():
@@ -317,10 +315,11 @@ class WorkspaceManager:
         if root is None:
             self.git.run(path, "init")
             root = path.resolve()
-        elif self._head_revision(root) is not None or not self._nothing_to_commit(root):
+            if not self._nothing_to_commit(root):
+                return
+        elif self._head_revision(root) is not None:
             raise WorkspaceError("This folder is already in a Git repository")
-        if self._nothing_to_commit(root):
-            self._make_starting_commit(root)
+        self._make_starting_commit(root)
 
     def can_initialize_git(self, raw_path: str) -> bool:
         """Whether ``initialize_git`` would change anything for this folder."""
@@ -328,7 +327,7 @@ class WorkspaceManager:
         if path is None or not path.is_dir():
             return False
         root = self._git_root(path)
-        return root is None or (self._head_revision(root) is None and self._nothing_to_commit(root))
+        return root is None or self._head_revision(root) is None
 
     def ready_after_initialize_git(self, raw_path: str) -> bool:
         """Whether ``initialize_git`` would leave this folder ready for a worktree."""
@@ -361,7 +360,12 @@ class WorkspaceManager:
             root, "commit-tree", "--no-gpg-sign", empty_tree, "-m", "Initial commit", environment=identity,
         ).stdout.strip()
         # HEAD names the unborn branch, so this creates that branch at the commit.
-        self.git.run(root, "update-ref", "HEAD", commit)
+        try:
+            self.git.run(root, "update-ref", "HEAD", commit, "")
+        except WorkspaceError:
+            # Another writer may already have supplied the first usable commit.
+            if self._head_revision(root) is None:
+                raise
 
     def in_place_root(self, raw_path: str) -> Path:
         """Return the folder an in-place task on ``raw_path`` works in.

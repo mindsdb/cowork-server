@@ -199,7 +199,7 @@ def test_the_modes_offered_for_a_folder_are_the_modes_creation_accepts(
         assert options.can_initialize_git is True
     elif kind == "empty repository":
         assert "first commit" in (options.worktree_unavailable_reason or "")
-        assert options.can_initialize_git is False
+        assert options.can_initialize_git is True
         assert options.worktree_unavailable_code == WorkspaceReasonCode.no_commits
     if kind == "repository":
         assert options.worktree_unavailable_code is None
@@ -237,11 +237,9 @@ def test_initializing_git_offers_a_worktree_after_a_first_commit(
 
     assert (folder / ".git").is_dir()
     # Nothing is committed for the user, and the inner repository stays its own.
-    assert options.can_initialize_git is False
+    assert options.can_initialize_git is True
     assert "first commit" in (options.worktree_unavailable_reason or "")
     assert (inner / ".git").is_dir()
-    with pytest.raises(WorkspaceError, match="already in a Git repository"):
-        service.initialize_git(str(folder))
     with pytest.raises(WorkspaceError, match="already in a Git repository"):
         service.initialize_git(str(inner))
 
@@ -280,7 +278,7 @@ def test_initializing_git_in_an_empty_folder_makes_a_starting_commit_a_worktree_
     wait_for_status(service, created.id, SessionStatus.completed)
 
 
-def test_a_repository_without_commits_gets_a_starting_commit_only_when_nothing_waits_to_be_committed(
+def test_a_repository_without_commits_gets_an_empty_commit_and_preserves_the_index(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _windows_like(monkeypatch)
@@ -298,10 +296,32 @@ def test_a_repository_without_commits_gets_a_starting_commit_only_when_nothing_w
     assert service.initialize_git(str(clean)).supported == [WorkspaceMode.worktree]
     assert _head_tree_is_empty(clean)
 
-    # Which files the first commit holds is the user's call, so nothing is offered and the index stays as it was.
-    assert service.workspace_mode_options(None, None, str(staged)).can_initialize_git is False
+    project = service.projects.create(ProjectCreateRequest(
+        name="Staged", folders=[ProjectFolder(id="draft", name="Draft", path=str(staged))],
+    ))
+    assert service.workspace_mode_options(project.id, None).can_initialize_git is True
+    assert service.initialize_git(None, project.id).supported == [WorkspaceMode.worktree]
+    assert _head_tree_is_empty(staged)
     status = subprocess.run(["git", "status", "--porcelain"], cwd=staged, check=True, capture_output=True, text=True)
     assert status.stdout == "A  draft.md\n"
+
+
+def test_initialize_git_preserves_a_concurrent_first_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = tmp_path / "project"
+    folder.mkdir()
+    service = service_with(tmp_path, FakeEngine())
+    run = service.workspaces.git.run
+
+    def concurrent_commit(cwd, *args, **kwargs):
+        if args[:2] == ("update-ref", "HEAD"):
+            (folder / "user.txt").write_text("user work", encoding="utf-8")
+            git(folder, "add", "user.txt")
+            git(folder, "-c", "user.name=User", "-c", "user.email=user@example.org", "commit", "-m", "User commit")
+        return run(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(service.workspaces.git, "run", concurrent_commit)
+    assert WorkspaceMode.worktree in service.initialize_git(str(folder)).supported
+    assert run(folder, "show", "HEAD:user.txt").stdout == "user work"
 
 
 def test_initializing_git_for_a_project_unblocks_its_first_task(
