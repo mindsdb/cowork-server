@@ -317,6 +317,30 @@ def launch_environment_restored(monkeypatch):
 
 
 @pytest.fixture
+def uvicorn_stubbed(monkeypatch):
+    """For a test that runs cowork.cli.main in this process: the uvicorn
+    Config it builds leaves this process's logging alone, and Server.run
+    serves nothing and reports the server started. Returns each Config
+    cli.main built, in order."""
+    import uvicorn
+
+    configs: list[uvicorn.Config] = []
+    real_config = uvicorn.Config
+
+    def build(app, **kwargs):
+        config = real_config(app, **{**kwargs, "log_config": None})
+        configs.append(config)
+        return config
+
+    def run(self, sockets=None):
+        self.started = True
+
+    monkeypatch.setattr(uvicorn, "Config", build)
+    monkeypatch.setattr(uvicorn.Server, "run", run)
+    return configs
+
+
+@pytest.fixture
 def nothing_held(monkeypatch):
     """Neither a launch hand-off nor an app secret, as in a server started
     from a terminal. monkeypatch puts back what the worker held before."""

@@ -57,7 +57,7 @@ _PASSTHROUGH_ENV = (
 
 def _spawn_like_desktop(
     tmp_path, port: int, owner: str | None, port_var: str, proof_key: str | None = None,
-    handoff_line: str | None = None,
+    handoff_line: str | None = None, hold_stdin: bool = False,
 ) -> tuple[subprocess.Popen, "os.PathLike[str]"]:
     # Mirror the env block the desktop app builds before spawning the
     # sidecar. DATABASE_URI is pinned to a fresh SQLite file so the spawned
@@ -87,14 +87,21 @@ def _spawn_like_desktop(
         proc = subprocess.Popen(
             [sys.executable, "-c", "from cowork.cli import main; main()"],
             env=env,
-            stdin=subprocess.PIPE if handoff_line is not None else None,
+            # Without a hand-off, stdin is the null device, as for a server
+            # started by a supervisor.
+            stdin=subprocess.PIPE if handoff_line is not None else subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
         )
     if handoff_line is not None:
-        # One line, then EOF, as the desktop app writes it.
         proc.stdin.write(handoff_line.encode())
-        proc.stdin.close()
+        if hold_stdin:
+            # The line, then stdin stays open until the caller closes it, as
+            # a desktop that sends "stdin_held_open": true does.
+            proc.stdin.flush()
+        else:
+            # One line, then EOF, as a desktop without that key writes it.
+            proc.stdin.close()
     return proc, log_path
 
 
@@ -114,6 +121,27 @@ def _read_log(log_path) -> str:
         return log_path.read_text(errors="replace")[-4000:]
     except OSError:
         return "<no server output captured>"
+
+
+def _keeps_answering(proc: subprocess.Popen, port: int, log_path, *, seconds: float) -> None:
+    """The server stays up and answers /health for ``seconds``."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        assert proc.poll() is None, f"server exited (code {proc.returncode}):\n{_read_log(log_path)}"
+        assert httpx.get(f"http://127.0.0.1:{port}/api/v1/health/", timeout=2.0).status_code == 200
+        time.sleep(0.5)
+
+
+def _logged_events(log_path) -> list[str]:
+    events = []
+    for line in log_path.read_text(errors="replace").splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and "event" in record:
+            events.append(record["event"])
+    return events
 
 
 def _wait_for_health(proc: subprocess.Popen, port: int, log_path, deadline_s: float = 90.0) -> dict:
@@ -219,5 +247,61 @@ def test_desktop_spawn_with_the_launch_hand_off(tmp_path):
         text = (home / ".env").read_text(encoding="utf-8")
         assert "COWORK_AUTH_TOKEN" not in text
         assert token not in text
+        # This desktop closed stdin after the line and sent no
+        # "stdin_held_open", so nothing reads the closed pipe as its exit.
+        _keeps_answering(proc, port, log_path, seconds=2)
+    finally:
+        _stop(proc)
+
+
+def test_the_server_exits_within_5_s_of_the_desktop_closing_stdin(tmp_path):
+    """With "stdin_held_open": true the desktop holds stdin open for the
+    server's life, so its end means the desktop quit or crashed without
+    stopping the server. The server then stops within 5 s, even while an
+    event stream is open."""
+    port = _free_port()
+    token = "cd" * 32
+    line = json.dumps(
+        {"app_secret": "ab" * 32, "auth_token": token, "window_proof": "ef" * 32, "stdin_held_open": True}
+    ) + "\n"
+    proc, log_path = _spawn_like_desktop(
+        tmp_path, port, "owner-token", "COWORK_SERVER_PORT", handoff_line=line, hold_stdin=True,
+    )
+    try:
+        _wait_for_health(proc, port, log_path)
+        # Held open while the pipe closes, as the window's event streams are.
+        with httpx.stream(
+            "GET",
+            f"http://127.0.0.1:{port}/api/v1/docs/events",
+            params={"conversation_id": str(uuid.uuid4())},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=httpx.Timeout(5.0, read=None),
+        ) as stream:
+            assert stream.status_code == 200
+            proc.stdin.close()
+            closed_at = time.monotonic()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pytest.fail(f"server still running 15 s after stdin closed:\n{_read_log(log_path)}")
+            took = time.monotonic() - closed_at
+        assert took < 5, f"server took {took:.1f} s to exit after stdin closed:\n{_read_log(log_path)}"
+        # Its own shutdown finished before the forced exit's deadline.
+        assert proc.returncode == 0, _read_log(log_path)
+        assert "desktop_stdin_closed" in _logged_events(log_path)
+        assert "desktop_stdin_closed_forced_exit" not in _logged_events(log_path)
+    finally:
+        _stop(proc)
+
+
+def test_a_server_started_without_the_flag_ignores_stdin(tmp_path):
+    """No COWORK_APP_SECRET_STDIN, as from a terminal or a supervisor, and
+    stdin at the null device: its immediate end stops nothing."""
+    port = _free_port()
+    proc, log_path = _spawn_like_desktop(tmp_path, port, None, "COWORK_SERVER_PORT")
+    try:
+        _wait_for_health(proc, port, log_path)
+        _keeps_answering(proc, port, log_path, seconds=3)
+        assert "desktop_stdin_closed" not in _logged_events(log_path)
     finally:
         _stop(proc)

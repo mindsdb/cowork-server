@@ -652,7 +652,7 @@ class TestStartup:
         the real startup order (flag, .env, settings, stdin) is what runs."""
         script = (
             "import sys, uvicorn, os\n"
-            "uvicorn.run = lambda *a, **k: None\n"
+            "uvicorn.Server.run = lambda self, *a, **k: setattr(self, 'started', True)\n"
             "from cowork import cli, app_secret\n"
             "cli.main()\n"
             "print(repr(app_secret.get_app_secret()))\n"
