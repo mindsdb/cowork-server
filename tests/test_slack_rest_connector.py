@@ -85,7 +85,8 @@ class TestSpec:
     def test_usage_notes_cover_the_limits_and_asking_before_posting(self):
         notes = ConnectorSpecRegistry().usage_notes_for(["slack"])["slack"]
         for text in ("DS_SLACK_<CONNECTION>__ACCESS_TOKEN", "search.messages", "one request a minute",
-                     "Retry-After", "url_private_download", "wait for their OK", "users.info"):
+                     "Retry-After", "url_private_download", "wait for their OK", "users.info",
+                     "say who wrote it"):
             assert text in notes
 
 
