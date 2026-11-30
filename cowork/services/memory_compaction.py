@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import stat
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -58,7 +59,9 @@ _COUNT_TTL_SECONDS = 90 * 24 * 3600
 # The whole compaction (key mint and model calls) must end before the turn
 # key it runs on expires, with the margin scratchpad-controller leaves a turn.
 _TURN_KEY_MARGIN_SECONDS = 120
-# The lock outlives the deadline, so it never frees mid-run.
+# The lock outlives the deadline, so it never frees during planning. Apply
+# itself has no deadline; a stuck file lock can still outrun this margin,
+# costing a duplicate model call, never a bad write.
 _LOCK_MARGIN_SECONDS = 300
 
 # anton's names for the two files it compacts, lessons first as on the desktop.
@@ -282,7 +285,16 @@ def _read_sources(
     for slot, kind in _FILE_KINDS:
         if slot not in slots:
             continue
-        source = read_compaction_input(root / SLOT_REGISTRY[slot].filename, kind)
+        path = root / SLOT_REGISTRY[slot].filename
+        try:
+            is_regular = stat.S_ISREG(path.lstat().st_mode)
+        except OSError:
+            continue
+        # anton's read is plain path.read_text, which follows a link; a slot
+        # name squatted by one must never be read, let alone sent to a model.
+        if not is_regular:
+            continue
+        source = read_compaction_input(path, kind)
         if len(source.entries) >= COMPACTION_MIN_ENTRIES:
             sources.append((slot, source))
     return sources

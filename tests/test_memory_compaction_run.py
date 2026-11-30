@@ -306,6 +306,21 @@ async def test_a_stored_count_from_an_earlier_attempt_is_respected(world):
     assert world.mints == []
 
 
+def test_a_slot_name_squatted_by_a_link_is_never_read(tmp_path):
+    """A link at rules.md/lessons.md, planted by agent-run code, must not have
+    its target read and sent to the model."""
+    root = tmp_path / "memory"
+    root.mkdir()
+    victim = tmp_path / "another-orgs-tier"
+    victim.mkdir()
+    (victim / "rules.md").write_text("# Rules\n" + "\n".join(f"- secret {i}" for i in range(25)) + "\n")
+    (root / "rules.md").symlink_to(victim / "rules.md")
+
+    sources = memory_compaction._read_sources(root, [MemorySlot.RULES, MemorySlot.LESSONS])
+
+    assert sources == []
+
+
 async def test_files_too_short_to_compact_mint_nothing(world):
     _lessons(world.root, 5)
 

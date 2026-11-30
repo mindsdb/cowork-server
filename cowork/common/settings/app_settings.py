@@ -934,9 +934,9 @@ class TurnQueueSettings(Settings):
         description=(
             "Compact a person's or a project's memory on the server after a remote turn "
             "saved to it, once it holds more than 20 rules and lessons and grew by 10 since "
-            "the last attempt (cowork.services.memory_compaction). One coding-model call on "
-            "a turn key minted for that person. Off by default while it rolls out: a "
-            "compaction deletes entries for good."
+            "the last attempt (cowork.services.memory_compaction). One coding-model call per "
+            "file (rules, lessons), on a turn key minted for that person. Off by default "
+            "while it rolls out: a compaction deletes entries for good."
         ),
     )  # COWORK_TURN_MEMORY_COMPACTION_ENABLED
     jev_route_model: str = Field(
