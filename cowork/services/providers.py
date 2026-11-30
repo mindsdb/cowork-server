@@ -372,7 +372,7 @@ _IMAGE_KIND = "image"
 # The listing's ``disabled_reason`` for a model an admin's model rule restricts
 # for the caller. Unlike the billing reasons, it is true for the caller alone
 # (see ``persist_org_model_availability``).
-_MODEL_RESTRICTED_REASON = "model_restricted"
+MODEL_RESTRICTED_REASON = "model_restricted"
 
 
 class _ListingCacheKey(NamedTuple):
@@ -554,7 +554,8 @@ async def fetch_minds_models(
     """Fetch supported models from MindsHub's OpenAI-compatible `/v1/models`.
 
     Returns a :class:`MindsModelListing`. ``ids`` is the model-id list (or None
-    on any failure so the caller falls back to the static list), ``efforts`` maps
+    on any failure, where ``recommended_models`` lists the stored availability
+    maps instead), ``efforts`` maps
     a model id to ``{"efforts": [...], "default": "..."}`` for every model that
     advertises ``reasoning_efforts``, ``enabled`` maps a model id to its
     ``enabled`` flag, ``labels`` maps a model id to MindsHub's human-readable
@@ -585,6 +586,8 @@ async def fetch_minds_models(
     Never raises and never runs longer than ``_MINDS_MODELS_TIMEOUT_S`` — a
     slow/degraded gateway (hang, redirect loop, trickled body) returns an empty
     listing that is negatively cached, so callers on the boot path can't hang.
+    Each fetch that fails logs one ``model_listing_fetch_failed`` line, at
+    WARNING for MindsHub; a read of the cached failure logs nothing.
     """
     if not minds_url or not api_key:
         return _empty_listing()
@@ -643,16 +646,41 @@ async def fetch_minds_models(
         # extension fields `reasoning_efforts` (list), `default_reasoning_effort`
         # (str), `enabled` (bool), and `label` / `provider` / `family` (str) —
         # OpenAI clients ignore unknown keys; we surface them for the picker.
-        if r.status_code >= 400:
-            logger.debug("minds /models fetch returned HTTP %s", r.status_code)
-            return None
         data = r.json()
         rows = data.get("data") if isinstance(data, dict) else data
         return rows if isinstance(rows, list) else None
 
+    def _failed(
+        *, reason: str, status_code: int | None = None, error_type: str | None = None
+    ) -> MindsModelListing:
+        """Log a fetch that answered no listing, then cache it as a failure.
+
+        Only a fetch that went out reaches here; a cached failure returns above
+        without one. WARNING for MindsHub, whose failure empties the picker of a
+        signed-in user. DEBUG for a custom endpoint, where a server that lists
+        no models is expected and the picker takes a typed model id instead.
+        The host alone: ``minds_url`` can carry credentials, and the token is
+        never logged.
+        """
+        logger.log(
+            logging.WARNING if mindshub else logging.DEBUG,
+            "Model listing fetch failed",
+            extra={
+                "event": "model_listing_fetch_failed",
+                "operation": "fetch_minds_models",
+                "reason": reason,
+                "status_code": status_code,
+                "error_type": error_type,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                "host": urlparse(base).hostname,
+            },
+        )
+        return _remember(_empty_listing())
+
     # MindsHub lists image models only when asked for with `?kind=image`, so a
     # chat picker that predates `kind` never offers one. One listing: either half failing fails it.
     fetches = [_fetch()] + ([_fetch(f"?kind={_IMAGE_KIND}")] if mindshub else [])
+    started = time.monotonic()
     try:
         # Hard TOTAL budget: httpx.Timeout is per-operation, so it alone does
         # not bound a redirect chain or a trickled response. asyncio.wait_for
@@ -663,12 +691,16 @@ async def fetch_minds_models(
         for response in responses:
             if isinstance(response, BaseException):
                 raise response
-        parsed = [_rows(r) for r in responses]
+        # An error status is checked before any body is read, so its log names
+        # the status rather than the parse error a non-JSON error page raises.
+        rejected = next((r.status_code for r in responses if r.status_code >= 400), None)
+        parsed = [] if rejected is not None else [_rows(r) for r in responses]
     except Exception as exc:
-        logger.debug("minds /models fetch failed: %s", exc)
-        return _remember(_empty_listing())
+        return _failed(reason="request_error", error_type=type(exc).__name__)
+    if rejected is not None:
+        return _failed(reason="http_error", status_code=rejected)
     if any(part is None for part in parsed):
-        return _remember(_empty_listing())
+        return _failed(reason="unexpected_body")
     rows = parsed[0]
     if mindshub:
         # Only the image rows: a gateway that ignores `kind` answers with its whole listing.
@@ -1146,7 +1178,7 @@ def persist_org_model_availability(
     from cowork.services.settings import SettingService
 
     restricted = sorted(
-        mid for mid, reason in listing.disabled_reasons.items() if reason == _MODEL_RESTRICTED_REASON
+        mid for mid, reason in listing.disabled_reasons.items() if reason == MODEL_RESTRICTED_REASON
     )
     changed = persist_enabled_model_map(
         session, scope, prior.minds_model_enabled, listing.enabled, listing.ids,

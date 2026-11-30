@@ -46,6 +46,7 @@ from cowork.schemas.settings import (
     SettingUpsertRequest,
 )
 from cowork.services.providers import (
+    MODEL_RESTRICTED_REASON,
     MODEL_VALUE_SETTINGS,
     MindsModelListing,
     check_config_status,
@@ -821,10 +822,15 @@ async def recommended_models(
     picker's (`imageModels`, `imageModelDefault`).
 
     Returns the static `RECOMMENDED_MODELS`/`RECOMMENDED_PAIR` maps, with
-    the `minds-cloud` bucket overlaid by MindsHub's live `/v1/models` list
-    when a Minds key + URL are configured. Falls back to the static list
-    (the `latest:*` aliases) when the key is absent or the endpoint can't
-    be reached.
+    the `minds-cloud` bucket and `imageModels` overlaid by MindsHub's live
+    `/v1/models` listing: in org mode the caller's own catalog, on the desktop
+    when a Minds key + URL are stored. When that listing fails (it lists no
+    chat model), both lists come from the availability maps the last good
+    listing stored (`minds_model_enabled`, `minds_image_model_enabled`), in
+    the order stored, and `modelEnabled` carries those maps, so every model
+    they lock stays locked. Nothing is written on that path. With no stored
+    map, or no listing to ask, `minds-cloud` keeps the static list, which is
+    empty.
 
     `refresh=true` bypasses the listing caches so a top-up shows at once;
     `refresh_scope=minds` limits that to MindsHub, any other value means all."""
@@ -994,6 +1000,29 @@ async def recommended_models(
         minds_ids.update(live or ())
         minds_ids.update(listing.image_models)
         image_models = list(listing.image_models)
+        if not live:
+            # The listing failed: it timed out, answered an error, or listed no
+            # chat model, which fetch_minds_models caches as a failure. Show the
+            # maps the last good listing stored instead, so a signed-in user
+            # keeps a picker. They are this member's view: a stored `False`
+            # (wallet lock, or this member's restriction laid over the org map)
+            # stays `False` here. Read only: the writes above took the failed
+            # listing, never these stored maps, and nothing here writes.
+            stored_chat = s._minds_enabled_map()
+            if stored_chat:
+                recommended["minds-cloud"] = list(stored_chat)
+                model_enabled.update(stored_chat)
+                minds_ids.update(stored_chat)
+            if not image_models:
+                stored_images = s._minds_image_enabled_map()
+                image_models = list(stored_images)
+                model_enabled.update(stored_images)
+                minds_ids.update(stored_images)
+            # This member's restrictions are stored on their own, so the picker
+            # can still say "Restricted" rather than offer credits, which cannot
+            # lift an admin's rule.
+            restricted = {mid for mid in s._minds_restricted_ids() if model_enabled.get(mid) is False}
+            model_disabled_reasons.update(dict.fromkeys(restricted, MODEL_RESTRICTED_REASON))
 
     # Overlay a configured custom OpenAI-compatible endpoint the same way as
     # minds-cloud. The provider card's own baseUrl is authoritative — the
@@ -1061,11 +1090,13 @@ async def recommended_models(
         # a model it doesn't serve is a wrong one, not a better one.
         #
         # Not covered here, because it can't be: when the MindsHub fetch fails,
-        # recommendedModels["minds-cloud"] comes back [], which the app's
-        # overlayLists skips so the picker keeps the minds ids it already holds,
-        # while these maps come back describing the custom endpoint's ids only and
-        # the app's overlayMap swaps its held map out wholesale. Those held minds
-        # ids lose their grouping metadata until a fetch succeeds again.
+        # recommendedModels["minds-cloud"] comes back with the stored ids, or []
+        # with none stored, which the app's overlayLists skips so the picker keeps
+        # the minds ids it already holds. The stored ids are reserved above, but
+        # nothing stores their grouping metadata, so these maps come back
+        # describing the custom endpoint's ids only and the app's overlayMap swaps
+        # its held map out wholesale. The minds ids lose their grouping metadata
+        # until a fetch succeeds again.
         reserved_ids = minds_ids | model_providers.keys() | model_families.keys()
         _fill_missing(model_providers, oc_listing.providers, skip=reserved_ids)
         _fill_missing(model_families, oc_listing.families, skip=reserved_ids)
