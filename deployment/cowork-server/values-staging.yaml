@@ -82,6 +82,11 @@ deployment:
     - name: COWORK_ORGANIZATION_SWITCH_ENABLED
       value: "true"
 
+    # Lets an artifact's owner publish it as a public website from the Share
+    # panel. mindshub_services needs ArtifactWebsites=on too; see README.md.
+    - name: COWORK_ARTIFACT_WEBSITES
+      value: "on"
+
     # SLACK_CONNECTOR_ENABLED (Slack's In-Browser Connect through its MCP
     # server) stays unset everywhere while our Slack app is distributed
     # outside the Marketplace: Slack's MCP refuses such an app, so In-Browser
