@@ -1147,9 +1147,10 @@ class UserSettings(Settings):
     # (org, user) scope in org mode. Auth resolves the org, workspace and team
     # model rules for each caller, so one member's restricted models are not
     # another's, and the org-wide `minds_model_enabled` above leaves them out.
-    # Only the org-mode listing writes it (`persist_org_model_availability`); a
-    # desktop install has one member and keeps its restrictions in
-    # `minds_model_enabled`.
+    # A listing writes it in both modes (`persist_member_restrictions`). A
+    # desktop install has one member and also keeps its restrictions as `False`
+    # in `minds_model_enabled`; it stores the list so a failed listing can still
+    # say a model is restricted.
     minds_model_restricted: Annotated[str, PINNED] = Field(
         default="[]",
         title="MindsHub Models Restricted For You",
@@ -1283,10 +1284,10 @@ class UserSettings(Settings):
     def _minds_restricted_ids(self) -> frozenset[str]:
         """The model ids this member's model rules restrict, or an empty set.
 
-        Sourced from ``minds_model_restricted``, which only the org-mode listing
-        writes. A value that is not a JSON list of non-empty strings reads as
-        empty: an unreadable restriction list must not lock models it never
-        named.
+        Sourced from ``minds_model_restricted``, which a listing writes
+        (``persist_member_restrictions``). A value that is not a JSON list of
+        non-empty strings reads as empty: an unreadable restriction list must
+        not lock models it never named.
         """
         try:
             raw = json.loads(self.minds_model_restricted or "[]")

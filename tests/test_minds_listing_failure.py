@@ -5,7 +5,9 @@ any failure: a timeout, an error status, or a body it cannot read. Before this,
 ``recommended_models`` then answered ``minds-cloud: []``, so a signed-in member
 was told to connect a provider. It now lists the availability maps the last
 good listing stored, in their order and with their locks, and writes nothing.
-Each failed fetch also logs one WARNING that the JSON console prints.
+Its ``mindsCatalog`` key says which list it served, so the app can keep
+retrying a stored one. Each failed fetch also logs one WARNING that the JSON
+console prints, and a stored URL it cannot parse never turns that into a 500.
 
 These drive the real endpoint, the real ``fetch_minds_models`` behind a fake
 transport, and the real settings service on a private in-memory database.
@@ -17,6 +19,7 @@ import json
 import logging
 from urllib.parse import urlparse
 
+import httpx
 import pytest
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
@@ -38,6 +41,10 @@ MEMBER = TenantScope(org_mode=True, org_id="org-listing-failure", user_id="u-mem
 STORED_CHAT = {"sonnet": True, "opus": False, AIR: True}
 STORED_IMAGES = {SUNBURST: False, FLARE: True}
 STORED_ROLES = {"planning": "sonnet", "coding": AIR, "router": AIR}
+# A custom openai-compatible endpoint the fake answers on its own.
+CUSTOM_BASE = "https://byo-llm.example/v1"
+# A stored URL with a stray `[`: urlparse's `.hostname` raises ValueError on it.
+BRACKET_TYPO = "https://[llm.example/v1"
 _BAD_JSON = object()
 
 
@@ -52,11 +59,14 @@ class _Resp:
         return self._body
 
 
-def _gateway(*, monkeypatch, status_code=200, chat=(), images=(), body=None, hang=False) -> list[str]:
+def _gateway(
+    *, monkeypatch, status_code=200, chat=(), images=(), body=None, hang=False, error=None, custom=()
+) -> list[str]:
     """Answer every listing fetch from a fake MindsHub; returns the URLs it was asked.
 
     ``hang`` holds each request past a 0.05 s total budget. ``body`` replaces
-    the ``{"data": [...]}`` answer.
+    the ``{"data": [...]}`` answer. ``error`` is raised for every request, as
+    httpx raises a transport error. ``CUSTOM_BASE`` answers ``custom`` with a 200.
     """
     asked: list[str] = []
 
@@ -72,6 +82,10 @@ def _gateway(*, monkeypatch, status_code=200, chat=(), images=(), body=None, han
 
         async def get(self, url, headers=None):
             asked.append(url)
+            if error is not None:
+                raise error
+            if url.startswith(f"{CUSTOM_BASE}/"):
+                return _Resp(status_code=200, body={"data": list(custom)})
             if hang:
                 await asyncio.sleep(5)
             rows = images if "?kind=image" in url else chat
@@ -138,8 +152,36 @@ def _open_member_picker() -> dict:
     return asyncio.run(ep.recommended_models(FakeRequest({"Authorization": "Bearer jwt-member"}), MEMBER))
 
 
+def _open_desktop_picker() -> dict:
+    return asyncio.run(ep.recommended_models(FakeRequest(), LOCAL_SCOPE))
+
+
+def _store_desktop_key(*, session, minds_url: str = "https://api.mindshub.ai") -> None:
+    _store(
+        session=session, scope=LOCAL_SCOPE,
+        minds_api_key="mdb_desktop", minds_url=minds_url,
+        planning_provider="minds_cloud", coding_provider="minds_cloud",
+    )
+
+
+def _store_custom_card(*, session, base_url: str) -> None:
+    _store(
+        session=session, scope=LOCAL_SCOPE,
+        providers_json=json.dumps([{"type": "openai-compatible", "baseUrl": base_url, "apiKey": "***"}]),
+        openai_api_key="sk-custom",
+    )
+
+
 def _warnings(*, caplog) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.name == providers.logger.name and r.levelno == logging.WARNING]
+
+
+def _fetch_failures(*, caplog) -> list[logging.LogRecord]:
+    """Every ``model_listing_fetch_failed`` record, at any level."""
+    return [
+        r for r in caplog.records
+        if r.name == providers.logger.name and getattr(r, "event", None) == "model_listing_fetch_failed"
+    ]
 
 
 def _org_catalog_host() -> str | None:
@@ -173,6 +215,7 @@ def test_a_failed_listing_lists_the_stored_models_with_their_locks(
     # restricted for this member, so it starts on the free model.
     assert payload["recommendedPair"]["minds-cloud"] == [AIR, AIR, AIR]
     assert payload["imageModelDefault"] == FLARE
+    assert payload["mindsCatalog"] == "stored"
     assert _rows(session=session) == before
     (warning,) = _warnings(caplog=caplog)
     assert {key: getattr(warning, key) for key in cause} == cause
@@ -187,6 +230,19 @@ def test_a_failed_listing_with_nothing_stored_lists_nothing(session, monkeypatch
     assert payload["recommendedModels"]["minds-cloud"] == []
     assert payload["imageModels"] == []
     assert payload["modelEnabled"] == {}
+    assert "mindsCatalog" not in payload
+
+
+def test_no_listing_to_ask_leaves_the_catalog_marker_out(session, monkeypatch):
+    # A desktop with no MindsHub key runs no listing, whatever is stored.
+    _store_last_good_listing(session=session, scope=LOCAL_SCOPE)
+    asked = _gateway(monkeypatch=monkeypatch, chat=[{"id": AIR, "enabled": True}])
+
+    payload = _open_desktop_picker()
+
+    assert asked == []
+    assert payload["recommendedModels"]["minds-cloud"] == []
+    assert "mindsCatalog" not in payload
 
 
 def test_a_healthy_listing_is_served_as_listed(session, monkeypatch, caplog, org_deployment):
@@ -209,6 +265,7 @@ def test_a_healthy_listing_is_served_as_listed(session, monkeypatch, caplog, org
     assert payload["modelEnabled"] == {AIR: True, "opus": False, FLARE: True}
     assert payload["modelLabels"] == {AIR: "MindsHub Air", "opus": "Claude Opus"}
     assert payload["modelDisabledReasons"] == {"opus": "wallet_empty"}
+    assert payload["mindsCatalog"] == "live"
     assert _warnings(caplog=caplog) == []
 
 
@@ -234,22 +291,99 @@ def test_a_cached_failure_logs_nothing_and_still_lists_the_stored_models(
 @pytest.mark.parametrize("failure", FAILURES)
 def test_a_desktop_failed_listing_lists_the_stored_models(session, monkeypatch, failure):
     answer, _ = FAILURES[failure]
-    _store(
-        session=session, scope=LOCAL_SCOPE,
-        minds_api_key="mdb_desktop", minds_url="https://api.mindshub.ai",
-        planning_provider="minds_cloud", coding_provider="minds_cloud",
+    _store_desktop_key(session=session)
+    # The last good listing runs through the endpoint, so the stored rows are
+    # the ones the desktop itself writes: an admin restricts `sonnet` and the
+    # wallet locks `opus`.
+    _gateway(
+        monkeypatch=monkeypatch,
+        chat=[
+            {"id": "sonnet", "enabled": False, "disabled_reason": "model_restricted", "default_for": ["planning"]},
+            {"id": "opus", "enabled": False, "disabled_reason": "wallet_empty"},
+            {"id": AIR, "enabled": True, "default_for": ["coding", "router"]},
+        ],
+        images=[
+            {"id": SUNBURST, "kind": "image", "enabled": False},
+            {"id": FLARE, "kind": "image", "enabled": True},
+        ],
     )
-    _store_last_good_listing(session=session, scope=LOCAL_SCOPE)
+    assert _open_desktop_picker()["mindsCatalog"] == "live"
+    providers._minds_models_cache.clear()
     before = _rows(session=session)
     _gateway(monkeypatch=monkeypatch, **answer)
 
-    payload = asyncio.run(ep.recommended_models(FakeRequest(), LOCAL_SCOPE))
+    payload = _open_desktop_picker()
 
     assert payload["recommendedModels"]["minds-cloud"] == ["sonnet", "opus", AIR]
     assert payload["imageModels"] == [SUNBURST, FLARE]
-    assert payload["modelEnabled"] == {"sonnet": True, "opus": False, AIR: True, SUNBURST: False, FLARE: True}
-    assert payload["recommendedPair"]["minds-cloud"] == ["sonnet", AIR, AIR]
+    assert payload["modelEnabled"] == {"sonnet": False, "opus": False, AIR: True, SUNBURST: False, FLARE: True}
+    # The admin's rule keeps its reason, so the picker offers no credits for it.
+    assert payload["modelDisabledReasons"] == {"sonnet": "model_restricted"}
+    assert payload["recommendedPair"]["minds-cloud"] == [AIR, AIR, AIR]
+    assert payload["mindsCatalog"] == "stored"
     assert _rows(session=session) == before
+
+
+def test_a_custom_endpoint_does_not_describe_a_stored_minds_model(session, monkeypatch):
+    # The stored ids carry no label or effort levels. A custom endpoint that
+    # serves the same id describes its own model, not MindsHub's.
+    _store_desktop_key(session=session)
+    _store_last_good_listing(session=session, scope=LOCAL_SCOPE)
+    _store_custom_card(session=session, base_url=CUSTOM_BASE)
+    _gateway(
+        monkeypatch=monkeypatch,
+        status_code=503,
+        custom=[
+            {"id": "sonnet", "label": "Some Other Sonnet", "reasoning_efforts": ["none"], "enabled": False},
+            {"id": "local-llama", "label": "Local Llama", "reasoning_efforts": ["low", "high"]},
+        ],
+    )
+
+    payload = _open_desktop_picker()
+
+    assert payload["mindsCatalog"] == "stored"
+    assert "sonnet" not in payload["modelLabels"]
+    assert "sonnet" not in payload["modelEfforts"]
+    # The stored lock state wins, as the first writer.
+    assert payload["modelEnabled"]["sonnet"] is True
+    # The custom endpoint still describes the ids MindsHub never listed.
+    assert payload["modelLabels"]["local-llama"] == "Local Llama"
+    assert payload["modelEfforts"]["local-llama"] == {"efforts": ["low", "high"]}
+    assert payload["recommendedModels"]["openai-compatible"] == ["sonnet", "local-llama"]
+
+
+# ── A stored URL that cannot be parsed ────────────────────────────────
+
+
+def test_a_custom_endpoint_url_with_a_stray_bracket_still_answers(session, monkeypatch, caplog):
+    # Nothing validates a provider card's baseUrl. httpx sends the request and
+    # fails to resolve the host; the log line must not raise on it.
+    _store_custom_card(session=session, base_url=BRACKET_TYPO)
+    _gateway(monkeypatch=monkeypatch, error=httpx.ConnectError("nodename nor servname provided"))
+    caplog.set_level(logging.DEBUG, logger=providers.logger.name)
+
+    payload = _open_desktop_picker()
+
+    assert payload["recommendedModels"]["openai-compatible"] == []
+    (logged,) = _fetch_failures(caplog=caplog)
+    assert (logged.levelno, logged.reason, logged.error_type, logged.host) == (
+        logging.DEBUG, "request_error", "ConnectError", None
+    )
+
+
+def test_a_desktop_minds_url_with_a_stray_bracket_still_answers(session, monkeypatch, caplog):
+    _store_desktop_key(session=session, minds_url="https://[llm.example")
+    _gateway(monkeypatch=monkeypatch, error=httpx.ConnectError("nodename nor servname provided"))
+    caplog.set_level(logging.DEBUG, logger=providers.logger.name)
+
+    payload = _open_desktop_picker()
+
+    assert payload["recommendedModels"]["minds-cloud"] == []
+    assert "mindsCatalog" not in payload
+    (logged,) = _fetch_failures(caplog=caplog)
+    assert (logged.levelno, logged.reason, logged.error_type, logged.host) == (
+        logging.WARNING, "request_error", "ConnectError", None
+    )
 
 
 # ── The failure log ───────────────────────────────────────────────────
@@ -259,10 +393,14 @@ def test_a_desktop_failed_listing_lists_the_stored_models(session, monkeypatch, 
     "answer, cause",
     [
         *FAILURES.values(),
-        ({"body": _BAD_JSON}, {"reason": "request_error", "error_type": "JSONDecodeError"}),
+        # An error status is read before the body: an HTML error page logs its status.
+        ({"status_code": 503, "body": _BAD_JSON}, {"reason": "http_error", "status_code": 503}),
+        ({"body": _BAD_JSON}, {"reason": "unexpected_body", "error_type": None}),
         ({"body": {"data": "not rows"}}, {"reason": "unexpected_body"}),
+        ({}, {"reason": "no_chat_models", "status_code": None}),
+        ({"chat": [{"id": "text-embedding-3-small", "kind": "embedding"}]}, {"reason": "no_chat_models"}),
     ],
-    ids=[*FAILURES, "bad_json", "unexpected_body"],
+    ids=[*FAILURES, "html_error_page", "bad_json", "unexpected_body", "no_rows", "embedding_rows_only"],
 )
 def test_each_failed_fetch_logs_one_warning_and_a_cached_failure_none(monkeypatch, caplog, answer, cause):
     _gateway(monkeypatch=monkeypatch, **answer)
@@ -277,6 +415,29 @@ def test_each_failed_fetch_logs_one_warning_and_a_cached_failure_none(monkeypatc
     assert {key: getattr(warning, key) for key in cause} == cause
     assert warning.host == "api.mindshub.ai"
     assert isinstance(warning.duration_ms, int)
+
+
+def test_a_listing_with_no_chat_model_still_hands_back_its_image_models(monkeypatch, caplog):
+    _gateway(monkeypatch=monkeypatch, images=[{"id": FLARE, "kind": "image", "enabled": True}])
+    caplog.set_level(logging.WARNING, logger=providers.logger.name)
+
+    listing = asyncio.run(providers.fetch_minds_models("https://api.mindshub.ai", "mdb_test", mindshub=True))
+
+    assert listing.ids is None
+    assert listing.image_models == {FLARE: True}
+    (warning,) = _warnings(caplog=caplog)
+    assert warning.reason == "no_chat_models"
+
+
+def test_a_custom_endpoint_that_lists_no_model_logs_nothing(monkeypatch, caplog):
+    # Only MindsHub's empty answer is a failure: the picker takes a typed id here.
+    _gateway(monkeypatch=monkeypatch, custom=[])
+    caplog.set_level(logging.DEBUG, logger=providers.logger.name)
+
+    listing = asyncio.run(providers.fetch_minds_models(CUSTOM_BASE, "sk-test"))
+
+    assert listing.ids is None
+    assert _fetch_failures(caplog=caplog) == []
 
 
 def test_a_custom_endpoints_failed_fetch_logs_below_warning(monkeypatch, caplog):
