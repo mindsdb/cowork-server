@@ -8,14 +8,18 @@ helpers read a file for a cell only where the cell could.
 
 What the agent's code reaches under it (measured for ENG-4907):
 
-- read everything on disk except the denied roots: every Cowork data home
-  (``~/.cowork`` and its per-build siblings), Electron's user data for each
-  build, the login keychains, and ``~/.anton``, whose ``.env`` holds the CLI's
-  provider keys;
+- read everything on disk except the denied roots (``_denied_roots``): every
+  Cowork data home, Electron's user data for every build (prod's is still
+  named ``anton``), the installers' credential staging folders, the login
+  keychains, and ``~/.anton``, whose ``.env`` holds the CLI's provider keys.
+  Each is denied whether it exists yet or not, so a cell that outlives a
+  build's first launch can't read the home that build then creates;
 - read and write the session's project, and a private folder in Cowork's home
   for its temp files and package caches;
-- read the turn's skills and attachments, and on a non-prod build the ``uv``
-  folder inside the data home that holds this server.
+- read the turn's skills and attachments, and this server's own runtime: its
+  interpreter's prefix and base, and the uv anton installs with. On a non-prod
+  build that runtime sits in the build's home, which an account switch moves
+  ``COWORK_HOME`` away from, so it is granted where it actually runs.
 
 Unlike COWORK_CODE_SANDBOX=landlock it turns no feature off: Code Mode, app
 backends and the browser checks keep working.
@@ -23,6 +27,7 @@ backends and the browser checks keep working.
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -50,13 +55,50 @@ def desktop_sandbox_on() -> bool:
     )
 
 
+#: Every build kind's data home (cowork's channels.ts), and the folder the
+#: installer stages server credentials in for one account.
+_DATA_HOMES = (".cowork", ".cowork-dev", ".cowork-preview", ".cowork-stable", ".cowork-provision")
+#: Electron's user data for every build kind. prod's is frozen to `anton`.
+_ELECTRON_PROFILES = (
+    "anton", "cowork", "MindsHub Cowork", "MindsHub Cowork (Dev)",
+    "MindsHub Cowork (Preview)", "MindsHub Cowork (Staging)",
+)
+#: Where a pkg installed with nobody signed in stages server credentials for every account.
+_SYSTEM_PROVISION = Path("/Library/Application Support/MindsHub Cowork/.provision")
+
+
 def _denied_roots(home: Path) -> list[Path]:
+    """Every place Cowork keeps private state, present or not.
+
+    Seatbelt denies a path that does not exist yet, so a home or profile that
+    another build creates while a cell runs is denied from the start. Folders
+    found on disk with the same prefixes are added too, for homes a developer
+    made by hand.
+    """
     user = Path.home()
     support = user / "Library" / "Application Support"
-    roots = [home, user / "Library" / "Keychains", user / ".anton"]
+    roots = [home, user / "Library" / "Keychains", user / ".anton", _SYSTEM_PROVISION]
+    roots += [user / name for name in _DATA_HOMES]
+    roots += [support / name for name in _ELECTRON_PROFILES]
     roots += sorted(user.glob(".cowork*"))
     roots += sorted(support.glob("MindsHub Cowork*")) if support.is_dir() else []
-    return [root for root in dict.fromkeys(roots) if root.exists()]
+    return list(dict.fromkeys(roots))
+
+
+def _runtime_dirs() -> list[Path]:
+    """The folders this server's own runtime lives in, which a cell reads.
+
+    The pad's venv lists the server's site-packages (``--system-site-packages``)
+    and anton installs with uv. Taken from the running process, not from
+    COWORK_HOME, which an account switch points at another folder.
+    """
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    dirs = [Path(sys.prefix), Path(sys.base_prefix)]
+    uv = LocalScratchpadRuntime._find_uv()
+    if uv:
+        dirs.append(Path(os.path.realpath(uv)).parent)
+    return [path for path in dict.fromkeys(Path(os.path.realpath(d)) for d in dirs) if path.is_dir()]
 
 
 def build_seatbelt_sandbox(
@@ -77,9 +119,7 @@ def build_seatbelt_sandbox(
     private = home / PRIVATE_DIR_NAME
     private.mkdir(parents=True, exist_ok=True)
     read_only = [Path(path) for path in read_only_dirs if Path(path).is_dir()]
-    server_tools = home / "uv"
-    if server_tools.is_dir():
-        read_only.append(server_tools)
+    read_only += _runtime_dirs()
     return SeatbeltSandbox(
         project_dir=project_dir,
         private_dir=private,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -49,24 +50,56 @@ def test_on_a_mac_desktop_it_denies_every_cowork_home_and_grants_the_project(des
     sandbox = desktop_sandbox.build_seatbelt_sandbox(project_dir=project, read_only_dirs=[skill])
 
     user = desktop.parent.resolve()
-    assert set(sandbox.denied_roots) == {
+    support = user / "Library" / "Application Support"
+    denied = set(sandbox.denied_roots)
+    assert {
         desktop.resolve(),
         user / ".cowork-stable",
         user / ".anton",
         user / "Library" / "Keychains",
-        user / "Library" / "Application Support" / "MindsHub Cowork (Staging)",
-    }
+        support / "MindsHub Cowork (Staging)",
+    } <= denied
+    # Denied before they exist: prod's Electron profile, other builds' homes,
+    # and the installers' credential staging folders.
+    assert {
+        support / "anton",
+        user / ".cowork-dev",
+        user / ".cowork-provision",
+        Path("/Library/Application Support/MindsHub Cowork/.provision"),
+    } <= denied
+    assert not (support / "anton").exists()
     assert sandbox.project_dir == project.resolve()
     assert sandbox.private_dir == (desktop / desktop_sandbox.PRIVATE_DIR_NAME).resolve()
     assert skill.resolve() in sandbox.read_only_dirs
     assert not sandbox.allows_read(desktop / ".master_key")
+    assert not sandbox.allows_read(support / "anton" / "Cookies")
     assert sandbox.allows_read(project / "data.csv")
 
 
-def test_a_non_prod_build_reads_the_server_installed_in_its_data_home(desktop):
-    (desktop / "uv" / "tools").mkdir(parents=True)
-    sandbox = desktop_sandbox.build_seatbelt_sandbox(project_dir=desktop / "projects" / "p")
-    assert (desktop / "uv").resolve() in sandbox.read_only_dirs
+def test_after_an_account_switch_cells_still_read_the_runtime_in_the_build_home(desktop, monkeypatch):
+    """A non-prod build installs the server under its build-wide home; an
+    account switch points COWORK_HOME at an account folder, so the runtime is
+    granted where the process actually runs."""
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    build_home = desktop.parent / ".cowork-stable"
+    account = build_home / "accounts" / "second"
+    (account / "projects" / "p").mkdir(parents=True)
+    runtime = build_home / "uv" / "tools" / "cowork-server"
+    (runtime / "lib").mkdir(parents=True)
+    (runtime / "lib" / "site.py").write_text("")
+    monkeypatch.setenv("COWORK_HOME", str(account))
+    monkeypatch.setattr(sys, "prefix", str(runtime))
+    monkeypatch.setattr(LocalScratchpadRuntime, "_find_uv", staticmethod(lambda: None))
+    get_app_settings.cache_clear()
+
+    sandbox = desktop_sandbox.build_seatbelt_sandbox(project_dir=account / "projects" / "p")
+
+    assert runtime.resolve() in sandbox.read_only_dirs
+    assert sandbox.allows_read(runtime / "lib" / "site.py")
+    assert not sandbox.allows_read(build_home / ".master_key")
+    assert not sandbox.allows_read(account / ".master_key")
+    assert sandbox.allows_read(account / "projects" / "p" / "data.csv")
 
 
 @pytest.mark.parametrize(
