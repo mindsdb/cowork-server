@@ -278,6 +278,25 @@ async def test_start_compaction_returns_before_the_model_answers(world, monkeypa
     assert memory_compaction._compaction_tasks == set()
 
 
+async def test_a_shared_personal_tier_is_never_compacted(world, monkeypatch):
+    """A deployment where memory_shared() is true gives every person the same
+    store; compacting it as one person's would rewrite what others wrote."""
+    _lessons(world.root, 25)
+    monkeypatch.setattr(memory_compaction, "GlobalMemoryStore", lambda scope: SimpleNamespace(root=world.root))
+    monkeypatch.setattr(memory_compaction, "memory_shared", lambda: True)
+
+    await memory_compaction._compact_after_turn(
+        scope=SCOPE,
+        principal=None,
+        turn_correlation_id=TURN,
+        project_id=None,
+        personal_entries=1,
+        project_entries=0,
+    )
+
+    assert world.mints == []
+
+
 async def test_a_stored_count_from_an_earlier_attempt_is_respected(world):
     _lessons(world.root, 25)
     await record_attempt(PERSON, 20)

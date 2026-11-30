@@ -84,6 +84,16 @@ async def test_an_editor_save_during_compaction_is_not_replaced(tmp_path):
     assert store.read(MemorySlot.LESSONS) == "# Lessons\n- Typed in the editor\n"
 
 
+def test_deleting_a_slot_that_never_existed_leaves_no_lock_file(tmp_path):
+    from anton.core.memory.hippocampus import writer_lock_name
+
+    store = GlobalMemoryStore(root=tmp_path)
+
+    store.delete(MemorySlot.RULES)
+
+    assert not (tmp_path / writer_lock_name("rules.md")).exists()
+
+
 @pytest.mark.parametrize("change", ["write", "delete"])
 def test_a_link_at_the_lock_name_is_refused(tmp_path, change):
     project = tmp_path / "project"

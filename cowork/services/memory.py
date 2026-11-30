@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Iterator, Literal, NamedTuple
 from uuid import UUID
 
+from anton.core.memory.hippocampus import Hippocampus
 from fastapi import HTTPException, status
 from pydantic import (
     BaseModel,
@@ -62,7 +63,6 @@ from cowork.services.shared_resources import (
 
 if TYPE_CHECKING:
     from anton.core.memory.cortex import CompactionPlan
-    from anton.core.memory.hippocampus import Hippocampus
 
 
 logger = logging.getLogger(__name__)
@@ -527,8 +527,6 @@ def apply_project_compaction(
     or a slot this person may no longer change is skipped. Returns whether any
     slot was rewritten.
     """
-    from anton.core.memory.hippocampus import Hippocampus
-
     access = SharedResourceAccess(session, principal)
     written = False
     for slot, plan in plans:

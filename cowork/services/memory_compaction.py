@@ -39,6 +39,7 @@ from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSetti
 from cowork.common.settings.user_settings import UserSettings, get_user_settings
 from cowork.db.scoped import TenantScope
 from cowork.db.units import run_db, run_efs, run_efs_unit, run_on_unit_threads
+from cowork.harnesses.memory.policy import memory_shared
 from cowork.harnesses.memory.registry import SLOT_REGISTRY, MemorySlot
 from cowork.harnesses.memory.store import GlobalMemoryStore
 from cowork.principal import Principal
@@ -194,7 +195,9 @@ async def _compact_after_turn(
 ) -> None:
     # Each tier on its own, so a failure in one leaves the other its attempt.
     # Type name only: a provider or validation error can quote memory entries.
-    if personal_entries and scope.user_id:
+    # memory_shared() gives every person the same "personal" store; compacting
+    # it as one person's would rewrite what others wrote, unaudited. Skip it.
+    if personal_entries and scope.user_id and not memory_shared():
         person = MemoryTier(org_id=scope.org_id, kind="person", owner_id=scope.user_id)
         try:
             await _compact_tier(
@@ -328,9 +331,8 @@ async def _plan_files(
         return plans
     finally:
         await llm.aclose()
-        # Its id is derived from the turn's, not equal to it: auth revokes by
-        # exact match, so the turn's own end-of-turn revoke never reaches this
-        # key. It would otherwise live to the full turn TTL.
+        # Its id differs from the turn's, so the turn's own end-of-turn
+        # revoke (an exact match) never reaches it; it would live to its TTL.
         await revoke_turn_key_quietly(compact_correlation_id)
 
 

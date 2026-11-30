@@ -328,6 +328,12 @@ class MemoryStore:
                 root = stack.enter_context(self._root_fd(create=False))
             except OSError:
                 return
+            try:
+                dir_lstat(root, name)
+            except OSError:
+                # Nothing to delete: skip the lock, so a slot that never
+                # existed leaves no lock file of its own behind.
+                return
             # Outside the quiet return: a lock that cannot be taken must fail
             # the delete, not report a slot cleared that compaction may restore.
             stack.enter_context(self._writer_lock(root, name))
