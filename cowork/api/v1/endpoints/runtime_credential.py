@@ -15,7 +15,7 @@ from typing import Self
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
 
-from cowork.api.v1.permissions import LoopbackDesktopOnly, require
+from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.runtime_credential import (
     LocalBrowserHost,
@@ -52,7 +52,7 @@ class MindsCredentialBody(BaseModel):
     revoke_token: str | None = None
 
 
-@router.put("/minds")
+@router.put("/minds", dependencies=[Depends(require(WindowProof))])
 def put_minds_credential(body: MindsCredentialBody) -> dict[str, bool]:
     if not body.value:
         token = body.revoke_token or runtime_credential.get_minds_credential()
@@ -140,7 +140,7 @@ class BrowserHostBody(BaseModel):
         return self
 
 
-@router.put("/browser")
+@router.put("/browser", dependencies=[Depends(require(WindowProof))])
 async def put_browser_host(body: BrowserHostBody) -> dict[str, bool]:
     if body.url:
         set_browser_host(LocalBrowserHost(url=body.url, token=body.token))
