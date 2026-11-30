@@ -215,24 +215,25 @@ class ScheduleService:
         timing_changed = any(
             field in kwargs for field in ("cadence", "recurrence", "next_run_at", "timezone")
         )
+        recurrence, next_run_at = schedule.recurrence, schedule.next_run_at
         if timing_changed:
             recurrence, next_run_at = edited_timing(
                 cadence=schedule.cadence, recurrence=schedule.recurrence,
                 next_run_at=schedule.next_run_at, timezone_name=schedule.timezone,
                 changes=kwargs, now=now or datetime.now(timezone.utc),
             )
+        if (
+            state_of(schedule) in (ScheduleState.missed, ScheduleState.done)
+            and _utc(next_run_at) > datetime.now(timezone.utc)
+        ):
+            # A time still to come schedules the one-off again, including when
+            # this edit changes it to a recurring task. Read before the edit
+            # lands: a done one-off made daily would read as paused after it.
+            apply(schedule, ScheduleEvent.retime)
         for field, value in kwargs.items():
             if value is not None and hasattr(schedule, field):
                 setattr(schedule, field, value)
-        if timing_changed:
-            schedule.recurrence, schedule.next_run_at = recurrence, next_run_at
-        if (
-            state_of(schedule) in (ScheduleState.missed, ScheduleState.done)
-            and _utc(schedule.next_run_at) > datetime.now(timezone.utc)
-        ):
-            # A time still to come schedules the one-off again, including when
-            # this edit changes it to a recurring task.
-            apply(schedule, ScheduleEvent.retime)
+        schedule.recurrence, schedule.next_run_at = recurrence, next_run_at
         self.session.add(schedule)
         if enabled is not None and enabled != was_on:
             return self._pause(schedule) if not enabled else self._resume(schedule)

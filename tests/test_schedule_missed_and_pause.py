@@ -450,10 +450,11 @@ def test_a_missed_one_off_given_a_new_time_is_scheduled_again(made, turns):
 # --- Pause and resume -------------------------------------------------------
 
 
-def test_a_missed_one_off_changed_to_daily_is_scheduled_again(made):
+@pytest.mark.parametrize("state", [ScheduleState.missed, ScheduleState.done])
+def test_a_finished_one_off_changed_to_daily_is_scheduled_again(made, state):
     schedule_id = made(cadence="once", next_run_at=NOW - timedelta(days=1))
-    assert _poll(schedule_id) == []
-    assert schedule_state(_schedule(schedule_id)) == ScheduleState.missed
+    _set(schedule_id, enabled=False, missed_at=NOW if state == ScheduleState.missed else None)
+    assert schedule_state(_schedule(schedule_id)) == state
     tomorrow = NOW + timedelta(days=1)
 
     # The editor changes cadence and time without sending enabled.
