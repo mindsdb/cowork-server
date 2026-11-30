@@ -42,11 +42,37 @@ def resolve_timezone(name: str | None) -> ZoneInfo:
             return ZoneInfo("UTC")
     try:
         return ZoneInfo(name)
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ValueError):
         return ZoneInfo("UTC")
 
 
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+# Tags the block a scheduled run's turn starts with. The block rides ahead
+# of the task's prompt for that turn only and is never saved with it.
+RUN_CLOCK_TAG = "scheduled-run-clock"
+
+
+def run_clock_block(timezone_name: str | None, now: datetime) -> str:
+    """The task's local date and time, for the agent to read "today" from.
+
+    Messages are stamped in UTC, so without this a report on "yesterday" run
+    in the evening in the Americas, or the early morning east of UTC, picks
+    the wrong day. It goes on the turn's input, not the system prompt, so the
+    cached prompt prefix stays the same from run to run.
+    """
+    tz = resolve_timezone(timezone_name)
+    local = now.astimezone(tz)
+    offset = local.strftime("%z")
+    return (
+        f"<{RUN_CLOCK_TAG}>\n"
+        f"This turn is a scheduled run of a task set to {tz.key} time. "
+        f"It is now {local:%A} {local.day} {local:%B %Y}, {local:%H:%M} there "
+        f"(UTC{offset[:3]}:{offset[3:]}). Read today, yesterday and any other date "
+        "in the task in that time zone, not from the UTC time stamped on messages.\n"
+        f"</{RUN_CLOCK_TAG}>"
+    )
 
 
 def _month_day(year: int, month: int, day: int) -> int:

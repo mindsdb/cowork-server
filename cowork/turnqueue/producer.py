@@ -1628,6 +1628,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     turn_settings = await run_on_unit_threads(partial(get_user_settings, scope))
     jev_decisions = getattr(turn_settings, "jev_decisions_enabled", True) is not False
     jev_classify = getattr(turn_settings, "jev_classify_enabled", True) is not False
+    # Chart blocks, inline artifacts and widgets (ENG-4684): the cowork UI
+    # draws them, so on unless the agent setting turned them off (ENG-4904).
+    inline_visuals = getattr(turn_settings, "inline_visuals", True) is not False
     # A key shorter than the time-limited window comes from an auth that
     # refused that window (auth_keys._request_turn_key), so the turn runs
     # untimed: no "Keep going" ask the key couldn't outlive.
@@ -1650,6 +1653,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # The cowork UI renders a tool's message to the user as an
               # agent message; without this the pod hands it to the agent.
               "tool_messages": tool_messages,
+              # The pod teaches inline charts and widgets only with a JSON true;
+              # an older pod ignores the key.
+              "inline_visuals": inline_visuals,
               **({"connector_drafts": True} if offer_connector_drafts else {}),
               # The pod asks the app's preview to check its edits only when
               # this is a real true, and only an interactive turn keeps the
