@@ -20,6 +20,7 @@ from cowork.services.connectors.identity import oauth_default_label
 from cowork.services.connectors.oauth.state import OAuthStateStore
 from cowork.services.connectors.persist import persist_connection
 from cowork.services.connectors.sealed_vault import RecordTooLargeError, ReservedFieldError
+from cowork.services.connectors import slack_rest
 from cowork.services.connectors.specs._registry import registry as spec_registry
 
 import logging as _logging
@@ -674,7 +675,7 @@ class OAuthService:
             # MCP sign-in's token belongs to mcp.notion.com's revoke endpoint.
             _log.debug("Not revoking %s/%s remotely: not an MCP sign-in", engine, name)
             return
-        if engine == "slack" and fields.get("_method") not in ("mcp", "browser_oauth_builtin"):
+        if engine == slack_rest.ENGINE and fields.get("_method") not in ("mcp", slack_rest.METHOD):
             # The hidden `oauth` method signs in with the user's own Slack app,
             # whose token may be shared with other integrations.
             _log.debug("Not revoking %s/%s remotely: not our Slack app's sign-in", engine, name)

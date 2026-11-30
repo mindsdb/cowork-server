@@ -86,7 +86,8 @@ class TestSpec:
         notes = ConnectorSpecRegistry().usage_notes_for(["slack"])["slack"]
         for text in ("DS_SLACK_<CONNECTION>__ACCESS_TOKEN", "search.messages", "one request a minute",
                      "Retry-After", "url_private_download", "wait for their OK", "users.info",
-                     "say who wrote it"):
+                     "say who wrote it",
+                     "Send the token only to `https://slack.com` and `https://files.slack.com`"):
             assert text in notes
 
 
