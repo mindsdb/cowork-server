@@ -631,6 +631,16 @@ class TestShutdown:
             await server._revoke_turn_keys()
 
         revoke.assert_called_once_with("jwt")
+        # Cleared first, so a mint still in flight revokes its own key at its post-install check.
+        assert runtime_credential.get_minds_credential() is None
+
+    def test_a_mint_landing_after_the_shutdown_revoke_revokes_its_own_key(self, http):
+        runtime_credential.clear_minds_credential()  # what the shutdown revoke does first
+
+        inference_key._refresh("jwt", ORG_A, time.monotonic() + 5)
+
+        assert runtime_credential.get_inference_key() is None
+        assert http.delete.call_args.args[0].endswith(f"/v1/turn-keys/{http.post.call_args.kwargs['json']['instance_id']}/")
 
     async def test_does_nothing_when_signed_out(self):
         from cowork import server

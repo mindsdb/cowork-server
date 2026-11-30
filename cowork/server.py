@@ -585,6 +585,8 @@ async def _revoke_turn_keys() -> None:
     token = runtime_credential.get_minds_credential()
     if not token:
         return
+    # As sign-out does: a mint still in flight then revokes its own key at its post-install check.
+    runtime_credential.clear_minds_credential()
     try:
         # Bounded by the revoke timeout, inside the desktop's SIGTERM grace.
         await asyncio.to_thread(revoke_all_inference_keys, token)
@@ -824,6 +826,9 @@ async def lifespan(app: FastAPI):
         await pause_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))
         if watchdog is not None:
             watchdog.stop()
+        # First, beside the turn drain, so a later step that raises can't skip it: a quit or
+        # restart would otherwise leave each turn key live for up to an hour.
+        revoking_turn_keys = asyncio.create_task(_revoke_turn_keys())
         # Early, so no draft request is still reading files or the database
         # while the steps below close them.
         await stop_draft_listener(draft_listener)
@@ -846,6 +851,7 @@ async def lifespan(app: FastAPI):
             await _end_remote_turns()
         else:
             _log_cancelled_turns(await registry.shutdown())
+        await revoking_turn_keys
 
         await _cancel_and_wait(getattr(app.state, "channel_ingress_reconciler", None))
         await _cancel_and_wait(getattr(app.state, "artifact_owner_backfill", None))
@@ -881,8 +887,6 @@ async def lifespan(app: FastAPI):
         get_coding_service().close_all()
         shutdown_launched_backends()
         await close_scratchpads()
-        # Once nothing holds them: a quit or restart would otherwise leave each turn key live for up to an hour.
-        await _revoke_turn_keys()
         await close_proxy_client()
         await close_inference_client()
         await close_jev_client()
