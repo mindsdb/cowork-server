@@ -76,6 +76,23 @@ def test_on_a_mac_desktop_it_denies_every_cowork_home_and_grants_the_project(des
     assert sandbox.allows_read(project / "data.csv")
 
 
+def test_only_the_turns_attachments_are_grants_tools_may_take_files_from(desktop):
+    project = desktop / "projects" / "p"
+    skill = desktop / "skills" / "s"
+    uploads = desktop / "files" / "conv-1"
+    for folder in (skill, uploads):
+        folder.mkdir(parents=True)
+
+    sandbox = desktop_sandbox.build_seatbelt_sandbox(
+        project_dir=project, read_only_dirs=[skill], attachment_dirs=[uploads]
+    )
+
+    assert sandbox.attachment_dirs == (uploads.resolve(),)
+    assert sandbox.admits_attachment(uploads / "report.csv")
+    assert not sandbox.admits_attachment(skill / "SKILL.md")
+    assert sandbox.allows_read(skill / "SKILL.md")
+
+
 def test_after_an_account_switch_cells_still_read_the_runtime_in_the_build_home(desktop, monkeypatch):
     """A non-prod build installs the server under its build-wide home; an
     account switch points COWORK_HOME at an account folder, so the runtime is

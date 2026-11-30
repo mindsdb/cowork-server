@@ -19,7 +19,8 @@ What the agent's code reaches under it (measured for ENG-4907):
 - read the turn's skills and attachments, and this server's own runtime: its
   interpreter's prefix and base, and the uv anton installs with. On a non-prod
   build that runtime sits in the build's home, which an account switch moves
-  ``COWORK_HOME`` away from, so it is granted where it actually runs.
+  ``COWORK_HOME`` away from, so it is granted where it actually runs. Only
+  the attachment folders let anton's own tools take a file in from them.
 
 Unlike COWORK_CODE_SANDBOX=landlock it turns no feature off: Code Mode, app
 backends and the browser checks keep working.
@@ -102,13 +103,14 @@ def _runtime_dirs() -> list[Path]:
 
 
 def build_seatbelt_sandbox(
-    *, project_dir: Path, read_only_dirs: Iterable[Path] = ()
+    *, project_dir: Path, read_only_dirs: Iterable[Path] = (), attachment_dirs: Iterable[Path] = ()
 ) -> SeatbeltSandbox | None:
     """The Seatbelt sandbox one session's agent code runs under, or None when it is off.
 
     ``project_dir`` is the session's working folder: the conversation's
-    project, or a probe's own folder. ``read_only_dirs`` are the turn's skills
-    and attachments. Raises ValueError when a grant would hold a denied root,
+    project, or a probe's own folder. ``read_only_dirs`` are the turn's
+    skills; ``attachment_dirs`` the folders of its attachments, the only grant
+    anton's tools may take a file in from (``admits_attachment``). Raises ValueError when a grant would hold a denied root,
     such as a project at the home folder itself.
     """
     if not desktop_sandbox_on():
@@ -120,11 +122,13 @@ def build_seatbelt_sandbox(
     private.mkdir(parents=True, exist_ok=True)
     read_only = [Path(path) for path in read_only_dirs if Path(path).is_dir()]
     read_only += _runtime_dirs()
+    attachments = [Path(path) for path in attachment_dirs if Path(path).is_dir()]
     return SeatbeltSandbox(
         project_dir=project_dir,
         private_dir=private,
         denied_roots=tuple(_denied_roots(home)),
         read_only_dirs=tuple(read_only),
+        attachment_dirs=tuple(attachments),
     )
 
 

@@ -2371,19 +2371,21 @@ class AntonHarness:
                 ),
             ]
             read_only_dirs += anton_settings.skills_extra_roots
-            read_only_dirs += [Path(row.path).parent for row in attachment_rows or () if row.path]
+            attachment_dirs = [Path(row.path).parent for row in attachment_rows or () if row.path]
             # None with the sandbox off, and then not passed at all. Built in a
             # worker thread: it lists every person's partition and opens the
             # session's folders, file work that would otherwise hold the event
             # loop and every request on it. to_thread copies the context, so
             # the settings scope still applies there.
             cell_sandbox = await asyncio.to_thread(
-                build_cell_sandbox, scope=turn_scope, project_dir=base, read_only_dirs=read_only_dirs,
+                build_cell_sandbox, scope=turn_scope, project_dir=base,
+                read_only_dirs=[*read_only_dirs, *attachment_dirs],
             )
             # The desktop's Seatbelt sandbox for the same spawns, None when it
             # is off; never with the Landlock policy.
             seatbelt_sandbox = None if cell_sandbox is not None else await asyncio.to_thread(
                 build_seatbelt_sandbox, project_dir=base, read_only_dirs=read_only_dirs,
+                attachment_dirs=attachment_dirs,
             )
             # None with live apps off, for a turn that names nobody with an
             # email, or on a comparison side, and then not passed at all.
