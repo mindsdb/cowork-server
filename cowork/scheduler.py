@@ -27,7 +27,7 @@ from cowork.db.scoped import (
 from cowork.db.units import FilesystemBusy, run_db
 from cowork.handlers.turn_errors import MODEL_UNAVAILABLE_CODES
 from cowork.models.schedule import Schedule, ScheduleRun
-from cowork.schedule_lifecycle import ScheduleEvent, ScheduleState, apply, sources
+from cowork.schedule_lifecycle import ScheduleEvent, ScheduleState, apply, state_of
 from cowork.schedule_timing import missed_slots, next_future_occurrence
 from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus, RunTrigger, resolve_schedule_model
 from cowork.services.schedules import (
@@ -185,7 +185,7 @@ def _handle_missed_runs(session) -> None:
     now = datetime.now(timezone.utc)
     run_service = ScheduleRunService(session)
     for schedule in ScheduleService(session).list_schedules():
-        if schedule.state != ScheduleState.active:
+        if not schedule.enabled:
             continue
         next_run = ensure_utc(schedule.next_run_at)
         if next_run > now:
@@ -212,8 +212,7 @@ def _catch_up(session: ScopedSession, schedule: Schedule, now: datetime) -> None
     if schedule.cadence == Cadence.once:
         if now - next_run < _ONCE_LATE_LIMIT:
             return
-        # The one write `found_late` makes, as a conditional UPDATE below.
-        moved = dict(state=ScheduleState.missed, state_changed_at=now)
+        moved = dict(enabled=False, missed_at=now)
         count = 1
     elif schedule.cadence in _RECURRING_CADENCES:
         missed = missed_slots(
@@ -229,8 +228,7 @@ def _catch_up(session: ScopedSession, schedule: Schedule, now: datetime) -> None
         return
     landed = unsafe_unscoped_session(session).execute(
         sa.update(Schedule)
-        .where(Schedule.id == schedule.id, Schedule.next_run_at == seen)
-        .where(Schedule.state.in_(sources(ScheduleEvent.found_late)))  # type: ignore[attr-defined]
+        .where(Schedule.id == schedule.id, Schedule.next_run_at == seen, Schedule.enabled == sa.true())
         .values(missed_runs=Schedule.missed_runs + count, **moved)
         .execution_options(synchronize_session=False)
     ).rowcount
@@ -580,7 +578,7 @@ def _read_schedule(session: ScopedSession, *, schedule_id: UUID) -> _ScheduledTu
         # identity, so it can never run. Disable it, else the unadvanced
         # next_run_at keeps the slot due and every poll re-fires the same
         # failure. The re-raise records the run as failed.
-        apply(schedule, ScheduleEvent.cannot_run)
+        schedule.enabled = False
         session.add(schedule)
         session.commit()
         raise
@@ -719,7 +717,7 @@ def _record_turn_outcome(
         if outcome.status is None:
             # A success of either kind ends the failure streak.
             count_settled_slot(session, schedule_id, failed=False)
-        if is_manual and schedule.state == ScheduleState.missed and end.outcome == AttemptOutcome.completed:
+        if is_manual and state_of(schedule) == ScheduleState.missed and end.outcome == AttemptOutcome.completed:
             # A successful Run now resolves an already-missed one-off. Active
             # and paused one-offs keep their scheduled occurrence.
             apply(schedule, ScheduleEvent.one_off_ran)
@@ -761,7 +759,7 @@ def _record_schedule_error(
     # A run that disabled its schedule has already stopped the re-fire. So has
     # a pause during the run; the run then gives its slot back
     # (execute_schedule), so a resumed schedule can claim the slot it left due.
-    consumed = consume_slot and schedule.state == ScheduleState.active
+    consumed = consume_slot and schedule.enabled
     if consumed:
         _advance_next_run_at(schedule, session)
         # Only a cron run consumes its slot, so this is a cron slot settling
@@ -1778,7 +1776,7 @@ def _due_schedules(session, now: datetime) -> list[Schedule]:
     for s in ScheduleService(session).list_schedules():
         # A manual run can still be in flight when the scheduled slot comes
         # due. Leave the slot pending until the active run finishes.
-        if s.state != ScheduleState.active or ensure_utc(s.next_run_at) > now or run_service.has_active_run(s.id):
+        if not s.enabled or ensure_utc(s.next_run_at) > now or run_service.has_active_run(s.id):
             continue
         # Read the row again: a run that ended after this poll read it has
         # already consumed its slot or disabled its one-off, and the poll's
@@ -1787,7 +1785,7 @@ def _due_schedules(session, now: datetime) -> list[Schedule]:
             session.refresh(s)
         except InvalidRequestError:
             continue  # deleted since this poll read it
-        if s.state != ScheduleState.active or ensure_utc(s.next_run_at) > now:
+        if not s.enabled or ensure_utc(s.next_run_at) > now:
             continue
         due.append(s)
     return due

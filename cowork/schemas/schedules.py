@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import Field, computed_field, field_validator, model_validator
 
-from cowork.schedule_lifecycle import ScheduleState, allowed_actions
+from cowork.schedule_lifecycle import ScheduleState, allowed_actions, state_of
 from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.connectors import DisabledConnection
 
@@ -204,8 +204,7 @@ class ScheduleResponse(CamelResponse):
     recurrence: RecurrenceResponse | None = None
     timezone: str
     next_run_at: datetime
-    state: ScheduleState
-    state_changed_at: datetime | None = None
+    enabled: bool
     project_id: UUID
     model: str
     disabled_connections: list[DisabledConnection] | None = None
@@ -214,6 +213,9 @@ class ScheduleResponse(CamelResponse):
     last_error: str | None
     missed_runs: int
     consecutive_failures: int = 0
+    auto_paused_at: datetime | None = None
+    paused_at: datetime | None = None
+    missed_at: datetime | None = None
     # Not a Schedule column — endpoints fill it from ScheduleRunService so the
     # UI can show an in-flight run (manual or cron).
     running: bool = False
@@ -226,20 +228,14 @@ class ScheduleResponse(CamelResponse):
 
     @computed_field
     @property
+    def state(self) -> ScheduleState:
+        return state_of(self)
+
+    @computed_field
+    @property
     def actions(self) -> list[Literal["pause", "resume"]]:
         """Which of pause and resume the task allows now."""
         return allowed_actions(self)
-
-    # Older clients read these. Kept for one release.
-    @computed_field
-    @property
-    def enabled(self) -> bool:
-        return self.state == ScheduleState.active
-
-    @computed_field
-    @property
-    def auto_paused_at(self) -> datetime | None:
-        return self.state_changed_at if self.state == ScheduleState.auto_paused else None
 
 
 class RunTrigger(str, Enum):

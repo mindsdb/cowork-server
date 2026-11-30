@@ -30,17 +30,13 @@ from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession
 from cowork.db.session import get_open_session
 from cowork.models.schedule import Schedule, ScheduleRun
 from cowork.schedule_timing import FIXED_INTERVALS, advance_occurrence, missed_slots
-from cowork.schemas.schedules import Cadence, RunStatus, ScheduleState
+from cowork.schedule_lifecycle import ScheduleState
+from cowork.schedule_lifecycle import state_of as schedule_state
+from cowork.schemas.schedules import Cadence, RunStatus
 from cowork.services.projects import GENERAL_PROJECT_ID
 from cowork.services.schedules import MAX_FAILED_SLOTS, ScheduleConflict, ScheduleRunService, ScheduleService
 
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
-
-
-def schedule_state(schedule) -> ScheduleState:
-    return ScheduleState(schedule.state)
-
-
 # A slot that came due a minute ago, so the missed-run pass leaves it due.
 SLOT = NOW - timedelta(minutes=1)
 
@@ -329,7 +325,7 @@ def test_a_one_off_an_hour_late_or_more_is_missed_and_does_not_run(made, turns):
 
     schedule = _schedule(schedule_id)
     assert schedule_state(schedule) == ScheduleState.missed
-    assert schedule.state_changed_at is not None
+    assert schedule.enabled is False and schedule.missed_at is not None
     assert schedule.missed_runs == 1
 
 
@@ -342,6 +338,7 @@ async def test_run_now_uses_up_a_missed_one_off(made, turns):
 
     schedule = _schedule(schedule_id)
     assert schedule_state(schedule) == ScheduleState.done
+    assert schedule.missed_at is None
     assert len(turns.started) == 1
 
 
@@ -367,9 +364,13 @@ async def test_run_now_only_resolves_a_missed_one_off_after_success(made, turns,
     assert len(turns.started) == 1
     if prior_state == ScheduleState.missed and reason == "completed":
         assert schedule_state(after) == ScheduleState.done
+        assert after.enabled is False
+        assert after.paused_at is None and after.missed_at is None
     else:
         assert schedule_state(after) == prior_state
-        assert after.state_changed_at == before.state_changed_at
+        assert after.enabled == before.enabled
+        assert after.paused_at == before.paused_at
+        assert after.missed_at == before.missed_at
         assert after.next_run_at == before.next_run_at
 
 
@@ -385,6 +386,9 @@ async def test_a_one_off_paused_during_its_cron_run_is_done_after_completion(mad
     assert run.is_manual is False
     schedule = _schedule(schedule_id)
     assert schedule_state(schedule) == ScheduleState.done
+    assert schedule.paused_at is None
+    assert schedule.missed_at is None
+    assert schedule.enabled is False
     assert _poll(schedule_id) == []
     assert len(turns.started) == 1
 
@@ -440,6 +444,7 @@ def test_a_missed_one_off_given_a_new_time_is_scheduled_again(made, turns):
 
     schedule = _schedule(schedule_id)
     assert schedule_state(schedule) == ScheduleState.active
+    assert schedule.enabled is True and schedule.missed_at is None
 
 
 # --- Pause and resume -------------------------------------------------------
@@ -457,13 +462,14 @@ def test_a_missed_one_off_changed_to_daily_is_scheduled_again(made):
     schedule = _schedule(schedule_id)
     assert schedule.cadence == Cadence.daily
     assert ensure_utc(schedule.next_run_at) == tomorrow
+    assert (schedule.enabled, schedule.missed_at) == (True, None)
     assert schedule_state(schedule) == ScheduleState.active
 
 
 @pytest.mark.parametrize("state", [ScheduleState.missed, ScheduleState.done])
 async def test_a_one_off_with_no_time_left_has_nothing_to_pause(made, state):
     schedule_id = made(cadence="once", next_run_at=NOW - timedelta(days=1))
-    _set(schedule_id, state=state, state_changed_at=NOW)
+    _set(schedule_id, enabled=False, missed_at=NOW if state == ScheduleState.missed else None)
 
     async with _client() as client:
         answer = await client.post(f"/api/v1/schedules/{schedule_id}/pause")
@@ -501,12 +507,13 @@ def test_pause_records_when_and_resume_waits_for_the_next_slot(made, turns):
     _service(lambda s: s.pause_schedule(schedule_id))
     paused = _schedule(schedule_id)
     assert schedule_state(paused) == ScheduleState.paused
-    assert paused.state_changed_at is not None
+    assert paused.enabled is False and paused.paused_at is not None
     assert _poll(schedule_id) == []
 
     _service(lambda s: s.resume_schedule(schedule_id))
     resumed = _schedule(schedule_id)
     assert schedule_state(resumed) == ScheduleState.active
+    assert resumed.paused_at is None
     assert ensure_utc(resumed.next_run_at) == SLOT + timedelta(days=1), "nothing runs at once"
     assert _poll(schedule_id) == []
     assert turns.started == []
@@ -650,7 +657,7 @@ async def test_only_known_shutdown_interruptions_leave_failure_streak_unchanged(
 
     schedule = _schedule(schedule_id)
     assert schedule.consecutive_failures == expected_streak
-    assert (schedule_state(schedule) == ScheduleState.auto_paused) == (expected_streak == 3)
+    assert (schedule.auto_paused_at is not None) == (expected_streak == 3)
     assert ensure_utc(schedule.next_run_at) > SLOT
     (run,) = _runs(schedule_id)
     assert run.status == (RunStatus.success if reason == "completed" else RunStatus.failed)
@@ -665,20 +672,21 @@ async def test_three_slots_in_a_row_that_fail_pause_the_schedule(made, turns):
         await _fail_a_slot(schedule_id, turns)
         schedule = _schedule(schedule_id)
         assert schedule.consecutive_failures == n
-        assert schedule_state(schedule) == ScheduleState.active
+        assert schedule.auto_paused_at is None
 
     await _fail_a_slot(schedule_id, turns)
 
     schedule = _schedule(schedule_id)
     assert schedule.consecutive_failures == MAX_FAILED_SLOTS
     assert schedule_state(schedule) == ScheduleState.auto_paused
+    assert schedule.enabled is False
     _set(schedule_id, next_run_at=SLOT - timedelta(seconds=30))
     assert _poll(schedule_id) == []
 
     _service(lambda s: s.resume_schedule(schedule_id))
     resumed = _schedule(schedule_id)
     assert schedule_state(resumed) == ScheduleState.active
-    assert resumed.consecutive_failures == 0
+    assert resumed.consecutive_failures == 0 and resumed.auto_paused_at is None
 
 
 async def test_a_one_off_whose_run_ends_a_failing_streak_is_auto_paused_not_done(made, turns):
@@ -779,16 +787,16 @@ async def test_the_api_reports_state_and_the_pause_actions_change_it(made, turns
 
     async with _client() as client:
         shown = (await client.get(f"/api/v1/schedules/{schedule_id}")).json()
-        assert (shown["state"], shown["consecutiveFailures"]) == ("active", 0)
+        assert (shown["state"], shown["pausedAt"], shown["consecutiveFailures"]) == ("active", None, 0)
         paused = (await client.post(f"/api/v1/schedules/{schedule_id}/pause")).json()
-        assert paused["state"] == "paused" and paused["stateChangedAt"] is not None
+        assert paused["state"] == "paused" and paused["pausedAt"] is not None
         resumed = (await client.post(f"/api/v1/schedules/{schedule_id}/resume")).json()
         assert resumed["state"] == "active"
 
 
 async def test_the_api_reports_an_auto_pause(made, turns):
     schedule_id = made(next_run_at=NOW + timedelta(hours=3))
-    _set(schedule_id, state=ScheduleState.auto_paused, state_changed_at=NOW, consecutive_failures=3)
+    _set(schedule_id, enabled=False, auto_paused_at=NOW, consecutive_failures=3)
 
     async with _client() as client:
         shown = (await client.get(f"/api/v1/schedules/{schedule_id}")).json()
@@ -819,7 +827,13 @@ async def test_api_and_chat_report_the_same_schedule_state(made, state):
     from cowork.schemas.schedules import ScheduleResponse
 
     schedule_id = made(cadence="once", next_run_at=NOW + timedelta(days=1))
-    _set(schedule_id, state=state, state_changed_at=NOW)
+    _set(
+        schedule_id,
+        enabled=state == ScheduleState.active,
+        paused_at=NOW if state == ScheduleState.paused else None,
+        auto_paused_at=NOW if state == ScheduleState.auto_paused else None,
+        missed_at=NOW if state == ScheduleState.missed else None,
+    )
     schedule = _schedule(schedule_id)
     summary = _summary(schedule)
     assert summary["state"] == state.value
@@ -833,58 +847,6 @@ async def test_api_and_chat_report_the_same_schedule_state(made, state):
 
 
 # --- Migration --------------------------------------------------------------
-
-
-def test_the_state_migration_round_trips_every_state(tmp_path, monkeypatch):
-    from alembic import command
-
-    from cowork.db.migrations import _alembic_config
-
-    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
-    get_app_settings.cache_clear()
-    uri = f"sqlite:///{tmp_path / 'state.db'}"
-    engine = create_engine(uri)
-    run_schema_migrations(engine, uri)
-    config = _alembic_config(uri)
-    with engine.begin() as connection:
-        connection.execute(
-            text("INSERT OR IGNORE INTO projects (id, name, path) VALUES (:id, 'general', '/general')"),
-            {"id": GENERAL_PROJECT_ID.hex},
-        )
-        for state in ScheduleState:
-            connection.execute(text(
-                "INSERT INTO schedules (id, title, prompt, cadence, timezone, next_run_at, state, "
-                "state_changed_at, project_id, model) VALUES (:id, :state, 'p', 'once', 'UTC', "
-                "'2026-01-01 00:00:00', :state, '2025-12-31 00:00:00', :p, 'default')"
-            ), {"id": uuid4().hex, "state": state.value, "p": GENERAL_PROJECT_ID.hex})
-
-    with engine.begin() as connection:
-        config.attributes["connection"] = connection
-        command.downgrade(config, "c33e840ac409")
-    with engine.connect() as connection:
-        old = {
-            row.title: (bool(row.enabled), row.paused_at is not None, row.auto_paused_at is not None,
-                        row.missed_at is not None)
-            for row in connection.execute(
-                text("SELECT title, enabled, paused_at, auto_paused_at, missed_at FROM schedules")
-            )
-        }
-    assert old == {
-        "active": (True, False, False, False),
-        "paused": (False, True, False, False),
-        "auto_paused": (False, False, True, False),
-        "missed": (False, False, False, True),
-        "done": (False, False, False, False),
-        # The old columns had no way to say it; it reads as done, as before.
-        "disabled": (False, False, False, False),
-    }
-
-    with engine.begin() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
-    with engine.connect() as connection:
-        back = dict(connection.execute(text("SELECT title, state FROM schedules")).all())
-    assert back == {state.value: state.value for state in ScheduleState} | {"disabled": "done"}
 
 
 def test_the_pause_migration_upgrades_sorts_disabled_schedules_and_downgrades(tmp_path, monkeypatch):
@@ -949,20 +911,18 @@ def test_the_pause_migration_upgrades_sorts_disabled_schedules_and_downgrades(tm
         config.attributes["connection"] = connection
         command.upgrade(config, "head")
 
-    # Sorted by this migration, then carried into the state column by
-    # e924bb0faa51.
     with engine.connect() as connection:
         got = {
-            row.title: (row.state, row.consecutive_failures)
-            for row in connection.execute(text("SELECT title, state, consecutive_failures FROM schedules"))
+            row.title: (row.paused_at is not None, row.missed_at is not None, row.consecutive_failures)
+            for row in connection.execute(
+                text("SELECT title, paused_at, missed_at, consecutive_failures FROM schedules")
+            )
         }
-    assert got == {
-        "recurring_off": ("paused", 0),
-        "one_off_missed": ("missed", 0),
-        "one_off_paused": ("paused", 0),
-        "one_off_on": ("active", 0),
-        "one_off_manual_paused": ("paused", 0),
-        "one_off_manual_missed": ("missed", 0),
-        "one_off_cron_done": ("done", 0),
-        "one_off_manual_and_cron_done": ("done", 0),
-    }
+    assert got["recurring_off"] == (True, False, 0)
+    assert got["one_off_missed"] == (False, True, 0)
+    assert got["one_off_paused"] == (True, False, 0)
+    assert got["one_off_on"] == (False, False, 0)
+    assert got["one_off_manual_paused"] == (True, False, 0)
+    assert got["one_off_manual_missed"] == (False, True, 0)
+    assert got["one_off_cron_done"] == (False, False, 0)
+    assert got["one_off_manual_and_cron_done"] == (False, False, 0)

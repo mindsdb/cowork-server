@@ -1,6 +1,8 @@
-"""A scheduled task's lifecycle. Every change to `Schedule.state` goes through
-`apply`, or, where replicas could race, a conditional UPDATE on `sources`;
-both read TRANSITIONS, so that table is the whole machine."""
+"""A scheduled task's lifecycle. A task's state is read from its `enabled`,
+`paused_at`, `auto_paused_at` and `missed_at` columns, and every change to it
+goes through `apply`, so TRANSITIONS is the whole machine. The exceptions are
+the scheduler's two race-safe UPDATEs (a one-off found too late, an auto-pause),
+which write the same columns directly."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -15,7 +17,6 @@ class ScheduleState(str, Enum):
     auto_paused = "auto_paused"  # by repeated failed runs
     missed = "missed"  # a one-off found too late to run on its own; Run now still runs it
     done = "done"  # a one-off that has run
-    disabled = "disabled"  # its owner's account can't be found, so it can never run
 
 
 class ScheduleEvent(str, Enum):
@@ -23,9 +24,6 @@ class ScheduleEvent(str, Enum):
     resume = "resume"
     retime = "retime"  # an edit gave a missed or done one-off a time still to come
     one_off_ran = "one_off_ran"  # a cron run, or a completed Run now of a missed one-off
-    found_late = "found_late"
-    failing = "failing"  # MAX_FAILED_SLOTS cron slots in a row failed
-    cannot_run = "cannot_run"
 
 
 class ScheduleConflict(Exception):
@@ -36,39 +34,47 @@ S, E = ScheduleState, ScheduleEvent
 
 # event -> {from: to}. A state missing from an event's row refuses it. A row
 # that keeps a state lists where the event can legitimately arrive, such as a
-# pause pressed twice, or a slot that fails after the task was paused.
+# pause pressed twice, or a one-off's run ending after its failures
+# auto-paused it.
 TRANSITIONS: dict[ScheduleEvent, dict[ScheduleState, ScheduleState]] = {
     E.pause: {S.active: S.paused, S.paused: S.paused, S.auto_paused: S.auto_paused},
     E.resume: {S.active: S.active, S.paused: S.active, S.auto_paused: S.active},
     E.retime: {S.missed: S.active, S.done: S.active},
     E.one_off_ran: {S.active: S.done, S.paused: S.done, S.missed: S.done, S.done: S.done,
-                    S.auto_paused: S.auto_paused, S.disabled: S.disabled},
-    E.found_late: {S.active: S.missed},
-    E.failing: {**{s: S.auto_paused for s in S if s != S.disabled}, S.disabled: S.disabled},
-    E.cannot_run: {s: S.disabled for s in S},
+                    S.auto_paused: S.auto_paused},
 }
 
 PASSED = "This one-time task's time has passed. Run it now, or edit it to give it a new time."
 _REFUSED = {E.pause: "This task has no upcoming run to pause.", E.resume: PASSED}
-_CANNOT_RUN = "This task can't run: the account it belongs to can't be found. Delete it and create it again."
+
+
+def state_of(schedule) -> ScheduleState:
+    if schedule.auto_paused_at is not None:
+        return S.auto_paused
+    if schedule.paused_at is not None:
+        return S.paused
+    if schedule.missed_at is not None:
+        return S.missed
+    if not schedule.enabled:
+        return S.done if schedule.cadence == "once" else S.paused
+    return S.active
 
 
 def apply(schedule, event: ScheduleEvent, *, now: datetime | None = None) -> bool:
     """Move `schedule` along `event`, staged on the row; True if its state
     changed. Raises ScheduleConflict for a pair the table refuses."""
-    state = ScheduleState(schedule.state)
+    state = state_of(schedule)
     to = TRANSITIONS[event].get(state)
     if to is None:
-        raise ScheduleConflict(_CANNOT_RUN if state == S.disabled else _REFUSED.get(event, f"Can't {event.value} a {state.value} task."))
+        raise ScheduleConflict(_REFUSED.get(event, f"Can't {event.value} a {state.value} task."))
     if to == state:
         return False
-    schedule.state, schedule.state_changed_at = to, now or datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    schedule.enabled = to == S.active
+    schedule.paused_at = now if to == S.paused else None
+    schedule.auto_paused_at = now if to == S.auto_paused else None
+    schedule.missed_at = now if to == S.missed else None
     return True
-
-
-def sources(event: ScheduleEvent) -> list[str]:
-    """The states `event` moves out of, for a conditional UPDATE."""
-    return [state.value for state, to in TRANSITIONS[event].items() if to != state]
 
 
 def time_left(schedule, now: datetime) -> bool:
@@ -78,7 +84,7 @@ def time_left(schedule, now: datetime) -> bool:
 
 def allowed_actions(schedule, now: datetime | None = None) -> list[str]:
     """Which of pause and resume the task allows now."""
-    state = ScheduleState(schedule.state)
+    state = state_of(schedule)
     if state == S.active:
         return ["pause"]
     resumable = state in (S.paused, S.auto_paused) and time_left(schedule, now or datetime.now(timezone.utc))

@@ -402,7 +402,7 @@ async def test_a_task_changed_while_its_card_is_open_is_left_alone(action, tc_in
     assert result["task"]["prompt"] == "Email every customer a discount code."
     with unit_session(scope=LOCAL_SCOPE) as session:
         schedule = session.get(Schedule, UUID(task["schedule_id"]))
-        assert (schedule.state == "active") is (action != "resume")
+        assert schedule.enabled is (action != "resume")
         assert schedule.title == "Daily sales"
 
 
@@ -478,7 +478,7 @@ async def test_taking_the_lock_keeps_a_rename_made_just_before_it(monkeypatch):
     with unit_session(scope=LOCAL_SCOPE) as session:
         schedule = session.get(Schedule, UUID(task["schedule_id"]))
         assert schedule.title == "Morning sales"
-        assert schedule.state == "paused"
+        assert schedule.enabled is False
 
 
 async def test_a_task_in_the_local_timezone_can_be_paused_from_chat():

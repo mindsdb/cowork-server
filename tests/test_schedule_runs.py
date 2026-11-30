@@ -736,7 +736,7 @@ def test_execute_schedule_disables_corrupt_org_row_instead_of_looping(monkeypatc
 
         s = get_open_session()
         after = s.get(Schedule, schedule_id)
-        assert after.state == "disabled", "corrupt row must be disabled, not left due"
+        assert after.enabled is False, "corrupt row must be disabled, not left due"
         # Not advanced — disabling is what stops the re-fire, not a moved slot.
         assert ensure_utc(after.next_run_at) == original_next_run
         runs = s.exec(
@@ -1455,7 +1455,7 @@ def test_missed_runs_leaves_just_due_once_enabled_to_run():
     _handle_missed_runs(scoped)
 
     session.refresh(schedule)
-    assert schedule.state == "active"
+    assert schedule.enabled is True
     assert [s.id for s in _due_schedules(scoped, now)] == [schedule.id]
 
 
@@ -1471,8 +1471,8 @@ def test_missed_runs_disables_stale_once_overdue_beyond_window():
     _handle_missed_runs(scoped)
 
     session.refresh(schedule)
-    assert schedule.state == "missed"
-    # Marked missed without running, which counts a missed run.
+    assert schedule.enabled is False
+    # Auto-disabled without running carries a missed-run signal.
     assert schedule.missed_runs == 1
     assert _due_schedules(scoped, now) == []
 
@@ -1498,8 +1498,8 @@ def test_missed_runs_once_near_catchup_boundary():
 
     session.refresh(inside)
     session.refresh(outside)
-    assert inside.state == "active"
-    assert outside.state == "missed"
+    assert inside.enabled is True
+    assert outside.enabled is False
     due_ids = [s.id for s in _due_schedules(scoped, now)]
     assert inside.id in due_ids
     assert outside.id not in due_ids

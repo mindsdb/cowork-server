@@ -15,7 +15,7 @@ from cowork.models.conversation import Conversation
 from cowork.models.project import Project
 from cowork.models.schedule import Schedule, ScheduleRun
 from cowork.schedule_lifecycle import (
-    PASSED, ScheduleConflict, ScheduleEvent, ScheduleState, apply, sources, time_left,
+    PASSED, ScheduleConflict, ScheduleEvent, ScheduleState, apply, state_of, time_left,
 )
 from cowork.schedule_timing import advance_occurrence, align_to_rule, normalize_next_run, resolve_timezone
 from cowork.schemas.schedules import AttemptOutcome, Cadence, Recurrence, RunStatus, check_recurrence
@@ -184,10 +184,10 @@ class ScheduleService:
             model=model,
             timezone=timezone,
             project_id=target_project_id,
-            state=ScheduleState.active if enabled else ScheduleState.paused,
+            enabled=enabled,
             disabled_connections=disabled_connections or None,
             # `timezone` is this method's zone-name argument here.
-            state_changed_at=None if enabled else datetime.now(timezone_.utc),
+            paused_at=None if enabled else datetime.now(timezone_.utc),
         )
         _settle_rule(schedule)
         self.session.add(schedule)
@@ -211,7 +211,7 @@ class ScheduleService:
         # Compared with the state before the edit: a new time below can turn a
         # missed or done one-off back on, and the `enabled` the editor sent
         # with the old state must not pause it again.
-        was_on = schedule.state == ScheduleState.active
+        was_on = state_of(schedule) == ScheduleState.active
         timing_changed = any(
             field in kwargs for field in ("cadence", "recurrence", "next_run_at", "timezone")
         )
@@ -227,7 +227,7 @@ class ScheduleService:
         if timing_changed:
             schedule.recurrence, schedule.next_run_at = recurrence, next_run_at
         if (
-            schedule.state in (ScheduleState.missed, ScheduleState.done)
+            state_of(schedule) in (ScheduleState.missed, ScheduleState.done)
             and _utc(schedule.next_run_at) > datetime.now(timezone.utc)
         ):
             # A time still to come schedules the one-off again, including when
@@ -306,7 +306,7 @@ class ScheduleService:
         schedule = self.get_schedule(schedule_id)
         # A stale tab may repeat Resume after another request resumed it.
         # Leave its due slot and failure history untouched.
-        return schedule if schedule.state == ScheduleState.active else self._resume(schedule)
+        return schedule if state_of(schedule) == ScheduleState.active else self._resume(schedule)
 
     def _resume(self, schedule: Schedule) -> Schedule:
         """Turn the schedule back on, clearing a pause, an auto-pause and its
@@ -317,7 +317,7 @@ class ScheduleService:
         runs once more (see _slot_left_due). A one-off whose time has passed
         cannot wait for anything; run it now or give it a new time."""
         now = datetime.now(timezone.utc)
-        if schedule.state != ScheduleState.disabled and not time_left(schedule, now):
+        if not time_left(schedule, now):
             raise ScheduleConflict(PASSED)
         apply(schedule, ScheduleEvent.resume, now=now)
         schedule.consecutive_failures = 0
@@ -372,13 +372,8 @@ def count_settled_slot(session: ScopedSession, schedule_id: UUID, *, failed: boo
     Called by the write that settles the slot: a failure extends the streak,
     and a success ends it. Atomic updates, so two replicas settling different slots never
     lose a count. The caller commits.
-
-    Flushes first: the session doesn't autoflush, and a state change the
-    caller staged (a one-off's run moving it to done) must land before the
-    auto-pause here, or the commit would write it over the auto-pause.
     """
     raw = unsafe_unscoped_session(session)
-    raw.flush()
     if not failed:
         raw.execute(
             sa.update(Schedule).where(Schedule.id == schedule_id).values(consecutive_failures=0)
@@ -394,8 +389,8 @@ def count_settled_slot(session: ScopedSession, schedule_id: UUID, *, failed: boo
         sa.update(Schedule)
         .where(Schedule.id == schedule_id)
         .where(Schedule.consecutive_failures >= MAX_FAILED_SLOTS)
-        .where(Schedule.state.in_(sources(ScheduleEvent.failing)))  # type: ignore[attr-defined]
-        .values(state=ScheduleState.auto_paused, state_changed_at=datetime.now(timezone.utc))
+        .where(Schedule.auto_paused_at.is_(None))  # type: ignore[union-attr]
+        .values(enabled=False, auto_paused_at=datetime.now(timezone.utc))
         .execution_options(synchronize_session=False)
     ).rowcount
     if paused:

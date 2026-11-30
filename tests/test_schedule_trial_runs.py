@@ -72,8 +72,9 @@ async def test_a_trial_run_leaves_a_one_off_scheduled_for_its_own_time(turns):
         await scheduler.execute_schedule(one_off, is_manual=True, trial=True)
 
         schedule = _schedule(one_off)
-        assert schedule.state == "active"
+        assert schedule.enabled
         assert ensure_utc(schedule.next_run_at) == SLOT
+        assert schedule.missed_at is None and schedule.paused_at is None
         (run,) = _runs(one_off)
         assert run.trial and run.status == RunStatus.success
         assert [slot.slot_at for slot in _poll(one_off)] == [SLOT], "its own time still fires"
@@ -106,7 +107,7 @@ async def test_a_trial_failure_does_not_extend_a_failure_streak(schedule_id, tur
     assert run.status == RunStatus.failed
     schedule = _schedule(schedule_id)
     assert schedule.consecutive_failures == 2
-    assert schedule.state == "active"
+    assert schedule.auto_paused_at is None
 
 
 async def test_a_plain_run_now_success_still_ends_a_failure_streak(schedule_id, turns):
