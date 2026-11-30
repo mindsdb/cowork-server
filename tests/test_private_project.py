@@ -688,14 +688,14 @@ def test_a_scratchpad_folder_the_walk_cant_remove_refuses_anton_naming_it(projec
     anton = project / ".anton"
     session, _module = _older_scratchpad(anton)
     session.chmod(0o664)
-    real_rmtree = private_project.shutil.rmtree
+    real_remove = private_project._remove_scratchpad_entry
 
-    def rmtree(path, *args, **kwargs):
-        if os.fspath(path) == "scratchpad-venvs":
+    def remove(folder, name, *, device):
+        if name == "scratchpad-venvs":
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
-        return real_rmtree(path, *args, **kwargs)
+        return real_remove(folder, name, device=device)
 
-    monkeypatch.setattr(private_project.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(private_project, "_remove_scratchpad_entry", remove)
 
     with pytest.raises(
         PrivateFolderRefused,
@@ -703,6 +703,37 @@ def test_a_scratchpad_folder_the_walk_cant_remove_refuses_anton_naming_it(projec
         r"\(Permission denied\), so it won't use this folder\. Remove it, then try again\.$",
     ):
         _protect(project)
+    assert _markers(anton) == []
+
+
+@posix_only
+@pytest.mark.parametrize("mount_type", ["separate device", "same device bind mount"])
+def test_scratchpad_cleanup_preserves_a_nested_volume(project, monkeypatch, mount_type):
+    anton = project / ".anton"
+    session, _module = _older_scratchpad(anton)
+    session.chmod(0o664)
+    mounted = anton / "scratchpad-sessions" / "volume"
+    mounted.mkdir()
+    record = mounted / "record.txt"
+    record.write_bytes(b"separate volume")
+    real_lstat = private_project.dir_lstat
+
+    def nested_volume(folder, name):
+        seen = real_lstat(folder, name)
+        if name == mounted.name:
+            return with_device(seen, seen.st_dev + 1)
+        return seen
+
+    if mount_type == "separate device":
+        monkeypatch.setattr(private_project, "dir_lstat", nested_volume)
+    else:
+        mount_ino = mounted.stat().st_ino
+        monkeypatch.setattr(private_project.sys, "platform", "linux")
+        monkeypatch.setattr(private_project, "_mount_id", lambda fd: "2" if os.fstat(fd).st_ino == mount_ino else "1")
+    with pytest.raises(PrivateFolderRefused) as refused:
+        _protect(project)
+    assert refused.value.reason == "not_removed"
+    assert record.read_bytes() == b"separate volume"
     assert _markers(anton) == []
 
 
@@ -1244,6 +1275,48 @@ def test_a_walk_on_a_mount_that_records_no_owner_still_cuts_second_names(project
 
 
 @posix_only
+def test_permissions_walk_preserves_same_device_mounts_and_their_files(project, monkeypatch):
+    anton = project / ".anton"
+    folder = anton / "context" / "mounted"
+    note = _plant(anton, "context/mounted/note.md")
+    folder.chmod(0o755)
+    file = _plant(anton, "context/mounted-file.txt")
+    alias = project / "other-name.txt"
+    os.link(file, alias)
+    mounts = {folder.stat().st_ino, file.stat().st_ino}
+    monkeypatch.setattr(private_project, "_mount_id", lambda fd: "mounted" if os.fstat(fd).st_ino in mounts else "home")
+    monkeypatch.setattr(private_project, "_is_own_hard_link", lambda _seen: False)
+
+    _protect(project)
+
+    assert _mode(folder) == 0o755
+    assert note.exists()
+    assert os.path.samefile(file, alias)
+    assert _markers(anton) == [private_project.PRIVATE_TREE_MARKER]
+
+
+@posix_only
+@pytest.mark.parametrize("directory", [True, False], ids=["mounted-directory", "mounted-file"])
+def test_a_mounted_writable_entry_does_not_discard_unchanged_scratchpads(project, monkeypatch, directory):
+    anton = project / ".anton"
+    session, module = _older_scratchpad(anton)
+    mount = session.parent / "mounted"
+    if directory:
+        mount.mkdir()
+    else:
+        mount.write_text("user data", encoding="utf-8")
+    mount.chmod(0o775)
+    ino = mount.stat().st_ino
+    monkeypatch.setattr(private_project, "_mount_id", lambda fd: "mounted" if os.fstat(fd).st_ino == ino else "home")
+
+    _protect(project)
+
+    assert session.is_file() and module.is_file()
+    assert _mode(mount) == 0o775
+    assert _markers(anton) == [private_project.PRIVATE_TREE_MARKER]
+
+
+@posix_only
 @pytest.mark.parametrize("mounted_root", ["another-accounts", "the-users"])
 def test_a_folder_another_device_is_mounted_on_is_checked_by_its_owner_and_never_entered(
     project, monkeypatch, mounted_root
@@ -1539,7 +1612,7 @@ SHARE_SID = "S-1-22-1-1000"
     ids=["the-probe-reports-a-foreign-owner-too", "the-probe-reports-the-user", "no-probe-can-be-made"],
 )
 def test_a_foreign_windows_owner_is_refused_unless_a_probe_reports_one_too(tmp_path, monkeypatch, caplog, probe_owner, kept):
-    monkeypatch.setattr(private_project, "_held_on_a_share", lambda held: True)
+    monkeypatch.setattr(private_project, "_held_on_a_share", lambda held, **kwargs: True)
     monkeypatch.setattr(private_project, "_windows_probe_owner", lambda folder, *, held: probe_owner)
     caplog.set_level(logging.WARNING, logger=LOGGER)
 
@@ -1564,7 +1637,7 @@ def test_a_foreign_windows_owner_on_a_local_volume_is_refused_without_a_probe(tm
     def probe(folder, *, held):
         raise AssertionError("a local volume makes no probe")
 
-    monkeypatch.setattr(private_project, "_held_on_a_share", lambda held: False)
+    monkeypatch.setattr(private_project, "_held_on_a_share", lambda held, **kwargs: False)
     monkeypatch.setattr(private_project, "_windows_probe_owner", probe)
     caplog.set_level(logging.WARNING, logger=LOGGER)
 
@@ -1622,7 +1695,7 @@ def test_a_share_that_records_no_owner_is_used_as_it_is_on_windows(project, monk
     for entry in (anton, env, planted):
         icacls(entry, "/setowner", f"*{LOCAL_SERVICE_SID}")
     before = windows_grants(anton)
-    monkeypatch.setattr(private_project, "_held_on_a_share", lambda held: True)
+    monkeypatch.setattr(private_project, "_held_on_a_share", lambda held, **kwargs: True)
     monkeypatch.setattr(private_project, "_windows_probe_owner", lambda folder, *, held: SHARE_SID)
     caplog.set_level(logging.WARNING, logger=LOGGER)
 
@@ -1681,7 +1754,7 @@ def test_a_share_folder_this_account_may_not_change_is_held_open_while_its_probe
         opened_to_read.append(relative)
         return real_open(path, relative=relative)
 
-    monkeypatch.setattr(private_project, "_held_on_a_share", lambda held: True)
+    monkeypatch.setattr(private_project, "_held_on_a_share", lambda held, **kwargs: True)
     monkeypatch.setattr(private_project, "_windows_probe_owner", probe)
     monkeypatch.setattr(private_project, "_open_windows_directory", open_directory)
     monkeypatch.setattr(private_project, "_open_a_folder_this_account_may_not_change", open_to_read)
@@ -1785,7 +1858,7 @@ def test_a_private_folder_that_becomes_a_link_while_it_is_checked_is_refused_and
         st = real_lstat(path, *args, **kwargs)
         return Tagged(st) if probed and os.path.normcase(os.fspath(path)).endswith(folder) else st
 
-    monkeypatch.setattr(private_project, "_held_on_a_share", lambda held: True)
+    monkeypatch.setattr(private_project, "_held_on_a_share", lambda held, **kwargs: True)
     monkeypatch.setattr(private_project, "_windows_probe_owner", probe)
     monkeypatch.setattr(win32file, "GetFileInformationByHandle", info)
     monkeypatch.setattr(os, "lstat", lstat)
@@ -2179,7 +2252,7 @@ def _project_skill_warnings(caplog) -> list[tuple[str, tuple]]:
 
 @posix_only
 @pytest.mark.usefixtures("desktop", "umask_002")
-async def test_a_desktop_turn_makes_an_adopted_projects_skills_folder_private_when_it_makes_it(
+async def test_a_desktop_turn_reads_an_adopted_projects_skills_in_private_turn_storage(
     monkeypatch, tmp_path, caplog
 ):
     # The project's folder lies outside the Cowork home, so no pass of the
@@ -2189,9 +2262,10 @@ async def test_a_desktop_turn_makes_an_adopted_projects_skills_folder_private_wh
     caplog.set_level(logging.WARNING)
     async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None) as turn:
         skills = Path(turn.project.path) / "skills"
-        assert turn.config.settings.skills_root == skills
+        assert turn.config.settings.skills_root != skills
+        assert _mode(Path(turn.config.settings.skills_root)) == 0o700
 
-    assert _mode(skills) == 0o700
+    assert _mode(skills) == 0o775
     assert _project_skill_warnings(caplog) == []
 
 
@@ -2250,31 +2324,40 @@ async def test_a_desktop_turn_leaves_a_skill_another_account_owns_out_of_an_adop
 
 @posix_only
 @pytest.mark.usefixtures("desktop", "umask_002")
-async def test_a_desktop_turn_closes_an_adopted_projects_existing_skills_folder_before_it_checks_it(
+async def test_a_desktop_turn_copies_validated_skills_and_preserves_the_projects_permissions(
     monkeypatch, tmp_path, caplog
 ):
-    # An older build left the folder and the folders in it at the umask's
-    # mode. The check runs once, and anton then reads the folder by name all
-    # through the turn, so the check closes each folder it enters first.
-    # Files keep their modes: a closed folder leaves them unreachable by name.
     from tests._turns import built_turn
 
     users_own = tmp_path / "home" / "skills" / "linked"
     users_own.mkdir(parents=True)
 
+    (users_own / "notes").write_text("linked skill", encoding="utf-8")
+
+    source_modes = []
+
     def older_build(project: Path) -> None:
         mine = _plant_skill(project, "mine")
         (mine / "scripts").mkdir()
         (mine / "scripts" / "run.py").write_text("print('mine')\n", encoding="utf-8")
+        (mine / "scripts" / "run.py").chmod(0o775)
         (project / "skills").chmod(0o2775)
         (project / "skills" / "linked").symlink_to(users_own, target_is_directory=True)
+        source_modes.extend(_mode(path) for path in (project / "skills", mine, mine / "scripts"))
 
     caplog.set_level(logging.WARNING)
     async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, before_build=older_build) as turn:
         skills = Path(turn.project.path) / "skills"
-        assert turn.config.settings.skills_root == skills
+        root = Path(turn.config.settings.skills_root)
+        assert root != skills
+        original = root / "mine" / "scripts" / "run.py"
+        assert _mode(original) == 0o700
+        (skills / "mine" / "scripts" / "run.py").write_text("updated", encoding="utf-8")
+        assert original.read_text(encoding="utf-8") == "print('mine')\n"
+        assert not (root / "linked").is_symlink()
+        assert (root / "linked" / "notes").read_text(encoding="utf-8") == "linked skill"
 
-    assert [_mode(skills), _mode(skills / "mine"), _mode(skills / "mine" / "scripts")] == [0o700] * 3
+    assert [_mode(skills), _mode(skills / "mine"), _mode(skills / "mine" / "scripts")] == source_modes
     assert _mode(skills / "mine" / "SKILL.md") == 0o664
     assert _mode(users_own) == 0o775
     assert _project_skill_warnings(caplog) == []
@@ -2282,11 +2365,27 @@ async def test_a_desktop_turn_closes_an_adopted_projects_existing_skills_folder_
 
 @posix_only
 @pytest.mark.usefixtures("desktop")
-async def test_a_desktop_turn_closes_the_skills_an_adopted_project_keeps_beside_one_it_leaves_out(
+def test_a_turn_omits_an_entire_skill_if_a_nested_file_cannot_be_validated(tmp_path, monkeypatch):
+    skills = tmp_path / "skills"
+    skill = skills / "example"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("owned notes")
+    (skill / "reference").write_text("unverified")
+    (skills / "canonical").symlink_to(skill, target_is_directory=True)
+    report_entries_as_another_accounts(monkeypatch, "reference")
+    destination = tmp_path / "snapshot"
+    omitted = private_project.copy_project_skills(skills, destination)
+    assert {entry.name for entry, _ in omitted} == {"example", "canonical"}
+    assert all(found.path == skill / "reference" for _, found in omitted)
+    assert list(destination.iterdir()) == []
+    assert (skill / "SKILL.md").read_text() == "owned notes"
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+async def test_a_desktop_turn_preserves_a_kept_skills_permissions_beside_one_it_leaves_out(
     monkeypatch, tmp_path, caplog
 ):
-    # The check finds the planted entry first, and goes on past it, so the
-    # entry the turn keeps beside it is closed too.
     from tests._turns import built_turn
 
     def planted_first(project: Path) -> None:
@@ -2303,37 +2402,7 @@ async def test_a_desktop_turn_closes_the_skills_an_adopted_project_keeps_beside_
         kept = sorted(entry.name for entry in Path(turn.config.settings.skills_root).iterdir())
 
     assert kept == ["mine"]
-    assert [_mode(skills), _mode(skills / "mine"), _mode(skills / "mine" / "scripts")] == [0o700] * 3
-
-
-@posix_only
-@pytest.mark.parametrize("error", [errno.EPERM, errno.EIO, errno.EROFS])
-def test_closing_a_project_skills_folder_follows_the_chmod_error_rule(tmp_path, monkeypatch, caplog, error):
-    # EPERM means a filesystem that keeps no modes: one warning, and the
-    # folder is used as it is. Any other error refuses, naming the folder.
-    skills = tmp_path / "skills"
-    (skills / "mine").mkdir(parents=True, mode=0o775)
-    skills.chmod(0o775)
-    (skills / "mine").chmod(0o775)
-    tried: list[int] = []
-
-    def fchmod(fd, mode):
-        tried.append(mode)
-        raise OSError(error, os.strerror(error))
-
-    monkeypatch.setattr(os, "fchmod", fchmod)
-    caplog.set_level(logging.WARNING, logger=LOGGER)
-
-    if error == errno.EPERM:
-        assert private_project.first_entry_not_the_users(skills, close_as="skills") is None
-        assert _warnings(caplog) == [("private_folder_modes_not_kept", "EPERM")]
-        # A filesystem that kept no mode on one folder keeps none below it.
-        assert tried == [0o700]
-    else:
-        with pytest.raises(PrivateFolderRefused, match=r"^Cowork couldn't make skills in the project private") as refused:
-            private_project.first_entry_not_the_users(skills, close_as="skills")
-        assert refused.value.errno == error
-        assert refused.value.reason == ("read_only" if error == errno.EROFS else "permissions_not_changed")
+    assert [_mode(skills / "mine"), _mode(skills / "mine" / "scripts")] == [0o775, 0o775]
 
 
 @posix_only
@@ -2401,32 +2470,31 @@ async def test_another_account_can_neither_add_nor_swap_a_skill_once_a_desktop_t
 
 @windows_only
 @pytest.mark.usefixtures("desktop")
-async def test_a_desktop_turn_gives_an_adopted_projects_skills_folder_the_owner_only_list_on_windows(
-    monkeypatch, tmp_path
-):
-    # An existing folder there keeps the list it took from the folder it is
-    # in, which outside the profile can let other accounts write.
+async def test_a_desktop_turn_preserves_the_project_skills_acl_on_windows(monkeypatch, tmp_path):
     from tests._turns import built_turn
 
-    async with built_turn(
-        monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, before_build=lambda project: _plant_skill(project, "mine")
-    ) as turn:
-        skills = Path(turn.project.path) / "skills"
-        assert turn.config.settings.skills_root == skills
+    before = []
 
-    assert windows_grants(skills) == ({"S-1-5-18", "S-1-5-32-544", windows_user_sid()}, True)
+    def setup(project):
+        _plant_skill(project, "mine")
+        before.append(windows_grants(project / "skills"))
+
+    async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, before_build=setup) as turn:
+        skills = Path(turn.project.path) / "skills"
+        root = Path(turn.config.settings.skills_root)
+        assert root != skills
+        assert (root / "mine" / "SKILL.md").is_file()
+        assert windows_grants(root) == ({"S-1-5-18", "S-1-5-32-544", windows_user_sid()}, True)
+        assert windows_grants(skills) == before[0]
 
 
 @posix_only
 @pytest.mark.usefixtures("umask_002")
 @pytest.mark.parametrize("launcher", ["desktop", "managed"])
 @pytest.mark.parametrize("fan_out", ["boot", "a new project"])
-def test_the_skill_fan_out_makes_an_adopted_projects_skills_folder_private_only_on_the_desktop(
+def test_the_skill_fan_out_respects_an_adopted_projects_sharing_mode(
     request, monkeypatch, tmp_path, launcher, fan_out
 ):
-    # The desktop's boot fan-out (dev_setup._distribute_skill_links) made the
-    # folder at the umask's mode before any turn, so a turn's 0700 mkdir
-    # found it there. A managed server keeps its operator's modes.
     from types import SimpleNamespace
 
     from cowork.services import skill_links
@@ -2452,7 +2520,7 @@ def test_the_skill_fan_out_makes_an_adopted_projects_skills_folder_private_only_
         skill_links.reconcile_project(adopted, [skill], project_name="adopted")
 
     assert (adopted / "skills" / "mine").is_symlink()
-    assert _mode(adopted / "skills") == (0o700 if launcher == "desktop" else 0o775)
+    assert _mode(adopted / "skills") == 0o775
     get_app_settings.cache_clear()
 
 
@@ -2642,6 +2710,38 @@ def test_a_desktop_put_under_another_spelling_of_a_private_folder_is_refused(des
 
     assert response.status_code == 400, response.text
     assert list(desktop_project.iterdir()) == []
+
+
+@pytest.mark.parametrize(("alternate", "canonical"), [(".ANTON", ".anton"), ("MEMORY", "memory")])
+def test_two_existing_case_variants_are_distinguished_by_directory_identity(tmp_path, monkeypatch, alternate, canonical):
+    from cowork.api.v1.endpoints import project_files
+    from cowork.common.paths import pinned_dir
+
+    # Drive the result of a case-sensitive volume even on case-insensitive macOS.
+    for name in ("first", "second"):
+        (tmp_path / name).mkdir()
+    lstat = project_files.dir_lstat
+    with pinned_dir(tmp_path) as parent:
+        names = {alternate: "first", canonical: "second"}
+        monkeypatch.setattr(project_files, "dir_lstat", lambda folder, name: lstat(folder, names[name]))
+        project_files._refuse_another_name(parent, alternate, canonical, shown_as=canonical)
+        names[alternate] = "second"
+        with pytest.raises(project_files.HTTPException) as refused:
+            project_files._refuse_another_name(parent, alternate, canonical, shown_as=canonical)
+        assert refused.value.status_code == 400
+
+
+@pytest.mark.parametrize(("canonical", "spelling"), [(".anton", ".ANTON"), (".anton/memory", ".anton/MEMORY")])
+def test_a_desktop_put_to_a_distinct_existing_folder_keeps_its_spelling(desktop_project, canonical, spelling):
+    wanted = desktop_project / spelling
+    wanted.mkdir(parents=True)
+    if (desktop_project / canonical).exists():
+        pytest.skip("this volume treats the names as aliases")
+    (desktop_project / canonical).mkdir()
+    response = _put(desktop_project, f"{spelling}/notes.txt", "project notes")
+    assert response.status_code == 200, response.text
+    assert (wanted / "notes.txt").read_text() == "project notes"
+    assert not (desktop_project / canonical / "notes.txt").exists()
 
 
 @pytest.mark.parametrize(
@@ -3612,6 +3712,73 @@ def test_a_journal_another_account_planted_beside_the_database_is_removed_before
     assert [(record.event, record.reason) for record in caplog.records if record.name == "cowork.common.logger"] == (
         [("database_companion_removed", "not_the_users")] if launcher == "desktop" else []
     )
+
+
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_uncertain_sqlite_file_ownership_stops_startup_and_preserves_recovery(desktop_database, monkeypatch, suffix):
+    from cowork.db import session as db_session
+
+    recovery = desktop_database.with_name(desktop_database.name + suffix)
+    recovery.write_bytes(b"recovery record")
+    real_lstat = private_project.dir_lstat
+
+    def unavailable(folder, name):
+        if name == recovery.name:
+            raise OSError(errno.EIO, "metadata unavailable")
+        return real_lstat(folder, name)
+
+    monkeypatch.setattr(private_project, "dir_lstat", unavailable)
+    with pytest.raises(PrivateFolderRefused, match="couldn't verify") as refused:
+        db_session.get_engine(f"sqlite:///{desktop_database}")
+    assert refused.value.reason == "unreadable"
+    assert recovery.read_bytes() == b"recovery record"
+    assert db_session._engines == {}
+
+
+@windows_only
+@pytest.mark.usefixtures("desktop")
+def test_windows_preserves_wal_when_its_owner_cannot_be_read(desktop_database, monkeypatch):
+    import pywintypes
+
+    from cowork.db import session as db_session
+
+    wal = desktop_database.with_name(desktop_database.name + "-wal")
+    wal.write_bytes(b"recovery record")
+    real_owner = private_project._windows_owner_sid
+
+    def unavailable(path, *, follow):
+        if path == wal:
+            raise pywintypes.error(5, "GetSecurityInfo", "Access denied")
+        return real_owner(path, follow=follow)
+
+    monkeypatch.setattr(private_project, "_windows_owner_sid", unavailable)
+    with pytest.raises(PrivateFolderRefused, match="couldn't verify"):
+        db_session.get_engine(f"sqlite:///{desktop_database}")
+    assert wal.read_bytes() == b"recovery record"
+    assert db_session._engines == {}
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_an_unavailable_ownership_probe_preserves_sqlite_recovery(desktop_database, monkeypatch):
+    from cowork.db import session as db_session
+
+    wal = desktop_database.with_name(desktop_database.name + "-wal")
+    wal.write_bytes(b"recovery record")
+    report_entries_as_another_accounts(monkeypatch, wal.name)
+    real_open = private_project.dir_open
+
+    def unavailable(folder, name, *args, **kwargs):
+        if name.startswith(".cowork-owner-probe-"):
+            raise PermissionError(errno.EACCES, "owner probe unavailable")
+        return real_open(folder, name, *args, **kwargs)
+
+    monkeypatch.setattr(private_project, "dir_open", unavailable)
+    with pytest.raises(PrivateFolderRefused, match="couldn't verify"):
+        db_session.get_engine(f"sqlite:///{desktop_database}")
+    assert wal.read_bytes() == b"recovery record"
+    assert db_session._engines == {}
 
 
 @posix_only

@@ -205,8 +205,8 @@ jobs:
     # owner for real. A conversation folder the server holds open that becomes
     # a junction in place is refused, and the file made through it removed.
     # No other open may rename a folder the server holds, and a write that
-    # stays in it passes the check by handle. An adopted project's skills
-    # folder gets the owner-only list.
+    # stays in it passes the check by handle. The turn's skill snapshot gets the
+    # owner-only list while its source keeps the project's sharing permissions.
     strategy:
       fail-fast: false
       matrix:

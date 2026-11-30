@@ -685,7 +685,7 @@ def test_desktop_first_write_protects_adopted_project_data(db, tmp_path, monkeyp
     if initial == "keeps-no-modes":
         # A FAT or exFAT drive on Windows; WSL's /mnt/c, exFAT or SMB elsewhere, which report success and keep the mode.
         if os.name == "nt":
-            monkeypatch.setattr(private_project, "_volume_keeps_acls", lambda path: False)
+            monkeypatch.setattr(private_project, "_volume_keeps_acls", lambda path, **kwargs: False)
             monkeypatch.setattr(private_project, "_protect_windows_directory", refused)
         else:
             monkeypatch.setattr(os, "fchmod", lambda fd, mode: None)

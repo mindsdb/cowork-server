@@ -60,6 +60,7 @@ import re
 import secrets
 import shutil
 import stat
+import sys
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager, suppress
@@ -79,6 +80,7 @@ from cowork.common.paths import (
     dir_mkdir,
     dir_open,
     dir_replace,
+    dir_rmdir,
     dir_scandir,
     dir_stat,
     dir_unlink,
@@ -640,7 +642,7 @@ def _open_folder(parent: PinnedDir, name: str, *, relative: str) -> PinnedDir:
         raise
 
 
-def _records_no_owner(folder: PinnedDir) -> bool:
+def _records_no_owner(folder: PinnedDir, *, strict: bool = False) -> bool:
     """Whether the filesystem under ``folder`` records no owner.
 
     A file this process just made there reports another account too, as on a
@@ -652,6 +654,8 @@ def _records_no_owner(folder: PinnedDir) -> bool:
     try:
         fd = dir_open(folder, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
     except OSError:
+        if strict:
+            raise
         return False
     try:
         return os.fstat(fd).st_uid != os.geteuid()
@@ -801,6 +805,49 @@ def is_the_users_file(path: Path) -> bool:
         return False
 
 
+def check_sqlite_file(path: Path, *, remove_foreign: bool = False) -> bool:
+    """Return whether the file is foreign and, if requested, remove that checked entry.
+
+    Missing and owned files stay in place. Uncertain ownership stops startup
+    before SQLite can replay a recovery file or cleanup can discard it.
+    """
+    try:
+        with ExitStack() as held:
+            try:
+                folder = held.enter_context(pinned_dir(path.parent))
+                seen = dir_lstat(folder, path.name)
+            except FileNotFoundError:
+                return False
+            target = dir_stat(folder, path.name, follow_symlinks=True) if _is_link(seen) else seen
+            if not stat.S_ISREG(target.st_mode):
+                raise OSError(errno.EINVAL, "expected a regular database file")
+            if os.name == "nt":
+                foreign = not _windows_file_is_the_users(path, link=_is_link(seen), strict=True)
+            else:
+                foreign = (seen.st_uid != os.geteuid() or target.st_uid != os.geteuid()) and not _records_no_owner(
+                    folder, strict=True
+                )
+            if foreign and remove_foreign:
+                current = dir_lstat(folder, path.name)
+                if not seen.st_ino or not os.path.samestat(seen, current) or seen.st_ctime_ns != current.st_ctime_ns:
+                    raise OSError(errno.EBUSY, "the database file changed during verification")
+                try:
+                    dir_unlink(folder, path.name)
+                except OSError as exc:
+                    raise PrivateFolderRefused(
+                        f"Cowork couldn't remove {shown_from_home(path)} ({exc}). Check its permissions and restart Cowork.",
+                        reason="another_account",
+                    ) from exc
+            return foreign
+    except PrivateFolderRefused:
+        raise
+    except OSError as exc:
+        raise PrivateFolderRefused(
+            f"Cowork couldn't verify {shown_from_home(path)} ({exc}). Check its ownership and restart Cowork.",
+            reason="unreadable",
+        ) from exc
+
+
 def env_file_may_be_read(path: Path) -> bool:
     """Whether a settings chain may keep the ``.env`` file at ``path``: it is missing, or it is the user's own.
 
@@ -852,7 +899,7 @@ class EntryNotTheUsers(NamedTuple):
         )
 
 
-def first_entry_not_the_users(top: Path, *, close_as: str | None = None) -> EntryNotTheUsers | None:
+def first_entry_not_the_users(top: Path) -> EntryNotTheUsers | None:
     """The first entry at or below the folder ``top`` that isn't the user's own, or None when every one is.
 
     For a folder in the home folder from before the upgrade whose files the
@@ -869,26 +916,10 @@ def first_entry_not_the_users(top: Path, *, close_as: str | None = None) -> Entr
     a descriptor, opened without following a link, relative to the folder
     above it.
 
-    Without ``close_as`` it changes nothing: no mode, no second name. With
-    it, for a folder in a project that no pass of the desktop app's reaches,
-    such as an adopted project's skills/, ``close_as`` names ``top``
-    relative to the project, and the walk closes what it checks to other
-    accounts first, so none can add or swap an entry below ``top`` once the
-    check has passed. An account that can change the folder that holds
-    ``top`` can still rename ``top`` itself away (folders_others_can_change).
-    On POSIX each folder it enters, ``top`` included, loses its group
-    and other bits through its descriptor before it is listed, as the .anton
-    walk closes them (_close_for_the_walk). On Windows ``top`` gets the
-    owner-only list a project's .anton gets (_windows_directory), which the
-    folders below it take on. The walk then goes on past an entry that isn't
-    the user's, without entering it, so it closes every folder of the user's
-    below ``top``, and returns the first such entry it found. A folder whose
-    mode or list can't be changed for any reason but a filesystem that keeps
-    none raises PrivateFolderRefused naming it.
     """
     try:
         with pinned_dir(top.parent) as parent:
-            return _HomeWalk(top=top, close_as=close_as).first_below(parent, top)
+            return _HomeWalk().first_below(parent, top)
     except FileNotFoundError:
         return None
     except PrivateFolderRefused:
@@ -898,24 +929,17 @@ def first_entry_not_the_users(top: Path, *, close_as: str | None = None) -> Entr
 
 
 class _HomeWalk:
-    """One walk of first_entry_not_the_users, from ``top``, closing what it enters with ``close_as``."""
+    """Check ownership on one filesystem below the supplied root."""
 
-    def __init__(self, *, top: Path, close_as: str | None) -> None:
+    def __init__(self) -> None:
         self._device: int | None = None
         self._owners_recorded = True
-        self._top = top
-        self._close_as = close_as
-        self._closing = close_as is not None
 
     def first_below(self, parent: PinnedDir, top: Path) -> EntryNotTheUsers | None:
         """The first entry at or below ``top``, the entry ``top.name`` in ``parent``, that isn't the user's."""
         found, enter = self._check(parent, top.name, top)
         if found is not None or not enter:
             return found
-        if self._close_as is not None and os.name == "nt":
-            with _windows_directory(top, link_refusal=_is_a_link(self._close_as), private_as=self._close_as):
-                pass
-        first: EntryNotTheUsers | None = None
         opened: list[tuple[PinnedDir, Path, list[str]]] = []
         try:
             listed = self._enter(parent, top.name, top)
@@ -938,15 +962,11 @@ class _HomeWalk:
                     elif listed is not None:
                         opened.append(listed)
                 if found is not None:
-                    # A walk that closes goes on past the entry, without
-                    # entering it, so it closes every folder of the user's.
-                    if not self._closing:
-                        return found
-                    first = first or found
+                    return found
         finally:
             for folder, _path, _names in opened:
                 folder.close()
-        return first
+        return None
 
     def _check(self, folder: PinnedDir, name: str, path: Path) -> tuple[EntryNotTheUsers | None, bool]:
         """The entry ``name`` in ``folder`` when it isn't the user's, and whether to enter it."""
@@ -976,11 +996,6 @@ class _HomeWalk:
         except PermissionError:
             return EntryNotTheUsers(path, unreadable=True)
         try:
-            self._close(child, path)
-        except BaseException:
-            child.close()
-            raise
-        try:
             with dir_scandir(child) as entries:
                 names = sorted((entry.name for entry in entries), reverse=True)
         except PermissionError:
@@ -991,26 +1006,127 @@ class _HomeWalk:
             raise
         return child, path, names
 
-    def _close(self, folder: PinnedDir, path: Path) -> None:
-        """With close_as, on POSIX, take the group and other bits off the open ``folder`` at ``path`` before it is listed.
 
-        The owner's own bits stay. As for the .anton walk (_close_for_the_walk),
-        EPERM, ENOTSUP, EOPNOTSUPP, ENOSYS or a change the read-back doesn't
-        show warn once that the filesystem keeps no modes, and the walk then
-        closes nothing more. Any other error refuses, naming the folder
-        relative to the project (_permissions_not_changed).
-        """
-        if self._close_as is None or folder.fd is None:
-            return
-        relative = self._close_as
-        if path != self._top:
-            relative = f"{relative}/{path.relative_to(self._top).as_posix()}"
+def copy_project_skills(source: Path, destination: Path) -> list[tuple[Path, EntryNotTheUsers]]:
+    """Materialize each accepted skill in a fresh private turn directory."""
+    omitted = []
+    with ExitStack() as held:
+        scratch = held.enter_context(pinned_dir(destination.parent))
+        # A turn only publishes a fresh snapshot. Refuse a stale destination
+        # before an earlier turn's unchecked entries can become visible.
+        dir_mkdir(scratch, destination.name, mode=0o700)
+        private = held.enter_context(_private_child(scratch, destination.name, relative=destination.name, create=False))
+        protected = _volume_keeps_acls(destination, strict=True) if os.name == "nt" else private.modes_kept
+        if not private.owners_kept or not protected:
+            raise PrivateFolderRefused("Cowork could not make its turn skills private.", reason="permissions_not_changed")
         try:
-            mode = stat.S_IMODE(os.fstat(folder.fd).st_mode)
-            if mode & 0o077 and not _make_owner_only(folder, path=path, mode=mode & 0o700):
-                self._close_as = None
-        except OSError as exc:
-            raise _permissions_not_changed(relative, exc) from exc
+            root = held.enter_context(the_users_folder(source))
+            with dir_scandir(root) as entries:
+                names = sorted(entry.name for entry in entries)
+        except FileNotFoundError:
+            return []
+        except PermissionError as exc:
+            return [(source, EntryNotTheUsers(source, unreadable=getattr(exc, "reason", "") != "another_account"))]
+        for name in names:
+            local = destination / name
+            found = _copy_skill_entry(root, name, local, ancestors=set())
+            if found:
+                omitted.append((source / name, found))
+                if local.is_dir():
+                    shutil.rmtree(local)
+                else:
+                    local.unlink(missing_ok=True)
+    return omitted
+
+
+def _copy_skill_entry(
+    parent: PinnedDir,
+    name: str,
+    destination: Path,
+    *,
+    ancestors: set[tuple[int, int]],
+    expected: os.stat_result | None = None,
+) -> EntryNotTheUsers | None:
+    """Copy an owned regular file or directory. Materialize owned links and refuse cycles."""
+    path = parent.path / name
+    try:
+        seen = dir_lstat(parent, name)
+        if expected is not None and not _is_link(seen) and not os.path.samestat(seen, expected):
+            return EntryNotTheUsers(path, unreadable=True)
+        if not _home_entry_is_the_users(path, seen=seen) and (os.name == "nt" or not _records_no_owner(parent)):
+            return EntryNotTheUsers(path, unreadable=False)
+        if _is_link(seen):
+            link_id = (seen.st_dev, seen.st_ino)
+            if not seen.st_ino or link_id in ancestors:
+                return EntryNotTheUsers(path, unreadable=True)
+            target_seen = dir_stat(parent, name, follow_symlinks=True)
+            if expected is not None and not os.path.samestat(target_seen, expected):
+                return EntryNotTheUsers(path, unreadable=True)
+            target_name = os.readlink(name, dir_fd=parent.fd) if parent.fd is not None else os.readlink(path)
+            if not os.path.samestat(seen, dir_lstat(parent, name)):
+                return EntryNotTheUsers(path, unreadable=True)
+            target = parent.path / target_name
+            target_folder = the_users_folder(target.parent) if os.name == "nt" else pinned_dir(target.parent)
+            with target_folder as target_parent:
+                resolved = dir_stat(target_parent, target.name, follow_symlinks=True)
+                if not target_seen.st_ino or not os.path.samestat(target_seen, resolved):
+                    return EntryNotTheUsers(path, unreadable=True)
+                return _copy_skill_entry(
+                    target_parent, target.name, destination, ancestors=ancestors | {link_id}, expected=target_seen
+                )
+        if stat.S_ISREG(seen.st_mode):
+            return _copy_skill_file(parent, name, destination, seen=seen)
+        identity = (seen.st_dev, seen.st_ino)
+        if not stat.S_ISDIR(seen.st_mode) or not seen.st_ino or identity in ancestors:
+            return EntryNotTheUsers(path, unreadable=True)
+        parent_device = os.fstat(parent.fd).st_dev if parent.fd is not None else parent.path.stat().st_dev
+        if seen.st_dev != parent_device:
+            return EntryNotTheUsers(path, unreadable=True)
+        with ExitStack() as held:
+            if os.name == "nt":
+                child = held.enter_context(the_users_folder(path))
+            else:
+                child = held.enter_context(closing(open_pinned_child(parent, name)))
+            current = os.fstat(child.fd) if child.fd is not None else path.lstat()
+            if not os.path.samestat(seen, current) or current.st_uid != seen.st_uid:
+                return EntryNotTheUsers(path, unreadable=True)
+            destination.mkdir(mode=0o700)
+            below = ancestors | {identity}
+            with dir_scandir(child) as entries:
+                for entry in entries:
+                    found = _copy_skill_entry(child, entry.name, destination / entry.name, ancestors=below)
+                    if found:
+                        return found
+        return None
+    except OSError:
+        return EntryNotTheUsers(path, unreadable=True)
+
+
+def _copy_skill_file(
+    parent: PinnedDir, name: str, destination: Path, *, seen: os.stat_result
+) -> EntryNotTheUsers | None:
+    """Read the checked file through its descriptor, preserving only owner access in the copy."""
+    path = parent.path / name
+    fd = dir_open(parent, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        opened = os.fstat(fd)
+        if not seen.st_ino or not os.path.samestat(seen, opened) or opened.st_uid != seen.st_uid:
+            return EntryNotTheUsers(path, unreadable=True)
+        if os.name == "nt" and _volume_keeps_acls(path):
+            import msvcrt
+
+            owner = _handle_owner_sid(msvcrt.get_osfhandle(fd))
+            _windows_owner_is_kept(
+                parent.path, held=parent.held, owner=owner, user_sid=_windows_user_sid(relative=name), relative=name
+            )
+        with destination.open("xb") as out:
+            shutil.copyfileobj(source, out)
+        finished = os.fstat(fd)
+        if (finished.st_ctime_ns, finished.st_mtime_ns) != (opened.st_ctime_ns, opened.st_mtime_ns):
+            return EntryNotTheUsers(path, unreadable=True)
+        if os.name != "nt":
+            destination.chmod(0o600 | (opened.st_mode & stat.S_IXUSR))
+    return None
 
 
 def check_the_users_folder(top: Path) -> None:
@@ -1686,14 +1802,15 @@ def _remove_scratchpad_folders_others_could_write(anton: _Protected, *, relative
         entry = f"{relative}/{name}"
         try:
             seen = dir_lstat(folder, name)
+            if stat.S_ISDIR(seen.st_mode) and not _is_link(seen) and seen.st_dev == device:
+                if not _mounted_entry(folder.fd, name, _mount_id(folder.fd)):
+                    present.append(name)
         except FileNotFoundError:
             continue
         except OSError as exc:
             raise PrivateFolderRefused(
                 _walk_not_finished(relative, entry=entry, cause=exc.strerror or str(exc)), reason="walk_not_finished"
             ) from exc
-        if stat.S_ISDIR(seen.st_mode) and not _is_link(seen) and seen.st_dev == device:
-            present.append(name)
     if not present:
         return
     if folder.fd is None:
@@ -1705,10 +1822,7 @@ def _remove_scratchpad_folders_others_could_write(anton: _Protected, *, relative
         return
     for name in present:
         try:
-            if folder.fd is None:
-                shutil.rmtree(_extended_path(folder.path / name))
-            else:
-                shutil.rmtree(name, dir_fd=folder.fd)
+            _remove_scratchpad_entry(folder, name, device=device)
         except OSError as exc:
             raise PrivateFolderRefused(_not_removed(f"{relative}/{name}", exc), reason="not_removed") from exc
     logger.warning(
@@ -1716,6 +1830,53 @@ def _remove_scratchpad_folders_others_could_write(anton: _Protected, *, relative
         "the scratchpad makes them again",
         extra={"event": "scratchpad_folders_removed", "count": len(present)},
     )
+
+
+def _mount_id(fd: int | None) -> str | None:
+    """Linux mount identity, including bind mounts that retain the same st_dev."""
+    if fd is None or not sys.platform.startswith("linux"):
+        return None
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        for line in info:
+            if line.startswith("mnt_id:"):
+                return line.split()[1]
+    raise OSError(errno.ENOTSUP, "could not identify the filesystem mount")
+
+
+def _mounted_entry(parent_fd: int | None, name: str, parent_mount: str | None) -> bool:
+    """Check the mount of the entry itself, including a single-file Linux bind mount."""
+    if parent_mount is None:
+        return False
+    # O_PATH needs no read permission and never opens a device for I/O.
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | O_NOFOLLOW | O_NONBLOCK
+    fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        return _mount_id(fd) != parent_mount
+    finally:
+        os.close(fd)
+
+
+def _remove_scratchpad_entry(parent: PinnedDir, name: str, *, device: int) -> None:
+    """Remove a scratchpad entry without descending into a mount or following a link."""
+    seen = dir_lstat(parent, name)
+    if seen.st_dev != device or getattr(seen, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1):
+        raise OSError(errno.EXDEV, "scratchpad contains a mounted folder", name)
+    if _is_link(seen) or not stat.S_ISDIR(seen.st_mode):
+        dir_unlink(parent, name)
+        return
+    with ExitStack() as held:
+        child = held.enter_context(closing(open_pinned_child(parent, name)))
+        if os.name == "nt":
+            held.enter_context(_windows_directory(child.path, link_refusal=_is_a_link(str(child.path))))
+        current = os.fstat(child.fd) if child.fd is not None else child.path.lstat()
+        if current.st_dev != device or not os.path.samestat(current, seen):
+            raise OSError(errno.EXDEV, "scratchpad folder changed during cleanup", name)
+        if _mount_id(child.fd) != _mount_id(parent.fd):
+            raise OSError(errno.EXDEV, "scratchpad contains a mounted folder", name)
+        with dir_scandir(child) as entries:
+            for entry in entries:
+                _remove_scratchpad_entry(child, entry.name, device=device)
+    dir_rmdir(parent, name)
 
 
 def _holds_an_entry_others_could_write(folder: PinnedDir, name: str, *, relative: str, device: int) -> bool:
@@ -1729,22 +1890,29 @@ def _holds_an_entry_others_could_write(folder: PinnedDir, name: str, *, relative
     """
     failed: list[OSError] = []
     try:
+        mount = _mount_id(folder.fd)
         with closing(os.fwalk(name, dir_fd=folder.fd, follow_symlinks=False, onerror=failed.append)) as walk:
             for _below, folders, files, below_fd in walk:
+                if _mount_id(below_fd) != mount:
+                    folders.clear()
+                    continue
                 if stat.S_IMODE(os.fstat(below_fd).st_mode) & _SHARED_WRITE_BITS:
                     return True
                 entered: list[str] = []
                 for entry in (*folders, *files):
                     try:
                         seen = os.stat(entry, dir_fd=below_fd, follow_symlinks=False)
+                        if seen.st_dev != device or stat.S_ISLNK(seen.st_mode):
+                            continue
+                        is_directory = stat.S_ISDIR(seen.st_mode)
+                        writable = stat.S_IMODE(seen.st_mode) & _SHARED_WRITE_BITS
+                        if not (writable or is_directory) or _mounted_entry(below_fd, entry, mount):
+                            continue
                     except FileNotFoundError:
                         continue
-                    if stat.S_ISLNK(seen.st_mode):
-                        continue
-                    if stat.S_IMODE(seen.st_mode) & _SHARED_WRITE_BITS:
+                    if writable:
                         return True
-                    if stat.S_ISDIR(seen.st_mode) and seen.st_dev == device:
-                        entered.append(entry)
+                    entered.append(entry)
                 folders[:] = entered
                 if failed:
                     break
@@ -1877,6 +2045,7 @@ def _open_posix_folder(
         ) from exc
     try:
         opened = os.fstat(child.fd)
+        different_mount = _mount_id(child.fd) != _mount_id(folder.fd)
     except OSError as exc:
         child.close()
         raise PrivateFolderRefused(
@@ -1893,6 +2062,9 @@ def _open_posix_folder(
     if refusal is not None:
         child.close()
         raise refusal
+    if different_mount:
+        child.close()
+        return None
     return child
 
 
@@ -1938,9 +2110,10 @@ def _check_posix_folder(
             ) from exc
         if owners_kept and seen.st_uid != euid:
             raise PrivateFolderRefused(_belongs_to_another_account(entry), reason="another_account")
+        if seen.st_dev != device:
+            continue
         if stat.S_ISDIR(seen.st_mode):
-            if seen.st_dev == device:
-                below.append(name)
+            below.append(name)
         elif stat.S_ISREG(seen.st_mode) and seen.st_nlink > 1 and not _is_own_hard_link(seen):
             _cut_for_the_walk(folder, name, seen=seen, relative=entry, top=top)
     return below
@@ -1976,6 +2149,8 @@ def _close_for_the_walk(folder: PinnedDir, *, relative: str, top: str) -> None:
 def _cut_for_the_walk(folder: PinnedDir, name: str, *, seen: os.stat_result, relative: str, top: str) -> None:
     """_cut_second_name for the walk, which names the entry in any error it stops at."""
     try:
+        if _mounted_entry(folder.fd, name, _mount_id(folder.fd)):
+            return
         _cut_second_name(folder, name, seen=seen, relative=relative)
     except PrivateFolderRefused:
         raise
@@ -2380,16 +2555,18 @@ def _windows_owner_is_kept(folder: Path, *, held, owner: str, user_sid: str, rel
     return False
 
 
-def _share_records_no_owner(folder: Path, *, held, user_sid: str) -> bool:
+def _share_records_no_owner(folder: Path, *, held, user_sid: str, strict: bool = False) -> bool:
     """Whether the Windows ``folder``, held open as ``held``, is on a share that records no owner.
 
     It is when the folder is on a share (_held_on_a_share) and a file this
     process makes in it reports an owner outside the accepted set too
     (_windows_probe_owner). False when the probe can't be made or read.
     """
-    if not _held_on_a_share(held):
+    if not _held_on_a_share(held, strict=strict):
         return False
     probe_owner = _windows_probe_owner(folder, held=held)
+    if strict and probe_owner is None:
+        raise OSError(errno.EIO, "could not verify ownership on the database share")
     return probe_owner is not None and not owner_sid_is_accepted(probe_owner, user_sid=user_sid)
 
 
@@ -2402,7 +2579,7 @@ _VOLUME_NAME_NT = 0x2
 _NETWORK_DEVICE = "\\device\\mup\\"
 
 
-def _held_on_a_share(held) -> bool:
+def _held_on_a_share(held, *, strict: bool = False) -> bool:
     """Whether the Windows folder open as ``held`` is on a network share.
 
     It is when Windows names the folder under the network device
@@ -2415,7 +2592,9 @@ def _held_on_a_share(held) -> bool:
 
     try:
         name = win32file.GetFinalPathNameByHandle(held, _FILE_NAME_OPENED | _VOLUME_NAME_NT)
-    except pywintypes.error:
+    except pywintypes.error as exc:
+        if strict:
+            raise OSError(str(exc)) from exc
         return False
     return name.lower().startswith(_NETWORK_DEVICE)
 
@@ -2465,7 +2644,7 @@ def _windows_probe_owner(folder: Path, *, held) -> str | None:
             pass
 
 
-def _volume_keeps_acls(path: Path) -> bool:
+def _volume_keeps_acls(path: Path, *, strict: bool = False) -> bool:
     """Whether the volume holding ``path`` stores access lists; True when Windows can't say."""
     import pywintypes
     import win32api
@@ -2474,7 +2653,9 @@ def _volume_keeps_acls(path: Path) -> bool:
     try:
         root = win32file.GetVolumePathName(str(path))
         flags = win32api.GetVolumeInformation(root)[3]
-    except pywintypes.error:
+    except pywintypes.error as exc:
+        if strict:
+            raise OSError(str(exc)) from exc
         return True
     return bool(flags & _FILE_PERSISTENT_ACLS)
 
@@ -2560,7 +2741,7 @@ def _windows_owned_by_user(path: Path, *, follow: bool, relative: str) -> bool:
     return owner_sid_is_accepted(owner, user_sid=_windows_user_sid(relative=relative))
 
 
-def _windows_file_is_the_users(path: Path, *, link: bool) -> bool:
+def _windows_file_is_the_users(path: Path, *, link: bool, strict: bool = False) -> bool:
     """The Windows half of _entry_is_the_users for the file at ``path``, a link when ``link``.
 
     The file's owner, and a link's target's too, must be the user,
@@ -2572,23 +2753,27 @@ def _windows_file_is_the_users(path: Path, *, link: bool) -> bool:
     import ntsecuritycon
     import pywintypes
 
-    if not _volume_keeps_acls(path):
+    if not _volume_keeps_acls(path, strict=strict):
         return True
     user_sid = _windows_user_sid(relative=path.name)
     try:
         owners = [_windows_owner_sid(path, follow=False)]
         if link:
             owners.append(_windows_owner_sid(path, follow=True))
-    except pywintypes.error:
+    except pywintypes.error as exc:
+        if strict:
+            raise OSError(str(exc)) from exc
         return False
     if all(owner_sid_is_accepted(owner, user_sid=user_sid) for owner in owners):
         return True
     try:
         held = _open_held_windows_directory(path.parent, access=ntsecuritycon.FILE_READ_ATTRIBUTES)
-    except pywintypes.error:
+    except pywintypes.error as exc:
+        if strict:
+            raise OSError(str(exc)) from exc
         return False
     try:
-        return _share_records_no_owner(path.parent, held=held, user_sid=user_sid)
+        return _share_records_no_owner(path.parent, held=held, user_sid=user_sid, strict=strict)
     finally:
         held.Close()
 

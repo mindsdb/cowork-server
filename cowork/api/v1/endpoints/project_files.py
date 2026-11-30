@@ -16,7 +16,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
@@ -925,27 +925,24 @@ def _another_spelling_of(name: str, folder: str) -> bool:
     return name.casefold() == folder
 
 
-def _refuse_another_spelling(name: str, folder: str, *, shown_as: str) -> None:
-    """Answer 400 for a desktop write under ``name`` when it spells ``folder`` another way."""
-    if _another_spelling_of(name, folder):
-        raise HTTPException(status_code=400, detail=f"Write under {shown_as} as it is spelled")
-
-
-def _same_entry(parent: PinnedDir, name: str, other: str) -> bool:
-    """Whether ``name`` and ``other`` in ``parent`` open one entry under two names.
-
-    A check by file identity catches every alias a volume resolves, such as
-    the 8.3 short name (ANTON~1) a Windows volume gives .anton, which no
-    spelling rule lists. False when either name is missing.
-    """
+def _same_entry(parent: PinnedDir, name: str, other: str) -> bool | None:
+    """Compare two names in a directory. None means the requested name or a reliable file ID is missing."""
     try:
         found = dir_lstat(parent, name)
+    except FileNotFoundError:
+        return None
+    try:
         named = dir_lstat(parent, other)
     except FileNotFoundError:
         return False
-    # A volume that keeps no file numbers, such as some network shares, and an
-    # entry Windows can't open both report 0, which would match any other.
-    return found.st_ino != 0 and os.path.samestat(found, named)
+    if not found.st_ino or not named.st_ino:
+        return None
+    return os.path.samestat(found, named)
+
+
+def _could_open_as(parent: PinnedDir, name: str, folder: str) -> bool:
+    same = _same_entry(parent, name, folder)
+    return _another_spelling_of(name, folder) if same is None else same
 
 
 def _refuse_another_name(parent: PinnedDir, name: str, folder: str, *, shown_as: str) -> None:
@@ -954,8 +951,9 @@ def _refuse_another_name(parent: PinnedDir, name: str, folder: str, *, shown_as:
     The spelling rule covers a ``folder`` that doesn't exist yet, and the
     identity check covers any other alias of one that does.
     """
-    _refuse_another_spelling(name, folder, shown_as=shown_as)
-    if name != folder and _same_entry(parent, name, folder):
+    if name == folder:
+        return
+    if _could_open_as(parent, name, folder):
         raise HTTPException(status_code=400, detail=f"Write under {shown_as} as it is spelled")
 
 
@@ -970,8 +968,14 @@ def _check_anton_before_reading(base: Path, target: Path) -> None:
         first = target.relative_to(base.resolve()).parts[:1]
     except ValueError:
         return
-    if first and (first[0] == ".anton" or _another_spelling_of(first[0], ".anton")):
+    if not first or not get_app_settings().protect_desktop_project_dirs:
+        return
+    if first[0] == ".anton":
         check_before_reading(base)
+        return
+    with pinned_dir(base) as parent:
+        if _could_open_as(parent, first[0], ".anton"):
+            check_before_reading(base)
 
 
 @contextmanager
@@ -983,9 +987,15 @@ def _opened_private_descendant(root: PinnedDir, names: tuple[str, ...]) -> Itera
     (private_project_folder). Folders this call makes below take the default
     mode, inside the 0700 .anton.
     """
-    # The spelling rule runs first, so a refused write makes no .anton.
-    if names:
-        _refuse_another_spelling(names[0], "memory", shown_as=".anton/memory")
+    if names and _another_spelling_of(names[0], "memory"):
+        # Check before creating .anton so an ambiguous write leaves no directory.
+        try:
+            with closing(open_pinned_child(root, ".anton")) as existing:
+                _refuse_another_name(existing, names[0], "memory", shown_as=".anton/memory")
+        except OSError as exc:
+            if exc.errno not in {errno.ENOENT, errno.ELOOP, errno.ENOTDIR}:
+                raise
+            raise HTTPException(status_code=400, detail="Write under .anton/memory as it is spelled") from exc
     memory = bool(names) and names[0] == "memory"
     with private_project_folder(root, memory=memory) as folder:
         if names and not memory:
@@ -2366,7 +2376,7 @@ def _opens_anton(root: PinnedDir, name: str) -> bool:
     check in _ProjectImport.check would otherwise refuse it later as a
     variant in case or accents.
     """
-    return name != ".anton" and _same_entry(root, name, ".anton")
+    return name != ".anton" and _same_entry(root, name, ".anton") is True
 
 
 def _refuse_an_anton_alias(root: PinnedDir, tops: Iterable[str]) -> None:

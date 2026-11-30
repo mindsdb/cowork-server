@@ -1,7 +1,6 @@
 """Database connection and session management using SQLAlchemy"""
 
 import hashlib
-import os
 import re
 import time
 from collections.abc import Callable
@@ -146,11 +145,11 @@ def keep_the_database_to_the_users_files(db_uri: str) -> None:
     file is none of the user's data, so it is removed, with a warning that
     names it: the folder that holds it is the user's own. A database file
     another account owns, or a link to one, raises PrivateFolderRefused
-    naming it. Each counts by is_the_users_file. Elsewhere, where the
+    naming it. Unreadable ownership metadata stops startup and preserves the file. Elsewhere, where the
     operator's files stay as they are (protect_desktop_project_dirs), and for
     a database that isn't a SQLite file, it does nothing.
     """
-    from cowork.common.private_project import PrivateFolderRefused, is_the_users_file, shown_from_home
+    from cowork.common.private_project import PrivateFolderRefused, check_sqlite_file, shown_from_home
 
     if not get_app_settings().protect_desktop_project_dirs:
         return
@@ -161,7 +160,7 @@ def keep_the_database_to_the_users_files(db_uri: str) -> None:
         return
     if database is None:
         return
-    if os.path.lexists(database) and not is_the_users_file(database):
+    if check_sqlite_file(database):
         raise PrivateFolderRefused(
             f"{shown_from_home(database)} belongs to another account on this computer, or is a link to a file "
             "that isn't yours, so Cowork won't open it. Remove it, or ask an administrator to, and restart Cowork.",
@@ -169,18 +168,8 @@ def keep_the_database_to_the_users_files(db_uri: str) -> None:
         )
     for suffix in _SQLITE_COMPANIONS:
         companion = database.with_name(database.name + suffix)
-        if not os.path.lexists(companion) or is_the_users_file(companion):
+        if not check_sqlite_file(companion, remove_foreign=True):
             continue
-        try:
-            companion.unlink()
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise PrivateFolderRefused(
-                f"{shown_from_home(companion)} belongs to another account on this computer, and Cowork couldn't "
-                f"remove it ({exc.strerror or exc}). Remove it, or ask an administrator to, and restart Cowork.",
-                reason="another_account",
-            ) from exc
         logger.warning(
             "Removed %s from beside the database: another account owns it, or it is a link to a file that isn't yours",
             shown_from_home(companion),

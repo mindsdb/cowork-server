@@ -31,7 +31,7 @@ from cowork.common.private_project import (
     EntryNotTheUsers,
     PrivateFolderRefused,
     check_the_users_folder,
-    first_entry_not_the_users,
+    copy_project_skills,
     pinned_project,
     private_project_folder,
     shown_from_home,
@@ -81,7 +81,6 @@ from cowork.services.projects import display_label, is_comparison_sandbox
 from cowork.services.skill_links import (
     checks_project_skills,
     links_apply_to,
-    make_private_skills_folder,
     sync_turn_skill_links,
 )
 from cowork.services.skills import artifact_skill_dirs, link_turn_skills, reads_shared_skills
@@ -471,44 +470,6 @@ def _warn_project_skill_left_out(entry: Path, found: EntryNotTheUsers) -> None:
         shown_from_home(found.path),
         extra={"event": "project_skill_left_out", "reason": found.refusal().reason},
     )
-
-
-def _the_users_project_skills(skills_dir: Path) -> list[str] | None:
-    """The names in the project's ``skills_dir`` that a turn keeps when it leaves any out; None when it keeps the folder as it is.
-
-    For a project checks_project_skills names. anton reads its skills root by
-    name at each list and each recall, all through the turn, so the check
-    closes the folder to other accounts first (first_entry_not_the_users with
-    ``close_as``): on POSIX ``skills_dir`` and each folder below it that the
-    check enters lose their group and other bits, and on Windows
-    ``skills_dir`` gets the owner-only list a project's .anton gets. While no
-    other account can change the project folder or a folder above it, none
-    can then add an entry or swap one the check kept while the turn runs. On
-    POSIX the turn warns where one can (warn_of_folders_others_can_change in
-    _initialize_workspace). An entry counts only while it, and everything
-    below it, is the user's own, as the server's canonical skill store counts
-    a skill (SkillService._is_the_users_skill). A link counts by its own owner and is
-    never followed, so the links this server makes there to the user's skills
-    (reconcile_skill_links) count, and so does a link the user made. Each
-    entry left out gets a warning that names it, and when ``skills_dir``
-    itself isn't the user's, every entry in it is left out. A missing folder
-    leaves nothing out. A folder whose mode or list can't be changed raises
-    PrivateFolderRefused naming it.
-    """
-    found = first_entry_not_the_users(skills_dir, close_as="skills")
-    if found is None:
-        return None
-    if found.path == skills_dir:
-        _warn_project_skill_left_out(skills_dir, found)
-        return []
-    kept: list[str] = []
-    for name in sorted(os.listdir(skills_dir)):
-        below = first_entry_not_the_users(skills_dir / name)
-        if below is None:
-            kept.append(name)
-        else:
-            _warn_project_skill_left_out(skills_dir / name, below)
-    return kept
 
 
 def _inside_project(base: Path, *, folder: Path) -> Path:
@@ -1992,12 +1953,9 @@ class AntonHarness:
         if sandboxed:
             refuse_a_linked_project(base)
 
-        # Per-project skills. A desktop project outside the Cowork home gets
-        # its skills/ closed and checked here (checks_project_skills), and one
-        # the server makes there is 0700.
+        # Adopted desktop projects keep their sharing permissions.
         project_skills_dir = base / "skills"
         skills_checked = checks_project_skills(base)
-        make_private_skills_folder(base)
         _make_project_folder(base, project_skills_dir, sandboxed=sandboxed)
         anton_settings.skills_root = project_skills_dir
 
@@ -2482,22 +2440,16 @@ class AntonHarness:
                     read_only_dirs.append(turn_skills_dir)
                 anton_settings.skills_root = turn_skills_dir
             if skills_checked and anton_settings.skills_root == project_skills_dir:
-                # The folder is closed to other accounts, then checked. An
-                # entry there that isn't the user's is left out: the turn's
-                # skills root is then a folder in its scratch folder that
-                # links only the user's own entries.
-                kept = await run_efs(
-                    partial(_the_users_project_skills, project_skills_dir), scope=_units_scope()
+                if turn_scratch_dir is None:
+                    turn_scratch_dir = _new_turn_scratch_dir()
+                kept_skills_dir = turn_scratch_dir / "project-skills"
+                omitted = await run_efs(
+                    partial(copy_project_skills, project_skills_dir, kept_skills_dir), scope=_units_scope()
                 )
-                if kept is not None:
-                    if turn_scratch_dir is None:
-                        turn_scratch_dir = _new_turn_scratch_dir()
-                    kept_skills_dir = turn_scratch_dir / "project-skills"
-                    sync_turn_skill_links(
-                        skills_dir=kept_skills_dir, wanted={name: project_skills_dir / name for name in kept}
-                    )
-                    read_only_dirs.append(kept_skills_dir)
-                    anton_settings.skills_root = kept_skills_dir
+                for entry, found in omitted:
+                    _warn_project_skill_left_out(entry, found)
+                read_only_dirs.append(kept_skills_dir)
+                anton_settings.skills_root = kept_skills_dir
             # The skills an artifact build follows without a recall (anton's
             # SkillStore.list_for_artifacts): the host's, the managed folder's
             # and the asker's own, never one another person shares, whose text

@@ -87,33 +87,10 @@ def links_apply_to(scope: TenantScope | None) -> bool:
 
 
 def checks_project_skills(base: Path) -> bool:
-    """Whether the server keeps the ``skills/`` of the project at ``base`` private itself.
-
-    On the desktop (protect_desktop_project_dirs), for a project whose folder
-    lies outside the Cowork home, such as one the user adopted. The desktop
-    app's one-time pass checks every entry in the home, a project's skills/
-    there included, but no pass reaches a folder outside it, which an older
-    build may have left open to other accounts where the umask allowed it.
-    anton loads every folder in its skills root that holds a SKILL.md, its
-    scripts included (SkillStore), so a skill another account put there would
-    steer the agent as the user. Such a folder is made 0700
-    (make_private_skills_folder), and each turn closes and checks it before
-    anton reads it (the harness's _the_users_project_skills).
-    """
+    """Whether the desktop snapshots skills from this project outside its private home for each turn."""
     if not get_app_settings().protect_desktop_project_dirs:
         return False
     return not Path(os.path.realpath(base)).is_relative_to(os.path.realpath(cowork_home()))
-
-
-def make_private_skills_folder(base: Path) -> None:
-    """Make the ``skills/`` of the project at ``base`` 0700 when it is missing and checks_project_skills names the project.
-
-    The folder is otherwise left to its caller, which makes it at the
-    umask's mode when it needs it. On Windows each turn gives the folder the
-    owner-only list a project's .anton gets.
-    """
-    if checks_project_skills(base):
-        (base / "skills").mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
 def _canon_root() -> Path:
@@ -318,7 +295,6 @@ def reconcile_skill_links(skill: Skill) -> None:
         link = safe_join_lexical(project.path / "skills", skill.name)
         try:
             if project.name in desired and canon.exists():
-                make_private_skills_folder(project.path)
                 _ensure_symlink(link, canon)
             else:
                 _remove_link(link)
@@ -357,7 +333,6 @@ def reconcile_project(
     if selected_project is None:
         return
     for name, canon in project_skill_dirs(skills, project_name=selected_project.name):
-        make_private_skills_folder(selected_project.path)
         _ensure_symlink(safe_join_lexical(selected_project.path / "skills", name), canon)
 
 
