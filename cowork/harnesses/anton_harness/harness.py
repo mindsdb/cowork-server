@@ -14,6 +14,7 @@ from uuid import UUID
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.build_info import account_kwargs, supported_kwargs, surface_kwarg
+from cowork.desktop_sandbox import build_seatbelt_sandbox
 from cowork.code_sandbox import (
     build_cell_sandbox,
     code_sandbox_on,
@@ -2379,6 +2380,11 @@ class AntonHarness:
             cell_sandbox = await asyncio.to_thread(
                 build_cell_sandbox, scope=turn_scope, project_dir=base, read_only_dirs=read_only_dirs,
             )
+            # The desktop's Seatbelt sandbox for the same spawns, None when it
+            # is off; never with the Landlock policy.
+            seatbelt_sandbox = None if cell_sandbox is not None else await asyncio.to_thread(
+                build_seatbelt_sandbox, project_dir=base, read_only_dirs=read_only_dirs,
+            )
             # None with live apps off, for a turn that names nobody with an
             # email, or on a comparison side, and then not passed at all.
             live_app_host = (
@@ -2494,6 +2500,9 @@ class AntonHarness:
                 # refuses the sandbox on an anton without the field, and a
                 # dropped policy would run every cell unlocked.
                 **({"cell_sandbox": cell_sandbox} if cell_sandbox is not None else {}),
+                # Passed directly too: startup refuses COWORK_DESKTOP_SANDBOX=on
+                # on an anton without the field.
+                **({"seatbelt_sandbox": seatbelt_sandbox} if seatbelt_sandbox is not None else {}),
                 # Passed directly as well: create_app refuses live apps on an
                 # anton whose ChatSessionConfig takes no live_app_host.
                 **({"live_app_host": live_app_host} if live_app_host is not None else {}),
