@@ -20,6 +20,9 @@ from cowork.schemas.connectors import (
     DirectSaveRequest,
     DirectSaveResponse,
     PatchPickedFilesBody,
+    TOOL_CONTEXT_DESCRIPTION_CHARS,
+    ToolContextRequest,
+    ToolContextResponse,
 )
 from cowork.services.connectors import app_held
 from cowork.services.connectors.catalog import ConnectorCatalog
@@ -108,6 +111,54 @@ async def list_connections(scope: ScopeDep, request: Request):
         ]
     specs = await run_db(lambda session: ConnectorCatalog(session).get_connectors(), scope=scope)
     return ConnectionsService(scope).list(specs)
+
+
+def _anton_tool_context():
+    """anton's MCP tool-context helper, or ``None`` when the installed anton
+    predates it, so an older anton shows no sizes instead of failing."""
+    try:
+        # Optional: only anton releases with the helper have this module.
+        from anton.core.mcp.tool_context import describe_mcp_tool_context_async
+    except ImportError:
+        return None
+    return describe_mcp_tool_context_async
+
+
+# AuthenticatedInOrgMode, and the app secret where the server holds one: the
+# route opens a live session to each MCP server with its stored token, which
+# other code on the desktop must not trigger (as the custom MCP routes).
+@router.post(
+    "/tool-context",
+    response_model=ToolContextResponse,
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require_app_secret)],
+)
+async def connection_tool_context(body: ToolContextRequest, scope: ScopeDep):
+    """The MCP tools each of the caller's connections would send with a
+    message, with estimated sizes, leaving out the chat's turned-off ones.
+
+    Input: the chat's turned-off connections (at most
+    MAX_TOOL_CONTEXT_DISABLED). Output: one entry per MCP connection, in turn
+    order, with tool names as the turn registers them. Opens and closes one
+    MCP session per connection. Org mode, whose turns run in a pod, and an
+    anton without the helper answer an empty list.
+    """
+    describe = _anton_tool_context()
+    if scope.org_mode or describe is None:
+        return ToolContextResponse(connections=[])
+    hidden = frozenset((item.engine, item.name) for item in body.disabled_connections)
+
+    def _read() -> tuple[object, list[dict]]:
+        """The scope's turn vault without the hidden connections, and its
+        connection list; runs on the file store's threads (run_efs)."""
+        vault = app_held.scoped_turn_vault(scope, hidden)
+        return vault, vault.list_connections()
+
+    vault, connections = await run_efs(_read, scope=scope)
+    rows = await describe(vault, connections)
+    for row in rows:
+        for tool in row["tools"]:
+            tool["description"] = tool["description"][:TOOL_CONTEXT_DESCRIPTION_CHARS]
+    return ToolContextResponse(connections=rows)
 
 
 # Non-secret fields surfaced from auth's connection-detail response —
