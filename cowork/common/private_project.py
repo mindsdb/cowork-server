@@ -85,6 +85,7 @@ from cowork.common.paths import (
     dir_stat,
     dir_unlink,
     is_child_name,
+    open_fd,
     open_pinned_child,
     pinned_dir,
     read_bounded,
@@ -1849,7 +1850,7 @@ def _mounted_entry(parent_fd: int | None, name: str, parent_mount: str | None) -
         return False
     # O_PATH needs no read permission and never opens a device for I/O.
     flags = getattr(os, "O_PATH", os.O_RDONLY) | O_NOFOLLOW | O_NONBLOCK
-    fd = os.open(name, flags, dir_fd=parent_fd)
+    fd = open_fd(name, flags, dir_fd=parent_fd)
     try:
         return _mount_id(fd) != parent_mount
     finally:

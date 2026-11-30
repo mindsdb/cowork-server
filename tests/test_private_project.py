@@ -2545,9 +2545,9 @@ async def test_a_desktop_turn_warns_once_and_goes_on_when_another_account_can_ch
     monkeypatch, tmp_path, caplog
 ):
     # A team folder that others in its group can write is the user's sharing
-    # model, as a team repository is. One of them could rename the checked
-    # .anton or skills/ away during the turn and put its own in its place, so
-    # the turn names the folder once, says how to close it, and runs.
+    # model, as a team repository is. A group member could replace the
+    # project directory after the check. The turn warns once about the
+    # writable parent and reads skills from its private snapshot.
     from tests._turns import built_turn
 
     def in_a_team_folder(project: Path) -> None:
@@ -2557,7 +2557,8 @@ async def test_a_desktop_turn_warns_once_and_goes_on_when_another_account_can_ch
     caplog.set_level(logging.WARNING)
     async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, before_build=in_a_team_folder) as turn:
         project = Path(turn.project.path)
-        assert turn.config.settings.skills_root == project / "skills"
+        assert turn.scratch is not None
+        assert turn.config.settings.skills_root == turn.scratch / "project-skills"
 
     [warning] = _others_can_change_warnings(caplog)
     assert warning.args == ("~/projects",)
