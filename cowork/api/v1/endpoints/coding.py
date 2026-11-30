@@ -371,8 +371,8 @@ async def inference_proxy(path: str, request: Request, session: SessionDep, scop
     dependencies=[Depends(require(WindowProof))],
 )
 def initialize_git(body: InitializeGitRequest):
-    """Make a folder on this computer a Git repository so tasks on it can use a worktree."""
-    return _call(_service().initialize_git, body.path)
+    """Make a folder, or a project's folders, on this computer ready for a worktree task."""
+    return _call(_service().initialize_git, body.path, body.project_id)
 
 
 @router.get("/workspace/inspect")
