@@ -42,7 +42,7 @@ def resolve_timezone(name: str | None) -> ZoneInfo:
             return ZoneInfo("UTC")
     try:
         return ZoneInfo(name)
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ValueError):
         return ZoneInfo("UTC")
 
 

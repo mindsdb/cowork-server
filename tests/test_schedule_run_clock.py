@@ -41,8 +41,9 @@ def test_the_block_gives_the_tasks_local_date_not_the_utc_one(zone, now, local):
     assert local in block
 
 
-def test_an_unknown_zone_falls_back_to_utc_like_the_schedule_does():
-    assert "set to UTC time" in run_clock_block("Not/AZone", LA_EVENING)
+@pytest.mark.parametrize("zone", ["Not/AZone", "America/Los_Angeles/"])
+def test_an_invalid_stored_zone_falls_back_to_utc(zone):
+    assert "set to UTC time" in run_clock_block(zone, LA_EVENING)
 
 
 def _handler(schedule_timezone):
