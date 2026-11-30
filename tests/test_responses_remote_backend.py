@@ -449,6 +449,36 @@ async def test_produce_remote_passes_project_memory_to_turnqueue(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_memory_off_remote_turn_sends_no_project_memory_block(monkeypatch):
+    """A memory-off cloud turn must not hand the pod project memory that
+    exists on disk: _read_remote_turn_inputs(with_memory=not memory_off)
+    is the only thing standing between a stored lesson and the job."""
+    saved = {}
+    handler = _remote_handler(monkeypatch, saved)
+    stored = {"project": {"rules": "shared", "lessons": "learned"}}
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: stored))
+    captured = {}
+
+    async def fake_replies(**kwargs):
+        captured.update(kwargs)
+        yield "turn_completed", {}
+
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
+
+    await handler._produce_remote(
+        conv_id=uuid4(),
+        input_text="hi",
+        original_content="hi",
+        model="anton",
+        harness_id="anton",
+        buffer=_FakeBuffer(),
+        memory_off=True,
+    )
+
+    assert captured["memory"] is None
+
+
+@pytest.mark.asyncio
 async def test_produce_remote_passes_started_at_to_turnqueue(monkeypatch):
     saved = {}
     handler = _remote_handler(monkeypatch, saved)

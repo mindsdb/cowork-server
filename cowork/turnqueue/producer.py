@@ -1255,8 +1255,8 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     and on a reused one whose mount disagrees. A controller that predates
     this field drops it and keeps mounting the person's global tier, which
     anton reads straight off disk unaffected by whether `memory` above
-    carries project slots: the desktop refusal for "memory": "off" only
-    comes off once this flag is honored end to end."""
+    carries project slots: the controller change has to ship first, or a
+    memory-off turn still gets the old global mount."""
     settings = TurnQueueSettings()
     scope = scope_for_identity(org_id=org_id, user_id=user_id)
     try:
