@@ -779,9 +779,9 @@ async def test_the_api_reports_state_and_the_pause_actions_change_it(made, turns
 
     async with _client() as client:
         shown = (await client.get(f"/api/v1/schedules/{schedule_id}")).json()
-        assert (shown["state"], shown["pausedAt"], shown["consecutiveFailures"]) == ("active", None, 0)
+        assert (shown["state"], shown["consecutiveFailures"]) == ("active", 0)
         paused = (await client.post(f"/api/v1/schedules/{schedule_id}/pause")).json()
-        assert paused["state"] == "paused" and paused["pausedAt"] is not None
+        assert paused["state"] == "paused" and paused["stateChangedAt"] is not None
         resumed = (await client.post(f"/api/v1/schedules/{schedule_id}/resume")).json()
         assert resumed["state"] == "active"
 

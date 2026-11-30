@@ -230,10 +230,7 @@ class ScheduleResponse(CamelResponse):
         """Which of pause and resume the task allows now."""
         return allowed_actions(self)
 
-    # Older clients read the state from these. Kept for one release.
-    def _since(self, state: ScheduleState) -> datetime | None:
-        return self.state_changed_at if self.state == state else None
-
+    # Older clients read these. Kept for one release.
     @computed_field
     @property
     def enabled(self) -> bool:
@@ -241,18 +238,8 @@ class ScheduleResponse(CamelResponse):
 
     @computed_field
     @property
-    def paused_at(self) -> datetime | None:
-        return self._since(ScheduleState.paused)
-
-    @computed_field
-    @property
     def auto_paused_at(self) -> datetime | None:
-        return self._since(ScheduleState.auto_paused)
-
-    @computed_field
-    @property
-    def missed_at(self) -> datetime | None:
-        return self._since(ScheduleState.missed)
+        return self.state_changed_at if self.state == ScheduleState.auto_paused else None
 
 
 class RunTrigger(str, Enum):

@@ -6,6 +6,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from enum import Enum
 
+from cowork.common.datetime_utils import ensure_utc
+
 
 class ScheduleState(str, Enum):
     active = "active"
@@ -71,8 +73,7 @@ def sources(event: ScheduleEvent) -> list[str]:
 
 def time_left(schedule, now: datetime) -> bool:
     """False for a one-off whose time has passed, which can't be resumed."""
-    at = schedule.next_run_at
-    return schedule.cadence != "once" or (at if at.tzinfo else at.replace(tzinfo=timezone.utc)) > now
+    return schedule.cadence != "once" or ensure_utc(schedule.next_run_at) > now
 
 
 def allowed_actions(schedule, now: datetime | None = None) -> list[str]:
