@@ -62,7 +62,7 @@ import shutil
 import stat
 import sys
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -1119,6 +1119,9 @@ class SkillCopyOutcome(NamedTuple):
     left_out: SkippedSkillEntry | None
     # The entries left out, each alone, of a skill the turn has.
     skipped: tuple[SkippedSkillEntry, ...]
+    # The store's folder the entry links to, which the turn reads in place of
+    # a copy (copy_project_skills' ``store_skills``); None for a copy.
+    in_store: Path | None = None
 
 
 class _OwnersOnTheProjectsDisk:
@@ -1200,7 +1203,9 @@ class _SkillCopy:
             self.left_out = skipped
 
 
-def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcome]:
+def copy_project_skills(
+    source: Path, destination: Path, *, store_skills: Collection[Path] = ()
+) -> list[SkillCopyOutcome]:
     """Copy the user's own skills in the project's ``source`` folder into ``destination``, a fresh private folder.
 
     For a desktop project outside the Cowork home (checks_project_skills): the
@@ -1225,6 +1230,16 @@ def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcom
     The copy makes no file where it reads, not even a probe of who owns what:
     where an entry reports a foreign owner, it asks the project's .anton
     whether the disk records owners (_OwnersOnTheProjectsDisk).
+
+    ``store_skills`` are the folders of the user's own skills in the Cowork
+    home's store that the caller has checked (artifact_skill_dirs), as the
+    desktop's fan-out links them into each project (reconcile_project). An
+    entry at the top of ``source`` that is a link of the user's to one of
+    them is not copied: its outcome names that folder (``in_store``), for
+    the caller to link from ``destination``. The turn then reads the skill in
+    the store, which the desktop keeps private, so an artifact build still
+    follows it (anton's skills_artifact_roots) and its stats.json updates
+    stay with it.
     """
     outcomes: list[SkillCopyOutcome] = []
     turn = _CopyBudget(bytes_left=SKILL_COPY_TURN_MAX_BYTES, entries_left=SKILL_COPY_TURN_MAX_ENTRIES)
@@ -1259,7 +1274,12 @@ def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcom
         # again, so a link below skills/ back to either, or a skills/ that
         # links to a folder above the copy, stops there.
         never_again = {*root.seen, (copy_folder.st_dev, copy_folder.st_ino)}
+        in_the_store = _the_stores_skills(store_skills)
         for name in names:
+            in_store = _links_to_the_store(root.folder, name, in_the_store, owners=owners)
+            if in_store is not None:
+                outcomes.append(SkillCopyOutcome(source / name, None, (), in_store=in_store))
+                continue
             local = destination / name
             copy = _SkillCopy(turn=turn, owners=owners)
             left_out = (
@@ -1273,6 +1293,42 @@ def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcom
                     local.unlink(missing_ok=True)
             outcomes.append(SkillCopyOutcome(source / name, left_out, () if left_out else tuple(copy.skipped)))
     return outcomes
+
+
+def _the_stores_skills(store_skills: Collection[Path]) -> dict[tuple[int, int], Path]:
+    """The store's skill folders by identity, (device, inode), each as a stat finds it now; one that is gone is left out."""
+    found: dict[tuple[int, int], Path] = {}
+    for folder in store_skills:
+        try:
+            seen = os.stat(folder)
+        except OSError:
+            continue
+        if stat.S_ISDIR(seen.st_mode) and seen.st_ino:
+            found[(seen.st_dev, seen.st_ino)] = folder
+    return found
+
+
+def _links_to_the_store(
+    folder: PinnedDir, name: str, in_the_store: dict[tuple[int, int], Path], *, owners: _OwnersOnTheProjectsDisk
+) -> Path | None:
+    """The store's folder that the entry ``name`` in ``folder`` links to, when it is a link of the user's to one; else None.
+
+    The entry is then read no further: the caller links the store's folder
+    itself, so a link swapped after this check changes nothing the turn
+    reads. Anything else, an error included, is left to the copy, which
+    reads it as any other entry.
+    """
+    if not in_the_store:
+        return None
+    path = folder.path / name
+    try:
+        seen = dir_lstat(folder, name)
+        if not _is_link(seen) or _skill_entry_owner(path, seen=seen, owners=owners) is not None:
+            return None
+        target = dir_stat(folder, name, follow_symlinks=True)
+    except OSError:
+        return None
+    return in_the_store.get((target.st_dev, target.st_ino))
 
 
 class _SkillsRoot(NamedTuple):

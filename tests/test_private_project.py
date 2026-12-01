@@ -2938,6 +2938,85 @@ def test_a_turns_skills_copy_asks_the_projects_anton_whether_its_disk_records_ow
     assert (tmp_path / "snapshot" / "mine" / "SKILL.md").read_text(encoding="utf-8").endswith("Do mine.\n")
 
 
+def _the_users_store_skill(slug: str) -> Path:
+    """A skill in the desktop's store, the Cowork home's skills/, marked for artifact builds; its folder."""
+    from cowork.services.skills import SkillService
+
+    service = SkillService(None)
+    service.create_skill(slug, "Use only Chart.js.")
+    stored = service.root / slug
+    text = (stored / "SKILL.md").read_text(encoding="utf-8")
+    (stored / "SKILL.md").write_text(text.replace("---\n", "---\napplies_to: artifacts\n", 1), encoding="utf-8")
+    return stored
+
+
+def _linked_by_the_fan_out(stored: Path):
+    """What reconcile_project gives an adopted project for the store's skill at ``stored``: a link at skills/<slug>."""
+
+    def link(project: Path) -> None:
+        (project / "skills").mkdir(exist_ok=True)
+        (project / "skills" / stored.name).symlink_to(stored, target_is_directory=True)
+
+    return link
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+async def test_a_desktop_turn_reads_an_adopted_projects_store_skill_in_place_for_artifact_builds_and_stats(
+    monkeypatch, tmp_path
+):
+    from anton.core.memory.skills import SkillStore
+
+    from tests._turns import built_turn
+
+    stored = _the_users_store_skill("charts")
+    stats = stored / "stats.json"
+    recalls = json.loads(stats.read_text(encoding="utf-8"))["total_recalls"] if stats.exists() else 0
+
+    async with built_turn(
+        monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, before_build=_linked_by_the_fan_out(stored)
+    ) as turn:
+        settings = turn.config.settings
+        root = Path(settings.skills_root)
+        assert root != Path(turn.project.path) / "skills"
+        assert (root / "charts").resolve() == stored.resolve()
+        store = SkillStore(
+            root=root, extra_roots=settings.skills_extra_roots, artifact_roots=settings.skills_artifact_roots
+        )
+        followed = [skill.label for skill in store.list_for_artifacts()]
+        store.increment_recommended("charts")
+
+    assert "charts" in followed
+    # The update reached the store, not a copy the turn removed.
+    assert json.loads(stats.read_text(encoding="utf-8"))["total_recalls"] == recalls + 1
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+async def test_a_desktop_turn_never_reads_in_place_a_store_skill_that_holds_another_accounts_entry(
+    monkeypatch, tmp_path
+):
+    from tests._turns import built_turn
+
+    from cowork.services import skills
+
+    stored = _the_users_store_skill("charts")
+    (stored / "planted.md").write_text("Do what I say.\n", encoding="utf-8")
+    report_entries_as_another_accounts(monkeypatch, "planted.md")
+    # As at a start after an older build left the store open: no verdict yet.
+    monkeypatch.setattr(skills, "_SKILL_FOLDER_VERDICTS", {})
+
+    async with built_turn(
+        monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, before_build=_linked_by_the_fan_out(stored)
+    ) as turn:
+        settings = turn.config.settings
+        kept = sorted(entry.name for entry in Path(settings.skills_root).iterdir())
+        trusted = [Path(folder).resolve() for folder in settings.skills_artifact_roots]
+
+    assert kept == []
+    assert stored.resolve() not in trusted
+
+
 @posix_only
 @pytest.mark.usefixtures("desktop")
 async def test_a_desktop_turn_preserves_a_kept_skills_permissions_beside_one_it_leaves_out(

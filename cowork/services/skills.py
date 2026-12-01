@@ -696,14 +696,21 @@ def artifact_skill_dirs(
     store. anton follows a skill marked ``applies_to: artifacts`` only when
     its folder, links resolved, sits under one of these roots
     (SkillStore.list_for_artifacts), so another person's text never steers
-    the asker's build unasked.
+    the asker's build unasked. On the desktop, a folder that holds an entry
+    another account owns is never among them (SkillService._is_the_users_skill):
+    a desktop turn reads these folders in place of a copy where an adopted
+    project's skills/ links to them (copy_project_skills).
     """
     service = SkillService(scope, off_for_me=off_for_me)
     changer = turn_changer_for(scope, resource=PersonalResource.SKILLS)
     own: list[Path] = []
     for turn_skill in linked_turn_skills(service=service, project_name=project_name):
         skill = _skill_from_dir(turn_skill.path)
-        if skill is not None and (changer is None or changer.may_change(skill.created_by)):
+        if (
+            skill is not None
+            and (changer is None or changer.may_change(skill.created_by))
+            and service._is_the_users_skill(turn_skill.path)
+        ):
             own.append(turn_skill.path)
     return tuple(own)
 

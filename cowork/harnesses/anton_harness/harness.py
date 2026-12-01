@@ -2543,28 +2543,43 @@ class AntonHarness:
                 if turn_skills_dir != project_skills_dir:
                     read_only_dirs.append(turn_skills_dir)
                 anton_settings.skills_root = turn_skills_dir
+            # The asker's own skills in the store that an artifact build
+            # follows without a recall (anton's SkillStore.list_for_artifacts).
+            own_artifact_skill_dirs = artifact_skill_dirs(
+                scope=turn_scope,
+                project_name=conversation.project.name,
+                off_for_me=off_for_me,
+            )
             if skills_checked and anton_settings.skills_root == project_skills_dir:
                 if turn_scratch_dir is None:
                     turn_scratch_dir = _new_turn_scratch_dir()
                 kept_skills_dir = turn_scratch_dir / "project-skills"
                 copied = await run_efs(
-                    partial(copy_project_skills, project_skills_dir, kept_skills_dir), scope=_units_scope()
+                    partial(
+                        copy_project_skills,
+                        project_skills_dir,
+                        kept_skills_dir,
+                        store_skills=own_artifact_skill_dirs,
+                    ),
+                    scope=_units_scope(),
                 )
                 _report_project_skills(copied)
-                read_only_dirs.append(kept_skills_dir)
+                # A project skill that links to one of those store folders
+                # is read there, through a link in the turn's own folder, not
+                # copied: an artifact build still follows it, and anton's
+                # stats.json updates stay with it.
+                in_store = {outcome.skill.name: outcome.in_store for outcome in copied if outcome.in_store}
+                sync_turn_skill_links(skills_dir=kept_skills_dir, wanted=in_store)
+                read_only_dirs += [kept_skills_dir, *in_store.values()]
                 anton_settings.skills_root = kept_skills_dir
-            # The skills an artifact build follows without a recall (anton's
-            # SkillStore.list_for_artifacts): the host's, the managed folder's
-            # and the asker's own, never one another person shares, whose text
-            # would otherwise steer every build the asker runs.
+            # The skills an artifact build follows without a recall: the
+            # host's, the managed folder's and the asker's own, never one
+            # another person shares, whose text would otherwise steer every
+            # build the asker runs.
             anton_settings.skills_artifact_roots = [
                 HOST_SKILLS_DIR,
                 *managed_skill_dirs.values(),
-                *artifact_skill_dirs(
-                    scope=turn_scope,
-                    project_name=conversation.project.name,
-                    off_for_me=off_for_me,
-                ),
+                *own_artifact_skill_dirs,
             ]
             read_only_dirs += anton_settings.skills_extra_roots
             read_only_dirs += [Path(row.path).parent for row in attachment_rows or () if row.path]
