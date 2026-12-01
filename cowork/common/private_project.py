@@ -1716,7 +1716,8 @@ def copy_project_skills(
     caches, package folders and virtual environments, and whatever is past
     the copy's limits (SKILL_COPY_FILE_MAX_BYTES and the totals beside it):
     a turn copies each folder in name order, its files first, so the limits
-    always cut the same entries. Returns one outcome per entry at the top of
+    always cut the same entries. A skill left out whole counts toward none of
+    the turn's totals. Returns one outcome per entry at the top of
     ``source``.
 
     ``source`` may be a link the user owns to a folder the user owns, such as
@@ -1784,11 +1785,15 @@ def copy_project_skills(
                 continue
             local = destination / name
             copy = _SkillCopy(turn=turn, owners=owners)
+            # A skill left out whole takes nothing of the turn's totals, so
+            # what it copied before it was dropped is given back.
+            turn_left = (turn.bytes_left, turn.entries_left)
             left_out = (
                 _copy_skill_entry(root.folder, name, local, copy=copy, ancestors=set(never_again), depth=0)
                 or copy.left_out
             )
             if left_out is not None:
+                turn.bytes_left, turn.entries_left = turn_left
                 if local.is_dir() and not local.is_symlink():
                     shutil.rmtree(local)
                 else:
@@ -1992,7 +1997,8 @@ def _copy_skill_entry(
     an administrator's entry that isn't a link is copied when it has no
     group or other write bit and the user can read it, and is left out alone
     as ROOT_OWNED when not (_skill_entry_owner). A name the copy never
-    copies is left out before anything reads it. A folder that holds a
+    copies is left out before anything reads it, and so is a link whose
+    target has such a name. A folder that holds a
     pyvenv.cfg is a Python virtual environment, left out alone
     (VIRTUAL_ENVIRONMENT), by the marker's owner (_skill_entry_owner):
     another account's marker drops the skill (ANOTHER_ACCOUNT), and root's
@@ -2050,6 +2056,11 @@ def _copy_skill_entry(
             if not os.path.samestat(seen, dir_lstat(parent, name)):
                 return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
             target = parent.path / target_name
+            # A link to a name the copy never copies, such as deps ->
+            # node_modules or src -> .git, is left out by that name too.
+            if target.name not in ("", ".", "..") and _left_out_by_name(target.name):
+                copy.skip(link or path, SkillCopySkip.EXCLUDED, depth=depth, name=destination.name)
+                return None
             with ExitStack() as target_held:
                 if os.name == "nt":
                     target_parent = _hold_windows_skills_folder(target_held, target.parent)

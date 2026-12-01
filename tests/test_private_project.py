@@ -3071,6 +3071,50 @@ def test_a_skill_past_the_turns_total_keeps_its_skill_file(tmp_path, monkeypatch
 
 @posix_only
 @pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("folder", ["node_modules", ".git"])
+def test_a_turns_copy_leaves_out_a_link_to_a_name_it_never_copies(tmp_path, folder):
+    # Before, deps -> node_modules copied up to a skill's 4,000,000 bytes of
+    # packages at every turn, past the rule that leaves node_modules out.
+    skills = tmp_path / "skills"
+    skill = _plant_skill(tmp_path, "s")
+    _write_bytes(skill / folder / "package" / "index.js", 100)
+    (skill / "deps").symlink_to(f"./{folder}", target_is_directory=True)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert outcome.left_out is None
+    assert outcome.skipped == (
+        SkippedSkillEntry(skill / "deps", SkillCopySkip.EXCLUDED),
+        SkippedSkillEntry(skill / folder, SkillCopySkip.EXCLUDED),
+    )
+    assert _copied(tmp_path / "snapshot") == ["s", "s/SKILL.md"]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_skill_left_out_whole_gives_back_what_it_took_of_the_turns_total(tmp_path, monkeypatch):
+    # The first skill, in name order, copies a file before its SKILL.md is
+    # found too large and the skill dropped. Before, that file still counted
+    # against the turn's total, and cut the next skill.
+    skills = tmp_path / "skills"
+    dropped = skills / "a-dropped"
+    _write_bytes(dropped / "SKILL.md", private_project.SKILL_COPY_FILE_MAX_BYTES + 1)
+    _write_bytes(dropped / "data.txt", 900)
+    kept = _plant_skill(tmp_path, "b-kept")
+    _write_bytes(kept / "tool.py", 500)
+    monkeypatch.setattr(private_project, "SKILL_COPY_TURN_MAX_BYTES", 1_000)
+
+    outcomes = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert [(outcome.left_out, outcome.skipped) for outcome in outcomes] == [
+        (SkippedSkillEntry(dropped / "SKILL.md", SkillCopySkip.OVER_SIZE_CAP), ()),
+        (None, ()),
+    ]
+    assert _copied(tmp_path / "snapshot") == ["b-kept", "b-kept/SKILL.md", "b-kept/tool.py"]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
 def test_a_turns_copy_of_a_linked_folder_with_many_files_stops_at_the_skills_entries(tmp_path):
     # The name rules can't see a link to a big folder of the user's: only the
     # entry total stops it.
