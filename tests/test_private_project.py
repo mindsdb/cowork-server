@@ -3151,6 +3151,40 @@ def test_a_turns_copy_leaves_out_a_projects_skills_link_to_a_file(tmp_path):
     assert outcome.left_out == SkippedSkillEntry(project / "skills", SkillCopySkip.NOT_A_FOLDER)
 
 
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize(
+    ("entry", "reason"),
+    [("file", SkillCopySkip.NOT_A_FOLDER), ("fifo", SkillCopySkip.NOT_A_FILE_OR_FOLDER)],
+    ids=["a-file", "a-fifo"],
+)
+def test_a_turns_copy_leaves_out_a_projects_skills_that_is_no_folder_saying_what_it_is(
+    tmp_path, monkeypatch, caplog, entry, reason
+):
+    # An adopted repository can hold a file named skills. Before, the copy
+    # said it changed while Cowork copied it, at every turn.
+    from cowork.harnesses.anton_harness import harness
+
+    project = tmp_path / "project"
+    project.mkdir()
+    if entry == "file":
+        (project / "skills").write_text("not a folder", encoding="utf-8")
+    else:
+        os.mkfifo(project / "skills")
+    caplog.set_level(logging.WARNING)
+
+    outcomes = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+    harness._report_project_skills(outcomes)
+
+    assert outcomes == [
+        private_project.SkillCopyOutcome(project / "skills", SkippedSkillEntry(project / "skills", reason), ())
+    ]
+    shown = private_project.shown_from_home(project / "skills")
+    [warning] = [record for record in caplog.records if getattr(record, "event", None) == "project_skill_left_out"]
+    assert (warning.reason, warning.args) == (reason.value, (shown, shown))
+    assert "changed while Cowork copied it" not in warning.getMessage()
+
+
 def _a_library_root_installed(monkeypatch, tmp_path: Path, *, under: Path | None = None) -> Path:
     """A skills library root owns, with one skill, as an administrator installs one under /opt, linked as the project's skills/.
 

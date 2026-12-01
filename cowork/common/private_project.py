@@ -1531,7 +1531,7 @@ class SkillCopySkip(StrEnum):
     ROOT_OWNED = "root_owned"
     # A FIFO, a socket or a device.
     NOT_A_FILE_OR_FOLDER = "not_a_file_or_folder"
-    # A skills/ that is a link to a file.
+    # A skills/ that is a file, or a link to a file.
     NOT_A_FOLDER = "not_a_folder"
     # A folder another disk is mounted on.
     OTHER_DEVICE = "other_device"
@@ -1844,7 +1844,9 @@ def _enter_skills_root(
 ) -> _SkillsRoot | SkippedSkillEntry | None:
     """Open the folder at the project's ``source``, its skills/, for a turn's copy, held open in ``held``; None when it is missing.
 
-    A real folder must be the user's, or root's or an administrator's with
+    A regular file at ``source`` is NOT_A_FOLDER, and a FIFO, a socket or a
+    device is NOT_A_FILE_OR_FOLDER, both by the lstat, before anything opens
+    it. A real folder must be the user's, or root's or an administrator's with
     no group or other write bit that the user can read (_skill_entry_owner).
     A link must be the user's own, by its own owner, and lead to a folder
     the user owns. A link that root or an administrator made, with one name,
@@ -1867,6 +1869,10 @@ def _enter_skills_root(
     except FileNotFoundError:
         return None
     if not _is_link(seen):
+        if stat.S_ISREG(seen.st_mode):
+            return SkippedSkillEntry(source, SkillCopySkip.NOT_A_FOLDER)
+        if not stat.S_ISDIR(seen.st_mode):
+            return SkippedSkillEntry(source, SkillCopySkip.NOT_A_FILE_OR_FOLDER)
         folder = _open_skills_folder(held, project, source)
         if folder is None:
             return SkippedSkillEntry(source, SkillCopySkip.CHANGED)

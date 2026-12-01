@@ -503,7 +503,8 @@ _SKILL_LEFT_OUT = {
         "Left %s out of the project's skills: %s is neither a file nor a folder"
     ),
     SkillCopySkip.NOT_A_FOLDER: (
-        "Left %s out of the project's skills: %s links to a file, not a folder. Point the link at a folder of yours"
+        "Left %s out of the project's skills: %s is a file, or a link to a file, not a folder. Make it a folder "
+        "of yours, or a link to one"
     ),
     SkillCopySkip.OTHER_DEVICE: (
         "Left %s out of the project's skills: %s is a folder another disk is mounted on, which Cowork doesn't copy"
