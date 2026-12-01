@@ -491,12 +491,13 @@ _SKILL_LEFT_OUT = {
         "Left %s out of the project's skills: %s leads back into a folder Cowork is already copying. Remove the link"
     ),
     SkillCopySkip.LINK_TARGET_NOT_THE_USERS: (
-        "Left %s out of the project's skills: %s links to a file or folder that belongs to another account on "
-        "this computer, or that your account can't reach. Remove the link, or point it at one of yours"
+        "Left %s out of the project's skills: %s is a link, and another account owns what it leads to or can "
+        "change it, or your account can't read it. Remove the link, or point it at a file or folder of yours"
     ),
     SkillCopySkip.ROOT_OWNED: (
-        "Left %s out of the project's skills: root owns %s, as a run with sudo can leave it. "
-        'Make it yours with sudo chown -R "$USER" on it'
+        "Left %s out of the project's skills: root or an administrator owns %s, and its group or others can "
+        'write it, or you can\'t read it. If it is in a folder of yours, make it yours with sudo chown -R "$USER" '
+        "on it"
     ),
     SkillCopySkip.NOT_A_FILE_OR_FOLDER: (
         "Left %s out of the project's skills: %s is neither a file nor a folder"

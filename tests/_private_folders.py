@@ -219,6 +219,33 @@ def report_paths_as(monkeypatch, *paths: Path, uid: int, gid: int | None = None)
     monkeypatch.setattr(os, "lstat", lstat_path)
 
 
+def report_identities_as(monkeypatch, *paths: Path, uid: int, gid: int | None = None) -> None:
+    """Make the entries at ``paths`` report ``uid`` as their owner, and ``gid``
+    as their group when given, however they are read: by full path, by name
+    in their folder, through a link, or by descriptor. Each is known by its
+    device and file number, as an entry root owns for real reports itself to
+    every stat."""
+    known = {(found.st_dev, found.st_ino) for found in (os.lstat(path) for path in paths)}
+    real_stat = os.stat
+    real_fstat = os.fstat
+
+    def owned(st: os.stat_result) -> os.stat_result:
+        if (st.st_dev, st.st_ino) not in known:
+            return st
+        st = with_uid(st, uid)
+        return st if gid is None else with_gid(st, gid)
+
+    def stat_any(path, *, dir_fd=None, follow_symlinks=True):
+        return owned(real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks))
+
+    def lstat_any(path, *, dir_fd=None):
+        return stat_any(path, dir_fd=dir_fd, follow_symlinks=False)
+
+    monkeypatch.setattr(os, "stat", stat_any)
+    monkeypatch.setattr(os, "lstat", lstat_any)
+    monkeypatch.setattr(os, "fstat", lambda fd: owned(real_fstat(fd)))
+
+
 def windows_user_sid() -> str:
     """The SID of the account the tests run as, from the process token."""
     import win32api

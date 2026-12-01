@@ -60,6 +60,7 @@ from tests._private_folders import (
     report_entries_as_another_accounts,
     report_entries_as_roots,
     report_folders_as_another_accounts,
+    report_identities_as,
     report_paths_as,
     windows_grants,
     windows_user_sid,
@@ -122,6 +123,28 @@ def _warnings(caplog) -> list[tuple[str, str]]:
 
 def _probes_left(folder: Path) -> list[str]:
     return [name for name in os.listdir(folder) if name.startswith(".cowork-owner-probe-")]
+
+
+#: A group the user isn't in, so an entry in it gives the user its others' bits.
+OTHER_GID = max([os.getegid(), *os.getgroups()]) + 1 if hasattr(os, "getegid") else -1
+
+
+#: An administrator's uid, which a test's account directory names (AccountDirectory.administrator_uids).
+ADMIN_UID = OTHER_UID + 1
+
+
+def _directory(*, members: dict[int, set[str]] | None = None, admin: bool = False) -> AccountDirectory:
+    """An account directory for the user ``me``, with ``members`` by gid and, with ``admin``, the administrator ``admin-user`` (ADMIN_UID)."""
+    return AccountDirectory(
+        user="me",
+        members={gid: frozenset(names) for gid, names in (members or {}).items()},
+        administrators=frozenset({"root", "admin-user"} if admin else {"root"}),
+        administrator_uids=frozenset({0, ADMIN_UID} if admin else {0}),
+    )
+
+
+def _use_directory(monkeypatch, directory: AccountDirectory) -> None:
+    monkeypatch.setattr(account_directory, "process_account_directory", lambda: directory)
 
 
 # ── the Windows owner and list rules, as anton and cowork pin them ──────────
@@ -2728,12 +2751,9 @@ def test_a_turn_omits_an_entire_skill_if_a_nested_file_cannot_be_validated(tmp_p
     assert (skill / "SKILL.md").read_text() == "owned notes"
 
 
-#: A file root owns that a virtual environment's interpreter link can lead
-#: to: the system Python where the runner has one, else the shell.
-_ROOTS_INTERPRETER = next(
-    (path for path in (Path("/usr/bin/python3"), Path("/bin/sh")) if os.name != "nt" and path.exists()),
-    Path("/bin/sh"),
-)
+#: A small program root owns, which a skill's link can lead to and a turn's
+#: copy can hold whole, below SKILL_COPY_FILE_MAX_BYTES, on macOS and Linux.
+_ROOTS_PROGRAM = Path("/usr/bin/env")
 
 
 def _harness_records(caplog, *, level: int) -> list[logging.LogRecord]:
@@ -2746,44 +2766,48 @@ def _harness_records(caplog, *, level: int) -> list[logging.LogRecord]:
 
 @posix_only
 @pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0 or _ROOTS_INTERPRETER.stat().st_uid != 0,
+    os.name == "nt" or os.geteuid() == 0 or not _ROOTS_PROGRAM.is_file() or _ROOTS_PROGRAM.stat().st_uid != 0,
     reason="needs a file root owns, read by an account other than root",
 )
 @pytest.mark.usefixtures("desktop")
-async def test_a_desktop_turn_copies_a_skill_without_its_link_to_roots_interpreter_a_link_to_nothing_or_a_fifo(
+async def test_a_desktop_turn_copies_a_skills_link_to_a_program_root_owns_and_leaves_out_a_link_to_nothing_or_a_fifo(
     monkeypatch, tmp_path, caplog
 ):
+    # Root's own program, reached through folders no other account can
+    # write, is no other account's file, as in a library an administrator
+    # installed: the link is followed and the file copied. A link to nothing
+    # and a FIFO are left out alone.
     from tests._turns import built_turn
 
-    def a_skill_with_a_tool_environment(project: Path) -> None:
+    def a_skill_with_a_tool(project: Path) -> None:
         skill = _plant_skill(project, "analysis")
         (skill / "notes.md").write_text("Read me.\n", encoding="utf-8")
-        # Not hidden and not named like a virtual environment, so only the
-        # link rule leaves it out.
         (skill / "tools").mkdir()
-        (skill / "tools" / "python").symlink_to(_ROOTS_INTERPRETER)
+        (skill / "tools" / "env").symlink_to(_ROOTS_PROGRAM)
         (skill / "latest").symlink_to(skill / "build" / "out-missing")
         os.mkfifo(skill / "pipe")
 
     caplog.set_level(logging.DEBUG)
     async with built_turn(
-        monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, before_build=a_skill_with_a_tool_environment
+        monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, before_build=a_skill_with_a_tool
     ) as turn:
         project = Path(turn.project.path)
         copied = Path(turn.config.settings.skills_root) / "analysis"
         kept = sorted(path.relative_to(copied).as_posix() for path in copied.rglob("*"))
+        program = (copied / "tools" / "env").read_bytes()
 
-    assert kept == ["SKILL.md", "notes.md", "tools"]
+    assert kept == ["SKILL.md", "notes.md", "tools", "tools/env"]
+    assert program == _ROOTS_PROGRAM.read_bytes()
     assert _project_skill_warnings(caplog) == []
     said = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
-    assert not [line for line in said if "administrator" in line or str(_ROOTS_INTERPRETER) in line]
+    assert not [line for line in said if "administrator" in line or str(_ROOTS_PROGRAM) in line]
     skill = project / "skills" / "analysis"
     [debug] = [
         record
         for record in _harness_records(caplog, level=logging.DEBUG)
         if getattr(record, "event", None) == "project_skill_entries_left_out"
     ]
-    assert debug.args[:2] == (private_project.shown_from_home(skill), 3)
+    assert debug.args[:2] == (private_project.shown_from_home(skill), 2)
 
 
 @posix_only
@@ -2816,22 +2840,36 @@ async def test_a_desktop_turn_leaves_out_a_skill_whose_skill_file_links_to_nothi
 
 @posix_only
 @pytest.mark.usefixtures("desktop")
-def test_a_turns_copy_leaves_out_an_entry_root_owns_alone(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("mode", "copied"),
+    [(0o644, True), (0o664, False), (0o646, False), (0o600, False)],
+    ids=["read-by-others", "written-by-its-group", "written-by-others", "the-user-cant-read-it"],
+)
+def test_a_turns_copy_takes_an_entry_root_owns_when_nobody_else_can_write_it_and_the_user_can_read_it(
+    tmp_path, monkeypatch, mode, copied
+):
     # A run with sudo can leave a file root owns in a skill. Root can read
     # the folder already, so the entry isn't another account's planted one:
-    # the skill keeps the rest.
+    # it is copied when nobody else can write it and the user can read it,
+    # and left out alone otherwise, so the skill keeps the rest.
     skills = tmp_path / "skills"
     skill = skills / "example"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("owned notes")
     (skill / "cache.bin").write_text("left by sudo")
-    report_entries_as_another_accounts(monkeypatch, "cache.bin", uid=0)
+    (skill / "cache.bin").chmod(mode)
+    report_identities_as(monkeypatch, skill / "cache.bin", uid=0, gid=OTHER_GID)
 
     [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
 
     assert outcome.left_out is None
-    assert outcome.skipped == (SkippedSkillEntry(skill / "cache.bin", SkillCopySkip.ROOT_OWNED),)
-    assert sorted(path.name for path in (tmp_path / "snapshot" / "example").iterdir()) == ["SKILL.md"]
+    listed = sorted(path.name for path in (tmp_path / "snapshot" / "example").iterdir())
+    if copied:
+        assert outcome.skipped == ()
+        assert listed == ["SKILL.md", "cache.bin"]
+    else:
+        assert outcome.skipped == (SkippedSkillEntry(skill / "cache.bin", SkillCopySkip.ROOT_OWNED),)
+        assert listed == ["SKILL.md"]
 
 
 def test_each_reason_a_turns_copy_leaves_a_skill_out_has_its_own_warning():
@@ -3111,6 +3149,127 @@ def test_a_turns_copy_leaves_out_a_projects_skills_link_to_a_file(tmp_path):
     [outcome] = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
 
     assert outcome.left_out == SkippedSkillEntry(project / "skills", SkillCopySkip.NOT_A_FOLDER)
+
+
+def _a_library_root_installed(monkeypatch, tmp_path: Path, *, under: Path | None = None) -> Path:
+    """A skills library root owns, with one skill, as an administrator installs one under /opt, linked as the project's skills/.
+
+    Its skill holds a SKILL.md and a script nobody else can write, and a
+    notes.md its group can write. ``under`` is the folder that holds it,
+    by default ``tmp_path``. Returns the project's skills/.
+    """
+    library = (under or tmp_path) / "lib-skills"
+    skill = library / "linked-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: linked-skill\ndescription: linked\n---\nDo it.\n", encoding="utf-8")
+    (skill / "run.py").write_text("print('linked')\n", encoding="utf-8")
+    (skill / "notes.md").write_text("Anyone in the group wrote this.\n", encoding="utf-8")
+    for path, mode in ((library, 0o755), (skill, 0o755), (skill / "SKILL.md", 0o644), (skill / "run.py", 0o755)):
+        path.chmod(mode)
+    (skill / "notes.md").chmod(0o664)
+    report_identities_as(
+        monkeypatch, library, skill, skill / "SKILL.md", skill / "run.py", skill / "notes.md", uid=0, gid=OTHER_GID
+    )
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "skills").symlink_to(library, target_is_directory=True)
+    return project / "skills"
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_reads_a_skills_library_root_installed_through_folders_nobody_else_can_write(
+    tmp_path, monkeypatch
+):
+    # Root's library is no other account's: refusing it would block the use
+    # and stop no harm. Its file that its group can write is left out alone.
+    skills = _a_library_root_installed(monkeypatch, tmp_path)
+    library = tmp_path / "lib-skills"
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert outcome.left_out is None
+    assert outcome.skipped == (
+        SkippedSkillEntry(library / "linked-skill" / "notes.md", SkillCopySkip.ROOT_OWNED),
+    )
+    copied = tmp_path / "snapshot" / "linked-skill"
+    assert sorted(path.name for path in copied.iterdir()) == ["SKILL.md", "run.py"]
+    assert (copied / "SKILL.md").read_text(encoding="utf-8").endswith("Do it.\n")
+    assert _mode(copied / "run.py") == 0o700
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize(
+    ("member", "read"), [("guest-user", False), ("admin-user", True)], ids=["another-account", "an-administrator"]
+)
+def test_a_turns_copy_leaves_out_a_skills_library_root_installed_below_a_folder_another_account_can_write(
+    tmp_path, monkeypatch, member, read
+):
+    # Another account in a group that can write the folder that holds the
+    # library could rename the library away and put its own in its place.
+    # An administrator in that group could act as root anyway.
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o775)
+    skills = _a_library_root_installed(monkeypatch, tmp_path, under=shared)
+    _use_directory(monkeypatch, _directory(members={shared.lstat().st_gid: {"me", member}}, admin=True))
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    if read:
+        assert outcome.left_out is None
+        assert (tmp_path / "snapshot" / "linked-skill" / "SKILL.md").is_file()
+    else:
+        assert outcome.left_out == SkippedSkillEntry(skills, SkillCopySkip.LINK_TARGET_NOT_THE_USERS)
+        assert list((tmp_path / "snapshot").iterdir()) == []
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("case", ["the-users-link-to-roots-skill", "roots-link-to-the-users-skill"])
+def test_a_turns_copy_follows_a_skill_link_root_made_or_one_to_a_skill_root_installed(tmp_path, monkeypatch, case):
+    # A link at skills/<slug> is judged by where it leads, as the skills/
+    # link is: through folders nobody else can write, to a skill of the
+    # user's or of root's.
+    skills = tmp_path / "project" / "skills"
+    skills.mkdir(parents=True)
+    if case == "the-users-link-to-roots-skill":
+        library = _a_library_root_installed(monkeypatch, tmp_path / "elsewhere").resolve()
+        (skills / "linked").symlink_to(library / "linked-skill", target_is_directory=True)
+    else:
+        mine = _plant_skill(tmp_path / "elsewhere", "linked-skill")
+        (skills / "linked").symlink_to(mine, target_is_directory=True)
+        report_identities_as(monkeypatch, skills / "linked", uid=0)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert outcome.left_out is None
+    assert (tmp_path / "snapshot" / "linked" / "SKILL.md").is_file()
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_reads_a_skills_library_root_really_owns(tmp_path):
+    # The tests above report root as the owner. This one makes root the
+    # owner for real, through sudo, so the bits and the kernel's answer are
+    # checked against a library an administrator could install.
+    library = _a_skills_library(tmp_path)
+    skill = library / "linked-skill"
+    for path, mode in ((skill, 0o755), (skill / "SKILL.md", 0o644)):
+        path.chmod(mode)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "skills").symlink_to(library, target_is_directory=True)
+
+    with owned_by_root(library, skill, skill / "SKILL.md", gid=OTHER_GID):
+        assert library.lstat().st_uid == 0
+        [outcome] = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert outcome.left_out is None
+    assert (tmp_path / "snapshot" / "linked-skill" / "SKILL.md").read_text(encoding="utf-8").endswith(
+        "Do the linked thing.\n"
+    )
 
 
 @posix_only
@@ -4111,10 +4270,6 @@ def test_a_settings_chain_keeps_a_legacy_env_that_is_the_users_or_off_the_deskto
     assert _env_file_chain() == [str(legacy), str(legacy_home / ".cowork" / ".env"), ".env"]
 
 
-#: A group the user isn't in, so an entry in it gives the user its others' bits.
-OTHER_GID = max([os.getegid(), *os.getgroups()]) + 1 if hasattr(os, "getegid") else -1
-
-
 def _settings_left_out(caplog) -> list[tuple[str, str, str]]:
     return [
         (record.reason, record.args[0], record.getMessage())
@@ -4277,24 +4432,6 @@ def test_a_desktop_settings_chain_leaves_out_a_legacy_env_root_made_that_its_gro
         "Left ~/.anton/.env out of the settings: root owns it, as running anton with sudo can leave it, and its "
         'group or others can write it. To make it yours, run sudo chown -R "$USER" ~/.anton/, and restart Cowork'
     )
-
-
-#: An administrator's uid, which a test's account directory names (AccountDirectory.administrator_uids).
-ADMIN_UID = OTHER_UID + 1
-
-
-def _directory(*, members: dict[int, set[str]] | None = None, admin: bool = False) -> AccountDirectory:
-    """An account directory for the user ``me``, with ``members`` by gid and, with ``admin``, the administrator ``admin-user`` (ADMIN_UID)."""
-    return AccountDirectory(
-        user="me",
-        members={gid: frozenset(names) for gid, names in (members or {}).items()},
-        administrators=frozenset({"root", "admin-user"} if admin else {"root"}),
-        administrator_uids=frozenset({0, ADMIN_UID} if admin else {0}),
-    )
-
-
-def _use_directory(monkeypatch, directory: AccountDirectory) -> None:
-    monkeypatch.setattr(account_directory, "process_account_directory", lambda: directory)
 
 
 _ROOT_LINK_CASES = {

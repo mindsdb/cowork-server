@@ -1519,12 +1519,15 @@ class SkillCopySkip(StrEnum):
     LINK_TO_NOTHING = "link_to_nothing"
     # A link or folder that leads back into a folder the copy already holds.
     LOOP = "loop"
-    # A link of the user's to a file or folder another account or root owns,
-    # such as a virtual environment's interpreter link to /usr/bin/python3,
-    # or to one this account can't reach. It is neither followed nor copied.
+    # A link to a file or folder another account owns, or that leads
+    # through a folder another account can write, or to root's or an
+    # administrator's entry that its group or others can write, or to one
+    # this account can't read or reach. It is neither followed nor copied.
     LINK_TARGET_NOT_THE_USERS = "link_target_not_the_users"
-    # An entry root owns, as a run with sudo can leave one. Root can already
-    # read the folder, so it isn't another account's planted entry.
+    # An entry root or an administrator owns that its group or others can
+    # write, or that the user can't read, as a run with sudo can leave one.
+    # Root can already read the folder, so it isn't another account's
+    # planted entry; one with no write bit that the user can read is copied.
     ROOT_OWNED = "root_owned"
     # A FIFO, a socket or a device.
     NOT_A_FILE_OR_FOLDER = "not_a_file_or_folder"
@@ -1714,9 +1717,14 @@ def copy_project_skills(
     ``source``.
 
     ``source`` may be a link the user owns to a folder the user owns, such as
-    a skills library the user keeps elsewhere: the copy reads that folder
-    (_enter_skills_root), and changes no mode there either. Anything else at
-    ``source`` leaves out every skill, with one outcome that says why.
+    a skills library the user keeps elsewhere, or to a folder root or an
+    administrator owns, such as a library an administrator installed under
+    /opt, that no other account can change: the copy reads that folder
+    (_enter_skills_root), and changes no mode there either. In such a
+    library, root's or an administrator's entry with no group or other write
+    bit that the user can read is copied as the user's own
+    (_skill_entry_owner). Anything else at ``source`` leaves out every
+    skill, with one outcome that says why.
 
     The copy makes no file where it reads, not even a probe of who owns what:
     where an entry reports a foreign owner, it asks the project's .anton
@@ -1836,14 +1844,21 @@ def _enter_skills_root(
 ) -> _SkillsRoot | SkippedSkillEntry | None:
     """Open the folder at the project's ``source``, its skills/, for a turn's copy, held open in ``held``; None when it is missing.
 
-    A real folder must be the user's. A link must be the user's own, by its
-    own owner, and lead to a folder the user owns: the folder is then opened
-    by its real path without following a link at its name, and kept only
-    when it is the folder the link led to (os.path.samestat) and the link is
-    still the one checked. So a link or a path swapped in between is left
-    out as CHANGED, and the copy reads no other folder. Anything else comes
-    back as the entry that leaves every skill out, and why. No refusal here
-    warns on its own: the caller's one line names the reason. No mode
+    A real folder must be the user's, or root's or an administrator's with
+    no group or other write bit that the user can read (_skill_entry_owner).
+    A link must be the user's own, by its own owner, and lead to a folder
+    the user owns. A link that root or an administrator made, with one name,
+    and the user's own link to a folder root or an administrator owns, such
+    as a library installed under /opt, are judged by where they lead
+    (_skill_link_leads_to): through no folder another account can write, to
+    a folder of the user's or to root's or an administrator's with no group
+    or other write bit that the user can read and search. The folder is then
+    opened by its real path without following a link at its name, and kept
+    only when it is the folder the link led to (os.path.samestat) and the
+    link is still the one checked. So a link or a path swapped in between is
+    left out as CHANGED, and the copy reads no other folder. Anything else
+    comes back as the entry that leaves every skill out, and why. No refusal
+    here warns on its own: the caller's one line names the reason. No mode
     changes, in the folder or on the way to it.
     """
     project = held.enter_context(pinned_dir(source.parent))
@@ -1863,7 +1878,7 @@ def _enter_skills_root(
             return SkippedSkillEntry(source, owner)
         return _SkillsRoot(folder, frozenset({(identity.st_dev, identity.st_ino)}))
     owner = _skill_entry_owner(source, seen=seen, owners=owners)
-    if owner is not None:
+    if owner is not None and not (owner is SkillCopySkip.ROOT_OWNED and seen.st_nlink == 1):
         return SkippedSkillEntry(source, owner)
     try:
         target_seen = dir_stat(project, source.name, follow_symlinks=True)
@@ -1877,6 +1892,12 @@ def _enter_skills_root(
         return SkippedSkillEntry(source, SkillCopySkip.LINK_TO_NOTHING)
     if not stat.S_ISDIR(target_seen.st_mode):
         return SkippedSkillEntry(source, SkillCopySkip.NOT_A_FOLDER)
+    if _judged_by_where_it_leads(seen, target_seen, owner=owner, owners=owners):
+        verdict = _skill_link_leads_to(project, source.name, seen=seen, target_seen=target_seen)
+        if verdict is not None:
+            return SkippedSkillEntry(source, verdict)
+    elif owner is not None:
+        return SkippedSkillEntry(source, owner)
     target = Path(os.path.realpath(source))
     try:
         target_parent = held.enter_context(pinned_dir(target.parent))
@@ -1951,9 +1972,18 @@ def _copy_skill_entry(
     or CHANGED), or None. An entry left out alone is recorded in ``copy``. A
     link the user owns is followed into a target the user owns, which is
     copied in its place; ``link`` is then the link's path and ``expected``
-    what its stat found. A target another account or root owns is left out
-    with the link (LINK_TARGET_NOT_THE_USERS), and so is a link to nothing.
-    A name the copy never copies is left out before anything reads it.
+    what its stat found. A link root or an administrator made with one name,
+    and the user's own link to an entry root or an administrator owns, are
+    followed only when they lead, through no folder another account can
+    write, to the user's entry or to root's or an administrator's with no
+    group or other write bit that the user can read (_skill_link_leads_to).
+    Any other link is left out alone: one whose target another account
+    owns, or that leads through such a folder or to root's entry with a
+    write bit (LINK_TARGET_NOT_THE_USERS), and a link to nothing. Root's or
+    an administrator's entry that isn't a link is copied when it has no
+    group or other write bit and the user can read it, and is left out alone
+    as ROOT_OWNED when not (_skill_entry_owner). A name the copy never
+    copies is left out before anything reads it.
     """
     path = parent.path / name
     if link is None and _left_out_by_name(destination.name):
@@ -1964,7 +1994,8 @@ def _copy_skill_entry(
         if expected is not None and not _is_link(seen) and not os.path.samestat(seen, expected):
             return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
         owner = _skill_entry_owner(path, seen=seen, owners=copy.owners)
-        if owner is not None:
+        roots_link = owner is SkillCopySkip.ROOT_OWNED and _is_link(seen) and seen.st_nlink == 1
+        if owner is not None and not roots_link:
             if link is not None:
                 copy.skip(link, SkillCopySkip.LINK_TARGET_NOT_THE_USERS, depth=depth, name=destination.name)
                 return None
@@ -1994,6 +2025,13 @@ def _copy_skill_entry(
                 return None
             if expected is not None and not os.path.samestat(target_seen, expected):
                 return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
+            if _judged_by_where_it_leads(seen, target_seen, owner=owner, owners=copy.owners):
+                verdict = _skill_link_leads_to(parent, name, seen=seen, target_seen=target_seen)
+                if verdict is SkillCopySkip.CHANGED:
+                    return SkippedSkillEntry(path, verdict)
+                if verdict is not None:
+                    copy.skip(link or path, verdict, depth=depth, name=destination.name)
+                    return None
             target_name = os.readlink(name, dir_fd=parent.fd) if parent.fd is not None else os.readlink(path)
             if not os.path.samestat(seen, dir_lstat(parent, name)):
                 return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
@@ -2077,13 +2115,19 @@ def _copy_skill_entry(
 def _skill_entry_owner(
     path: Path, *, seen: os.stat_result, owners: _OwnersOnTheProjectsDisk
 ) -> SkillCopySkip | None:
-    """None when the entry at ``path``, which a stat found as ``seen``, is the user's by its own owner; else why not.
+    """None when the entry at ``path``, which a stat found as ``seen``, is the user's to copy by its own owner; else why not.
 
     The owners are a private folder's: on POSIX this process's account, on
-    Windows the user, Administrators or SYSTEM. ROOT_OWNED for an entry root
-    owns on POSIX, and ANOTHER_ACCOUNT for any other owner. On a disk that
-    records no owner (``owners``), every entry is the user's. No probe file
-    is made beside the entry.
+    Windows the user, Administrators or SYSTEM. On POSIX an entry root or an
+    administrator owns (account_directory.is_administrator) counts too, as
+    in a skills library an administrator installed, when it has no group or
+    other write bit and the user can read it, by its mode bits
+    (_user_may_read) and by the kernel (``os.access``, which asks to search a
+    folder too). Such an entry with a write bit, or one the user can't read,
+    is ROOT_OWNED, and so is a link of theirs, whose own mode means nothing:
+    the caller judges it by where it leads (_skill_link_leads_to). Any other
+    owner is ANOTHER_ACCOUNT. On a disk that records no owner (``owners``),
+    every entry is the user's. No probe file is made beside the entry.
     """
     if os.name == "nt":
         if _windows_file_is_the_users(path, link=False, probe=False) or not owners.recorded(seen.st_dev):
@@ -2091,7 +2135,79 @@ def _skill_entry_owner(
         return SkillCopySkip.ANOTHER_ACCOUNT
     if seen.st_uid == os.geteuid() or not owners.recorded(seen.st_dev):
         return None
-    return SkillCopySkip.ROOT_OWNED if seen.st_uid == 0 else SkillCopySkip.ANOTHER_ACCOUNT
+    if not is_administrator(seen.st_uid):
+        return SkillCopySkip.ANOTHER_ACCOUNT
+    if _is_link(seen) or seen.st_mode & _SHARED_WRITE_BITS:
+        return SkillCopySkip.ROOT_OWNED
+    wanted = os.R_OK | os.X_OK if stat.S_ISDIR(seen.st_mode) else os.R_OK
+    if not _user_may_read(seen) or not os.access(path, wanted, follow_symlinks=False):
+        return SkillCopySkip.ROOT_OWNED
+    return None
+
+
+def _judged_by_where_it_leads(
+    seen: os.stat_result, target_seen: os.stat_result, *, owner: SkillCopySkip | None, owners: _OwnersOnTheProjectsDisk
+) -> bool:
+    """Whether a turn's copy judges the link whose lstat is ``seen`` by its resolution (_skill_link_leads_to), on POSIX.
+
+    It does for a link root or an administrator made with one name
+    (``owner`` is ROOT_OWNED), and for the user's own link that leads to an
+    entry, ``target_seen``, that root or an administrator owns, such as a
+    skills library an administrator installed under /opt. The user's own link
+    to the user's own entry is followed as it is.
+    """
+    if os.name == "nt":
+        return False
+    if owner is SkillCopySkip.ROOT_OWNED:
+        return seen.st_nlink == 1
+    return (
+        target_seen.st_uid != os.geteuid()
+        and owners.recorded(target_seen.st_dev)
+        and is_administrator(target_seen.st_uid)
+    )
+
+
+#: What a turn's copy leaves a link out as, by the verdict of its resolution
+#: when that isn't KEPT (_skill_link_leads_to).
+_SKILL_LINK_LEFT_OUT = {
+    LinkVerdict.REFUSED: SkillCopySkip.LINK_TARGET_NOT_THE_USERS,
+    LinkVerdict.WRITABLE: SkillCopySkip.LINK_TARGET_NOT_THE_USERS,
+    LinkVerdict.UNREADABLE: SkillCopySkip.LINK_TARGET_NOT_THE_USERS,
+    LinkVerdict.NOT_A_FILE_OR_FOLDER: SkillCopySkip.NOT_A_FILE_OR_FOLDER,
+    LinkVerdict.TO_NOTHING: SkillCopySkip.LINK_TO_NOTHING,
+}
+
+
+def _skill_link_leads_to(
+    folder: PinnedDir, name: str, *, seen: os.stat_result, target_seen: os.stat_result
+) -> SkillCopySkip | None:
+    """None when the link ``name`` in the open POSIX ``folder`` leads where a turn's copy may follow it; else why not.
+
+    For a link the copy judges by where it leads (_judged_by_where_it_leads).
+    ``seen`` is the link's lstat and ``target_seen`` the stat through it. The
+    link is read through ``folder`` and resolved from the folder's real path
+    (_resolve_link). It may be followed when it is KEPT and leads to the
+    entry ``target_seen`` found: through no folder another account can
+    write, to the user's own entry or to root's or an administrator's with
+    no group or other write bit that the user can read. CHANGED when the
+    folder, the link or what it leads to changed while it was judged.
+    Otherwise the reason it is left out (_SKILL_LINK_LEFT_OUT): another
+    account's entry, a folder on the way another account can write, and
+    root's entry with a write bit or that the user can't read are
+    LINK_TARGET_NOT_THE_USERS. Any other error, such as EIO, raises the
+    OSError, which leaves the skill out as UNREADABLE.
+    """
+    here = Path(os.path.realpath(folder.path))
+    if not os.path.samestat(os.stat(here), os.fstat(folder.fd)):
+        return SkillCopySkip.CHANGED
+    resolved = _resolve_link(here, os.readlink(name, dir_fd=folder.fd))
+    if not os.path.samestat(dir_lstat(folder, name), seen):
+        return SkillCopySkip.CHANGED
+    if resolved.verdict is not LinkVerdict.KEPT:
+        return _SKILL_LINK_LEFT_OUT[resolved.verdict]
+    if resolved.seen is None or not os.path.samestat(resolved.seen, target_seen):
+        return SkillCopySkip.CHANGED
+    return None
 
 
 def _copy_skill_file(
