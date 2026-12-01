@@ -16,7 +16,11 @@ def linear_server() -> MCPServer:
     server = MCPServer("linear")
 
     @server.tool()
-    def list_issues(project: str) -> str:
+    def list_issues(project: str, customView: str | None = None) -> str:
+        if customView == "":
+            raise ValueError("Invalid custom view")
+        if customView:
+            return f"{project} in {customView}"
         return f"ENG-1 in {project}"
 
     @server.tool()
@@ -62,6 +66,16 @@ def test_only_classified_read_tools_are_exposed_and_forwarded() -> None:
         assert not tools.owns("linear__save_issue")
         assert not tools.owns("linear__a_tool_added_later")
         assert tools.status == {"Linear work": "1 read-only tools"}
+    finally:
+        tools.close()
+
+
+def test_linear_list_issues_omits_empty_optional_filters() -> None:
+    tools = providers(project(ProjectConnection(provider="linear", name="work")))
+    try:
+        for view, expected in [("", "ENG-1 in M2"), ("Triage", "M2 in Triage")]:
+            result = tools.call("linear__list_issues", {"project": "M2", "customView": view})
+            assert result == {"content": [{"type": "text", "text": expected}], "isError": False}
     finally:
         tools.close()
 

@@ -13,6 +13,7 @@ from anton.core.mcp.access import allowed_for_mode
 from anton.core.mcp.client import McpSession
 from anton.core.mcp.errors import McpPermanentError, classify_mcp_error
 from anton.core.mcp.names import registrable_tool_name
+from anton.core.mcp.registry import without_empty_optionals
 
 from cowork.coding.integrations import code_provider_mcp_url
 from cowork.coding.project_models import CodeProject, ProjectConnection
@@ -47,7 +48,7 @@ class ProviderTools:
         self._requests: asyncio.Queue[tuple[McpSession, str, dict[str, Any], concurrent.futures.Future] | None] | None = None
         self._ready: concurrent.futures.Future[list[dict[str, Any]]] | None = None
         self._serving: concurrent.futures.Future[None] | None = None
-        self._routes: dict[str, tuple[McpSession, str]] = {}
+        self._routes: dict[str, tuple[McpSession, str, dict[str, Any]]] = {}
         self.status: dict[str, str] = {}
 
     def tools(self) -> list[dict[str, Any]]:
@@ -62,7 +63,8 @@ class ProviderTools:
 
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         self.tools()
-        session, tool = self._routes[name]
+        session, tool, schema = self._routes[name]
+        arguments = without_empty_optionals(arguments, schema, schema)
         result: concurrent.futures.Future[tuple[str | list[dict], bool]] = concurrent.futures.Future()
         assert self._requests is not None
         self._loop.call_soon_threadsafe(self._requests.put_nowait, (session, tool, arguments, result))
@@ -130,7 +132,7 @@ class ProviderTools:
                 )
                 if name is None:
                     continue
-                self._routes[name] = (session, tool.name)
+                self._routes[name] = (session, tool.name, tool.input_schema or {})
                 listed.append({**tool.model_dump(by_alias=True, exclude_none=True, mode="json"), "name": name})
                 exposed += 1
             self.status[label] = f"{exposed} read-only tools"
