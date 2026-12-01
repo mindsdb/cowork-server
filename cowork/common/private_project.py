@@ -1651,7 +1651,15 @@ class _OwnersOnTheProjectsDisk:
         return recorded or device != anton_device
 
     def _ask_the_projects_anton(self) -> tuple[int | None, bool]:
-        """The disk of the project's .anton and whether it records owners; owners count as recorded without one."""
+        """The disk of the project's .anton and whether it records owners; owners count as recorded without one.
+
+        Owners count as recorded, too, when the project or its .anton is
+        refused, or when Windows fails in a way pywin32 raises as its own
+        error, which is no OSError, such as a sharing violation while
+        another process holds .anton: an entry that reports a foreign owner
+        then counts as another account's, and its skill is left out, rather
+        than the error failing the turn.
+        """
         try:
             with (
                 pinned_project(self._project) as project,
@@ -1662,6 +1670,17 @@ class _OwnersOnTheProjectsDisk:
                 return seen.st_dev, anton.owners_kept
         except (FileNotFoundError, PrivateFolderRefused):
             return None, True
+        except _windows_api_errors():
+            return None, True
+
+
+def _windows_api_errors() -> tuple[type[Exception], ...]:
+    """pywin32's error class on Windows, which is no OSError, for an ``except`` clause; nothing elsewhere."""
+    if os.name != "nt":
+        return ()
+    import pywintypes
+
+    return (pywintypes.error,)
 
 
 class _SkillCopy:

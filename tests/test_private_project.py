@@ -3578,6 +3578,72 @@ def test_a_turns_skills_copy_makes_no_file_in_the_folders_it_reads(tmp_path, mon
     assert [path for path in made if path.is_relative_to(project) or path.is_relative_to(library)] == []
 
 
+class _SharingViolation(Exception):
+    """An error the way pywin32 raises one: no OSError, so ``except OSError`` misses it."""
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_windows_error_while_asking_the_projects_anton_about_owners_leaves_the_skill_out_and_the_turn_goes_on(
+    tmp_path, monkeypatch
+):
+    # On Windows, pywin32 raises its own error for a sharing violation while
+    # another process holds .anton. Before, it escaped the copy and failed
+    # the turn. Here a stand-in error class plays pywin32's.
+    project = tmp_path / "project"
+    (project / ".anton").mkdir(parents=True, mode=0o700)
+    _plant_skill(project, "mine")
+    theirs = _plant_skill(project, "theirs")
+    report_entries_as_another_accounts(monkeypatch, "theirs")
+    monkeypatch.setattr(private_project, "_windows_api_errors", lambda: (_SharingViolation,), raising=False)
+
+    real_private_child = private_project._private_child
+
+    def held_elsewhere(parent, name, **kwargs):
+        if name == ".anton":
+            raise _SharingViolation("The process cannot access the file because it is being used by another process")
+        return real_private_child(parent, name, **kwargs)
+
+    monkeypatch.setattr(private_project, "_private_child", held_elsewhere)
+
+    outcomes = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert {outcome.skill.name: outcome.left_out for outcome in outcomes} == {
+        "mine": None,
+        "theirs": SkippedSkillEntry(theirs, SkillCopySkip.ANOTHER_ACCOUNT),
+    }
+
+
+@windows_only
+@pytest.mark.usefixtures("desktop")
+def test_a_sharing_violation_on_the_projects_anton_leaves_a_skill_another_account_owns_out_on_windows(
+    tmp_path, monkeypatch
+):
+    import pywintypes
+    import winerror
+
+    project = tmp_path / "project"
+    (project / ".anton").mkdir(parents=True)
+    _plant_skill(project, "mine")
+    theirs = _plant_skill(project, "theirs")
+    icacls(theirs, "/setowner", f"*{LOCAL_SERVICE_SID}")
+    real_windows_directory = private_project._windows_directory
+
+    def windows_directory(path, **kwargs):
+        if Path(path).name == ".anton":
+            raise pywintypes.error(winerror.ERROR_SHARING_VIOLATION, "CreateFile", "sharing violation")
+        return real_windows_directory(path, **kwargs)
+
+    monkeypatch.setattr(private_project, "_windows_directory", windows_directory)
+
+    outcomes = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert {outcome.skill.name: outcome.left_out for outcome in outcomes} == {
+        "mine": None,
+        "theirs": SkippedSkillEntry(theirs, SkillCopySkip.ANOTHER_ACCOUNT),
+    }
+
+
 @posix_only
 @pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize("skill_disk", ["the .anton's", "another"])
