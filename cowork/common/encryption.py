@@ -140,8 +140,16 @@ def _load_or_create_master_key() -> bytes:
     refuse_sealed_state_without_key_file()
     key = Fernet.generate_key()
     key_path.parent.mkdir(parents=True, exist_ok=True)
-    # An exclusive 0600 create that follows no link, so a link at the name,
-    # one to nothing included, never takes the new key elsewhere.
+    if not settings.protect_desktop_project_dirs:
+        # A managed server keeps its operator's layout: the key is written as
+        # before, through a link at the name, such as one to a volume that
+        # keeps it, and then set to 0600.
+        key_path.write_bytes(key)
+        key_path.chmod(0o600)
+        return key
+    # On the desktop an exclusive 0600 create that follows no link, so a link
+    # at the name, one to nothing included, never takes the new key
+    # elsewhere, even one put there after _refuse_a_key_that_isnt_the_users.
     try:
         fd = open_fd(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
     except FileExistsError:

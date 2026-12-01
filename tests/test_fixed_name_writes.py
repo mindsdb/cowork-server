@@ -1579,24 +1579,51 @@ def test_the_cowork_env_is_written_through_its_operators_link_only_off_the_deskt
         assert stat.S_IMODE(operators.stat().st_mode) == 0o600
 
 
-@posix_only
-def test_a_new_master_key_goes_through_no_link_at_its_name(tmp_path, monkeypatch):
-    from cowork.common.encryption import _load_or_create_master_key
-
-    key_path = tmp_path / "home" / ".master_key"
-    target = _plant_link(key_path, tmp_path)
+def _master_key_at(key_path: Path, monkeypatch) -> None:
+    """Point the server's master key at the file ``key_path``, with no key given directly."""
     monkeypatch.setenv("MASTER_KEY_PATH", str(key_path))
     monkeypatch.delenv("COWORK_MASTER_KEY", raising=False)
     monkeypatch.delenv("COWORK_KEY_FILE", raising=False)
-    monkeypatch.delenv("COWORK_PRIVATE_PROJECT_DIRS", raising=False)
     get_app_settings.cache_clear()
-    try:
-        with pytest.raises(FileNotFoundError):
-            _load_or_create_master_key()
-    finally:
-        get_app_settings.cache_clear()
 
-    assert not target.exists()
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_new_desktop_master_key_goes_through_no_link_at_its_name(tmp_path, monkeypatch):
+    from cowork.common import encryption
+    from cowork.common.encryption import _load_or_create_master_key
+
+    key_path = tmp_path / "home" / ".master_key"
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    _master_key_at(key_path, monkeypatch)
+    planted: list[Path] = []
+
+    def a_link_planted_after_the_check(path: Path) -> None:
+        # The check found nothing at the name; a link lands there before the create.
+        planted.append(_plant_link(path, tmp_path))
+
+    monkeypatch.setattr(encryption, "_refuse_a_key_that_isnt_the_users", a_link_planted_after_the_check)
+    with pytest.raises(FileNotFoundError):
+        _load_or_create_master_key()
+
+    assert planted and not planted[0].exists()
+
+
+@posix_only
+@pytest.mark.parametrize("launcher", ["managed"], indirect=True)
+def test_a_new_managed_master_key_is_written_through_its_operators_link_as_before(launcher, tmp_path, monkeypatch):
+    from cowork.common.encryption import _load_or_create_master_key
+
+    key_path = tmp_path / "home" / ".master_key"
+    kept = _plant_link(key_path, tmp_path)
+    _master_key_at(key_path, monkeypatch)
+
+    key = _load_or_create_master_key()
+
+    assert key_path.is_symlink()
+    assert kept.read_bytes() == key
+    assert stat.S_IMODE(kept.stat().st_mode) == 0o600
+    assert _load_or_create_master_key() == key
 
 
 # ── The modes a new file takes: 0600 on the desktop, the umask's elsewhere ──
