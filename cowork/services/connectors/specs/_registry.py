@@ -6,6 +6,8 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from cowork.common.settings.app_settings import OAuthSettings
+from cowork.services.connectors.teams import client as teams_client
+from cowork.services.connectors.teams.bot import TeamsSettings
 from cowork.schemas.connectors import (
     ConnectorMetadataResponse,
     ConnectorSpecResponse,
@@ -42,10 +44,7 @@ TEAMS_BOT_CONNECTOR = "microsoft_teams_bot"
 
 
 def _teams_bot_listed() -> bool:
-    from cowork.services.connectors.teams.bot import TeamsSettings
-    from cowork.services.connectors.teams.client import teams_available
-
-    return teams_available() and not TeamsSettings().missing()
+    return teams_client.teams_available() and not TeamsSettings().missing()
 
 
 def connector_metadata(c: dict) -> ConnectorMetadataResponse:

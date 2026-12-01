@@ -81,6 +81,8 @@ def bot_listed(monkeypatch):
 
 @pytest.mark.parametrize("tc_input", [
     {"id": "microsoft_teams_bot"}, {"query": "teams bot"}, {"query": "teams"}, {"query": "mindshub in teams"},
+    # Neither matches a name exactly, so only the catalog's own filter keeps the bot out.
+    {"query": "teams channel bot"}, {"id": "no_such_connector"},
 ])
 @pytest.mark.asyncio
 async def test_the_agents_own_lookup_never_offers_the_bot(bot_listed, tc_input):
