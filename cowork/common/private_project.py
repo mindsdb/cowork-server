@@ -359,6 +359,10 @@ def owner_sid_is_accepted(owner_sid: str, *, user_sid: str) -> bool:
     return owner_sid in {user_sid, ADMINISTRATORS_SID, SYSTEM_SID}
 
 
+# A folder's access list in SDDL, as _dacl_sddl writes it: ``D:``, the
+# list's flags, then each entry in parentheses. An entry with a condition,
+# such as the callback grant ``(XA;OICI;FA;;;WD;(Member_of {SID(WD)}))``,
+# holds parentheses of its own, so a list that has one doesn't match whole.
 _SDDL_DACL = re.compile(r"D:(?P<flags>[A-Z_]*)(?P<aces>(?:\([^()]*\))*)")
 _SDDL_ACE = re.compile(r"\(([^()]*)\)")
 _SDDL_DACL_FLAG = re.compile(r"NO_ACCESS_CONTROL|AI|AR|P")
@@ -395,8 +399,15 @@ def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
     apply that follows replaces the list with one that holds none
     (_protect_windows_directory). anton's ``_sddl_is_owner_only`` and
     cowork's ``sddlIsOwnerOnly`` read a list by the same rule.
+
+    ``sddl`` holds the list alone, as _dacl_sddl writes it, and is read
+    whole or not at all: a list with an entry this doesn't read, such as a
+    callback entry (``XA``, ``ZA`` or ``XD``) with its condition in
+    parentheses, isn't owner-only. Reading up to that entry would pass over
+    it and every entry after it, such as a grant with a condition that holds
+    for every account. The apply that follows writes a list without it.
     """
-    match = _SDDL_DACL.search(sddl)
+    match = _SDDL_DACL.fullmatch(sddl)
     if match is None or "P" not in _SDDL_DACL_FLAG.findall(match["flags"]):
         return False
     owners = (SYSTEM_SID, ADMINISTRATORS_SID, user_sid)
@@ -3573,10 +3584,10 @@ def _protect_windows_directory(handle, *, path: Path, relative: str) -> _Windows
     whole, in one call, with one protected from the parent's that grants
     SYSTEM, Administrators and the user full control and keeps only the
     folder's explicit deny entries (_owner_only_entries). Every other grant
-    goes, OWNER RIGHTS and a grant to another account included, whoever
-    added it, as the ticket's Windows check expects. The list is read back
-    after the apply. A grant placed on a file or folder below stays: this
-    replaces only the folder's own list.
+    goes, OWNER RIGHTS, a grant with a condition and a grant to another
+    account included, whoever added it, as the ticket's Windows check
+    expects. The list is read back after the apply. A grant placed on a file
+    or folder below stays: this replaces only the folder's own list.
 
     Returns that the owners are not kept, with the list left as it is, for a
     folder ``path`` on a share that records no owner (_windows_owner_is_kept).
@@ -3598,7 +3609,7 @@ def _protect_windows_directory(handle, *, path: Path, relative: str) -> _Windows
         return _WindowsChecked(owners_kept=True, closed_this_run=False)
 
     dacl = descriptor.GetSecurityDescriptorDacl()
-    current = [] if dacl is None else [_access_entry(dacl.GetAce(i)) for i in range(dacl.GetAceCount())]
+    current = [] if dacl is None else _entries_pywin32_reads(dacl)
     owner_only = security.ACL()
     for entry in _owner_only_entries(current, user_sid=user_sid):
         sid = security.ConvertStringSidToSid(entry.sid)
@@ -3619,6 +3630,25 @@ def _protect_windows_directory(handle, *, path: Path, relative: str) -> _Windows
     if not sddl_is_owner_only(_dacl_sddl(actual), user_sid=user_sid):
         raise PrivateFolderRefused(_list_not_applied(relative), reason="list_not_applied")
     return _WindowsChecked(owners_kept=True, closed_this_run=True)
+
+
+def _entries_pywin32_reads(dacl) -> list[_AccessEntry]:
+    """The entries of the access list ``dacl`` (a ``PyACL``) that pywin32 reads, in order.
+
+    ``PyACL.GetAce`` reads allow, deny, audit and object entries, and raises
+    NotImplementedError for any other kind, such as a callback entry with a
+    condition. Such an entry is passed over: the owner-only list that
+    replaces ``dacl`` keeps only plain deny entries (_owner_only_entries), so
+    it goes with every other grant.
+    """
+    entries: list[_AccessEntry] = []
+    for index in range(dacl.GetAceCount()):
+        try:
+            ace = dacl.GetAce(index)
+        except NotImplementedError:
+            continue
+        entries.append(_access_entry(ace))
+    return entries
 
 
 def _access_entry(ace) -> _AccessEntry:

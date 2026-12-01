@@ -173,6 +173,30 @@ def _probes_left(folder: Path) -> list[str]:
         (f"D:PAI(A;OICINP;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})", USER_SID, True),
         # Windows writes full control as FA; a hex mask doesn't count.
         (f"D:PAI(A;OICI;0x1f01ff;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})", USER_SID, False),
+        # A callback entry's condition sits in parentheses of its own. The
+        # list is read whole or not at all, so an entry with a condition,
+        # wherever it is, leaves the list to the apply, which writes none.
+        (
+            f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})(XA;OICI;FA;;;WD;(Member_of {{SID(WD)}}))",
+            USER_SID,
+            False,
+        ),
+        (
+            f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})"
+            "(ZA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD;(Member_of {SID(WD)}))",
+            USER_SID,
+            False,
+        ),
+        (
+            f"D:PAI(XA;OICI;FA;;;WD;(Member_of {{SID(WD)}}))(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})",
+            USER_SID,
+            False,
+        ),
+        (
+            f"D:PAI(XD;OICI;FA;;;WD;(Member_of {{SID(WD)}}))(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})",
+            USER_SID,
+            False,
+        ),
     ],
     ids=[
         "owner-only",
@@ -191,6 +215,10 @@ def _probes_left(folder: Path) -> list[str]:
         "inherit-only",
         "no-propagate",
         "full-control-as-a-hex-mask",
+        "a-grant-with-a-condition-last",
+        "an-object-grant-with-a-condition-last",
+        "a-grant-with-a-condition-first",
+        "a-deny-entry-with-a-condition",
     ],
 )
 def test_the_owner_only_list_is_told_from_its_sddl(sddl, user_sid, owner_only):
@@ -258,6 +286,35 @@ def test_the_owner_only_list_passes_its_own_check(current):
     assert sddl_is_owner_only(_as_sddl(built), user_sid=USER_SID) is True
 
 
+class _AccessListStandIn:
+    """A stand-in for pywin32's ``PyACL``, whose entries are _AccessEntry values, or None for a kind it doesn't read."""
+
+    def __init__(self, entries):
+        self._entries = entries
+
+    def GetAceCount(self) -> int:
+        return len(self._entries)
+
+    def GetAce(self, index: int):
+        if self._entries[index] is None:
+            # What PyACL.GetAce raises for a callback entry, such as a grant with a condition.
+            raise NotImplementedError("Ace type 9 is not supported yet")
+        return self._entries[index]
+
+
+def test_the_apply_reads_past_an_entry_pywin32_doesnt_read(monkeypatch):
+    # The owner-only list keeps no callback entry, so the apply passes one
+    # over rather than failing on it, and keeps the deny entry after it.
+    monkeypatch.setattr(private_project, "_access_entry", lambda ace: ace)
+    deny = _entry(_DENY, _OICI, 0x2, "S-1-5-19")
+    grant = _entry(_ALLOW, _OICI, _READ, "S-1-5-19")
+
+    current = private_project._entries_pywin32_reads(_AccessListStandIn([None, deny, None, grant]))
+
+    assert current == [deny, grant]
+    assert private_project._owner_only_entries(current, user_sid=USER_SID)[0] == deny
+
+
 @windows_only
 def test_the_owner_only_lists_values_are_windows_own():
     import ntsecuritycon
@@ -304,6 +361,44 @@ def test_a_grant_added_to_an_owner_only_anton_goes_at_its_next_use_on_windows(pr
     _protect(project)
 
     assert windows_grants(anton) == ({"S-1-5-18", "S-1-5-32-544", windows_user_sid()}, True)
+
+
+def _windows_sddl(path: Path) -> str:
+    """The access list at ``path`` in SDDL, as the apply reads it (_dacl_sddl)."""
+    import win32security as security
+
+    descriptor = security.GetNamedSecurityInfo(str(path), security.SE_FILE_OBJECT, security.DACL_SECURITY_INFORMATION)
+    return private_project._dacl_sddl(descriptor)
+
+
+@windows_only
+def test_a_grant_with_a_condition_goes_from_an_owner_only_anton_at_its_next_use_on_windows(project):
+    # A callback grant whose condition holds for every account. icacls can't
+    # write one, so the test sets the list from SDDL, as an account with the
+    # right to change the folder's list could.
+    import win32security as security
+
+    anton = project / ".anton"
+    anton.mkdir()
+    _protect(project)
+    user = windows_user_sid()
+    sddl = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})(XA;OICI;FA;;;WD;(Member_of {{SID(WD)}}))"
+    descriptor = security.ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, security.SDDL_REVISION_1)
+    security.SetNamedSecurityInfo(
+        str(anton),
+        security.SE_FILE_OBJECT,
+        security.DACL_SECURITY_INFORMATION | security.PROTECTED_DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        descriptor.GetSecurityDescriptorDacl(),
+        None,
+    )
+    assert "(XA;" in _windows_sddl(anton)
+
+    _protect(project)
+
+    assert "(XA;" not in _windows_sddl(anton)
+    assert windows_grants(anton) == ({"S-1-5-18", "S-1-5-32-544", user}, True)
 
 
 @windows_only
