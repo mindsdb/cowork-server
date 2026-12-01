@@ -55,8 +55,7 @@ ADAPTER_VERSION = "1"
 _EXPECTED_ACTIVE_TURN = re.compile(r"expected active turn id `([^`]+)`")
 _TERMINAL_NOT_READY = "no active command/exec for process id"
 _REVIEWER_UNAVAILABLE = (
-    "Approve for me couldn't reach its reviewer, so commands that leave the sandbox ask you this turn. "
-    "It tries again on a later message when no task terminal is running."
+    "Approve for me couldn't reach its reviewer, so commands that leave the sandbox will ask you in this task."
 )
 _TERMINAL_WRITE_READY_TIMEOUT_SECONDS = 5.0
 _TERMINAL_WRITE_RETRY_SECONDS = 0.02
@@ -188,7 +187,6 @@ class CodexEngine:
 
 class CodexEngineSession:
     # Set when Approve for me had to fall back to asking the person.
-    _reviewer_unavailable = False
     _reviewer_notice_pending = False
 
     def __init__(
@@ -275,6 +273,7 @@ class CodexEngineSession:
                 config.inference_api_key,
                 client_config.client_version,
                 config.model,
+                saved_dir=codex_home,
             ))
             if catalog_path:
                 client_config.config_overrides += (
@@ -283,14 +282,13 @@ class CodexEngineSession:
             elif self._approvals_reviewer == "auto_review":
                 # The catalog is what points the reviewer at a model MindsHub
                 # serves. Without it every review would fail and deny, so ask
-                # the person instead, say so on the next turn, and let the
-                # runtime manager start over before the turn after it.
+                # the person instead, and say so on the next turn.
                 logger.warning(
                     "No Codex model catalog for %s; approvals go to the person, not the reviewer", config.model,
                     extra={"event": "codex_reviewer_unavailable", "model": config.model},
                 )
                 self._approvals_reviewer = "user"
-                self._reviewer_unavailable = self._reviewer_notice_pending = True
+                self._reviewer_notice_pending = True
             thread_params = {**launch.thread_params, "approvalsReviewer": self._approvals_reviewer}
             self._client.start()
             self._client.initialize()
@@ -320,11 +318,6 @@ class CodexEngineSession:
     @property
     def is_closed(self) -> bool:
         return self._closed.is_set()
-
-    @property
-    def reviewer_unavailable(self) -> bool:
-        """Approve for me was asked for, but approvals go to the person."""
-        return self._reviewer_unavailable
 
     def start_turn(
         self,

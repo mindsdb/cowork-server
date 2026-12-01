@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Iterator
+from typing import TypeGuard
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,36 +15,14 @@ import httpx
 logger = logging.getLogger(__name__)
 
 # httpx timeouts apply per network operation, so a trickled body could hold
-# startup open indefinitely. The deadline bounds the whole fetch, retry
-# included; the shorter per-operation timeout bounds how far one read can
-# overrun it. The proxy can sit out a rate limit before answering, so a read
-# gets longer than a typical Retry-After.
-_FETCH_DEADLINE_SECONDS = 20.0
-_FETCH_OPERATION_TIMEOUT_SECONDS = 10.0
-# Without a catalog, Approve for me falls back to asking the person, so a
-# failure that may pass is worth one more try.
-_FETCH_ATTEMPTS = 2
+# startup open indefinitely. The deadline bounds the whole fetch; the shorter
+# per-operation timeout bounds how far one read can overrun it.
+_FETCH_DEADLINE_SECONDS = 15.0
+_FETCH_OPERATION_TIMEOUT_SECONDS = 5.0
 
 
-def _is_transient(exc: Exception) -> bool:
-    if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code == 429 or exc.response.status_code >= 500
-    return isinstance(exc, httpx.TransportError)
-
-
-def _fetch_with_retry(endpoint: str, token: str, client_version: str) -> object:
+def _fetch_models(endpoint: str, token: str, client_version: str) -> object:
     deadline = time.monotonic() + _FETCH_DEADLINE_SECONDS
-    for _ in range(_FETCH_ATTEMPTS - 1):
-        try:
-            return _fetch_models(endpoint, token, client_version, deadline)
-        except httpx.HTTPError as exc:
-            if not _is_transient(exc) or time.monotonic() >= deadline:
-                raise
-            logger.info("Retrying the Codex model catalog after %s", type(exc).__name__)
-    return _fetch_models(endpoint, token, client_version, deadline)
-
-
-def _fetch_models(endpoint: str, token: str, client_version: str, deadline: float) -> object:
     with httpx.Client(timeout=_FETCH_OPERATION_TIMEOUT_SECONDS) as client:
         with client.stream(
             "GET",
@@ -66,37 +46,75 @@ def _is_served(row: dict) -> bool:
     return row.get("visibility") == "list" or "context_window" in row
 
 
+def _is_catalog(payload: object) -> TypeGuard[dict]:
+    models = payload.get("models") if isinstance(payload, dict) else None
+    return isinstance(models, list) and all(
+        isinstance(row, dict) and isinstance(row.get("slug"), str) for row in models
+    )
+
+
+def _saved_path(saved_dir: Path, client_version: str) -> Path:
+    # Each row carries Codex's agent prompt for one client version.
+    return saved_dir / f"model-catalog-{re.sub(r'[^A-Za-z0-9._-]', '_', client_version)}.json"
+
+
+def _save(path: Path, payload: object) -> None:
+    try:
+        staged = path.with_name(f".{path.name}.tmp")
+        staged.write_text(json.dumps(payload), encoding="utf-8")
+        staged.replace(path)
+    except OSError as exc:
+        logger.warning("Could not save the Codex model catalog: %s", exc)
+
+
+def _load_saved(path: Path) -> dict | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if _is_catalog(payload) else None
+
+
 @contextmanager
 def model_catalog(
     endpoint: str,
     token: str,
     client_version: str,
     model: str,
+    saved_dir: Path | None = None,
 ) -> Iterator[Path | None]:
     """Load native metadata through the scoped proxy for one app-server lifetime.
+
+    The last catalog that loaded is kept in ``saved_dir`` and stands in when a
+    fetch fails, so one slow or refused request doesn't cost a task its
+    metadata and its approval reviewer.
 
     Yields None when the selected model has no usable row, so Codex starts on
     its bundled fallback metadata as it did before the catalog existed. Older
     gateways list only moving aliases, and pinned versions must keep working.
     """
+    saved = _saved_path(saved_dir, client_version) if saved_dir else None
     try:
-        payload = _fetch_with_retry(endpoint, token, client_version)
+        payload = _fetch_models(endpoint, token, client_version)
+        if not _is_catalog(payload):
+            raise ValueError("MindsHub returned no native Codex model catalog")
     except (httpx.HTTPError, ValueError) as exc:
+        payload = _load_saved(saved) if saved else None
         logger.warning(
-            "Codex model catalog unavailable; using fallback metadata for %s: %s", model, exc,
+            "Codex model catalog unavailable for %s (%s: %s); %s",
+            model, type(exc).__name__, exc,
+            "using the last one that loaded" if payload is not None else "using fallback metadata",
             extra={"event": "codex_catalog_unavailable", "model": model, "error_type": type(exc).__name__,
-                   "error": str(exc)[:300]},
+                   "saved_catalog": payload is not None},
         )
-        yield None
-        return
+        if payload is None:
+            yield None
+            return
+    else:
+        if saved:
+            _save(saved, payload)
 
-    models = payload.get("models") if isinstance(payload, dict) else None
-    if not isinstance(models, list) or any(
-        not isinstance(row, dict) or not isinstance(row.get("slug"), str) for row in models
-    ):
-        logger.warning("MindsHub returned no native Codex model catalog; using fallback metadata for %s", model)
-        yield None
-        return
+    models = payload["models"]
     # A hidden row is either a pinned version, kept out of the picker but
     # served, or an override for a bundled model MindsHub does not serve. Only
     # the served kind carries a context window.

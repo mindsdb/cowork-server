@@ -111,35 +111,81 @@ def test_catalog_runs_a_pinned_version_from_its_hidden_row(monkeypatch, catalog)
         assert path is not None
 
 
-@pytest.mark.parametrize(("status", "attempts"), [(401, 1), (403, 1), (429, 2), (500, 2)])
-def test_catalog_falls_back_on_fetch_failure(monkeypatch, status, attempts):
-    requests = mock_catalog(monkeypatch, {"error": "upstream error"}, status)
+@pytest.mark.parametrize("status", [401, 403, 500])
+def test_catalog_falls_back_on_fetch_failure(monkeypatch, status):
+    mock_catalog(monkeypatch, {"error": "upstream error"}, status)
     with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable") as path:
         assert path is None
-    # Only a failure that may pass is worth the second request.
-    assert len(requests) == attempts
 
 
-@pytest.mark.parametrize("failure", ["status", "timeout"])
-def test_catalog_retries_a_transient_failure(monkeypatch, catalog, failure):
-    requests = []
+def mock_responses(monkeypatch, *responses):
+    """Answer each catalog request with the next response, or raise it."""
+    queue = list(responses)
+    client_class = httpx.Client
 
     def respond(request):
-        requests.append(request)
-        if len(requests) == 1:
-            if failure == "timeout":
-                raise httpx.ReadTimeout("Timed out", request=request)
-            return httpx.Response(503, json={"error": "busy"})
-        return httpx.Response(200, json=catalog)
+        response = queue.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
-    client_class = httpx.Client
     monkeypatch.setattr(
         codex_models.httpx, "Client",
         lambda **kwargs: client_class(transport=httpx.MockTransport(respond), **kwargs),
     )
-    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable") as path:
+
+
+def _rows(path: Path) -> list[str]:
+    return [row["slug"] for row in json.loads(path.read_text())["models"]]
+
+
+@pytest.mark.parametrize("failure", [
+    httpx.Response(500, json={"error": "upstream error"}),
+    httpx.Response(429, json={"error": "slow down"}),
+    httpx.ReadTimeout("Timed out"),
+    httpx.Response(200, content=b"not JSON"),
+    httpx.Response(200, json={"data": []}),
+])
+def test_catalog_falls_back_to_the_last_one_that_loaded(monkeypatch, tmp_path, catalog, failure):
+    mock_responses(monkeypatch, httpx.Response(200, json=catalog), failure)
+    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable", saved_dir=tmp_path) as path:
         assert path is not None
-    assert len(requests) == 2
+    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable", saved_dir=tmp_path) as path:
+        assert path is not None
+        assert _rows(path) == ["fable"]
+        assert json.loads(path.read_text())["models"][0]["auto_review_model_override"] == "fable"
+
+
+def test_a_newer_catalog_replaces_the_saved_one(monkeypatch, tmp_path, catalog):
+    newer = json.loads(json.dumps(catalog))
+    newer["models"].append({**catalog["models"][0], "slug": "fable-2"})
+    mock_responses(
+        monkeypatch,
+        httpx.Response(200, json=catalog),
+        httpx.Response(200, json=newer),
+        httpx.Response(500, json={}),
+    )
+    for _ in range(3):
+        with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable", saved_dir=tmp_path) as path:
+            rows = _rows(path)
+    assert rows == ["fable", "fable-2"]
+
+
+def test_a_saved_catalog_serves_only_its_own_client_version(monkeypatch, tmp_path, catalog):
+    # Every row carries the agent prompt of the Codex version that fetched it.
+    mock_responses(monkeypatch, httpx.Response(200, json=catalog), httpx.Response(500, json={}))
+    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable", saved_dir=tmp_path):
+        pass
+    with codex_models.model_catalog("http://proxy", "token", "0.148.0", "fable", saved_dir=tmp_path) as path:
+        assert path is None
+
+
+@pytest.mark.parametrize("bad", [{"models": [{"no": "slug"}]}, "not a catalog"])
+def test_an_unusable_saved_catalog_is_ignored(monkeypatch, tmp_path, bad):
+    (tmp_path / "model-catalog-0.147.0.json").write_text(json.dumps(bad))
+    mock_responses(monkeypatch, httpx.Response(500, json={}))
+    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable", saved_dir=tmp_path) as path:
+        assert path is None
 
 
 def test_catalog_files_are_isolated_and_removed_on_failure(monkeypatch, catalog):
@@ -161,10 +207,8 @@ def test_catalog_falls_back_on_transport_and_json_errors(monkeypatch, failure):
             raise httpx.ReadTimeout("Timed out", request=request)
         return httpx.Response(200, content=b"not JSON")
 
-    client_class = httpx.Client
-    monkeypatch.setattr(
-        codex_models.httpx, "Client", lambda **kwargs: client_class(transport=httpx.MockTransport(respond)),
-    )
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(codex_models.httpx, "Client", lambda **kwargs: client)
     with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable") as path:
         assert path is None
 
@@ -342,36 +386,35 @@ def test_session_starts_on_fallback_metadata_for_unlisted_model(monkeypatch, tmp
     # Approve for me task asks the person rather than failing every review.
     assert start.thread_params[0]["approvalsReviewer"] == "user"
     assert start.session._approvals_reviewer == "user"
-    assert start.session.reviewer_unavailable
     start.session.close()
 
 
-def test_session_tells_the_person_once_that_approvals_come_to_them(monkeypatch, tmp_path, catalog):
-    catalog["models"][0]["slug"] = "fable-alias"
-    mock_catalog(monkeypatch, catalog)
-    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
-    session = start.session
+def test_session_tells_the_person_once_that_approvals_come_to_them(monkeypatch, tmp_path):
+    mock_catalog(monkeypatch, {"error": "upstream error"}, 500)
+    session = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path).session
     monkeypatch.setattr(session._client, "next_turn_notification", lambda turn_id: SimpleNamespace(
         method="turn/completed", payload={"turn": {"id": turn_id, "status": "completed"}},
     ), raising=False)
     monkeypatch.setattr(session._client, "unregister_turn_notifications", lambda turn_id: None, raising=False)
     monkeypatch.setattr(session, "_reap_turn_commands", lambda: None)
 
-    first = [event for event in session.events("turn-1") if event.title == "Approvals will come to you"]
-    second = [event for event in session.events("turn-2") if event.title == "Approvals will come to you"]
+    def notices(turn_id):
+        return [event.turn_id for event in session.events(turn_id) if event.title == "Approvals will come to you"]
 
-    assert [event.turn_id for event in first] == ["turn-1"]
-    assert first[0].data["reason"] == "reviewer_unavailable"
-    assert second == []
+    assert notices("turn-1") == ["turn-1"]
+    assert notices("turn-2") == []
     session.close()
 
 
-def test_session_with_a_catalog_keeps_the_reviewer(monkeypatch, tmp_path, catalog):
-    mock_catalog(monkeypatch, catalog)
-    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
-    assert start.thread_params[0]["approvalsReviewer"] == "auto_review"
-    assert not start.session.reviewer_unavailable
-    start.session.close()
+def test_session_keeps_the_reviewer_on_a_saved_catalog(monkeypatch, tmp_path, catalog):
+    mock_responses(monkeypatch, httpx.Response(200, json=catalog), httpx.Response(503, json={}))
+    first = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    first.session.close()
+    second = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    assert "model_catalog_json" in second.started[0]
+    assert second.thread_params[0]["approvalsReviewer"] == "auto_review"
+    assert not second.session._reviewer_notice_pending
+    second.session.close()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")

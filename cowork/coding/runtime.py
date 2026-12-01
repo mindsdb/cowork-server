@@ -65,30 +65,9 @@ class RuntimeManager:
         with self._lock:
             return self._session_locks.setdefault(session_id, threading.RLock())
 
-    def open(
-        self, session: CodingSession, credentials: EngineCredentials, *, retry_reviewer: bool = False,
-    ) -> EngineSession:
+    def open(self, session: CodingSession, credentials: EngineCredentials) -> EngineSession:
         with self.session_lock(session.id):
-            if retry_reviewer:
-                self._close_if_reviewer_unavailable(session.id)
             return self.open_locked(session, credentials)
-
-    def _close_if_reviewer_unavailable(self, session_id: str) -> None:
-        """Start over a runtime that fell back from Approve for me to asking.
-
-        A reviewer that was unreachable when the runtime opened stays that way
-        for its lifetime, so a new turn reopens it to try again. A running
-        terminal tab would die with it, so that runtime is kept as it is.
-        """
-        with self._lock:
-            runtime = self._runtimes.get(session_id)
-        if (
-            runtime is not None
-            and not runtime.is_closed
-            and getattr(runtime, "reviewer_unavailable", False)
-            and not self.terminal_is_running(session_id)
-        ):
-            self.close_locked(session_id, preserve_terminal_history=True)
 
     def open_locked(self, session: CodingSession, credentials: EngineCredentials) -> EngineSession:
         """Open or reuse a runtime while the caller owns ``session_lock``."""
@@ -152,14 +131,14 @@ class RuntimeManager:
         with self.session_lock(session_id):
             self.close_locked(session_id)
 
-    def close_locked(self, session_id: str, *, preserve_terminal_history: bool = False) -> None:
+    def close_locked(self, session_id: str) -> None:
         """Close a runtime while the caller owns ``session_lock``."""
         with self._lock:
             runtime = self._runtimes.pop(session_id, None)
             terminals = [
                 self._terminals.pop(key)
                 for key in list(self._terminals)
-                if key[0] == session_id and not preserve_terminal_history
+                if key[0] == session_id
             ]
         try:
             if runtime is not None:

@@ -188,7 +188,7 @@ class TurnExecutor:
         try:
             session = self._get_session(session_id)
             model = session.model
-            engine_session = self._runtimes.open(session, credentials, retry_reviewer=True)
+            engine_session = self._runtimes.open(session, credentials)
             self._store.update_session(
                 session_id,
                 lambda current: record_engine_session(current, engine_session.session_id),
