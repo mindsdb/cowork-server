@@ -133,8 +133,28 @@ def _probes_left(folder: Path) -> list[str]:
         ),
         ("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", USER_SID, False),
         ("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)", "S-1-5-21-1-2-3-500", True),
+        # The owner-only list replaces every other grant, whoever added it.
         (
             f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})(A;OICI;0x1200a9;;;S-1-5-21-9-9-9-1500)",
+            USER_SID,
+            False,
+        ),
+        (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})(A;OICI;FA;;;OW)", USER_SID, False),
+        (
+            f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})"
+            "(OA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;S-1-5-21-9-9-9-1500)",
+            USER_SID,
+            False,
+        ),
+        # A deny entry only takes rights away, so it may name anyone.
+        (
+            f"D:PAI(D;OICI;FA;;;S-1-5-21-9-9-9-1500)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})",
+            USER_SID,
+            True,
+        ),
+        # A lesser grant to one of the three gives no other account anything.
+        (
+            f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})(A;;0x1200a9;;;{USER_SID})",
             USER_SID,
             True,
         ),
@@ -157,7 +177,11 @@ def _probes_left(folder: Path) -> list[str]:
         "inherited-entry",
         "user-missing",
         "user-by-its-alias",
-        "explicit-grant-on-a-checked-folder",
+        "a-grant-to-another-account",
+        "owner-rights-beside-the-three",
+        "an-object-grant-to-another-account",
+        "a-deny-entry-for-another-account",
+        "a-lesser-grant-to-the-user",
         "system-and-administrators-by-their-sids",
         "system-by-its-sid-and-administrators-by-its-alias",
         "flags-in-another-order",
@@ -168,6 +192,127 @@ def _probes_left(folder: Path) -> list[str]:
 )
 def test_the_owner_only_list_is_told_from_its_sddl(sddl, user_sid, owner_only):
     assert sddl_is_owner_only(sddl, user_sid=user_sid) is owner_only
+
+
+@pytest.mark.parametrize("alias", ["OW", "LS", "NS", "AU", "BU", "WD", "CO", "IU"])
+def test_a_grant_to_any_alias_but_the_three_owners_is_not_owner_only(alias):
+    # SDDL writes these accounts and groups by alias. None is SYSTEM,
+    # Administrators or the user, so each leaves the list to the apply, which
+    # writes none of them, and the next check passes.
+    sddl = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})(A;OICI;0x1200a9;;;{alias})"
+
+    assert sddl_is_owner_only(sddl, user_sid=USER_SID) is False
+
+
+_ALLOW, _DENY = private_project._ACCESS_ALLOWED_ACE_TYPE, private_project._ACCESS_DENIED_ACE_TYPE
+_OICI = private_project._OBJECT_INHERIT_ACE | private_project._CONTAINER_INHERIT_ACE
+_INHERITED = private_project._INHERITED_ACE
+_FULL = private_project._FILE_ALL_ACCESS
+_READ = 0x1200A9
+
+
+def _entry(kind: int, flags: int, mask: int, sid: str):
+    return private_project._AccessEntry(kind=kind, flags=flags, mask=mask, sid=sid)
+
+
+def test_the_owner_only_list_replaces_every_grant_and_keeps_the_folders_own_deny_entries():
+    current = [
+        _entry(_DENY, _OICI, 0x2, "S-1-5-21-9-9-9-1500"),
+        _entry(_DENY, _OICI | _INHERITED, 0x2, "S-1-5-21-9-9-9-1501"),
+        _entry(_ALLOW, _OICI, _FULL, "S-1-3-4"),
+        _entry(_ALLOW, _OICI, _READ, "S-1-5-19"),
+        _entry(_ALLOW, _OICI, _FULL, USER_SID),
+        _entry(_ALLOW, _OICI | _INHERITED, _READ, "S-1-5-32-545"),
+    ]
+
+    assert private_project._owner_only_entries(current, user_sid=USER_SID) == [
+        _entry(_DENY, _OICI, 0x2, "S-1-5-21-9-9-9-1500"),
+        _entry(_ALLOW, _OICI, _FULL, "S-1-5-18"),
+        _entry(_ALLOW, _OICI, _FULL, "S-1-5-32-544"),
+        _entry(_ALLOW, _OICI, _FULL, USER_SID),
+    ]
+
+
+def _as_sddl(entries) -> str:
+    """``entries`` as a protected list in SDDL, written the way Windows writes these kinds, flags and SIDs."""
+    aliases = {"S-1-5-18": "SY", "S-1-5-32-544": "BA"}
+    written = []
+    for entry in entries:
+        kind = {_ALLOW: "A", _DENY: "D"}[entry.kind]
+        flags = ("OI" if entry.flags & private_project._OBJECT_INHERIT_ACE else "") + (
+            "CI" if entry.flags & private_project._CONTAINER_INHERIT_ACE else ""
+        )
+        rights = "FA" if entry.mask == _FULL else hex(entry.mask)
+        written.append(f"({kind};{flags};{rights};;;{aliases.get(entry.sid, entry.sid)})")
+    return "D:PAI" + "".join(written)
+
+
+@pytest.mark.parametrize("current", [[], [_entry(_DENY, _OICI, 0x2, "S-1-5-19"), _entry(_ALLOW, _OICI, _READ, "S-1-5-19")]])
+def test_the_owner_only_list_passes_its_own_check(current):
+    # Otherwise every use would apply it again and walk .anton again.
+    built = private_project._owner_only_entries(current, user_sid=USER_SID)
+
+    assert sddl_is_owner_only(_as_sddl(built), user_sid=USER_SID) is True
+
+
+@windows_only
+def test_the_owner_only_lists_values_are_windows_own():
+    import ntsecuritycon
+    import win32con
+    import win32security
+
+    assert private_project._ACCESS_ALLOWED_ACE_TYPE == win32security.ACCESS_ALLOWED_ACE_TYPE
+    assert private_project._ACCESS_DENIED_ACE_TYPE == win32security.ACCESS_DENIED_ACE_TYPE
+    assert private_project._OBJECT_INHERIT_ACE == win32con.OBJECT_INHERIT_ACE
+    assert private_project._CONTAINER_INHERIT_ACE == win32con.CONTAINER_INHERIT_ACE
+    assert private_project._INHERITED_ACE == win32security.INHERITED_ACE
+    assert private_project._FILE_ALL_ACCESS == ntsecuritycon.FILE_ALL_ACCESS
+
+
+def _windows_entries(path: Path) -> tuple[set[str], set[str], bool]:
+    """The SIDs the access list at ``path`` allows, the SIDs it denies, and whether it is protected."""
+    import win32security as security
+
+    descriptor = security.GetNamedSecurityInfo(str(path), security.SE_FILE_OBJECT, security.DACL_SECURITY_INFORMATION)
+    acl = descriptor.GetSecurityDescriptorDacl()
+    allowed: set[str] = set()
+    denied: set[str] = set()
+    for i in range(acl.GetAceCount()):
+        ace = acl.GetAce(i)
+        sid = security.ConvertSidToStringSid(ace[-1])
+        (denied if ace[0][0] == security.ACCESS_DENIED_ACE_TYPE else allowed).add(sid)
+    protected = bool(descriptor.GetSecurityDescriptorControl()[0] & security.SE_DACL_PROTECTED)
+    return allowed, denied, protected
+
+
+@windows_only
+@pytest.mark.parametrize(
+    "grant", [f"*{LOCAL_SERVICE_SID}:(OI)(CI)R", "*S-1-3-4:(OI)(CI)F"], ids=["another-account", "owner-rights"]
+)
+def test_a_grant_added_to_an_owner_only_anton_goes_at_its_next_use_on_windows(project, grant):
+    # The owner-only list replaces the folder's list whole, so a grant
+    # someone with the right to change it added later goes too.
+    anton = project / ".anton"
+    anton.mkdir()
+    _protect(project)
+    icacls(anton, "/grant", grant)
+    assert windows_grants(anton)[0] != {"S-1-5-18", "S-1-5-32-544", windows_user_sid()}
+
+    _protect(project)
+
+    assert windows_grants(anton) == ({"S-1-5-18", "S-1-5-32-544", windows_user_sid()}, True)
+
+
+@windows_only
+def test_the_owner_only_list_keeps_a_deny_entry_on_the_folder_on_windows(project):
+    anton = project / ".anton"
+    anton.mkdir()
+    icacls(anton, "/deny", f"*{LOCAL_SERVICE_SID}:(OI)(CI)(W)")
+    icacls(anton, "/grant", f"*{LOCAL_SERVICE_SID}:(OI)(CI)R")
+
+    _protect(project)
+
+    assert _windows_entries(anton) == ({"S-1-5-18", "S-1-5-32-544", windows_user_sid()}, {LOCAL_SERVICE_SID}, True)
 
 
 @pytest.mark.parametrize(

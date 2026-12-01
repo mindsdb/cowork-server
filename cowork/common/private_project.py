@@ -101,9 +101,15 @@ logger = logging.getLogger(__name__)
 ADMINISTRATORS_SID = "S-1-5-32-544"
 SYSTEM_SID = "S-1-5-18"
 
-#: OWNER RIGHTS: whoever owns the object. The owner-only list never grants it,
-#: so a change of owner can't carry full control with it.
-_OWNER_RIGHTS_SID = "S-1-3-4"
+#: The Windows access-list values the owner-only list is built from (winnt.h),
+#: named here so its build (_owner_only_entries) is plain data a test reads on
+#: any system. The Windows job pins each against pywin32's.
+_ACCESS_ALLOWED_ACE_TYPE = 0x0
+_ACCESS_DENIED_ACE_TYPE = 0x1
+_OBJECT_INHERIT_ACE = 0x1
+_CONTAINER_INHERIT_ACE = 0x2
+_INHERITED_ACE = 0x10
+_FILE_ALL_ACCESS = 0x1F01FF
 
 #: GetVolumeInformation's flag for a volume that stores access lists. NTFS and
 #: ReFS set it; FAT, FAT32 and exFAT don't.
@@ -359,6 +365,9 @@ _SDDL_DACL_FLAG = re.compile(r"NO_ACCESS_CONTROL|AI|AR|P")
 _SDDL_ALIASES = {"SY": SYSTEM_SID, "BA": ADMINISTRATORS_SID}
 # The machine's own administrator and guest accounts have aliases of their own.
 _SDDL_ACCOUNT_ALIASES = {"LA": "500", "LG": "501"}
+# The kinds of entry that only take rights away: deny, object deny and
+# callback deny. Every other kind in a folder's list allows something.
+_SDDL_DENY_KINDS = frozenset({"D", "OD", "XD"})
 
 
 def _trustee_is(trustee: str, sid: str) -> bool:
@@ -373,18 +382,24 @@ def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
     """Whether a folder's access list, as SDDL, is already the owner-only list.
 
     It is when the list is protected (``D:P``), no entry is inherited (no
-    ``ID`` flag), and SYSTEM, Administrators and the user each have full
-    control that passes to files and folders below (``A;OICI;FA``, without
-    ``IO``). Windows writes full control as ``FA``, so a hex mask doesn't
-    count, and a grant may carry other flags beside OI and CI, such as
-    ``NP``. Other explicit entries may stay: once the folder's owner is
-    checked, only the user or an administrator can have added them. anton's
-    ``_sddl_is_owner_only`` and cowork's ``sddlIsOwnerOnly`` read a grant by
-    the same rule.
+    ``ID`` flag), SYSTEM, Administrators and the user each have full control
+    that passes to files and folders below (``A;OICI;FA``, without ``IO``),
+    and no entry allows anything to any other account or group, OWNER RIGHTS
+    (``OW``) included, whoever added it. A deny entry may name anyone, since
+    it only takes rights away. Windows writes full control as ``FA``, so a
+    hex mask doesn't count, and a grant may carry other flags beside OI and
+    CI, such as ``NP``. SDDL writes some SIDs by an alias, such as ``LS``,
+    ``AU``, ``BU``, ``WD``, ``NS`` or ``OW``: only ``SY``, ``BA`` and the
+    machine's own ``LA`` and ``LG`` can name one of the three
+    (_trustee_is), so any other alias counts as another account, and the
+    apply that follows replaces the list with one that holds none
+    (_protect_windows_directory). anton's ``_sddl_is_owner_only`` and
+    cowork's ``sddlIsOwnerOnly`` read a list by the same rule.
     """
     match = _SDDL_DACL.search(sddl)
     if match is None or "P" not in _SDDL_DACL_FLAG.findall(match["flags"]):
         return False
+    owners = (SYSTEM_SID, ADMINISTRATORS_SID, user_sid)
     full_control: set[str] = set()
     for ace in _SDDL_ACE.findall(match["aces"]):
         fields = ace.split(";")
@@ -395,12 +410,50 @@ def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
         flags = {ace_flags[i : i + 2] for i in range(0, len(ace_flags), 2)}
         if "ID" in flags:
             return False
+        if kind in _SDDL_DENY_KINDS:
+            continue
+        if not any(_trustee_is(trustee, sid) for sid in owners):
+            return False
         if kind == "A" and rights == "FA" and {"OI", "CI"} <= flags and "IO" not in flags:
             full_control.add(trustee)
-    return all(
-        any(_trustee_is(trustee, sid) for trustee in full_control)
+    return all(any(_trustee_is(trustee, sid) for trustee in full_control) for sid in owners)
+
+
+class _AccessEntry(NamedTuple):
+    """One entry of a Windows access list, as the owner-only list's build reads and writes it (_owner_only_entries)."""
+
+    #: The entry's kind, such as _ACCESS_ALLOWED_ACE_TYPE or _ACCESS_DENIED_ACE_TYPE.
+    kind: int
+    #: Its inheritance flags, such as _OBJECT_INHERIT_ACE or _INHERITED_ACE.
+    flags: int
+    #: The rights it allows or denies, such as _FILE_ALL_ACCESS.
+    mask: int
+    #: The account or group it names, as a SID string such as ``S-1-5-18``.
+    sid: str
+
+
+def _owner_only_entries(current: Iterable[_AccessEntry], *, user_sid: str) -> list[_AccessEntry]:
+    """The entries of the owner-only list, which replaces the list whose entries are ``current`` whole.
+
+    Each explicit deny entry ``current`` holds stays, first, as Windows
+    orders a list: it only takes rights away. Then SYSTEM, Administrators and
+    the user get full control, which every file and folder below inherits.
+    Nothing else stays: no inherited entry, since the list is protected from
+    its parent's, and no other allow entry, such as OWNER RIGHTS, which
+    Python's own ``os.mkdir(mode=0o700)`` grants, or a grant to another
+    account, whoever added it. A deny entry of another kind, such as an
+    object entry, goes too: it could take rights only from an account the
+    list no longer grants any. sddl_is_owner_only accepts the result.
+    """
+    inherit = _OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE
+    denials = [
+        entry for entry in current if entry.kind == _ACCESS_DENIED_ACE_TYPE and not entry.flags & _INHERITED_ACE
+    ]
+    grants = [
+        _AccessEntry(kind=_ACCESS_ALLOWED_ACE_TYPE, flags=inherit, mask=_FILE_ALL_ACCESS, sid=sid)
         for sid in (SYSTEM_SID, ADMINISTRATORS_SID, user_sid)
-    )
+    ]
+    return [*denials, *grants]
 
 
 @contextmanager
@@ -3500,18 +3553,20 @@ def _protect_windows_directory(handle, *, path: Path, relative: str) -> _Windows
 
     The owner must be the user, Administrators or SYSTEM
     (owner_sid_is_accepted). A list that is already owner-only
-    (sddl_is_owner_only) is left as it is. Otherwise the inherited entries and
-    any OWNER RIGHTS grant go, SYSTEM, Administrators and the user get full
-    control, and the list is protected from the parent's. Every other explicit
-    grant already on the folder stays.
+    (sddl_is_owner_only) is left as it is. Otherwise the list is replaced
+    whole, in one call, with one protected from the parent's that grants
+    SYSTEM, Administrators and the user full control and keeps only the
+    folder's explicit deny entries (_owner_only_entries). Every other grant
+    goes, OWNER RIGHTS and a grant to another account included, whoever
+    added it, as the ticket's Windows check expects. The list is read back
+    after the apply. A grant placed on a file or folder below stays: this
+    replaces only the folder's own list.
 
     Returns that the owners are not kept, with the list left as it is, for a
     folder ``path`` on a share that records no owner (_windows_owner_is_kept).
     Otherwise the folder has the owner-only list, and the result says whether
     it took the list only now.
     """
-    import ntsecuritycon
-    import win32con
     import win32security as security
 
     user_sid = _windows_user_sid(relative=relative)
@@ -3527,44 +3582,40 @@ def _protect_windows_directory(handle, *, path: Path, relative: str) -> _Windows
         return _WindowsChecked(owners_kept=True, closed_this_run=False)
 
     dacl = descriptor.GetSecurityDescriptorDacl()
-    if dacl is None:
-        dacl = security.ACL()
-    inherit = win32con.OBJECT_INHERIT_ACE | win32con.CONTAINER_INHERIT_ACE
-    full_control = ntsecuritycon.FILE_ALL_ACCESS
-    granted: set[str] = set()
-    for i in reversed(range(dacl.GetAceCount())):
-        ace = dacl.GetAce(i)
-        kind, flags = ace[0]
-        if flags & security.INHERITED_ACE:
-            dacl.DeleteAce(i)
-            continue
-        if kind != security.ACCESS_ALLOWED_ACE_TYPE:
-            continue
-        sid = security.ConvertSidToStringSid(ace[2])
-        if sid == _OWNER_RIGHTS_SID:
-            # Python's own 0o700 mkdir grants OWNER RIGHTS; the list names the
-            # user instead.
-            dacl.DeleteAce(i)
-        elif flags == inherit and ace[1] == full_control:
-            granted.add(sid)
-    for sid in (SYSTEM_SID, ADMINISTRATORS_SID, user_sid):
-        if sid not in granted:
-            dacl.AddAccessAllowedAceEx(
-                security.ACL_REVISION_DS, inherit, full_control, security.ConvertStringSidToSid(sid)
-            )
+    current = [] if dacl is None else [_access_entry(dacl.GetAce(i)) for i in range(dacl.GetAceCount())]
+    owner_only = security.ACL()
+    for entry in _owner_only_entries(current, user_sid=user_sid):
+        sid = security.ConvertStringSidToSid(entry.sid)
+        if entry.kind == _ACCESS_DENIED_ACE_TYPE:
+            owner_only.AddAccessDeniedAceEx(security.ACL_REVISION_DS, entry.flags, entry.mask, sid)
+        else:
+            owner_only.AddAccessAllowedAceEx(security.ACL_REVISION_DS, entry.flags, entry.mask, sid)
     security.SetSecurityInfo(
         handle,
         security.SE_FILE_OBJECT,
         security.DACL_SECURITY_INFORMATION | security.PROTECTED_DACL_SECURITY_INFORMATION,
         None,
         None,
-        dacl,
+        owner_only,
         None,
     )
     actual = security.GetSecurityInfo(handle, security.SE_FILE_OBJECT, security.DACL_SECURITY_INFORMATION)
     if not sddl_is_owner_only(_dacl_sddl(actual), user_sid=user_sid):
         raise PrivateFolderRefused(_list_not_applied(relative), reason="list_not_applied")
     return _WindowsChecked(owners_kept=True, closed_this_run=True)
+
+
+def _access_entry(ace) -> _AccessEntry:
+    """pywin32's tuple for one entry of an access list (``PyACL.GetAce``) as an _AccessEntry.
+
+    The tuple starts with the kind and flags and the rights, and ends with
+    the SID, whatever the kind: an object entry carries its object types
+    between them.
+    """
+    import win32security as security
+
+    (kind, flags), mask = ace[0], ace[1]
+    return _AccessEntry(kind=kind, flags=flags, mask=mask, sid=security.ConvertSidToStringSid(ace[-1]))
 
 
 def _dacl_sddl(descriptor) -> str:
