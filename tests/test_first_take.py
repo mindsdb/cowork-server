@@ -674,6 +674,29 @@ async def test_an_always_on_skill_starts_one_without_the_gate(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_an_always_on_turn_with_no_take_mints_nothing(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    async def no_mint():
+        raise AssertionError("no key is minted")
+
+    monkeypatch.setattr(responses, "_first_take_enabled", lambda: True)
+    handler = _handler()
+    handler._router_binding = no_mint
+    decision, turn_llm = await handler._route_request(
+        conversation_id=None,
+        gate_rows=[],
+        harness_input=[{"type": "text", "text": "Run the weekly report"}],
+        has_attachments=False,
+        has_disabled_connections=False,
+        has_always_on_skills=True,
+        first_take=False,
+    )
+    assert (decision.route, decision.reason, turn_llm) == (DELEGATED_AGENTIC, "always_on_skills", None)
+    assert handler.first_take is None
+
+
+@pytest.mark.asyncio
 async def test_an_always_on_turn_whose_history_read_failed_mints_nothing(monkeypatch):
     import cowork.handlers.responses as responses
 

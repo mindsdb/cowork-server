@@ -1575,7 +1575,7 @@ def _refuse_to_parse(*_args, **_kwargs):
 
 def _turn_start(
     org, user: str, viewer: SkillViewer, question: str, *,
-    session: ScopedSession | None = None, conversation: str | None = None,
+    session: ScopedSession | None = None, conversation: str | None = None, read_history: bool = True,
 ):
     """The request's first unit, and the always-on read after it, as handle()
     runs them for ``user``, with the viewer handle() resolved before them."""
@@ -1592,7 +1592,7 @@ def _turn_start(
     )
     if start.always_on_unread:
         # handle()'s next step: the SKILL.md read, in a unit of its own.
-        start = asyncio.run(handler._settle_always_on(start))
+        start = asyncio.run(handler._settle_always_on(start, read_history=read_history))
     return handler, start
 
 
@@ -1642,6 +1642,11 @@ def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_
     assert [row.content for row in start.gate_rows] == ["Summarize last week", "Sales rose 4%."]
     assert (decision.route, decision.reason, turn_llm) == (DELEGATED_AGENTIC, "always_on_skills", None)
     assert gate_calls == []
+    # A turn that shows no first take has no use for the history.
+    _handler, unread = _turn_start(
+        org, BOB, bob, "What is 12 times 7?", conversation=str(earlier.conversation_id), read_history=False,
+    )
+    assert (unread.always_on_skills, unread.gate_rows) == (True, [])
 
     # Only the team skill is always on now; Carol is in no team, so it doesn't reach her.
     _share(org, ALICE, "house-style", _viewer(ALICE, share_org=True), always_on=False)
