@@ -30,6 +30,21 @@ def test_supabase_uses_dedicated_localhost_redirect():
     assert config.redirect_host == "localhost"
 
 
+
+def test_a_relay_path_is_one_of_ours_on_a_fixed_port():
+    config = OAuthConfig(
+        auth_url="https://a", token_url="https://t", redirect_port=47297,
+        redirect_relay_path="/v1/oauth/slack/desktop-callback",
+    )
+    assert config.redirect_relay_path == "/v1/oauth/slack/desktop-callback"
+    assert OAuthConfig(auth_url="https://a", token_url="https://t").redirect_relay_path is None
+    for bad in ("https://evil.example/cb", "//evil.example/v1/oauth/slack/desktop-callback", "/v1/oauth/slack/callback"):
+        with pytest.raises(ValidationError):
+            OAuthConfig(auth_url="https://a", token_url="https://t", redirect_port=47297, redirect_relay_path=bad)
+    with pytest.raises(ValidationError, match="redirect_port"):
+        OAuthConfig(auth_url="https://a", token_url="https://t", redirect_relay_path="/v1/oauth/slack/desktop-callback")
+
+
 class TestSchemasHaveUserLabel:
     def test_summary_defaults_to_none(self):
         r = ConnectionSummaryResponse(engine="postgres", name="a1b2c3")
