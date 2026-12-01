@@ -12,6 +12,7 @@ from typing import Any
 
 from cowork.common.paths import dir_atomic_write, pinned_dir
 from cowork.common.private_project import read_the_users_file
+from cowork.common.settings.app_settings import get_app_settings
 
 _log = logging.getLogger(__name__)
 
@@ -35,7 +36,7 @@ _LOCK = threading.Lock()
 
 @functools.cache
 def _warn_left_unread(name: str) -> None:
-    """Warn, once per file, that the state file ``name`` is not the user's own file, so it reads as empty."""
+    """Warn, once per file, that the desktop's state file ``name`` is not the user's own file, so it reads as empty."""
     _log.warning(
         "Left %s unread: another account owns it, or it is a link. The next sign-in start replaces it",
         name,
@@ -64,15 +65,12 @@ class OAuthStateStore:
         # Only a missing file or folder reads as empty. Any other failed read
         # raises, so the change that called it never saves over entries it
         # could not read. A file that is not UTF-8 JSON holding an object is
-        # corrupt, since every save renames a whole file into place, and the
-        # next save replaces it. So is an entry, an outcome or a pending
-        # sign-in that is not an object, which is left out. A file another
-        # account owns, or a link, is never read (read_the_users_file): an
-        # older build left the home open where the umask allowed it, and a
-        # file planted there could hand the callback another account's client
-        # and verifier. It reads as empty, and the next save replaces it.
+        # corrupt, and the next save replaces it. So is an entry, an outcome
+        # or a pending sign-in that is not an object, which is left out. On
+        # the desktop a file another account owns, or a link, is never read
+        # (_read): it reads as empty, and the next save replaces it.
         try:
-            content = read_the_users_file(self._path)
+            content = self._read()
         except (FileNotFoundError, NotADirectoryError):
             return {}
         if content is None:
@@ -96,34 +94,61 @@ class OAuthStateStore:
                 entry["pending"] = {}
         return entries
 
+    def _read(self) -> bytes | None:
+        """The file's bytes, or None for a desktop file that isn't the user's own.
+
+        On the desktop (protect_desktop_project_dirs) an older build left the
+        home open to other accounts where the umask allowed it, and a file
+        planted there could hand the callback another account's client and
+        verifier. So the file is read only when it is a regular file the user
+        owns (read_the_users_file). Elsewhere the operator's file is read as
+        it is, through a link and whoever owns it, as before.
+        """
+        if get_app_settings().protect_desktop_project_dirs:
+            return read_the_users_file(self._path)
+        return self._path.read_bytes()
+
     def _save(self, *, data: dict[str, Any]) -> None:
-        # The file holds a connector's client secret, so only the user may
-        # read it. dir_atomic_write renames a new 0600 file over the name, so
-        # an older, wider file ends at 0600, and a link or a second name
-        # planted there is replaced, never written through. The file's own
-        # folder, when missing, is created 0700; folders above it take the
-        # default mode. An existing folder keeps its mode, since it can be a
-        # home folder the user chose. On Windows, Python gives a folder made
-        # with 0o700 an owner-only access list that drops the entries the
-        # profile passes down, so there the folder takes the default.
         # Outcomes older than _OUTCOME_TTL go with every save, so the ones
-        # never polled don't pile up.
+        # never polled don't pile up. A failed save logs its errno and raises.
         now = datetime.now(timezone.utc)
         outcomes = data.get("_outcomes")
         if outcomes:
             data["_outcomes"] = {state: outcome for state, outcome in outcomes.items() if not _expired(outcome, now=now)}
-        content = json.dumps(data, indent=2).encode("utf-8")
-        folder_mode = 0o777 if _IS_WINDOWS else 0o700
+        text = json.dumps(data, indent=2)
         try:
-            self._path.parent.mkdir(mode=folder_mode, parents=True, exist_ok=True)
-            with pinned_dir(self._path.parent) as folder:
-                dir_atomic_write(folder, self._path.name, content=content)
+            if get_app_settings().protect_desktop_project_dirs:
+                self._save_private(content=text.encode("utf-8"))
+            else:
+                # The operator's file stays as it was: written in place,
+                # through a link at the name, with the mode the umask gives a
+                # new file, in a folder made with the default mode.
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                self._path.write_text(text, encoding="utf-8")
         except OSError as exc:
             _log.warning(
                 "Could not save the OAuth state file",
                 extra={"event": "oauth_state_save_failed", "reason": errno.errorcode.get(exc.errno, "unknown")},
             )
             raise
+
+    def _save_private(self, *, content: bytes) -> None:
+        """Save ``content`` as the desktop's state file, private to the user.
+
+        The file holds a connector's client secret. dir_atomic_write renames a
+        new 0600 file over the name, so an older, wider file ends at 0600, and
+        a link or a second name planted there is replaced, never written
+        through. The file's own folder, when missing, is created 0700; folders
+        above it take the default mode. An existing folder keeps its mode,
+        since it can be a home folder the user chose. On Windows, Python gives
+        a folder made with 0o700 an owner-only access list that drops the
+        entries the profile passes down, so there the folder takes the
+        default.
+        """
+        folder_mode = 0o777 if _IS_WINDOWS else 0o700
+        self._path.parent.mkdir(mode=folder_mode, parents=True, exist_ok=True)
+        with pinned_dir(self._path.parent) as folder:
+            dir_atomic_write(folder, self._path.name, content=content)
 
     def read_all(self) -> dict[str, Any]:
         """The whole file: each service's entry and the stored outcomes."""

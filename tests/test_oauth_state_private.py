@@ -1,11 +1,14 @@
-"""The OAuth state file holds a connector's client secret, so only its user can
-read it.
+"""The OAuth state file holds a connector's client secret, so on the desktop only
+its user can read it.
 
-OAuthStateStore writes the file through dir_atomic_write, which renames a new
-0600 file over the name, so a link or a second name planted there is replaced,
-never written through. The file's own folder, when missing, is created 0700;
-folders above it take the default mode. A folder that already exists keeps its
-mode, since it can be a home folder the user chose.
+On the desktop OAuthStateStore writes the file through dir_atomic_write, which
+renames a new 0600 file over the name, so a link or a second name planted there
+is replaced, never written through. The file's own folder, when missing, is
+created 0700; folders above it take the default mode. A folder that already
+exists keeps its mode, since it can be a home folder the user chose. A file
+another account owns, or a link, reads as empty. A managed server, in org mode
+or self-hosted, reads and writes the file as before: through a link, whoever
+owns it, in place, with the umask's mode for a new file.
 
 Each change reads the whole file and writes it back, so a read that fails for
 any reason but a missing file raises rather than reading as empty, and one
@@ -27,6 +30,7 @@ from pathlib import Path
 
 import pytest
 
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.services.connectors.oauth import state as state_module
 from cowork.services.connectors.oauth.state import OAuthStateStore
 from tests._private_folders import report_entries_as_another_accounts, windows_grants
@@ -47,6 +51,36 @@ def _common_umask():
         os.umask(previous)
 
 
+@pytest.fixture
+def desktop(monkeypatch):
+    """The desktop: the launcher asks for private folders, in local tenancy."""
+    monkeypatch.setenv("COWORK_PRIVATE_PROJECT_DIRS", "true")
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.setenv("COWORK_TRUST_IDENTITY_HEADERS", "false")
+    monkeypatch.delenv("COWORK_DEPLOYMENT_KIND", raising=False)
+    get_app_settings.cache_clear()
+    assert get_app_settings().protect_desktop_project_dirs
+    yield
+    get_app_settings.cache_clear()
+
+
+@pytest.fixture
+def managed(monkeypatch):
+    """A managed server, in org mode, that keeps its operator's files as they are."""
+    monkeypatch.delenv("COWORK_PRIVATE_PROJECT_DIRS", raising=False)
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
+    get_app_settings.cache_clear()
+    assert not get_app_settings().protect_desktop_project_dirs
+    yield
+    get_app_settings.cache_clear()
+
+
+@pytest.fixture(params=["desktop", "managed"])
+def launcher(request) -> str:
+    request.getfixturevalue(request.param)
+    return request.param
+
+
 def _mode(path: Path) -> int:
     return stat.S_IMODE(path.lstat().st_mode)
 
@@ -64,6 +98,7 @@ def _start_sign_in(store: OAuthStateStore) -> None:
 
 
 @posix_only
+@pytest.mark.usefixtures("desktop")
 def test_a_fresh_save_is_private(tmp_path):
     path = tmp_path / "oauth_state.json"
     store = OAuthStateStore(str(path))
@@ -75,6 +110,7 @@ def test_a_fresh_save_is_private(tmp_path):
 
 
 @posix_only
+@pytest.mark.usefixtures("desktop")
 def test_an_existing_world_readable_file_ends_private_after_a_save(tmp_path):
     path = tmp_path / "oauth_state.json"
     path.write_text("{}", encoding="utf-8")
@@ -88,6 +124,7 @@ def test_an_existing_world_readable_file_ends_private_after_a_save(tmp_path):
 
 
 @posix_only
+@pytest.mark.usefixtures("desktop")
 def test_a_link_at_the_name_is_replaced_not_written_through(tmp_path):
     # A save that wrote through the name and then tightened it would put the
     # secret into the link's target and leave the name a link.
@@ -109,6 +146,7 @@ def test_a_link_at_the_name_is_replaced_not_written_through(tmp_path):
 
 
 @posix_only
+@pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize("planted", ["another-accounts-file", "link-to-another-accounts-file"])
 def test_a_state_file_that_isnt_the_users_own_reads_as_empty_and_the_next_save_replaces_it(
     tmp_path, monkeypatch, caplog, planted
@@ -144,6 +182,77 @@ def test_a_state_file_that_isnt_the_users_own_reads_as_empty_and_the_next_save_r
 
 
 @posix_only
+@pytest.mark.usefixtures("managed")
+@pytest.mark.parametrize("found", ["another-accounts-file", "link-to-another-file"])
+def test_off_the_desktop_the_state_file_is_read_and_written_as_before(tmp_path, monkeypatch, caplog, found):
+    # A managed server keeps its operator's file: read through a link,
+    # whoever owns it, and written in place, so a link stays a link.
+    kept_state = {
+        "github": {"pending": {"state": "kept", "verifier": "kept", "clientId": "kept-client"}},
+        "_outcomes": {"kept": {"status": "pending", "_ts": datetime.now(timezone.utc).isoformat()}},
+    }
+    path = tmp_path / "oauth_state.json"
+    elsewhere = tmp_path / "elsewhere.json"
+    written = path
+    if found == "another-accounts-file":
+        path.write_text(json.dumps(kept_state), encoding="utf-8")
+        path.chmod(0o640)
+        report_entries_as_another_accounts(monkeypatch, path.name)
+    else:
+        elsewhere.write_text(json.dumps(kept_state), encoding="utf-8")
+        elsewhere.chmod(0o640)
+        path.symlink_to(elsewhere)
+        written = elsewhere
+    store = OAuthStateStore(str(path))
+    caplog.set_level(logging.WARNING, logger=STATE_LOGGER)
+    state_module._warn_left_unread.cache_clear()
+
+    assert store.get_pending("github")["clientId"] == "kept-client"
+    assert store.get_outcome("kept") == {"status": "pending"}
+    _start_sign_in(store)
+
+    saved = json.loads(written.read_text(encoding="utf-8"))
+    assert set(saved) == {"github", "google", "_outcomes"}
+    assert set(saved["_outcomes"]) == {"kept", "state-1"}
+    assert path.is_symlink() is (found == "link-to-another-file")
+    # Written in place, so the file keeps the mode it had.
+    assert _mode(written) == 0o640
+    assert [record for record in caplog.records if record.name == STATE_LOGGER] == []
+
+
+@posix_only
+@pytest.mark.usefixtures("managed")
+def test_off_the_desktop_a_new_state_file_and_its_folder_take_the_umasks_modes(tmp_path):
+    path = tmp_path / "home" / "oauth_state.json"
+
+    _start_sign_in(OAuthStateStore(str(path)))
+
+    assert _mode(path.parent) == 0o755
+    assert _mode(path) == 0o644
+
+
+def test_a_failed_save_off_the_desktop_refuses_the_authorization_url_too(tmp_path, managed, caplog):
+    from fastapi import HTTPException
+
+    from cowork.common.settings.app_settings import OAuthSettings
+    from cowork.services.connectors.oauth.google import OAuthService
+
+    # A file where the state file's folder should be: its folder can't be made.
+    (tmp_path / "home").write_text("", encoding="utf-8")
+    caplog.set_level(logging.WARNING, logger=STATE_LOGGER)
+    settings = OAuthSettings(state_path=str(tmp_path / "home" / "state.json"))
+
+    with pytest.raises(HTTPException) as raised:
+        OAuthService().start("github", settings, client_id="id", client_secret="secret")
+
+    assert raised.value.status_code == 500
+    assert [
+        (record.event, record.reason) for record in caplog.records if record.name == STATE_LOGGER
+    ] == [("oauth_state_save_failed", "EEXIST")]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
 def test_a_second_name_for_the_file_keeps_its_old_bytes_and_mode(tmp_path):
     path = tmp_path / "oauth_state.json"
     path.write_text("{}", encoding="utf-8")
@@ -159,6 +268,7 @@ def test_a_second_name_for_the_file_keeps_its_old_bytes_and_mode(tmp_path):
 
 
 @posix_only
+@pytest.mark.usefixtures("desktop")
 def test_a_missing_folder_is_created_private(tmp_path):
     path = tmp_path / "home" / "oauth_state.json"
 
@@ -179,6 +289,7 @@ def test_an_existing_folder_keeps_its_mode(tmp_path):
     assert _mode(folder) == 0o755
 
 
+@pytest.mark.usefixtures("desktop")
 def test_a_missing_folder_takes_the_default_mode_on_windows(tmp_path, monkeypatch):
     # On Windows, Python turns a 0o700 mkdir into an owner-only access list
     # that drops what the profile passes down, so the store asks for none.
@@ -197,7 +308,7 @@ def test_a_missing_folder_takes_the_default_mode_on_windows(tmp_path, monkeypatc
         assert _mode(path.parent) == 0o755
 
 
-def test_a_failed_read_raises_and_leaves_the_file_unchanged(tmp_path, monkeypatch):
+def test_a_failed_read_raises_and_leaves_the_file_unchanged(tmp_path, monkeypatch, launcher):
     # Read as empty, a failed read would let this change save a file that
     # holds only its own entry, dropping the other services' state.
     path = tmp_path / "oauth_state.json"
@@ -205,14 +316,22 @@ def test_a_failed_read_raises_and_leaves_the_file_unchanged(tmp_path, monkeypatc
     _start_sign_in(store)
     before = path.read_bytes()
     real_open = os.open
+    real_read_bytes = Path.read_bytes
 
     def open_for_reading_fails(file, flags, *args, **kwargs):
-        # The read opens the file itself, by name, for reading only.
+        # The desktop's read opens the file itself, by name, for reading only.
         if os.path.basename(os.fspath(file)) == path.name and not flags & (os.O_WRONLY | os.O_RDWR):
             raise OSError(errno.EMFILE, "Too many open files")
         return real_open(file, flags, *args, **kwargs)
 
+    def read_bytes_fails(self):
+        # A managed server's read reads the file's bytes by its path.
+        if self == path:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real_read_bytes(self)
+
     monkeypatch.setattr(os, "open", open_for_reading_fails)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes_fails)
 
     with pytest.raises(OSError) as raised:
         store.set_pending(
@@ -224,9 +343,10 @@ def test_a_failed_read_raises_and_leaves_the_file_unchanged(tmp_path, monkeypatc
         )
 
     assert raised.value.errno == errno.EMFILE
-    assert path.read_bytes() == before
+    assert real_read_bytes(path) == before
 
 
+@pytest.mark.usefixtures("desktop")
 def test_invalid_destination_raises_before_publishing(tmp_path):
     (tmp_path / "folder").mkdir()
     store = OAuthStateStore(str(tmp_path / "folder" / ".."))
@@ -234,6 +354,7 @@ def test_invalid_destination_raises_before_publishing(tmp_path):
         store._save(data={})
 
 
+@pytest.mark.usefixtures("desktop")
 def test_a_failed_save_refuses_the_authorization_url(tmp_path, monkeypatch):
     from fastapi import HTTPException
 
@@ -433,6 +554,7 @@ def test_each_save_drops_outcomes_older_than_their_lifetime(tmp_path):
     assert set(store.read_all()["_outcomes"]) == {"recent", "new"}
 
 
+@pytest.mark.usefixtures("desktop")
 def test_a_failed_save_logs_its_errno_before_the_500(tmp_path, monkeypatch, caplog):
     from fastapi import HTTPException
 
