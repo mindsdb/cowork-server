@@ -4,10 +4,11 @@ A schedule with ``deliver_to_teams`` posts each completed run's answer there onc
 (cowork.scheduler), with a link to the run's conversation when the web UI's address is set; a run
 that failed posts a short notice instead. Where to reach the owner comes from ``teams_contacts``,
 which the self-hosted recording proxy keeps as it pairs people. The run's ``teams_delivery`` says
-how it went: ``sending`` while it posts, then ``delivered`` or ``failed``, or ``unknown`` when it may
-have reached Teams (a timeout or a 5xx after posting, or a later part failing after an earlier one
-went out); a ``sending`` the server stopped in becomes ``unknown`` at the next start. Nothing is ever
-sent again on its own, so a person never gets one result twice.
+how it went: ``pending`` from the write that finishes the run, ``sending`` while it posts, then
+``delivered`` or ``failed``, or ``unknown`` when it may have reached Teams (a timeout or a 5xx after
+posting, or a later part failing after an earlier one went out). At the next start, a ``pending``
+the server stopped before is posted, since nothing of it went out, and a ``sending`` becomes
+``unknown``. Nothing that may have gone out is sent again, so a person never gets one result twice.
 """
 
 from __future__ import annotations
@@ -23,9 +24,7 @@ from cowork.common.logger import log_context
 
 logger = logging.getLogger(__name__)
 
-SENDING, DELIVERED, FAILED, UNKNOWN = "sending", "delivered", "failed", "unknown"
-# Teams takes a bot message up to about 100 KB counted in UTF-16, and Microsoft advises 80 KB.
-MAX_PART_UNITS = 38_000
+PENDING, SENDING, DELIVERED, FAILED, UNKNOWN = "pending", "sending", "delivered", "failed", "unknown"
 # The run's answer is its last assistant message with text; tool-only steps can follow it.
 _ANSWER_LOOKBACK = 20
 # Recording how a delivery went is tried again for a while, so a run isn't left ``sending``.
@@ -54,6 +53,25 @@ def _set_delivery(run_id: UUID, state: str) -> None:
         session.close()
 
 
+def _claim(run_id: UUID) -> bool:
+    """Moves the run from ``pending`` to ``sending``; whether it was pending, so only one post starts."""
+    import sqlalchemy as sa
+
+    from cowork.db.scoped import unsafe_unscoped_session
+    from cowork.models.schedule import ScheduleRun
+
+    session = _system_session()
+    try:
+        result = unsafe_unscoped_session(session).exec(
+            sa.update(ScheduleRun).where(ScheduleRun.id == run_id, ScheduleRun.teams_delivery == PENDING)
+            .values(teams_delivery=SENDING)
+        )
+        session.commit()
+        return bool(result.rowcount)
+    finally:
+        session.close()
+
+
 async def _record(run_id: UUID, state: str, *, conversation_id: UUID | None) -> bool:
     """Records STATE on the run, trying again while the database refuses; whether it landed."""
     for attempt in range(_RECORD_ATTEMPTS):
@@ -70,12 +88,33 @@ async def _record(run_id: UUID, state: str, *, conversation_id: UUID | None) -> 
     return False
 
 
-def save_contact(*, user_id: str, tenant_id: str, aad_object_id: str, service_url: str) -> None:
-    """Keeps where to reach USER_ID in Teams, replacing what was kept."""
+def _aware(moment: datetime) -> datetime:
+    # SQLite gives back a stored time without its zone; it was stored in UTC.
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _locked_contact(session, user_id: str):
+    """USER_ID's contact row, locked until the commit so a save and a forget for them go one at a time,
+    or a new one."""
+    from cowork.db.scoped import unsafe_unscoped_session
+    from cowork.models.teams_contact import TeamsContact
+
+    found = unsafe_unscoped_session(session).get(TeamsContact, user_id, with_for_update=True)
+    return found if found is not None else TeamsContact(user_id=user_id)
+
+
+def save_contact(*, user_id: str, tenant_id: str, aad_object_id: str, service_url: str, paired_at: datetime) -> bool:
+    """Keeps where to reach USER_ID in Teams, replacing what was kept; whether it did. A contact from
+    a pairing made before USER_ID's contact was last forgotten is ignored: the proxy sends one with
+    each message, and one still on its way when they disconnected would bring the contact back. The
+    proxy's ``paired_at`` and this server's clock are the same machine's."""
     from cowork.models.teams_contact import TeamsContact
 
     session = _system_session()
     try:
+        contact = _locked_contact(session, user_id)
+        if contact.removed_at is not None and paired_at <= _aware(contact.removed_at):
+            return False
         # A Microsoft ID reaches one person: re-pairing it to someone else ends the earlier owner's
         # results there.
         for other in session.exec(session.select(TeamsContact).where(
@@ -83,26 +122,27 @@ def save_contact(*, user_id: str, tenant_id: str, aad_object_id: str, service_ur
             TeamsContact.user_id != user_id,
         )).all():
             session.delete(other)
-        contact = session.get(TeamsContact, user_id) or TeamsContact(user_id=user_id)
         contact.tenant_id, contact.aad_object_id, contact.service_url = tenant_id, aad_object_id, service_url
+        contact.paired_at, contact.removed_at = paired_at, None
         contact.updated_at = now()
         session.add(contact)
         session.commit()
+        return True
     finally:
         session.close()
 
 
 def forget_contact(user_id: str) -> None:
     """Forgets where to reach USER_ID in Teams, so no result goes there. The recording proxy calls it as
-    they disconnect, and its operator script as they're unpaired."""
-    from cowork.models.teams_contact import TeamsContact
-
+    they disconnect, and its operator script as they're unpaired. The row stays, saying when, so a
+    contact from the pairing that ended can't come back (save_contact)."""
     session = _system_session()
     try:
-        contact = session.get(TeamsContact, user_id)
-        if contact is not None:
-            session.delete(contact)
-            session.commit()
+        contact = _locked_contact(session, user_id)
+        contact.tenant_id = contact.aad_object_id = contact.service_url = None
+        contact.removed_at = contact.updated_at = now()
+        session.add(contact)
+        session.commit()
     finally:
         session.close()
 
@@ -123,6 +163,8 @@ def _contact_and_answer(user_id: str, conversation_id: UUID):
             .limit(_ANSWER_LOOKBACK)
         ).all()
         answer = next((text for text in map(_assistant_text, messages) if text), None)
+        if contact is not None and contact.service_url is None:
+            contact = None
         if contact is not None:
             unsafe_unscoped_session(session).expunge(contact)
         return contact, answer
@@ -176,67 +218,11 @@ def _may_have_posted(error: BaseException) -> bool:
     return False
 
 
-def _units(text: str) -> int:
-    return len(text.encode("utf-16-le")) // 2
-
-
-def split_text(text: str, limit: int = MAX_PART_UNITS) -> list[str]:
-    """TEXT as parts of at most LIMIT UTF-16 units: at paragraphs, then lines, then characters."""
-    if _units(text) <= limit:
-        return [text]
-    parts: list[str] = []
-    current = ""
-    for piece in (p for paragraph in text.split("\n\n") for p in _pieces(paragraph, limit)):
-        joined = f"{current}\n\n{piece}" if current else piece
-        if current and _units(joined) > limit:
-            parts.append(current)
-            current = piece
-        else:
-            current = joined
-    if current:
-        parts.append(current)
-    return parts
-
-
-def _cut_at(line: str, limit: int) -> int:
-    """How many characters of LINE fit in LIMIT UTF-16 units, counted in one pass."""
-    units = 0
-    for index, char in enumerate(line):
-        units += 2 if ord(char) > 0xFFFF else 1
-        if units > limit:
-            return index
-    return len(line)
-
-
-def _pieces(paragraph: str, limit: int) -> list[str]:
-    if _units(paragraph) <= limit:
-        return [paragraph]
-    pieces: list[str] = []
-    current = ""
-    for line in paragraph.split("\n"):
-        while _units(line) > limit:
-            cut = _cut_at(line, limit)
-            if current:
-                pieces.append(current)
-                current = ""
-            pieces.append(line[:cut])
-            line = line[cut:]
-        joined = f"{current}\n{line}" if current else line
-        if current and _units(joined) > limit:
-            pieces.append(current)
-            current = line
-        else:
-            current = joined
-    if current:
-        pieces.append(current)
-    return pieces
-
-
 async def deliver_run_result(
     *, run_id: UUID, user_id: str | None, conversation_id: UUID | None, title: str, succeeded: bool = True,
 ) -> None:
     """Posts a finished run's result to its owner's Teams chat once, or for a failed run a short
-    notice, and records how it went."""
+    notice, and records how it went. Only a run still ``pending`` is posted."""
     from cowork.services.connectors.teams.bot import running_bot
 
     context = log_context(conversation_id=conversation_id)
@@ -247,7 +233,12 @@ async def deliver_run_result(
                               **{name: value for name, value in fields.items() if value is not None}})
 
     bot = running_bot()
-    if not await _record(run_id, SENDING, conversation_id=conversation_id):
+    try:
+        if not await asyncio.to_thread(_claim, run_id):
+            return
+    except Exception as error:
+        # Still pending, so the next start posts it.
+        failed(error_type=type(error).__name__, reason="couldn't start")
         return
     if bot is None or not user_id or (succeeded and conversation_id is None):
         await _record(run_id, FAILED, conversation_id=conversation_id)
@@ -263,8 +254,7 @@ async def deliver_run_result(
         link = f"{bot.web_ui_url}/c/{conversation_id}" if bot.web_ui_url and conversation_id else None
         text = result_text(title=title, answer=answer, link=link) if succeeded else failure_text(title=title, link=link)
         client = await bot.client()
-        await client.message_person(contact.service_url, contact.tenant_id, contact.aad_object_id,
-                                    split_text(text, MAX_PART_UNITS))
+        await client.message_person(contact.service_url, contact.tenant_id, contact.aad_object_id, text)
     except Exception as error:
         maybe = _may_have_posted(error)
         await _record(run_id, UNKNOWN if maybe else FAILED, conversation_id=conversation_id)
@@ -290,6 +280,32 @@ def forget_interrupted_deliveries() -> int:
         return result.rowcount or 0
     finally:
         session.close()
+
+
+def resume_owed_deliveries() -> int:
+    """Starts posting each result a stopped server owed but hadn't started (``pending``): nothing of it
+    went out, so it goes now. Returns how many."""
+    from sqlmodel import select
+
+    from cowork.db.scoped import unsafe_unscoped_session
+    from cowork.models.schedule import Schedule, ScheduleRun
+    from cowork.schemas.schedules import RunStatus
+    from cowork.services.push.dispatch import spawn
+
+    session = _system_session()
+    try:
+        owed = unsafe_unscoped_session(session).exec(
+            select(ScheduleRun, Schedule).join(Schedule, Schedule.id == ScheduleRun.schedule_id)
+            .where(ScheduleRun.teams_delivery == PENDING)
+        ).all()
+        found = [(run.id, schedule.created_by, run.conversation_id, schedule.title, run.status == RunStatus.success)
+                 for run, schedule in owed]
+    finally:
+        session.close()
+    for run_id, user_id, conversation_id, title, succeeded in found:
+        spawn(deliver_run_result(run_id=run_id, user_id=user_id, conversation_id=conversation_id, title=title,
+                                 succeeded=succeeded))
+    return len(found)
 
 
 def now() -> datetime:

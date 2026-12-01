@@ -2,7 +2,8 @@
 
 schedules.deliver_to_teams turns it on per schedule, schedule_runs.teams_delivery
 says how posting went, and teams_contacts keeps where to reach each person in
-Teams, as the self-hosted recording proxy pairs them. Existing schedules don't
+Teams, as the self-hosted recording proxy pairs them, and when each was last
+forgotten. Existing schedules don't
 post; existing runs have no delivery.
 
 Revision ID: 3d7e9f1a2b4c
@@ -39,9 +40,11 @@ def upgrade() -> None:
         op.create_table(
             "teams_contacts",
             sa.Column("user_id", sa.String(length=36), primary_key=True),
-            sa.Column("tenant_id", sa.String(length=64), nullable=False),
-            sa.Column("aad_object_id", sa.String(length=64), nullable=False),
-            sa.Column("service_url", sa.String(length=512), nullable=False),
+            sa.Column("tenant_id", sa.String(length=64), nullable=True),
+            sa.Column("aad_object_id", sa.String(length=64), nullable=True),
+            sa.Column("service_url", sa.String(length=512), nullable=True),
+            sa.Column("paired_at", sa.DateTime(timezone=True), nullable=True),
+            sa.Column("removed_at", sa.DateTime(timezone=True), nullable=True),
             sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         )
 

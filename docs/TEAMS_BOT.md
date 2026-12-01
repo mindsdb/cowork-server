@@ -32,8 +32,8 @@ log says why. Cowork starts either way.
 | `POST /api/v1/connectors/teams/deliver` | JSON `service_url`, `conversation_id`, `reply_to_id`, `text`, and optionally `mention`: `{"id": <member's Teams id>, "name": <display name>}`. Posts `text` as a reply in that thread, starting with an @mention of that member when given, so Teams notifies them. With `stream_id` from the status route, the reply closes that stream and takes the status line's place, and answers that stream id when Teams gives the reply none; if Teams refuses (it closes a stream after 10 minutes), it goes out as a plain reply. The text goes in Teams' extended markdown, so tables, headings and fenced code show as written. So that no reader's Teams fetches an address the answer put there, an image becomes a plain link everywhere, code included, and outside code an HTML tag is shown as text. Teams hides code holding a `<` under a numbered list, so such a block moves to the top level. Escaping tags can make a text several times longer, so a text over 38,000 UTF-16 units once formatted goes out as that reply and then further replies in the thread; if one of those fails, the route answers 502 without sending the first again. Answers `{"id": <new message id>}`. |
 | `POST /api/v1/connectors/teams/status` | JSON `service_url`, `conversation_id`, `reply_to_id`, `text` (up to 1,000 characters), and for a later update `stream_id` and a rising `sequence`. Shows `text` as a Teams informative update under that message: a status line with no notification, replaced by each later update and by the reply that names its stream. Answers `{"stream_id": <id>}`, or `{"stream_id": null}` when Teams gave the first update no id: no stream opened, so the answer goes out as a plain reply. |
 | `GET /api/v1/connectors/teams/member` | Query `service_url`, `conversation_id`, `member_id`. Answers the person's `id`, `name`, `email`, `user_principal_name`, `aad_object_id` and `tenant_id`. |
-| `PUT /api/v1/connectors/teams/contacts` | JSON `user_id` (the person's Cowork user), `tenant_id`, `aad_object_id`, `service_url`. Keeps where to reach that person in Teams, as the proxy pairs them. Answers 204. |
-| `DELETE /api/v1/connectors/teams/contacts` | Query `user_id`. Forgets it, as the person disconnects. Answers 204. |
+| `PUT /api/v1/connectors/teams/contacts` | JSON `user_id` (the person's Cowork user), `tenant_id`, `aad_object_id`, `service_url`, `paired_at` (when the proxy paired them, with its time zone). Keeps where to reach that person in Teams, as the proxy pairs them; one from a pairing made before their contact was last forgotten is ignored, so a contact still on its way when they disconnected can't bring it back. Answers 204. |
+| `DELETE /api/v1/connectors/teams/contacts` | Query `user_id`. Forgets it, as the person disconnects, and keeps when. Answers 204. |
 
 Each answers 401 when the call isn't signed as below, 413 when the body is over 256 KB (refused
 before the rest is read), and 422 for a malformed field. Beyond that:
@@ -90,7 +90,7 @@ Two limits:
 
 A schedule with `deliverToTeams` posts each completed run's result to its owner's personal chat with
 the bot: the task's name, the run's answer and, with `COWORK_TEAMS_WEB_UI_URL`, a link to the run.
-A long answer goes in parts. A run that failed posts a short notice with the link instead, so someone
+A long answer goes in parts, sized once tags are escaped. A run that failed posts a short notice with the link instead, so someone
 who reads results only in Teams hears when a task breaks; trial runs post nothing. It needs the
 owner's contact from the proxy, so the owner must have connected Teams. Where the Teams bot isn't set up (desktop, cloud), the option does nothing and runs record no delivery. A Microsoft ID reaches one person: when the proxy pairs it with someone else, the earlier owner's results stop going there.
 
@@ -98,10 +98,12 @@ The proxy sends the contact with each message a paired person sends the bot. Aft
 release, someone who connected Teams before it has no contact until they next message the bot, and
 until then their runs record `failed`: ask people to message the bot once after the upgrade.
 
-Each run's `teamsDelivery` says how it went: `delivered`, `failed`, or `unknown` when it may have
-reached Teams: the server stopped while sending, Teams timed out or answered 5xx after the post was
-sent, or a later part failed after an earlier one went out. A result is tried once and never sent again on its own, so nobody gets one
-twice.
+Each run's `teamsDelivery` says how it went: `pending` from the write that finishes the run until
+posting starts, then `delivered`, `failed`, or `unknown` when it may have reached Teams: the server
+stopped while sending, Teams timed out or answered 5xx after the post was sent, or a later part failed
+after an earlier one went out. A result the server stopped before starting to post (`pending`) is
+posted at the next start. One that may have gone out is never sent again on its own, so nobody gets
+one twice.
 
 ## Checking the bot
 

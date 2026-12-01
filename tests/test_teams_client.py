@@ -514,20 +514,36 @@ async def test_message_person_opens_their_personal_chat_and_posts_each_part_in_o
     teams = StandInTeams()
     client = _client(sdk, StandInLogin(), teams)
 
-    sent = await client.message_person(SERVICE_URL, TENANT, "aad-1", ["**Weekly sales**\n\nPart one",
-                                                                     "Part two ![chart](https://evil.example/c)"])
+    sent = await client.message_person(SERVICE_URL, TENANT, "aad-1",
+                                       "**Weekly sales**\n\nPart one\n\nPart two ![chart](https://evil.example/c)")
 
     opened, *posted = teams.requests
     assert opened.url.path == "/amer/v3/conversations"
     chat = json.loads(opened.content)
     assert chat["members"] == [{"id": "aad-1"}] and chat["tenantId"] == TENANT
     assert chat["channelData"] == {"tenant": {"id": TENANT}}
-    assert [req.url.path for req in posted] == ["/amer/v3/conversations/a:personal-chat/activities"] * 2
-    assert [json.loads(req.content)["text"] for req in posted] == ["**Weekly sales**\n\nPart one",
-                                                                   "Part two [chart](https://evil.example/c)"]
+    assert [req.url.path for req in posted] == ["/amer/v3/conversations/a:personal-chat/activities"]
+    assert [json.loads(req.content)["text"] for req in posted] == [
+        "**Weekly sales**\n\nPart one\n\nPart two [chart](https://evil.example/c)"]
     assert {json.loads(req.content)["textFormat"] for req in posted} == {"extendedmarkdown"}
     assert {req.headers["authorization"] for req in teams.requests} == {"Bearer tok-1"}
-    assert sent == ["reply-1", "reply-1"]
+    assert sent == ["reply-1"]
+
+
+async def test_a_long_markup_heavy_result_is_split_by_its_size_once_tags_are_escaped(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    # Under the limit as written, about 70,000 once each "<" becomes "&lt;".
+    text = "\n".join(["<td>4</td>"] * 3_500)
+
+    sent = await client.message_person(SERVICE_URL, TENANT, "aad-1", text)
+
+    _, *posted = teams.requests
+    texts = [json.loads(req.content)["text"] for req in posted]
+    assert len(texts) == len(sent) == 2
+    assert all(len(part.encode("utf-16-le")) // 2 <= sdk.MAX_PART_UNITS for part in texts)
+    assert all(len(req.content.decode().encode("utf-16-le")) < 100_000 for req in posted)
+    assert "\n".join(texts) == sdk.without_images(text)
     await client.aclose()
 
 
@@ -539,7 +555,7 @@ async def test_message_person_says_how_many_parts_went_out_before_one_failed(sdk
     client._http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(answers)))
 
     with pytest.raises(sdk.TeamsPartlySent) as failed:
-        await client.message_person(SERVICE_URL, TENANT, "aad-1", ["Part one", "Part two"])
+        await client.message_person(SERVICE_URL, TENANT, "aad-1", "Part one\n\n" + "<b>" * 20_000)
 
     assert failed.value.posted == 1
     assert isinstance(failed.value.__cause__, httpx.HTTPStatusError)
@@ -599,3 +615,19 @@ def test_imports_without_the_teams_packages():
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "unavailable"
+
+
+def test_a_long_line_of_wide_characters_is_cut_in_one_pass_and_within_the_limit(monkeypatch):
+    from cowork.services.connectors.teams import client as teams_client
+
+    line = "\U0001F4C8" * 60_000
+    counted = []
+    units = teams_client._units
+    monkeypatch.setattr(teams_client, "_units", lambda text: counted.append(1) or units(text))
+
+    parts = teams_client.split_text(line)
+
+    # Re-measuring the line once per character dropped would take tens of thousands of calls.
+    assert len(counted) < 50
+    assert "".join(parts) == line
+    assert all(teams_client._units(part) <= teams_client.MAX_PART_UNITS for part in parts)

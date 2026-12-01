@@ -22,7 +22,7 @@ import httpx
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from cowork.api.v1.permissions import require
 from cowork.services.connectors.teams.bot import (
@@ -72,6 +72,8 @@ class ContactRequest(BaseModel):
     tenant_id: str = Field(min_length=1, max_length=64)
     aad_object_id: str = Field(min_length=1, max_length=64)
     service_url: str = Field(min_length=1, max_length=512)
+    # When the proxy paired them: a contact from a pairing older than their last Disconnect is ignored.
+    paired_at: AwareDatetime
 
 
 class StatusRequest(BaseModel):

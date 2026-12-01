@@ -46,11 +46,11 @@ class StandInTeams:
         self.sent: list[tuple] = []
         self.error: Exception | None = None
 
-    async def message_person(self, service_url, tenant_id, aad_object_id, texts):
-        self.sent.append((service_url, tenant_id, aad_object_id, list(texts)))
+    async def message_person(self, service_url, tenant_id, aad_object_id, text):
+        self.sent.append((service_url, tenant_id, aad_object_id, text))
         if self.error:
             raise self.error
-        return [f"m-{n}" for n, _ in enumerate(texts)]
+        return ["m-0"]
 
 
 @pytest.fixture
@@ -83,6 +83,16 @@ def _engine():
     return get_engine(get_app_settings().database.uri)
 
 
+def _contact_body(user: str, *, aad: str = "aad-1", paired_at: datetime | None = None, **overrides) -> bytes:
+    fields = {"user_id": user, "tenant_id": "tenant-1", "aad_object_id": aad, "service_url": SERVICE_URL,
+              "paired_at": (paired_at or datetime.now(timezone.utc)).isoformat()}
+    return json.dumps({**fields, **overrides}).encode()
+
+
+def _put(client, body: bytes):
+    return client.put(CONTACTS, content=body, headers=_signed("PUT", CONTACTS, body))
+
+
 def _contact(user_id: str) -> TeamsContact | None:
     with Session(_engine()) as session:
         return session.get(TeamsContact, user_id)
@@ -92,26 +102,59 @@ def _contact(user_id: str) -> TeamsContact | None:
 
 def test_the_proxy_saves_and_forgets_a_persons_teams_contact(client):
     user = str(uuid4())
-    body = json.dumps({"user_id": user, "tenant_id": "tenant-1", "aad_object_id": "aad-1",
-                       "service_url": SERVICE_URL}).encode()
-    saved = client.put(CONTACTS, content=body, headers=_signed("PUT", CONTACTS, body))
-    moved = json.dumps({"user_id": user, "tenant_id": "tenant-1", "aad_object_id": "aad-2",
-                        "service_url": SERVICE_URL}).encode()
-    client.put(CONTACTS, content=moved, headers=_signed("PUT", CONTACTS, moved))
+    saved = _put(client, _contact_body(user))
+    _put(client, _contact_body(user, aad="aad-2"))
 
     assert saved.status_code == 204
     assert _contact(user).aad_object_id == "aad-2"
     target = f"{CONTACTS}?user_id={user}"
     assert client.delete(target, headers=_signed("DELETE", target)).status_code == 204
-    assert _contact(user) is None
+    assert (_contact(user).service_url, _contact(user).aad_object_id) == (None, None)
+
+
+def test_a_contact_still_on_its_way_when_they_disconnected_doesnt_come_back(client):
+    user = str(uuid4())
+    paired_at = datetime.now(timezone.utc)
+    _put(client, _contact_body(user, paired_at=paired_at))
+    target = f"{CONTACTS}?user_id={user}"
+    client.delete(target, headers=_signed("DELETE", target))
+
+    # Sent with a message before the Disconnect, arriving after it.
+    assert _put(client, _contact_body(user, paired_at=paired_at)).status_code == 204
+    assert _contact(user).service_url is None
+
+    # Connecting again pairs them anew, later than the Disconnect.
+    _put(client, _contact_body(user, paired_at=datetime.now(timezone.utc)))
+    assert _contact(user).service_url == SERVICE_URL
+
+
+def test_a_contact_from_a_pairing_older_than_an_unpair_with_no_contact_is_ignored(client):
+    user = str(uuid4())
+    paired_at = datetime.now(timezone.utc)
+    target = f"{CONTACTS}?user_id={user}"
+    client.delete(target, headers=_signed("DELETE", target))
+
+    _put(client, _contact_body(user, paired_at=paired_at))
+
+    assert _contact(user).service_url is None
+
+
+async def test_a_forgotten_contact_gets_no_result(stand_in):
+    user = str(uuid4())
+    _contact_for(user)
+    delivery.forget_contact(user)
+    run_id, conversation_id = _run_with_answer("Sales rose.")
+
+    await delivery.deliver_run_result(run_id=run_id, user_id=user, conversation_id=conversation_id, title="Weekly sales")
+
+    assert stand_in.sent == []
+    assert _delivery(run_id) == delivery.FAILED
 
 
 def test_re_pairing_a_microsoft_id_to_someone_else_ends_the_earlier_owners_results_there(client):
     earlier, later = str(uuid4()), str(uuid4())
     for user in (earlier, later):
-        body = json.dumps({"user_id": user, "tenant_id": "tenant-1", "aad_object_id": "aad-shared",
-                           "service_url": SERVICE_URL}).encode()
-        assert client.put(CONTACTS, content=body, headers=_signed("PUT", CONTACTS, body)).status_code == 204
+        assert _put(client, _contact_body(user, aad="aad-shared")).status_code == 204
 
     assert _contact(earlier) is None
     assert _contact(later).aad_object_id == "aad-shared"
@@ -119,14 +162,21 @@ def test_re_pairing_a_microsoft_id_to_someone_else_ends_the_earlier_owners_resul
 
 def test_a_contact_needs_the_proxys_signature_and_an_allowed_teams_host(client):
     user = str(uuid4())
-    body = json.dumps({"user_id": user, "tenant_id": "t", "aad_object_id": "a", "service_url": SERVICE_URL}).encode()
-    elsewhere = json.dumps({"user_id": user, "tenant_id": "t", "aad_object_id": "a",
-                            "service_url": "https://teams.example/emea/"}).encode()
+    body = _contact_body(user)
+    elsewhere = _contact_body(user, service_url="https://teams.example/emea/")
 
     unsigned = client.put(CONTACTS, content=body, headers={"Content-Type": "application/json"})
     other_host = client.put(CONTACTS, content=elsewhere, headers=_signed("PUT", CONTACTS, elsewhere))
 
     assert (unsigned.status_code, other_host.status_code) == (401, 403)
+    assert _contact(user) is None
+
+
+def test_a_contact_without_when_they_were_paired_is_refused(client):
+    user = str(uuid4())
+    body = json.dumps({"user_id": user, "tenant_id": "t", "aad_object_id": "a", "service_url": SERVICE_URL}).encode()
+
+    assert _put(client, body).status_code == 422
     assert _contact(user) is None
 
 
@@ -141,7 +191,7 @@ def _run_with_answer(answer: str | None, *, then: tuple = ()) -> tuple:
         session.add(conversation)
         session.commit()
         run = ScheduleRun(schedule_id=schedule.id, started_at=datetime.now(timezone.utc), status="success",
-                          conversation_id=conversation.id)
+                          conversation_id=conversation.id, teams_delivery=delivery.PENDING)
         session.add(run)
         session.add(Message(conversation_id=conversation.id, role="user", content="p", seq=1))
         if answer is not None:
@@ -160,7 +210,7 @@ def _delivery(run_id) -> str | None:
 def _contact_for(user: str) -> None:
     with Session(_engine()) as session:
         session.add(TeamsContact(user_id=user, tenant_id="tenant-1", aad_object_id="aad-1", service_url=SERVICE_URL,
-                                 updated_at=datetime.now(timezone.utc)))
+                                 paired_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc)))
         session.commit()
 
 
@@ -171,25 +221,15 @@ async def test_a_completed_run_posts_its_answer_and_a_link_to_the_owners_chat_on
 
     await delivery.deliver_run_result(run_id=run_id, user_id=user, conversation_id=conversation_id, title="Weekly sales")
 
-    [(service_url, tenant, aad, texts)] = stand_in.sent
+    [(service_url, tenant, aad, text)] = stand_in.sent
     assert (service_url, tenant, aad) == (SERVICE_URL, "tenant-1", "aad-1")
-    assert texts == [f"**Weekly sales**\n\nSales rose 4% in Europe.\n\n"
-                     f"[Open in MindsHub](http://cowork.localhost:8080/c/{conversation_id})"]
+    assert text == (f"**Weekly sales**\n\nSales rose 4% in Europe.\n\n"
+                    f"[Open in MindsHub](http://cowork.localhost:8080/c/{conversation_id})")
     assert _delivery(run_id) == delivery.DELIVERED
 
-
-async def test_a_long_answer_goes_in_parts(stand_in, monkeypatch):
-    monkeypatch.setattr(delivery, "MAX_PART_UNITS", 200)
-    user = str(uuid4())
-    _contact_for(user)
-    answer = "\n\n".join(f"Paragraph {n}: " + " ".join(["sales rose"] * 8) for n in range(6))
-    run_id, conversation_id = _run_with_answer(answer)
-
+    # Only a pending result is posted, so a second start sends nothing.
     await delivery.deliver_run_result(run_id=run_id, user_id=user, conversation_id=conversation_id, title="Weekly sales")
-
-    [(_, _, _, texts)] = stand_in.sent
-    assert len(texts) > 1 and all(len(text) <= 200 for text in texts)
-    assert answer in "\n\n".join(texts)
+    assert len(stand_in.sent) == 1
 
 
 @pytest.mark.parametrize("case", ["no-contact", "teams-refuses", "no-owner"])
@@ -216,9 +256,9 @@ async def test_a_failed_run_posts_a_short_notice_with_a_link(stand_in):
     await delivery.deliver_run_result(run_id=run_id, user_id=user, conversation_id=conversation_id,
                                       title="Weekly sales", succeeded=False)
 
-    [(_, _, _, texts)] = stand_in.sent
-    assert texts == [f"**Weekly sales**\n\nThis scheduled run didn't complete.\n\n"
-                     f"[Open in MindsHub](http://cowork.localhost:8080/c/{conversation_id}) to see what happened."]
+    [(_, _, _, text)] = stand_in.sent
+    assert text == (f"**Weekly sales**\n\nThis scheduled run didn't complete.\n\n"
+                    f"[Open in MindsHub](http://cowork.localhost:8080/c/{conversation_id}) to see what happened.")
     assert _delivery(run_id) == delivery.DELIVERED
 
 
@@ -226,7 +266,8 @@ async def test_a_contact_on_a_host_no_longer_allowed_gets_nothing(stand_in):
     user = str(uuid4())
     with Session(_engine()) as session:
         session.add(TeamsContact(user_id=user, tenant_id="tenant-1", aad_object_id="aad-1",
-                                 service_url="https://teams.example/emea/", updated_at=datetime.now(timezone.utc)))
+                                 service_url="https://teams.example/emea/", paired_at=datetime.now(timezone.utc),
+                                 updated_at=datetime.now(timezone.utc)))
         session.commit()
     run_id, conversation_id = _run_with_answer("Sales rose.")
 
@@ -335,6 +376,28 @@ def test_a_delivery_a_stop_cut_off_is_unknown_not_resent():
     assert _delivery(run_id) == delivery.UNKNOWN
 
 
+async def test_a_result_a_stop_left_unstarted_is_posted_at_the_next_start(stand_in, monkeypatch):
+    import asyncio
+
+    from cowork.services.push import dispatch
+
+    user = str(uuid4())
+    _contact_for(user)
+    run_id, conversation_id = _run_with_answer("Sales rose.")
+    with Session(_engine()) as session:
+        run = session.get(ScheduleRun, run_id)
+        session.get(Schedule, run.schedule_id).created_by = user
+        session.commit()
+    started = []
+    monkeypatch.setattr(dispatch, "spawn", lambda coro: started.append(asyncio.ensure_future(coro)))
+
+    assert delivery.resume_owed_deliveries() >= 1
+    await asyncio.gather(*started)
+
+    assert [text for (_, _, _, text) in stand_in.sent if f"/c/{conversation_id}" in text]
+    assert _delivery(run_id) == delivery.DELIVERED
+
+
 # The scheduler.
 
 @pytest.fixture
@@ -383,6 +446,10 @@ async def test_the_scheduler_posts_a_finished_run_only_for_a_schedule_that_asks(
     if count:
         assert posted[0]["user_id"] == OWNER and posted[0]["conversation_id"] is not None
         assert posted[0]["succeeded"] is (reason == "completed")
+    # Owed in the write that finished the run, so a restart before posting starts still posts it.
+    with Session(_engine()) as session:
+        runs = session.exec(select(ScheduleRun).where(ScheduleRun.schedule_id == schedule_id)).all()
+    assert [run.teams_delivery for run in runs] == [delivery.PENDING if count else None]
 
 
 async def test_without_a_teams_bot_a_run_posts_nothing_and_records_no_delivery(schedule_id, turns, pushes, posted):
@@ -453,19 +520,5 @@ async def test_the_answer_is_the_last_assistant_text_even_after_later_steps(stan
 
     await delivery.deliver_run_result(run_id=run_id, user_id=user, conversation_id=conversation_id, title="Weekly sales")
 
-    [(_, _, _, texts)] = stand_in.sent
-    assert "Sales rose 4% in Europe." in texts[0]
-
-
-def test_a_long_line_of_wide_characters_is_cut_in_one_pass_and_within_the_limit(monkeypatch):
-    line = "\U0001F4C8" * 60_000
-    counted = []
-    units = delivery._units
-    monkeypatch.setattr(delivery, "_units", lambda text: counted.append(1) or units(text))
-
-    parts = delivery.split_text(line)
-
-    # Re-measuring the line once per character dropped would take tens of thousands of calls.
-    assert len(counted) < 50
-    assert "".join(parts) == line
-    assert all(delivery._units(part) <= delivery.MAX_PART_UNITS for part in parts)
+    [(_, _, _, text)] = stand_in.sent
+    assert "Sales rose 4% in Europe." in text

@@ -753,6 +753,10 @@ def _record_turn_outcome(
     run_service.finish_run(
         run_id, conversation_id=conversation_id, error=outcome.error,
         outcome=end.outcome, unavailable_model=unavailable_model, commit=False,
+        teams_delivery=(
+            None if trial or end.outcome == AttemptOutcome.cancelled
+            else _teams_delivery_owed(bool(schedule.deliver_to_teams))
+        ),
     )
     try:
         session.commit()
@@ -772,10 +776,12 @@ def _record_turn_outcome(
 def _record_schedule_error(
     session: ScopedSession, *, schedule_id: UUID, error: str, consume_slot: bool, counts_toward_streak: bool = True,
     run_id: UUID, outcome: AttemptOutcome | None = None, unavailable_model: str | None = None,
+    teams_owed: bool = False,
 ) -> bool:
     """Record a run's error on its schedule. Returns whether it consumed the
     cron slot. ``counts_toward_streak`` False (an uncertain ending) uses the
-    slot up without extending the failure streak."""
+    slot up without extending the failure streak. ``teams_owed``: its owner
+    is told in Teams, when the schedule asks."""
     service = ScheduleRunService(session)
     if service.lock_running_run(run_id) is None:
         raise _LeaseLost()
@@ -794,6 +800,7 @@ def _record_schedule_error(
             count_settled_slot(session, schedule_id, failed=True)
     service.finish_run(
         run_id, error=error, outcome=outcome, release_slot=not consumed, unavailable_model=unavailable_model, commit=False,
+        teams_delivery=_teams_delivery_owed(bool(schedule.deliver_to_teams)) if teams_owed else None,
     )
     return consumed
 
@@ -1191,6 +1198,8 @@ async def _execute_schedule(
                 partial(
                     _record_schedule_error, schedule_id=schedule_id, run_id=run_id, outcome=outcome, error=error,
                     unavailable_model=unavailable_model,
+                    # As push_succeeded below: a blip that leaves a cron slot due tells nobody yet.
+                    teams_owed=trigger != RunTrigger.trial and not (transient and not is_manual),
                     consume_slot=not is_manual and not transient,
                     counts_toward_streak=(
                         outcome in {
@@ -1279,6 +1288,17 @@ def _push_run_ending(
         )
     except Exception:
         logger.warning("Could not push a scheduled run's ending", exc_info=True, extra={"event": "push_schedule_failed"})
+
+
+def _teams_delivery_owed(deliver_to_teams: bool) -> str | None:
+    """``pending`` when a finished run's result is owed to Teams: the schedule asks and this install
+    has a Teams bot."""
+    if not deliver_to_teams:
+        return None
+    from cowork.services.connectors.teams.bot import running_bot
+    from cowork.services.connectors.teams.delivery import PENDING
+
+    return PENDING if running_bot() is not None else None
 
 
 def _post_result_to_teams(
