@@ -20,6 +20,12 @@ _IS_WINDOWS = os.name == "nt"
 
 _OUTCOME_TTL = timedelta(minutes=20)
 
+#: The most outcomes a save keeps, newest first. Every start adds one, and a
+#: server whose sign-ins start without the desktop's window proof, such as a
+#: self-hosted one, could otherwise grow the file without bound within
+#: _OUTCOME_TTL. No person has this many sign-ins in flight at once.
+_OUTCOMES_MAX = 64
+
 _RESERVED_VAULT_KEYS = frozenset({
     "auth_type", "access_token", "refresh_token", "token_type",
     "scope", "expires_at", "account_email", "account_name",
@@ -44,17 +50,33 @@ def _warn_left_unread(name: str) -> None:
     )
 
 
+def _dated(outcome: dict[str, Any]) -> datetime | None:
+    """When a stored outcome was saved, from its ``_ts``, or None when that is missing, not ISO text, or has no time zone."""
+    try:
+        saved = datetime.fromisoformat(outcome["_ts"])
+    except (KeyError, ValueError, TypeError) as exc:
+        _log.debug("Could not date an OAuth outcome: %s", type(exc).__name__)
+        return None
+    return saved if saved.tzinfo is not None else None
+
+
 def _expired(outcome: dict[str, Any], *, now: datetime) -> bool:
     """Whether a stored outcome is older than _OUTCOME_TTL.
 
-    An outcome whose ``_ts`` is missing, not ISO text, or has no time zone
-    can't be dated, and reads as live, as one saved now would.
+    An outcome that can't be dated (_dated) reads as live, as one saved now
+    would.
     """
-    try:
-        return now - datetime.fromisoformat(outcome["_ts"]) > _OUTCOME_TTL
-    except (KeyError, ValueError, TypeError) as exc:
-        _log.debug("Could not date an OAuth outcome: %s", type(exc).__name__)
-        return False
+    saved = _dated(outcome)
+    return saved is not None and now - saved > _OUTCOME_TTL
+
+
+def _newest_outcomes(outcomes: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The _OUTCOMES_MAX newest of ``outcomes``, by their ``_ts``; one that can't be dated counts as the oldest."""
+    if len(outcomes) <= _OUTCOMES_MAX:
+        return outcomes
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    newest = sorted(outcomes.items(), key=lambda item: _dated(item[1]) or oldest, reverse=True)
+    return dict(newest[:_OUTCOMES_MAX])
 
 
 class OAuthStateStore:
@@ -110,11 +132,14 @@ class OAuthStateStore:
 
     def _save(self, *, data: dict[str, Any]) -> None:
         # Outcomes older than _OUTCOME_TTL go with every save, so the ones
-        # never polled don't pile up. A failed save logs its errno and raises.
+        # never polled don't pile up, and past _OUTCOMES_MAX the oldest go
+        # too. A failed save logs its errno and raises.
         now = datetime.now(timezone.utc)
         outcomes = data.get("_outcomes")
         if outcomes:
-            data["_outcomes"] = {state: outcome for state, outcome in outcomes.items() if not _expired(outcome, now=now)}
+            data["_outcomes"] = _newest_outcomes(
+                {state: outcome for state, outcome in outcomes.items() if not _expired(outcome, now=now)}
+            )
         text = json.dumps(data, indent=2)
         try:
             if get_app_settings().protect_desktop_project_dirs:
@@ -220,6 +245,39 @@ class OAuthStateStore:
             data = self._load()
             data.get("_outcomes", {}).pop(state, None)
             self._save(data=data)
+
+    def fail_sign_in(self, service: str, *, state: str, error: str) -> bool:
+        """Record the provider's ``error`` for the sign-in this server started under ``state``, in one locked change.
+
+        The provider's callback route takes no credential, so any caller can
+        send an error with any state. Only a state this server issued and
+        still waits on changes anything. Its outcome, which set_pending made
+        and which is still pending and unexpired, becomes the error. The
+        service's sign-in in progress is cleared, with ``error`` as its last
+        error, only when it is the one started under ``state``, so a newer
+        sign-in stays. Any other state changes nothing, and nothing is saved.
+        Returns whether anything changed.
+        """
+        if not state:
+            return False
+        with _LOCK:
+            data = self._load()
+            now = datetime.now(timezone.utc)
+            changed = False
+            outcomes = data.get("_outcomes", {})
+            outcome = outcomes.get(state)
+            if outcome is not None and outcome.get("status") == "pending" and not _expired(outcome, now=now):
+                outcomes[state] = {"status": "error", "error": error, "_ts": now.isoformat()}
+                changed = True
+            entry = data.get(service)
+            if entry is not None and (entry.get("pending") or {}).get("state") == state:
+                entry["pending"] = {}
+                entry["lastError"] = error
+                entry["lastErrorAt"] = now.isoformat()
+                changed = True
+            if changed:
+                self._save(data=data)
+            return changed
 
     def clear_pending(self, service: str, *, error: str = "") -> None:
         with _LOCK:

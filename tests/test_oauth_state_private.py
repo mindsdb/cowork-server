@@ -612,3 +612,109 @@ def test_a_callback_for_a_sign_in_whose_start_time_has_no_time_zone_still_finish
 
     # The start time can't be compared, so the callback goes on to the exchange.
     assert exchanged == ["auth-code"]
+
+
+# ── The provider's callback takes no credential ────────────────────────────
+
+
+def _send_an_error_callback(path: Path, *, state: str, error: str = "access_denied") -> None:
+    """Send the Google Drive callback route an error, as a provider that cancelled the sign-in does, or any caller can."""
+    from cowork.common.settings.app_settings import OAuthSettings
+    from cowork.services.connectors.oauth.google import OAuthService
+
+    OAuthService().callback("google-drive", "", state, error, OAuthSettings(state_path=str(path)), scope=None)
+
+
+def _start_a_drive_sign_in(store: OAuthStateStore, state: str) -> None:
+    store.set_pending(
+        "google-drive",
+        state=state,
+        verifier=f"verifier-for-{state}",
+        redirect_uri="http://127.0.0.1:26866/api/v1/connectors/oauth/google-drive/callback",
+        started_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+def test_an_error_callback_with_a_state_this_server_never_issued_writes_nothing(tmp_path, launcher):
+    # Before, each such callback added an outcome holding the caller's text,
+    # cleared the sign-in in progress and put the text in its last error.
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_a_drive_sign_in(store, "issued-state")
+    before = path.read_bytes()
+
+    for number in range(100):
+        _send_an_error_callback(path, state=f"never-issued-{number}", error="x" * 8_000)
+
+    assert path.read_bytes() == before
+    assert store.get_pending("google-drive")["state"] == "issued-state"
+
+
+def test_a_cancel_at_the_provider_records_its_error_and_clears_its_own_sign_in(tmp_path, launcher):
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_a_drive_sign_in(store, "issued-state")
+
+    _send_an_error_callback(path, state="issued-state")
+
+    assert store.get_pending("google-drive") is None
+    assert store.read_all()["google-drive"]["lastError"] == "Google Drive sign-in returned: access_denied"
+    assert store.get_outcome("issued-state", consume_terminal=True) == {
+        "status": "error",
+        "error": "Google Drive sign-in returned: access_denied",
+    }
+
+
+def test_a_cancel_of_an_older_sign_in_keeps_the_newer_one_in_progress(tmp_path):
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_a_drive_sign_in(store, "older-state")
+    _start_a_drive_sign_in(store, "newer-state")
+
+    _send_an_error_callback(path, state="older-state")
+
+    assert store.get_pending("google-drive")["state"] == "newer-state"
+    assert store.get_outcome("older-state")["status"] == "error"
+    assert store.get_outcome("newer-state") == {"status": "pending"}
+
+
+def test_an_error_callback_replayed_after_the_sign_in_finished_changes_nothing(tmp_path):
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_a_drive_sign_in(store, "finished-state")
+    store.clear_pending("google-drive")
+    store.set_outcome("finished-state", {"status": "success"})
+    before = path.read_bytes()
+
+    _send_an_error_callback(path, state="finished-state")
+
+    assert path.read_bytes() == before
+    assert store.get_outcome("finished-state") == {"status": "success"}
+
+
+def test_a_save_keeps_only_the_newest_outcomes_up_to_the_cap(tmp_path):
+    now = datetime.now(timezone.utc)
+    dated = {
+        f"dated-{number}": {"status": "pending", "_ts": (now - timedelta(seconds=number)).isoformat()}
+        for number in range(state_module._OUTCOMES_MAX + 6)
+    }
+    undated = {"no-time": {"status": "pending"}, "naive-time": {"status": "pending", "_ts": "2026-01-01T00:00:00"}}
+    path = tmp_path / "oauth_state.json"
+    path.write_text(json.dumps({"_outcomes": {**undated, **dated}}), encoding="utf-8")
+    store = OAuthStateStore(str(path))
+
+    store.set_outcome("new", {"status": "pending"})
+
+    kept = set(store.read_all()["_outcomes"])
+    assert kept == {"new", *(f"dated-{number}" for number in range(state_module._OUTCOMES_MAX - 1))}
+
+
+def test_repeated_sign_in_starts_keep_at_most_the_cap_of_outcomes(tmp_path):
+    store = OAuthStateStore(str(tmp_path / "oauth_state.json"))
+
+    for number in range(100):
+        _start_a_drive_sign_in(store, f"state-{number}")
+
+    outcomes = store.read_all()["_outcomes"]
+    assert len(outcomes) == state_module._OUTCOMES_MAX
+    assert "state-99" in outcomes

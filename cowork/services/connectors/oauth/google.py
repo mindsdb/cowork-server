@@ -477,10 +477,12 @@ class OAuthService:
         service_label = service.replace("-", " ").title()
 
         if error:
+            # Any caller can reach this route, so the error is recorded only
+            # for a sign-in this server started under ``state``: a newer
+            # sign-in stays, and an unknown state writes nothing
+            # (fail_sign_in).
             err_msg = f"{service_label} sign-in returned: {error}"
-            store.clear_pending(service, error=err_msg)
-            if state:
-                store.set_outcome(state, {"status": "error", "error": err_msg})
+            store.fail_sign_in(service, state=state, error=err_msg)
             return _callback_page(
                 f"{service_label} connection was cancelled",
                 "You can return to CoWork and try the connection again whenever you are ready.",
