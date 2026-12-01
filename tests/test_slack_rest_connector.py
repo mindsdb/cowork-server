@@ -13,6 +13,7 @@ from cowork import app_secret
 from cowork.api.v1.router import api_router
 from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings
 from cowork.db.scoped import LOCAL_SCOPE
+from cowork.harnesses.anton_harness.tools import _cowork_lookup_connector
 from cowork.services.connectors import app_held
 from cowork.services.connectors.oauth import google as google_module
 from cowork.services.connectors.oauth.google import OAuthService
@@ -89,6 +90,18 @@ class TestSpec:
                      "say who wrote it",
                      "Send the token only to `https://slack.com` and `https://files.slack.com`"):
             assert text in notes
+
+
+@pytest.mark.parametrize("mcp_on, shown", [("false", "browser_oauth_builtin"), ("true", "mcp")])
+async def test_a_slack_connect_from_chat_offers_the_same_one_sign_in_as_the_app(monkeypatch, mcp_on, shown):
+    monkeypatch.setenv("SLACK_CONNECTOR_ENABLED", mcp_on)
+    looked_up = json.loads(await _cowork_lookup_connector(None, {"id": "slack"}))["form"]["methods"]
+    served = ConnectorSpecRegistry().get_connector("slack").form.methods
+
+    visible = [m["id"] for m in looked_up if not m.get("hidden")]
+    assert visible == [m.id for m in served if not m.hidden]
+    assert shown in visible and "oauth" not in visible
+    assert [m["id"] for m in looked_up if m.get("label") == "In-Browser Connect" and not m.get("hidden")] == [shown]
 
 
 class TestConnection:

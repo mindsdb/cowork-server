@@ -71,6 +71,15 @@ def _slack_form(form: dict, *, mcp_enabled: bool) -> dict:
     return {**form, "methods": methods}
 
 
+def served_form(connector: dict) -> dict:
+    """A connector's form as clients should show it: the raw spec's, except
+    Slack's, where the switch picks which of its two sign-ins is shown."""
+    form = connector.get("form") or {}
+    if connector.get("id") == "slack":
+        form = _slack_form(form, mcp_enabled=OAuthSettings().slack_connector_enabled)
+    return form
+
+
 class ConnectorSpecRegistry:
     def __init__(self, specs_dir: Path | None = None):
         self._specs_dir = specs_dir or Path(__file__).parent
@@ -132,9 +141,7 @@ class ConnectorSpecRegistry:
         return items
 
     def _to_connector_spec_response(self, c: dict) -> ConnectorSpecResponse:
-        form = c.get("form", {})
-        if c.get("id") == "slack":
-            form = _slack_form(form, mcp_enabled=OAuthSettings().slack_connector_enabled)
+        form = served_form(c)
         return ConnectorSpecResponse(
             id=c.get("id"),
             label=c.get("label", c.get("id", "")),
