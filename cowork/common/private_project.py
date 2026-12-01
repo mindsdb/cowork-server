@@ -990,7 +990,10 @@ def _remove_checked_sqlite_file(
 
     The name must still hold the entry that was checked, the same file with
     the same change time, or the removal stops (EBUSY) rather than remove
-    something nobody checked.
+    something nobody checked. A removal that fails raises
+    PrivateFolderRefused, whose reason names what was found there:
+    ``link_to_nothing`` for the user's own link to nothing, and
+    ``another_account`` for another account's entry.
     """
     if not remove:
         return found
@@ -1002,7 +1005,7 @@ def _remove_checked_sqlite_file(
     except OSError as exc:
         raise PrivateFolderRefused(
             f"Cowork couldn't remove {shown_from_home(path)} ({exc}). Check its permissions and restart Cowork.",
-            reason="another_account",
+            reason="link_to_nothing" if found is SqliteFileCheck.LINK_TO_NOTHING else "another_account",
         ) from exc
     if found is SqliteFileCheck.LINK_TO_NOTHING:
         return SqliteFileCheck.REMOVED_LINK_TO_NOTHING

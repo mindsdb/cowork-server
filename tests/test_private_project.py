@@ -5674,6 +5674,33 @@ def test_the_users_own_shm_link_to_nothing_is_removed_before_the_desktop_opens_t
 
 @posix_only
 @pytest.mark.usefixtures("desktop")
+def test_the_users_own_shm_link_to_nothing_that_cant_be_removed_stops_startup_saying_it_leads_to_nothing(
+    desktop_database, monkeypatch
+):
+    # A home a sandbox made read-only keeps the link. Before, the refusal's
+    # reason said another account's file was there.
+    from cowork.db import session as db_session
+
+    shm = desktop_database.with_name("cowork.db-shm")
+    shm.symlink_to(desktop_database.with_name("gone-shm"))
+    real_unlink = private_project.dir_unlink
+
+    def read_only(folder, name):
+        if name == shm.name:
+            raise OSError(errno.EROFS, os.strerror(errno.EROFS), name)
+        return real_unlink(folder, name)
+
+    monkeypatch.setattr(private_project, "dir_unlink", read_only)
+
+    with pytest.raises(PrivateFolderRefused) as refused:
+        db_session.get_engine(f"sqlite:///{desktop_database}")
+
+    assert refused.value.reason == "link_to_nothing"
+    assert os.path.lexists(shm)
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize("name", ["cowork.db-wal", "cowork.db-journal", "cowork.db"])
 def test_the_users_own_link_to_nothing_at_the_database_or_its_recovery_file_stops_startup_and_stays(
     desktop_database, monkeypatch, name
