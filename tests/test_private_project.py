@@ -4192,6 +4192,7 @@ def test_a_desktop_settings_chain_leaves_out_a_legacy_env_root_made_that_the_use
     "case",
     [
         "a-file-with-a-second-name",
+        "a-link-with-a-second-name",
         "a-link-to-roots-file",
         "in-the-cowork-home",
         "in-an-anton-home-another-account-owns",
@@ -4215,6 +4216,14 @@ def test_a_desktop_settings_chain_leaves_out_an_env_root_owns_that_root_alone_ca
         os.link(legacy, legacy_home / "elsewhere.env")
         monkeypatch.setattr(private_project, "_hard_links_protected", lambda: False)
         report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID)
+        kept.remove(str(legacy))
+    elif case == "a-link-with-a-second-name":
+        # A link to the user's own file, which counts with one name only.
+        mine = legacy_home / "mine.env"
+        mine.write_text(text, encoding="utf-8")
+        legacy.symlink_to(mine)
+        os.link(legacy, legacy_home / "elsewhere.env", follow_symlinks=False)
+        report_entries_as_roots(monkeypatch, ".env")
         kept.remove(str(legacy))
     elif case == "a-link-to-roots-file":
         roots = legacy_home / "roots.env"
