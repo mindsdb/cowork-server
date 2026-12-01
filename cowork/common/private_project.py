@@ -2973,7 +2973,7 @@ def _check_tree_once(anton: _Protected, *, relative: str, closed_this_run: bool)
 
 
 def _remove_scratchpad_folders_others_could_write(anton: _Protected, *, relative: str) -> None:
-    """Remove the scratchpad's folders in the private ``relative`` folder when one of them, or an entry below it, was writable by the group or others.
+    """Remove the scratchpad's folders in the private ``relative`` folder when another account could write one of them, or an entry below it.
 
     _check_tree_once runs it before its walk, by anton's rule for the same
     folders (anton's _remove_folders_others_could_write). A scratchpad
@@ -2983,9 +2983,15 @@ def _remove_scratchpad_folders_others_could_write(anton: _Protected, *, relative
     Each name is read by lstat: a link, or a folder another device is
     mounted on, is left to the walk, never followed or entered. On macOS and
     Linux the folders are read and removed through the folder's descriptor,
-    and a link below them counts for nothing, since its mode means nothing.
-    Where the filesystem keeps no modes, they say nothing about other
-    accounts either, and nothing is removed. On Windows a mode never says
+    and they are removed only on proven exposure (_scratchpad_exposure):
+    another account owns an entry, or can write it by its other bits, or by
+    its group bits with another account in its group. A group of the user's
+    alone, as Ubuntu's umask of 002 gives each new folder, removes nothing.
+    A link below them counts for nothing, and an entry Cowork can't read is
+    not proven: the folders are kept, with a warning that names it, and the
+    walk then decides on it. Where the filesystem keeps no modes, they say
+    nothing about other accounts either, and nothing is removed. On Windows
+    a mode never says
     who could write, so the folders are removed when .anton sits outside the
     user's profile, where the list a folder inherits there, such as from
     ``C:\\``, let other accounts write until the owner-only list went on; the
@@ -3017,10 +3023,24 @@ def _remove_scratchpad_folders_others_could_write(anton: _Protected, *, relative
     if folder.fd is None:
         if _in_the_windows_profile(folder.path):
             return
-    elif not anton.modes_kept or not any(
-        _holds_an_entry_others_could_write(folder, name, relative=relative, device=device) for name in present
-    ):
+    elif not anton.modes_kept:
         return
+    else:
+        unread: str | None = None
+        for name in present:
+            found = _scratchpad_exposure(folder, name, relative=relative, device=device)
+            if found.exposed:
+                break
+            unread = unread or found.unread
+        else:
+            if unread is not None:
+                logger.warning(
+                    "Kept a project's scratchpad sessions and environments: Cowork can't read %s to check whether "
+                    "another account could write it",
+                    unread,
+                    extra={"event": "scratchpad_folders_not_proven", "reason": "unreadable"},
+                )
+            return
     for name in present:
         try:
             _remove_scratchpad_entry(folder, name, device=device)
@@ -3096,25 +3116,49 @@ def _remove_scratchpad_entry(parent: PinnedDir, name: str, *, device: int) -> No
     dir_rmdir(parent, name)
 
 
-def _holds_an_entry_others_could_write(folder: PinnedDir, name: str, *, relative: str, device: int) -> bool:
-    """Whether the folder ``name`` in the open POSIX ``folder``, or an entry below it, has a group or other write bit.
+class _ScratchpadExposure(NamedTuple):
+    """What _scratchpad_exposure found in one scratchpad folder."""
 
-    Nothing is followed: a link's own mode means nothing, so it is passed
-    over, and a folder on another device is not entered. An entry gone since
-    its folder was listed is passed over. A folder this account may not
-    read is refused as possibly another account's, and any other error as a
-    walk that couldn't finish, each naming the scratchpad folder.
+    #: Whether another account could write the folder or an entry below it.
+    exposed: bool
+    #: The first entry this account couldn't read or list, relative to the
+    #: project, or None; it proves nothing either way.
+    unread: str | None = None
+
+
+def _scratchpad_exposure(folder: PinnedDir, name: str, *, relative: str, device: int) -> _ScratchpadExposure:
+    """Whether another account could write the folder ``name`` in the open POSIX ``folder``, or an entry below it.
+
+    An entry is exposed by decision 3's rule (account_directory.exposure_of):
+    another account owns it, or it has the other-write bit, or it has the
+    group-write bit and its group has a member other than the user and the
+    administrators, or members nobody can name. The account directory is
+    read only for such an owner or such a group. Nothing is followed: a link
+    counts for nothing, so it is passed over, and a folder on another device
+    or mount is not entered. An entry gone since its folder was listed is
+    passed over. An entry this account may not read or list is not proven:
+    it is passed over and named in ``unread``, for the caller's one warning,
+    and the walk that follows decides on it. Any other error refuses as a
+    walk that couldn't finish, naming the scratchpad folder.
     """
     failed: list[OSError] = []
+    unread: list[str] = []
+
+    def not_listed(exc: OSError) -> None:
+        if isinstance(exc, PermissionError):
+            unread.append(os.fsdecode(exc.filename) if exc.filename is not None else name)
+        else:
+            failed.append(exc)
+
     try:
         mount = _mount_id(folder.fd)
-        with closing(os.fwalk(name, dir_fd=folder.fd, follow_symlinks=False, onerror=failed.append)) as walk:
-            for _below, folders, files, below_fd in walk:
+        with closing(os.fwalk(name, dir_fd=folder.fd, follow_symlinks=False, onerror=not_listed)) as walk:
+            for below, folders, files, below_fd in walk:
                 if _mount_id(below_fd) != mount:
                     folders.clear()
                     continue
-                if stat.S_IMODE(os.fstat(below_fd).st_mode) & _SHARED_WRITE_BITS:
-                    return True
+                if exposure_of(os.fstat(below_fd)) is not None:
+                    return _ScratchpadExposure(exposed=True)
                 entered: list[str] = []
                 for entry in (*folders, *files):
                     try:
@@ -3122,30 +3166,36 @@ def _holds_an_entry_others_could_write(folder: PinnedDir, name: str, *, relative
                         if seen.st_dev != device or stat.S_ISLNK(seen.st_mode):
                             continue
                         is_directory = stat.S_ISDIR(seen.st_mode)
-                        writable = stat.S_IMODE(seen.st_mode) & _SHARED_WRITE_BITS
-                        if not (writable or is_directory) or _mounted_entry(below_fd, entry, mount):
+                        exposed = exposure_of(seen) is not None
+                        if not (exposed or is_directory) or _mounted_entry(below_fd, entry, mount):
                             continue
                     except FileNotFoundError:
                         continue
-                    if writable:
-                        return True
+                    except PermissionError:
+                        unread.append(f"{below}/{entry}")
+                        continue
+                    if exposed:
+                        return _ScratchpadExposure(exposed=True)
+                    # Asked here, so the warning can name the folder by its
+                    # path; the walk's own error names only its last part.
+                    if not os.access(entry, os.R_OK | os.X_OK, dir_fd=below_fd, follow_symlinks=False):
+                        unread.append(f"{below}/{entry}")
+                        continue
                     entered.append(entry)
                 folders[:] = entered
                 if failed:
                     break
     except FileNotFoundError:
-        return False
+        return _ScratchpadExposure(exposed=False)
     except OSError as exc:
-        failed.append(exc)
-    if not failed:
-        return False
-    exc = failed[0]
-    entry = f"{relative}/{name}"
-    if isinstance(exc, PermissionError):
-        raise PrivateFolderRefused(_could_not_check(entry), reason="unreadable") from exc
-    raise PrivateFolderRefused(
-        _walk_not_finished(relative, entry=entry, cause=exc.strerror or str(exc)), reason="walk_not_finished"
-    ) from exc
+        not_listed(exc)
+    if failed:
+        exc = failed[0]
+        raise PrivateFolderRefused(
+            _walk_not_finished(relative, entry=f"{relative}/{name}", cause=exc.strerror or str(exc)),
+            reason="walk_not_finished",
+        ) from exc
+    return _ScratchpadExposure(exposed=False, unread=f"{relative}/{unread[0]}" if unread else None)
 
 
 def _in_the_windows_profile(path: Path) -> bool:

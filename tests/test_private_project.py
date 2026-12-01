@@ -761,8 +761,10 @@ def test_the_walks_marker_body_is_byte_for_byte_the_one_anton_writes(project, mo
 
 @posix_only
 @pytest.mark.usefixtures("umask_022")
-@pytest.mark.parametrize("entry", ["context/notes/planted.md", "scratchpad-venvs/pad/lib/sitecustomize.py"])
+@pytest.mark.parametrize("entry", ["context/notes/planted.md", "explainability/runs/planted.json"])
 def test_a_file_another_account_planted_deep_in_an_older_anton_is_refused_by_name(project, monkeypatch, entry):
+    # Another account's file in a scratchpad folder is removed with the
+    # folder instead (test_a_walk_removes_the_scratchpad_folders_only_when_another_account_could_write_in_them).
     anton = project / ".anton"
     _plant(anton, entry)
     anton.chmod(0o755)
@@ -918,6 +920,79 @@ def test_a_walk_removes_the_scratchpad_folders_once_another_account_could_write_
     assert notes.read_text(encoding="utf-8") == "Today's notes\n"
     assert _scratchpad_removals(caplog) == [2]
     assert _markers(anton) == [private_project.PRIVATE_TREE_MARKER]
+
+
+@posix_only
+@pytest.mark.usefixtures("umask_022")
+@pytest.mark.parametrize(
+    ("mode", "owner", "members", "removed"),
+    [
+        (0o664, None, {"me"}, False),
+        (0o664, None, {"me", "admin-user"}, False),
+        (0o664, None, {"me", "guest-user"}, True),
+        (0o646, None, {"me"}, True),
+        (0o664, None, None, True),
+        (0o644, OTHER_UID, {"me"}, True),
+    ],
+    ids=[
+        "group-of-the-user-alone",
+        "group-of-the-user-and-an-administrator",
+        "group-with-another-account",
+        "written-by-others",
+        "group-nobody-can-name",
+        "another-accounts-file",
+    ],
+)
+def test_a_walk_removes_the_scratchpad_folders_only_when_another_account_could_write_in_them(
+    project, monkeypatch, caplog, mode, owner, members, removed
+):
+    # Ubuntu's umask of 002 gives each new file and folder a group of the
+    # user's alone, which no other account is in: such a scratchpad is no
+    # other account's to write, so the saved sessions stay. Before, any group
+    # bit removed them at every start.
+    anton = project / ".anton"
+    session, module = _older_scratchpad(anton)
+    module.chmod(mode)
+    if owner is not None:
+        report_identities_as(monkeypatch, module, uid=owner)
+    gid = module.lstat().st_gid
+    _use_directory(monkeypatch, _directory(members={} if members is None else {gid: members}, admin=True))
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    _protect(project)
+
+    assert (anton / "scratchpad-venvs").exists() is not removed
+    assert (anton / "scratchpad-sessions").exists() is not removed
+    assert _scratchpad_removals(caplog) == ([2] if removed else [])
+    assert _markers(anton) == [private_project.PRIVATE_TREE_MARKER]
+
+
+@posix_only
+@pytest.mark.skipif(os.name != "nt" and os.geteuid() == 0, reason="root reads a folder whatever its mode")
+@pytest.mark.usefixtures("umask_022")
+def test_a_scratchpad_entry_the_walk_cant_read_is_kept_with_a_warning_and_the_walk_decides(project, caplog):
+    # An entry Cowork can't read proves nothing either way: the folders stay,
+    # one warning names it, and the walk that follows refuses it by name.
+    anton = project / ".anton"
+    _session, module = _older_scratchpad(anton)
+    closed = module.parent
+    closed.chmod(0o000)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    try:
+        with pytest.raises(PrivateFolderRefused) as refused:
+            _protect(project)
+    finally:
+        closed.chmod(0o755)
+
+    assert refused.value.reason == "unreadable"
+    assert module.read_text(encoding="utf-8") == "# the user's own\n"
+    assert _scratchpad_removals(caplog) == []
+    [kept] = [
+        record
+        for record in caplog.records
+        if record.name == LOGGER and getattr(record, "event", None) == "scratchpad_folders_not_proven"
+    ]
+    assert kept.args == (".anton/scratchpad-venvs/pad/lib",)
 
 
 @posix_only
