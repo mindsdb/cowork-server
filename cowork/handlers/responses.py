@@ -1476,8 +1476,8 @@ class ResponsesHandler:
         # this is a stable per-conversation index for the buffer file.
         turn_id = conversation_service.message_count(conversation)
 
-        # Shape checks first, then the always-on skills: a turn the gate
-        # cannot route skips the history read, as _route_request skips the gate.
+        # Shape checks first, then the always-on skills: a turn whose shape the
+        # gate cannot route skips the history read, as _route_request skips the gate.
         has_non_text_input = any(block.get("type") != "text" for block in harness_input)
         gate_rows: list[Message] | None = []
         always_on_unread = False
