@@ -20,8 +20,10 @@ another owner for real with ``sudo -n chown``, and the Windows job does it with
 """
 from __future__ import annotations
 
+import builtins
 import errno
 import fnmatch
+import io
 import json
 import logging
 import os
@@ -65,6 +67,7 @@ from tests._private_folders import (
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX owners and modes")
 windows_only = pytest.mark.skipif(os.name != "nt", reason="Windows owners and access lists")
+linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux mount IDs from /proc")
 
 LOGGER = "cowork.common.private_project"
 USER_SID = "S-1-5-21-1-2-3-1001"
@@ -1453,6 +1456,89 @@ def test_permissions_walk_preserves_same_device_mounts_and_their_files(project, 
     assert note.exists()
     assert os.path.samefile(file, alias)
     assert _markers(anton) == [private_project.PRIVATE_TREE_MARKER]
+
+
+#: What gVisor's fdinfo held before it gave a mount ID: no ``mnt_id:`` line.
+_FDINFO_WITHOUT_A_MOUNT_ID = "pos:\t0\nflags:\t02100000\n"
+
+
+def _fdinfo_reads(monkeypatch, read) -> None:
+    """Make each open of ``/proc/self/fdinfo/<fd>`` in private_project return what ``read()`` returns, or raise what it raises."""
+    real_open = builtins.open
+
+    def fake_open(file, *args, **kwargs):
+        if isinstance(file, str) and file.startswith("/proc/self/fdinfo/"):
+            return io.StringIO(read())
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(private_project, "open", fake_open, raising=False)
+
+
+def _no_proc() -> str:
+    raise FileNotFoundError(errno.ENOENT, "No such file or directory", "/proc/self/fdinfo/3")
+
+
+@linux_only
+@pytest.mark.parametrize(
+    ("read", "found"),
+    [
+        (lambda: "pos:\t0\nflags:\t02100000\nmnt_id:\t42\n", "42"),
+        (lambda: _FDINFO_WITHOUT_A_MOUNT_ID, None),
+        (_no_proc, None),
+    ],
+    ids=["a-mount-id", "no-mount-id-line", "no-proc"],
+)
+def test_a_descriptors_mount_id_is_unknown_only_where_linux_gives_none(monkeypatch, project, read, found):
+    _fdinfo_reads(monkeypatch, read)
+    fd = os.open(project, os.O_RDONLY)
+    try:
+        assert private_project._mount_id(fd) == found
+    finally:
+        os.close(fd)
+
+
+@linux_only
+@pytest.mark.parametrize("read", [lambda: _FDINFO_WITHOUT_A_MOUNT_ID, _no_proc], ids=["no-mount-id-line", "no-proc"])
+def test_a_walk_where_linux_gives_no_mount_id_finishes_by_devices_alone(project, monkeypatch, read):
+    # Linux before 3.15 and older gVisor sandboxes give no mount ID, and a
+    # system without /proc gives none either. The walk then tells folders
+    # apart by their devices, closes and cuts as it does elsewhere, and
+    # leaves its marker, rather than refusing the project at every use.
+    anton = project / ".anton"
+    notes = _plant(anton, "context/notes/note.md").parent
+    notes.chmod(0o775)
+    linked = _plant(anton, "context/linked.md")
+    linked.chmod(0o664)
+    elsewhere = project.parent / "linked-elsewhere.md"
+    os.link(linked, elsewhere)
+    _plant(anton, "scratchpad-venvs/pad/lib/sitecustomize.py").chmod(0o664)
+    _fdinfo_reads(monkeypatch, read)
+
+    _protect(project)
+
+    assert _mode(notes) == 0o700
+    assert linked.stat().st_nlink == 1 and elsewhere.stat().st_nlink == 1
+    assert not (anton / "scratchpad-venvs").exists()
+    assert _markers(anton) == [private_project.PRIVATE_TREE_MARKER]
+
+
+@linux_only
+def test_a_walk_whose_fdinfo_read_fails_otherwise_is_refused_and_leaves_no_marker(project, monkeypatch):
+    # Any other error is no "unknown": an ID missing for one folder beside
+    # another's would read as a mount, and the walk would pass it unchecked.
+    anton = project / ".anton"
+    notes = _plant(anton, "context/notes/note.md").parent
+    notes.chmod(0o775)
+
+    def too_many_files() -> str:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    _fdinfo_reads(monkeypatch, too_many_files)
+
+    with pytest.raises(PrivateFolderRefused, match="Too many open files") as refused:
+        _protect(project)
+    assert refused.value.reason == "walk_not_finished"
+    assert _markers(anton) == []
 
 
 @posix_only

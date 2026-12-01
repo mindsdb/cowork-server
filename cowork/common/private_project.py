@@ -2599,14 +2599,30 @@ def _remove_scratchpad_folders_others_could_write(anton: _Protected, *, relative
 
 
 def _mount_id(fd: int | None) -> str | None:
-    """Linux mount identity, including bind mounts that retain the same st_dev."""
+    """Linux mount identity, including bind mounts that retain the same st_dev.
+
+    None off Linux, and where Linux gives no mount ID: with no /proc, whose
+    fdinfo then can't be opened (FileNotFoundError), or on a kernel whose
+    fdinfo has no ``mnt_id:`` line, such as Linux before 3.15 or an older
+    gVisor sandbox. Such a system gives no ID for any descriptor, so each
+    caller's st_dev check is then the only boundary, and a bind mount of the
+    same filesystem below a walked or removed folder counts as part of it.
+    Only the user or root can mount one there. Every other error, such as
+    EMFILE or EACCES, raises: an ID missing for one descriptor beside
+    another's would read as another mount, and the walk would pass that
+    folder by unchecked.
+    """
     if fd is None or not sys.platform.startswith("linux"):
         return None
-    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+    try:
+        info = open(f"/proc/self/fdinfo/{fd}", encoding="ascii")
+    except FileNotFoundError:
+        return None
+    with info:
         for line in info:
             if line.startswith("mnt_id:"):
                 return line.split()[1]
-    raise OSError(errno.ENOTSUP, "could not identify the filesystem mount")
+    return None
 
 
 def _mounted_entry(parent_fd: int | None, name: str, parent_mount: str | None) -> bool:
