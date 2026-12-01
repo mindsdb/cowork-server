@@ -484,6 +484,21 @@ def test_a_change_that_breaks_its_kinds_rules_answers_as_a_bad_body_does(local_a
     assert _repositories(local_api, project["id"])[0]["source_url"] == "https://github.com/example/widgets"
 
 
+def test_a_bad_body_lists_each_error_once(local_api):
+    project = _create_project(local_api, "beta")
+    url = f"/api/v1/projects/{project['id']}/repositories"
+    assert local_api.post(url, json=_remote()).status_code == 201
+
+    bad_add = local_api.post(url, json={**_remote("other"), "name": ""})
+    bad_change = local_api.patch(f"{url}/remote", json={"name": ""})
+
+    for refused in (bad_add, bad_change):
+        assert refused.status_code == 422, refused.text
+        locations = [tuple(error["loc"]) for error in refused.json()["detail"]]
+        assert locations and len(locations) == len(set(locations)), locations
+    assert [item["name"] for item in _repositories(local_api, project["id"])] == ["remote"]
+
+
 def test_a_change_may_not_carry_an_id_or_kind(local_api):
     project = _create_project(local_api, "beta")
     url = f"/api/v1/projects/{project['id']}/repositories"

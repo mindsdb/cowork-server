@@ -6,7 +6,7 @@ services do: another organization's or person's project answers 404.
 
 from collections.abc import Callable
 from functools import partial
-from typing import TypeVar
+from typing import Annotated, TypeVar
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -46,7 +46,7 @@ _CHANGE_DETAIL = "Only the project creator or an organization admin can change t
 
 async def require_local_for_local_resource(
     body: ProjectResource, request: Request
-) -> None:
+) -> ProjectResource:
     """A new resource that names this machine is accepted only over loopback.
 
     A local folder, a local checkout, a local ``source_url`` or a command
@@ -54,19 +54,29 @@ async def require_local_for_local_resource(
     landed on, so it holds on a local-mode server bound to 0.0.0.0. The
     service refuses the same body in org mode and with trusted identity
     headers as a second layer (``refuse_local_data_on_shared_deployments``).
-    Declared, not called in the handler, so the route walker sees it.
+
+    Returns the body, and the handler takes its body from here: a body
+    declared here and on the handler too is validated twice, and a bad one
+    lists each error twice.
     """
     if carries_local_data(body):
         require_local(request)
+    return body
 
 
 async def require_local_for_local_change(
     body: ProjectResourcePatch, request: Request
-) -> None:
+) -> ProjectResourcePatch:
     """``require_local_for_local_resource`` for a change: a change that sets a
     local folder, a local checkout, a local ``source_url`` or a command."""
     if carries_local_data(body):
         require_local(request)
+    return body
+
+
+# The body each write takes, checked by its guard first.
+CheckedResource = Annotated[ProjectResource, Depends(require_local_for_local_resource)]
+CheckedChange = Annotated[ProjectResourcePatch, Depends(require_local_for_local_change)]
 
 
 async def caller_on_this_machine(request: Request) -> bool:
@@ -173,11 +183,11 @@ async def list_project_repositories(project_id: UUID, scope: TenantScopeDep):
     "/{project_id}/repositories",
     status_code=status.HTTP_201_CREATED,
     response_model=ProjectResource,
-    dependencies=[Depends(require(WindowProof)), Depends(require_local_for_local_resource)],
+    dependencies=[Depends(require(WindowProof))],
 )
 async def add_project_repository(
     project_id: UUID,
-    body: ProjectResource,
+    body: CheckedResource,
     scope: TenantScopeDep,
     principal: Principal | None = Depends(get_principal),
 ):
@@ -195,12 +205,12 @@ async def add_project_repository(
 @router.patch(
     "/{project_id}/repositories/{resource_id}",
     response_model=ProjectResource,
-    dependencies=[Depends(require(WindowProof)), Depends(require_local_for_local_change)],
+    dependencies=[Depends(require(WindowProof))],
 )
 async def update_project_repository(
     project_id: UUID,
     resource_id: str,
-    body: ProjectResourcePatch,
+    body: CheckedChange,
     scope: TenantScopeDep,
     principal: Principal | None = Depends(get_principal),
     from_this_machine: bool = Depends(caller_on_this_machine),
