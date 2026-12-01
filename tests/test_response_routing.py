@@ -3437,7 +3437,7 @@ def test_a_message_carries_the_open_doc_and_the_output_choice_ahead_of_the_words
                      "selection": {"blockIds": ["b_1"], "quote": "GA slips"}},
         output="doc",
     )
-    texts = [b["text"] for b in ResponsesHandler._build_harness_input(SimpleNamespace(), request, session=None)]
+    texts = [b["text"] for b in ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), request, session=None)]
     assert texts[0].startswith("<doc-view-context>") and '"quote": "GA slips"' in texts[0]
     assert texts[1] == DOC_OUTPUT_NOTE
     assert texts[2] == "Make the risks section shorter"
@@ -3461,18 +3461,18 @@ def test_a_remote_turn_is_answered_without_the_open_doc_or_the_output_choice(mon
 
     monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
     remote = ResponsesRequest(input="Make the risks section shorter", stream=True, **request_extra)
-    texts = [b["text"] for b in ResponsesHandler._build_harness_input(SimpleNamespace(), remote, session=None)]
+    texts = [b["text"] for b in ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), remote, session=None)]
     assert texts == ["Make the risks section shorter"]
     assert responses._turn_has_doc(remote) is False
 
     # With the request's remote_docs decision, the pod gets the doc tools and the blocks.
-    kept = ResponsesHandler._build_harness_input(SimpleNamespace(), remote, session=None, remote_docs=True)
+    kept = ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), remote, session=None, remote_docs=True)
     assert len(kept) == 2 and kept[-1]["text"] == "Make the risks section shorter"
     assert responses._turn_has_doc(remote, remote_docs=True) is True
 
     # A non-streaming turn runs in this process whatever the backend, doc tools and all.
     here = ResponsesRequest(input="Make the risks section shorter", stream=False, **request_extra)
-    assert len(ResponsesHandler._build_harness_input(SimpleNamespace(), here, session=None)) == 2
+    assert len(ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), here, session=None)) == 2
     assert responses._turn_has_doc(here) is True
 
 

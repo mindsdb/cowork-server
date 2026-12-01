@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import logging
 from functools import partial
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
@@ -46,7 +46,9 @@ from cowork.schemas.settings import (
     SettingUpsertRequest,
 )
 from cowork.services.providers import (
+    MODEL_RESTRICTED_REASON,
     MODEL_VALUE_SETTINGS,
+    ZDR_RESTRICTED_REASON,
     check_config_status,
     fetch_minds_models,
     fetch_org_model_catalog,
@@ -174,7 +176,7 @@ async def _reject_unservable_models(
     this is an HTTP-layer check. ``SettingService.upsert_setting`` / ``save_all``
     / ``bulk_upsert`` called IN-PROCESS bypass it. No in-process caller writes a
     model key today (``channels.py`` writes ``channels_harness``,
-    ``recommended_models`` writes ``minds_model_enabled`` and, in org mode,
+    ``recommended_models`` writes ``minds_model_enabled`` and
     ``minds_model_restricted``); moving the check down
     would need those sync methods to become async.
 
@@ -812,10 +814,17 @@ async def recommended_models(
     picker's (`imageModels`, `imageModelDefault`).
 
     Returns the static `RECOMMENDED_MODELS`/`RECOMMENDED_PAIR` maps, with
-    the `minds-cloud` bucket overlaid by MindsHub's live `/v1/models` list
-    when a Minds key + URL are configured. Falls back to the static list
-    (the `latest:*` aliases) when the key is absent or the endpoint can't
-    be reached.
+    the `minds-cloud` bucket and `imageModels` overlaid by MindsHub's live
+    `/v1/models` listing: in org mode the caller's own catalog, on the desktop
+    when a Minds key + URL are stored. When that listing fails (it lists no
+    chat model), both lists come from the availability maps the last good
+    listing stored (`minds_model_enabled`, `minds_image_model_enabled`), in
+    the order stored, and `modelEnabled` carries those maps, so every model
+    they lock stays locked. Nothing is written on that path. With no stored
+    map, or no listing to ask, `minds-cloud` keeps the static list, which is
+    empty. `mindsCatalog` names the source of a non-empty `minds-cloud` list:
+    "live" for the listing, "stored" for the stored map. It is left out when
+    no listing ran, or when it failed with nothing stored.
 
     `refresh=true` bypasses the listing caches so a top-up shows at once;
     `refresh_scope=minds` limits that to MindsHub, any other value means all."""
@@ -892,6 +901,13 @@ async def recommended_models(
     # key, or from a MindsHub that predates `kind`.
     image_models: list[str] = []
 
+    # `mindsCatalog` says where the `minds-cloud` list came from, so the app can
+    # keep retrying a stored one: "live" when the MindsHub listing listed chat
+    # models, "stored" when it failed and the stored map filled the list. Left
+    # out when no listing ran, or when it failed with nothing stored, so an
+    # empty list reads as it always has.
+    minds_catalog: Literal["live", "stored"] | None = None
+
     s = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
     listing = None
     if scope.org_mode:
@@ -919,6 +935,7 @@ async def recommended_models(
         live_role_defaults = listing.role_defaults
         if live:
             recommended["minds-cloud"] = live
+            minds_catalog = "live"
             # Cache the availability map so model-default resolution
             # (UserSettings._minds_enabled_map) can avoid locked models without
             # a network call in the turn path. Adding credits re-enables the
@@ -936,7 +953,7 @@ async def recommended_models(
             # Intentionally ungated by _require_org_admin_for: the value is
             # system-derived (MindsHub, via admin-set key/URL), so a member can
             # trigger this refresh but can't steer what's stored — and gating it
-            # would leave the map stale. _persist_catalog_maps writes it.
+            # would leave the map stale. persist_catalog_maps writes it.
         # Cache the catalog's declared per-role defaults, so a default moved in
         # the config reaches this install on its next settings load with no client
         # release (UserSettings._minds_role_default_map).
@@ -988,6 +1005,33 @@ async def recommended_models(
         minds_ids.update(live or ())
         minds_ids.update(listing.image_models)
         image_models = list(listing.image_models)
+        if not live:
+            # The listing failed: it timed out, answered an error, or listed no
+            # chat model, which fetch_minds_models caches as a failure. Show the
+            # maps the last good listing stored instead, so a signed-in user
+            # keeps a picker. They are this member's view: a stored `False`
+            # (wallet lock, or this member's restriction laid over the org map)
+            # stays `False` here. Read only: the writes above took the failed
+            # listing, never these stored maps, and nothing here writes.
+            stored_chat = s._minds_enabled_map()
+            if stored_chat:
+                recommended["minds-cloud"] = list(stored_chat)
+                minds_catalog = "stored"
+                model_enabled.update(stored_chat)
+                minds_ids.update(stored_chat)
+            if not image_models:
+                stored_images = s._minds_image_enabled_map()
+                image_models = list(stored_images)
+                model_enabled.update(stored_images)
+                minds_ids.update(stored_images)
+            # This member's restrictions are stored on their own, so the picker
+            # can still say "Restricted" rather than offer credits, which cannot
+            # lift an admin's rule.
+            restricted = {mid for mid in s._minds_restricted_ids() if model_enabled.get(mid) is False}
+            model_disabled_reasons.update(dict.fromkeys(restricted, MODEL_RESTRICTED_REASON))
+            # Same for the ids zero data retention rules out, so credits aren't offered for them either.
+            zdr_blocked = {mid for mid in s._minds_zdr_blocked_ids() if model_enabled.get(mid) is False}
+            model_disabled_reasons.update(dict.fromkeys(zdr_blocked - restricted, ZDR_RESTRICTED_REASON))
 
     # Overlay a configured custom OpenAI-compatible endpoint the same way as
     # minds-cloud. The provider card's own baseUrl is authoritative — the
@@ -1028,11 +1072,14 @@ async def recommended_models(
         # custom endpoint serving an id MindsHub also serves would other-
         # wise decide that model's label, effort levels and locked state for the
         # minds-cloud bucket too — letting a BYO base URL rename or lock a
-        # MindsHub model in the picker. MindsHub is fetched first and wins;
-        # the custom endpoint only fills ids MindsHub didn't describe.
-        _fill_missing(model_efforts, live_efforts)
+        # MindsHub model in the picker. MindsHub is fetched first and wins.
+        # Labels and effort levels skip every id MindsHub listed, described or
+        # not: a failed listing lists the stored ids with neither, and the
+        # custom endpoint's answer for one of them describes its own model, not
+        # MindsHub's. The locked state keeps the first-writer rule.
+        _fill_missing(model_efforts, live_efforts, skip=minds_ids)
         _fill_missing(model_enabled, live_enabled)
-        _fill_missing(model_labels, live_labels)
+        _fill_missing(model_labels, live_labels, skip=minds_ids)
         # modelDisabledReasons is left alone on purpose: only MindsHub may say
         # an admin restricted a model (see where it is declared above). So is
         # modelCoveredByTier: only MindsHub knows which tier covers a model.
@@ -1055,11 +1102,13 @@ async def recommended_models(
         # a model it doesn't serve is a wrong one, not a better one.
         #
         # Not covered here, because it can't be: when the MindsHub fetch fails,
-        # recommendedModels["minds-cloud"] comes back [], which the app's
-        # overlayLists skips so the picker keeps the minds ids it already holds,
-        # while these maps come back describing the custom endpoint's ids only and
-        # the app's overlayMap swaps its held map out wholesale. Those held minds
-        # ids lose their grouping metadata until a fetch succeeds again.
+        # recommendedModels["minds-cloud"] comes back with the stored ids, or []
+        # with none stored, which the app's overlayLists skips so the picker keeps
+        # the minds ids it already holds. The stored ids are reserved above, but
+        # nothing stores their grouping metadata, so these maps come back
+        # describing the custom endpoint's ids only and the app's overlayMap swaps
+        # its held map out wholesale. The minds ids lose their grouping metadata
+        # until a fetch succeeds again.
         reserved_ids = minds_ids | model_providers.keys() | model_families.keys()
         _fill_missing(model_providers, oc_listing.providers, skip=reserved_ids)
         _fill_missing(model_families, oc_listing.families, skip=reserved_ids)
@@ -1141,6 +1190,7 @@ async def recommended_models(
         "modelLabels": model_labels,
         "modelProviders": model_providers,
         "modelFamilies": model_families,
+        **({"mindsCatalog": minds_catalog} if minds_catalog else {}),
         "gate": gate,
         "routing": routing,
     }

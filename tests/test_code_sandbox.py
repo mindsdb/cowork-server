@@ -1973,6 +1973,34 @@ async def _launch_on_port(monkeypatch, *, project: Path, folder: Path, port: int
     return await artifacts._launch_backend_locked(folder, project_root=project.resolve(), scope=LOCAL_SCOPE)
 
 
+async def test_a_preview_launch_reuses_a_running_backend(monkeypatch, tmp_path):
+    """The preview only needs the backend up, so it asks anton to hand back the
+    folder's running backend: one the agent has just started must not be
+    stopped and replaced."""
+    from cowork.services import artifacts
+
+    project = _project(tmp_path, "project")
+    folder = _project(project, ".anton", "artifacts", "app")
+    (folder / "metadata.json").write_text(json.dumps({"slug": "app", "port": 1}), encoding="utf-8")
+    seen: dict = {}
+
+    async def fake_launch(
+        *, slug, artifact_folder, scratchpad_pool, tracked_backends, ds_env, health_timeout,
+        reuse_running=False,
+    ):
+        seen["reuse_running"] = reuse_running
+        return {"port": 4242, "pid": 1, "proc": None, "reused": True}
+
+    monkeypatch.setattr("anton.core.artifacts.backend_launcher.launch_artifact_backend", fake_launch)
+    monkeypatch.setattr(artifacts, "_LAUNCHED_BACKENDS", {})
+
+    status = await artifacts._launch_backend_locked(folder, project_root=project.resolve(), scope=LOCAL_SCOPE)
+
+    assert seen == {"reuse_running": True}
+    assert status == (True, "already_running", 4242)
+    assert json.loads((folder / "metadata.json").read_text(encoding="utf-8"))["port"] == 4242
+
+
 async def test_a_launch_writes_its_port_into_metadata(monkeypatch, tmp_path):
     project = _project(tmp_path, "project")
     folder = _project(project, ".anton", "artifacts", "app")

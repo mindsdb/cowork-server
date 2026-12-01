@@ -12,7 +12,7 @@ from sqlmodel import Session, SQLModel
 from cowork import scheduler
 from cowork.models.project import Project
 from cowork.models.schedule import Schedule
-from cowork.schemas.schedules import RunStatus
+from cowork.schemas.schedules import AttemptOutcome, RunStatus
 from cowork.services.projects import GENERAL_PROJECT_ID
 from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession
 from cowork.services.schedules import ScheduleRunService, ScheduleService
@@ -203,36 +203,6 @@ def test_the_conversation_list_reports_scheduled_id(monkeypatch):
     assert one["scheduledId"] == str(schedule_id)
 
 
-def test_has_running_run_false_when_no_runs():
-    session = _session()
-    schedule = _schedule(session)
-    assert ScheduleRunService(ScopedSession(session, SYSTEM_SCOPE)).has_running_run(schedule.id) is False
-
-
-def test_has_running_run_true_for_scheduled_run_in_progress():
-    session = _session()
-    schedule = _schedule(session)
-    run_service = ScheduleRunService(ScopedSession(session, SYSTEM_SCOPE))
-    run = run_service.create_run(schedule.id, is_manual=False)
-
-    assert run_service.has_running_run(schedule.id) is True
-
-    run_service.finish_run(run.id)
-    assert run_service.has_running_run(schedule.id) is False
-
-
-def test_has_running_run_ignores_manual_run_in_progress():
-    session = _session()
-    schedule = _schedule(session)
-    run_service = ScheduleRunService(ScopedSession(session, SYSTEM_SCOPE))
-    run = run_service.create_run(schedule.id, is_manual=True)
-
-    assert run_service.has_running_run(schedule.id) is False
-
-    run_service.finish_run(run.id)
-    assert run_service.has_running_run(schedule.id) is False
-
-
 def _finish_at(session: Session, run_id, when: datetime) -> None:
     from cowork.models.schedule import ScheduleRun
 
@@ -384,17 +354,48 @@ def test_due_slot_runs_when_recent_run_failed():
 
 # --- ENG-688: cancelled-run status + the UI-facing "running" flag.
 
-def test_finish_run_status_override_records_cancelled():
-    from cowork.schemas.schedules import RunStatus
+def test_a_cancelled_outcome_records_a_cancelled_run():
+    from cowork.schemas.schedules import AttemptOutcome, RunStatus
 
     session = _session()
     schedule = _schedule(session)
     run_service = ScheduleRunService(ScopedSession(session, SYSTEM_SCOPE))
 
     run = run_service.create_run(schedule.id, is_manual=False)
-    finished = run_service.finish_run(run.id, status=RunStatus.cancelled)
+    finished = run_service.finish_run(run.id, outcome=AttemptOutcome.cancelled)
     assert finished.status == RunStatus.cancelled
     assert finished.error is None
+
+
+@pytest.mark.parametrize("outcome", [None, *AttemptOutcome])
+def test_a_finished_runs_status_follows_from_its_outcome(outcome):
+    session = _session()
+    schedule = _schedule(session)
+    run_service = ScheduleRunService(ScopedSession(session, SYSTEM_SCOPE))
+    run = run_service.create_run(schedule.id, is_manual=False)
+
+    finished = run_service.finish_run(run.id, outcome=outcome)
+
+    expected = {AttemptOutcome.cancelled: RunStatus.cancelled, AttemptOutcome.completed: RunStatus.success,
+                None: RunStatus.success}.get(outcome, RunStatus.failed)
+    assert (finished.outcome, finished.status) == (outcome, expected)
+
+
+def test_a_runs_phase_says_whether_its_turn_was_handed_off():
+    from cowork.schemas.schedules import ScheduleRunResponse
+
+    session = _session()
+    schedule = _schedule(session)
+    run_service = ScheduleRunService(ScopedSession(session, SYSTEM_SCOPE))
+    run = run_service.create_run(schedule.id, is_manual=False)
+    phase = lambda: ScheduleRunResponse.model_validate(session.get(type(run), run.id)).phase  # noqa: E731
+
+    assert phase() == "claimed"
+    assert run_service.set_run_conversation(run.id, None)
+    assert phase() == "executing"
+    run_service.finish_run(run.id)
+    assert phase() == "finished"
+    assert "executionClaimedAt" not in ScheduleRunResponse.model_validate(run).model_dump(by_alias=True)
 
 
 def test_has_active_run_counts_manual_runs():
@@ -404,8 +405,6 @@ def test_has_active_run_counts_manual_runs():
 
     assert run_service.has_active_run(schedule.id) is False
     run = run_service.create_run(schedule.id, is_manual=True)
-    # Manual runs are invisible to the cron-overlap guard but visible here.
-    assert run_service.has_running_run(schedule.id) is False
     assert run_service.has_active_run(schedule.id) is True
 
     run_service.finish_run(run.id)
@@ -425,7 +424,7 @@ def test_execute_schedule_stamps_trace_identity(monkeypatch):
     captured: list = []
 
     class FakeHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -503,7 +502,7 @@ def test_execute_schedule_resolves_default_sentinel_to_none(monkeypatch):
     captured: list = []
 
     class FakeHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -557,7 +556,7 @@ def test_execute_schedule_refreshes_a_stale_model_list_before_its_turn(monkeypat
         order.append("refresh")
 
     class FakeHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -601,7 +600,7 @@ def test_execute_schedule_passes_pinned_model_through(monkeypatch):
     captured: list = []
 
     class FakeHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -664,7 +663,7 @@ def test_execute_schedule_uses_service_principal_in_org_mode(monkeypatch, grante
     captured: dict = {}
 
     class FakeHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             captured["principal"] = principal
             captured["interactive"] = interactive
             captured["schedule_id"] = schedule_id
@@ -911,7 +910,7 @@ def _execute_with_terminal(
     from cowork.services.schedules import ScheduleService
 
     class FakeHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -1370,7 +1369,7 @@ def test_execute_schedule_links_conversation_before_turn_starts(monkeypatch):
     seen: dict = {}
 
     class FakeHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -1449,7 +1448,7 @@ def test_execute_schedule_derives_service_principal_in_org_mode(monkeypatch, gra
     seen: dict = {}
 
     class FakeHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             seen["principal"] = principal
 
         async def handle(self, request):
@@ -1595,7 +1594,7 @@ def test_a_poll_skips_a_slot_its_run_used_up_after_the_poll_read_it(tmp_path, mo
                     scoped, schedule_id=schedule_id, run_id=run_id, end=_classify(_TurnEvidence(reason=reason, acted=True)),
                     is_manual=False, conversation_id=None,
                 )
-                _finish_run(scoped, run_id=run_id, conversation_id=None, error=outcome.error, status=outcome.status)
+                _finish_run(scoped, run_id=run_id, conversation_id=None, error=outcome.error)
         return has_active_run(self, asked_id)
 
     monkeypatch.setattr(ScheduleRunService, "has_active_run", the_run_ends_first)
@@ -1648,12 +1647,12 @@ def test_reap_orphaned_runs_marks_running_as_failed():
     run = run_service.create_run(schedule.id, is_manual=False)
 
     # The stale `running` row would otherwise wedge the schedule forever.
-    assert run_service.has_running_run(schedule.id) is True
+    assert run_service.has_active_run(schedule.id) is True
 
     reaped = run_service.reap_orphaned_runs()
 
     assert reaped == 1
-    assert run_service.has_running_run(schedule.id) is False
+    assert run_service.has_active_run(schedule.id) is False
 
     session.refresh(run)
     assert run.status == RunStatus.failed

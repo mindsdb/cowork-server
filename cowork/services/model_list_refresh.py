@@ -26,6 +26,7 @@ from cowork.services.providers import (
     fetch_minds_models,
     persist_enabled_model_map,
     persist_image_model_map,
+    persist_member_restrictions,
     persist_org_model_availability,
     persist_role_defaults_map,
     persist_zdr_blocked,
@@ -63,7 +64,8 @@ def persist_catalog_maps(
     (auth applies the model rules for their org, workspace and team), and the
     map is an org row every member's resolution reads, so the caller's
     restricted models are stored for the caller alone. A desktop install has
-    one member and keeps them in the map.
+    one member and keeps them in the map. Both store the restricted ids in
+    ``minds_model_restricted``, which a failed listing reads to keep their reason.
     """
     raw = unsafe_unscoped_session(session)
     scope = session.scope
@@ -75,6 +77,7 @@ def persist_catalog_maps(
                 raw, scope, prior.minds_model_enabled, listing.enabled, listing.ids
             )
             persist_image_model_map(raw, scope, prior.minds_image_model_enabled, listing)
+            persist_member_restrictions(raw, scope, prior=prior, listing=listing)
         persist_zdr_blocked(raw, scope, prior.minds_model_zdr_blocked, listing)
     persist_role_defaults_map(raw, scope, prior.minds_role_defaults, listing.role_defaults)
 
