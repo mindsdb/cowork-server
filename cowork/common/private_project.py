@@ -1037,6 +1037,8 @@ class SkillCopySkip(StrEnum):
     ROOT_OWNED = "root_owned"
     # A FIFO, a socket or a device.
     NOT_A_FILE_OR_FOLDER = "not_a_file_or_folder"
+    # A skills/ that is a link to a file.
+    NOT_A_FOLDER = "not_a_folder"
     # A folder another disk is mounted on.
     OTHER_DEVICE = "other_device"
     # A name the copy never copies (_left_out_by_name), or a virtual
@@ -1171,6 +1173,11 @@ def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcom
     a turn copies each folder in name order, its files first, so the limits
     always cut the same entries. Returns one outcome per entry at the top of
     ``source``.
+
+    ``source`` may be a link the user owns to a folder the user owns, such as
+    a skills library the user keeps elsewhere: the copy reads that folder
+    (_enter_skills_root), and changes no mode there either. Anything else at
+    ``source`` leaves out every skill, with one outcome that says why.
     """
     outcomes: list[SkillCopyOutcome] = []
     turn = _CopyBudget(bytes_left=SKILL_COPY_TURN_MAX_BYTES, entries_left=SKILL_COPY_TURN_MAX_ENTRIES)
@@ -1183,19 +1190,34 @@ def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcom
         protected = _volume_keeps_acls(destination, strict=True) if os.name == "nt" else private.modes_kept
         if not private.owners_kept or not protected:
             raise PrivateFolderRefused("Cowork could not make its turn skills private.", reason="permissions_not_changed")
+        copy_folder = os.fstat(private.folder.fd) if private.folder.fd is not None else os.stat(destination)
         try:
-            root = held.enter_context(the_users_folder(source))
-            with dir_scandir(root) as entries:
-                names = sorted(entry.name for entry in entries)
+            root = _enter_skills_root(held, source)
+            if isinstance(root, _SkillsRoot):
+                with dir_scandir(root.folder) as entries:
+                    names = sorted(entry.name for entry in entries)
         except FileNotFoundError:
             return []
-        except PermissionError as exc:
-            reason = SkillCopySkip.ANOTHER_ACCOUNT if getattr(exc, "reason", "") == "another_account" else SkillCopySkip.UNREADABLE
-            return [SkillCopyOutcome(source, SkippedSkillEntry(source, reason), ())]
+        except PrivateFolderRefused as refused:
+            reason = SkillCopySkip.ANOTHER_ACCOUNT if refused.reason == "another_account" else SkillCopySkip.UNREADABLE
+            root = SkippedSkillEntry(source, reason)
+        except OSError:
+            root = SkippedSkillEntry(source, SkillCopySkip.UNREADABLE)
+        if root is None:
+            return []
+        if isinstance(root, SkippedSkillEntry):
+            return [SkillCopyOutcome(source, root, ())]
+        # Neither the folder the copy reads nor the copy itself is entered
+        # again, so a link below skills/ back to either, or a skills/ that
+        # links to a folder above the copy, stops there.
+        never_again = {*root.seen, (copy_folder.st_dev, copy_folder.st_ino)}
         for name in names:
             local = destination / name
             copy = _SkillCopy(turn=turn)
-            left_out = _copy_skill_entry(root, name, local, copy=copy, ancestors=set(), depth=0) or copy.left_out
+            left_out = (
+                _copy_skill_entry(root.folder, name, local, copy=copy, ancestors=set(never_again), depth=0)
+                or copy.left_out
+            )
             if left_out is not None:
                 if local.is_dir() and not local.is_symlink():
                     shutil.rmtree(local)
@@ -1203,6 +1225,113 @@ def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcom
                     local.unlink(missing_ok=True)
             outcomes.append(SkillCopyOutcome(source / name, left_out, () if left_out else tuple(copy.skipped)))
     return outcomes
+
+
+class _SkillsRoot(NamedTuple):
+    """The folder a turn's copy of a project's skills reads (_enter_skills_root)."""
+
+    folder: PinnedDir
+    # The identities, (device, inode), the copy never enters again: the
+    # folder, and the link to it when the project's skills/ is one.
+    seen: frozenset[tuple[int, int]]
+
+
+def _enter_skills_root(held: ExitStack, source: Path) -> _SkillsRoot | SkippedSkillEntry | None:
+    """Open the folder at the project's ``source``, its skills/, for a turn's copy, held open in ``held``; None when it is missing.
+
+    A real folder must be the user's. A link must be the user's own, by its
+    own owner, and lead to a folder the user owns: the folder is then opened
+    by its real path without following a link at its name, and kept only
+    when it is the folder the link led to (os.path.samestat) and the link is
+    still the one checked. So a link or a path swapped in between is left
+    out as CHANGED, and the copy reads no other folder. Anything else comes
+    back as the entry that leaves every skill out, and why. No refusal here
+    warns on its own: the caller's one line names the reason. No mode
+    changes, in the folder or on the way to it.
+    """
+    project = held.enter_context(pinned_dir(source.parent))
+    try:
+        seen = dir_lstat(project, source.name)
+    except FileNotFoundError:
+        return None
+    if not _is_link(seen):
+        folder = _open_skills_folder(held, project, source)
+        if folder is None:
+            return SkippedSkillEntry(source, SkillCopySkip.CHANGED)
+        identity = os.fstat(folder.fd) if folder.fd is not None else os.stat(source)
+        if not os.path.samestat(seen, identity):
+            return SkippedSkillEntry(source, SkillCopySkip.CHANGED)
+        owner = _skill_entry_owner(folder, source, seen=identity)
+        if owner is not None:
+            return SkippedSkillEntry(source, owner)
+        return _SkillsRoot(folder, frozenset({(identity.st_dev, identity.st_ino)}))
+    owner = _skill_entry_owner(project, source, seen=seen)
+    if owner is not None:
+        return SkippedSkillEntry(source, owner)
+    try:
+        target_seen = dir_stat(project, source.name, follow_symlinks=True)
+    except FileNotFoundError:
+        return SkippedSkillEntry(source, SkillCopySkip.LINK_TO_NOTHING)
+    except PermissionError:
+        return SkippedSkillEntry(source, SkillCopySkip.LINK_TARGET_NOT_THE_USERS)
+    except OSError as exc:
+        if exc.errno not in (errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG):
+            raise
+        return SkippedSkillEntry(source, SkillCopySkip.LINK_TO_NOTHING)
+    if not stat.S_ISDIR(target_seen.st_mode):
+        return SkippedSkillEntry(source, SkillCopySkip.NOT_A_FOLDER)
+    target = Path(os.path.realpath(source))
+    try:
+        target_parent = held.enter_context(pinned_dir(target.parent))
+        folder = _open_skills_folder(held, target_parent, target)
+        if folder is None:
+            return SkippedSkillEntry(source, SkillCopySkip.CHANGED)
+        identity = os.fstat(folder.fd) if folder.fd is not None else os.stat(target)
+        if not os.path.samestat(identity, target_seen) or not os.path.samestat(dir_lstat(project, source.name), seen):
+            return SkippedSkillEntry(source, SkillCopySkip.CHANGED)
+    except (FileNotFoundError, NotADirectoryError):
+        # The link, or a folder on the way to its target, went or changed
+        # since the stat through it.
+        return SkippedSkillEntry(source, SkillCopySkip.CHANGED)
+    if _skill_entry_owner(folder, target, seen=identity) is not None:
+        return SkippedSkillEntry(source, SkillCopySkip.LINK_TARGET_NOT_THE_USERS)
+    return _SkillsRoot(folder, frozenset({(identity.st_dev, identity.st_ino), (seen.st_dev, seen.st_ino)}))
+
+
+def _open_skills_folder(held: ExitStack, parent: PinnedDir, path: Path) -> PinnedDir | None:
+    """Open the folder ``path.name`` in ``parent``, held open in ``held``, never following a link at that name.
+
+    On POSIX by a descriptor opened O_NOFOLLOW. On Windows, where a
+    PinnedDir holds only a path, by a hold that stops a rename and refuses a
+    link (_windows_directory), checking no owner of its own and warning of
+    nothing. None when the name no longer holds a folder, or holds a link,
+    as when one was swapped in since the caller's stat. Raises
+    FileNotFoundError when nothing is there, and PermissionError when this
+    account may not open the folder.
+    """
+    if os.name == "nt":
+        import pywintypes
+        import winerror
+
+        try:
+            hold = held.enter_context(_windows_directory(path, link_refusal=_folder_is_a_link(path)))
+        except PrivateFolderRefused:
+            return None
+        except NotADirectoryError:
+            return None
+        except pywintypes.error as exc:
+            if exc.winerror in (winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PATH_NOT_FOUND):
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path)) from exc
+            if exc.winerror == winerror.ERROR_ACCESS_DENIED:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path)) from exc
+            raise
+        return _HeldWindowsFolder(None, path, held=hold.handle)
+    try:
+        return held.enter_context(closing(open_pinned_child(parent, path.name)))
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            return None
+        raise
 
 
 def _copy_skill_entry(

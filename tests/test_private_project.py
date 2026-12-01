@@ -2642,6 +2642,219 @@ def test_a_turns_copy_of_a_linked_folder_with_many_files_stops_at_the_skills_ent
     assert copied == [f"{index:03}.txt" for index in range(entries)]
 
 
+def _folder_refusal_events(caplog) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if getattr(record, "event", None) == "folder_not_the_users"]
+
+
+def _a_skills_library(tmp_path: Path) -> Path:
+    """A folder of the user's outside the project that holds one skill, open to the group as a shared library is."""
+    library = tmp_path / "lib-skills"
+    skill = library / "linked-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: linked-skill\ndescription: linked\n---\nDo the linked thing.\n", encoding="utf-8"
+    )
+    library.chmod(0o755)
+    return library
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+async def test_a_desktop_turn_follows_a_projects_skills_link_to_the_users_own_folder(monkeypatch, tmp_path, caplog):
+    from tests._turns import built_turn
+
+    library = _a_skills_library(tmp_path)
+
+    caplog.set_level(logging.WARNING)
+    async with built_turn(
+        monkeypatch=monkeypatch,
+        tmp_path=tmp_path,
+        scope=None,
+        before_build=lambda project: (project / "skills").symlink_to(library, target_is_directory=True),
+    ) as turn:
+        project = Path(turn.project.path)
+        root = Path(turn.config.settings.skills_root)
+        copied = (root / "linked-skill" / "SKILL.md").read_text(encoding="utf-8")
+
+    assert root != project / "skills"
+    assert copied.endswith("Do the linked thing.\n")
+    assert (project / "skills").is_symlink()
+    assert _mode(library) == 0o755
+    assert _project_skill_warnings(caplog) == []
+    assert _folder_refusal_events(caplog) == []
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+async def test_a_desktop_turn_with_a_projects_skills_link_to_nothing_goes_on_and_says_so(monkeypatch, tmp_path, caplog):
+    from tests._turns import built_turn
+
+    caplog.set_level(logging.WARNING)
+    async with built_turn(
+        monkeypatch=monkeypatch,
+        tmp_path=tmp_path,
+        scope=None,
+        before_build=lambda project: (project / "skills").symlink_to(tmp_path / "moved-away", target_is_directory=True),
+    ) as turn:
+        project = Path(turn.project.path)
+        kept = list(Path(turn.config.settings.skills_root).iterdir())
+
+    assert kept == []
+    shown = private_project.shown_from_home(project / "skills")
+    assert _project_skill_warnings(caplog) == [("link_to_nothing", (shown, shown))]
+    said = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+    assert not [line for line in said if "administrator" in line]
+    assert _folder_refusal_events(caplog) == []
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_leaves_out_a_projects_skills_link_another_account_made(tmp_path, monkeypatch):
+    library = _a_skills_library(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "skills").symlink_to(library, target_is_directory=True)
+    report_entries_as_another_accounts(monkeypatch, "skills")
+
+    [outcome] = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert outcome.left_out == SkippedSkillEntry(project / "skills", SkillCopySkip.ANOTHER_ACCOUNT)
+    assert list((tmp_path / "snapshot").iterdir()) == []
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_leaves_out_a_projects_skills_link_to_another_accounts_folder(tmp_path, monkeypatch):
+    library = _a_skills_library(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "skills").symlink_to(library, target_is_directory=True)
+    theirs = os.stat(library)
+    real_fstat = os.fstat
+
+    def fstat(fd):
+        st = real_fstat(fd)
+        return with_uid(st, OTHER_UID) if os.path.samestat(st, theirs) else st
+
+    monkeypatch.setattr(os, "fstat", fstat)
+
+    [outcome] = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert outcome.left_out == SkippedSkillEntry(project / "skills", SkillCopySkip.LINK_TARGET_NOT_THE_USERS)
+    assert list((tmp_path / "snapshot").iterdir()) == []
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_leaves_out_a_projects_skills_link_to_a_folder_another_account_owns_for_real(tmp_path):
+    library = _a_skills_library(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "skills").symlink_to(library, target_is_directory=True)
+
+    with owned_by_another_account(library):
+        [outcome] = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert outcome.left_out == SkippedSkillEntry(project / "skills", SkillCopySkip.LINK_TARGET_NOT_THE_USERS)
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_leaves_out_a_projects_skills_link_to_a_file(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (tmp_path / "notes.md").write_text("not a folder", encoding="utf-8")
+    (project / "skills").symlink_to(tmp_path / "notes.md")
+
+    [outcome] = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert outcome.left_out == SkippedSkillEntry(project / "skills", SkillCopySkip.NOT_A_FOLDER)
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_reads_only_the_folder_its_skills_link_led_to(tmp_path, monkeypatch):
+    # A folder swapped in on the path between the stat through the link and
+    # the open by real path is never read, even one of the user's own.
+    library = _a_skills_library(tmp_path)
+    swapped_in = tmp_path / "swapped-in"
+    (swapped_in / "other-skill").mkdir(parents=True)
+    (swapped_in / "other-skill" / "SKILL.md").write_text("Do the other thing.\n", encoding="utf-8")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "skills").symlink_to(library, target_is_directory=True)
+    real_realpath = os.path.realpath
+
+    def realpath(path, *args, **kwargs):
+        if Path(path) == project / "skills":
+            return str(swapped_in)
+        return real_realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(private_project.os.path, "realpath", realpath)
+
+    [outcome] = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert outcome.left_out == SkippedSkillEntry(project / "skills", SkillCopySkip.CHANGED)
+    assert list((tmp_path / "snapshot").iterdir()) == []
+
+
+@windows_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_follows_a_projects_skills_junction_to_the_users_own_folder_on_windows(tmp_path):
+    import _winapi
+
+    library = _a_skills_library(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    _winapi.CreateJunction(str(library), str(project / "skills"))
+
+    [outcome] = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert outcome.left_out is None
+    assert (tmp_path / "snapshot" / "linked-skill" / "SKILL.md").read_text(encoding="utf-8").endswith(
+        "Do the linked thing.\n"
+    )
+
+
+@windows_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_leaves_out_a_projects_skills_junction_to_a_folder_another_account_owns_on_windows(tmp_path):
+    import _winapi
+
+    library = _a_skills_library(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    _winapi.CreateJunction(str(library), str(project / "skills"))
+    icacls(library, "/setowner", f"*{LOCAL_SERVICE_SID}")
+
+    [outcome] = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert outcome.left_out == SkippedSkillEntry(project / "skills", SkillCopySkip.LINK_TARGET_NOT_THE_USERS)
+    assert list((tmp_path / "snapshot").iterdir()) == []
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_of_a_skills_link_above_its_own_folder_never_enters_the_copy(tmp_path):
+    # skills/ links to a folder that holds the turn's scratch folder, as a
+    # link to the home folder does: the copy stops at its own folder.
+    top = tmp_path / "top"
+    _plant_skill(top / "library", "mine")
+    scratch = top / "scratch"
+    scratch.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "skills").symlink_to(top, target_is_directory=True)
+    destination = scratch / "project-skills"
+
+    outcomes = private_project.copy_project_skills(project / "skills", destination)
+
+    by_name = {outcome.skill.name: outcome for outcome in outcomes}
+    assert (destination / "library" / "skills" / "mine" / "SKILL.md").is_file()
+    assert by_name["scratch"].skipped == (SkippedSkillEntry(destination, SkillCopySkip.LOOP),)
+    assert not (destination / "scratch" / "project-skills").exists()
+
+
 @posix_only
 @pytest.mark.usefixtures("desktop")
 async def test_a_desktop_turn_preserves_a_kept_skills_permissions_beside_one_it_leaves_out(

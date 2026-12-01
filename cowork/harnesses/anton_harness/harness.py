@@ -38,6 +38,7 @@ from cowork.common.private_project import (
     SkillCopySkip,
     check_the_users_folder,
     copy_project_skills,
+    make_folder_following_no_link,
     pinned_project,
     private_project_folder,
     shown_from_home,
@@ -490,8 +491,8 @@ _SKILL_LEFT_OUT = {
         "Left %s out of the project's skills: %s leads back into a folder Cowork is already copying. Remove the link"
     ),
     SkillCopySkip.LINK_TARGET_NOT_THE_USERS: (
-        "Left %s out of the project's skills: %s links to a file or folder that isn't yours, or that your account "
-        "can't reach. Remove the link, or point it at one of yours"
+        "Left %s out of the project's skills: %s links to a file or folder that belongs to another account on "
+        "this computer, or that your account can't reach. Remove the link, or point it at one of yours"
     ),
     SkillCopySkip.ROOT_OWNED: (
         "Left %s out of the project's skills: root owns %s, as a run with sudo can leave it. "
@@ -499,6 +500,9 @@ _SKILL_LEFT_OUT = {
     ),
     SkillCopySkip.NOT_A_FILE_OR_FOLDER: (
         "Left %s out of the project's skills: %s is neither a file nor a folder"
+    ),
+    SkillCopySkip.NOT_A_FOLDER: (
+        "Left %s out of the project's skills: %s links to a file, not a folder. Point the link at a folder of yours"
     ),
     SkillCopySkip.OTHER_DEVICE: (
         "Left %s out of the project's skills: %s is a folder another disk is mounted on, which Cowork doesn't copy"
@@ -2050,7 +2054,13 @@ class AntonHarness:
         # Adopted desktop projects keep their sharing permissions.
         project_skills_dir = base / "skills"
         skills_checked = checks_project_skills(base)
-        _make_project_folder(base, project_skills_dir, sandboxed=sandboxed)
+        if skills_checked and not sandboxed:
+            # A link at skills/, even one to nothing, is left for the turn's
+            # copy, which follows the user's own link or says why not
+            # (copy_project_skills).
+            make_folder_following_no_link(project_skills_dir)
+        else:
+            _make_project_folder(base, project_skills_dir, sandboxed=sandboxed)
         anton_settings.skills_root = project_skills_dir
 
         # Host skills: read-only, they back
