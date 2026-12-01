@@ -1039,10 +1039,65 @@ class SkillCopySkip(StrEnum):
     NOT_A_FILE_OR_FOLDER = "not_a_file_or_folder"
     # A folder another disk is mounted on.
     OTHER_DEVICE = "other_device"
+    # A name the copy never copies (_left_out_by_name), or a virtual
+    # environment (_VIRTUAL_ENVIRONMENT_MARKER).
+    EXCLUDED = "excluded"
+    # A file over SKILL_COPY_FILE_MAX_BYTES, or an entry past a skill's or
+    # the turn's total (_CopyBudget).
+    OVER_SIZE_CAP = "over_size_cap"
 
 
-#: The reasons that drop the whole skill that holds the entry (SkillCopySkip).
-_DROPS_THE_SKILL = frozenset({SkillCopySkip.ANOTHER_ACCOUNT, SkillCopySkip.UNREADABLE, SkillCopySkip.CHANGED})
+#: The most a turn's copy of a project's skills copies: of one file, of one
+#: skill, and of all the project's skills in one turn (copy_project_skills).
+#: anton reads a skill's SKILL.md and stats.json, which count toward neither
+#: total, and the files at the top of the skill, so a skill's tools, data and
+#: history don't need to reach the copy whole.
+SKILL_COPY_FILE_MAX_BYTES = 512_000
+SKILL_COPY_SKILL_MAX_BYTES = 4_000_000
+SKILL_COPY_SKILL_MAX_ENTRIES = 500
+SKILL_COPY_TURN_MAX_BYTES = 32_000_000
+SKILL_COPY_TURN_MAX_ENTRIES = 2_000
+
+#: The files of a skill's own folder that anton reads by name, copied
+#: whatever the skill's and the turn's totals hold.
+_SKILL_FILES_ANTON_READS = frozenset({SKILL_FILE, "stats.json"})
+
+#: Names a turn's copy never copies, besides every hidden name such as .git,
+#: .venv or .DS_Store: caches and package folders anton doesn't read.
+_NAMES_LEFT_OUT_OF_THE_COPY = frozenset({"__pycache__", "node_modules"})
+
+#: The file that makes a folder a Python virtual environment, by any name.
+_VIRTUAL_ENVIRONMENT_MARKER = "pyvenv.cfg"
+
+
+def _left_out_by_name(name: str) -> bool:
+    """Whether a turn's copy of a project's skills leaves out an entry named ``name`` without looking at it."""
+    return name.startswith(".") or name in _NAMES_LEFT_OUT_OF_THE_COPY
+
+
+@dataclass
+class _CopyBudget:
+    """The bytes and the entries, files and folders, a copy may still make."""
+
+    bytes_left: int
+    entries_left: int
+
+    def fits(self, size: int) -> bool:
+        """Whether one more entry of ``size`` bytes fits."""
+        return size <= self.bytes_left and self.entries_left > 0
+
+    def spend(self, size: int) -> None:
+        """Count one more entry of ``size`` bytes."""
+        self.bytes_left -= size
+        self.entries_left -= 1
+
+    def close(self) -> None:
+        """Let nothing more in, once an entry didn't fit.
+
+        The copy reads each folder in name order, files first, so a cap
+        always cuts the same entries.
+        """
+        self.bytes_left = self.entries_left = 0
 
 
 class SkippedSkillEntry(NamedTuple):
@@ -1065,11 +1120,28 @@ class SkillCopyOutcome(NamedTuple):
 
 
 class _SkillCopy:
-    """The entries one skill's copy left out alone, and the one among them that leaves out the whole skill."""
+    """One skill's copy: its total and the turn's, the entries it left out alone, and the one among them that leaves out the whole skill."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, turn: _CopyBudget) -> None:
+        self.turn = turn
+        self.budget = _CopyBudget(bytes_left=SKILL_COPY_SKILL_MAX_BYTES, entries_left=SKILL_COPY_SKILL_MAX_ENTRIES)
         self.skipped: list[SkippedSkillEntry] = []
         self.left_out: SkippedSkillEntry | None = None
+
+    def take(self, size: int) -> bool:
+        """Whether one more entry of ``size`` bytes fits both the skill's total and the turn's, counting it when it does.
+
+        A total it doesn't fit takes nothing more (_CopyBudget.close).
+        """
+        fits = True
+        for budget in (self.budget, self.turn):
+            if not budget.fits(size):
+                budget.close()
+                fits = False
+        if fits:
+            self.budget.spend(size)
+            self.turn.spend(size)
+        return fits
 
     def skip(self, path: Path, reason: SkillCopySkip, *, depth: int, name: str) -> None:
         """Leave out the entry at ``path`` alone, whose name in the copy is ``name``, ``depth`` folders below the skill's own.
@@ -1093,10 +1165,15 @@ def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcom
     account owns, an entry the user can't read, or one that changed while it
     was read is left out whole. An entry that is only of no use, such as a
     link to nothing or a virtual environment's link to root's interpreter,
-    is left out alone (SkillCopySkip). Returns one outcome per entry at the
-    top of ``source``.
+    is left out alone (SkillCopySkip). So are hidden names such as .git,
+    caches, package folders and virtual environments, and whatever is past
+    the copy's limits (SKILL_COPY_FILE_MAX_BYTES and the totals beside it):
+    a turn copies each folder in name order, its files first, so the limits
+    always cut the same entries. Returns one outcome per entry at the top of
+    ``source``.
     """
     outcomes: list[SkillCopyOutcome] = []
+    turn = _CopyBudget(bytes_left=SKILL_COPY_TURN_MAX_BYTES, entries_left=SKILL_COPY_TURN_MAX_ENTRIES)
     with ExitStack() as held:
         scratch = held.enter_context(pinned_dir(destination.parent))
         # A turn only publishes a fresh snapshot. Refuse a stale destination
@@ -1117,7 +1194,7 @@ def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcom
             return [SkillCopyOutcome(source, SkippedSkillEntry(source, reason), ())]
         for name in names:
             local = destination / name
-            copy = _SkillCopy()
+            copy = _SkillCopy(turn=turn)
             left_out = _copy_skill_entry(root, name, local, copy=copy, ancestors=set(), depth=0) or copy.left_out
             if left_out is not None:
                 if local.is_dir() and not local.is_symlink():
@@ -1141,14 +1218,18 @@ def _copy_skill_entry(
 ) -> SkippedSkillEntry | None:
     """Copy the entry ``name`` in ``parent`` to ``destination``, ``depth`` folders below its skill's own folder.
 
-    Returns the entry that drops the whole skill (_DROPS_THE_SKILL), or None.
-    An entry left out alone is recorded in ``copy``. A link the user owns is
-    followed into a target the user owns, which is copied in its place;
-    ``link`` is then the link's path and ``expected`` what its stat found.
-    A target another account or root owns is left out with the link
-    (LINK_TARGET_NOT_THE_USERS), and so is a link to nothing.
+    Returns the entry that drops the whole skill (ANOTHER_ACCOUNT, UNREADABLE
+    or CHANGED), or None. An entry left out alone is recorded in ``copy``. A
+    link the user owns is followed into a target the user owns, which is
+    copied in its place; ``link`` is then the link's path and ``expected``
+    what its stat found. A target another account or root owns is left out
+    with the link (LINK_TARGET_NOT_THE_USERS), and so is a link to nothing.
+    A name the copy never copies is left out before anything reads it.
     """
     path = parent.path / name
+    if link is None and _left_out_by_name(destination.name):
+        copy.skip(path, SkillCopySkip.EXCLUDED, depth=depth, name=destination.name)
+        return None
     try:
         seen = dir_lstat(parent, name)
         if expected is not None and not _is_link(seen) and not os.path.samestat(seen, expected):
@@ -1204,6 +1285,10 @@ def _copy_skill_entry(
                     expected=target_seen,
                 )
         if stat.S_ISREG(seen.st_mode):
+            anton_reads_it = depth == 1 and destination.name in _SKILL_FILES_ANTON_READS
+            if seen.st_size > SKILL_COPY_FILE_MAX_BYTES or not (anton_reads_it or copy.take(seen.st_size)):
+                copy.skip(link or path, SkillCopySkip.OVER_SIZE_CAP, depth=depth, name=destination.name)
+                return None
             return _copy_skill_file(parent, name, destination, seen=seen)
         if not stat.S_ISDIR(seen.st_mode):
             copy.skip(link or path, SkillCopySkip.NOT_A_FILE_OR_FOLDER, depth=depth, name=destination.name)
@@ -1226,10 +1311,21 @@ def _copy_skill_entry(
             current = os.fstat(child.fd) if child.fd is not None else path.lstat()
             if not os.path.samestat(seen, current) or current.st_uid != seen.st_uid:
                 return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
+            try:
+                dir_lstat(child, _VIRTUAL_ENVIRONMENT_MARKER)
+            except FileNotFoundError:
+                pass
+            else:
+                copy.skip(link or path, SkillCopySkip.EXCLUDED, depth=depth, name=destination.name)
+                return None
+            if depth > 0 and not copy.take(0):
+                copy.skip(link or path, SkillCopySkip.OVER_SIZE_CAP, depth=depth, name=destination.name)
+                return None
             destination.mkdir(mode=0o700)
             below = ancestors | {identity}
             with dir_scandir(child) as entries:
-                names = [entry.name for entry in entries]
+                # Files first, each part in name order.
+                names = [entry for _folder, entry in sorted((e.is_dir(follow_symlinks=False), e.name) for e in entries)]
             for entry in names:
                 found = _copy_skill_entry(
                     child, entry, destination / entry, copy=copy, ancestors=below, depth=depth + 1
@@ -1267,13 +1363,19 @@ def _copy_skill_file(
     """Read the checked file through its descriptor, preserving only owner access in the copy.
 
     Returns CHANGED when the file opened isn't the one lstat found, or it
-    changed while it was read.
+    changed while it was read. At most the size lstat found is read, which
+    the caller has checked against the copy's limits.
     """
     path = parent.path / name
     fd = dir_open(parent, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-    with os.fdopen(fd, "rb") as source:
+    with os.fdopen(fd, "rb"):
         opened = os.fstat(fd)
-        if not seen.st_ino or not os.path.samestat(seen, opened) or opened.st_uid != seen.st_uid:
+        if (
+            not seen.st_ino
+            or not os.path.samestat(seen, opened)
+            or opened.st_uid != seen.st_uid
+            or opened.st_size != seen.st_size
+        ):
             return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
         if os.name == "nt" and _volume_keeps_acls(path):
             import msvcrt
@@ -1283,7 +1385,8 @@ def _copy_skill_file(
                 parent.path, held=parent.held, owner=owner, user_sid=_windows_user_sid(relative=name), relative=name
             )
         with destination.open("xb") as out:
-            shutil.copyfileobj(source, out)
+            for chunk in read_bounded(fd, seen.st_size):
+                out.write(chunk)
         finished = os.fstat(fd)
         if (finished.st_ctime_ns, finished.st_mtime_ns) != (opened.st_ctime_ns, opened.st_mtime_ns):
             return SkippedSkillEntry(path, SkillCopySkip.CHANGED)

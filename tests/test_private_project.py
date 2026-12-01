@@ -2495,9 +2495,151 @@ def test_a_turns_copy_leaves_out_an_entry_root_owns_alone(tmp_path, monkeypatch)
 def test_each_reason_a_turns_copy_leaves_a_skill_out_has_its_own_warning():
     from cowork.harnesses.anton_harness import harness
 
-    assert set(harness._SKILL_LEFT_OUT) == set(SkillCopySkip)
+    # A name the copy leaves out, such as .git at the top of skills/, is no
+    # skill, so it gets a debug line instead.
+    assert set(harness._SKILL_LEFT_OUT) == set(SkillCopySkip) - {SkillCopySkip.EXCLUDED}
     for template in harness._SKILL_LEFT_OUT.values():
         assert template.count("%s") == 2
+
+
+def _write_bytes(path: Path, size: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+
+
+def _copied(folder: Path) -> list[str]:
+    return sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*"))
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+async def test_a_desktop_turn_leaves_git_virtual_environments_caches_and_large_files_out_of_its_skills_copy(
+    monkeypatch, tmp_path, caplog
+):
+    from cowork.harnesses.anton_harness import harness
+    from tests._turns import built_turn
+
+    def a_skill_checked_out_with_its_tools(project: Path) -> None:
+        skill = _plant_skill(project, "report")
+        _write_bytes(skill / "references" / "style.md", 100)
+        _write_bytes(skill / ".git" / "objects" / "pack" / "p.pack", 2_000_000)
+        _write_bytes(skill / ".venv" / "lib" / "site.py", 100)
+        (skill / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        # A virtual environment by any name.
+        _write_bytes(skill / "env" / "lib" / "site.py", 100)
+        (skill / "env" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        _write_bytes(skill / "__pycache__" / "x.pyc", 100)
+        _write_bytes(skill / "node_modules" / "x" / "index.js", 100)
+        _write_bytes(skill / "data.bin", private_project.SKILL_COPY_FILE_MAX_BYTES + 1)
+        # A skills/ that is a checkout holds its own .git beside the skills.
+        _write_bytes(project / "skills" / ".git" / "objects" / "pack" / "q.pack", 2_000_000)
+        _write_bytes(project / "skills" / ".DS_Store", 10)
+
+    harness._warn_project_skill_copied_in_part.cache_clear()
+    caplog.set_level(logging.WARNING)
+    async with built_turn(
+        monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, before_build=a_skill_checked_out_with_its_tools
+    ) as turn:
+        project = Path(turn.project.path)
+        root = Path(turn.config.settings.skills_root)
+        copied = _copied(root)
+
+    assert copied == ["report", "report/SKILL.md", "report/references", "report/references/style.md"]
+    assert _project_skill_warnings(caplog) == []
+    [cut] = [
+        record
+        for record in _harness_records(caplog, level=logging.WARNING)
+        if getattr(record, "event", None) == "project_skill_copied_in_part"
+    ]
+    assert cut.args == (private_project.shown_from_home(project / "skills" / "report"),)
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_keeps_a_skills_skill_file_and_stats_past_its_total_and_cuts_the_same_files_each_turn(
+    tmp_path, caplog
+):
+    from cowork.harnesses.anton_harness import harness
+
+    skills = tmp_path / "skills"
+    skill = _plant_skill(tmp_path, "fonts")
+    (skill / "stats.json").write_text('{"total_recalls": 3}\n', encoding="utf-8")
+    # Ten files of 500,000 bytes that sort before SKILL.md, and a folder:
+    # the skill's 4,000,000-byte total holds the first eight.
+    size = 500_000
+    assert 8 * size <= private_project.SKILL_COPY_SKILL_MAX_BYTES < 9 * size
+    for index in range(10):
+        _write_bytes(skill / f"A-{index:02}.ttf", size)
+    _write_bytes(skill / "z-folder" / "z.txt", 10)
+
+    harness._warn_project_skill_copied_in_part.cache_clear()
+    caplog.set_level(logging.WARNING)
+    copies = []
+    for turn in ("first", "second"):
+        destination = tmp_path / turn
+        outcomes = private_project.copy_project_skills(skills, destination)
+        harness._report_project_skills(outcomes)
+        copies.append(_copied(destination / "fonts"))
+
+    kept = [f"A-{index:02}.ttf" for index in range(8)]
+    assert copies[0] == sorted([*kept, "SKILL.md", "stats.json"])
+    assert copies[1] == copies[0]
+    [outcome] = outcomes
+    assert outcome.left_out is None
+    assert outcome.skipped == (
+        SkippedSkillEntry(skill / "A-08.ttf", SkillCopySkip.OVER_SIZE_CAP),
+        SkippedSkillEntry(skill / "A-09.ttf", SkillCopySkip.OVER_SIZE_CAP),
+        SkippedSkillEntry(skill / "z-folder", SkillCopySkip.OVER_SIZE_CAP),
+    )
+    # Two turns, one warning.
+    cuts = [record for record in caplog.records if getattr(record, "event", None) == "project_skill_copied_in_part"]
+    assert [record.args for record in cuts] == [(private_project.shown_from_home(skill),)]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_skill_past_the_turns_total_keeps_its_skill_file(tmp_path, monkeypatch):
+    skills = tmp_path / "skills"
+    big = _plant_skill(tmp_path, "a-big")
+    # The first skill, in name order, takes all but 5 bytes of the turn's total.
+    _write_bytes(big / "data.bin", 995)
+    small = _plant_skill(tmp_path, "z-small")
+    _write_bytes(small / "notes.md", 10)
+    monkeypatch.setattr(private_project, "SKILL_COPY_TURN_MAX_BYTES", 1_000)
+
+    outcomes = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert [outcome.left_out for outcome in outcomes] == [None, None]
+    assert _copied(tmp_path / "snapshot") == [
+        "a-big",
+        "a-big/SKILL.md",
+        "a-big/data.bin",
+        "z-small",
+        "z-small/SKILL.md",
+    ]
+    assert outcomes[1].skipped == (SkippedSkillEntry(small / "notes.md", SkillCopySkip.OVER_SIZE_CAP),)
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_of_a_linked_folder_with_many_files_stops_at_the_skills_entries(tmp_path):
+    # The name rules can't see a link to a big folder of the user's: only the
+    # entry total stops it.
+    skills = tmp_path / "skills"
+    skill = _plant_skill(tmp_path, "lookup")
+    library = tmp_path / "elsewhere" / "library"
+    library.mkdir(parents=True)
+    for index in range(600):
+        (library / f"{index:03}.txt").write_text("x", encoding="utf-8")
+    (skill / "library").symlink_to(library, target_is_directory=True)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert outcome.left_out is None
+    copied = sorted(path.name for path in (tmp_path / "snapshot" / "lookup" / "library").iterdir())
+    # The folder itself is one of the skill's entries.
+    entries = private_project.SKILL_COPY_SKILL_MAX_ENTRIES - 1
+    assert copied == [f"{index:03}.txt" for index in range(entries)]
 
 
 @posix_only

@@ -3,7 +3,7 @@ from collections.abc import AsyncIterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import partial
+from functools import cache, partial
 import inspect
 import os
 from pathlib import Path
@@ -28,6 +28,11 @@ from cowork.common.history_scrub import scrub_credentials, scrubbed_openai_dump
 from cowork.common.logger import get_logger, log_context
 from cowork.common.paths import cowork_home, makedirs_below_nofollow, pod_local_only
 from cowork.common.private_project import (
+    SKILL_COPY_FILE_MAX_BYTES,
+    SKILL_COPY_SKILL_MAX_BYTES,
+    SKILL_COPY_SKILL_MAX_ENTRIES,
+    SKILL_COPY_TURN_MAX_BYTES,
+    SKILL_COPY_TURN_MAX_ENTRIES,
     PrivateFolderRefused,
     SkillCopyOutcome,
     SkillCopySkip,
@@ -498,18 +503,49 @@ _SKILL_LEFT_OUT = {
     SkillCopySkip.OTHER_DEVICE: (
         "Left %s out of the project's skills: %s is a folder another disk is mounted on, which Cowork doesn't copy"
     ),
+    SkillCopySkip.OVER_SIZE_CAP: (
+        f"Left %s out of the project's skills: %s is larger than the {SKILL_COPY_FILE_MAX_BYTES:,} bytes "
+        "a turn copies of one file"
+    ),
 }
+
+#: The warning for a skill a turn has without some of its files, past the
+#: copy's limits. anton reads a skill's SKILL.md, stats.json and the files at
+#: its top, so the skill still works, and the line is logged once per run.
+_SKILL_COPIED_IN_PART = (
+    "Copied %s without some of its files: a turn copies at most "
+    f"{SKILL_COPY_FILE_MAX_BYTES:,} bytes of one file, {SKILL_COPY_SKILL_MAX_BYTES:,} bytes and "
+    f"{SKILL_COPY_SKILL_MAX_ENTRIES:,} files and folders of one skill, and {SKILL_COPY_TURN_MAX_BYTES:,} bytes "
+    f"and {SKILL_COPY_TURN_MAX_ENTRIES:,} files and folders of all the project's skills, in name order. "
+    "The skill's SKILL.md and stats.json count toward neither total"
+)
+
+
+@cache
+def _warn_project_skill_copied_in_part(shown: str) -> None:
+    """Warn once per run that the turn copied the skill named ``shown`` from ``~`` without the files past the copy's limits."""
+    logger.warning(
+        _SKILL_COPIED_IN_PART, shown, extra={"event": "project_skill_copied_in_part", "reason": "over_size_cap"}
+    )
 
 
 def _report_project_skills(outcomes: list[SkillCopyOutcome]) -> None:
     """Log what the turn's copy of the project's skills left out.
 
-    A skill left out whole gets a warning that says why (_SKILL_LEFT_OUT). A
-    skill the turn has without some of its entries, such as a link to
-    nothing, gets one debug line.
+    A skill left out whole gets a warning that says why (_SKILL_LEFT_OUT),
+    except an entry the copy leaves out by its name, such as .git, which is
+    no skill. A skill the turn has without the files past the copy's limits
+    gets one warning per run (_warn_project_skill_copied_in_part), and one
+    without some other entries, such as a link to nothing, one debug line.
     """
     for outcome in outcomes:
-        if outcome.left_out is not None:
+        if outcome.left_out is not None and outcome.left_out.reason is SkillCopySkip.EXCLUDED:
+            logger.debug(
+                "Left %s out of the project's skills by its name",
+                shown_from_home(outcome.skill),
+                extra={"event": "project_skill_entries_left_out", "reason": SkillCopySkip.EXCLUDED.value},
+            )
+        elif outcome.left_out is not None:
             logger.warning(
                 _SKILL_LEFT_OUT[outcome.left_out.reason],
                 shown_from_home(outcome.skill),
@@ -517,6 +553,8 @@ def _report_project_skills(outcomes: list[SkillCopyOutcome]) -> None:
                 extra={"event": "project_skill_left_out", "reason": outcome.left_out.reason.value},
             )
         elif outcome.skipped:
+            if any(skipped.reason is SkillCopySkip.OVER_SIZE_CAP for skipped in outcome.skipped):
+                _warn_project_skill_copied_in_part(shown_from_home(outcome.skill))
             first = outcome.skipped[0]
             logger.debug(
                 "Copied %s without %s of its entries, among them %s (%s)",
