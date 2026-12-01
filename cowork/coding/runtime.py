@@ -88,7 +88,7 @@ class RuntimeManager:
             and getattr(runtime, "reviewer_unavailable", False)
             and not self.terminal_is_running(session_id)
         ):
-            self.close_locked(session_id)
+            self.close_locked(session_id, preserve_terminal_history=True)
 
     def open_locked(self, session: CodingSession, credentials: EngineCredentials) -> EngineSession:
         """Open or reuse a runtime while the caller owns ``session_lock``."""
@@ -152,14 +152,14 @@ class RuntimeManager:
         with self.session_lock(session_id):
             self.close_locked(session_id)
 
-    def close_locked(self, session_id: str) -> None:
+    def close_locked(self, session_id: str, *, preserve_terminal_history: bool = False) -> None:
         """Close a runtime while the caller owns ``session_lock``."""
         with self._lock:
             runtime = self._runtimes.pop(session_id, None)
             terminals = [
                 self._terminals.pop(key)
                 for key in list(self._terminals)
-                if key[0] == session_id
+                if key[0] == session_id and not preserve_terminal_history
             ]
         try:
             if runtime is not None:

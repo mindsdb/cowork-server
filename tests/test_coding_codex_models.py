@@ -361,6 +361,7 @@ def test_session_tells_the_person_once_that_approvals_come_to_them(monkeypatch, 
     second = [event for event in session.events("turn-2") if event.title == "Approvals will come to you"]
 
     assert [event.turn_id for event in first] == ["turn-1"]
+    assert first[0].data["reason"] == "reviewer_unavailable"
     assert second == []
     session.close()
 

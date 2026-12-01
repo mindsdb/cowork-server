@@ -7,6 +7,7 @@ import pytest
 
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.runtime import RuntimeManager
+from cowork.coding.terminal import TerminalBuffer
 
 
 class _Runtime:
@@ -55,3 +56,18 @@ def test_a_turn_reopens_a_runtime_whose_reviewer_was_unavailable(
 
     assert runtime.closed is reopened
     assert opened == ("reopened" if reopened else runtime)
+
+
+def test_reviewer_recovery_preserves_finished_terminal_output(tmp_path, monkeypatch):
+    manager = _manager(tmp_path, monkeypatch, _Runtime(reviewer_unavailable=True))
+    terminal = TerminalBuffer("process")
+    terminal.append("b3V0", "stdout", False)
+    terminal.finish(0, None)
+    manager._terminals["session", "tab"] = terminal
+    before = manager.terminal_page("session", "tab")
+
+    assert manager.open(SimpleNamespace(id="session"), object(), retry_reviewer=True) == "reopened"
+    assert manager.terminal_page("session", "tab") == before
+
+    manager.close_session("session")
+    assert manager.terminal_page("session", "tab").items == []

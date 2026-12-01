@@ -56,7 +56,7 @@ _EXPECTED_ACTIVE_TURN = re.compile(r"expected active turn id `([^`]+)`")
 _TERMINAL_NOT_READY = "no active command/exec for process id"
 _REVIEWER_UNAVAILABLE = (
     "Approve for me couldn't reach its reviewer, so commands that leave the sandbox ask you this turn. "
-    "It tries again on your next message."
+    "It tries again on a later message when no task terminal is running."
 )
 _TERMINAL_WRITE_READY_TIMEOUT_SECONDS = 5.0
 _TERMINAL_WRITE_RETRY_SECONDS = 0.02
@@ -433,7 +433,7 @@ class CodexEngineSession:
             text=_REVIEWER_UNAVAILABLE,
             phase="completed",
             turn_id=turn_id,
-            data={"reviewer": "user", "requestedReviewer": "auto_review"},
+            data={"reason": "reviewer_unavailable", "reviewer": "user", "requestedReviewer": "auto_review"},
         )
 
     def events(self, turn_id: str) -> Iterator[CodingEvent]:
