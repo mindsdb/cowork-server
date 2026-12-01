@@ -129,16 +129,19 @@ def report_folders_as_another_accounts(monkeypatch) -> None:
     monkeypatch.setattr(os, "fstat", fstat)
 
 
-def report_entries_as_another_accounts(monkeypatch, *names: str, follow: bool = False) -> None:
+def report_entries_as_another_accounts(
+    monkeypatch, *names: str, follow: bool = False, uid: int = OTHER_UID
+) -> None:
     """Make the entries ``names`` report another account as their owner when
     stat'd by name relative to a folder (dir_lstat, or dir_stat with
-    ``follow``), as entries another account planted do."""
+    ``follow``), as entries another account planted do. With ``uid`` 0 they
+    report root, as entries a run with sudo left do."""
     real_stat = os.stat
 
     def stat_entry(path, *, dir_fd=None, follow_symlinks=True):
         st = real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
         if dir_fd is not None and os.fspath(path) in names and follow_symlinks == follow:
-            return with_uid(st, OTHER_UID)
+            return with_uid(st, uid)
         return st
 
     def lstat_entry(path, *, dir_fd=None):

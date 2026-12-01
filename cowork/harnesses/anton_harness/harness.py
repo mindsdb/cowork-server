@@ -28,8 +28,9 @@ from cowork.common.history_scrub import scrub_credentials, scrubbed_openai_dump
 from cowork.common.logger import get_logger, log_context
 from cowork.common.paths import cowork_home, makedirs_below_nofollow, pod_local_only
 from cowork.common.private_project import (
-    EntryNotTheUsers,
     PrivateFolderRefused,
+    SkillCopyOutcome,
+    SkillCopySkip,
     check_the_users_folder,
     copy_project_skills,
     pinned_project,
@@ -462,14 +463,69 @@ def _make_project_folder(base: Path, folder: Path, *, sandboxed: bool) -> None:
         folder.mkdir(parents=True, exist_ok=True)
 
 
-def _warn_project_skill_left_out(entry: Path, found: EntryNotTheUsers) -> None:
-    """Warn that the turn leaves the project's skills entry at ``entry`` out of its skills, since ``found``, at or below it, isn't the user's."""
-    logger.warning(
-        "Left %s out of the project's skills: %s isn't yours. Remove it, or ask an administrator to",
-        shown_from_home(entry),
-        shown_from_home(found.path),
-        extra={"event": "project_skill_left_out", "reason": found.refusal().reason},
-    )
+#: The warning for a project skill a turn leaves out (copy_project_skills),
+#: by the reason. Each names the skill, then the entry at or below it that
+#: left it out, both as arguments, so the log's fixed message holds no path.
+_SKILL_LEFT_OUT = {
+    SkillCopySkip.ANOTHER_ACCOUNT: (
+        "Left %s out of the project's skills: %s belongs to another account on this computer. "
+        "Remove it, or ask an administrator to"
+    ),
+    SkillCopySkip.UNREADABLE: (
+        "Left %s out of the project's skills: Cowork can't read %s to check it. "
+        "Give your account read access to it, or remove it"
+    ),
+    SkillCopySkip.CHANGED: (
+        "Left %s out of the project's skills: %s changed while Cowork copied it. The next turn copies it again"
+    ),
+    SkillCopySkip.LINK_TO_NOTHING: (
+        "Left %s out of the project's skills: %s is a link to nothing. Remove the link, or point it at a file of yours"
+    ),
+    SkillCopySkip.LOOP: (
+        "Left %s out of the project's skills: %s leads back into a folder Cowork is already copying. Remove the link"
+    ),
+    SkillCopySkip.LINK_TARGET_NOT_THE_USERS: (
+        "Left %s out of the project's skills: %s links to a file or folder that isn't yours, or that your account "
+        "can't reach. Remove the link, or point it at one of yours"
+    ),
+    SkillCopySkip.ROOT_OWNED: (
+        "Left %s out of the project's skills: root owns %s, as a run with sudo can leave it. "
+        'Make it yours with sudo chown -R "$USER" on it'
+    ),
+    SkillCopySkip.NOT_A_FILE_OR_FOLDER: (
+        "Left %s out of the project's skills: %s is neither a file nor a folder"
+    ),
+    SkillCopySkip.OTHER_DEVICE: (
+        "Left %s out of the project's skills: %s is a folder another disk is mounted on, which Cowork doesn't copy"
+    ),
+}
+
+
+def _report_project_skills(outcomes: list[SkillCopyOutcome]) -> None:
+    """Log what the turn's copy of the project's skills left out.
+
+    A skill left out whole gets a warning that says why (_SKILL_LEFT_OUT). A
+    skill the turn has without some of its entries, such as a link to
+    nothing, gets one debug line.
+    """
+    for outcome in outcomes:
+        if outcome.left_out is not None:
+            logger.warning(
+                _SKILL_LEFT_OUT[outcome.left_out.reason],
+                shown_from_home(outcome.skill),
+                shown_from_home(outcome.left_out.path),
+                extra={"event": "project_skill_left_out", "reason": outcome.left_out.reason.value},
+            )
+        elif outcome.skipped:
+            first = outcome.skipped[0]
+            logger.debug(
+                "Copied %s without %s of its entries, among them %s (%s)",
+                shown_from_home(outcome.skill),
+                len(outcome.skipped),
+                shown_from_home(first.path),
+                first.reason.value,
+                extra={"event": "project_skill_entries_left_out", "reason": first.reason.value},
+            )
 
 
 def _inside_project(base: Path, *, folder: Path) -> Path:
@@ -2443,11 +2499,10 @@ class AntonHarness:
                 if turn_scratch_dir is None:
                     turn_scratch_dir = _new_turn_scratch_dir()
                 kept_skills_dir = turn_scratch_dir / "project-skills"
-                omitted = await run_efs(
+                copied = await run_efs(
                     partial(copy_project_skills, project_skills_dir, kept_skills_dir), scope=_units_scope()
                 )
-                for entry, found in omitted:
-                    _warn_project_skill_left_out(entry, found)
+                _report_project_skills(copied)
                 read_only_dirs.append(kept_skills_dir)
                 anton_settings.skills_root = kept_skills_dir
             # The skills an artifact build follows without a recall (anton's

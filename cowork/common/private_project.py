@@ -66,9 +66,11 @@ from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO, NamedTuple, TextIO
 
+from anton.core.tools.skill_format import SKILL_FILE
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_serializer
 
 from cowork.common.paths import (
@@ -1008,9 +1010,93 @@ class _HomeWalk:
         return child, path, names
 
 
-def copy_project_skills(source: Path, destination: Path) -> list[tuple[Path, EntryNotTheUsers]]:
-    """Materialize each accepted skill in a fresh private turn directory."""
-    omitted = []
+class SkillCopySkip(StrEnum):
+    """Why a turn's copy of a project's skills (copy_project_skills) leaves an entry out; a log line's ``reason``.
+
+    ANOTHER_ACCOUNT, UNREADABLE and CHANGED drop the whole skill that holds
+    the entry: they are what an entry another account planted, or swapped in
+    while the copy read it, looks like. Every other reason leaves out the
+    entry alone, and the skill only when the entry is the skill's own folder
+    or its SKILL.md, without which anton can't load it.
+    """
+
+    ANOTHER_ACCOUNT = "another_account"
+    UNREADABLE = "unreadable"
+    CHANGED = "changed"
+    # A link to nothing, in a loop of links, or past the longest name the
+    # system takes.
+    LINK_TO_NOTHING = "link_to_nothing"
+    # A link or folder that leads back into a folder the copy already holds.
+    LOOP = "loop"
+    # A link of the user's to a file or folder another account or root owns,
+    # such as a virtual environment's interpreter link to /usr/bin/python3,
+    # or to one this account can't reach. It is neither followed nor copied.
+    LINK_TARGET_NOT_THE_USERS = "link_target_not_the_users"
+    # An entry root owns, as a run with sudo can leave one. Root can already
+    # read the folder, so it isn't another account's planted entry.
+    ROOT_OWNED = "root_owned"
+    # A FIFO, a socket or a device.
+    NOT_A_FILE_OR_FOLDER = "not_a_file_or_folder"
+    # A folder another disk is mounted on.
+    OTHER_DEVICE = "other_device"
+
+
+#: The reasons that drop the whole skill that holds the entry (SkillCopySkip).
+_DROPS_THE_SKILL = frozenset({SkillCopySkip.ANOTHER_ACCOUNT, SkillCopySkip.UNREADABLE, SkillCopySkip.CHANGED})
+
+
+class SkippedSkillEntry(NamedTuple):
+    """An entry a turn's copy of a project's skills left out, and why."""
+
+    path: Path
+    reason: SkillCopySkip
+
+
+class SkillCopyOutcome(NamedTuple):
+    """What a turn's copy made of one entry at the top of a project's skills/ (copy_project_skills)."""
+
+    # The entry at the top of skills/, by its path in the project.
+    skill: Path
+    # Why the turn has no copy of the skill, naming the entry at or below it
+    # that left it out; None when the turn has one.
+    left_out: SkippedSkillEntry | None
+    # The entries left out, each alone, of a skill the turn has.
+    skipped: tuple[SkippedSkillEntry, ...]
+
+
+class _SkillCopy:
+    """The entries one skill's copy left out alone, and the one among them that leaves out the whole skill."""
+
+    def __init__(self) -> None:
+        self.skipped: list[SkippedSkillEntry] = []
+        self.left_out: SkippedSkillEntry | None = None
+
+    def skip(self, path: Path, reason: SkillCopySkip, *, depth: int, name: str) -> None:
+        """Leave out the entry at ``path`` alone, whose name in the copy is ``name``, ``depth`` folders below the skill's own.
+
+        When the entry is the skill's own folder (depth 0) or its SKILL.md,
+        the whole skill is left out with it.
+        """
+        skipped = SkippedSkillEntry(path, reason)
+        self.skipped.append(skipped)
+        if self.left_out is None and (depth == 0 or (depth == 1 and name == SKILL_FILE)):
+            self.left_out = skipped
+
+
+def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcome]:
+    """Copy the user's own skills in the project's ``source`` folder into ``destination``, a fresh private folder.
+
+    For a desktop project outside the Cowork home (checks_project_skills): the
+    project keeps its permissions, and anton reads this turn's copy. Each
+    entry is read by a descriptor and copied only when it is the user's own,
+    with owner-only modes in the copy. A skill that holds an entry another
+    account owns, an entry the user can't read, or one that changed while it
+    was read is left out whole. An entry that is only of no use, such as a
+    link to nothing or a virtual environment's link to root's interpreter,
+    is left out alone (SkillCopySkip). Returns one outcome per entry at the
+    top of ``source``.
+    """
+    outcomes: list[SkillCopyOutcome] = []
     with ExitStack() as held:
         scratch = held.enter_context(pinned_dir(destination.parent))
         # A turn only publishes a fresh snapshot. Refuse a stale destination
@@ -1027,17 +1113,19 @@ def copy_project_skills(source: Path, destination: Path) -> list[tuple[Path, Ent
         except FileNotFoundError:
             return []
         except PermissionError as exc:
-            return [(source, EntryNotTheUsers(source, unreadable=getattr(exc, "reason", "") != "another_account"))]
+            reason = SkillCopySkip.ANOTHER_ACCOUNT if getattr(exc, "reason", "") == "another_account" else SkillCopySkip.UNREADABLE
+            return [SkillCopyOutcome(source, SkippedSkillEntry(source, reason), ())]
         for name in names:
             local = destination / name
-            found = _copy_skill_entry(root, name, local, ancestors=set())
-            if found:
-                omitted.append((source / name, found))
-                if local.is_dir():
+            copy = _SkillCopy()
+            left_out = _copy_skill_entry(root, name, local, copy=copy, ancestors=set(), depth=0) or copy.left_out
+            if left_out is not None:
+                if local.is_dir() and not local.is_symlink():
                     shutil.rmtree(local)
                 else:
                     local.unlink(missing_ok=True)
-    return omitted
+            outcomes.append(SkillCopyOutcome(source / name, left_out, () if left_out else tuple(copy.skipped)))
+    return outcomes
 
 
 def _copy_skill_entry(
@@ -1045,44 +1133,91 @@ def _copy_skill_entry(
     name: str,
     destination: Path,
     *,
+    copy: _SkillCopy,
     ancestors: set[tuple[int, int]],
+    depth: int,
+    link: Path | None = None,
     expected: os.stat_result | None = None,
-) -> EntryNotTheUsers | None:
-    """Copy an owned regular file or directory. Materialize owned links and refuse cycles."""
+) -> SkippedSkillEntry | None:
+    """Copy the entry ``name`` in ``parent`` to ``destination``, ``depth`` folders below its skill's own folder.
+
+    Returns the entry that drops the whole skill (_DROPS_THE_SKILL), or None.
+    An entry left out alone is recorded in ``copy``. A link the user owns is
+    followed into a target the user owns, which is copied in its place;
+    ``link`` is then the link's path and ``expected`` what its stat found.
+    A target another account or root owns is left out with the link
+    (LINK_TARGET_NOT_THE_USERS), and so is a link to nothing.
+    """
     path = parent.path / name
     try:
         seen = dir_lstat(parent, name)
         if expected is not None and not _is_link(seen) and not os.path.samestat(seen, expected):
-            return EntryNotTheUsers(path, unreadable=True)
-        if not _home_entry_is_the_users(path, seen=seen) and (os.name == "nt" or not _records_no_owner(parent)):
-            return EntryNotTheUsers(path, unreadable=False)
+            return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
+        owner = _skill_entry_owner(parent, path, seen=seen)
+        if owner is not None:
+            if link is not None:
+                copy.skip(link, SkillCopySkip.LINK_TARGET_NOT_THE_USERS, depth=depth, name=destination.name)
+                return None
+            if owner is SkillCopySkip.ROOT_OWNED:
+                copy.skip(path, owner, depth=depth, name=destination.name)
+                return None
+            return SkippedSkillEntry(path, owner)
         if _is_link(seen):
             link_id = (seen.st_dev, seen.st_ino)
-            if not seen.st_ino or link_id in ancestors:
-                return EntryNotTheUsers(path, unreadable=True)
-            target_seen = dir_stat(parent, name, follow_symlinks=True)
+            if not seen.st_ino:
+                return SkippedSkillEntry(path, SkillCopySkip.UNREADABLE)
+            if link_id in ancestors:
+                copy.skip(path, SkillCopySkip.LOOP, depth=depth, name=destination.name)
+                return None
+            try:
+                target_seen = dir_stat(parent, name, follow_symlinks=True)
+            except FileNotFoundError:
+                copy.skip(path, SkillCopySkip.LINK_TO_NOTHING, depth=depth, name=destination.name)
+                return None
+            except PermissionError:
+                copy.skip(path, SkillCopySkip.LINK_TARGET_NOT_THE_USERS, depth=depth, name=destination.name)
+                return None
+            except OSError as exc:
+                if exc.errno not in (errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG):
+                    raise
+                copy.skip(path, SkillCopySkip.LINK_TO_NOTHING, depth=depth, name=destination.name)
+                return None
             if expected is not None and not os.path.samestat(target_seen, expected):
-                return EntryNotTheUsers(path, unreadable=True)
+                return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
             target_name = os.readlink(name, dir_fd=parent.fd) if parent.fd is not None else os.readlink(path)
             if not os.path.samestat(seen, dir_lstat(parent, name)):
-                return EntryNotTheUsers(path, unreadable=True)
+                return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
             target = parent.path / target_name
             target_folder = the_users_folder(target.parent) if os.name == "nt" else pinned_dir(target.parent)
             with target_folder as target_parent:
                 resolved = dir_stat(target_parent, target.name, follow_symlinks=True)
                 if not target_seen.st_ino or not os.path.samestat(target_seen, resolved):
-                    return EntryNotTheUsers(path, unreadable=True)
+                    return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
                 return _copy_skill_entry(
-                    target_parent, target.name, destination, ancestors=ancestors | {link_id}, expected=target_seen
+                    target_parent,
+                    target.name,
+                    destination,
+                    copy=copy,
+                    ancestors=ancestors | {link_id},
+                    depth=depth,
+                    link=link or path,
+                    expected=target_seen,
                 )
         if stat.S_ISREG(seen.st_mode):
             return _copy_skill_file(parent, name, destination, seen=seen)
+        if not stat.S_ISDIR(seen.st_mode):
+            copy.skip(link or path, SkillCopySkip.NOT_A_FILE_OR_FOLDER, depth=depth, name=destination.name)
+            return None
         identity = (seen.st_dev, seen.st_ino)
-        if not stat.S_ISDIR(seen.st_mode) or not seen.st_ino or identity in ancestors:
-            return EntryNotTheUsers(path, unreadable=True)
+        if not seen.st_ino:
+            return SkippedSkillEntry(path, SkillCopySkip.UNREADABLE)
+        if identity in ancestors:
+            copy.skip(link or path, SkillCopySkip.LOOP, depth=depth, name=destination.name)
+            return None
         parent_device = os.fstat(parent.fd).st_dev if parent.fd is not None else parent.path.stat().st_dev
         if seen.st_dev != parent_device:
-            return EntryNotTheUsers(path, unreadable=True)
+            copy.skip(link or path, SkillCopySkip.OTHER_DEVICE, depth=depth, name=destination.name)
+            return None
         with ExitStack() as held:
             if os.name == "nt":
                 child = held.enter_context(the_users_folder(path))
@@ -1090,29 +1225,56 @@ def _copy_skill_entry(
                 child = held.enter_context(closing(open_pinned_child(parent, name)))
             current = os.fstat(child.fd) if child.fd is not None else path.lstat()
             if not os.path.samestat(seen, current) or current.st_uid != seen.st_uid:
-                return EntryNotTheUsers(path, unreadable=True)
+                return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
             destination.mkdir(mode=0o700)
             below = ancestors | {identity}
             with dir_scandir(child) as entries:
-                for entry in entries:
-                    found = _copy_skill_entry(child, entry.name, destination / entry.name, ancestors=below)
-                    if found:
-                        return found
+                names = [entry.name for entry in entries]
+            for entry in names:
+                found = _copy_skill_entry(
+                    child, entry, destination / entry, copy=copy, ancestors=below, depth=depth + 1
+                )
+                if found:
+                    return found
         return None
+    except PrivateFolderRefused as refused:
+        if refused.reason == "another_account":
+            return SkippedSkillEntry(path, SkillCopySkip.ANOTHER_ACCOUNT)
+        return SkippedSkillEntry(path, SkillCopySkip.UNREADABLE)
     except OSError:
-        return EntryNotTheUsers(path, unreadable=True)
+        return SkippedSkillEntry(path, SkillCopySkip.UNREADABLE)
+
+
+def _skill_entry_owner(parent: PinnedDir, path: Path, *, seen: os.stat_result) -> SkillCopySkip | None:
+    """None when the entry at ``path`` in ``parent``, which lstat found as ``seen``, is the user's by its own owner; else why not.
+
+    ROOT_OWNED for an entry root owns on POSIX, and ANOTHER_ACCOUNT for any
+    other owner. Where the filesystem records no owner (_records_no_owner),
+    every entry is the user's.
+    """
+    if _home_entry_is_the_users(path, seen=seen):
+        return None
+    if os.name == "nt":
+        return SkillCopySkip.ANOTHER_ACCOUNT
+    if _records_no_owner(parent):
+        return None
+    return SkillCopySkip.ROOT_OWNED if seen.st_uid == 0 else SkillCopySkip.ANOTHER_ACCOUNT
 
 
 def _copy_skill_file(
     parent: PinnedDir, name: str, destination: Path, *, seen: os.stat_result
-) -> EntryNotTheUsers | None:
-    """Read the checked file through its descriptor, preserving only owner access in the copy."""
+) -> SkippedSkillEntry | None:
+    """Read the checked file through its descriptor, preserving only owner access in the copy.
+
+    Returns CHANGED when the file opened isn't the one lstat found, or it
+    changed while it was read.
+    """
     path = parent.path / name
     fd = dir_open(parent, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     with os.fdopen(fd, "rb") as source:
         opened = os.fstat(fd)
         if not seen.st_ino or not os.path.samestat(seen, opened) or opened.st_uid != seen.st_uid:
-            return EntryNotTheUsers(path, unreadable=True)
+            return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
         if os.name == "nt" and _volume_keeps_acls(path):
             import msvcrt
 
@@ -1124,7 +1286,7 @@ def _copy_skill_file(
             shutil.copyfileobj(source, out)
         finished = os.fstat(fd)
         if (finished.st_ctime_ns, finished.st_mtime_ns) != (opened.st_ctime_ns, opened.st_mtime_ns):
-            return EntryNotTheUsers(path, unreadable=True)
+            return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
         if os.name != "nt":
             destination.chmod(0o600 | (opened.st_mode & stat.S_IXUSR))
     return None

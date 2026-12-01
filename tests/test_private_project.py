@@ -40,6 +40,8 @@ import pytest
 from cowork.common import private_project
 from cowork.common.private_project import (
     PrivateFolderRefused,
+    SkillCopySkip,
+    SkippedSkillEntry,
     owner_sid_is_accepted,
     pinned_project,
     private_project_folder,
@@ -2374,11 +2376,128 @@ def test_a_turn_omits_an_entire_skill_if_a_nested_file_cannot_be_validated(tmp_p
     (skills / "canonical").symlink_to(skill, target_is_directory=True)
     report_entries_as_another_accounts(monkeypatch, "reference")
     destination = tmp_path / "snapshot"
-    omitted = private_project.copy_project_skills(skills, destination)
-    assert {entry.name for entry, _ in omitted} == {"example", "canonical"}
-    assert all(found.path == skill / "reference" for _, found in omitted)
+    outcomes = private_project.copy_project_skills(skills, destination)
+    planted = SkippedSkillEntry(skill / "reference", SkillCopySkip.ANOTHER_ACCOUNT)
+    assert {(outcome.skill.name, outcome.left_out) for outcome in outcomes} == {
+        ("example", planted),
+        ("canonical", planted),
+    }
     assert list(destination.iterdir()) == []
     assert (skill / "SKILL.md").read_text() == "owned notes"
+
+
+#: A file root owns that a virtual environment's interpreter link can lead
+#: to: the system Python where the runner has one, else the shell.
+_ROOTS_INTERPRETER = next(
+    (path for path in (Path("/usr/bin/python3"), Path("/bin/sh")) if os.name != "nt" and path.exists()),
+    Path("/bin/sh"),
+)
+
+
+def _harness_records(caplog, *, level: int) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.name == "cowork.harnesses.anton_harness.harness" and record.levelno == level
+    ]
+
+
+@posix_only
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0 or _ROOTS_INTERPRETER.stat().st_uid != 0,
+    reason="needs a file root owns, read by an account other than root",
+)
+@pytest.mark.usefixtures("desktop")
+async def test_a_desktop_turn_copies_a_skill_without_its_link_to_roots_interpreter_a_link_to_nothing_or_a_fifo(
+    monkeypatch, tmp_path, caplog
+):
+    from tests._turns import built_turn
+
+    def a_skill_with_a_tool_environment(project: Path) -> None:
+        skill = _plant_skill(project, "analysis")
+        (skill / "notes.md").write_text("Read me.\n", encoding="utf-8")
+        # Not hidden and not named like a virtual environment, so only the
+        # link rule leaves it out.
+        (skill / "tools").mkdir()
+        (skill / "tools" / "python").symlink_to(_ROOTS_INTERPRETER)
+        (skill / "latest").symlink_to(skill / "build" / "out-missing")
+        os.mkfifo(skill / "pipe")
+
+    caplog.set_level(logging.DEBUG)
+    async with built_turn(
+        monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, before_build=a_skill_with_a_tool_environment
+    ) as turn:
+        project = Path(turn.project.path)
+        copied = Path(turn.config.settings.skills_root) / "analysis"
+        kept = sorted(path.relative_to(copied).as_posix() for path in copied.rglob("*"))
+
+    assert kept == ["SKILL.md", "notes.md", "tools"]
+    assert _project_skill_warnings(caplog) == []
+    said = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+    assert not [line for line in said if "administrator" in line or str(_ROOTS_INTERPRETER) in line]
+    skill = project / "skills" / "analysis"
+    [debug] = [
+        record
+        for record in _harness_records(caplog, level=logging.DEBUG)
+        if getattr(record, "event", None) == "project_skill_entries_left_out"
+    ]
+    assert debug.args[:2] == (private_project.shown_from_home(skill), 3)
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+async def test_a_desktop_turn_leaves_out_a_skill_whose_skill_file_links_to_nothing_saying_so(
+    monkeypatch, tmp_path, caplog
+):
+    from tests._turns import built_turn
+
+    def a_skill_file_that_links_to_nothing(project: Path) -> None:
+        skill = project / "skills" / "unfinished"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").symlink_to(skill / "drafts" / "SKILL.md")
+        _plant_skill(project, "mine")
+
+    caplog.set_level(logging.WARNING)
+    async with built_turn(
+        monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, before_build=a_skill_file_that_links_to_nothing
+    ) as turn:
+        project = Path(turn.project.path)
+        kept = sorted(entry.name for entry in Path(turn.config.settings.skills_root).iterdir())
+
+    assert kept == ["mine"]
+    skill = project / "skills" / "unfinished"
+    shown = private_project.shown_from_home
+    assert _project_skill_warnings(caplog) == [("link_to_nothing", (shown(skill), shown(skill / "SKILL.md")))]
+    [warning] = _harness_records(caplog, level=logging.WARNING)
+    assert "administrator" not in warning.getMessage()
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_leaves_out_an_entry_root_owns_alone(tmp_path, monkeypatch):
+    # A run with sudo can leave a file root owns in a skill. Root can read
+    # the folder already, so the entry isn't another account's planted one:
+    # the skill keeps the rest.
+    skills = tmp_path / "skills"
+    skill = skills / "example"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("owned notes")
+    (skill / "cache.bin").write_text("left by sudo")
+    report_entries_as_another_accounts(monkeypatch, "cache.bin", uid=0)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert outcome.left_out is None
+    assert outcome.skipped == (SkippedSkillEntry(skill / "cache.bin", SkillCopySkip.ROOT_OWNED),)
+    assert sorted(path.name for path in (tmp_path / "snapshot" / "example").iterdir()) == ["SKILL.md"]
+
+
+def test_each_reason_a_turns_copy_leaves_a_skill_out_has_its_own_warning():
+    from cowork.harnesses.anton_harness import harness
+
+    assert set(harness._SKILL_LEFT_OUT) == set(SkillCopySkip)
+    for template in harness._SKILL_LEFT_OUT.values():
+        assert template.count("%s") == 2
 
 
 @posix_only
