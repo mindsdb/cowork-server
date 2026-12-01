@@ -1654,8 +1654,10 @@ class ResponsesHandler:
 
         `gate_rows` is the history handle()'s first unit read for the gate
         (see _TurnStart). `has_always_on_skills` delegates the turn without a
-        gate call: an always-on skill applies to every answer, and only the
-        agent's prompt carries it. `has_files` goes to decide_route.
+        gate or Jev call: an always-on skill applies to every answer, and only
+        the agent's prompt carries it. The first take still starts, and the
+        key is still minted for the turn to reuse. `has_files` goes to
+        decide_route.
 
         The composer's per-conversation model pick (`request.model`) is
         deliberately not passed down: it drives Anton's turn, not the gate
@@ -1675,8 +1677,6 @@ class ResponsesHandler:
         )
         if reason:
             return RouteDecision(route=DELEGATED_AGENTIC, reason=reason), None
-        if has_always_on_skills:
-            return RouteDecision(route=DELEGATED_AGENTIC, reason="always_on_skills"), None
         if gate_rows is None:
             # The history read failed. Like any other gate failure, the turn
             # goes to the agent rather than failing.
@@ -1736,6 +1736,10 @@ class ResponsesHandler:
                             },
                             ui_locale=self.ui_locale,
                         )
+                    if has_always_on_skills:
+                        # The take is a placeholder, never saved, so it may
+                        # ignore the skill; the gate's answer may not.
+                        return RouteDecision(route=DELEGATED_AGENTIC, reason="always_on_skills"), turn_llm
                     trace_token = set_trace_context(TraceContext(
                         session_id=str(conversation_id),
                         harness=self.harness_name,

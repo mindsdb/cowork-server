@@ -1652,12 +1652,12 @@ def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_
     assert len(gate_calls) == 1
 
 
-def test_handle_sends_a_plain_question_to_the_agent_without_the_gate_or_a_first_take(org, monkeypatch):
+def test_handle_sends_a_plain_question_to_the_agent_without_the_gate(org, monkeypatch):
     """The request's own path: handle() reads the caller's teams from
     MindsHub, its first unit finds the team's always-on skill in the
     conversation's project, and the plain question goes to the agent with no
-    gate call, no gate key minted and no first take. Scoped to another
-    project, the skill doesn't reach the turn, and the gate answers it."""
+    gate call, after the key is minted and the first take started. Scoped to
+    another project, the skill doesn't reach the turn, and the gate answers it."""
     import cowork.handlers.responses as responses
     from cowork.handlers.response_routing import DELEGATED_AGENTIC, DIRECT_CONTEXT, RouteDecision
     from cowork.handlers.responses import ResponsesHandler
@@ -1726,7 +1726,8 @@ def test_handle_sends_a_plain_question_to_the_agent_without_the_gate_or_a_first_
 
     ask()
     assert routes == [(DELEGATED_AGENTIC, "always_on_skills")]
-    assert calls == []
+    assert calls == ["mint", "first_take"]
+    calls.clear()
 
     SkillService(org.as_(ALICE).scope).update_skill("team-rules", projects=["other"])
     ask()
