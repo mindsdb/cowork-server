@@ -495,9 +495,9 @@ _SKILL_LEFT_OUT = {
         "change it, or your account can't read it. Remove the link, or point it at a file or folder of yours"
     ),
     SkillCopySkip.ROOT_OWNED: (
-        "Left %s out of the project's skills: root or an administrator owns %s, and its group or others can "
-        'write it, or you can\'t read it. If it is in a folder of yours, make it yours with sudo chown -R "$USER" '
-        "on it"
+        "Left %s out of the project's skills: root, or an account that can act as root, owns %s, and its group "
+        'or others can write it, or you can\'t read it. If it is in a folder of yours, make it yours with sudo '
+        'chown -R "$USER" on it'
     ),
     SkillCopySkip.NOT_A_FILE_OR_FOLDER: (
         "Left %s out of the project's skills: %s is neither a file nor a folder"
