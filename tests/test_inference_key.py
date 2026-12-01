@@ -22,10 +22,12 @@ ORG_B = "org-b"
 def clear_hand_over():
     runtime_credential.clear_minds_credential()
     inference_key._installed.clear()
+    inference_key._unanswered.clear()
     inference_key._reset_retry_backoff()
     yield
     runtime_credential.clear_minds_credential()
     inference_key._installed.clear()
+    inference_key._unanswered.clear()
     inference_key._reset_retry_backoff()
 
 
@@ -402,6 +404,48 @@ class TestRoute:
 
         revoke.assert_called_once_with("live-jwt")
 
+    def test_switching_to_a_hand_entered_key_revokes_with_the_outgoing_token(self, client):
+        runtime_credential.set_minds_credential("jwt")
+        with patch(
+            "cowork.api.v1.endpoints.runtime_credential.revoke_all_inference_keys"
+        ) as revoke:
+            client.put("/api/v1/runtime-credential/minds", json={"value": "mdb_byok"})
+
+        # Revoke takes a session token; once the key replaces it, nothing could revoke them.
+        revoke.assert_called_once_with("jwt")
+        assert runtime_credential.get_minds_credential() == "mdb_byok"
+
+    def test_replacing_a_hand_entered_key_revokes_nothing(self, client):
+        runtime_credential.set_minds_credential("mdb_old")
+        with patch(
+            "cowork.api.v1.endpoints.runtime_credential.revoke_all_inference_keys"
+        ) as revoke:
+            client.put("/api/v1/runtime-credential/minds", json={"value": "mdb_new"})
+
+        revoke.assert_not_called()
+
+    def test_the_pre_stop_request_revokes_with_the_held_token(self, client):
+        runtime_credential.set_minds_credential("jwt")
+        runtime_credential.set_organization(ORG_A)
+        with patch.object(inference_key, "revoke_all_inference_keys") as revoke:
+            response = client.post("/api/v1/runtime-credential/minds/prepare-shutdown")
+
+        assert response.status_code == 200
+        revoke.assert_called_once_with("jwt")
+        # Cleared, so the lifespan's own revoke then has nothing left to do.
+        assert runtime_credential.get_minds_credential() is None
+
+    def test_the_pre_stop_request_refuses_a_caller_that_is_not_loopback(self):
+        from cowork.server import create_app
+
+        runtime_credential.set_minds_credential("jwt")
+        remote = TestClient(create_app(), client=("10.1.2.3", 40000))
+        with patch.object(inference_key, "revoke_all_inference_keys") as revoke:
+            response = remote.post("/api/v1/runtime-credential/minds/prepare-shutdown")
+
+        assert response.status_code == 403
+        revoke.assert_not_called()
+
     def test_sign_out_with_no_key_revokes_nothing(self, client):
         with patch(
             "cowork.api.v1.endpoints.runtime_credential.revoke_all_inference_keys"
@@ -658,3 +702,52 @@ class TestShutdown:
             await server._revoke_turn_keys()
 
         assert "Could not revoke turn keys at shutdown" in caplog.text
+
+
+class _StatusError(Exception):
+    def __init__(self, status_code):
+        super().__init__(status_code)
+        self.response = type("R", (), {"status_code": status_code})()
+
+
+class TestUnansweredMint:
+    """A mint can commit and still lose its answer; that key holds a cap slot until it expires."""
+
+    def test_a_lost_answer_is_revoked_after_the_next_good_mint(self, http):
+        http.post.side_effect = ConnectionResetError("reset after commit")
+        inference_key._refresh("jwt", ORG_A, time.monotonic() + 5)
+        lost = http.post.call_args.kwargs["json"]["instance_id"]
+        assert lost in inference_key._unanswered
+
+        http.post.side_effect = None
+        inference_key._refresh("jwt", ORG_A, time.monotonic() + 5)
+
+        deadline = time.monotonic() + 2
+        while not http.delete.called and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert http.delete.call_args.args[0].endswith(f"/v1/turn-keys/{lost}/")
+        assert inference_key._unanswered == {}
+
+    def test_a_refusal_auth_answered_is_not_tracked(self, http):
+        http.post.return_value.raise_for_status.side_effect = _StatusError(401)
+
+        inference_key._refresh("jwt", ORG_A, time.monotonic() + 5)
+
+        assert inference_key._unanswered == {}
+
+    def test_a_server_error_is_tracked(self, http):
+        http.post.return_value.raise_for_status.side_effect = _StatusError(502)
+
+        inference_key._refresh("jwt", ORG_A, time.monotonic() + 5)
+
+        assert list(inference_key._unanswered) == [http.post.call_args.kwargs["json"]["instance_id"]]
+
+    def test_sign_out_revokes_a_lost_answer(self, http):
+        inference_key._unanswered["desktop-lost"] = datetime.now(timezone.utc) + timedelta(minutes=30)
+        inference_key._unanswered["desktop-expired"] = datetime.now(timezone.utc) - timedelta(minutes=1)
+
+        inference_key.revoke_all_inference_keys("jwt")
+
+        revoked = [c.args[0] for c in http.delete.call_args_list]
+        assert revoked == [inference_key._turn_keys_url() + "desktop-lost/"]
+        assert inference_key._unanswered == {}

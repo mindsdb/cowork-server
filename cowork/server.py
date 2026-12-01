@@ -579,17 +579,12 @@ def _warm_agent_runtime() -> None:
 
 
 async def _revoke_turn_keys() -> None:
-    from cowork.common.settings import runtime_credential
-    from cowork.services.inference_key import revoke_all_inference_keys
+    from cowork.services.inference_key import revoke_held_inference_keys
 
-    token = runtime_credential.get_minds_credential()
-    if not token:
-        return
-    # As sign-out does: a mint still in flight then revokes its own key at its post-install check.
-    runtime_credential.clear_minds_credential()
     try:
-        # Bounded by the revoke timeout, inside the desktop's SIGTERM grace.
-        await asyncio.to_thread(revoke_all_inference_keys, token)
+        # Bounded by the revoke timeout, inside the desktop's SIGTERM grace. A no-op once
+        # the desktop's pre-stop request has revoked them.
+        await asyncio.to_thread(revoke_held_inference_keys)
     except Exception:
         logger.warning("Could not revoke turn keys at shutdown", extra={"event": "turn_key_revoke_failed"})
 

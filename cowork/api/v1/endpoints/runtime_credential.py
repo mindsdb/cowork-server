@@ -25,7 +25,11 @@ from cowork.common.settings.runtime_credential import (
     set_browser_host,
     set_minds_credential,
 )
-from cowork.services.inference_key import refresh_inference_key, revoke_all_inference_keys
+from cowork.services.inference_key import (
+    refresh_inference_key,
+    revoke_all_inference_keys,
+    revoke_held_inference_keys,
+)
 from cowork.schemas.base import CamelResponse
 
 # Both guards sit on the router rather than on the route, so a second route
@@ -62,6 +66,10 @@ def put_minds_credential(body: MindsCredentialBody) -> dict[str, bool]:
             revoke_all_inference_keys(token)
         return {"ok": True}
 
+    outgoing = get_minds_credential()
+    if body.value.startswith("mdb_") and outgoing and not outgoing.startswith("mdb_"):
+        # Revoke takes a session token, so revoke with the outgoing one before the key replaces it.
+        revoke_all_inference_keys(outgoing)
     set_minds_credential(body.value)
     # A hand-entered mdb_ key already names its organization, and auth won't mint with one.
     # A token with no organization keeps the pin; only sign-out or an mdb_ key clears it.
@@ -71,6 +79,17 @@ def put_minds_credential(body: MindsCredentialBody) -> dict[str, bool]:
     runtime_credential.set_organization(organization_id)
     if organization_id:
         refresh_inference_key(body.value, organization_id)
+    return {"ok": True}
+
+
+@router.post("/minds/prepare-shutdown", dependencies=[Depends(require(WindowProof))])
+def prepare_minds_shutdown() -> dict[str, bool]:
+    """Revoke turn keys before the desktop stops this process.
+
+    On Windows the desktop ends the process tree with ``taskkill /F``, so the
+    lifespan's own revoke never runs there.
+    """
+    revoke_held_inference_keys()
     return {"ok": True}
 
 

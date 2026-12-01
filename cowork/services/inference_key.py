@@ -44,6 +44,9 @@ _retry_timer: threading.Timer | None = None
 _retry_lock = threading.Lock()
 # Every key installed by this process, so sign-out can revoke the ones a scratchpad may still hold.
 _installed: dict[str, InferenceKey] = {}
+# Mints that may have committed with no answer (a lost response), by expiry. Each holds a cap slot
+# until it expires, so the next good mint, sign-out and shutdown revoke them.
+_unanswered: dict[str, datetime] = {}
 # The hand-over, a workspace switch and the retry timer mint on different threads;
 # without this a slower, older mint could install over a newer one.
 _mint_lock = threading.Lock()
@@ -134,6 +137,9 @@ def _refresh(token: str, organization_id: str, deadline: float) -> None:
         response.raise_for_status()
         key = response.json()["key"]
     except Exception as exc:
+        # A lost or 5xx answer may follow a commit. A TimeoutError is _post giving up; its worker owns the outcome.
+        if not isinstance(exc, TimeoutError) and getattr(getattr(exc, "response", None), "status_code", 500) >= 500:
+            _unanswered[instance_id] = expires_at
         logger.warning(
             "Could not mint a turn key",
             extra={
@@ -170,6 +176,9 @@ def _refresh(token: str, organization_id: str, deadline: float) -> None:
         revoke_inference_key(token, minted)
         return
     _reset_retry_backoff()
+    if _unanswered:
+        # Off the hand-over's clock: these only free cap slots.
+        threading.Thread(target=_revoke_unanswered, args=(token,), daemon=True).start()
 
 
 def _drop_key_unless_for(organization_id: str) -> None:
@@ -209,6 +218,11 @@ def _post(body: dict, token: str, deadline: float) -> httpx.Response:
             )
         except Exception as exc:
             result["error"] = exc
+            with handoff:
+                orphaned = state["abandoned"] and not state["taken"]
+            if orphaned:
+                # The caller gave up first, so nobody else records it; it may have committed.
+                _unanswered[body["instance_id"]] = datetime.now(timezone.utc) + _TTL
             return
         with handoff:
             orphaned = state["abandoned"] and not state["taken"]
@@ -288,16 +302,43 @@ def revoke_all_inference_keys(token: str) -> None:
         # Popped one at a time: a mint installing meanwhile is revoked by its own post-install check.
         _, key = _installed.popitem()
         if key.expires_at > now:
-            live.append(key)
+            live.append(key.instance_id)
+    live += _pop_unanswered(now)
     threads = [
-        threading.Thread(target=_revoke_instance, args=(token, key.instance_id), daemon=True)
-        for key in live
+        threading.Thread(target=_revoke_instance, args=(token, instance_id), daemon=True)
+        for instance_id in live
     ]
     for thread in threads:
         thread.start()
     deadline = time.monotonic() + _REVOKE_TIMEOUT_S + 0.5
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
+
+
+def revoke_held_inference_keys() -> None:
+    """Before the process stops: drop the held credential and revoke every key with it.
+
+    Cleared first, as sign-out does, so a mint still in flight revokes its own key.
+    """
+    token = runtime_credential.get_minds_credential()
+    if not token:
+        return
+    runtime_credential.clear_minds_credential()
+    revoke_all_inference_keys(token)
+
+
+def _pop_unanswered(now: datetime) -> list[str]:
+    ids = []
+    while _unanswered:
+        instance_id, expires_at = _unanswered.popitem()
+        if expires_at > now:
+            ids.append(instance_id)
+    return ids
+
+
+def _revoke_unanswered(token: str) -> None:
+    for instance_id in _pop_unanswered(datetime.now(timezone.utc)):
+        _revoke_instance(token, instance_id)
 
 
 def _revoke_instance(token: str, instance_id: str) -> None:
