@@ -41,7 +41,7 @@ from cowork.common.paths import (
     pinned_dir,
     safe_join,
 )
-from cowork.common.private_project import first_entry_not_the_users
+from cowork.common.private_project import first_entry_not_the_users, new_file_mode
 from cowork.common.settings import get_app_settings
 from cowork.creators import changer_for, turn_changer_for
 from cowork.db.personal_resources import PersonalResource
@@ -2490,8 +2490,12 @@ class SkillService:
                 )
                 return False
             copied = self._copy_builtin_skills(current)
-            # A new file renamed over the name, so a link there is never written through.
-            atomic_write_file(marker, content=f"{self.builtin_skills_version}\n".encode("utf-8"))
+            # A new file renamed over the name, so a link there is never
+            # written through, with the mode a plain write gave it off the
+            # desktop (new_file_mode).
+            atomic_write_file(
+                marker, content=f"{self.builtin_skills_version}\n".encode("utf-8"), create_mode=new_file_mode()
+            )
         except OSError:
             logger.warning(
                 "Could not seed builtin skills for org %s",

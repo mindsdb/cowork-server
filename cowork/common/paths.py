@@ -324,16 +324,20 @@ def dir_fsync(d: PinnedDir) -> None:
         os.fsync(d.fd)
 
 
-def dir_atomic_write(d: PinnedDir, name: str, *, content: bytes, mode: int | None = None) -> None:
+def dir_atomic_write(
+    d: PinnedDir, name: str, *, content: bytes, mode: int | None = None, create_mode: int = 0o600
+) -> None:
     """Replace the child *name* of *d* with *content* in one durable step.
 
     The bytes go to a new file beside *name*, created with ``O_EXCL |
     O_NOFOLLOW`` so nothing planted at that name is written through, synced,
     and renamed over *name*. The rename acts on the name itself, so a link or a
     second name already there is replaced, never written through. The new file
-    takes *mode* as its permission bits, and is private (0o600) without it.
+    takes *mode* as its permission bits. Without it, the file is created with
+    *create_mode* before the umask: private (0o600) by default, and 0o666 for
+    the mode a plain ``open()`` gives.
     """
-    with dir_atomic_writer(d, name, mode=mode) as stream:
+    with dir_atomic_writer(d, name, mode=mode, create_mode=create_mode) as stream:
         stream.write(content)
 
 
@@ -343,22 +347,24 @@ def dir_atomic_writer(
     name: str,
     *,
     mode: int | None = None,
+    create_mode: int = 0o600,
     temp_prefix: str = ".",
     replace: Callable[[PinnedDir, str, str], None] = dir_replace,
 ) -> Iterator[BinaryIO]:
     """``dir_atomic_write`` for bytes written in parts: yield the new file beside *name*.
 
     When the block ends, the new file is synced and renamed over *name*, as
-    ``dir_atomic_write`` says. When it raises, *name* keeps its old file and
-    the new one is removed. The new file is named
-    ``<temp_prefix><name>.<hex>.tmp``. ``replace`` renames it over *name*; a
-    caller passes its own only for a file ``dir_replace`` can't replace.
+    ``dir_atomic_write`` says, with its *mode* or *create_mode*. When it
+    raises, *name* keeps its old file and the new one is removed. The new
+    file is named ``<temp_prefix><name>.<hex>.tmp``. ``replace`` renames it
+    over *name*; a caller passes its own only for a file ``dir_replace``
+    can't replace.
     """
     if not is_child_name(name):
         raise ValueError("Write path must be a direct-child name")
     tmp = f"{temp_prefix}{name}.{uuid.uuid4().hex}.tmp"
     try:
-        fd = dir_open(d, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+        fd = dir_open(d, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, create_mode)
         with os.fdopen(fd, "wb") as stream:
             # Windows keeps no permission bits beyond read-only.
             if mode is not None and d.fd is not None:
@@ -385,15 +391,16 @@ def dir_atomic_writer(
             pass
 
 
-def atomic_write_file(path: Path, *, content: bytes, mode: int | None = None) -> None:
+def atomic_write_file(path: Path, *, content: bytes, mode: int | None = None, create_mode: int = 0o600) -> None:
     """``dir_atomic_write`` for the file at *path*, with its folder pinned.
 
     For a file a store writes by a fixed name: the bytes go to a new file
     under a unique name, which is renamed over *path*, so a link or a second
-    name already at *path* is replaced, never written through.
+    name already at *path* is replaced, never written through. *mode* and
+    *create_mode* are ``dir_atomic_write``'s.
     """
     with pinned_dir(path.parent) as folder:
-        dir_atomic_write(folder, path.name, content=content, mode=mode)
+        dir_atomic_write(folder, path.name, content=content, mode=mode, create_mode=create_mode)
 
 
 def create_exclusively(path: Path, *, mode: int = 0o600) -> bool:

@@ -16,6 +16,8 @@ server's write, to a place that account can read or chose.
   exclusive create that follows no link (create_exclusively).
 * On the desktop, a Code task's files are read only when they are the user's
   own (_read_store_file).
+* A new file such a write makes is 0600 on the desktop, and elsewhere takes
+  the mode the umask gives a plain write, as before (new_file_mode).
 
 Each test plants the link or the second name at the name the server used, and
 fails when its fix is removed.
@@ -1539,3 +1541,209 @@ def test_a_new_master_key_goes_through_no_link_at_its_name(tmp_path, monkeypatch
         get_app_settings.cache_clear()
 
     assert not target.exists()
+
+
+# ── The modes a new file takes: 0600 on the desktop, the umask's elsewhere ──
+
+
+def _a_turn_buffer(tmp_path: Path, monkeypatch) -> Path:
+    path = _turn_path(tmp_path)
+    asyncio.run(_write_a_turn(path))
+    return path
+
+
+def _a_code_session(tmp_path: Path, monkeypatch) -> Path:
+    item = code_session()
+    CodingStore(tmp_path / "coding").save_session(item)
+    return tmp_path / "coding" / "sessions" / item.id / "session.json"
+
+
+def _a_code_events_file(tmp_path: Path, monkeypatch) -> Path:
+    store = CodingStore(tmp_path / "coding")
+    item = code_session()
+    store.save_session(item)
+    store.append_event(item.id, CodingEvent(type=EventType.agent_message, text="an event"))
+    return tmp_path / "coding" / "sessions" / item.id / "events.jsonl"
+
+
+def _a_compacted_code_events_file(tmp_path: Path, monkeypatch) -> Path:
+    monkeypatch.setattr(store_module, "MAX_EVENTS", 4)
+    store = CodingStore(tmp_path / "coding")
+    item = code_session()
+    store.save_session(item)
+    for number in range(5):
+        store.append_event(item.id, CodingEvent(type=EventType.agent_message, text=f"event {number}"))
+    return tmp_path / "coding" / "sessions" / item.id / "events.jsonl"
+
+
+def _a_forked_code_history(tmp_path: Path, monkeypatch) -> Path:
+    store = CodingStore(tmp_path / "coding")
+    parent = code_session("parent")
+    store.save_session(parent)
+    store.append_event(parent.id, CodingEvent(type=EventType.agent_message, text="history"))
+    child = code_session("child")
+    store.copy_event_history(parent.id, child)
+    return tmp_path / "coding" / "sessions" / child.id / "events.jsonl"
+
+
+def _a_skill_source_catalogue(tmp_path: Path, monkeypatch) -> Path:
+    from cowork.coding.skill_models import TeamSkillSource
+    from cowork.coding.skill_source_store import SkillSourceStore
+
+    store = SkillSourceStore(tmp_path / "coding")
+    store.create(
+        TeamSkillSource(
+            id="source", name="Source", repository="https://example.invalid/skills.git", branch="main",
+            applied_revision="abc", available_revision="abc", cache_path=str(store.root / "sources" / "source"),
+        )
+    )
+    return store.path
+
+
+def _a_workspace_release(tmp_path: Path, monkeypatch) -> Path:
+    from cowork.coding.workspace import WorkspaceManager
+    from tests.support.coding.service_fakes import repository
+
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    prepared = manager.prepare("task-1", str(repo))
+    assert manager.release("task-1", str(repo), str(prepared.workspace_path), WorkspaceKind.git_worktree) is True
+    return tmp_path / "coding" / "snapshots" / "task-1" / "release.json"
+
+
+def _a_truncated_snapshot_note(tmp_path: Path, monkeypatch) -> Path:
+    import random
+
+    from cowork.coding import workspace as workspace_module
+    from cowork.coding.workspace import WorkspaceManager
+    from tests.support.coding.service_fakes import repository
+
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    prepared = manager.prepare("session-snapshot", str(repo))
+    (prepared.workspace_path / "large.bin").write_bytes(random.Random(0).randbytes(50_000))
+    monkeypatch.setattr(workspace_module, "MAX_TOTAL_DIFF_BYTES", 4_096)
+    manager.cleanup("session-snapshot", str(repo), str(prepared.workspace_path), prepared.kind, prepared.base_revision)
+    return tmp_path / "coding" / "snapshots" / "session-snapshot" / "cleanup.patch.truncated"
+
+
+def _a_publish_record(tmp_path: Path, monkeypatch) -> Path:
+    from cowork.services import publish
+
+    record = tmp_path / "artifact" / ".published.json"
+    record.parent.mkdir()
+    publish._write_published_map(record, {"index.html": {"report_id": "r1"}})
+    return record
+
+
+def _an_unpinned_self_heal_of_a_publish_record(tmp_path: Path, monkeypatch) -> Path:
+    from cowork.services import artifacts
+
+    folder = tmp_path / "artifact"
+    folder.mkdir()
+    primary = folder / "index.html"
+    primary.write_text("<p>page</p>", encoding="utf-8")
+    # The content matches what was published, but its mtime moved on.
+    monkeypatch.setattr(artifacts, "_modified_state", lambda *args, **kwargs: (False, True))
+    published = {"index.html": {"report_id": "r1", "published_mtime": 1}}
+
+    assert artifacts._is_modified(folder, primary, 2, published_map=published, pinned_folder=None) is False
+    return folder / ".published.json"
+
+
+def _the_code_builtin_skills_marker(tmp_path: Path, monkeypatch) -> Path:
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.services.skills import CODE_BUILTIN_SKILLS_MARKER, CodeSkillService
+
+    monkeypatch.setenv("COWORK_SKILLS_DIR", str(tmp_path / "skills"))
+    monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path))
+    get_app_settings.cache_clear()
+    code_skills = CodeSkillService(LOCAL_SCOPE)
+    assert code_skills.ensure_builtin_skills() is True
+    return code_skills.root / CODE_BUILTIN_SKILLS_MARKER
+
+
+def _a_codex_config(tmp_path: Path, monkeypatch) -> Path:
+    from cowork.coding.engines import codex_config
+    from tests.test_coding_codex_models import _start_fake_codex_session, mock_catalog
+
+    mock_catalog(monkeypatch, {"models": [{"slug": "fable", "visibility": "list", "context_window": 200000}]})
+    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    start.session.close()
+    return codex_config.persistent_home(tmp_path) / "config.toml"
+
+
+def _a_failed_removals_marker(tmp_path: Path, monkeypatch) -> Path:
+    from cowork.coding import pending_removals as pending_module
+    from cowork.coding.pending_removals import PendingRemovals
+
+    root = tmp_path / "pending"
+    (root / "stuck" / "data").mkdir(parents=True)
+
+    def busy(path: Path) -> None:
+        raise PermissionError("busy")
+
+    monkeypatch.setattr(pending_module, "force_remove", busy)
+    assert PendingRemovals(root).wait(30)
+    return root.with_name("pending-errors") / "stuck"
+
+
+_NEW_FILES = {
+    "turn buffer": _a_turn_buffer,
+    "code session": _a_code_session,
+    "code events": _a_code_events_file,
+    "compacted code events": _a_compacted_code_events_file,
+    "forked code history": _a_forked_code_history,
+    "skill source catalogue": _a_skill_source_catalogue,
+    "workspace release": _a_workspace_release,
+    "truncated snapshot note": _a_truncated_snapshot_note,
+    "publish record": _a_publish_record,
+    "unpinned publish record self-heal": _an_unpinned_self_heal_of_a_publish_record,
+    "code builtin skills marker": _the_code_builtin_skills_marker,
+    "codex config": _a_codex_config,
+    "failed removals marker": _a_failed_removals_marker,
+}
+
+
+@posix_only
+@pytest.mark.parametrize("launcher", ["desktop", "managed"], indirect=True)
+@pytest.mark.parametrize("written", list(_NEW_FILES))
+def test_a_new_file_written_by_a_fixed_name_is_private_on_the_desktop_and_takes_the_umasks_mode_elsewhere(
+    launcher, written, tmp_path, monkeypatch
+):
+    # A managed server writes these as it did before the desktop's checks:
+    # with the mode its umask gives a plain write. The desktop makes them
+    # private from the start.
+    previous = os.umask(0o022)
+    try:
+        path = _NEW_FILES[written](tmp_path, monkeypatch)
+    finally:
+        os.umask(previous)
+        get_app_settings.cache_clear()
+
+    assert stat.S_IMODE(path.lstat().st_mode) == (0o600 if launcher == "desktop" else 0o644)
+
+
+@posix_only
+@pytest.mark.parametrize("launcher", ["desktop", "managed"], indirect=True)
+def test_a_playbook_cache_takes_the_folder_mode_its_clone_gave_it(launcher, tmp_path):
+    from cowork.coding.playbooks import PlaybookService
+    from cowork.coding.project_store import CodeProjectStore
+    from tests.test_coding_projects import repository
+
+    source = repository(tmp_path, "playbook-source")
+    (source / "AGENTS.md").write_text("Keep tests green.\n", encoding="utf-8")
+    _git(source, "add", ".")
+    _git(source, "commit", "-m", "guidance")
+    branch = _git(source, "branch", "--show-current")
+    root = tmp_path / "coding"
+    store = CodeProjectStore(root)
+    store.create(_code_project("playbook-project", tmp_path / "project"))
+    previous = os.umask(0o022)
+    try:
+        PlaybookService(root, store).configure("playbook-project", str(source), branch)
+    finally:
+        os.umask(previous)
+
+    cache = Path(store.get("playbook-project").playbook.cache_path)
+    assert stat.S_IMODE(cache.lstat().st_mode) == 0o755

@@ -1959,15 +1959,17 @@ def _kept_in_the_held_folder(folder: PinnedDir, fd: int, *, made: bool) -> int:
 
 
 @contextmanager
-def _writer_in_the_held_folder(folder: PinnedDir, name: str) -> Iterator[BinaryIO]:
+def _writer_in_the_held_folder(folder: PinnedDir, name: str, *, create_mode: int) -> Iterator[BinaryIO]:
     """dir_atomic_writer(folder, name), with its new file checked by _outside_the_held_folder before the caller writes to it.
 
-    A new file outside the held folder raises PrivateFolderRefused naming the
-    folder, and is removed (_remove_the_file_opened_elsewhere).
+    The new file is created with ``create_mode`` before the umask
+    (new_file_mode). A new file outside the held folder raises
+    PrivateFolderRefused naming the folder, and is removed
+    (_remove_the_file_opened_elsewhere).
     """
     elsewhere: _OpenedElsewhere | None = None
     try:
-        with dir_atomic_writer(folder, name) as stream:
+        with dir_atomic_writer(folder, name, create_mode=create_mode) as stream:
             elsewhere = _outside_the_held_folder(folder, stream.fileno())
             if elsewhere is not None:
                 raise _held_folder_refused(folder)
@@ -2048,19 +2050,36 @@ def _remove_the_file_opened_elsewhere(elsewhere: _OpenedElsewhere) -> None:
         handle.Close()
 
 
+def new_file_mode() -> int:
+    """The mode, before the umask, of a new file the server makes by a fixed name where it once wrote it plainly.
+
+    0o600 on the desktop (protect_desktop_project_dirs), so the file is the
+    user's alone from the start. Elsewhere 0o666, the mode a plain ``open()``
+    or ``write_text`` gives before the umask, so a managed server's files
+    keep the modes its umask gave them before.
+    """
+    from cowork.common.settings.app_settings import get_app_settings
+
+    return 0o600 if get_app_settings().protect_desktop_project_dirs else 0o666
+
+
 def write_in_the_users_folder(path: Path, content: bytes) -> None:
     """Put ``content`` at ``path``, a file the server keeps by its fixed name in a folder the_users_folder checks.
 
     For a Code task's session.json or events.jsonl. The bytes go to a new
     file under a unique name, which is renamed over the name
     (dir_atomic_writer), so a link or a second name at ``path`` is replaced,
-    never written through. On the desktop the folder must be a real folder
-    the user owns (the_users_folder), or PrivateFolderRefused names it and
-    nothing is written. On Windows the new file is checked by its handle to
-    be in the held folder before a byte goes into it
+    never written through. The new file takes new_file_mode's mode: 0600 on
+    the desktop, and the umask's elsewhere. On the desktop the folder must be
+    a real folder the user owns (the_users_folder), or PrivateFolderRefused
+    names it and nothing is written. On Windows the new file is checked by
+    its handle to be in the held folder before a byte goes into it
     (_writer_in_the_held_folder); a refusal there removes it.
     """
-    with the_users_folder(path.parent) as folder, _writer_in_the_held_folder(folder, path.name) as stream:
+    with (
+        the_users_folder(path.parent) as folder,
+        _writer_in_the_held_folder(folder, path.name, create_mode=new_file_mode()) as stream,
+    ):
         stream.write(content)
 
 
@@ -2108,14 +2127,15 @@ def open_the_users_file_to_append(path: Path, *, start_empty: bool = False, newl
     owns too (the_users_folder), or PrivateFolderRefused names it and nothing
     is written.
 
-    Anything else at the name is replaced: a new 0600 file, made under a
-    unique name and renamed over the name (dir_atomic_writer), takes its
-    place, with a warning that names it from ``~``. The new file holds the old
-    one's bytes only when the old one is the user's own file with a second
-    name and ``start_empty`` is off, so the append still reads the user's own
-    file and renames the merged file over the name. Another account's bytes,
-    or a link target's, are never read. A missing file is made 0600 by an
-    exclusive create.
+    Anything else at the name is replaced: a new file, made under a unique
+    name and renamed over the name (dir_atomic_writer), takes its place, with
+    a warning that names it from ``~``. The new file holds the old one's bytes
+    only when the old one is the user's own file with a second name and
+    ``start_empty`` is off, so the append still reads the user's own file and
+    renames the merged file over the name. Another account's bytes, or a link
+    target's, are never read. A missing file is made by an exclusive create.
+    A new file takes new_file_mode's mode: 0600 on the desktop, and the
+    umask's elsewhere, as the plain open did before.
 
     With ``start_empty`` the file is cut to nothing first, for a writer that
     starts it afresh. Every write lands at the file's end. ``newline`` is
@@ -2125,18 +2145,21 @@ def open_the_users_file_to_append(path: Path, *, start_empty: bool = False, newl
 
     owners = get_app_settings().protect_desktop_project_dirs
     with the_users_folder(path.parent) as folder:
-        fd = _open_to_append(folder, path, owners=owners, start_empty=start_empty)
+        fd = _open_to_append(folder, path, owners=owners, start_empty=start_empty, create_mode=new_file_mode())
     return os.fdopen(fd, "a", encoding="utf-8", newline=newline)
 
 
-def _open_to_append(folder: PinnedDir, path: Path, *, owners: bool, start_empty: bool) -> int:
-    """open_the_users_file_to_append's descriptor for ``path``, the entry ``path.name`` in ``folder``."""
+def _open_to_append(folder: PinnedDir, path: Path, *, owners: bool, start_empty: bool, create_mode: int) -> int:
+    """open_the_users_file_to_append's descriptor for ``path``, the entry ``path.name`` in ``folder``.
+
+    A file it makes is created with ``create_mode`` before the umask.
+    """
     name = path.name
     try:
         seen = dir_lstat(folder, name)
     except FileNotFoundError:
         try:
-            fd = dir_open(folder, name, _APPEND | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = dir_open(folder, name, _APPEND | os.O_CREAT | os.O_EXCL, create_mode)
         except FileExistsError:
             seen = dir_lstat(folder, name)
         else:
@@ -2159,7 +2182,7 @@ def _open_to_append(folder: PinnedDir, path: Path, *, owners: bool, start_empty:
             os.close(fd)
             reason = "not_the_users"
     keep_bytes = reason == "second_name" and not start_empty
-    with _writer_in_the_held_folder(folder, name) as stream:
+    with _writer_in_the_held_folder(folder, name, create_mode=create_mode) as stream:
         if keep_bytes:
             _copy_the_users_bytes(folder, name, seen=seen, into=stream)
         made = os.fstat(stream.fileno())

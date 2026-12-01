@@ -27,6 +27,7 @@ from cowork.coding.local_copy import LocalCopyError, LocalCopyManager, force_rem
 from cowork.coding.pending_removals import PendingRemovals
 from cowork.coding.workspace_key import managed_key
 from cowork.common.paths import O_NOFOLLOW, atomic_write_file, open_fd
+from cowork.common.private_project import new_file_mode
 from cowork.common.settings.app_settings import get_app_settings
 
 logger = logging.getLogger(__name__)
@@ -957,7 +958,11 @@ class WorkspaceManager:
             "files": files_commit,
         }
         try:
-            atomic_write_file(release_dir / _RELEASE_METADATA, content=json.dumps(metadata).encode("utf-8"))
+            atomic_write_file(
+                release_dir / _RELEASE_METADATA,
+                content=json.dumps(metadata).encode("utf-8"),
+                create_mode=new_file_mode(),
+            )
         except OSError as exc:
             self.git.run(source, "update-ref", "-d", self._release_ref(key), check=False)
             raise ReleaseRefused(f"the saved state could not be written: {exc}") from exc
@@ -1214,7 +1219,9 @@ class WorkspaceManager:
             if truncate and size > MAX_TOTAL_DIFF_BYTES:
                 size = _truncate_at_file_boundary(patch, MAX_TOTAL_DIFF_BYTES)
                 atomic_write_file(
-                    snapshot.with_name(f"{filename}.truncated"), content=SNAPSHOT_TRUNCATED_MARKER.encode("utf-8")
+                    snapshot.with_name(f"{filename}.truncated"),
+                    content=SNAPSHOT_TRUNCATED_MARKER.encode("utf-8"),
+                    create_mode=new_file_mode(),
                 )
                 if not size:
                     return None

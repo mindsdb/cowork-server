@@ -48,6 +48,7 @@ from cowork.coding.processes import (
 )
 from cowork.coding.redaction import redact_text, sanitize
 from cowork.common.paths import create_exclusively
+from cowork.common.private_project import new_file_mode
 from cowork.common.settings.app_settings import get_app_settings
 
 logger = logging.getLogger(__name__)
@@ -213,8 +214,9 @@ class CodexEngineSession:
         # CODEX_HOME (or the user's unrelated Codex Desktop state).
         codex_home = codex_config.prepare_home(cowork_root=cowork_root)
         self._config_path = codex_home / "config.toml"
-        # Exclusive, so a link at the name is never followed to make its target.
-        create_exclusively(self._config_path)
+        # Exclusive, so a link at the name is never followed to make its
+        # target, with the mode a plain create gave it off the desktop.
+        create_exclusively(self._config_path, mode=new_file_mode())
         endpoint = config.inference_base_url or codex_config.local_inference_base_url(get_app_settings().port)
         launch = codex_config.prepare_launch(config, workspace, endpoint)
         client_config = CodexConfig(

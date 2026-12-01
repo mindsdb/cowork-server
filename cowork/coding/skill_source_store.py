@@ -9,6 +9,7 @@ from cowork.coding.contracts import utc_now
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.skill_models import TeamSkillSource
 from cowork.common.paths import atomic_write_file
+from cowork.common.private_project import new_file_mode
 
 
 class SkillSourceStore:
@@ -81,4 +82,6 @@ class SkillSourceStore:
             "schema_version": 1,
             "items": [item.model_dump(mode="json") for item in items],
         }
-        atomic_write_file(self.path, content=(json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+        atomic_write_file(
+            self.path, content=(json.dumps(payload, indent=2) + "\n").encode("utf-8"), create_mode=new_file_mode()
+        )

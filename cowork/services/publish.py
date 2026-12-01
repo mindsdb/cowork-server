@@ -32,7 +32,7 @@ from cowork.common.launch_environment import launch_value
 from cowork.common.logger import log_context
 from cowork.common.minds_tls import minds_ssl_verify
 from cowork.common.paths import atomic_write_file, cowork_home, pod_local_only
-from cowork.common.private_project import read_the_users_file
+from cowork.common.private_project import new_file_mode, read_the_users_file
 # Imported for its side effect on the module namespace as well as its use:
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
 # linter sees no local call breaks them. noqa keeps that from recurring.
@@ -685,9 +685,15 @@ def _write_published_map(published_json: Path, published_map: dict[str, Any]) ->
     it the ability to reuse or revoke the published URL - so the write goes to a
     sibling temp file under a unique name and is renamed over the record
     (atomic_write_file), so a link at either name is never written through.
+    The record takes new_file_mode's mode: 0600 on the desktop, and the
+    umask's elsewhere, as before.
     """
     try:
-        atomic_write_file(published_json, content=(json.dumps(published_map, indent=2) + "\n").encode("utf-8"))
+        atomic_write_file(
+            published_json,
+            content=(json.dumps(published_map, indent=2) + "\n").encode("utf-8"),
+            create_mode=new_file_mode(),
+        )
     except Exception:
         logger.warning("Could not write %s", published_json, exc_info=True)
 
