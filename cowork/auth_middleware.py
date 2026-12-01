@@ -36,8 +36,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
-from cowork.common.paths import atomic_write_file
-from cowork.common.settings.app_settings import settings_file_may_be_read
+from cowork.common.settings.app_settings import settings_file_may_be_read, write_settings_file
 
 logger = logging.getLogger(__name__)
 
@@ -210,7 +209,9 @@ def _write_token(env_path: Path, token: str) -> bool:
         sep = "\n" if existing and not existing.endswith("\n") else ""
         new_text = existing + sep + f"COWORK_AUTH_TOKEN={token}\n"
 
-    # A new 0600 file renamed over the name: private from the start, and a
-    # link or a second name at .env is replaced, never written through.
-    atomic_write_file(env_path, content=new_text.encode("utf-8"))
+    # A 0600 file. On the desktop a new one is renamed over the name, so a
+    # link or a second name at .env is replaced, never written through; a
+    # managed server's file is written in place, as before
+    # (write_settings_file).
+    write_settings_file(env_path, text=new_text)
     return True

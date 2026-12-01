@@ -1508,6 +1508,7 @@ def test_a_desktop_raw_settings_save_cuts_a_second_name_on_the_cowork_env(tmp_pa
 
 
 @posix_only
+@pytest.mark.usefixtures("desktop")
 def test_a_generated_auth_token_is_written_through_no_second_name_on_the_cowork_env(tmp_path):
     from cowork.auth_middleware import _write_token
 
@@ -1521,6 +1522,61 @@ def test_a_generated_auth_token_is_written_through_no_second_name_on_the_cowork_
     assert other.read_bytes() == before
     assert f"COWORK_AUTH_TOKEN={'a' * 64}" in env.read_text(encoding="utf-8")
     assert os.stat(env).st_mode & 0o777 == 0o600
+
+
+def _write_the_cowork_env(writer: str, env: Path, monkeypatch) -> None:
+    """Write the Cowork home's .env at ``env`` as ``writer`` does: a generated auth token, or a raw settings save."""
+    if writer == "auth token":
+        from cowork.auth_middleware import _write_token
+
+        assert _write_token(env, "a" * 64) is True
+        return
+    from cowork import migrations
+    from cowork.api.v1.endpoints import settings as settings_ep
+
+    monkeypatch.setattr(settings_ep, "_ENV_PATH", env)
+    monkeypatch.setattr(migrations, "sync_env_vars_to_db", lambda session, values: None)
+
+    async def _no_warm(session, scope=None):
+        return False
+
+    monkeypatch.setattr(settings_ep, "warm_enabled_model_map", _no_warm)
+    asyncio.run(
+        settings_ep.write_raw_settings(
+            settings_ep._RawSettingsBody(content="ANTON_MINDS_API_KEY=the-users-key\n"), session=None
+        )
+    )
+
+
+@posix_only
+@pytest.mark.parametrize("launcher", ["desktop", "managed"], indirect=True)
+@pytest.mark.parametrize("writer", ["auth token", "raw settings"])
+def test_the_cowork_env_is_written_through_its_operators_link_only_off_the_desktop(
+    launcher, writer, tmp_path, monkeypatch
+):
+    # A managed server's operator may keep .env elsewhere and link it into
+    # the home, or mount a file there that a rename can't replace. That
+    # server writes it in place, as before. The desktop replaces the link.
+    operators = tmp_path / "config" / "cowork.env"
+    operators.parent.mkdir()
+    operators.write_text("ANTON_PLANNING_PROVIDER=openai-compatible\n", encoding="utf-8")
+    operators.chmod(0o644)
+    env = tmp_path / "home" / ".env"
+    env.parent.mkdir(parents=True, exist_ok=True)
+    env.symlink_to(operators)
+    written = "COWORK_AUTH_TOKEN=" if writer == "auth token" else "ANTON_MINDS_API_KEY=the-users-key"
+
+    _write_the_cowork_env(writer, env, monkeypatch)
+
+    if launcher == "desktop":
+        assert not env.is_symlink()
+        assert operators.read_text(encoding="utf-8") == "ANTON_PLANNING_PROVIDER=openai-compatible\n"
+        assert written in env.read_text(encoding="utf-8")
+        assert stat.S_IMODE(env.lstat().st_mode) == 0o600
+    else:
+        assert env.is_symlink()
+        assert written in operators.read_text(encoding="utf-8")
+        assert stat.S_IMODE(operators.stat().st_mode) == 0o600
 
 
 @posix_only

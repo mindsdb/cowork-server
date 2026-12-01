@@ -30,7 +30,7 @@ from cowork.api.v1.permissions import (
     WindowProof,
     require,
 )
-from cowork.common.paths import atomic_write_file, cowork_home
+from cowork.common.paths import cowork_home
 from cowork.common.private_project import shown_from_home
 from cowork.db.scoped import ScopedSession, TenantScope, get_tenant_scope, unsafe_unscoped_session
 from cowork.db.session import get_session
@@ -73,6 +73,7 @@ from cowork.common.settings.app_settings import (
     RECOMMENDED_PAIR,
     default_minds_api_host,
     settings_file_may_be_read,
+    write_settings_file,
 )
 from cowork.common.settings.user_settings import (
     Provider,
@@ -1219,9 +1220,11 @@ async def write_raw_settings(body: _RawSettingsBody, session: SessionDep):
 
         _ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
         lines = [f"{k}={v}" for k, v in existing.items()]
-        # A new 0600 file renamed over the name, so a link or a second name
-        # at .env is replaced, never written through.
-        atomic_write_file(_ENV_PATH, content=("\n".join(lines) + "\n").encode("utf-8"))
+        # A 0600 file. On the desktop a new one is renamed over the name, so
+        # a link or a second name at .env is replaced, never written through;
+        # a managed server's file is written in place, as before
+        # (write_settings_file).
+        write_settings_file(_ENV_PATH, text="\n".join(lines) + "\n")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:

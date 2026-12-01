@@ -24,7 +24,7 @@ from pydantic_settings import BaseSettings, EnvSettingsSource, NoDecode, Setting
 from pydantic_settings.sources.utils import parse_env_vars
 
 from cowork.common.launch_environment import captured_environment, launch_value
-from cowork.common.paths import cowork_home
+from cowork.common.paths import atomic_write_file, cowork_home, open_fd
 from cowork.common.private_project import env_file_may_be_read
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
@@ -396,6 +396,30 @@ def settings_file_may_be_read(path: Path) -> bool:
     own file, which the chain would keep from the next start on.
     """
     return not _launcher_keeps_folders_private() or env_file_may_be_read(path)
+
+
+def write_settings_file(path: Path, *, text: str) -> None:
+    """Write ``text`` as the settings file at ``path``, such as ``<COWORK_HOME>/.env``, a 0600 file.
+
+    On the desktop (_launcher_keeps_folders_private) a new 0600 file under a
+    unique name is renamed over the name (atomic_write_file), so a link or a
+    second name another account planted there is replaced, never written
+    through. A managed server keeps its operator's file as it was: it is
+    written in place, through a link at the name, and set to 0600, as before.
+    So a file an operator mounts at the name, which a rename can't replace,
+    or links there from elsewhere, keeps working.
+    """
+    if _launcher_keeps_folders_private():
+        atomic_write_file(path, content=text.encode("utf-8"))
+        return
+    fd = open_fd(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        # A filesystem that keeps no modes refuses it; the file is written.
+        pass
 
 
 def _launcher_keeps_folders_private() -> bool:
