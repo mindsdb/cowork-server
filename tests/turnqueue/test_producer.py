@@ -3315,3 +3315,23 @@ async def test_host_tools_reach_the_job_only_for_a_persistent_workspace(monkeypa
                                             host_tools=host_tools))
     params = json.loads(fake.added[0][1]["payload"])["params"]
     assert params.get("host_tools") == (host_tools if expected else None)
+
+
+@pytest.mark.parametrize("enabled, expected", [(True, True), (False, False), (None, True)])
+async def test_the_job_carries_the_inline_visuals_setting(monkeypatch, enabled, expected):
+    """ENG-4904: the pod teaches inline charts and widgets only when the agent
+    setting is on (the default; a settings object without it reads as on)."""
+    from cowork.common.settings import user_settings
+
+    extra = {} if enabled is None else {"inline_visuals": enabled}
+    monkeypatch.setattr(
+        user_settings, "get_user_settings",
+        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id="", **extra),
+    )
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
+
+    assert json.loads(fake.added[0][1]["payload"])["params"]["inline_visuals"] is expected

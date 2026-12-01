@@ -101,6 +101,7 @@ from cowork.turnqueue.redis_client import (
     get_redis,
 )
 from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_block
+from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
 from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
@@ -193,11 +194,16 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+# Every block the server puts ahead of what the person typed: the doc ones
+# and a scheduled run's clock.
+_TURN_CONTEXT_PREFIXES = (*CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>")
+
+
 def _typed_text(blocks: list[dict]) -> str:
     """What the person typed, without the blocks the client puts ahead of it:
     the doc open beside the chat and the Output: Doc choice. Empty when they
     typed nothing ("Edit with agent")."""
-    own = [b for b in blocks if b.get("type") == "text" and not str(b.get("text", "")).startswith(CONTEXT_PREFIXES)]
+    own = [b for b in blocks if b.get("type") == "text" and not str(b.get("text", "")).startswith(_TURN_CONTEXT_PREFIXES)]
     return prompt_text(own)
 
 
@@ -206,7 +212,7 @@ def _pod_input_text(blocks: list[dict]) -> str:
     typed text, each text block is its own paragraph, as the in-process
     harness sees them; otherwise the same text prompt_text gives."""
     texts = [b for b in blocks if b.get("type") == "text"]
-    if any(str(b.get("text", "")).startswith(CONTEXT_PREFIXES) for b in texts):
+    if any(str(b.get("text", "")).startswith(_TURN_CONTEXT_PREFIXES) for b in texts):
         return "\n\n".join(b["text"] for b in texts)
     return prompt_text(blocks)
 
@@ -926,6 +932,7 @@ class ResponsesHandler:
     # Same reason: no language line unless a request named one.
     ui_locale: str | None = None
     schedule_id: str | None = None
+    schedule_timezone: str | None = None
 
     def __init__(
         self,
@@ -935,6 +942,7 @@ class ResponsesHandler:
         mindshub_bearer: str = "",
         ui_locale: str | None = None,
         schedule_id: str | None = None,
+        schedule_timezone: str | None = None,
     ) -> None:
         self.principal = principal
         # The app's language, normalized from X-Cowork-UI-Locale
@@ -966,6 +974,9 @@ class ResponsesHandler:
         # read from the request or the conversation: a person chatting in a
         # run's conversation makes ordinary edits.
         self.schedule_id = schedule_id
+        # The run's schedule's time zone, so the turn is told the task's
+        # local date and time. Set by the scheduler only, like schedule_id.
+        self.schedule_timezone = schedule_timezone
         # The instant first take, started beside the gate by
         # _route_request and handed to the turn's producer if it delegates.
         self.first_take: FirstTake | None = None
@@ -4604,6 +4615,12 @@ class ResponsesHandler:
                 blocks.append({"type": "text", "text": doc_context_block(request.doc_context.model_dump(exclude_none=True))})
             if request.output == "doc":
                 blocks.append({"type": "text", "text": DOC_OUTPUT_NOTE})
+
+        if self.schedule_timezone is not None:
+            blocks.append({
+                "type": "text",
+                "text": run_clock_block(self.schedule_timezone, datetime.now(timezone.utc)),
+            })
 
         # Extract text input
         if isinstance(request.input, str):

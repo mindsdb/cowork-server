@@ -2454,6 +2454,11 @@ class AntonHarness:
                 # brief when the agent acts first); without it the tool hands
                 # the content to the agent. Dropped by an anton without the field.
                 **supported_kwargs(ChatSessionConfig, tool_messages=tool_messages),
+                # Chart blocks, inline artifacts and widgets (ENG-4684), which
+                # this chat draws: on unless the agent setting turned them off
+                # (ENG-4904). Dropped by an anton without the field, which
+                # still decides from `surface`.
+                **supported_kwargs(ChatSessionConfig, inline_visuals=user.inline_visuals is not False),
                 # The app's language (ENG-4149): one line in anton's prompt.
                 # Dropped by an anton without the field, which then answers
                 # in the user's language as it always has.

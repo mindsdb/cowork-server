@@ -27,6 +27,7 @@ from cowork.db.scoped import (
 from cowork.db.units import FilesystemBusy, run_db
 from cowork.handlers.turn_errors import MODEL_UNAVAILABLE_CODES
 from cowork.models.schedule import Schedule, ScheduleRun
+from cowork.schedule_lifecycle import ScheduleEvent, apply
 from cowork.schedule_timing import missed_slots, next_future_occurrence
 from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus, RunTrigger, resolve_schedule_model
 from cowork.services.schedules import (
@@ -138,7 +139,7 @@ _MISSED_RUN_LOOKBACK = timedelta(days=7)
 
 def _advance_next_run_at(schedule: Schedule, session) -> None:
     if schedule.cadence == Cadence.once:
-        schedule.enabled = False
+        apply(schedule, ScheduleEvent.one_off_ran)
         session.add(schedule)
         return
 
@@ -264,6 +265,7 @@ class _ScheduledTurn:
     model: str | None
     project_id: UUID | None
     disabled_connections: list[dict] | None = None
+    timezone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -587,6 +589,7 @@ def _read_schedule(session: ScopedSession, *, schedule_id: UUID) -> _ScheduledTu
         model=schedule.model,
         project_id=schedule.project_id,
         disabled_connections=schedule.disabled_connections or None,
+        timezone=schedule.timezone,
     )
 
 
@@ -697,7 +700,8 @@ def _record_turn_outcome(
 
     def settle(schedule: Schedule) -> None:
         # Always consume the cron slot: the schedule stays due otherwise and
-        # the loop would immediately restart the run the user killed.
+        # the loop would immediately restart the run the user killed. A
+        # one-off's cron run uses up its time.
         if not is_manual:
             _advance_next_run_at(schedule, session)
             if (
@@ -713,14 +717,13 @@ def _record_turn_outcome(
         if outcome.status is None:
             # A success of either kind ends the failure streak.
             count_settled_slot(session, schedule_id, failed=False)
-        if schedule.cadence == Cadence.once and (
-            not is_manual or (schedule.missed_at is not None and end.outcome == AttemptOutcome.completed)
+        if (
+            is_manual and schedule.cadence == Cadence.once
+            and schedule.missed_at is not None and end.outcome == AttemptOutcome.completed
         ):
-            # A successful Run now resolves an already-missed one-off. Active
-            # and paused one-offs keep their scheduled occurrence.
-            schedule.enabled = False
-            schedule.missed_at = None
-            schedule.paused_at = None
+            # Older rows can have both missed_at and paused_at. A successful
+            # Run now consumes their missed occurrence too.
+            apply(schedule, ScheduleEvent.one_off_ran)
             session.add(schedule)
 
     settle(schedule)
@@ -954,6 +957,7 @@ async def _execute_schedule(
             # request in flight. The handler opens its own short sessions.
             stream = await ResponsesHandler(
                 principal=scheduled.principal, interactive=False, schedule_id=str(schedule_id),
+                schedule_timezone=scheduled.timezone,
             ).handle(turn_request)
             # handle() returns once it has started the turn's producer, which
             # saves the question first. A refusal before that, such as the
