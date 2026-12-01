@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import time
 from collections.abc import Iterator
-from typing import TypeGuard
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import TemporaryDirectory
 
 import httpx
 
@@ -46,78 +44,36 @@ def _is_served(row: dict) -> bool:
     return row.get("visibility") == "list" or "context_window" in row
 
 
-def _is_catalog(payload: object) -> TypeGuard[dict]:
-    models = payload.get("models") if isinstance(payload, dict) else None
-    return isinstance(models, list) and all(
-        isinstance(row, dict) and isinstance(row.get("slug"), str) for row in models
-    )
-
-
-def _saved_path(saved_dir: Path, client_version: str) -> Path:
-    # Each row carries Codex's agent prompt for one client version.
-    return saved_dir / f"model-catalog-{re.sub(r'[^A-Za-z0-9._-]', '_', client_version)}.json"
-
-
-def _save(path: Path, payload: object) -> None:
-    try:
-        with NamedTemporaryFile(
-            dir=path.parent, suffix=".tmp", mode="w", encoding="utf-8", delete_on_close=False,
-        ) as staged:
-            json.dump(payload, staged)
-            staged.close()
-            Path(staged.name).replace(path)
-    except OSError as exc:
-        logger.warning("Could not save the Codex model catalog: %s", exc)
-
-
-def _load_saved(path: Path) -> dict | None:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return payload if _is_catalog(payload) else None
-
-
 @contextmanager
 def model_catalog(
     endpoint: str,
     token: str,
     client_version: str,
     model: str,
-    saved_dir: Path | None = None,
 ) -> Iterator[Path | None]:
     """Load native metadata through the scoped proxy for one app-server lifetime.
-
-    The last catalog that loaded is kept in ``saved_dir`` and stands in when a
-    fetch fails, so one slow or refused request doesn't cost a task its
-    metadata and its approval reviewer.
 
     Yields None when the selected model has no usable row, so Codex starts on
     its bundled fallback metadata as it did before the catalog existed. Older
     gateways list only moving aliases, and pinned versions must keep working.
     """
-    saved = _saved_path(saved_dir, client_version) if saved_dir else None
     try:
         payload = _fetch_models(endpoint, token, client_version)
-        if not _is_catalog(payload):
-            raise ValueError("MindsHub returned no native Codex model catalog")
     except (httpx.HTTPError, ValueError) as exc:
-        payload = _load_saved(saved) if saved else None
         logger.warning(
-            "Codex model catalog unavailable for %s (%s: %s); %s",
-            model, type(exc).__name__, exc,
-            "using the last one that loaded" if payload is not None else "using fallback metadata",
-            extra={"event": "codex_catalog_unavailable", "model": model, "error_type": type(exc).__name__,
-                   "saved_catalog": payload is not None},
+            "Codex model catalog unavailable; using fallback metadata for %s: %s", model, exc,
+            extra={"event": "codex_catalog_unavailable", "model": model, "error_type": type(exc).__name__},
         )
-        if payload is None:
-            yield None
-            return
-    else:
-        if saved:
-            _save(saved, payload)
+        yield None
+        return
 
-    models = payload["models"]
+    models = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(models, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("slug"), str) for row in models
+    ):
+        logger.warning("MindsHub returned no native Codex model catalog; using fallback metadata for %s", model)
+        yield None
+        return
     # A hidden row is either a pinned version, kept out of the picker but
     # served, or an override for a bundled model MindsHub does not serve. Only
     # the served kind carries a context window.

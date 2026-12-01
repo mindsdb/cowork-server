@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import os
 import stat
 import sys
 import tomllib
@@ -116,93 +115,6 @@ def test_catalog_runs_a_pinned_version_from_its_hidden_row(monkeypatch, catalog)
 def test_catalog_falls_back_on_fetch_failure(monkeypatch, status):
     mock_catalog(monkeypatch, {"error": "upstream error"}, status)
     with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable") as path:
-        assert path is None
-
-
-def mock_responses(monkeypatch, *responses):
-    """Answer each catalog request with the next response, or raise it."""
-    queue = list(responses)
-    client_class = httpx.Client
-
-    def respond(request):
-        response = queue.pop(0)
-        if isinstance(response, Exception):
-            raise response
-        return response
-
-    monkeypatch.setattr(
-        codex_models.httpx, "Client",
-        lambda **kwargs: client_class(transport=httpx.MockTransport(respond), **kwargs),
-    )
-
-
-def _rows(path: Path) -> list[str]:
-    return [row["slug"] for row in json.loads(path.read_text())["models"]]
-
-
-@pytest.mark.parametrize("failure", [
-    httpx.Response(500, json={"error": "upstream error"}),
-    httpx.Response(429, json={"error": "slow down"}),
-    httpx.ReadTimeout("Timed out"),
-    httpx.Response(200, content=b"not JSON"),
-    httpx.Response(200, json={"data": []}),
-])
-def test_catalog_falls_back_to_the_last_one_that_loaded(monkeypatch, tmp_path, catalog, failure):
-    mock_responses(monkeypatch, httpx.Response(200, json=catalog), failure)
-    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable", saved_dir=tmp_path) as path:
-        assert path is not None
-    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable", saved_dir=tmp_path) as path:
-        assert path is not None
-        assert _rows(path) == ["fable"]
-        assert json.loads(path.read_text())["models"][0]["auto_review_model_override"] == "fable"
-
-
-def test_overlapping_catalog_saves_publish_each_writers_own_data(monkeypatch, tmp_path, catalog):
-    path = tmp_path / "catalog.json"
-    other_catalog = {"models": [{"slug": "another-model"}]}
-    replace = os.replace
-
-    def finish_other_save_first(source, target):
-        monkeypatch.setattr(os, "replace", replace)
-        codex_models._save(path, other_catalog)
-        assert codex_models._load_saved(path) == other_catalog
-        return replace(source, target)
-
-    monkeypatch.setattr(os, "replace", finish_other_save_first)
-    codex_models._save(path, catalog)
-    assert codex_models._load_saved(path) == catalog
-    assert list(tmp_path.iterdir()) == [path]
-
-
-def test_a_newer_catalog_replaces_the_saved_one(monkeypatch, tmp_path, catalog):
-    newer = json.loads(json.dumps(catalog))
-    newer["models"].append({**catalog["models"][0], "slug": "fable-2"})
-    mock_responses(
-        monkeypatch,
-        httpx.Response(200, json=catalog),
-        httpx.Response(200, json=newer),
-        httpx.Response(500, json={}),
-    )
-    for _ in range(3):
-        with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable", saved_dir=tmp_path) as path:
-            rows = _rows(path)
-    assert rows == ["fable", "fable-2"]
-
-
-def test_a_saved_catalog_serves_only_its_own_client_version(monkeypatch, tmp_path, catalog):
-    # Every row carries the agent prompt of the Codex version that fetched it.
-    mock_responses(monkeypatch, httpx.Response(200, json=catalog), httpx.Response(500, json={}))
-    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable", saved_dir=tmp_path):
-        pass
-    with codex_models.model_catalog("http://proxy", "token", "0.148.0", "fable", saved_dir=tmp_path) as path:
-        assert path is None
-
-
-@pytest.mark.parametrize("bad", [{"models": [{"no": "slug"}]}, "not a catalog"])
-def test_an_unusable_saved_catalog_is_ignored(monkeypatch, tmp_path, bad):
-    (tmp_path / "model-catalog-0.147.0.json").write_text(json.dumps(bad))
-    mock_responses(monkeypatch, httpx.Response(500, json={}))
-    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable", saved_dir=tmp_path) as path:
         assert path is None
 
 
@@ -424,15 +336,12 @@ def test_session_tells_the_person_once_that_approvals_come_to_them(monkeypatch, 
     session.close()
 
 
-def test_session_keeps_the_reviewer_on_a_saved_catalog(monkeypatch, tmp_path, catalog):
-    mock_responses(monkeypatch, httpx.Response(200, json=catalog), httpx.Response(503, json={}))
-    first = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
-    first.session.close()
-    second = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
-    assert "model_catalog_json" in second.started[0]
-    assert second.thread_params[0]["approvalsReviewer"] == "auto_review"
-    assert not second.session._reviewer_notice_pending
-    second.session.close()
+def test_session_with_a_catalog_keeps_the_reviewer_without_a_notice(monkeypatch, tmp_path, catalog):
+    mock_catalog(monkeypatch, catalog)
+    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    assert start.thread_params[0]["approvalsReviewer"] == "auto_review"
+    assert not start.session._reviewer_notice_pending
+    start.session.close()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")

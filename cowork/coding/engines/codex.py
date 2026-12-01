@@ -273,7 +273,6 @@ class CodexEngineSession:
                 config.inference_api_key,
                 client_config.client_version,
                 config.model,
-                saved_dir=codex_home,
             ))
             if catalog_path:
                 client_config.config_overrides += (
