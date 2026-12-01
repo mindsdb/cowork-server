@@ -1458,6 +1458,14 @@ def _classify_turn_error(
     if isinstance(exc, SealedRecordError):
         return GENERIC_TURN_ERROR_CODE, f"{exc} Ask your operator: Cowork's log names it too."
 
+    # A desktop project's .anton, or an entry in it, the server won't use. The
+    # message names the folder or entry relative to the project and what to
+    # do, never a full path or a value.
+    from cowork.common.private_project import PrivateFolderRefused
+
+    if isinstance(exc, PrivateFolderRefused):
+        return GENERIC_TURN_ERROR_CODE, str(exc)
+
     # anton's model-call deadline. Its message is curated copy that names the
     # deadline, so it passes through. Checked before every rung that walks the
     # cause chain: anton raises it `from None` inside the deadline's handler,

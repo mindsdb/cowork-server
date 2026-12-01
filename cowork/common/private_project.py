@@ -1,0 +1,3057 @@
+"""Keep a desktop project's .anton private to its user before the server or anton uses it.
+
+On the desktop (AppSettings.protect_desktop_project_dirs), each turn, memory
+save and files-API write under .anton goes through private_project_folder
+first. So does each read of an existing .anton (check_before_reading), since
+an older build left the folder open to other accounts and a read can come
+before any turn. It makes .anton, and for memory .anton/memory, owner-only: mode 0700 on
+POSIX, and on Windows a protected access list that grants SYSTEM,
+Administrators and the user. A folder another account owns is refused. It then
+checks the entries the server and anton read or write there: an entry another
+account owns, or a link into another account's file, is refused, and a file of
+the user's with a second name is rewritten as a single-name file, which keeps
+its bytes and the owner's mode bits, is at least 0600, and cuts the other name.
+
+Once .anton is private, one walk checks every entry below it the same way
+(_check_tree_once), and leaves a marker so it runs only once. A use that has
+to close .anton or .anton/memory again walks again, whatever the marker says,
+since another account may have added an entry while it was open. A marker
+counts only when it is a regular file with one name, the user owns it, it has
+no group or other mode bits on POSIX, and it holds the marker's JSON body. A
+file another account planted at the marker's name, or one of the user's files
+renamed to it, never counts.
+
+A filesystem that keeps no modes, such as WSL's ``/mnt/c``, exFAT or an SMB
+share, or a Windows drive with no access lists, such as FAT or exFAT, leaves
+the folder as it is, with a warning: no mode protects a folder there, and
+refusing would stop the user without stopping any reader. A mount that reports
+one foreign owner for every entry, such as a VirtualBox shared folder or a
+Windows share that reports the server's own owners, is used the same way; a
+probe file tells it apart from a folder another account owns. On a local
+Windows volume a foreign owner is refused without a probe.
+
+anton and cowork apply the same rules to the folders they protect, and pin the
+same access-list cases (sddl_is_owner_only).
+
+A file in a folder the user had before the upgrade, such as ~/.anton/.env or
+the OAuth state file in the Cowork home, is read only when it is the user's
+own (is_the_users_file, read_the_users_file): a regular file the user owns,
+judged by the same owner rules and probe. A folder there whose files the
+server or anton reads by name, such as the global memory tier or a skill, is
+used only while every entry in it is the user's (first_entry_not_the_users).
+A file the server appends to there by its fixed name, such as a turn's
+stream buffer, is never written through: anything at the name but the user's
+own single-name file is replaced first (open_the_users_file_to_append). The
+folder the server makes for each conversation or Code task to hold such files
+must be a real folder the user owns, not a link (the_users_folder).
+
+pywin32 is a Windows-only dependency, so every ``win32*`` import here sits
+inside a function that runs only on Windows.
+"""
+
+from __future__ import annotations
+
+import errno
+import functools
+import logging
+import ntpath
+import os
+import re
+import secrets
+import shutil
+import stat
+import sys
+import threading
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, closing, contextmanager, suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import BinaryIO, NamedTuple, TextIO
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_serializer
+
+from cowork.common.paths import (
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    PinnedDir,
+    dir_atomic_writer,
+    dir_lstat,
+    dir_mkdir,
+    dir_open,
+    dir_replace,
+    dir_rmdir,
+    dir_scandir,
+    dir_stat,
+    dir_unlink,
+    is_child_name,
+    open_fd,
+    open_pinned_child,
+    pinned_dir,
+    read_bounded,
+)
+
+logger = logging.getLogger(__name__)
+
+#: The owners a private folder may have on Windows besides the user. An
+#: administrator can already read the folder, and SYSTEM is the operating
+#: system, so neither adds a reader. anton and cowork accept the same three.
+ADMINISTRATORS_SID = "S-1-5-32-544"
+SYSTEM_SID = "S-1-5-18"
+
+#: OWNER RIGHTS: whoever owns the object. The owner-only list never grants it,
+#: so a change of owner can't carry full control with it.
+_OWNER_RIGHTS_SID = "S-1-3-4"
+
+#: GetVolumeInformation's flag for a volume that stores access lists. NTFS and
+#: ReFS set it; FAT, FAT32 and exFAT don't.
+_FILE_PERSISTENT_ACLS = 0x00000008
+
+#: The reparse tag bit that symbolic links and junctions carry. Cloud-file
+#: tags, such as OneDrive's, don't.
+_NAME_SURROGATE = 0x20000000
+
+#: The chmod errors that mean a filesystem keeps no modes. Any other error,
+#: such as EIO, ENOSPC or EROFS, is a real failure and raises.
+_MODES_NOT_KEPT_ERRNOS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
+
+#: The entries directly in .anton that the server or anton reads or writes.
+#: Each is checked before either uses it (_check_entries).
+_ANTON_ENTRIES = (
+    ".env",
+    "anton.md",
+    "memory",
+    "episodes",
+    "context",
+    "artifacts",
+    "skill_drafts",
+    "uploads",
+    "output",
+    "explainability",
+    "scratchpad-sessions",
+    "scratchpad-venvs",
+)
+
+#: The folders in .anton that hold code the user runs and that the
+#: scratchpad makes again when they are missing: its environments, and the
+#: saved sessions the next scratchpad loads with dill. anton's
+#: SCRATCHPAD_FOLDERS (anton/workspace.py) names the same two, and its walk
+#: removes them by the same rule (_remove_scratchpad_folders_others_could_write).
+_SCRATCHPAD_FOLDERS = ("scratchpad-sessions", "scratchpad-venvs")
+
+#: The mode bits that let the group or others write an entry.
+_SHARED_WRITE_BITS = stat.S_IWGRP | stat.S_IWOTH
+
+#: The marker the one-time walk of a project's .anton leaves there
+#: (_check_tree_once). anton's ``PRIVATE_TREE_MARKER``
+#: (anton/utils/private_dir.py) is the same name with the same body, so a
+#: folder one of them walked is not walked again by the other.
+PRIVATE_TREE_MARKER = ".private-tree-checked"
+#: The names the marker may have, in order. Another account that could write
+#: .anton before it was private could have put an entry at the first name, so
+#: the marker then goes to the second. anton's ``_marker_names`` and cowork's
+#: ``markerNames`` use the same two.
+_TREE_MARKERS = (PRIVATE_TREE_MARKER, f"{PRIVATE_TREE_MARKER}.done")
+#: A marker is a few dozen bytes; a larger file at its name is no marker.
+#: anton's ``_MARKER_MAX_BYTES`` is the same bound.
+_MARKER_MAX_BYTES = 4096
+
+#: One lock per .anton, by its device and file number, for its entry checks
+#: and its first walk (_entry_checks_lock).
+_ENTRY_CHECKS: dict[tuple[int, int] | str, threading.Lock] = {}
+_ENTRY_CHECKS_GUARD = threading.Lock()
+
+
+class PrivateTreeMarker(BaseModel):
+    """The JSON body of the walk's marker: when the walk finished.
+
+    cowork's markers carry the same ``tightenedAt`` field, as an ISO 8601
+    time. The server writes it as anton's ``_MarkerBody``
+    (anton/utils/private_dir.py) does, in UTC to the millisecond with a
+    ``Z``, so the two apps leave byte-identical bodies.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    tightened_at: datetime = Field(alias="tightenedAt", strict=True)
+
+    @field_serializer("tightened_at")
+    def _as_anton_writes_it(self, value: datetime) -> str:
+        return value.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+_WARNED_MODES_NOT_KEPT: set[str] = set()
+
+_PROJECT_IS_A_LINK = (
+    "The project folder is a link, so Cowork can't keep its .anton folder private. "
+    "Add the folder the link points to as the project instead."
+)
+_PARENT_IS_A_LINK = (
+    "The folder that holds the project is a link, so Cowork can't keep the project's "
+    ".anton folder private. Add the project from the folder the link points to instead."
+)
+
+
+class PrivateFolderRefused(PermissionError):
+    """A private folder, or an entry in it, that the server won't use.
+
+    The folder is a project's .anton, or a folder the user had in the home
+    folder before the upgrade, such as the global memory tier
+    (check_the_users_folder). The message names the folder or entry, relative
+    to the project or from ``~``, says which case it is, and what the user can
+    do about it. ``reason`` names the case in a word for a log line, such as
+    ``another_account``, ``link`` or ``read_only``. A turn shows the message
+    as it is (friendly_turn_error), and a request answers 409 with it.
+    """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class _Protected(NamedTuple):
+    """A private folder, pinned, and what its filesystem records."""
+
+    folder: PinnedDir
+    # False where every entry reports one foreign owner (_records_no_owner,
+    # _windows_owner_is_kept) or a Windows volume keeps no access lists: owner
+    # checks there would refuse the user's own files, so _check_entries and
+    # the walk skip them.
+    owners_kept: bool
+    # False where the folder is not 0700 after the pin, because its
+    # filesystem keeps no modes or records no owner, and on Windows, which
+    # keeps no POSIX modes. A marker's mode says nothing there.
+    modes_kept: bool
+    # True when this use had to close the folder: the pin changed its mode
+    # to 0700, or Windows took the owner-only list only now. It may have been
+    # open to other accounts until then, so the walk's marker counts for
+    # nothing in this use (_check_tree_once).
+    closed_this_run: bool
+
+
+class _WindowsChecked(NamedTuple):
+    """What the checks of a Windows folder found (_windows_directory)."""
+
+    # False where the volume keeps no access lists or records no owner
+    # (_windows_owner_is_kept), so the folder is used as it is.
+    owners_kept: bool
+    # True when the folder took the owner-only list in this use.
+    closed_this_run: bool
+
+
+#: A Windows folder that is used as it is, with no list and no owner checks.
+_USED_AS_IT_IS = _WindowsChecked(owners_kept=False, closed_this_run=False)
+
+
+def _is_a_link(relative: str) -> str:
+    """The refusal for a private folder that is itself a link, and how to fix it."""
+    return (
+        f"{relative} in the project is a link, so Cowork can't keep it private. "
+        f"Remove the link, and Cowork makes a private {relative} folder in its place."
+    )
+
+
+def _belongs_to_another_account(relative: str) -> str:
+    """The refusal for a folder or entry another account owns, named relative to the project."""
+    return (
+        f"{relative} in the project belongs to another account on this computer, so Cowork "
+        "won't use it. Remove it, or ask an administrator to, and try again."
+    )
+
+
+def _links_outside_the_account(relative: str) -> str:
+    """The refusal for a link to another account's file, or to nothing, named relative to the project."""
+    return (
+        f"{relative} in the project is a link to a file that belongs to another account on "
+        "this computer, or to nothing, so Cowork won't use it. Remove the link and try again."
+    )
+
+
+def _could_not_check(relative: str) -> str:
+    """The refusal for an entry the one-time walk may not read, named relative to the project.
+
+    On Windows only another account can keep this account from reading an
+    entry's owner, so the message names that case.
+    """
+    return (
+        f"Cowork can't read {relative} in the project to check it, so it may belong to another "
+        "account on this computer. Give your account read access to it, or remove it, and try again."
+    )
+
+
+def _walk_not_finished(relative: str, *, entry: str, cause: str) -> str:
+    """The refusal for a one-time walk of ``relative`` that stopped at ``entry``, and why."""
+    return (
+        f"Cowork couldn't finish checking the entries in {relative} in the project: it stopped "
+        f"at {entry} ({cause}). Try again, and Cowork checks them again."
+    )
+
+
+def _not_removed(relative: str, exc: OSError) -> str:
+    """The refusal for a scratchpad folder, named relative to the project, that other accounts could write and that Cowork couldn't remove."""
+    return (
+        f"Cowork could not remove {relative} in the project, which other accounts could write "
+        f"({exc.strerror or exc}), so it won't use this folder. Remove it, then try again."
+    )
+
+
+def _list_not_applied(relative: str) -> str:
+    """The refusal for a Windows folder the user owns that won't take the owner-only list."""
+    return (
+        f"Cowork couldn't make {relative} in the project private: Windows refused its "
+        "owner-only access list. Check that your account can change the folder's "
+        "permissions, and try again."
+    )
+
+
+def _permissions_not_changed(relative: str, exc: OSError) -> PrivateFolderRefused:
+    """The refusal for a POSIX folder or file the user owns whose mode change failed for a reason other than a filesystem that keeps no modes (_MODES_NOT_KEPT_ERRNOS).
+
+    It keeps the error's errno, so a caller can still tell EIO from EROFS,
+    and its message names ``relative``, the entry relative to the project.
+
+    A read-only disk (EROFS) is refused as such, on a read too
+    (check_before_reading): an older .anton that is open to other accounts
+    stays open there, so Cowork uses such a project's .anton only once it is
+    on a disk Cowork can write. R4 lets only a filesystem that keeps no
+    modes through.
+    """
+    message = (
+        f"Cowork couldn't make {relative} in the project private: changing its permissions failed "
+        f"({exc.strerror or exc}). Check that the disk that holds the project is writable, and try again."
+    )
+    reason = "permissions_not_changed"
+    if exc.errno == errno.EROFS:
+        message += (
+            " Cowork uses .anton only once it is private, so on a read-only disk it can't use the "
+            "project's .anton: copy the project to a disk you can write."
+        )
+        reason = "read_only"
+    refusal = PrivateFolderRefused(message, reason=reason)
+    refusal.errno = exc.errno
+    return refusal
+
+
+def _warn_modes_not_kept(path: Path, reason: str) -> None:
+    """Warn once per folder that its filesystem keeps no private permissions."""
+    key = os.path.normcase(os.path.abspath(path))
+    if key in _WARNED_MODES_NOT_KEPT:
+        return
+    _WARNED_MODES_NOT_KEPT.add(key)
+    logger.warning(
+        "The filesystem keeps no private permissions for a project folder; it is used as it is",
+        extra={"event": "private_folder_modes_not_kept", "reason": reason},
+    )
+
+
+def owner_sid_is_accepted(owner_sid: str, *, user_sid: str) -> bool:
+    """Whether a Windows folder ``owner_sid`` owns can hold ``user_sid``'s private
+    data: the user, Administrators or SYSTEM. Any other owner can rewrite the
+    folder's access list, so it keeps full control whatever the list says."""
+    return owner_sid in {user_sid, ADMINISTRATORS_SID, SYSTEM_SID}
+
+
+_SDDL_DACL = re.compile(r"D:(?P<flags>[A-Z_]*)(?P<aces>(?:\([^()]*\))*)")
+_SDDL_ACE = re.compile(r"\(([^()]*)\)")
+_SDDL_DACL_FLAG = re.compile(r"NO_ACCESS_CONTROL|AI|AR|P")
+_SDDL_ALIASES = {"SY": SYSTEM_SID, "BA": ADMINISTRATORS_SID}
+# The machine's own administrator and guest accounts have aliases of their own.
+_SDDL_ACCOUNT_ALIASES = {"LA": "500", "LG": "501"}
+
+
+def _trustee_is(trustee: str, sid: str) -> bool:
+    """Whether an SDDL entry's trustee names ``sid``, by the SID or by its alias."""
+    if trustee == sid or _SDDL_ALIASES.get(trustee) == sid:
+        return True
+    rid = _SDDL_ACCOUNT_ALIASES.get(trustee)
+    return rid is not None and sid.startswith("S-1-5-21-") and sid.rsplit("-", 1)[1] == rid
+
+
+def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
+    """Whether a folder's access list, as SDDL, is already the owner-only list.
+
+    It is when the list is protected (``D:P``), no entry is inherited (no
+    ``ID`` flag), and SYSTEM, Administrators and the user each have full
+    control that passes to files and folders below (``A;OICI;FA``, without
+    ``IO``). Windows writes full control as ``FA``, so a hex mask doesn't
+    count, and a grant may carry other flags beside OI and CI, such as
+    ``NP``. Other explicit entries may stay: once the folder's owner is
+    checked, only the user or an administrator can have added them. anton's
+    ``_sddl_is_owner_only`` and cowork's ``sddlIsOwnerOnly`` read a grant by
+    the same rule.
+    """
+    match = _SDDL_DACL.search(sddl)
+    if match is None or "P" not in _SDDL_DACL_FLAG.findall(match["flags"]):
+        return False
+    full_control: set[str] = set()
+    for ace in _SDDL_ACE.findall(match["aces"]):
+        fields = ace.split(";")
+        if len(fields) < 6:
+            return False
+        kind, ace_flags, rights, trustee = fields[0], fields[1], fields[2], fields[5]
+        # Each ACE flag is two letters, so "CIOI" holds CI and OI, not IO.
+        flags = {ace_flags[i : i + 2] for i in range(0, len(ace_flags), 2)}
+        if "ID" in flags:
+            return False
+        if kind == "A" and rights == "FA" and {"OI", "CI"} <= flags and "IO" not in flags:
+            full_control.add(trustee)
+    return all(
+        any(_trustee_is(trustee, sid) for trustee in full_control)
+        for sid in (SYSTEM_SID, ADMINISTRATORS_SID, user_sid)
+    )
+
+
+@contextmanager
+def pinned_project(base: Path) -> Iterator[PinnedDir]:
+    """Pin the project folder at ``base`` without following a link there.
+
+    A link at ``base`` raises PrivateFolderRefused saying so, since its .anton
+    would be wherever the link points. Windows pins by path, and
+    private_project_folder refuses the link there.
+    """
+    with ExitStack() as opened:
+        try:
+            project = opened.enter_context(pinned_dir(base, nofollow_base=True))
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR) and os.path.islink(base):
+                raise PrivateFolderRefused(_PROJECT_IS_A_LINK, reason="link") from exc
+            raise
+        yield project
+
+
+@contextmanager
+def private_project_folder(
+    project: PinnedDir, *, memory: bool = False, create: bool = True
+) -> Iterator[PinnedDir]:
+    """Yield the project's .anton, made private and checked, pinned through the caller's write.
+
+    With ``memory``, yield .anton/memory instead, made private the same way,
+    with each entry in it and in its ``topics`` folder checked too. The first
+    use also checks every entry below .anton once (_check_tree_once), and so
+    does any use that has to close .anton or .anton/memory again. Raises
+    PrivateFolderRefused for a folder or entry the server won't use. Without
+    ``create``, for a read, a missing .anton or .anton/memory raises
+    FileNotFoundError and nothing is made.
+
+    Two uses of one .anton at once, such as a turn and a memory save, run
+    these checks one after the other (_entry_checks_lock), and the folders
+    stay open through the caller's write once the lock is released.
+    Otherwise both would cut the same two-name file, and one would find a
+    file the other had just replaced.
+    """
+    with ExitStack() as folders:
+        if os.name == "nt":
+            # A Windows PinnedDir holds only a path. Hold the project and its
+            # parent so no other open may rename either while a private write
+            # uses that path (_windows_directory).
+            if project.path.parent != project.path:
+                folders.enter_context(
+                    _windows_directory(project.path.parent, link_refusal=_PARENT_IS_A_LINK)
+                )
+            folders.enter_context(_windows_directory(project.path, link_refusal=_PROJECT_IS_A_LINK))
+        anton = folders.enter_context(_private_child(project, ".anton", relative=".anton", create=create))
+        with _entry_checks_lock(anton.folder):
+            _check_entries(anton.folder, _ANTON_ENTRIES, relative=".anton", owners_kept=anton.owners_kept)
+            used = anton.folder
+            closed_this_run = anton.closed_this_run
+            if memory:
+                kept = folders.enter_context(
+                    _private_child(anton.folder, "memory", relative=".anton/memory", create=create)
+                )
+                _check_memory_entries(kept)
+                used = kept.folder
+                closed_this_run = closed_this_run or kept.closed_this_run
+            _check_tree_once(anton, relative=".anton", closed_this_run=closed_this_run)
+        yield used
+
+
+def check_before_reading(base: Path) -> None:
+    """On the desktop, check the existing .anton of the project at ``base`` before the server reads from it.
+
+    An older build left .anton open to other accounts, and a read, such as an
+    artifacts list, a preview or a file the files API serves, can come before
+    any turn, memory save or files-API write has checked the folder. So the
+    read runs the same checks first (private_project_folder), which also make
+    .anton private, and the one-time walk then has checked every entry below
+    it. A project with no .anton has nothing to read, and nothing is made.
+    Elsewhere, where the operator's modes stay (protect_desktop_project_dirs),
+    it does nothing. Raises PrivateFolderRefused for a folder or entry the
+    server won't use.
+    """
+    from cowork.common.settings.app_settings import get_app_settings
+
+    if not get_app_settings().protect_desktop_project_dirs:
+        return
+    with pinned_project(base) as project:
+        try:
+            dir_lstat(project, ".anton")
+        except FileNotFoundError:
+            return
+        with private_project_folder(project, create=False):
+            pass
+
+
+def folders_others_can_change(base: Path) -> list[Path]:
+    """The folders at or above the project at ``base`` in which another account could rename an entry.
+
+    anton reads the project's .anton and skills/ by name all through a turn,
+    after the turn's checks have closed them. An account that can change a
+    folder on the way can still rename either away and put its own in its
+    place. A folder counts when an account other than the user or root owns
+    it, or when its group or others may write it and it isn't sticky: in a
+    sticky folder only an entry's owner may rename it. The folders run from
+    ``base`` up to the home folder, or up to the filesystem root for a
+    project outside it, along the path and along the real path, so a link on
+    the way counts by the folder that holds it and by the folders it leads
+    through. Each chain is read from the top down, and stops at a folder of
+    the user's that the group and others may not enter, such as the Cowork
+    home, which the desktop keeps 0700: no other account reaches a folder
+    below it by name. A folder that can't be read is passed. POSIX modes
+    only; on Windows the caller doesn't ask.
+    """
+    homes = {os.path.abspath(Path.home()), os.path.realpath(Path.home())}
+    found: list[Path] = []
+    seen: set[tuple[int, int]] = set()
+    for start in (Path(os.path.abspath(base)), Path(os.path.realpath(base))):
+        chain: list[Path] = []
+        for folder in (start, *start.parents):
+            chain.append(folder)
+            if str(folder) in homes:
+                break
+        for folder in reversed(chain):
+            try:
+                st = os.stat(folder)
+            except OSError:
+                continue
+            if st.st_uid == os.geteuid() and not st.st_mode & (stat.S_IXGRP | stat.S_IXOTH):
+                break
+            others_can_change = st.st_uid not in (os.geteuid(), 0) or (
+                st.st_mode & _SHARED_WRITE_BITS and not st.st_mode & stat.S_ISVTX
+            )
+            if others_can_change and (st.st_dev, st.st_ino) not in seen:
+                found.append(folder)
+            seen.add((st.st_dev, st.st_ino))
+    return found
+
+
+def warn_of_folders_others_can_change(base: Path) -> None:
+    """Warn in one line when another account could rename an entry in a folder at or above the project at ``base`` (folders_others_can_change).
+
+    The desktop calls it once per turn, before the turn's checks. Such a
+    folder is the user's sharing model, as a team repository is, so the turn
+    goes on: the line names each folder and says how to close it. Windows
+    keeps no POSIX modes, so there it does nothing.
+    """
+    if os.name == "nt":
+        return
+    folders = folders_others_can_change(base)
+    if not folders:
+        return
+    logger.warning(
+        "Another account may be able to change %s, at or above this project: its group or others can write it, "
+        "or another account owns it. Such an account could rename the project's .anton or skills/ away while a "
+        "turn runs and put its own in its place. Run chmod g-w,o-w on each such folder that is yours, or move "
+        "the project into a folder only you can change",
+        ", ".join(shown_from_home(folder) for folder in folders),
+        extra={"event": "project_folder_others_can_change", "reason": "others_can_change"},
+    )
+
+
+def set_file_mode(fd: int, mode: int, *, folder: Path) -> None:
+    """Give the open file ``fd``, which a write is making in ``folder``, the mode ``mode``.
+
+    As for the private folder's own pin (_make_owner_only), EPERM, ENOTSUP,
+    EOPNOTSUPP and ENOSYS mean the filesystem keeps no modes, as on a mount
+    that records no owner, where a file this process makes reports another
+    account and so refuses its owner's chmod: the file is written as it is,
+    with the folder's one warning. Any other error raises the OSError, for
+    the caller to refuse the write with a message that names the file.
+    """
+    try:
+        os.fchmod(fd, mode)
+    except OSError as exc:
+        if exc.errno not in _MODES_NOT_KEPT_ERRNOS:
+            raise
+        _warn_modes_not_kept(folder, errno.errorcode[exc.errno])
+
+
+def set_private_file_mode(fd: int, mode: int, *, folder: Path, relative: str) -> None:
+    """set_file_mode for a file a write is making in the private ``folder``.
+
+    An error other than a filesystem that keeps no modes refuses, naming
+    ``relative``, the file relative to the project (_permissions_not_changed).
+    """
+    try:
+        set_file_mode(fd, mode, folder=folder)
+    except OSError as exc:
+        raise _permissions_not_changed(relative, exc) from exc
+
+
+@contextmanager
+def _private_child(parent: PinnedDir, name: str, *, relative: str, create: bool = True) -> Iterator[_Protected]:
+    """Create or open the folder ``name`` in ``parent``, check its owner and make it owner-only.
+
+    ``relative`` names the folder in a refusal, relative to the project.
+    Without ``create``, a missing folder raises FileNotFoundError and nothing
+    is made.
+    """
+    if create:
+        try:
+            dir_mkdir(parent, name, mode=0o700)
+        except FileExistsError:
+            pass
+    path = parent.path / name
+    if os.name == "nt":
+        if not create and not os.path.lexists(path):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), relative)
+        with _windows_directory(path, link_refusal=_is_a_link(relative), private_as=relative) as hold:
+            yield _Protected(
+                PinnedDir(None, path),
+                owners_kept=hold.checked.owners_kept,
+                modes_kept=False,
+                closed_this_run=hold.checked.closed_this_run,
+            )
+        return
+
+    child = _open_folder(parent, name, relative=relative)
+    try:
+        st = os.fstat(child.fd)
+        owners_kept = modes_kept = True
+        closed_this_run = False
+        if st.st_uid != os.geteuid():
+            if not _records_no_owner(child):
+                raise PrivateFolderRefused(_belongs_to_another_account(relative), reason="another_account")
+            _warn_modes_not_kept(path, "owner_not_kept")
+            owners_kept = modes_kept = False
+        elif stat.S_IMODE(st.st_mode) != 0o700:
+            try:
+                modes_kept = closed_this_run = _make_owner_only(child, path=path)
+            except OSError as exc:
+                raise _permissions_not_changed(relative, exc) from exc
+        yield _Protected(child, owners_kept=owners_kept, modes_kept=modes_kept, closed_this_run=closed_this_run)
+    finally:
+        child.close()
+
+
+def _open_folder(parent: PinnedDir, name: str, *, relative: str) -> PinnedDir:
+    """Open the folder ``name`` in ``parent`` without following a link, naming a link in the refusal."""
+    try:
+        return open_pinned_child(parent, name)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR) and _is_link(dir_lstat(parent, name)):
+            raise PrivateFolderRefused(_is_a_link(relative), reason="link") from exc
+        raise
+
+
+def _records_no_owner(folder: PinnedDir, *, strict: bool = False) -> bool:
+    """Whether the filesystem under ``folder`` records no owner.
+
+    A file this process just made there reports another account too, as on a
+    VirtualBox shared folder or a CIFS share mounted without ``uid=``. False
+    when the file reports this process's account, or can't be made: the
+    folder's foreign owner is then real, and the caller refuses it.
+    """
+    name = f".cowork-owner-probe-{secrets.token_hex(8)}"
+    try:
+        fd = dir_open(folder, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    except OSError:
+        if strict:
+            raise
+        return False
+    try:
+        return os.fstat(fd).st_uid != os.geteuid()
+    finally:
+        os.close(fd)
+        try:
+            dir_unlink(folder, name)
+        except OSError:
+            pass
+
+
+def _make_owner_only(folder: PinnedDir, *, path: Path, mode: int = 0o700) -> bool:
+    """Set the open folder's mode to ``mode``, an owner-only mode, or warn once that its filesystem keeps no modes.
+
+    Only EPERM, ENOTSUP, EOPNOTSUPP and ENOSYS, or a change the read-back
+    doesn't show, mean the filesystem keeps no modes. Any other error raises
+    the OSError, which each caller turns into a refusal that names the folder
+    (_private_child, _close_for_the_walk). Returns whether the folder now has
+    ``mode``.
+    """
+    try:
+        os.fchmod(folder.fd, mode)
+    except OSError as exc:
+        if exc.errno not in _MODES_NOT_KEPT_ERRNOS:
+            raise
+        _warn_modes_not_kept(path, errno.errorcode[exc.errno])
+        return False
+    if stat.S_IMODE(os.fstat(folder.fd).st_mode) != mode:
+        _warn_modes_not_kept(path, "mode_not_kept")
+        return False
+    return True
+
+
+def _is_link(st: os.stat_result) -> bool:
+    """Whether an lstat result is a symbolic link, or a Windows junction or other name surrogate."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_reparse_tag", 0) & _NAME_SURROGATE)
+
+
+def _check_memory_entries(memory: _Protected) -> None:
+    """Check each entry in .anton/memory, and in its ``topics`` folder when that is a real folder."""
+    with dir_scandir(memory.folder) as entries:
+        names = sorted(entry.name for entry in entries)
+    _check_entries(memory.folder, names, relative=".anton/memory", owners_kept=memory.owners_kept)
+    try:
+        topics_stat = dir_lstat(memory.folder, "topics")
+    except FileNotFoundError:
+        return
+    if _is_link(topics_stat) or not stat.S_ISDIR(topics_stat.st_mode):
+        return
+    topics = open_pinned_child(memory.folder, "topics")
+    try:
+        with dir_scandir(topics) as entries:
+            names = sorted(entry.name for entry in entries)
+        _check_entries(topics, names, relative=".anton/memory/topics", owners_kept=memory.owners_kept)
+    finally:
+        topics.close()
+
+
+def _check_entries(
+    folder: PinnedDir, names: Iterable[str], *, relative: str, owners_kept: bool
+) -> None:
+    """Check each of ``names`` in ``folder`` that exists, before the server or anton uses it.
+
+    An entry another account owns is refused. A link is used only when both
+    the link and what it points to are the user's, so a user's own
+    ``anton.md`` linked to ``../AGENTS.md`` keeps working. A file of the user's
+    with a second name is rewritten as a single-name file (_cut_second_name),
+    unless only the user can have made that name (_is_own_hard_link). Where the
+    filesystem records no owners, only that last rule applies.
+    """
+    for name in names:
+        try:
+            seen = dir_lstat(folder, name)
+        except FileNotFoundError:
+            continue
+        entry = f"{relative}/{name}"
+        if owners_kept and not _owned_by_user(folder, name, follow=False, relative=entry):
+            raise PrivateFolderRefused(_belongs_to_another_account(entry), reason="another_account")
+        if _is_link(seen):
+            if owners_kept and not _owned_by_user(folder, name, follow=True, relative=entry):
+                raise PrivateFolderRefused(
+                    _links_outside_the_account(entry), reason="link_outside_the_account"
+                )
+            continue
+        if stat.S_ISREG(seen.st_mode) and seen.st_nlink > 1 and not _is_own_hard_link(seen):
+            _cut_second_name(folder, name, seen=seen, relative=entry)
+
+
+def _owned_by_user(folder: PinnedDir, name: str, *, follow: bool, relative: str) -> bool:
+    """Whether the entry ``name`` in ``folder``, or with ``follow`` what it links to, is the user's.
+
+    False, too, for a link to nothing, to a place this process can't reach,
+    through a file, in a loop or past the longest name the system takes: none
+    of them is a file the user is known to own. ``relative`` names the entry
+    relative to the project, for a refusal on Windows.
+    """
+    if os.name == "nt":
+        return _windows_owned_by_user(folder.path / name, follow=follow, relative=relative)
+    try:
+        st = dir_stat(folder, name, follow_symlinks=follow)
+    except (FileNotFoundError, PermissionError):
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG):
+            return False
+        raise
+    return st.st_uid == os.geteuid()
+
+
+def _is_own_hard_link(st: os.stat_result) -> bool:
+    """Whether only the user can have given this file its second name.
+
+    On Linux with ``protected_hardlinks`` on, another account can link only a
+    file it can write, so a file no other account can write has only names the
+    user made. Such a file keeps its mode and its names. cowork's
+    ``isOwnHardLink`` is the same rule.
+    """
+    return not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and _hard_links_protected()
+
+
+@functools.cache
+def _hard_links_protected() -> bool:
+    """Whether the kernel refuses a hard link to a file the linking account can't write.
+
+    True on Linux with ``fs.protected_hardlinks`` on, and False elsewhere,
+    where the setting doesn't exist.
+    """
+    try:
+        return Path("/proc/sys/fs/protected_hardlinks").read_text(encoding="ascii").strip() == "1"
+    except OSError:
+        return False
+
+
+def is_the_users_file(path: Path) -> bool:
+    """Whether ``path`` names a file of the user's own: a regular file the user owns, or a link the user owns to one.
+
+    The owners are the private folder's: on POSIX this process's account, on
+    Windows the user, Administrators or SYSTEM. Where the filesystem records
+    no owner, every file reports one foreign owner, so every file there counts
+    as the user's (_entry_is_the_users). False for a missing file, a link to
+    nothing, anything but a regular file, and a file whose owner can't be read.
+    """
+    try:
+        with pinned_dir(path.parent) as folder:
+            return _entry_is_the_users(folder, path.name, seen=dir_lstat(folder, path.name), follow_links=True)
+    except OSError:
+        return False
+
+
+def check_sqlite_file(path: Path, *, remove_foreign: bool = False) -> bool:
+    """Return whether the file is foreign and, if requested, remove that checked entry.
+
+    Missing and owned files stay in place. Uncertain ownership stops startup
+    before SQLite can replay a recovery file or cleanup can discard it.
+    """
+    try:
+        with ExitStack() as held:
+            try:
+                folder = held.enter_context(pinned_dir(path.parent))
+                seen = dir_lstat(folder, path.name)
+            except FileNotFoundError:
+                return False
+            target = dir_stat(folder, path.name, follow_symlinks=True) if _is_link(seen) else seen
+            if not stat.S_ISREG(target.st_mode):
+                raise OSError(errno.EINVAL, "expected a regular database file")
+            if os.name == "nt":
+                foreign = not _windows_file_is_the_users(path, link=_is_link(seen), strict=True)
+            else:
+                foreign = (seen.st_uid != os.geteuid() or target.st_uid != os.geteuid()) and not _records_no_owner(
+                    folder, strict=True
+                )
+            if foreign and remove_foreign:
+                current = dir_lstat(folder, path.name)
+                if not seen.st_ino or not os.path.samestat(seen, current) or seen.st_ctime_ns != current.st_ctime_ns:
+                    raise OSError(errno.EBUSY, "the database file changed during verification")
+                try:
+                    dir_unlink(folder, path.name)
+                except OSError as exc:
+                    raise PrivateFolderRefused(
+                        f"Cowork couldn't remove {shown_from_home(path)} ({exc}). Check its permissions and restart Cowork.",
+                        reason="another_account",
+                    ) from exc
+            return foreign
+    except PrivateFolderRefused:
+        raise
+    except OSError as exc:
+        raise PrivateFolderRefused(
+            f"Cowork couldn't verify {shown_from_home(path)} ({exc}). Check its ownership and restart Cowork.",
+            reason="unreadable",
+        ) from exc
+
+
+def env_file_may_be_read(path: Path) -> bool:
+    """Whether a settings chain may keep the ``.env`` file at ``path``: it is missing, or it is the user's own.
+
+    A missing file stays in a chain, which reads it once Cowork writes one
+    there. Any other file, such as one another account planted while an older
+    build left its folder open, or a link to another account's file, is left
+    out, with a warning that names it from ``~`` when it is in the home folder.
+    """
+    if not os.path.lexists(path) or is_the_users_file(path):
+        return True
+    logger.warning(
+        "Left %s out of the settings: another account owns it, or it is a link to a file that isn't "
+        "yours. Remove it, or ask an administrator to, and restart Cowork",
+        shown_from_home(path),
+        extra={"event": "settings_file_left_out", "reason": "not_the_users"},
+    )
+    return False
+
+
+def shown_from_home(path: Path) -> str:
+    """``path`` as a log line or a refusal names it: from ``~`` when it is in the home folder, else in full."""
+    try:
+        return f"~/{path.relative_to(Path.home()).as_posix()}"
+    except ValueError:
+        return str(path)
+
+
+class EntryNotTheUsers(NamedTuple):
+    """An entry in a folder the user had before the upgrade that isn't the user's own (first_entry_not_the_users)."""
+
+    path: Path
+    # True when this account may not read the entry, or list the folder
+    # that holds it, so its owner can't be checked.
+    unreadable: bool
+
+    def refusal(self) -> PrivateFolderRefused:
+        """The refusal that names the entry from ``~`` and says what to do."""
+        shown = shown_from_home(self.path)
+        if self.unreadable:
+            return PrivateFolderRefused(
+                f"Cowork can't read {shown} to check it, so it may belong to another account on this "
+                "computer. Give your account read access to it, or remove it, and try again.",
+                reason="unreadable",
+            )
+        return PrivateFolderRefused(
+            f"{shown} belongs to another account on this computer, so Cowork won't use it. Remove it, "
+            "or ask an administrator to, and try again.",
+            reason="another_account",
+        )
+
+
+def first_entry_not_the_users(top: Path) -> EntryNotTheUsers | None:
+    """The first entry at or below the folder ``top`` that isn't the user's own, or None when every one is.
+
+    For a folder in the home folder from before the upgrade whose files the
+    server, or anton inside it, reads by name, such as the global memory
+    tier or a skill. An older build left such folders open to other accounts
+    where the umask allowed it. The desktop closes them before it starts the
+    server (cowork's home pass), so no other account can add an entry now,
+    but one it added then is still there. Each entry counts by its own owner,
+    as is_the_users_file counts a file: a link is neither followed nor
+    entered, and neither is a folder on another device. Where the filesystem
+    records no owner (_records_no_owner, or on Windows a volume or share
+    _windows_file_is_the_users finds records none), every entry counts as the
+    user's. None, too, for a missing ``top``. On POSIX each folder is read by
+    a descriptor, opened without following a link, relative to the folder
+    above it.
+
+    """
+    try:
+        with pinned_dir(top.parent) as parent:
+            return _HomeWalk().first_below(parent, top)
+    except FileNotFoundError:
+        return None
+    except PrivateFolderRefused:
+        raise
+    except PermissionError:
+        return EntryNotTheUsers(top, unreadable=True)
+
+
+class _HomeWalk:
+    """Check ownership on one filesystem below the supplied root."""
+
+    def __init__(self) -> None:
+        self._device: int | None = None
+        self._owners_recorded = True
+
+    def first_below(self, parent: PinnedDir, top: Path) -> EntryNotTheUsers | None:
+        """The first entry at or below ``top``, the entry ``top.name`` in ``parent``, that isn't the user's."""
+        found, enter = self._check(parent, top.name, top)
+        if found is not None or not enter:
+            return found
+        opened: list[tuple[PinnedDir, Path, list[str]]] = []
+        try:
+            listed = self._enter(parent, top.name, top)
+            if isinstance(listed, EntryNotTheUsers):
+                return listed
+            if listed is not None:
+                opened.append(listed)
+            while opened:
+                folder, path, names = opened[-1]
+                if not names:
+                    opened.pop()
+                    folder.close()
+                    continue
+                name = names.pop()
+                found, enter = self._check(folder, name, path / name)
+                if found is None and enter:
+                    listed = self._enter(folder, name, path / name)
+                    if isinstance(listed, EntryNotTheUsers):
+                        found = listed
+                    elif listed is not None:
+                        opened.append(listed)
+                if found is not None:
+                    return found
+        finally:
+            for folder, _path, _names in opened:
+                folder.close()
+        return None
+
+    def _check(self, folder: PinnedDir, name: str, path: Path) -> tuple[EntryNotTheUsers | None, bool]:
+        """The entry ``name`` in ``folder`` when it isn't the user's, and whether to enter it."""
+        try:
+            seen = dir_lstat(folder, name)
+        except FileNotFoundError:
+            return None, False
+        except PermissionError:
+            return EntryNotTheUsers(path, unreadable=True), False
+        if self._device is None:
+            self._device = seen.st_dev
+        if self._owners_recorded and not _home_entry_is_the_users(path, seen=seen):
+            if os.name == "nt" or not _records_no_owner(folder):
+                return EntryNotTheUsers(path, unreadable=False), False
+            # Every entry on this mount reports the same foreign owner.
+            self._owners_recorded = False
+        return None, stat.S_ISDIR(seen.st_mode) and not _is_link(seen) and seen.st_dev == self._device
+
+    def _enter(
+        self, folder: PinnedDir, name: str, path: Path
+    ) -> tuple[PinnedDir, Path, list[str]] | EntryNotTheUsers | None:
+        """The folder ``name`` in ``folder``, opened, with the names in it; None when it went."""
+        try:
+            child = open_pinned_child(folder, name)
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            return EntryNotTheUsers(path, unreadable=True)
+        try:
+            with dir_scandir(child) as entries:
+                names = sorted((entry.name for entry in entries), reverse=True)
+        except PermissionError:
+            child.close()
+            return EntryNotTheUsers(path, unreadable=True)
+        except BaseException:
+            child.close()
+            raise
+        return child, path, names
+
+
+def copy_project_skills(source: Path, destination: Path) -> list[tuple[Path, EntryNotTheUsers]]:
+    """Materialize each accepted skill in a fresh private turn directory."""
+    omitted = []
+    with ExitStack() as held:
+        scratch = held.enter_context(pinned_dir(destination.parent))
+        # A turn only publishes a fresh snapshot. Refuse a stale destination
+        # before an earlier turn's unchecked entries can become visible.
+        dir_mkdir(scratch, destination.name, mode=0o700)
+        private = held.enter_context(_private_child(scratch, destination.name, relative=destination.name, create=False))
+        protected = _volume_keeps_acls(destination, strict=True) if os.name == "nt" else private.modes_kept
+        if not private.owners_kept or not protected:
+            raise PrivateFolderRefused("Cowork could not make its turn skills private.", reason="permissions_not_changed")
+        try:
+            root = held.enter_context(the_users_folder(source))
+            with dir_scandir(root) as entries:
+                names = sorted(entry.name for entry in entries)
+        except FileNotFoundError:
+            return []
+        except PermissionError as exc:
+            return [(source, EntryNotTheUsers(source, unreadable=getattr(exc, "reason", "") != "another_account"))]
+        for name in names:
+            local = destination / name
+            found = _copy_skill_entry(root, name, local, ancestors=set())
+            if found:
+                omitted.append((source / name, found))
+                if local.is_dir():
+                    shutil.rmtree(local)
+                else:
+                    local.unlink(missing_ok=True)
+    return omitted
+
+
+def _copy_skill_entry(
+    parent: PinnedDir,
+    name: str,
+    destination: Path,
+    *,
+    ancestors: set[tuple[int, int]],
+    expected: os.stat_result | None = None,
+) -> EntryNotTheUsers | None:
+    """Copy an owned regular file or directory. Materialize owned links and refuse cycles."""
+    path = parent.path / name
+    try:
+        seen = dir_lstat(parent, name)
+        if expected is not None and not _is_link(seen) and not os.path.samestat(seen, expected):
+            return EntryNotTheUsers(path, unreadable=True)
+        if not _home_entry_is_the_users(path, seen=seen) and (os.name == "nt" or not _records_no_owner(parent)):
+            return EntryNotTheUsers(path, unreadable=False)
+        if _is_link(seen):
+            link_id = (seen.st_dev, seen.st_ino)
+            if not seen.st_ino or link_id in ancestors:
+                return EntryNotTheUsers(path, unreadable=True)
+            target_seen = dir_stat(parent, name, follow_symlinks=True)
+            if expected is not None and not os.path.samestat(target_seen, expected):
+                return EntryNotTheUsers(path, unreadable=True)
+            target_name = os.readlink(name, dir_fd=parent.fd) if parent.fd is not None else os.readlink(path)
+            if not os.path.samestat(seen, dir_lstat(parent, name)):
+                return EntryNotTheUsers(path, unreadable=True)
+            target = parent.path / target_name
+            target_folder = the_users_folder(target.parent) if os.name == "nt" else pinned_dir(target.parent)
+            with target_folder as target_parent:
+                resolved = dir_stat(target_parent, target.name, follow_symlinks=True)
+                if not target_seen.st_ino or not os.path.samestat(target_seen, resolved):
+                    return EntryNotTheUsers(path, unreadable=True)
+                return _copy_skill_entry(
+                    target_parent, target.name, destination, ancestors=ancestors | {link_id}, expected=target_seen
+                )
+        if stat.S_ISREG(seen.st_mode):
+            return _copy_skill_file(parent, name, destination, seen=seen)
+        identity = (seen.st_dev, seen.st_ino)
+        if not stat.S_ISDIR(seen.st_mode) or not seen.st_ino or identity in ancestors:
+            return EntryNotTheUsers(path, unreadable=True)
+        parent_device = os.fstat(parent.fd).st_dev if parent.fd is not None else parent.path.stat().st_dev
+        if seen.st_dev != parent_device:
+            return EntryNotTheUsers(path, unreadable=True)
+        with ExitStack() as held:
+            if os.name == "nt":
+                child = held.enter_context(the_users_folder(path))
+            else:
+                child = held.enter_context(closing(open_pinned_child(parent, name)))
+            current = os.fstat(child.fd) if child.fd is not None else path.lstat()
+            if not os.path.samestat(seen, current) or current.st_uid != seen.st_uid:
+                return EntryNotTheUsers(path, unreadable=True)
+            destination.mkdir(mode=0o700)
+            below = ancestors | {identity}
+            with dir_scandir(child) as entries:
+                for entry in entries:
+                    found = _copy_skill_entry(child, entry.name, destination / entry.name, ancestors=below)
+                    if found:
+                        return found
+        return None
+    except OSError:
+        return EntryNotTheUsers(path, unreadable=True)
+
+
+def _copy_skill_file(
+    parent: PinnedDir, name: str, destination: Path, *, seen: os.stat_result
+) -> EntryNotTheUsers | None:
+    """Read the checked file through its descriptor, preserving only owner access in the copy."""
+    path = parent.path / name
+    fd = dir_open(parent, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        opened = os.fstat(fd)
+        if not seen.st_ino or not os.path.samestat(seen, opened) or opened.st_uid != seen.st_uid:
+            return EntryNotTheUsers(path, unreadable=True)
+        if os.name == "nt" and _volume_keeps_acls(path):
+            import msvcrt
+
+            owner = _handle_owner_sid(msvcrt.get_osfhandle(fd))
+            _windows_owner_is_kept(
+                parent.path, held=parent.held, owner=owner, user_sid=_windows_user_sid(relative=name), relative=name
+            )
+        with destination.open("xb") as out:
+            shutil.copyfileobj(source, out)
+        finished = os.fstat(fd)
+        if (finished.st_ctime_ns, finished.st_mtime_ns) != (opened.st_ctime_ns, opened.st_mtime_ns):
+            return EntryNotTheUsers(path, unreadable=True)
+        if os.name != "nt":
+            destination.chmod(0o600 | (opened.st_mode & stat.S_IXUSR))
+    return None
+
+
+def check_the_users_folder(top: Path) -> None:
+    """Refuse the folder ``top`` while an entry at or below it isn't the user's own (first_entry_not_the_users).
+
+    Raises PrivateFolderRefused naming the entry from ``~``.
+    """
+    found = first_entry_not_the_users(top)
+    if found is not None:
+        raise found.refusal()
+
+
+def _home_entry_is_the_users(path: Path, *, seen: os.stat_result) -> bool:
+    """Whether the entry at ``path``, which lstat found as ``seen``, has one of a private folder's owners, by its own owner alone."""
+    if os.name == "nt":
+        return _windows_file_is_the_users(path, link=False)
+    return seen.st_uid == os.geteuid()
+
+
+def read_the_users_file(path: Path) -> bytes | None:
+    """The bytes of ``path`` when it is a regular file the user owns, read without following a link.
+
+    None for anything else at the name, such as a file another account owns
+    or a link, which the caller leaves unread. The owners are
+    is_the_users_file's. Raises FileNotFoundError when the file or its folder
+    is missing, and any other OSError the read gives.
+    """
+    with pinned_dir(path.parent) as folder:
+        return read_the_users_entry(folder, path.name)
+
+
+def read_the_users_entry(folder: PinnedDir, name: str) -> bytes | None:
+    """read_the_users_file for the entry ``name`` in ``folder``, which the caller has pinned.
+
+    For a caller that pins the folder itself, such as with the_users_folder.
+    """
+    seen = dir_lstat(folder, name)
+    if not _entry_is_the_users(folder, name, seen=seen, follow_links=False):
+        return None
+    fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        # On POSIX, the file the owner check saw, not one swapped in after it.
+        if folder.fd is not None and not os.path.samestat(os.fstat(fd), seen):
+            return None
+        return stream.read()
+
+
+def _folder_is_a_link(path: Path) -> str:
+    """The refusal for the folder at ``path``, which holds files the server keeps by fixed names, when it is a link."""
+    return (
+        f"{shown_from_home(path)} is a link, so Cowork won't read or write the files in it: another account may have "
+        "put it there. Remove the link, and Cowork makes a folder of yours in its place."
+    )
+
+
+@contextmanager
+def the_users_folder(path: Path) -> Iterator[PinnedDir]:
+    """Pin the folder at ``path``, which holds files the server keeps by fixed names, for a read or write of one of them.
+
+    For a folder the server makes for each conversation or Code task in the
+    Cowork home, such as ``streams/<conversation id>`` or
+    ``coding/sessions/<task id>``. An older build left the folder that holds
+    them open to other accounts where the umask allowed it, so another
+    account could have put a link to a folder of its own, or a folder of its
+    own, at a name the server uses next. The checks of the files in it
+    (read_the_users_entry, open_the_users_file_to_append) can't see that.
+
+    So on the desktop (protect_desktop_project_dirs) the folder is opened
+    without following a link, and must be a real folder the user owns, by
+    its own owner, as a private folder is (_private_child): on POSIX this
+    process's account, unless a probe file shows that the filesystem records
+    no owner (_records_no_owner); on Windows the user, Administrators or
+    SYSTEM (_windows_file_is_the_users), with the folder held open so no
+    other open may rename or delete it while it is held, where Windows
+    gives the hold the access that stops them (_windows_directory).
+    Anything else raises PrivateFolderRefused, naming the folder from ``~``
+    and saying what to do, with a warning that names it once, and nothing in
+    it is read or written. A missing folder raises FileNotFoundError. On
+    Windows each file made or opened in the folder is checked by its handle
+    to be in the held folder before anything is written to it
+    (_HeldWindowsFolder). The caller makes the folder with
+    make_folder_following_no_link, so a link at its name, even one to
+    nothing, reaches this check. Elsewhere, where the operator's files stay
+    as they are, the folder is pinned as it is (pinned_dir).
+    """
+    from cowork.common.settings.app_settings import get_app_settings
+
+    if not get_app_settings().protect_desktop_project_dirs:
+        with pinned_dir(path) as folder:
+            yield folder
+        return
+    if os.name == "nt":
+        with _hold_the_users_windows_folder(path) as held:
+            yield _HeldWindowsFolder(None, path, held=held)
+        return
+    folder = _open_the_users_folder(path)
+    try:
+        yield folder
+    finally:
+        folder.close()
+
+
+def _open_the_users_folder(path: Path) -> PinnedDir:
+    """the_users_folder's POSIX half: the folder at ``path``, opened without following a link and checked."""
+    with pinned_dir(path.parent) as parent:
+        try:
+            folder = open_pinned_child(parent, path.name)
+        except PermissionError as exc:
+            raise _refused_folder(EntryNotTheUsers(path, unreadable=True).refusal(), path) from exc
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR) and _is_link(dir_lstat(parent, path.name)):
+                raise _refused_folder(PrivateFolderRefused(_folder_is_a_link(path), reason="link"), path) from exc
+            raise
+    try:
+        if os.fstat(folder.fd).st_uid != os.geteuid() and not _records_no_owner(folder):
+            raise _refused_folder(EntryNotTheUsers(path, unreadable=False).refusal(), path)
+    except BaseException:
+        folder.close()
+        raise
+    return folder
+
+
+@contextmanager
+def _hold_the_users_windows_folder(path: Path) -> Iterator[object]:
+    """the_users_folder's Windows half: hold the folder at ``path`` open, refusing a link or a folder that isn't the user's.
+
+    Yields the handle that holds it (_windows_directory).
+    """
+    import pywintypes
+    import winerror
+
+    # A missing folder raises FileNotFoundError here, as on POSIX.
+    os.lstat(path)
+    with ExitStack() as held:
+        try:
+            hold = held.enter_context(_windows_directory(path, link_refusal=_folder_is_a_link(path)))
+        except PrivateFolderRefused as refused:
+            raise _refused_folder(refused, path) from None
+        except pywintypes.error as exc:
+            if exc.winerror in (winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PATH_NOT_FOUND):
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path)) from exc
+            if exc.winerror == winerror.ERROR_ACCESS_DENIED:
+                raise _refused_folder(EntryNotTheUsers(path, unreadable=True).refusal(), path) from exc
+            raise
+        if not _windows_file_is_the_users(path, link=False):
+            raise _refused_folder(EntryNotTheUsers(path, unreadable=False).refusal(), path)
+        yield hold.handle
+
+
+def _refused_folder(refusal: PrivateFolderRefused, path: Path) -> PrivateFolderRefused:
+    """``refusal``, for the folder at ``path``, once _warn_folder_refused has named it from ``~``."""
+    _warn_folder_refused(shown_from_home(path), refusal.reason)
+    return refusal
+
+
+def make_folder_following_no_link(path: Path) -> None:
+    """Make the folder at ``path``, for the_users_folder to check, without following a link at its name.
+
+    Its parent is made as before. ``Path.mkdir(parents=True,
+    exist_ok=True)`` follows a link at the name: a link to nothing then
+    raises a bare FileExistsError, and a link into a folder the user can't
+    search a bare PermissionError, so the turn or task fails without saying
+    which folder it is. The last mkdir here leaves whatever holds the name as
+    it is, so the_users_folder's own open, which follows no link, refuses a
+    link there by name and warns once (folder_not_the_users).
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with suppress(FileExistsError):
+        os.mkdir(path)
+
+
+@dataclass(frozen=True)
+class _HeldWindowsFolder(PinnedDir):
+    """A folder the_users_folder holds open on Windows (_hold_the_users_windows_folder), used by its path.
+
+    ``held`` is the handle that holds it. No other open may rename or delete
+    the folder while it is held (_windows_directory), unless Windows refused
+    the hold the access that stops them (_open_held_windows_directory). Its
+    owner can still make an empty folder a junction in place once the checks
+    have passed, and a file then made by the path lands in the folder the
+    junction leads to. So each file made or opened in it is checked by its
+    own handle, before anything is written to it, to be in the folder
+    ``held`` holds (_kept_in_the_held_folder, _writer_in_the_held_folder).
+    """
+
+    held: object
+
+
+class _OpenedElsewhere(NamedTuple):
+    """A file that an open by path in a held Windows folder reached outside that folder (_outside_the_held_folder)."""
+
+    # Windows' name for the file, by its handle, under the NT name of its
+    # device, such as \Device\HarddiskVolume3\Users\x\turn_000000.jsonl.
+    name: str
+    # The file's volume serial number and file index, which tell it from
+    # another file put at that name later.
+    file_id: tuple[int, int, int]
+
+
+def _outside_the_held_folder(folder: PinnedDir, fd: int) -> _OpenedElsewhere | None:
+    """The file just opened as ``fd`` in ``folder``, when the_users_folder holds ``folder`` on Windows and the file is not in it; None otherwise.
+
+    Windows names the file's folder and the held folder by their handles
+    (GetFinalPathNameByHandle), so the answer is about the two files the
+    handles reach, not about whatever holds their names now. A file that
+    landed in the folder a junction leads to, or in another folder put at
+    the held folder's name, has another folder, even when the junction or
+    that folder has gone again by the time of the check. The caller has
+    written nothing to the file yet. Any other folder passes: on POSIX the
+    file was opened through the folder's own descriptor, and off the desktop
+    the folder is used as it is.
+    """
+    if not isinstance(folder, _HeldWindowsFolder):
+        return None
+    handle = _os_handle(fd)
+    name = _final_name(handle)
+    if ntpath.dirname(name) == _final_name(folder.held):
+        return None
+    return _OpenedElsewhere(name=name, file_id=_file_id(handle))
+
+
+def _held_folder_refused(folder: PinnedDir) -> PrivateFolderRefused:
+    """The refusal for the held ``folder`` once a file opened in it reached another folder, with its warning."""
+    return _refused_folder(PrivateFolderRefused(_folder_is_a_link(folder.path), reason="link"), folder.path)
+
+
+def _kept_in_the_held_folder(folder: PinnedDir, fd: int, *, made: bool) -> int:
+    """``fd``, just opened by path in ``folder``, once _outside_the_held_folder finds it in that folder.
+
+    Otherwise ``fd`` is closed, the file is removed when this open ``made``
+    it (_remove_the_file_opened_elsewhere), and PrivateFolderRefused names
+    the folder. A file this open didn't make is left as it is.
+    """
+    try:
+        elsewhere = _outside_the_held_folder(folder, fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    if elsewhere is None:
+        return fd
+    os.close(fd)
+    if made:
+        _remove_the_file_opened_elsewhere(elsewhere)
+    raise _held_folder_refused(folder)
+
+
+@contextmanager
+def _writer_in_the_held_folder(folder: PinnedDir, name: str) -> Iterator[BinaryIO]:
+    """dir_atomic_writer(folder, name), with its new file checked by _outside_the_held_folder before the caller writes to it.
+
+    A new file outside the held folder raises PrivateFolderRefused naming the
+    folder, and is removed (_remove_the_file_opened_elsewhere).
+    """
+    elsewhere: _OpenedElsewhere | None = None
+    try:
+        with dir_atomic_writer(folder, name) as stream:
+            elsewhere = _outside_the_held_folder(folder, stream.fileno())
+            if elsewhere is not None:
+                raise _held_folder_refused(folder)
+            yield stream
+    finally:
+        if elsewhere is not None:
+            _remove_the_file_opened_elsewhere(elsewhere)
+
+
+def _os_handle(fd: int) -> int:
+    """The Windows handle under the descriptor ``fd``."""
+    import msvcrt
+
+    return msvcrt.get_osfhandle(fd)
+
+
+def _final_name(handle) -> str:
+    """Windows' name for the file or folder open as ``handle``, under the NT name of its device, as _held_on_a_share reads it."""
+    import win32file
+
+    return win32file.GetFinalPathNameByHandle(handle, _FILE_NAME_OPENED | _VOLUME_NAME_NT)
+
+
+def _file_id(handle) -> tuple[int, int, int]:
+    """The volume serial number and the file index of the Windows file open as ``handle``."""
+    import win32file
+
+    info = win32file.GetFileInformationByHandle(handle)
+    return info[4], info[8], info[9]
+
+
+#: SetFileInformationByHandle's class for FILE_DISPOSITION_INFO, which marks
+#: an open file to be removed once its last handle closes.
+_FILE_DISPOSITION_INFO = 4
+#: The prefix that opens a file by the NT name of its device, as
+#: GetFinalPathNameByHandle gives it with VOLUME_NAME_NT.
+_NT_NAMESPACE = "\\\\?\\GLOBALROOT"
+
+
+def _remove_the_file_opened_elsewhere(elsewhere: _OpenedElsewhere) -> None:
+    """Remove the file an open in a held Windows folder made outside it, by a handle on that file alone.
+
+    The caller has closed its own descriptor, which shares no delete. The
+    file is opened again by its NT name, without following a link there,
+    and removed through that handle only while it is still the file the
+    open made (its volume serial number and file index), so nothing put at
+    the name since is removed. A file that is gone, or that Windows won't
+    open or remove, is left: the write is refused all the same.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    import ntsecuritycon
+    import pywintypes
+    import win32con
+    import win32file
+
+    class FileDispositionInfo(ctypes.Structure):
+        _fields_ = (("DeleteFile", wintypes.BOOLEAN),)
+
+    try:
+        handle = win32file.CreateFile(
+            _NT_NAMESPACE + elsewhere.name,
+            win32con.DELETE | ntsecuritycon.FILE_READ_ATTRIBUTES,
+            _SHARE_ALL,
+            None,
+            win32con.OPEN_EXISTING,
+            win32con.FILE_FLAG_BACKUP_SEMANTICS | win32file.FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    except pywintypes.error:
+        return
+    try:
+        if _file_id(handle) == elsewhere.file_id:
+            with suppress(OSError):
+                _set_file_information(handle, _FILE_DISPOSITION_INFO, FileDispositionInfo(DeleteFile=True))
+    finally:
+        handle.Close()
+
+
+def write_in_the_users_folder(path: Path, content: bytes) -> None:
+    """Put ``content`` at ``path``, a file the server keeps by its fixed name in a folder the_users_folder checks.
+
+    For a Code task's session.json or events.jsonl. The bytes go to a new
+    file under a unique name, which is renamed over the name
+    (dir_atomic_writer), so a link or a second name at ``path`` is replaced,
+    never written through. On the desktop the folder must be a real folder
+    the user owns (the_users_folder), or PrivateFolderRefused names it and
+    nothing is written. On Windows the new file is checked by its handle to
+    be in the held folder before a byte goes into it
+    (_writer_in_the_held_folder); a refusal there removes it.
+    """
+    with the_users_folder(path.parent) as folder, _writer_in_the_held_folder(folder, path.name) as stream:
+        stream.write(content)
+
+
+@functools.cache
+def _warn_folder_refused(shown: str, reason: str) -> None:
+    """Warn, once per folder and case, that the_users_folder refused the folder named ``shown`` from ``~``."""
+    logger.warning(
+        "Refused %s: it is a link, or a folder that isn't yours, so Cowork won't read or write the files "
+        "in it. Remove it, or ask an administrator to",
+        shown,
+        extra={"event": "folder_not_the_users", "reason": reason},
+    )
+
+
+#: How open_the_users_file_to_append opens a file: to append, never through a
+#: link, and never waiting on a FIFO at the name.
+_APPEND = os.O_WRONLY | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK
+
+#: open_the_users_file_to_append's warning for each case it replaces a file in.
+_REPLACED_BEFORE_APPENDING = {
+    "not_the_users": (
+        "Replaced %s with a new file of yours before writing to it: it was a link, not a regular "
+        "file, or a file another account owns"
+    ),
+    "second_name": (
+        "Gave %s a name of its own before writing to it: it had a second name, which another "
+        "account may have made"
+    ),
+}
+
+
+def open_the_users_file_to_append(path: Path, *, start_empty: bool = False, newline: str | None = None) -> TextIO:
+    """Open the file at ``path``, which the server writes by its fixed name, to append text to it.
+
+    For a file in a folder the user had before the upgrade, such as a turn's
+    stream buffer in the Cowork home or a Code task's events.jsonl. An older
+    build left such folders open to other accounts where the umask allowed
+    it, and the names are easy to guess. So nothing at the name is written
+    through. The open never follows a link and never waits on a FIFO, and the
+    entry must be a regular file. On the desktop (protect_desktop_project_dirs)
+    it must also be the user's own (is_the_users_file's owners, judged
+    without following a link) and have one name, or a second name only the
+    user can have made (_is_own_hard_link). The folder that holds it, a
+    conversation's or a Code task's, must there be a real folder the user
+    owns too (the_users_folder), or PrivateFolderRefused names it and nothing
+    is written.
+
+    Anything else at the name is replaced: a new 0600 file, made under a
+    unique name and renamed over the name (dir_atomic_writer), takes its
+    place, with a warning that names it from ``~``. The new file holds the old
+    one's bytes only when the old one is the user's own file with a second
+    name and ``start_empty`` is off, so the append still reads the user's own
+    file and renames the merged file over the name. Another account's bytes,
+    or a link target's, are never read. A missing file is made 0600 by an
+    exclusive create.
+
+    With ``start_empty`` the file is cut to nothing first, for a writer that
+    starts it afresh. Every write lands at the file's end. ``newline`` is
+    open()'s, and the text is UTF-8.
+    """
+    from cowork.common.settings.app_settings import get_app_settings
+
+    owners = get_app_settings().protect_desktop_project_dirs
+    with the_users_folder(path.parent) as folder:
+        fd = _open_to_append(folder, path, owners=owners, start_empty=start_empty)
+    return os.fdopen(fd, "a", encoding="utf-8", newline=newline)
+
+
+def _open_to_append(folder: PinnedDir, path: Path, *, owners: bool, start_empty: bool) -> int:
+    """open_the_users_file_to_append's descriptor for ``path``, the entry ``path.name`` in ``folder``."""
+    name = path.name
+    try:
+        seen = dir_lstat(folder, name)
+    except FileNotFoundError:
+        try:
+            fd = dir_open(folder, name, _APPEND | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            seen = dir_lstat(folder, name)
+        else:
+            return _kept_in_the_held_folder(folder, fd, made=True)
+    reason = _why_not_appended_to(folder, name, seen=seen, owners=owners)
+    if reason is None:
+        try:
+            fd = dir_open(folder, name, _APPEND)
+        except OSError as exc:
+            # A link swapped in after the lstat.
+            if exc.errno != errno.ELOOP:
+                raise
+            reason = "not_the_users"
+        else:
+            if folder.fd is None or os.path.samestat(os.fstat(fd), seen):
+                fd = _kept_in_the_held_folder(folder, fd, made=False)
+                if start_empty:
+                    os.ftruncate(fd, 0)
+                return fd
+            os.close(fd)
+            reason = "not_the_users"
+    keep_bytes = reason == "second_name" and not start_empty
+    with _writer_in_the_held_folder(folder, name) as stream:
+        if keep_bytes:
+            _copy_the_users_bytes(folder, name, seen=seen, into=stream)
+        made = os.fstat(stream.fileno())
+    fd = _kept_in_the_held_folder(folder, dir_open(folder, name, _APPEND), made=False)
+    if folder.fd is not None and not os.path.samestat(os.fstat(fd), made):
+        os.close(fd)
+        raise PermissionError(errno.EPERM, "the file changed while Cowork replaced it", str(path))
+    logger.warning(
+        _REPLACED_BEFORE_APPENDING[reason],
+        shown_from_home(path),
+        extra={"event": "file_replaced_before_writing", "reason": reason},
+    )
+    return fd
+
+
+def _why_not_appended_to(folder: PinnedDir, name: str, *, seen: os.stat_result, owners: bool) -> str | None:
+    """Why open_the_users_file_to_append replaces the entry ``name`` in ``folder``, which lstat found as ``seen``; None when it appends to it.
+
+    With ``owners`` the entry must also be the user's own with one name.
+    """
+    if _is_link(seen) or not stat.S_ISREG(seen.st_mode):
+        return "not_the_users"
+    if not owners:
+        return None
+    if not _entry_is_the_users(folder, name, seen=seen, follow_links=False):
+        return "not_the_users"
+    if seen.st_nlink > 1 and not _is_own_hard_link(seen):
+        return "second_name"
+    return None
+
+
+def _copy_the_users_bytes(folder: PinnedDir, name: str, *, seen: os.stat_result, into: BinaryIO) -> None:
+    """Copy the bytes of the user's own file ``name`` in ``folder``, which lstat found as ``seen``, into ``into``.
+
+    The file is opened without following a link, and on POSIX it must be
+    the file the lstat saw, or the copy raises.
+    """
+    fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        if folder.fd is not None and not os.path.samestat(os.fstat(fd), seen):
+            raise PermissionError(errno.EPERM, "the file changed while Cowork copied it", name)
+        shutil.copyfileobj(source, into)
+
+
+def _entry_is_the_users(folder: PinnedDir, name: str, *, seen: os.stat_result, follow_links: bool) -> bool:
+    """Whether the entry ``name`` in ``folder``, which lstat found as ``seen``, is a file of the user's own (is_the_users_file).
+
+    Without ``follow_links`` a link never is. On POSIX, when the entry or its
+    target reports another account, a probe file made in ``folder`` tells a
+    filesystem that records no owner from a real foreign owner
+    (_records_no_owner), as for a private folder.
+    """
+    link = _is_link(seen)
+    if link and not follow_links:
+        return False
+    target = dir_stat(folder, name, follow_symlinks=True) if link else seen
+    if not stat.S_ISREG(target.st_mode):
+        return False
+    if os.name == "nt":
+        return _windows_file_is_the_users(folder.path / name, link=link)
+    euid = os.geteuid()
+    return (seen.st_uid == euid and target.st_uid == euid) or _records_no_owner(folder)
+
+
+def _cut_second_name(folder: PinnedDir, name: str, *, seen: os.stat_result, relative: str) -> None:
+    """Rewrite ``name`` in ``folder`` as a single-name file with the same bytes.
+
+    The new file keeps the owner's mode bits, such as an executable's execute
+    bit, and is at least 0600; group and other get none. anton's
+    ``cut_extra_names`` keeps the same bits. The file's other name keeps the
+    old file, so nothing the server or anton writes here reaches it any more.
+    The bytes are copied in parts, so a large file is never held in memory.
+
+    The copy is written to ``<name>.<hex>.tmp`` beside the file, the name
+    anton's cut and cowork's give theirs. A cut a kill stops then leaves a
+    ``.env`` copy that ``.gitignore``'s ``.env*`` still keeps out of git, and
+    that anton's sweep of stale ``<name>.*.tmp`` files removes. On Windows a
+    read-only file, such as a hard-linked object in a local git clone, is
+    replaced by handle (_replace_read_only_on_windows), so its other name
+    stays read-only wherever Windows can rename by handle.
+
+    A file the user can't read or can't rewrite is refused, named by
+    ``relative``. So is a POSIX name that holds a backslash, which the pinned
+    writes refuse as a path.
+    """
+    if not is_child_name(name):
+        raise PrivateFolderRefused(
+            f"Cowork can't give {relative} in the project a name of its own, because its name holds "
+            "a backslash. Rename the file, or remove it, and try again.",
+            reason="second_name_not_cut",
+        )
+    try:
+        fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    except PermissionError as exc:
+        raise PrivateFolderRefused(
+            f"Cowork can't read {relative} in the project to make it private, because your "
+            "account has no read access to it. Give your account read access, or remove it, "
+            "and try again.",
+            reason="second_name_not_cut",
+        ) from exc
+    source = os.fdopen(fd, "rb")
+    try:
+        # On POSIX, the same file the lstat saw, not one swapped in after it.
+        # On Windows the folder is held open and its list keeps other accounts
+        # out, so nobody else can swap the entry.
+        if folder.fd is not None and not os.path.samestat(os.fstat(fd), seen):
+            raise PrivateFolderRefused(
+                f"{relative} in the project changed while Cowork checked it. Try again.",
+                reason="walk_not_finished",
+            )
+        replace = dir_replace
+        if os.name == "nt" and seen.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+            replace = _replace_read_only_on_windows
+        try:
+            with dir_atomic_writer(
+                folder,
+                name,
+                mode=(stat.S_IMODE(seen.st_mode) & 0o700) | 0o600,
+                temp_prefix="",
+                replace=replace,
+            ) as copy:
+                shutil.copyfileobj(source, copy)
+                # Windows won't rename a file over one that is still open.
+                source.close()
+        except OSError as exc:
+            raise PrivateFolderRefused(
+                f"Cowork can't give {relative} in the project a name of its own, so it can't keep it "
+                f"private ({exc.strerror or exc}). Check that your account can change the folder that "
+                "holds it, or remove the file, and try again.",
+                reason="second_name_not_cut",
+            ) from exc
+    finally:
+        source.close()
+
+
+def _check_tree_once(anton: _Protected, *, relative: str, closed_this_run: bool) -> None:
+    """Check every entry below the project's private .anton, once.
+
+    _check_entries checks only the names the server and anton use, but an
+    older .anton can hold entries another account put deeper while it was
+    open, such as a module in a scratchpad's venv that a turn's code imports.
+    The walk runs after .anton is private, so no other account can add an
+    entry once it has passed, and its marker (PRIVATE_TREE_MARKER) then keeps
+    it from running again. With ``closed_this_run``, this use had to close
+    .anton or .anton/memory again, as for a copied or restored project whose
+    .anton took its parent's list: another account may have added an entry
+    while it was open, so the marker counts for nothing and the walk runs.
+    anton's walk reads the marker by the same rule.
+
+    Each entry is read without following a link. The walk never enters a
+    link, a junction or another name surrogate, and never leaves .anton's
+    device. It does enter a Windows reparse point of any other kind, such as
+    a OneDrive folder, as anton's walk does: the two walks share the marker,
+    so each must check the folders the other would. An entry another account
+    owns is refused, naming it, and a link counts by its own owner, since its
+    target is not followed. The owner is compared before the device, so a
+    folder below .anton that another device is mounted on is refused when
+    another account owns the mounted root, and otherwise passed but not
+    entered. On POSIX, where the filesystem keeps modes, each folder the walk
+    enters loses its group and other bits before the walk lists it
+    (_close_for_the_walk), so another account that holds a working folder or
+    a descriptor in a folder made 0775 below can add no entry after the walk
+    has passed it. An entry the walk may not read is refused, naming
+    it as possibly another account's. A file of the user's with a second name
+    is rewritten as a single-name file (_cut_second_name), unless only the
+    user can have made that name (_is_own_hard_link). Where the filesystem
+    records no owner, only that last rule applies. Before the walk, the
+    scratchpad's folders are removed when another account could write them
+    (_remove_scratchpad_folders_others_could_write), as anton's walk removes
+    them, so nothing another account wrote there runs as the user.
+
+    A walk that can't finish raises PrivateFolderRefused naming the entry it
+    stopped at, and leaves no marker, so the next use walks again. It has no
+    time limit, since a walk cut short could only refuse a tree it hadn't
+    finished, and it never runs on the event loop: the harness calls
+    private_project_folder through run_efs (_initialize_workspace), the files
+    API and memory routes through run_efs_unit, and the artifact routes reach
+    check_before_reading through run_efs, run_in_threadpool or a sync
+    route's worker thread (preview_artifact, preview_mount_endpoint and
+    open_artifact run resolve_artifact_path through run_efs, and
+    reveal_artifact through run_in_threadpool). The caller holds the
+    folder's _entry_checks_lock, so two first uses of one .anton at once walk
+    one after the other, and the second finds the first's marker.
+    """
+    if not closed_this_run and _has_tree_marker(anton, relative=relative):
+        return
+    _remove_scratchpad_folders_others_could_write(anton, relative=relative)
+    if os.name == "nt":
+        _walk_windows_tree(anton.folder.path, relative=relative, owners_kept=anton.owners_kept)
+    else:
+        _walk_posix_tree(
+            anton.folder, relative=relative, owners_kept=anton.owners_kept, modes_kept=anton.modes_kept
+        )
+    _leave_tree_marker(anton, relative=relative)
+
+
+def _remove_scratchpad_folders_others_could_write(anton: _Protected, *, relative: str) -> None:
+    """Remove the scratchpad's folders in the private ``relative`` folder when one of them, or an entry below it, was writable by the group or others.
+
+    _check_tree_once runs it before its walk, by anton's rule for the same
+    folders (anton's _remove_folders_others_could_write). A scratchpad
+    environment or saved session that another account could write may hold
+    its code, which no owner shows, and the next scratchpad would run it as
+    the user. The scratchpad makes both folders again when they are missing.
+    Each name is read by lstat: a link, or a folder another device is
+    mounted on, is left to the walk, never followed or entered. On macOS and
+    Linux the folders are read and removed through the folder's descriptor,
+    and a link below them counts for nothing, since its mode means nothing.
+    Where the filesystem keeps no modes, they say nothing about other
+    accounts either, and nothing is removed. On Windows a mode never says
+    who could write, so the folders are removed when .anton sits outside the
+    user's profile, where the list a folder inherits there, such as from
+    ``C:\\``, let other accounts write until the owner-only list went on; the
+    profile's own list kept them out of a folder inside it.
+
+    One warning says what was removed. A folder that can't be removed, such
+    as one that holds a folder another account owns, refuses .anton with a
+    message that names it and says to remove it, and the walk then leaves no
+    marker, so the next use tries again.
+    """
+    folder = anton.folder
+    device = os.fstat(folder.fd).st_dev if folder.fd is not None else os.lstat(folder.path).st_dev
+    present: list[str] = []
+    for name in _SCRATCHPAD_FOLDERS:
+        entry = f"{relative}/{name}"
+        try:
+            seen = dir_lstat(folder, name)
+            if stat.S_ISDIR(seen.st_mode) and not _is_link(seen) and seen.st_dev == device:
+                if not _mounted_entry(folder.fd, name, _mount_id(folder.fd)):
+                    present.append(name)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PrivateFolderRefused(
+                _walk_not_finished(relative, entry=entry, cause=exc.strerror or str(exc)), reason="walk_not_finished"
+            ) from exc
+    if not present:
+        return
+    if folder.fd is None:
+        if _in_the_windows_profile(folder.path):
+            return
+    elif not anton.modes_kept or not any(
+        _holds_an_entry_others_could_write(folder, name, relative=relative, device=device) for name in present
+    ):
+        return
+    for name in present:
+        try:
+            _remove_scratchpad_entry(folder, name, device=device)
+        except OSError as exc:
+            raise PrivateFolderRefused(_not_removed(f"{relative}/{name}", exc), reason="not_removed") from exc
+    logger.warning(
+        "Removed a project's scratchpad sessions and environments, which other accounts could write; "
+        "the scratchpad makes them again",
+        extra={"event": "scratchpad_folders_removed", "count": len(present)},
+    )
+
+
+def _mount_id(fd: int | None) -> str | None:
+    """Linux mount identity, including bind mounts that retain the same st_dev."""
+    if fd is None or not sys.platform.startswith("linux"):
+        return None
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        for line in info:
+            if line.startswith("mnt_id:"):
+                return line.split()[1]
+    raise OSError(errno.ENOTSUP, "could not identify the filesystem mount")
+
+
+def _mounted_entry(parent_fd: int | None, name: str, parent_mount: str | None) -> bool:
+    """Check the mount of the entry itself, including a single-file Linux bind mount."""
+    if parent_mount is None:
+        return False
+    # O_PATH needs no read permission and never opens a device for I/O.
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | O_NOFOLLOW | O_NONBLOCK
+    fd = open_fd(name, flags, dir_fd=parent_fd)
+    try:
+        return _mount_id(fd) != parent_mount
+    finally:
+        os.close(fd)
+
+
+def _remove_scratchpad_entry(parent: PinnedDir, name: str, *, device: int) -> None:
+    """Remove a scratchpad entry without descending into a mount or following a link."""
+    seen = dir_lstat(parent, name)
+    if seen.st_dev != device or getattr(seen, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1):
+        raise OSError(errno.EXDEV, "scratchpad contains a mounted folder", name)
+    if _is_link(seen) or not stat.S_ISDIR(seen.st_mode):
+        dir_unlink(parent, name)
+        return
+    with ExitStack() as held:
+        child = held.enter_context(closing(open_pinned_child(parent, name)))
+        if os.name == "nt":
+            held.enter_context(_windows_directory(child.path, link_refusal=_is_a_link(str(child.path))))
+        current = os.fstat(child.fd) if child.fd is not None else child.path.lstat()
+        if current.st_dev != device or not os.path.samestat(current, seen):
+            raise OSError(errno.EXDEV, "scratchpad folder changed during cleanup", name)
+        if _mount_id(child.fd) != _mount_id(parent.fd):
+            raise OSError(errno.EXDEV, "scratchpad contains a mounted folder", name)
+        with dir_scandir(child) as entries:
+            for entry in entries:
+                _remove_scratchpad_entry(child, entry.name, device=device)
+    dir_rmdir(parent, name)
+
+
+def _holds_an_entry_others_could_write(folder: PinnedDir, name: str, *, relative: str, device: int) -> bool:
+    """Whether the folder ``name`` in the open POSIX ``folder``, or an entry below it, has a group or other write bit.
+
+    Nothing is followed: a link's own mode means nothing, so it is passed
+    over, and a folder on another device is not entered. An entry gone since
+    its folder was listed is passed over. A folder this account may not
+    read is refused as possibly another account's, and any other error as a
+    walk that couldn't finish, each naming the scratchpad folder.
+    """
+    failed: list[OSError] = []
+    try:
+        mount = _mount_id(folder.fd)
+        with closing(os.fwalk(name, dir_fd=folder.fd, follow_symlinks=False, onerror=failed.append)) as walk:
+            for _below, folders, files, below_fd in walk:
+                if _mount_id(below_fd) != mount:
+                    folders.clear()
+                    continue
+                if stat.S_IMODE(os.fstat(below_fd).st_mode) & _SHARED_WRITE_BITS:
+                    return True
+                entered: list[str] = []
+                for entry in (*folders, *files):
+                    try:
+                        seen = os.stat(entry, dir_fd=below_fd, follow_symlinks=False)
+                        if seen.st_dev != device or stat.S_ISLNK(seen.st_mode):
+                            continue
+                        is_directory = stat.S_ISDIR(seen.st_mode)
+                        writable = stat.S_IMODE(seen.st_mode) & _SHARED_WRITE_BITS
+                        if not (writable or is_directory) or _mounted_entry(below_fd, entry, mount):
+                            continue
+                    except FileNotFoundError:
+                        continue
+                    if writable:
+                        return True
+                    entered.append(entry)
+                folders[:] = entered
+                if failed:
+                    break
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        failed.append(exc)
+    if not failed:
+        return False
+    exc = failed[0]
+    entry = f"{relative}/{name}"
+    if isinstance(exc, PermissionError):
+        raise PrivateFolderRefused(_could_not_check(entry), reason="unreadable") from exc
+    raise PrivateFolderRefused(
+        _walk_not_finished(relative, entry=entry, cause=exc.strerror or str(exc)), reason="walk_not_finished"
+    ) from exc
+
+
+def _in_the_windows_profile(path: Path) -> bool:
+    """Whether ``path`` sits in the user's Windows profile once resolved, ignoring case, as anton's keeps_profile_list asks."""
+    resolved = os.path.normcase(os.path.realpath(path))
+    profile = os.path.normcase(os.path.realpath(Path.home()))
+    try:
+        return os.path.commonpath([resolved, profile]) == profile
+    except ValueError:
+        # Different drives.
+        return False
+
+
+def _has_tree_marker(anton: _Protected, *, relative: str) -> bool:
+    """Whether the private ``relative`` folder holds the walk's own marker at either of its names."""
+    return any(_is_tree_marker(anton, name, relative=f"{relative}/{name}") for name in _TREE_MARKERS)
+
+
+def _entry_checks_lock(folder: PinnedDir) -> threading.Lock:
+    """The lock this process holds while it checks the entries in the open private ``folder``.
+
+    It is keyed by the folder itself, its device and file number (on Windows
+    its volume serial and file index), so two paths to one folder share it.
+    A volume that gives no file number keys it by the path instead. Each
+    folder has its own, so a long first walk of one project never holds up
+    another project's.
+    """
+    # On Windows the caller holds the folder open (_windows_directory), so
+    # the path names the folder that was checked, and lstat reads that folder
+    # itself even when it carries a cloud file's reparse point.
+    st = os.fstat(folder.fd) if folder.fd is not None else os.lstat(folder.path)
+    key: tuple[int, int] | str = (
+        (st.st_dev, st.st_ino) if st.st_ino else os.path.normcase(os.path.abspath(folder.path))
+    )
+    with _ENTRY_CHECKS_GUARD:
+        return _ENTRY_CHECKS.setdefault(key, threading.Lock())
+
+
+def _walk_posix_tree(root: PinnedDir, *, relative: str, owners_kept: bool, modes_kept: bool) -> None:
+    """The walk below ``root`` on POSIX (_check_tree_once), by descriptor.
+
+    Each folder is opened without following a link, relative to the folder
+    above it, and stays open while the walk is below it. The open must reach
+    the folder an lstat checked just before it (_open_posix_folder). With
+    ``modes_kept``, each is closed to other accounts before it is listed.
+    """
+    device = os.fstat(root.fd).st_dev
+    opened: list[tuple[PinnedDir, str, list[str]]] = [
+        (
+            root,
+            relative,
+            _check_posix_folder(
+                root, relative=relative, top=relative, device=device, owners_kept=owners_kept, modes_kept=modes_kept
+            ),
+        )
+    ]
+    try:
+        while opened:
+            folder, shown, below = opened[-1]
+            if not below:
+                opened.pop()
+                if folder is not root:
+                    folder.close()
+                continue
+            name = below.pop()
+            entry = f"{shown}/{name}"
+            child = _open_posix_folder(
+                folder, name, relative=entry, top=relative, device=device, owners_kept=owners_kept
+            )
+            if child is None:
+                continue
+            try:
+                inside = _check_posix_folder(
+                    child, relative=entry, top=relative, device=device, owners_kept=owners_kept, modes_kept=modes_kept
+                )
+            except BaseException:
+                child.close()
+                raise
+            opened.append((child, entry, inside))
+    finally:
+        for folder, _shown, _below in opened:
+            if folder is not root:
+                folder.close()
+
+
+def _open_posix_folder(
+    folder: PinnedDir, name: str, *, relative: str, top: str, device: int, owners_kept: bool
+) -> PinnedDir | None:
+    """Open the folder ``name`` in ``folder`` for the walk; None when it went, or when owners aren't kept and it may not be read.
+
+    The lstat the listing took of ``name`` can be minutes old by now, after
+    the walk went through a large folder beside it, and vfat, exFAT and a
+    CIFS mount with ``noserverino`` give a folder a new file number each time
+    the kernel reads it back in. So the folder is checked again by an lstat
+    taken just before the open: its owner, then its device, as the listing
+    checks them. The open must reach the folder that lstat checked, not one
+    swapped in at the name since. A swap, or a folder that is now on another
+    device, refuses as a walk that couldn't finish, which leaves no marker.
+    anton's ``_TreeFolder.child`` and cowork's ``enterFolder`` also compare
+    the folder they open with an lstat of it.
+    """
+    try:
+        seen = dir_lstat(folder, name)
+        child = open_pinned_child(folder, name)
+    except FileNotFoundError:
+        return None
+    except PermissionError as exc:
+        if owners_kept:
+            raise PrivateFolderRefused(_could_not_check(relative), reason="unreadable") from exc
+        return None
+    except OSError as exc:
+        raise PrivateFolderRefused(
+            _walk_not_finished(top, entry=relative, cause=exc.strerror or str(exc)), reason="walk_not_finished"
+        ) from exc
+    try:
+        opened = os.fstat(child.fd)
+        different_mount = _mount_id(child.fd) != _mount_id(folder.fd)
+    except OSError as exc:
+        child.close()
+        raise PrivateFolderRefused(
+            _walk_not_finished(top, entry=relative, cause=exc.strerror or str(exc)), reason="walk_not_finished"
+        ) from exc
+    refusal = None
+    if owners_kept and seen.st_uid != os.geteuid():
+        refusal = PrivateFolderRefused(_belongs_to_another_account(relative), reason="another_account")
+    elif seen.st_dev != device or not os.path.samestat(opened, seen):
+        refusal = PrivateFolderRefused(
+            _walk_not_finished(top, entry=relative, cause="it changed while Cowork checked it"),
+            reason="walk_not_finished",
+        )
+    if refusal is not None:
+        child.close()
+        raise refusal
+    if different_mount:
+        child.close()
+        return None
+    return child
+
+
+def _check_posix_folder(
+    folder: PinnedDir, *, relative: str, top: str, device: int, owners_kept: bool, modes_kept: bool
+) -> list[str]:
+    """Check each entry in the open ``folder`` for the walk, and return the names of the folders to enter.
+
+    ``relative`` names ``folder`` relative to the project, and ``top`` the
+    folder the walk started at. With ``modes_kept``, ``folder`` is closed to
+    other accounts before it is listed (_close_for_the_walk). Each entry's
+    owner is compared before its device, so a mount point another account
+    owns is refused rather than skipped (_check_tree_once).
+    """
+    if modes_kept:
+        _close_for_the_walk(folder, relative=relative, top=top)
+    try:
+        with dir_scandir(folder) as entries:
+            names = sorted(entry.name for entry in entries)
+    except PermissionError as exc:
+        if owners_kept:
+            raise PrivateFolderRefused(_could_not_check(relative), reason="unreadable") from exc
+        return []
+    except OSError as exc:
+        raise PrivateFolderRefused(
+            _walk_not_finished(top, entry=relative, cause=exc.strerror or str(exc)), reason="walk_not_finished"
+        ) from exc
+    euid = os.geteuid()
+    below: list[str] = []
+    for name in names:
+        entry = f"{relative}/{name}"
+        try:
+            seen = dir_lstat(folder, name)
+        except FileNotFoundError:
+            continue
+        except PermissionError as exc:
+            if owners_kept:
+                raise PrivateFolderRefused(_could_not_check(entry), reason="unreadable") from exc
+            continue
+        except OSError as exc:
+            raise PrivateFolderRefused(
+                _walk_not_finished(top, entry=entry, cause=exc.strerror or str(exc)), reason="walk_not_finished"
+            ) from exc
+        if owners_kept and seen.st_uid != euid:
+            raise PrivateFolderRefused(_belongs_to_another_account(entry), reason="another_account")
+        if seen.st_dev != device:
+            continue
+        if stat.S_ISDIR(seen.st_mode):
+            below.append(name)
+        elif stat.S_ISREG(seen.st_mode) and seen.st_nlink > 1 and not _is_own_hard_link(seen):
+            _cut_for_the_walk(folder, name, seen=seen, relative=entry, top=top)
+    return below
+
+
+def _close_for_the_walk(folder: PinnedDir, *, relative: str, top: str) -> None:
+    """Take the group and other bits off the open ``folder``, through its descriptor, before the walk lists it.
+
+    A folder made under a umask of 002 is 0775. .anton is 0700 by now, but
+    another account that already holds a working folder or a descriptor in
+    such a folder could still add entries there after the walk has passed
+    it. Closing the folder first stops that; a descriptor already open on a
+    file in it can't be revoked. Files keep their modes, since a closed
+    folder leaves them unreachable by name. The owner's own bits stay as
+    they are. As for the pin (_make_owner_only), EPERM, ENOTSUP, EOPNOTSUPP,
+    ENOSYS or a change the read-back doesn't show warn once and use the
+    folder, and any other error refuses, naming the folder. A read-only disk
+    (EROFS) is refused as such (_permissions_not_changed), since trying again
+    can't help there.
+    """
+    try:
+        mode = stat.S_IMODE(os.fstat(folder.fd).st_mode)
+        if mode & 0o077:
+            _make_owner_only(folder, path=folder.path, mode=mode & 0o700)
+    except OSError as exc:
+        if exc.errno == errno.EROFS:
+            raise _permissions_not_changed(relative, exc) from exc
+        raise PrivateFolderRefused(
+            _walk_not_finished(top, entry=relative, cause=exc.strerror or str(exc)), reason="walk_not_finished"
+        ) from exc
+
+
+def _cut_for_the_walk(folder: PinnedDir, name: str, *, seen: os.stat_result, relative: str, top: str) -> None:
+    """_cut_second_name for the walk, which names the entry in any error it stops at."""
+    try:
+        if _mounted_entry(folder.fd, name, _mount_id(folder.fd)):
+            return
+        _cut_second_name(folder, name, seen=seen, relative=relative)
+    except PrivateFolderRefused:
+        raise
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise PrivateFolderRefused(
+            _walk_not_finished(top, entry=relative, cause=exc.strerror or str(exc)), reason="walk_not_finished"
+        ) from exc
+
+
+def _walk_windows_tree(root: Path, *, relative: str, owners_kept: bool) -> None:
+    """The walk below the Windows folder ``root`` (_check_tree_once), by path.
+
+    Paths take the ``\\\\?\\`` prefix, so an entry past 260 characters is
+    read like any other. Each owner is read by a handle that opens a link or
+    junction itself, never what it points to, and is compared before the
+    entry's volume, as on POSIX. A link, a junction or another name surrogate
+    is never entered or rewritten; a folder that is a reparse point of
+    another kind, such as a OneDrive folder, is entered, as anton's walk
+    enters it.
+    """
+    import pywintypes
+    import winerror
+
+    user_sid = _windows_user_sid(relative=relative) if owners_kept else None
+    top = _extended_path(root)
+    device = os.lstat(top).st_dev
+    pending = [(top, relative)]
+    while pending:
+        folder, shown = pending.pop()
+        try:
+            with os.scandir(folder) as entries:
+                names = sorted(entry.name for entry in entries)
+        except FileNotFoundError:
+            continue
+        except PermissionError as exc:
+            if owners_kept:
+                raise PrivateFolderRefused(_could_not_check(shown), reason="unreadable") from exc
+            continue
+        except OSError as exc:
+            raise PrivateFolderRefused(
+                _walk_not_finished(relative, entry=shown, cause=exc.strerror or str(exc)), reason="walk_not_finished"
+            ) from exc
+        for name in names:
+            path = os.path.join(folder, name)
+            entry = f"{shown}/{name}"
+            try:
+                seen = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except PermissionError as exc:
+                if owners_kept:
+                    raise PrivateFolderRefused(_could_not_check(entry), reason="unreadable") from exc
+                continue
+            except OSError as exc:
+                raise PrivateFolderRefused(
+                    _walk_not_finished(relative, entry=entry, cause=exc.strerror or str(exc)), reason="walk_not_finished"
+                ) from exc
+            if user_sid is not None:
+                try:
+                    owner = _windows_owner_sid(path, follow=False)
+                except pywintypes.error as exc:
+                    if exc.winerror in (winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PATH_NOT_FOUND):
+                        continue
+                    if exc.winerror == winerror.ERROR_ACCESS_DENIED:
+                        raise PrivateFolderRefused(_could_not_check(entry), reason="unreadable") from exc
+                    raise PrivateFolderRefused(
+                        _walk_not_finished(relative, entry=entry, cause=exc.strerror), reason="walk_not_finished"
+                    ) from exc
+                if not owner_sid_is_accepted(owner, user_sid=user_sid):
+                    raise PrivateFolderRefused(_belongs_to_another_account(entry), reason="another_account")
+            if _is_link(seen):
+                continue
+            if stat.S_ISDIR(seen.st_mode):
+                if seen.st_dev == device:
+                    pending.append((path, entry))
+            elif stat.S_ISREG(seen.st_mode) and seen.st_nlink > 1 and not _is_own_hard_link(seen):
+                _cut_for_the_walk(PinnedDir(None, Path(folder)), name, seen=seen, relative=entry, top=relative)
+
+
+def _extended_path(path: str | Path) -> str:
+    """``path`` as an absolute Windows path with the ``\\\\?\\`` prefix, which lifts the 260-character limit.
+
+    It names ntpath, which is os.path on Windows, where alone the walk calls
+    it, so a test can pin a drive path and a share path on any system.
+    """
+    text = ntpath.abspath(path)
+    if text.startswith("\\\\?\\"):
+        return text
+    if text.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + text[2:]
+    return "\\\\?\\" + text
+
+
+def _is_tree_marker(protected: _Protected, name: str, *, relative: str) -> bool:
+    """Whether ``name`` in the private folder holds the walk's own marker.
+
+    It does only when it is a regular file with one name, the user owns it,
+    it has no group or other mode bits on POSIX, and it holds a marker's JSON
+    body (PrivateTreeMarker). A file another account planted at the name, or
+    one of the user's files renamed to it, never counts. The owner check is
+    skipped where the filesystem records no owner, and the mode check where it
+    keeps no modes. On Windows a marker whose owner Windows won't show the user
+    is refused, named by ``relative``: only another account can arrange that.
+
+    Any other error reading it answers False, so the walk runs again: that
+    costs a walk and never replaces the entry (_leave_tree_marker).
+    """
+    folder = protected.folder
+    try:
+        seen = dir_lstat(folder, name)
+    except OSError:
+        return False
+    if not stat.S_ISREG(seen.st_mode) or seen.st_nlink != 1:
+        return False
+    if protected.modes_kept and stat.S_IMODE(seen.st_mode) & 0o077:
+        return False
+    if protected.owners_kept and not _owns_marker(folder, name, seen=seen, relative=relative):
+        return False
+    try:
+        fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        if folder.fd is not None and not os.path.samestat(os.fstat(fd), seen):
+            return False
+        body = b"".join(read_bounded(fd, _MARKER_MAX_BYTES + 1))
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    if len(body) > _MARKER_MAX_BYTES:
+        return False
+    try:
+        PrivateTreeMarker.model_validate_json(body)
+    except ValidationError:
+        return False
+    return True
+
+
+def _owns_marker(folder: PinnedDir, name: str, *, seen: os.stat_result, relative: str) -> bool:
+    """Whether the user owns the marker ``name`` in ``folder``; on Windows, an owner Windows won't show refuses."""
+    if os.name != "nt":
+        return seen.st_uid == os.geteuid()
+    import pywintypes
+    import winerror
+
+    try:
+        owner = _windows_owner_sid(folder.path / name, follow=False)
+    except pywintypes.error as exc:
+        if exc.winerror == winerror.ERROR_ACCESS_DENIED:
+            raise PrivateFolderRefused(_could_not_check(relative), reason="unreadable") from exc
+        return False
+    return owner_sid_is_accepted(owner, user_sid=_windows_user_sid(relative=relative))
+
+
+def _leave_tree_marker(protected: _Protected, *, relative: str) -> None:
+    """Write the walk's marker in the private folder ``relative`` at the first of _TREE_MARKERS that is free.
+
+    A name that already holds a marker, such as one a walk at the same time
+    or anton wrote, counts as written. An entry at both names, or a write that
+    fails, is logged and leaves no marker: the walk has checked every entry,
+    so the folder is used, and the next use walks again.
+    """
+    body = PrivateTreeMarker(tightened_at=datetime.now(UTC)).model_dump_json(by_alias=True).encode() + b"\n"
+    folder = protected.folder
+    for name in _TREE_MARKERS:
+        try:
+            fd = dir_open(folder, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            if _is_tree_marker(protected, name, relative=f"{relative}/{name}"):
+                return
+            continue
+        except OSError as exc:
+            _warn_tree_marker_not_left(exc.strerror or str(exc))
+            return
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(body)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError as exc:
+            try:
+                dir_unlink(folder, name)
+            except OSError:
+                pass
+            _warn_tree_marker_not_left(exc.strerror or str(exc))
+        return
+    _warn_tree_marker_not_left("another entry holds each of its names")
+
+
+def _warn_tree_marker_not_left(reason: str) -> None:
+    """Warn that the walk finished but left no marker, so it runs again at the next use."""
+    logger.warning(
+        "Checked every entry in a project's .anton but left no marker; the check runs again at the next use",
+        extra={"event": "private_tree_marker_not_left", "reason": reason},
+    )
+
+
+class _WindowsHold(NamedTuple):
+    """A Windows folder _windows_directory holds open: its handle, and what its checks found."""
+
+    # pywin32's handle on the folder, open while the block runs.
+    handle: object
+    checked: _WindowsChecked
+
+
+@contextmanager
+def _windows_directory(path: Path, *, link_refusal: str, private_as: str | None = None) -> Iterator[_WindowsHold]:
+    """Hold the Windows folder at ``path`` open so no other open may rename or delete it, refusing a link there.
+
+    The handle asks to list the folder (FILE_LIST_DIRECTORY), an access
+    Windows checks against the sharing of every other open, and shares
+    reads and writes but not delete (_open_windows_directory). So while it
+    is open, an open that asks for DELETE on the folder, which a rename or a
+    delete of it needs, fails with a sharing violation. An access such as
+    FILE_READ_ATTRIBUTES or READ_CONTROL alone takes no part in those
+    checks and would stop nothing. Where this account may not list the
+    folder, or another open already holds it in a way that refuses that
+    access, it is held without that access, as before, and nothing stops a
+    rename while it is held (_open_held_windows_directory).
+
+    With ``private_as``, the folder's name relative to the project, also check
+    its owner and give it the owner-only list (_protect_windows_directory).
+    A folder this account may not open to change its list is opened to read
+    its owner instead (_open_a_folder_this_account_may_not_change). Either
+    way, the link check, the owner check and its probe run while the one
+    handle holds the folder, so they reach this folder and nothing swapped in
+    for it. The hold doesn't stop a change in place: the owner of an empty
+    folder can make it a link while the checks run. So the link check runs
+    again once they are done (_held_folder_is_a_link). Both checks refuse
+    only a link, a junction or another name surrogate: a cloud file's reparse
+    point, which a sync client such as OneDrive may add to the folder at any
+    time, passes both. Yields the handle, whether the folder's volume records
+    owners (a FAT or exFAT drive, and a share that reports the server's own
+    owners, don't, and the folder is then used as it is), and whether the
+    folder took the owner-only list in this use.
+    """
+    import ntsecuritycon
+    import pywintypes
+    import win32con
+    import win32file
+    import winerror
+
+    private = private_as is not None
+    if private and not _volume_keeps_acls(path):
+        _warn_modes_not_kept(path, "volume_keeps_no_acls")
+        private = False
+    access = ntsecuritycon.FILE_READ_ATTRIBUTES
+    if private:
+        access |= win32con.READ_CONTROL | win32con.WRITE_DAC
+    may_change_list = private
+    try:
+        handle = _open_held_windows_directory(path, access=access)
+    except pywintypes.error as exc:
+        if not (private and exc.winerror == winerror.ERROR_ACCESS_DENIED):
+            raise
+        handle = _open_a_folder_this_account_may_not_change(path, relative=private_as)
+        may_change_list = False
+    try:
+        attrs = win32file.GetFileInformationByHandle(handle)[0]
+        if _held_folder_is_a_link(attrs, path):
+            raise PrivateFolderRefused(link_refusal, reason="link")
+        if not attrs & stat.FILE_ATTRIBUTE_DIRECTORY:
+            raise NotADirectoryError("Expected a project directory")
+        checked = _USED_AS_IT_IS
+        if may_change_list:
+            checked = _protect_windows_directory(handle, path=path, relative=private_as)
+        elif private:
+            checked = _check_a_folder_this_account_may_not_change(handle, path=path, relative=private_as)
+        if private_as is not None and _held_folder_is_a_link(win32file.GetFileInformationByHandle(handle)[0], path):
+            raise PrivateFolderRefused(link_refusal, reason="link")
+        yield _WindowsHold(handle=handle, checked=checked)
+    finally:
+        handle.Close()
+
+
+def _held_folder_is_a_link(attrs: int, path: Path) -> bool:
+    """Whether the Windows folder held open at ``path``, whose attributes by handle are ``attrs``, is a link.
+
+    It is when it carries a reparse point whose tag is a name surrogate, as a
+    symbolic link's and a junction's are. A cloud file's tag, such as
+    OneDrive's, is not one. The tag is read by ``path``, which names the held
+    folder while the hold stops a rename (_windows_directory).
+    """
+    return bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT) and bool(os.lstat(path).st_reparse_tag & _NAME_SURROGATE)
+
+
+def _open_held_windows_directory(path: Path, *, access: int):
+    """Open the Windows folder at ``path`` with ``access`` and FILE_LIST_DIRECTORY, to hold it as _windows_directory says.
+
+    Windows refuses FILE_LIST_DIRECTORY where this account may not list the
+    folder (ERROR_ACCESS_DENIED), and where another open holds the folder
+    without sharing reads, or holds DELETE on it, as a delete of the folder
+    under way does (ERROR_SHARING_VIOLATION). The folder is then opened with
+    ``access`` alone. That open works where it worked before, since Windows
+    checks no sharing for it, but it stops no rename. A file made or opened
+    in a folder the_users_folder holds is still checked by its handle before
+    anything is written to it (_outside_the_held_folder).
+    """
+    import ntsecuritycon
+    import pywintypes
+    import winerror
+
+    try:
+        return _open_windows_directory(path, access=access | ntsecuritycon.FILE_LIST_DIRECTORY)
+    except pywintypes.error as exc:
+        if exc.winerror not in (winerror.ERROR_ACCESS_DENIED, winerror.ERROR_SHARING_VIOLATION):
+            raise
+    return _open_windows_directory(path, access=access)
+
+
+def _open_windows_directory(path: Path, *, access: int):
+    """Open the Windows folder at ``path`` with ``access``, never following a link there.
+
+    The open shares reads and writes but not delete. That stops another
+    open from renaming or deleting the folder only while ``access`` holds
+    one Windows checks sharing against, such as FILE_LIST_DIRECTORY
+    (_open_held_windows_directory).
+    """
+    import win32con
+    import win32file
+
+    return win32file.CreateFile(
+        str(path),
+        access,
+        win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE,
+        None,
+        win32con.OPEN_EXISTING,
+        win32con.FILE_FLAG_BACKUP_SEMANTICS | win32file.FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+
+
+def _open_a_folder_this_account_may_not_change(path: Path, *, relative: str):
+    """Open the Windows folder at ``path``, which this account may not open to change its list, to read its owner.
+
+    The handle opens a link itself and holds the folder as
+    _open_held_windows_directory says: where this account may list it, no
+    other open may rename it while its owner is read and its probe made. A
+    folder whose owner this account may not even read belongs to another
+    account, since only its owner can have kept this account out, and is
+    refused, named by ``relative``.
+    """
+    import ntsecuritycon
+    import pywintypes
+    import win32con
+    import winerror
+
+    try:
+        return _open_held_windows_directory(path, access=ntsecuritycon.FILE_READ_ATTRIBUTES | win32con.READ_CONTROL)
+    except pywintypes.error as exc:
+        if exc.winerror != winerror.ERROR_ACCESS_DENIED:
+            raise
+        raise PrivateFolderRefused(_belongs_to_another_account(relative), reason="another_account") from exc
+
+
+def _check_a_folder_this_account_may_not_change(handle, *, path: Path, relative: str) -> _WindowsChecked:
+    """Refuse the open Windows folder at ``path``, whose list this account may not change, unless its volume records no owner.
+
+    A folder whose owner is another account belongs to another account. Only
+    a folder the user, Administrators or SYSTEM owns gets the message that its
+    list could not be applied. Returns, after one warning, only for a folder
+    on a share that records no owner (_windows_owner_is_kept), which is used
+    as it is. The caller's ``handle`` holds the folder while its owner is
+    read and its probe made.
+    """
+    owner = _handle_owner_sid(handle)
+    user_sid = _windows_user_sid(relative=relative)
+    if _windows_owner_is_kept(path, held=handle, owner=owner, user_sid=user_sid, relative=relative):
+        raise PrivateFolderRefused(_list_not_applied(relative), reason="list_not_applied")
+    return _USED_AS_IT_IS
+
+
+def _windows_owner_is_kept(folder: Path, *, held, owner: str, user_sid: str, relative: str) -> bool:
+    """Check the Windows folder's owner SID ``owner``: True when it is one a private folder may have.
+
+    The user, Administrators and SYSTEM are (owner_sid_is_accepted). Any other
+    owner is refused, named by ``relative``, unless the folder is on a share
+    (_held_on_a_share, by ``held``, the caller's handle on the folder) and a
+    file this process makes in it reports an owner outside that set too
+    (_windows_probe_owner). Then the share doesn't record who made a file, as
+    one that reports the server's own owners, such as Samba's
+    S-1-22-1-<uid>, does: the folder is used as it is, with one warning, and
+    False is returned so its entries' owners go unchecked. A probe that can't
+    be made or read, or that landed on another volume, leaves the refusal.
+
+    On a local volume a foreign owner is refused without a probe. The probe
+    takes the list of the folder that owner controls, which can grant that
+    owner the right to take the probe as its own (WRITE_OWNER), and the
+    probe's sharing mode doesn't stop that. So the owner could make the probe
+    report a foreign owner before this process reads it. A FAT or exFAT
+    drive, which keeps no lists and so records no owner, never gets here
+    (_volume_keeps_acls). anton and cowork probe by the same rule.
+    """
+    if owner_sid_is_accepted(owner, user_sid=user_sid):
+        return True
+    if not _share_records_no_owner(folder, held=held, user_sid=user_sid):
+        raise PrivateFolderRefused(_belongs_to_another_account(relative), reason="another_account")
+    _warn_modes_not_kept(folder, "owner_not_kept")
+    return False
+
+
+def _share_records_no_owner(folder: Path, *, held, user_sid: str, strict: bool = False) -> bool:
+    """Whether the Windows ``folder``, held open as ``held``, is on a share that records no owner.
+
+    It is when the folder is on a share (_held_on_a_share) and a file this
+    process makes in it reports an owner outside the accepted set too
+    (_windows_probe_owner). False when the probe can't be made or read.
+    """
+    if not _held_on_a_share(held, strict=strict):
+        return False
+    probe_owner = _windows_probe_owner(folder, held=held)
+    if strict and probe_owner is None:
+        raise OSError(errno.EIO, "could not verify ownership on the database share")
+    return probe_owner is not None and not owner_sid_is_accepted(probe_owner, user_sid=user_sid)
+
+
+#: GetFinalPathNameByHandle's flags for the name a handle was opened by,
+#: under the NT name of the device that holds it, such as
+#: \Device\HarddiskVolume3 for a local volume. anton uses the same flags.
+_FILE_NAME_OPENED = 0x8
+_VOLUME_NAME_NT = 0x2
+#: The NT device every network redirector, SMB's included, answers under.
+_NETWORK_DEVICE = "\\device\\mup\\"
+
+
+def _held_on_a_share(held, *, strict: bool = False) -> bool:
+    """Whether the Windows folder open as ``held`` is on a network share.
+
+    It is when Windows names the folder under the network device
+    (\\Device\\Mup), by the handle, so a folder its owner has made a link to a
+    share since it was opened still answers for the local folder held. False
+    when Windows can't say, so a foreign owner is then refused.
+    """
+    import pywintypes
+    import win32file
+
+    try:
+        name = win32file.GetFinalPathNameByHandle(held, _FILE_NAME_OPENED | _VOLUME_NAME_NT)
+    except pywintypes.error as exc:
+        if strict:
+            raise OSError(str(exc)) from exc
+        return False
+    return name.lower().startswith(_NETWORK_DEVICE)
+
+
+def _windows_probe_owner(folder: Path, *, held) -> str | None:
+    """The owner SID of a new file this process makes in the Windows ``folder``, then deletes.
+
+    CREATE_NEW never opens an entry already at the name, and the open never
+    follows a reparse point at that name. The probe is made by path, though,
+    and ``held``, the caller's handle on ``folder``, stops a rename but not a
+    change in place: the owner of an empty folder can make it a link to a
+    share in the meantime, and the path then leads there. So the probe counts
+    only on the held folder's own volume, by its volume serial. None when the
+    file can't be made, its owner or volume can't be read, or it is on
+    another volume.
+    """
+    import ntsecuritycon
+    import pywintypes
+    import win32con
+    import win32file
+
+    volume = win32file.GetFileInformationByHandle(held)[4]
+    probe = folder / f".cowork-owner-probe-{secrets.token_hex(8)}"
+    try:
+        handle = win32file.CreateFile(
+            str(probe),
+            ntsecuritycon.FILE_READ_ATTRIBUTES | win32con.READ_CONTROL,
+            0,
+            None,
+            win32con.CREATE_NEW,
+            win32con.FILE_ATTRIBUTE_NORMAL | win32file.FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    except pywintypes.error:
+        return None
+    try:
+        if win32file.GetFileInformationByHandle(handle)[4] != volume:
+            return None
+        return _handle_owner_sid(handle)
+    except pywintypes.error:
+        return None
+    finally:
+        handle.Close()
+        try:
+            os.unlink(probe)
+        except OSError:
+            pass
+
+
+def _volume_keeps_acls(path: Path, *, strict: bool = False) -> bool:
+    """Whether the volume holding ``path`` stores access lists; True when Windows can't say."""
+    import pywintypes
+    import win32api
+    import win32file
+
+    try:
+        root = win32file.GetVolumePathName(str(path))
+        flags = win32api.GetVolumeInformation(root)[3]
+    except pywintypes.error as exc:
+        if strict:
+            raise OSError(str(exc)) from exc
+        return True
+    return bool(flags & _FILE_PERSISTENT_ACLS)
+
+
+def _windows_user_sid(*, relative: str) -> str:
+    """The SID of the account this process runs as, read from its token.
+
+    Raises PrivateFolderRefused naming ``relative`` when Windows won't say:
+    a list without the user would lock the user out.
+    """
+    import pywintypes
+    import win32api
+    import win32con
+    import win32security as security
+
+    try:
+        token = security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+        try:
+            user = security.GetTokenInformation(token, security.TokenUser)[0]
+        finally:
+            token.Close()
+        return security.ConvertSidToStringSid(user)
+    except pywintypes.error as exc:
+        raise PrivateFolderRefused(_list_not_applied(relative), reason="list_not_applied") from exc
+
+
+def _windows_owner_sid(path: str | Path, *, follow: bool) -> str:
+    """The owner SID of the file or folder at ``path``, read by handle.
+
+    Without ``follow`` the handle opens a link or junction itself, never what
+    it points to.
+    """
+    import win32con
+    import win32file
+
+    flags = win32con.FILE_FLAG_BACKUP_SEMANTICS
+    if not follow:
+        flags |= win32file.FILE_FLAG_OPEN_REPARSE_POINT
+    handle = win32file.CreateFile(
+        str(path),
+        win32con.READ_CONTROL,
+        win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
+        None,
+        win32con.OPEN_EXISTING,
+        flags,
+        None,
+    )
+    try:
+        return _handle_owner_sid(handle)
+    finally:
+        handle.Close()
+
+
+def _handle_owner_sid(handle) -> str:
+    """The owner SID of the Windows file or folder open as ``handle``."""
+    import win32security as security
+
+    descriptor = security.GetSecurityInfo(handle, security.SE_FILE_OBJECT, security.OWNER_SECURITY_INFORMATION)
+    return security.ConvertSidToStringSid(descriptor.GetSecurityDescriptorOwner())
+
+
+def _windows_owned_by_user(path: Path, *, follow: bool, relative: str) -> bool:
+    """Whether the entry at ``path``, or with ``follow`` what it links to, has an accepted owner.
+
+    False for a link to nothing, or for an entry this account may not read
+    the owner of, since another account controls it. ``relative`` names the
+    entry relative to the project if the user's SID can't be read.
+    """
+    import pywintypes
+    import winerror
+
+    try:
+        owner = _windows_owner_sid(path, follow=follow)
+    except pywintypes.error as exc:
+        if exc.winerror in (
+            winerror.ERROR_FILE_NOT_FOUND,
+            winerror.ERROR_PATH_NOT_FOUND,
+            winerror.ERROR_ACCESS_DENIED,
+            winerror.ERROR_CANT_RESOLVE_FILENAME,
+        ):
+            return False
+        raise
+    return owner_sid_is_accepted(owner, user_sid=_windows_user_sid(relative=relative))
+
+
+def _windows_file_is_the_users(path: Path, *, link: bool, strict: bool = False) -> bool:
+    """The Windows half of _entry_is_the_users for the file at ``path``, a link when ``link``.
+
+    The file's owner, and a link's target's too, must be the user,
+    Administrators or SYSTEM (owner_sid_is_accepted), each read by handle. A
+    volume with no access lists records no owner, and neither does a share
+    whose probe reports a foreign owner too (_share_records_no_owner), so
+    every file there counts as the user's. False when an owner can't be read.
+    """
+    import ntsecuritycon
+    import pywintypes
+
+    if not _volume_keeps_acls(path, strict=strict):
+        return True
+    user_sid = _windows_user_sid(relative=path.name)
+    try:
+        owners = [_windows_owner_sid(path, follow=False)]
+        if link:
+            owners.append(_windows_owner_sid(path, follow=True))
+    except pywintypes.error as exc:
+        if strict:
+            raise OSError(str(exc)) from exc
+        return False
+    if all(owner_sid_is_accepted(owner, user_sid=user_sid) for owner in owners):
+        return True
+    try:
+        held = _open_held_windows_directory(path.parent, access=ntsecuritycon.FILE_READ_ATTRIBUTES)
+    except pywintypes.error as exc:
+        if strict:
+            raise OSError(str(exc)) from exc
+        return False
+    try:
+        return _share_records_no_owner(path.parent, held=held, user_sid=user_sid, strict=strict)
+    finally:
+        held.Close()
+
+
+def _protect_windows_directory(handle, *, path: Path, relative: str) -> _WindowsChecked:
+    """Check the open folder's owner and give it the owner-only list.
+
+    The owner must be the user, Administrators or SYSTEM
+    (owner_sid_is_accepted). A list that is already owner-only
+    (sddl_is_owner_only) is left as it is. Otherwise the inherited entries and
+    any OWNER RIGHTS grant go, SYSTEM, Administrators and the user get full
+    control, and the list is protected from the parent's. Every other explicit
+    grant already on the folder stays.
+
+    Returns that the owners are not kept, with the list left as it is, for a
+    folder ``path`` on a share that records no owner (_windows_owner_is_kept).
+    Otherwise the folder has the owner-only list, and the result says whether
+    it took the list only now.
+    """
+    import ntsecuritycon
+    import win32con
+    import win32security as security
+
+    user_sid = _windows_user_sid(relative=relative)
+    descriptor = security.GetSecurityInfo(
+        handle,
+        security.SE_FILE_OBJECT,
+        security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION,
+    )
+    owner = security.ConvertSidToStringSid(descriptor.GetSecurityDescriptorOwner())
+    if not _windows_owner_is_kept(path, held=handle, owner=owner, user_sid=user_sid, relative=relative):
+        return _USED_AS_IT_IS
+    if sddl_is_owner_only(_dacl_sddl(descriptor), user_sid=user_sid):
+        return _WindowsChecked(owners_kept=True, closed_this_run=False)
+
+    dacl = descriptor.GetSecurityDescriptorDacl()
+    if dacl is None:
+        dacl = security.ACL()
+    inherit = win32con.OBJECT_INHERIT_ACE | win32con.CONTAINER_INHERIT_ACE
+    full_control = ntsecuritycon.FILE_ALL_ACCESS
+    granted: set[str] = set()
+    for i in reversed(range(dacl.GetAceCount())):
+        ace = dacl.GetAce(i)
+        kind, flags = ace[0]
+        if flags & security.INHERITED_ACE:
+            dacl.DeleteAce(i)
+            continue
+        if kind != security.ACCESS_ALLOWED_ACE_TYPE:
+            continue
+        sid = security.ConvertSidToStringSid(ace[2])
+        if sid == _OWNER_RIGHTS_SID:
+            # Python's own 0o700 mkdir grants OWNER RIGHTS; the list names the
+            # user instead.
+            dacl.DeleteAce(i)
+        elif flags == inherit and ace[1] == full_control:
+            granted.add(sid)
+    for sid in (SYSTEM_SID, ADMINISTRATORS_SID, user_sid):
+        if sid not in granted:
+            dacl.AddAccessAllowedAceEx(
+                security.ACL_REVISION_DS, inherit, full_control, security.ConvertStringSidToSid(sid)
+            )
+    security.SetSecurityInfo(
+        handle,
+        security.SE_FILE_OBJECT,
+        security.DACL_SECURITY_INFORMATION | security.PROTECTED_DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        dacl,
+        None,
+    )
+    actual = security.GetSecurityInfo(handle, security.SE_FILE_OBJECT, security.DACL_SECURITY_INFORMATION)
+    if not sddl_is_owner_only(_dacl_sddl(actual), user_sid=user_sid):
+        raise PrivateFolderRefused(_list_not_applied(relative), reason="list_not_applied")
+    return _WindowsChecked(owners_kept=True, closed_this_run=True)
+
+
+def _dacl_sddl(descriptor) -> str:
+    """A security descriptor's access list as SDDL, such as ``D:PAI(A;OICI;FA;;;SY)``."""
+    import win32security as security
+
+    return security.ConvertSecurityDescriptorToStringSecurityDescriptor(
+        descriptor, security.SDDL_REVISION_1, security.DACL_SECURITY_INFORMATION
+    )
+
+
+#: SetFileInformationByHandle's classes for FILE_BASIC_INFO, and for
+#: FILE_RENAME_INFO with flags (Windows 10 1607 and later).
+_FILE_BASIC_INFO = 0
+_FILE_RENAME_INFO_EX = 22
+#: FILE_RENAME_INFO's flags: replace a file at the new name; replace it even
+#: while it is open, as POSIX does (Windows 10 1607 and later); and replace it
+#: even when it is read-only (Windows 10 1809 and later).
+_FILE_RENAME_FLAG_REPLACE_IF_EXISTS = 0x1
+_FILE_RENAME_FLAG_POSIX_SEMANTICS = 0x2
+_FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE = 0x40
+#: The errors an older Windows, or a volume such as a share, gives for a
+#: rename class or flag it doesn't take: ERROR_INVALID_FUNCTION,
+#: ERROR_NOT_SUPPORTED and ERROR_INVALID_PARAMETER. anton's
+#: ``_RENAME_EX_UNSUPPORTED`` is the same set.
+_RENAME_EX_UNSUPPORTED = frozenset({1, 50, 87})
+#: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE: a rename may
+#: replace a file this process holds open only when it shares delete.
+_SHARE_ALL = 0x7
+#: The attributes FILE_BASIC_INFO may set on a file, as SetFileAttributes may.
+_SETTABLE_ATTRIBUTES = (
+    stat.FILE_ATTRIBUTE_READONLY
+    | stat.FILE_ATTRIBUTE_HIDDEN
+    | stat.FILE_ATTRIBUTE_SYSTEM
+    | stat.FILE_ATTRIBUTE_ARCHIVE
+    | stat.FILE_ATTRIBUTE_TEMPORARY
+    | stat.FILE_ATTRIBUTE_OFFLINE
+    | stat.FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+)
+
+
+def _replace_read_only_on_windows(folder: PinnedDir, source: str, target: str) -> None:
+    """dir_replace for a read-only Windows file ``target`` in ``folder``: rename ``source`` over it.
+
+    MoveFileEx, and so os.replace, won't replace a read-only file, so the
+    rename goes by handle (_replace_by_handle). Raises OSError when Windows
+    refuses, as dir_replace does.
+    """
+    import pywintypes
+
+    target_path = _extended_path(folder.path / target)
+    try:
+        _replace_by_handle(_extended_path(folder.path / source), target_path)
+    except pywintypes.error as exc:
+        raise OSError(0, exc.strerror, target_path, exc.winerror) from exc
+
+
+def _replace_by_handle(source: str, target: str) -> None:
+    """Rename the Windows file at ``source`` over the read-only file at ``target``, keeping that file read-only.
+
+    The rename is made by a handle on ``source``, and asks Windows to replace
+    the file even though it is read-only
+    (FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE). The replaced file is left as
+    it was, so its other name stays read-only. A build before Windows 10 1809
+    refuses that flag, or may ignore it and answer ERROR_ACCESS_DENIED for
+    the read-only file. The replaced file is then held open while it is
+    replaced (_replace_holding_the_old_file), whose own refusal raises, so a
+    real denial still refuses. anton's ``_replace_on_windows`` falls back
+    after any failure of that first rename. Where Windows takes neither
+    rename, as on a share or before Windows 10 1607, the read-only attribute
+    is cleared by path for an os.replace, as anton does, and the file's other
+    name is then left writable. ``source`` and ``target`` are ``\\\\?\\``
+    paths.
+    """
+    import win32con
+    import win32file
+    import winerror
+
+    moved = win32file.CreateFile(
+        source, win32con.DELETE, _SHARE_ALL, None, win32con.OPEN_EXISTING, win32file.FILE_FLAG_OPEN_REPARSE_POINT, None
+    )
+    try:
+        try:
+            _rename_by_handle(
+                moved,
+                target,
+                flags=_FILE_RENAME_FLAG_REPLACE_IF_EXISTS | _FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE,
+            )
+            return
+        except OSError as exc:
+            if exc.winerror not in _RENAME_EX_UNSUPPORTED and exc.winerror != winerror.ERROR_ACCESS_DENIED:
+                raise
+        if _replace_holding_the_old_file(moved, target):
+            return
+    finally:
+        moved.Close()
+    os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
+    try:
+        os.replace(source, target)
+    except OSError:
+        os.chmod(target, stat.S_IREAD)
+        raise
+
+
+def _replace_holding_the_old_file(moved, target: str) -> bool:
+    """Replace the read-only file at ``target`` with the file open as ``moved``, holding the old file open.
+
+    The old file's read-only attribute is cleared through its handle, the
+    rename replaces the file while that handle is open
+    (FILE_RENAME_FLAG_POSIX_SEMANTICS), and the attribute is set again
+    through the handle, which still reaches the file's other name. False,
+    with nothing changed, where Windows doesn't take that rename.
+    """
+    import ntsecuritycon
+    import win32con
+    import win32file
+
+    replaced = win32file.CreateFile(
+        target,
+        ntsecuritycon.FILE_READ_ATTRIBUTES | ntsecuritycon.FILE_WRITE_ATTRIBUTES,
+        _SHARE_ALL,
+        None,
+        win32con.OPEN_EXISTING,
+        win32file.FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    try:
+        attributes = win32file.GetFileInformationByHandle(replaced)[0] & _SETTABLE_ATTRIBUTES
+        _set_attributes_by_handle(replaced, attributes & ~stat.FILE_ATTRIBUTE_READONLY)
+        try:
+            _rename_by_handle(
+                moved,
+                target,
+                flags=_FILE_RENAME_FLAG_REPLACE_IF_EXISTS | _FILE_RENAME_FLAG_POSIX_SEMANTICS,
+            )
+        except OSError as exc:
+            if exc.winerror not in _RENAME_EX_UNSUPPORTED:
+                raise
+            return False
+        finally:
+            _set_attributes_by_handle(replaced, attributes)
+        return True
+    finally:
+        replaced.Close()
+
+
+def _rename_by_handle(handle, target: str, *, flags: int) -> None:
+    """Rename the Windows file open as ``handle`` to the absolute path ``target``, with FILE_RENAME_INFO's ``flags``."""
+    import ctypes
+    from ctypes import wintypes
+
+    # The name's length in UTF-16 code units, as Windows counts it.
+    units = len(target.encode("utf-16-le", "surrogatepass")) // 2
+
+    class FileRenameInfo(ctypes.Structure):
+        _fields_ = (
+            ("Flags", wintypes.DWORD),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.DWORD),
+            ("FileName", ctypes.c_wchar * (units + 1)),
+        )
+
+    information = FileRenameInfo(Flags=flags, RootDirectory=None, FileNameLength=units * 2, FileName=target)
+    _set_file_information(handle, _FILE_RENAME_INFO_EX, information)
+
+
+def _set_attributes_by_handle(handle, attributes: int) -> None:
+    """Set the attributes of the Windows file open as ``handle``, leaving its times as they are."""
+    import ctypes
+    from ctypes import wintypes
+
+    class FileBasicInfo(ctypes.Structure):
+        _fields_ = (
+            ("CreationTime", ctypes.c_int64),
+            ("LastAccessTime", ctypes.c_int64),
+            ("LastWriteTime", ctypes.c_int64),
+            ("ChangeTime", ctypes.c_int64),
+            ("FileAttributes", wintypes.DWORD),
+        )
+
+    # A time of 0 leaves it as it is. So would attributes of 0, which
+    # FILE_ATTRIBUTE_NORMAL stands for.
+    information = FileBasicInfo(FileAttributes=attributes or stat.FILE_ATTRIBUTE_NORMAL)
+    _set_file_information(handle, _FILE_BASIC_INFO, information)
+
+
+def _set_file_information(handle, information_class: int, information) -> None:
+    """SetFileInformationByHandle on the pywin32 ``handle``; raises OSError when Windows refuses."""
+    import ctypes
+
+    if not _set_file_information_by_handle()(
+        int(handle), information_class, ctypes.addressof(information), ctypes.sizeof(information)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+@functools.cache
+def _set_file_information_by_handle():
+    """kernel32's SetFileInformationByHandle, which pywin32 offers without FILE_RENAME_INFO's flags."""
+    import ctypes
+    from ctypes import wintypes
+
+    function = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+    function.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    function.restype = wintypes.BOOL
+    return function

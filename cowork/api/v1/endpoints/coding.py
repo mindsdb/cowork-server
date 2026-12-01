@@ -116,6 +116,7 @@ from cowork.coding.workspace_models import (
     WorkspaceResourcePage,
     WorkspaceSearchPage,
 )
+from cowork.common.private_project import PrivateFolderRefused
 from cowork.common.settings.user_settings import Provider, provider_api_key_str
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
@@ -218,6 +219,12 @@ def _http_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=409, detail=redact_text(str(exc))[:4_000], headers=_reason_headers(exc))
     if isinstance(exc, ValueError):
         return HTTPException(status_code=400, detail=redact_text(str(exc))[:4_000], headers=_reason_headers(exc))
+    if isinstance(exc, PrivateFolderRefused):
+        # A task's folder in the Cowork home that is a link or another
+        # account's (CodingStore, the_users_folder). The message names the
+        # folder from ~ and says what to do, as the app's own handler for
+        # this refusal answers it.
+        return HTTPException(status_code=409, detail=redact_text(str(exc))[:4_000])
     return HTTPException(status_code=500, detail="Coding operation failed")
 
 
@@ -241,7 +248,7 @@ def _call[Result](operation: Callable[..., Result], *args, **kwargs) -> Result:
     try:
         return operation(*args, **kwargs)
     except Exception as exc:
-        if not isinstance(exc, (KeyError, ValueError, WorkspaceError, RuntimeError)):
+        if not isinstance(exc, (KeyError, ValueError, WorkspaceError, RuntimeError, PrivateFolderRefused)):
             logger.exception(
                 "Unexpected coding operation failure in %s",
                 getattr(operation, "__qualname__", type(operation).__name__),

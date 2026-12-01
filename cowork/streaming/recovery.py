@@ -14,6 +14,7 @@ from pathlib import Path
 from uuid import UUID
 
 from cowork.common.logger import log_context
+from cowork.common.private_project import open_the_users_file_to_append
 from cowork.streaming.buffer import read_records
 from cowork.streaming.records import TerminalReason, TurnRecord, now_iso
 
@@ -59,11 +60,38 @@ def latest_terminal_reason(path: Path) -> TerminalReason | None:
     return reason if isinstance(reason, str) else None
 
 
+def _buffer_may_be_read(path: Path) -> bool:
+    """Whether boot recovery may read and seal the turn buffer at ``path``.
+
+    On the desktop (protect_desktop_project_dirs) the streams folder sits in
+    the Cowork home from before the upgrade, which an older build left open
+    to other accounts where the umask allowed it. A buffer another account
+    put there for a turn a crash lost would become that turn's reply in the
+    user's history (seal_orphan_turns_in_history). So a buffer that isn't the
+    user's own (is_the_users_file) is left as it is, unread, with a warning,
+    and gc_old_buffers removes it once it is old, where its folder lets this
+    account. Elsewhere, where the operator's files stay as they are, every
+    buffer may be read.
+    """
+    from cowork.common.private_project import is_the_users_file
+    from cowork.common.settings.app_settings import get_app_settings
+
+    if not get_app_settings().protect_desktop_project_dirs or is_the_users_file(path):
+        return True
+    logger.warning(
+        "Left a turn buffer unread at boot: another account owns it, or it is a link to a file that isn't yours",
+        extra={"event": "turn_buffer_left_unread", "reason": "not_the_users"},
+    )
+    return False
+
+
 def seal_orphan_buffers(streams_root: Path) -> int:
     """Append a synthetic ``Interrupted`` to any buffer left open by a
     crash/restart so future tail readers get a clean end-of-stream rather
     than waiting forever. Idempotent; safe on a missing dir. Returns the
-    count sealed."""
+    count sealed. A buffer that isn't the user's own on the desktop is left
+    as it is (_buffer_may_be_read), and the seal is never written through a
+    link or a second name (open_the_users_file_to_append)."""
     if not streams_root.is_dir():
         return 0
     sealed = 0
@@ -71,6 +99,8 @@ def seal_orphan_buffers(streams_root: Path) -> int:
         if not conv_dir.is_dir():
             continue
         for path in conv_dir.glob("turn_*.jsonl"):
+            if not _buffer_may_be_read(path):
+                continue
             try:
                 if latest_terminal_reason(path) is not None:
                     continue  # already cleanly closed
@@ -79,7 +109,7 @@ def seal_orphan_buffers(streams_root: Path) -> int:
                 continue
             next_seq = sum(1 for _ in read_records(path))
             try:
-                with path.open("a", encoding="utf-8") as f:
+                with open_the_users_file_to_append(path) as f:
                     f.write(json.dumps({
                         "seq": next_seq, "ts": now_iso(),
                         "type": "Interrupted", "data": {"reason": "restart"},
@@ -122,6 +152,8 @@ def seal_orphan_turns_in_history(session, streams_root: Path) -> int:
     Idempotent: an existing reply must have a durable terminal event. Retry
     restart/interrupted buffers too, so a failed DB write can recover on the
     next boot even after the separate buffer sweep closes the replay stream.
+    A buffer that isn't the user's own on the desktop is never read
+    (_buffer_may_be_read).
     """
     from cowork.handlers.turn_errors import (
         TURN_LOST_CODE,
@@ -144,6 +176,8 @@ def seal_orphan_turns_in_history(session, streams_root: Path) -> int:
             logger.debug("Turn buffer dir %s is not a conversation id", conv_dir)
             continue
         for path in conv_dir.glob("turn_*.jsonl"):
+            if not _buffer_may_be_read(path):
+                continue
             try:
                 if latest_terminal_reason(path) not in {None, "restart", "interrupted"}:
                     continue  # completed, failed, or deliberately stopped

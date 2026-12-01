@@ -17,6 +17,7 @@ from pathlib import Path
 
 from cowork.coding.local_copy import force_remove
 from cowork.coding.contracts import WorkspaceCleanupStatus
+from cowork.common.paths import create_exclusively
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +141,7 @@ class PendingRemovals:
                         self._failed.add(entry.name)
                     try:
                         self.errors_root.mkdir(parents=True, exist_ok=True)
-                        (self.errors_root / entry.name).touch(exist_ok=True)
+                        create_exclusively(self.errors_root / entry.name)
                     except OSError:
                         # Even a full disk must not strand the worker or make
                         # the failure invisible for the rest of this process.

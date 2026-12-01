@@ -44,6 +44,7 @@ from cowork.common.paths import (
     dir_scandir,
     dir_stat,
     dir_unlink,
+    pinned_dir,
 )
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.services.connectors.sealed_vault import SealedRecordError
@@ -663,11 +664,12 @@ def _is_modified(
     if pinned_folder is not None:
         _write_published_map_pinned(pinned_folder, pmap)
     else:
+        # Through a new file renamed over the name, as the pinned write does,
+        # so a link at .published.json is never written through.
         try:
-            (folder / ".published.json").write_text(
-                json.dumps(pmap, indent=2) + "\n", encoding="utf-8"
-            )
-        except Exception:
+            with pinned_dir(folder) as pinned:
+                _write_published_map_pinned(pinned, pmap)
+        except OSError:
             pass
     return False
 

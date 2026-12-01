@@ -440,6 +440,14 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
         # A refusal root, not a store: no working folder may overlap any of
         # Cowork's data, whichever organization's stores sit under it.
         ("cowork/services/conversation_folders.py", "_store_roots.raw", "cowork_home()"),
+        # Also not a store: a project outside the whole home, whichever
+        # organization's stores sit under it, gets its skills/ checked, since
+        # the desktop's one-time pass covers only what is inside it.
+        (
+            "cowork/services/skill_links.py",
+            "checks_project_skills",
+            "not Path(os.path.realpath(base)).is_relative_to(os.path.realpath(cowork_home()))",
+        ),
         # The code sandbox runs only with COWORK_CODE_SANDBOX=landlock, on a
         # self-hosted Linux stack, never on the desktop that switches
         # organizations. Its stores are keyed per person by scoped_storage_root.

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -9,6 +8,7 @@ from pathlib import Path
 from cowork.coding.contracts import utc_now
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.skill_models import TeamSkillSource
+from cowork.common.paths import atomic_write_file
 
 
 class SkillSourceStore:
@@ -77,10 +77,8 @@ class SkillSourceStore:
         return [TeamSkillSource.model_validate(item) for item in raw["items"]]
 
     def _write(self, items: list[TeamSkillSource]) -> None:
-        temp = self.path.with_suffix(".tmp")
         payload = {
             "schema_version": 1,
             "items": [item.model_dump(mode="json") for item in items],
         }
-        temp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(temp, self.path)
+        atomic_write_file(self.path, content=(json.dumps(payload, indent=2) + "\n").encode("utf-8"))

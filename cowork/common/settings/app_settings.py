@@ -15,6 +15,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     SecretStr,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -24,6 +25,7 @@ from pydantic_settings.sources.utils import parse_env_vars
 
 from cowork.common.launch_environment import captured_environment, launch_value
 from cowork.common.paths import cowork_home
+from cowork.common.private_project import env_file_may_be_read
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
@@ -363,6 +365,13 @@ def _env_file_chain() -> list[str]:
     each ``Settings()`` and ``UserSettings(**data)`` would otherwise ask the
     file server about a missing file, and a slow file server would slow every
     one of them.
+
+    On the desktop (_launcher_keeps_folders_private), the legacy file and
+    ``<COWORK_HOME>/.env`` stay in the chain only when each is missing or the
+    user's own (settings_file_may_be_read). An older build left both folders
+    open to other accounts where the umask allowed it, and a ``.env`` another
+    account planted there could point the database, the key file or a
+    provider's URL somewhere it chose. The local ``.env`` stays as it is.
     """
     if launch_value("COWORK_TENANCY_MODE") == "org":
         return [".env"]
@@ -371,7 +380,36 @@ def _env_file_chain() -> list[str]:
         # Prod (default home) still consults the legacy file, ordered BEFORE
         # <COWORK_HOME>/.env so the migrated file wins (fresh over stale).
         files.insert(0, str(Path.home() / ".anton" / ".env"))
-    return files
+    return [name for name in files if name == ".env" or settings_file_may_be_read(Path(name))]
+
+
+def settings_file_may_be_read(path: Path) -> bool:
+    """Whether the server may read or change the settings file at ``path``, such as ``<COWORK_HOME>/.env``.
+
+    A managed server keeps its operator's files as they are, so off the
+    desktop (_launcher_keeps_folders_private) it is always True. On the
+    desktop it is True only for a missing file or the user's own
+    (env_file_may_be_read, which logs a file it leaves out). Every reader and
+    writer of ``<COWORK_HOME>/.env`` and the legacy ``~/.anton/.env`` asks
+    here, as the settings chain does (_env_file_chain): a file another
+    account planted is then never read, and never rewritten as the user's
+    own file, which the chain would keep from the next start on.
+    """
+    return not _launcher_keeps_folders_private() or env_file_may_be_read(path)
+
+
+def _launcher_keeps_folders_private() -> bool:
+    """Whether the desktop launcher asked for private folders, as COWORK_PRIVATE_PROJECT_DIRS says.
+
+    It is read from the launch environment, where the desktop sets it, since
+    the env-file chain is built before any settings exist. A managed server
+    doesn't set it, and keeps its operator's files as they are.
+    """
+    raw = launch_value("COWORK_PRIVATE_PROJECT_DIRS")
+    try:
+        return bool(raw) and TypeAdapter(bool).validate_python(raw)
+    except ValidationError:
+        return False
 
 
 def _dev_oauth_env_path() -> Path | None:
@@ -1071,6 +1109,27 @@ class AppSettings(Settings):
         validation_alias=AliasChoices("COWORK_DEPLOYMENT_KIND"),
         description="Explicit self-hosted agent identity. Unset keeps the desktop and hosted defaults.",
     )
+    private_project_dirs: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_PRIVATE_PROJECT_DIRS"),
+        description="The desktop launcher requests owner-only .anton directories in its projects.",
+    )
+
+    @property
+    def protect_desktop_project_dirs(self) -> bool:
+        """Whether the server makes each project's .anton private to its user.
+
+        Only the desktop asks for it (COWORK_PRIVATE_PROJECT_DIRS) and gets it:
+        org mode, a self-hosted deployment and one that trusts identity
+        headers keep the operator's modes on project folders.
+        """
+        return (
+            self.private_project_dirs
+            and self.tenancy_mode == "local"
+            and self.deployment_kind is None
+            and not self.trust_identity_headers
+        )
+
     deployment_brand_file: Path | None = Field(
         default=None,
         validation_alias=AliasChoices("COWORK_DEPLOYMENT_BRAND_FILE"),

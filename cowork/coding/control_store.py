@@ -413,7 +413,9 @@ class LocalControlPlaneStore:
     def _save_many(self, documents: list[tuple[str, BaseModel]]) -> None:
         transaction_id = uuid.uuid4().hex
         journal = self.root / ".transaction.json"
-        journal_temp = self.root / ".transaction.tmp"
+        # Unique, as every temporary name here is, so nothing already at a
+        # fixed name is written through.
+        journal_temp = self.root / f".transaction.json.{transaction_id}.tmp"
         entries: list[dict[str, object]] = []
         staged: list[tuple[Path, Path]] = []
         with self._lock:

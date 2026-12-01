@@ -1473,12 +1473,22 @@ async def _cowork_connect_datasource(session: Any, tc_input: dict) -> str:
     ~/.anton/datasources.md by then, with the same field names any connect
     with them writes, and a retry with a smaller value keeps them, so anton
     drops none.
+
+    On the desktop, an engine anton doesn't know is refused first while
+    ~/.anton/datasources.md is a file that isn't the user's own
+    (refuse_rewriting_another_accounts_datasources): anton would read that
+    file and write it back as the user's.
     """
     from anton.tools import handle_connect_datasource
 
     from cowork.common.encryption import sealing_keys
+    from cowork.harnesses.anton_harness.settings import refuse_rewriting_another_accounts_datasources
     from cowork.services.connectors.layered_vault import FilteredDataVault, LayeredDataVault
     from cowork.services.connectors.sealed_vault import SEALED_FIELD, RecordTooLargeError, ReservedFieldError
+
+    refused = refuse_rewriting_another_accounts_datasources(str(tc_input.get("engine", "")))
+    if refused is not None:
+        return refused
 
     known_variables = tc_input.get("known_variables")
     if sealing_keys() is not None and isinstance(known_variables, dict) and SEALED_FIELD in known_variables:

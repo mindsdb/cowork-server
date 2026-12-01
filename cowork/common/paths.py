@@ -16,10 +16,11 @@ import os
 import shutil
 import stat
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from cowork.common.launch_environment import launch_value
 
@@ -241,11 +242,11 @@ def dir_replace(d: PinnedDir, source_name: str, destination_name: str) -> None:
         os.replace(d.path / source_name, d.path / destination_name)
 
 
-def dir_mkdir(d: PinnedDir, name: str) -> None:
+def dir_mkdir(d: PinnedDir, name: str, *, mode: int = 0o777) -> None:
     if d.fd is not None:
-        os.mkdir(name, dir_fd=d.fd)
+        os.mkdir(name, mode, dir_fd=d.fd)
     else:
-        os.mkdir(d.path / name)
+        os.mkdir(d.path / name, mode)
 
 
 def dir_rmdir(d: PinnedDir, name: str) -> None:
@@ -332,9 +333,30 @@ def dir_atomic_write(d: PinnedDir, name: str, *, content: bytes, mode: int | Non
     second name already there is replaced, never written through. The new file
     takes *mode* as its permission bits, and is private (0o600) without it.
     """
+    with dir_atomic_writer(d, name, mode=mode) as stream:
+        stream.write(content)
+
+
+@contextmanager
+def dir_atomic_writer(
+    d: PinnedDir,
+    name: str,
+    *,
+    mode: int | None = None,
+    temp_prefix: str = ".",
+    replace: Callable[[PinnedDir, str, str], None] = dir_replace,
+) -> Iterator[BinaryIO]:
+    """``dir_atomic_write`` for bytes written in parts: yield the new file beside *name*.
+
+    When the block ends, the new file is synced and renamed over *name*, as
+    ``dir_atomic_write`` says. When it raises, *name* keeps its old file and
+    the new one is removed. The new file is named
+    ``<temp_prefix><name>.<hex>.tmp``. ``replace`` renames it over *name*; a
+    caller passes its own only for a file ``dir_replace`` can't replace.
+    """
     if not is_child_name(name):
         raise ValueError("Write path must be a direct-child name")
-    tmp = f".{name}.{uuid.uuid4().hex}.tmp"
+    tmp = f"{temp_prefix}{name}.{uuid.uuid4().hex}.tmp"
     try:
         fd = dir_open(d, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as stream:
@@ -346,10 +368,10 @@ def dir_atomic_write(d: PinnedDir, name: str, *, content: bytes, mode: int | Non
                     # A volume that keeps no modes, such as vfat, refuses the
                     # change; the file is written all the same.
                     pass
-            stream.write(content)
+            yield stream
             stream.flush()
             os.fsync(stream.fileno())
-        dir_replace(d, tmp, name)
+        replace(d, tmp, name)
         try:
             dir_fsync(d)
         except OSError:
@@ -361,6 +383,33 @@ def dir_atomic_write(d: PinnedDir, name: str, *, content: bytes, mode: int | Non
             dir_unlink(d, tmp)
         except OSError:
             pass
+
+
+def atomic_write_file(path: Path, *, content: bytes, mode: int | None = None) -> None:
+    """``dir_atomic_write`` for the file at *path*, with its folder pinned.
+
+    For a file a store writes by a fixed name: the bytes go to a new file
+    under a unique name, which is renamed over *path*, so a link or a second
+    name already at *path* is replaced, never written through.
+    """
+    with pinned_dir(path.parent) as folder:
+        dir_atomic_write(folder, path.name, content=content, mode=mode)
+
+
+def create_exclusively(path: Path, *, mode: int = 0o600) -> bool:
+    """Make an empty file at *path* when nothing holds the name, and say whether it did.
+
+    For an existence-only marker, or an empty file a store starts with. The
+    create is exclusive and follows no link (``O_CREAT | O_EXCL |
+    O_NOFOLLOW``), so whatever is already at the name, a link to nothing
+    included, is left as it is and never written through. *mode* is the new
+    file's mode before the umask.
+    """
+    try:
+        os.close(open_fd(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, mode))
+    except FileExistsError:
+        return False
+    return True
 
 
 def open_pinned_child(d: PinnedDir, name: str, *, nofollow: bool = True) -> PinnedDir:

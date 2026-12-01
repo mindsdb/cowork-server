@@ -392,11 +392,15 @@ class OAuthService:
             raise HTTPException(status_code=400, detail=f"OAuth credentials not configured for {service}.")
         return client_id, client_secret
 
-    def get_outcome(self, state: str, settings: OAuthSettings) -> dict | None:
-        return self._store(settings).get_outcome(state)
+    def poll_status(self, state: str, settings: OAuthSettings) -> dict:
+        """The local sign-in ``state``'s outcome for the status poll.
 
-    def clear_outcome(self, state: str, settings: OAuthSettings) -> None:
-        self._store(settings).clear_outcome(state)
+        A finished outcome (success or error) is answered once and removed in
+        the same locked change, so two polls never both see it. An outcome
+        that is missing or older than its lifetime reads as expired.
+        """
+        outcome = self._store(settings).get_outcome(state, consume_terminal=True)
+        return outcome if outcome is not None else {"status": "expired"}
 
     def _store(self, settings: OAuthSettings) -> OAuthStateStore:
         return OAuthStateStore(settings.state_path)
@@ -437,17 +441,19 @@ class OAuthService:
         redirect_uri = self._redirect_uri(service, settings)
         started_at = datetime.now(timezone.utc).isoformat()
 
-        self._store(settings).set_pending(
-            service,
-            state=state,
-            verifier=verifier,
-            redirect_uri=redirect_uri,
-            started_at=started_at,
-            client_id=cid,
-            client_secret=csecret,
-            extra_fields=extra_fields,
-        )
-        self._store(settings).set_outcome(state, {"status": "pending"})
+        try:
+            self._store(settings).set_pending(
+                service,
+                state=state,
+                verifier=verifier,
+                redirect_uri=redirect_uri,
+                started_at=started_at,
+                client_id=cid,
+                client_secret=csecret,
+                extra_fields=extra_fields,
+            )
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=500, detail="Could not save the connector sign-in state.") from exc
 
         query_params = {
             "client_id": client_id,
@@ -535,7 +541,9 @@ class OAuthService:
                         f"That {service_label} sign-in request took too long. Start the connection again.",
                         success=False,
                     )
-            except ValueError:
+            except (ValueError, TypeError):
+                # A start time that isn't ISO, or has no time zone, can't be
+                # compared, so the sign-in isn't timed out on it.
                 pass
 
         oauth_cfg = self._oauth_config_for(cfg.engine)
@@ -732,7 +740,13 @@ class OAuthService:
             all_connections = []
             vault = None
 
-        state_data = self._store(oauth_settings)._load()
+        try:
+            state_data = self._store(oauth_settings).read_all()
+        except OSError as exc:
+            # The catalogue only shows the state, so a failed read costs the
+            # pending and last-error fields, not the page.
+            _log.warning("Could not read OAuth state for catalogue: %s", exc)
+            state_data = {}
         items = []
 
         for service_id, cfg in OAUTH_SERVICES.items():

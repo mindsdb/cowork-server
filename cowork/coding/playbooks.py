@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import shutil
+import tempfile
+import uuid
 from pathlib import Path
 
 from cowork.coding.contracts import utc_now
@@ -28,10 +30,12 @@ class PlaybookService:
         branch = self._branch(branch)
         project = self.projects.get(project_id)
         cache = self._cache(project.id)
-        staging = self.root / f".{project.id}.next"
-        backup = self.root / f".{project.id}.previous"
-        shutil.rmtree(staging, ignore_errors=True)
-        shutil.rmtree(backup, ignore_errors=True)
+        # Unique names, made by this call: a project's id is easy to guess,
+        # so a fixed name could hold a link that the clone would follow and
+        # the renames would then install as the cache. The clone goes into
+        # a new empty folder of this process's own.
+        staging = Path(tempfile.mkdtemp(prefix=f".{project.id}.", suffix=".next", dir=self.root))
+        backup = self.root / f".{project.id}.{uuid.uuid4().hex}.previous"
         installed = False
         try:
             self.git.run(

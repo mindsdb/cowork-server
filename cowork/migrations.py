@@ -25,7 +25,7 @@ import datetime as dt
 import logging
 from pathlib import Path
 
-from cowork.common.settings.app_settings import default_minds_api_host, get_app_settings
+from cowork.common.settings.app_settings import default_minds_api_host, get_app_settings, settings_file_may_be_read
 
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
@@ -66,8 +66,13 @@ _ENV_TO_SETTING: dict[str, str] = ENV_ALIAS_TO_SETTING
 
 
 def _parse_env_file() -> dict[str, str]:
-    """Read ``~/.cowork/.env`` into a dict, or return empty if absent."""
-    if not _ENV_PATH.exists():
+    """Read ``~/.cowork/.env`` into a dict, or return empty if absent.
+
+    Empty, too, for a file the server may not read (settings_file_may_be_read),
+    such as one another account planted in the desktop's Cowork home: its
+    keys would otherwise become the user's settings rows.
+    """
+    if not _ENV_PATH.exists() or not settings_file_may_be_read(_ENV_PATH):
         return {}
     result: dict[str, str] = {}
     try:

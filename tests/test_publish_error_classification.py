@@ -112,7 +112,7 @@ def _wire_publish(monkeypatch, tmp_path, target: Path, key: str, *, publish_side
     monkeypatch.setattr(
         publish, "get_app_settings",
         lambda: SimpleNamespace(
-            tenancy_mode="local", publish_token="",
+            tenancy_mode="local", publish_token="", protect_desktop_project_dirs=False,
             connector=SimpleNamespace(vault_dir=str(tmp_path / "vault")),
         ),
     )

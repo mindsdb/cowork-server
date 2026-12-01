@@ -1,0 +1,492 @@
+"""The OAuth state file holds a connector's client secret, so only its user can
+read it.
+
+OAuthStateStore writes the file through dir_atomic_write, which renames a new
+0600 file over the name, so a link or a second name planted there is replaced,
+never written through. The file's own folder, when missing, is created 0700;
+folders above it take the default mode. A folder that already exists keeps its
+mode, since it can be a home folder the user chose.
+
+Each change reads the whole file and writes it back, so a read that fails for
+any reason but a missing file raises rather than reading as empty, and one
+lock serializes the changes in the process. A file that isn't UTF-8 JSON
+holding an object, or holds an entry that isn't one, reads as corrupt, and the
+next save replaces it. Each save drops the outcomes older than their lifetime,
+and a failed save logs its errno before the start answers 500.
+"""
+from __future__ import annotations
+
+import errno
+import json
+import logging
+import os
+import stat
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from cowork.services.connectors.oauth import state as state_module
+from cowork.services.connectors.oauth.state import OAuthStateStore
+from tests._private_folders import report_entries_as_another_accounts, windows_grants
+
+STATE_LOGGER = "cowork.services.connectors.oauth.state"
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX file modes and links only")
+
+
+@pytest.fixture(autouse=True)
+def _common_umask():
+    # Under the common 022 umask a plain write leaves the file readable by
+    # every account. A runner with a stricter umask would hide that.
+    previous = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.lstat().st_mode)
+
+
+def _start_sign_in(store: OAuthStateStore) -> None:
+    store.set_pending(
+        "google",
+        state="state-1",
+        verifier="verifier-1",
+        redirect_uri="http://127.0.0.1:26866/api/v1/connectors/oauth/callback",
+        started_at="2026-01-01T00:00:00+00:00",
+        client_id="client-id",
+        client_secret="client-secret",
+    )
+
+
+@posix_only
+def test_a_fresh_save_is_private(tmp_path):
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+
+    _start_sign_in(store)
+
+    assert _mode(path) == 0o600
+    assert store.get_pending("google")["clientSecret"] == "client-secret"
+
+
+@posix_only
+def test_an_existing_world_readable_file_ends_private_after_a_save(tmp_path):
+    path = tmp_path / "oauth_state.json"
+    path.write_text("{}", encoding="utf-8")
+    path.chmod(0o644)
+    store = OAuthStateStore(str(path))
+
+    _start_sign_in(store)
+
+    assert _mode(path) == 0o600
+    assert store.get_pending("google")["clientSecret"] == "client-secret"
+
+
+@posix_only
+def test_a_link_at_the_name_is_replaced_not_written_through(tmp_path):
+    # A save that wrote through the name and then tightened it would put the
+    # secret into the link's target and leave the name a link.
+    outside = tmp_path / "outside.json"
+    outside.write_text("outside", encoding="utf-8")
+    outside.chmod(0o644)
+    home = tmp_path / "home"
+    home.mkdir()
+    path = home / "oauth_state.json"
+    path.symlink_to(outside)
+
+    _start_sign_in(OAuthStateStore(str(path)))
+
+    assert outside.read_text(encoding="utf-8") == "outside"
+    assert _mode(outside) == 0o644
+    assert stat.S_ISREG(path.lstat().st_mode)
+    assert _mode(path) == 0o600
+    assert "client-secret" in path.read_text(encoding="utf-8")
+
+
+@posix_only
+@pytest.mark.parametrize("planted", ["another-accounts-file", "link-to-another-accounts-file"])
+def test_a_state_file_that_isnt_the_users_own_reads_as_empty_and_the_next_save_replaces_it(
+    tmp_path, monkeypatch, caplog, planted
+):
+    # An older build left the home open where the umask allowed it. A
+    # planted pending sign-in would hand the callback another account's
+    # client, verifier and redirect, and a save would carry its entries over.
+    planted_state = {
+        "github": {"pending": {"state": "planted", "verifier": "planted", "clientId": "planted-client"}},
+        "_outcomes": {"planted": {"status": "pending", "_ts": datetime.now(timezone.utc).isoformat()}},
+    }
+    path = tmp_path / "oauth_state.json"
+    elsewhere = tmp_path / "elsewhere.json"
+    if planted == "another-accounts-file":
+        path.write_text(json.dumps(planted_state), encoding="utf-8")
+        report_entries_as_another_accounts(monkeypatch, path.name)
+    else:
+        elsewhere.write_text(json.dumps(planted_state), encoding="utf-8")
+        path.symlink_to(elsewhere)
+    store = OAuthStateStore(str(path))
+    caplog.set_level(logging.WARNING, logger=STATE_LOGGER)
+    state_module._warn_left_unread.cache_clear()
+
+    assert store.get_pending("github") is None
+    assert store.get_outcome("planted") is None
+    _start_sign_in(store)
+
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert set(saved) == {"google", "_outcomes"}
+    assert set(saved["_outcomes"]) == {"state-1"}
+    assert stat.S_ISREG(path.lstat().st_mode)
+    assert [record.event for record in caplog.records if record.name == STATE_LOGGER] == ["oauth_state_left_unread"]
+
+
+@posix_only
+def test_a_second_name_for_the_file_keeps_its_old_bytes_and_mode(tmp_path):
+    path = tmp_path / "oauth_state.json"
+    path.write_text("{}", encoding="utf-8")
+    path.chmod(0o644)
+    twin = tmp_path / "twin.json"
+    os.link(path, twin)
+
+    _start_sign_in(OAuthStateStore(str(path)))
+
+    assert twin.read_text(encoding="utf-8") == "{}"
+    assert _mode(twin) == 0o644
+    assert _mode(path) == 0o600
+
+
+@posix_only
+def test_a_missing_folder_is_created_private(tmp_path):
+    path = tmp_path / "home" / "oauth_state.json"
+
+    _start_sign_in(OAuthStateStore(str(path)))
+
+    assert _mode(path.parent) == 0o700
+    assert _mode(path) == 0o600
+
+
+@posix_only
+def test_an_existing_folder_keeps_its_mode(tmp_path):
+    folder = tmp_path / "home"
+    folder.mkdir()
+    folder.chmod(0o755)
+
+    _start_sign_in(OAuthStateStore(str(folder / "oauth_state.json")))
+
+    assert _mode(folder) == 0o755
+
+
+def test_a_missing_folder_takes_the_default_mode_on_windows(tmp_path, monkeypatch):
+    # On Windows, Python turns a 0o700 mkdir into an owner-only access list
+    # that drops what the profile passes down, so the store asks for none.
+    # The Windows job reads the real list; elsewhere the store is told it runs
+    # on Windows, and its folder takes the default mode.
+    if os.name != "nt":
+        monkeypatch.setattr(state_module, "_IS_WINDOWS", True)
+    path = tmp_path / "home" / "oauth_state.json"
+
+    _start_sign_in(OAuthStateStore(str(path)))
+
+    if os.name == "nt":
+        # A list Python made owner-only would be protected from the parent's.
+        assert windows_grants(path.parent)[1] is False
+    else:
+        assert _mode(path.parent) == 0o755
+
+
+def test_a_failed_read_raises_and_leaves_the_file_unchanged(tmp_path, monkeypatch):
+    # Read as empty, a failed read would let this change save a file that
+    # holds only its own entry, dropping the other services' state.
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_sign_in(store)
+    before = path.read_bytes()
+    real_open = os.open
+
+    def open_for_reading_fails(file, flags, *args, **kwargs):
+        # The read opens the file itself, by name, for reading only.
+        if os.path.basename(os.fspath(file)) == path.name and not flags & (os.O_WRONLY | os.O_RDWR):
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real_open(file, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_for_reading_fails)
+
+    with pytest.raises(OSError) as raised:
+        store.set_pending(
+            "github",
+            state="state-2",
+            verifier="verifier-2",
+            redirect_uri="http://127.0.0.1:26866/api/v1/connectors/oauth/github/callback",
+            started_at="2026-01-01T00:00:00+00:00",
+        )
+
+    assert raised.value.errno == errno.EMFILE
+    assert path.read_bytes() == before
+
+
+def test_invalid_destination_raises_before_publishing(tmp_path):
+    (tmp_path / "folder").mkdir()
+    store = OAuthStateStore(str(tmp_path / "folder" / ".."))
+    with pytest.raises(ValueError, match="direct-child"):
+        store._save(data={})
+
+
+def test_a_failed_save_refuses_the_authorization_url(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    from cowork.common.settings.app_settings import OAuthSettings
+    from cowork.services.connectors.oauth.google import OAuthService
+
+    def failed_write(*args, **kwargs):
+        raise PermissionError("directory is read-only")
+
+    monkeypatch.setattr(state_module, "dir_atomic_write", failed_write)
+    settings = OAuthSettings(state_path=str(tmp_path / "state.json"))
+    with pytest.raises(HTTPException, match="Could not save the connector sign-in state"):
+        OAuthService().start("github", settings, client_id="id", client_secret="secret")
+
+
+async def test_local_oauth_disk_work_uses_workers_and_terminal_status_is_consumed_once(tmp_path, monkeypatch):
+    import asyncio
+
+    from cowork.api.v1.endpoints.connectors import oauth
+    from cowork.common.settings.app_settings import OAuthSettings
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.schemas.connectors import OAuthStartRequest
+
+    settings = OAuthSettings(state_path=str(tmp_path / "state.json"))
+    monkeypatch.setattr(oauth, "OAuthSettings", lambda: settings)
+    monkeypatch.setenv("COWORK_VAULT_DIR", str(tmp_path / "vault"))
+    loop_thread = threading.get_ident()
+    real_load = OAuthStateStore._load
+
+    def load_on_worker(store):
+        assert threading.get_ident() != loop_thread
+        return real_load(store)
+
+    monkeypatch.setattr(OAuthStateStore, "_load", load_on_worker)
+    start = await oauth.start_oauth("github", None, LOCAL_SCOPE, OAuthStartRequest(client_id="id", client_secret="secret"))
+    assert (await oauth.oauth_catalogue(None, LOCAL_SCOPE))["items"]
+    assert await oauth.oauth_status(None, LOCAL_SCOPE, start.state) == {"status": "pending"}
+    store = OAuthStateStore(settings.state_path)
+    await asyncio.to_thread(store.set_outcome, start.state, {"status": "success"})
+    polls = await asyncio.gather(*(oauth.oauth_status(None, LOCAL_SCOPE, start.state) for _ in range(2)))
+    assert sorted(poll["status"] for poll in polls) == ["expired", "success"]
+
+
+def test_a_change_waits_for_one_already_saving(tmp_path, monkeypatch):
+    # The first change holds its save open. A second change that read the file
+    # meanwhile would save it without the first one's outcome, and the first
+    # save would then drop the second's.
+    store = OAuthStateStore(str(tmp_path / "oauth_state.json"))
+    saving = threading.Event()
+    release = threading.Event()
+    real_save = OAuthStateStore._save
+    gated = [True]
+
+    def gated_save(self, *args, **kwargs):
+        if gated[0]:
+            gated[0] = False
+            saving.set()
+            release.wait(timeout=10)
+        real_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(OAuthStateStore, "_save", gated_save)
+    first_change = threading.Thread(target=store.set_outcome, args=("state-1", {"status": "success"}))
+    second_change = threading.Thread(target=store.set_outcome, args=("state-2", {"status": "error"}))
+
+    first_change.start()
+    try:
+        assert saving.wait(timeout=10)
+        second_change.start()
+        # Without the lock the second change reads and saves before this
+        # wait ends, ahead of the first change's save.
+        second_change.join(timeout=0.5)
+    finally:
+        release.set()
+        first_change.join(timeout=10)
+    second_change.join(timeout=10)
+
+    assert store.get_outcome("state-1") == {"status": "success"}
+    assert store.get_outcome("state-2") == {"status": "error"}
+
+
+def test_a_sign_in_start_racing_a_callback_keeps_both_changes(tmp_path, monkeypatch):
+    # The start's save is held open while the provider's callback for an
+    # earlier sign-in arrives. Without the start's lock, or without the
+    # callback's, the callback reads and saves meanwhile, and the start's save
+    # then puts back the earlier sign-in as still pending.
+    store = OAuthStateStore(str(tmp_path / "oauth_state.json"))
+    store.set_pending(
+        "google",
+        state="google-state",
+        verifier="verifier-1",
+        redirect_uri="http://127.0.0.1:26866/api/v1/connectors/oauth/google-drive/callback",
+        started_at="2026-01-01T00:00:00+00:00",
+    )
+    saving = threading.Event()
+    release = threading.Event()
+    real_save = OAuthStateStore._save
+    gated = [True]
+
+    def gated_save(self, *args, **kwargs):
+        if gated[0]:
+            gated[0] = False
+            saving.set()
+            release.wait(timeout=10)
+        real_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(OAuthStateStore, "_save", gated_save)
+    start = threading.Thread(
+        target=store.set_pending,
+        args=("github",),
+        kwargs={
+            "state": "github-state",
+            "verifier": "verifier-2",
+            "redirect_uri": "http://127.0.0.1:26866/api/v1/connectors/oauth/github/callback",
+            "started_at": "2026-01-01T00:01:00+00:00",
+        },
+    )
+    callback = threading.Thread(target=store.clear_pending, args=("google",))
+
+    start.start()
+    try:
+        assert saving.wait(timeout=10)
+        callback.start()
+        # Without either lock the callback reads and saves before this wait
+        # ends, ahead of the start's save.
+        callback.join(timeout=0.5)
+    finally:
+        release.set()
+        start.join(timeout=10)
+    callback.join(timeout=10)
+
+    saved = store.read_all()
+    assert saved["github"]["pending"]["state"] == "github-state"
+    assert saved["google"]["pending"] == {}
+    assert saved["google"]["lastSuccessAt"]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        b"\xff\xfe{not utf-8",
+        b"[]",
+        b"null",
+        json.dumps({"google": "x", "github": {"pending": "x"}, "_outcomes": {"state-1": "x"}}).encode(),
+    ],
+    ids=["not-utf-8", "a-list", "null", "entries-that-are-not-objects"],
+)
+def test_a_state_file_of_the_wrong_shape_reads_like_a_corrupt_one(tmp_path, monkeypatch, stored):
+    from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings
+    from cowork.services.connectors.oauth.google import OAuthService
+
+    monkeypatch.setenv("COWORK_VAULT_DIR", str(tmp_path / "vault"))
+    path = tmp_path / "oauth_state.json"
+    path.write_bytes(stored)
+    store = OAuthStateStore(str(path))
+
+    assert store.get_pending("google") is None
+    assert store.get_pending("github") is None
+    assert store.get_outcome("state-1") is None
+    items = OAuthService().get_catalogue(ConnectorSettings(), OAuthSettings(state_path=str(path)))
+    assert items and not any(item["oauth"]["pending"] for item in items)
+
+    _start_sign_in(store)
+
+    assert store.get_pending("google")["clientSecret"] == "client-secret"
+
+
+def test_an_outcome_with_a_naive_timestamp_still_reads(tmp_path):
+    path = tmp_path / "oauth_state.json"
+    path.write_text(
+        json.dumps({"_outcomes": {"state-1": {"status": "success", "_ts": "2026-01-01T00:00:00"}}}),
+        encoding="utf-8",
+    )
+    store = OAuthStateStore(str(path))
+
+    assert store.get_outcome("state-1", consume_terminal=True) == {"status": "success"}
+    assert store.get_outcome("state-1") is None
+
+
+def test_each_save_drops_outcomes_older_than_their_lifetime(tmp_path):
+    # An outcome leaves when its own state is polled. One never polled would
+    # otherwise stay in the file for good.
+    now = datetime.now(timezone.utc)
+    path = tmp_path / "oauth_state.json"
+    path.write_text(
+        json.dumps({
+            "_outcomes": {
+                "never-polled": {"status": "success", "_ts": (now - state_module._OUTCOME_TTL - timedelta(minutes=1)).isoformat()},
+                "recent": {"status": "pending", "_ts": now.isoformat()},
+            }
+        }),
+        encoding="utf-8",
+    )
+    store = OAuthStateStore(str(path))
+
+    store.set_outcome("new", {"status": "pending"})
+
+    assert set(store.read_all()["_outcomes"]) == {"recent", "new"}
+
+
+def test_a_failed_save_logs_its_errno_before_the_500(tmp_path, monkeypatch, caplog):
+    from fastapi import HTTPException
+
+    from cowork.common.settings.app_settings import OAuthSettings
+    from cowork.services.connectors.oauth.google import OAuthService
+
+    def failed_write(*args, **kwargs):
+        raise OSError(errno.EROFS, "Read-only file system")
+
+    monkeypatch.setattr(state_module, "dir_atomic_write", failed_write)
+    caplog.set_level(logging.WARNING, logger=STATE_LOGGER)
+    settings = OAuthSettings(state_path=str(tmp_path / "state.json"))
+
+    with pytest.raises(HTTPException) as raised:
+        OAuthService().start("github", settings, client_id="id", client_secret="secret")
+
+    assert raised.value.status_code == 500
+    assert [
+        (record.event, record.reason) for record in caplog.records if record.name == STATE_LOGGER
+    ] == [("oauth_state_save_failed", "EROFS")]
+
+
+def test_a_callback_for_a_sign_in_whose_start_time_has_no_time_zone_still_finishes(tmp_path, monkeypatch):
+    from cowork.common.settings.app_settings import OAuthSettings
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.services.connectors.oauth.google import OAuthService
+
+    monkeypatch.setenv("COWORK_VAULT_DIR", str(tmp_path / "vault"))
+    path = tmp_path / "oauth_state.json"
+    path.write_text(
+        json.dumps({
+            "github": {
+                "pending": {
+                    "state": "state-1",
+                    "verifier": "verifier-1",
+                    "redirectUri": "http://127.0.0.1:26866/api/v1/connectors/oauth/github/callback",
+                    "startedAt": "2026-01-01T00:00:00",
+                    "clientId": "client-id",
+                    "clientSecret": "client-secret",
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    exchanged: list[str] = []
+
+    def exchange(**kwargs):
+        exchanged.append(kwargs["code"])
+        raise RuntimeError("the test ends the sign-in at the token exchange")
+
+    service = OAuthService()
+    monkeypatch.setattr(service, "_exchange_code", exchange)
+
+    service.callback("github", "auth-code", "state-1", "", OAuthSettings(state_path=str(path)), scope=LOCAL_SCOPE)
+
+    # The start time can't be compared, so the callback goes on to the exchange.
+    assert exchanged == ["auth-code"]

@@ -5,6 +5,7 @@ Uses a local JSON state file for publish history tracking.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import html as _html
 import io
@@ -31,7 +32,8 @@ from cowork.code_sandbox import refuse_planted_links
 from cowork.common.launch_environment import launch_value
 from cowork.common.logger import log_context
 from cowork.common.minds_tls import minds_ssl_verify
-from cowork.common.paths import cowork_home, pod_local_only
+from cowork.common.paths import atomic_write_file, cowork_home, pod_local_only
+from cowork.common.private_project import read_the_users_file
 # Imported for its side effect on the module namespace as well as its use:
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
 # linter sees no local call breaks them. noqa keeps that from recurring.
@@ -667,9 +669,9 @@ def _clip(text: str) -> str:
     return f"{text[:head]}{gap}{text[-tail:]}"
 
 
-#: The files the publish store holds: its state, and the temporary file a
-#: save writes and moves over it.
-_STATE_FILES = ("state.json", "state.json.tmp")
+#: The files the publish store holds: its state. A save writes a new file
+#: under a unique name and renames it over state.json (atomic_write_file).
+_STATE_FILES = ("state.json",)
 
 
 def _cowork_state_dir(*, scope: TenantScope | None) -> Path:
@@ -706,26 +708,48 @@ def _state_path(*, scope: TenantScope | None) -> Path:
 
 
 def _load_state(*, scope: TenantScope | None) -> dict[str, Any]:
+    """The publish store's state.json, or {} when it is missing or unreadable.
+
+    On the desktop (protect_desktop_project_dirs) the store is the Cowork
+    home, which an older build left open to other accounts where the umask
+    allowed it. Its publish history decides which saved connections a page
+    keeps without asking (_last_published_at), so a file another account
+    put there, or a link, is never read (read_the_users_file): it reads as
+    {}, with a warning, and the next publish replaces it.
+    """
     path = _state_path(scope=scope)
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if get_app_settings().protect_desktop_project_dirs:
+            content = read_the_users_file(path)
+            if content is None:
+                _warn_state_left_unread()
+                return {}
+            text = content.decode("utf-8")
+        else:
+            text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
         return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
         return {}
+
+
+@functools.cache
+def _warn_state_left_unread() -> None:
+    """Warn, once, that the publish store's state.json is not the user's own file, so it reads as empty."""
+    logger.warning(
+        "Left the publish history unread: another account owns it, or it is a link. The next publish replaces it",
+        extra={"event": "publish_state_left_unread", "reason": "not_the_users"},
+    )
 
 
 def _save_state(state: dict[str, Any], *, scope: TenantScope | None) -> None:
     path = _state_path(scope=scope)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
-    try:
-        tmp.chmod(0o600)
-    except OSError:
-        pass
-    tmp.replace(path)
+    # A new 0600 file under a unique name, renamed over state.json, so a link
+    # or a second name there is replaced, never written through.
+    atomic_write_file(path, content=json.dumps(state, indent=2, sort_keys=True).encode("utf-8"))
 
 
 def _secret_str(val: SecretStr | str | None) -> str:
@@ -759,18 +783,13 @@ def _write_published_map(published_json: Path, published_map: dict[str, Any]) ->
     slug, and a publish thread abandoned by a timeout can still land here after
     the turn closed. A partially written record would lose `report_id` - and with
     it the ability to reuse or revoke the published URL - so the write goes to a
-    sibling temp file and is swapped in with os.replace.
+    sibling temp file under a unique name and is renamed over the record
+    (atomic_write_file), so a link at either name is never written through.
     """
-    tmp = published_json.with_name(f"{published_json.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_text(json.dumps(published_map, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, published_json)
+        atomic_write_file(published_json, content=(json.dumps(published_map, indent=2) + "\n").encode("utf-8"))
     except Exception:
         logger.warning("Could not write %s", published_json, exc_info=True)
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def _keep_timed_out_report(

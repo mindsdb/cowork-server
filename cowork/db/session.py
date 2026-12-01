@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import Session as SQLModelSession
@@ -127,8 +128,59 @@ def log_http_error(exc: HTTPException) -> None:
     )
 
 
+#: The files SQLite keeps beside a database: its rollback journal, and in WAL
+#: mode its log and the log's shared-memory index. Opening the database plays a
+#: leftover journal or log back into it.
+_SQLITE_COMPANIONS = ("-journal", "-wal", "-shm")
+
+
+def keep_the_database_to_the_users_files(db_uri: str) -> None:
+    """On the desktop, refuse a SQLite database file that isn't the user's, and remove a journal or log beside it that isn't.
+
+    An older build left the Cowork home open to other accounts where the
+    umask allowed it. SQLite plays a leftover rollback journal or
+    write-ahead log back into the database when it opens it, so one another
+    account planted beside it would write that account's rows into the
+    user's database, such as a provider's address or a tool's command. Such a
+    file is none of the user's data, so it is removed, with a warning that
+    names it: the folder that holds it is the user's own. A database file
+    another account owns, or a link to one, raises PrivateFolderRefused
+    naming it. Unreadable ownership metadata stops startup and preserves the file. Elsewhere, where the
+    operator's files stay as they are (protect_desktop_project_dirs), and for
+    a database that isn't a SQLite file, it does nothing.
+    """
+    from cowork.common.private_project import PrivateFolderRefused, check_sqlite_file, shown_from_home
+
+    if not get_app_settings().protect_desktop_project_dirs:
+        return
+    try:
+        database = sqlite_database_file(db_uri=db_uri)
+    except ArgumentError:
+        # create_engine reports a URI it can't parse, as it always has.
+        return
+    if database is None:
+        return
+    if check_sqlite_file(database):
+        raise PrivateFolderRefused(
+            f"{shown_from_home(database)} belongs to another account on this computer, or is a link to a file "
+            "that isn't yours, so Cowork won't open it. Remove it, or ask an administrator to, and restart Cowork.",
+            reason="another_account",
+        )
+    for suffix in _SQLITE_COMPANIONS:
+        companion = database.with_name(database.name + suffix)
+        if not check_sqlite_file(companion, remove_foreign=True):
+            continue
+        logger.warning(
+            "Removed %s from beside the database: another account owns it, or it is a link to a file that isn't yours",
+            shown_from_home(companion),
+            extra={"event": "database_companion_removed", "reason": "not_the_users"},
+        )
+
+
 def _create_engine(db_uri: str):
     is_sqlite = db_uri.startswith("sqlite")
+    if is_sqlite:
+        keep_the_database_to_the_users_files(db_uri)
     try:
         if is_sqlite:
             engine = create_engine(

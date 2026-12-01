@@ -7,7 +7,10 @@ contract: one per org, no duplicates, no created_by attribution.
 """
 from __future__ import annotations
 
+import os
 import shutil
+import stat
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -17,6 +20,7 @@ from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResourc
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
 from cowork.models.project import Project
 from cowork.services.projects import GENERAL_PROJECT, GENERAL_PROJECT_ID, ProjectService
+from tests._private_folders import icacls, report_folders_as_another_accounts, windows_grants, windows_user_sid
 
 ORG_A = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 ORG_B = "0f7f0b6a-3f0f-4c58-9e0c-6dbb3ac0f0a1"
@@ -646,6 +650,117 @@ def test_the_desktop_still_adopts_a_folder(db, tmp_path):
     project = desktop.create_project("notes", path=chosen)
     assert Path(project.path) == chosen.resolve()
     assert desktop.directory_is_external(project) is True
+
+
+@pytest.mark.parametrize("resource", ["instructions", "memory"])
+@pytest.mark.parametrize("initial", ["new", "existing", "protection-fails", "keeps-no-modes"])
+def test_desktop_first_write_protects_adopted_project_data(db, tmp_path, monkeypatch, resource, initial):
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints import project_files
+    from cowork.common import private_project
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.harnesses.memory.registry import MemorySlot, SLOT_REGISTRY
+    from cowork.services.memory import MemoryService
+
+    monkeypatch.setenv("COWORK_PRIVATE_PROJECT_DIRS", "true")
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "home"))
+    get_app_settings.cache_clear()
+    repo = tmp_path / "adopted"
+    repo.mkdir()
+    if os.name == "nt":
+        icacls(repo, "/grant", "*S-1-5-32-545:(OI)(CI)RX")
+    folder = repo / ".anton"
+    if initial != "new":
+        folder.mkdir()
+        if os.name != "nt":
+            folder.chmod(0o755)
+    repo_mode = stat.S_IMODE(repo.stat().st_mode)
+    def refused(*args, **kwargs):
+        raise PermissionError("cannot protect project data")
+    if initial == "protection-fails" and os.name == "nt":
+        # The access list fails on a volume that keeps one. On POSIX, another
+        # account owns the folder (below, once the project is adopted).
+        monkeypatch.setattr(private_project, "_protect_windows_directory", refused)
+    if initial == "keeps-no-modes":
+        # A FAT or exFAT drive on Windows; WSL's /mnt/c, exFAT or SMB elsewhere, which report success and keep the mode.
+        if os.name == "nt":
+            monkeypatch.setattr(private_project, "_volume_keeps_acls", lambda path, **kwargs: False)
+            monkeypatch.setattr(private_project, "_protect_windows_directory", refused)
+        else:
+            monkeypatch.setattr(os, "fchmod", lambda fd, mode: None)
+    target = folder / "anton.md" if resource == "instructions" else folder / "memory" / SLOT_REGISTRY[MemorySlot.RULES].filename
+    expected = pytest.raises((HTTPException, PermissionError)) if initial == "protection-fails" else nullcontext()
+    with Session(db) as session, expected:
+        scoped = ScopedSession(session, LOCAL_SCOPE)
+        project = ProjectService(scoped).create_project("adopted", path=repo)
+        if initial == "protection-fails" and os.name != "nt":
+            report_folders_as_another_accounts(monkeypatch)
+        if resource == "instructions":
+            project_files._write_project_file(
+                scoped, project_name=project.name, path=project_files._validated_project_path(".anton/anton.md"),
+                req=project_files._FileWriteRequest(content="Only this user"), principal=None,
+            )
+        else:
+            MemoryService(scoped).update_memory_sync(
+                scope="project", category=MemorySlot.RULES, content="Only this user", project_id=project.id,
+            )
+    if initial == "protection-fails":
+        assert not target.exists()
+        return
+    assert target.read_text(encoding="utf-8").strip() == "Only this user"
+    assert stat.S_IMODE(repo.stat().st_mode) == repo_mode
+    if initial == "keeps-no-modes":
+        if os.name != "nt":
+            assert stat.S_IMODE(folder.stat().st_mode) == 0o755
+        return
+    if os.name == "nt":
+        owner_only = {"S-1-5-18", "S-1-5-32-544", windows_user_sid()}
+        assert "S-1-5-32-545" in windows_grants(repo)[0]
+        # Exactly SYSTEM, Administrators and the user, with the parent's
+        # entries cut off, and the file below takes the same three.
+        assert windows_grants(folder) == (owner_only, True)
+        assert windows_grants(target)[0] == owner_only
+    else:
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("setting,value", [
+    ("COWORK_PRIVATE_PROJECT_DIRS", "false"),
+    ("COWORK_TENANCY_MODE", "org"),
+    ("COWORK_DEPLOYMENT_KIND", "self-hosted"),
+    ("COWORK_TRUST_IDENTITY_HEADERS", "true"),
+])
+def test_managed_project_permissions_stay_with_operator(tmp_path, monkeypatch, setting, value):
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.harnesses.memory.registry import MemorySlot
+    from cowork.harnesses.memory.store import ProjectMemoryStore
+
+    monkeypatch.setenv("COWORK_PRIVATE_PROJECT_DIRS", "true")
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.setenv("COWORK_TRUST_IDENTITY_HEADERS", "false")
+    monkeypatch.delenv("COWORK_DEPLOYMENT_KIND", raising=False)
+    # The test session supplies DATABASE_URI. Supply the rest of a self-hosted
+    # process's credentials with the same stand-ins as the deployment tests.
+    for name, stand_in in (
+        ("COWORK_AUTH_TOKEN", "self-hosted-test-token"),
+        ("COWORK_PUBLISH_TOKEN", "mdb_self_hosted_test_publish_token"),
+        ("MINDS_API_KEY", "mdb_self_hosted_test_publish_token"),
+    ):
+        monkeypatch.delenv(f"{name}_FILE", raising=False)
+        monkeypatch.setenv(name, stand_in)
+    get_app_settings.cache_clear()
+    assert get_app_settings().protect_desktop_project_dirs
+    monkeypatch.setenv(setting, value)
+    get_app_settings.cache_clear()
+    assert not get_app_settings().protect_desktop_project_dirs
+    folder = tmp_path / ".anton"
+    folder.mkdir()
+    folder.chmod(0o770)
+    before = stat.S_IMODE(folder.stat().st_mode)
+    ProjectMemoryStore(tmp_path).write(MemorySlot.RULES, "shared rule")
+    assert stat.S_IMODE(folder.stat().st_mode) == before
 
 
 def test_no_partition_project_reads_as_an_adopted_folder(db, personal_deployment):

@@ -18,6 +18,7 @@ from pathlib import Path
 from cryptography.fernet import Fernet, MultiFernet
 
 from cowork.common.launch_environment import launch_value
+from cowork.common.paths import O_NOFOLLOW, open_fd
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +129,8 @@ def _load_or_create_master_key() -> bytes:
     if settings.master_key:
         return settings.master_key.strip().encode()
     key_path = Path(settings.master_key_path)
+    if settings.protect_desktop_project_dirs:
+        _refuse_a_key_that_isnt_the_users(key_path)
     if key_path.exists():
         return key_path.read_bytes().strip()
     # A new key beside data sealed under a key file would read every sealed
@@ -137,9 +140,38 @@ def _load_or_create_master_key() -> bytes:
     refuse_sealed_state_without_key_file()
     key = Fernet.generate_key()
     key_path.parent.mkdir(parents=True, exist_ok=True)
-    key_path.write_bytes(key)
-    key_path.chmod(0o600)
+    # An exclusive 0600 create that follows no link, so a link at the name,
+    # one to nothing included, never takes the new key elsewhere.
+    try:
+        fd = open_fd(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        # Another start made the key first: use that one.
+        return key_path.read_bytes().strip()
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(key)
     return key
+
+
+def _refuse_a_key_that_isnt_the_users(key_path: Path) -> None:
+    """On the desktop, raise PrivateFolderRefused for a key file at ``key_path`` that isn't the user's own.
+
+    An older build left the Cowork home open to other accounts where the
+    umask allowed it. A key another account put there is one that account
+    knows, so it could open every secret sealed with it, and a link there
+    would send a new key wherever it points. A missing file passes, and the
+    caller makes the key. The owners are is_the_users_file's.
+    """
+    from cowork.common.private_project import PrivateFolderRefused, is_the_users_file, shown_from_home
+
+    if not os.path.lexists(key_path) or is_the_users_file(key_path):
+        return
+    raise PrivateFolderRefused(
+        f"{shown_from_home(key_path)} belongs to another account on this computer, or is a link to a file that "
+        "isn't yours, so Cowork won't seal your settings with it: that account could open them. Remove it, or "
+        "ask an administrator to, and restart Cowork. Cowork then makes a new key, and the settings it sealed "
+        "before, such as API keys, need to be entered again.",
+        reason="another_account",
+    )
 
 
 @lru_cache
