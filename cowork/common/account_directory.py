@@ -66,9 +66,9 @@ NSSWITCH_CONF = Path("/etc/nsswitch.conf")
 #: How long one directory tool may run, in seconds.
 _TOOL_TIMEOUT = 10
 
-#: A tool's standard output by its full path and arguments, or None when it
-#: fails to run or exits with an error.
-ToolRunner = Callable[[str, Sequence[str]], "str | None"]
+#: ``dscl``'s standard output for its arguments, or None when it fails to run
+#: or exits with an error.
+DsclRunner = Callable[[Sequence[str]], "str | None"]
 
 
 class GroupMembers(StrEnum):
@@ -125,7 +125,7 @@ def read_account_directory(
     *,
     platform: str = sys.platform,
     user: str | None = None,
-    run_tool: ToolRunner | None = None,
+    run_dscl: DsclRunner | None = None,
     nsswitch: Path = NSSWITCH_CONF,
 ) -> AccountDirectory | None:
     """Read the groups and the accounts in them; None where they can't be read.
@@ -133,7 +133,7 @@ def read_account_directory(
     On Linux it reads them through the system's name services (grp and pwd),
     unless /etc/nsswitch.conf names a service that may not list them whole
     (names_accounts_the_system_may_not_list). On macOS it reads the local
-    directory with ``dscl`` (``run_tool``), unless the search path names
+    directory with ``dscl`` (``run_dscl``), unless the search path names
     another directory, as on a Mac bound to Active Directory or LDAP, and a
     computed or nested group's members are unknown. ``user`` is the user's
     account name, by default the effective uid's. Elsewhere it reads nothing.
@@ -144,7 +144,7 @@ def read_account_directory(
         except KeyError:
             return None
     if platform == "darwin":
-        listed = _list_macos_directory(run_tool or _tool_output)
+        listed = _list_macos_directory(run_dscl or _dscl_output)
     elif platform.startswith("linux"):
         listed = _list_linux_directory(nsswitch)
     else:
@@ -256,20 +256,34 @@ def _list_linux_directory(nsswitch: Path) -> tuple[list[_Account], list[_Group]]
     return accounts, groups
 
 
-def _tool_output(tool: str, args: Sequence[str]) -> str | None:
-    """The standard output of ``tool``, run by its full path, or None when it fails to run or exits with an error."""
+def _org_mode() -> bool:
+    """Whether the server runs in org tenancy, where it starts no process (tests/test_no_subprocess_static.py)."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    return get_app_settings().tenancy_mode == "org"
+
+
+def _dscl_output(args: Sequence[str]) -> str | None:
+    """The standard output of ``/usr/bin/dscl`` with ``args``, or None when it fails to run or exits with an error.
+
+    Only the desktop's checks ask, on macOS, with fixed arguments. In org
+    tenancy it starts nothing and answers None, so the directory reads as
+    unknown.
+    """
+    if _org_mode():
+        return None
     try:
         done = subprocess.run(
-            [tool, *args], capture_output=True, text=True, timeout=_TOOL_TIMEOUT, check=False
+            ["/usr/bin/dscl", *args], capture_output=True, text=True, timeout=_TOOL_TIMEOUT, check=False
         )
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout if done.returncode == 0 else None
 
 
-def _dscl_list(run_tool: ToolRunner, record_path: str, key: str) -> list[list[str]] | None:
+def _dscl_list(run_dscl: DsclRunner, record_path: str, key: str) -> list[list[str]] | None:
     """``dscl . -list <record_path> <key>``'s lines: a record's name, then the key's values, split on blanks."""
-    output = run_tool("/usr/bin/dscl", [".", "-list", record_path, key])
+    output = run_dscl([".", "-list", record_path, key])
     if output is None:
         return None
     return [fields for fields in (line.split() for line in output.splitlines()) if fields]
@@ -282,14 +296,14 @@ def _searches_another_directory(search_path: str) -> bool:
     )
 
 
-def _list_macos_directory(run_tool: ToolRunner) -> tuple[list[_Account], list[_Group]] | None:
+def _list_macos_directory(run_dscl: DsclRunner) -> tuple[list[_Account], list[_Group]] | None:
     """The local directory's accounts and groups by ``dscl``, or None when it can't be read or the Mac searches another directory."""
-    search_path = run_tool("/usr/bin/dscl", ["/Search", "-read", "/", "CSPSearchPath"])
-    gids = _dscl_list(run_tool, "/Groups", "PrimaryGroupID")
-    memberships = _dscl_list(run_tool, "/Groups", "GroupMembership")
-    nested = _dscl_list(run_tool, "/Groups", "NestedGroups")
-    uids = _dscl_list(run_tool, "/Users", "UniqueID")
-    primary = _dscl_list(run_tool, "/Users", "PrimaryGroupID")
+    search_path = run_dscl(["/Search", "-read", "/", "CSPSearchPath"])
+    gids = _dscl_list(run_dscl, "/Groups", "PrimaryGroupID")
+    memberships = _dscl_list(run_dscl, "/Groups", "GroupMembership")
+    nested = _dscl_list(run_dscl, "/Groups", "NestedGroups")
+    uids = _dscl_list(run_dscl, "/Users", "UniqueID")
+    primary = _dscl_list(run_dscl, "/Users", "PrimaryGroupID")
     if None in (search_path, gids, memberships, nested, uids, primary):
         return None
     if _searches_another_directory(search_path):

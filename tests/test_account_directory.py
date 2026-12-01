@@ -48,11 +48,10 @@ _DSCL = {
 
 
 def _dscl(answers: dict[tuple[str, ...], str | None]):
-    def run_tool(tool: str, args: Sequence[str]) -> str | None:
-        assert tool == "/usr/bin/dscl"
+    def run_dscl(args: Sequence[str]) -> str | None:
         return answers[tuple(args)]
 
-    return run_tool
+    return run_dscl
 
 
 def _macos(*, search: str | None = None, memberships_unread: bool = False) -> AccountDirectory | None:
@@ -61,7 +60,7 @@ def _macos(*, search: str | None = None, memberships_unread: bool = False) -> Ac
         answers[("/Search", "-read", "/", "CSPSearchPath")] = search
     if memberships_unread:
         answers[(".", "-list", "/Groups", "GroupMembership")] = None
-    return read_account_directory(platform="darwin", user="me", run_tool=_dscl(answers))
+    return read_account_directory(platform="darwin", user="me", run_dscl=_dscl(answers))
 
 
 def test_a_macs_directory_names_each_groups_members_listed_and_by_primary_group():
@@ -130,6 +129,25 @@ def test_a_linux_name_switch_that_cant_be_read_leaves_the_directory_unknown(tmp_
     conf.mkdir()
 
     assert read_account_directory(platform="linux", user="me", nsswitch=conf) is None
+
+
+def test_an_org_server_starts_no_process_to_read_the_directory(monkeypatch):
+    # Every process an org pod starts is listed (tests/test_no_subprocess_static.py),
+    # and only the desktop's checks read the directory.
+    import subprocess
+
+    from cowork.common.settings.app_settings import get_app_settings
+
+    def spawned(*_args, **_kwargs):
+        raise AssertionError("an org server must start no process")
+
+    monkeypatch.setattr(subprocess, "run", spawned)
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
+    get_app_settings.cache_clear()
+    try:
+        assert read_account_directory(platform="darwin", user="me") is None
+    finally:
+        get_app_settings.cache_clear()
 
 
 @posix_only
