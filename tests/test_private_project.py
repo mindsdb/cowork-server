@@ -55,6 +55,7 @@ from tests._private_folders import (
     OTHER_UID,
     icacls,
     owned_by_another_account,
+    owned_by_root,
     report_entries_as_another_accounts,
     report_entries_as_roots,
     report_folders_as_another_accounts,
@@ -4185,6 +4186,42 @@ def test_a_desktop_settings_chain_leaves_out_a_legacy_env_root_made_that_the_use
     assert (reason, shown) == ("roots_unreadable", "~/.anton/.env")
     assert 'root owns it, as running anton with sudo can leave it' in message
     assert 'run sudo chown -R "$USER" ~/.anton, and restart Cowork' in message
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("mode", "group", "kept"),
+    [(0o644, OTHER_GID, True), (0o640, None, True), (0o600, OTHER_GID, False)],
+    ids=["read-by-others", "read-by-the-users-group", "owner-only"],
+)
+def test_a_desktop_settings_chain_takes_a_legacy_env_root_really_owns_by_what_the_user_can_read(
+    legacy_home, caplog, mode, group, kept
+):
+    # The tests above report root as the owner. This one makes root the
+    # owner for real, through sudo, so the rule's bits and the kernel's
+    # answer are checked against a file a run of anton with sudo could leave.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy = legacy_home / ".anton" / ".env"
+    legacy.write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
+    legacy.chmod(mode)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    with owned_by_root(legacy, gid=os.getegid() if group is None else group):
+        assert legacy.lstat().st_uid == 0
+        chain = _env_file_chain()
+        if kept:
+            assert legacy.read_text(encoding="utf-8").startswith("COWORK_PROJECTS_DIR=")
+
+    home_env = str(legacy_home / ".cowork" / ".env")
+    if kept:
+        assert chain == [str(legacy), home_env, ".env"]
+        assert _settings_left_out(caplog) == []
+    else:
+        assert chain == [home_env, ".env"]
+        assert [(reason, shown) for reason, shown, _message in _settings_left_out(caplog)] == [
+            ("roots_unreadable", "~/.anton/.env")
+        ]
 
 
 @posix_only

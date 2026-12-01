@@ -101,6 +101,22 @@ def owned_by_another_account(*paths: Path) -> Iterator[None]:
         _as_root("chown", str(os.geteuid()), *names).check_returncode()
 
 
+@contextmanager
+def owned_by_root(*paths: Path, gid: int) -> Iterator[None]:
+    """Make ``paths`` belong to root and the group ``gid`` for real while the
+    block runs, as a run of anton with sudo leaves a file, then give them back.
+
+    It needs root or a ``sudo -n`` that asks no password (_skip_unless_it_runs).
+    """
+    _skip_unless_it_runs(lambda: _as_root("true"))
+    names = [str(path) for path in paths]
+    _as_root("chown", f"0:{gid}", *names).check_returncode()
+    try:
+        yield
+    finally:
+        _as_root("chown", f"{os.geteuid()}:{os.getegid()}", *names).check_returncode()
+
+
 def as_another_account(script: str, *, cwd: Path, env: dict[str, str] | None = None) -> None:
     """Run each line of the shell ``script`` in ``cwd`` as nobody, a real account other than the runner's.
 
