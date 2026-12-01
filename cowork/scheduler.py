@@ -27,7 +27,7 @@ from cowork.db.scoped import (
 from cowork.db.units import FilesystemBusy, run_db
 from cowork.handlers.turn_errors import MODEL_UNAVAILABLE_CODES
 from cowork.models.schedule import Schedule, ScheduleRun
-from cowork.schedule_lifecycle import ScheduleEvent, ScheduleState, apply, state_of
+from cowork.schedule_lifecycle import ScheduleEvent, apply
 from cowork.schedule_timing import missed_slots, next_future_occurrence
 from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus, RunTrigger, resolve_schedule_model
 from cowork.services.schedules import (
@@ -715,9 +715,12 @@ def _record_turn_outcome(
         if outcome.status is None:
             # A success of either kind ends the failure streak.
             count_settled_slot(session, schedule_id, failed=False)
-        if is_manual and state_of(schedule) == ScheduleState.missed and end.outcome == AttemptOutcome.completed:
-            # A successful Run now resolves an already-missed one-off. Active
-            # and paused one-offs keep their scheduled occurrence.
+        if (
+            is_manual and schedule.cadence == Cadence.once
+            and schedule.missed_at is not None and end.outcome == AttemptOutcome.completed
+        ):
+            # Older rows can have both missed_at and paused_at. A successful
+            # Run now consumes their missed occurrence too.
             apply(schedule, ScheduleEvent.one_off_ran)
             session.add(schedule)
 

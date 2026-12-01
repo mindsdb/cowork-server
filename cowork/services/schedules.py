@@ -215,24 +215,28 @@ class ScheduleService:
         timing_changed = any(
             field in kwargs for field in ("cadence", "recurrence", "next_run_at", "timezone")
         )
+        recurrence, next_run_at = schedule.recurrence, schedule.next_run_at
         if timing_changed:
             recurrence, next_run_at = edited_timing(
                 cadence=schedule.cadence, recurrence=schedule.recurrence,
                 next_run_at=schedule.next_run_at, timezone_name=schedule.timezone,
                 changes=kwargs, now=now or datetime.now(timezone.utc),
             )
+            # The editor may resend the stored time on an unrelated edit.
+            # Check the old state before a cadence change alters how it reads.
+            if (
+                state_of(schedule) in (ScheduleState.missed, ScheduleState.done)
+                and _utc(next_run_at) > datetime.now(timezone.utc)
+                and (
+                    _utc(next_run_at) != _utc(schedule.next_run_at)
+                    or kwargs.get("cadence", schedule.cadence) != schedule.cadence
+                )
+            ):
+                apply(schedule, ScheduleEvent.retime)
         for field, value in kwargs.items():
             if value is not None and hasattr(schedule, field):
                 setattr(schedule, field, value)
-        if timing_changed:
-            schedule.recurrence, schedule.next_run_at = recurrence, next_run_at
-        if (
-            state_of(schedule) in (ScheduleState.missed, ScheduleState.done)
-            and _utc(schedule.next_run_at) > datetime.now(timezone.utc)
-        ):
-            # A time still to come schedules the one-off again, including when
-            # this edit changes it to a recurring task.
-            apply(schedule, ScheduleEvent.retime)
+        schedule.recurrence, schedule.next_run_at = recurrence, next_run_at
         self.session.add(schedule)
         if enabled is not None and enabled != was_on:
             return self._pause(schedule) if not enabled else self._resume(schedule)

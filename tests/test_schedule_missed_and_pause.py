@@ -329,10 +329,15 @@ def test_a_one_off_an_hour_late_or_more_is_missed_and_does_not_run(made, turns):
     assert schedule.missed_runs == 1
 
 
-async def test_run_now_uses_up_a_missed_one_off(made, turns):
+@pytest.mark.parametrize("legacy_pause", [False, True])
+async def test_run_now_uses_up_a_missed_one_off(made, turns, legacy_pause):
     schedule_id = made(cadence="once", next_run_at=NOW - timedelta(hours=2))
     _poll(schedule_id)
     assert schedule_state(_schedule(schedule_id)) == ScheduleState.missed
+
+    if legacy_pause:
+        # Earlier releases allowed Pause after the scheduler marked a one-off missed.
+        _set(schedule_id, paused_at=NOW)
 
     await scheduler.execute_schedule(schedule_id, is_manual=True)
 
@@ -436,6 +441,21 @@ async def test_run_now_at_0955_preserves_the_1000_occurrence(made, turns, monkey
             assert datetime.fromisoformat(task["nextRunAt"]) == due + timedelta(days=1)
 
 
+async def test_renaming_a_done_one_off_keeps_it_done_even_with_a_future_time(made, turns):
+    schedule_id = made(cadence="once", next_run_at=SLOT)
+    (due,) = _poll(schedule_id)
+    tomorrow = NOW + timedelta(days=1)
+    turns.during.append(lambda: _service(lambda s: s.update_schedule(schedule_id, next_run_at=tomorrow)))
+    await _run(due)
+    assert schedule_state(_schedule(schedule_id)) == ScheduleState.done
+
+    # Chat sends only the changed field. An editor may resend the stored time.
+    for title, timing in [("Renamed", {}), ("Renamed again", {"next_run_at": tomorrow})]:
+        edited = _service(lambda s: s.update_schedule(schedule_id, title=title, **timing))
+        assert edited.title == title
+        assert schedule_state(edited) == ScheduleState.done
+
+
 def test_a_missed_one_off_given_a_new_time_is_scheduled_again(made, turns):
     schedule_id = made(cadence="once", next_run_at=NOW - timedelta(hours=2))
     _poll(schedule_id)
@@ -450,10 +470,11 @@ def test_a_missed_one_off_given_a_new_time_is_scheduled_again(made, turns):
 # --- Pause and resume -------------------------------------------------------
 
 
-def test_a_missed_one_off_changed_to_daily_is_scheduled_again(made):
+@pytest.mark.parametrize("state", [ScheduleState.missed, ScheduleState.done])
+def test_a_finished_one_off_changed_to_daily_is_scheduled_again(made, state):
     schedule_id = made(cadence="once", next_run_at=NOW - timedelta(days=1))
-    assert _poll(schedule_id) == []
-    assert schedule_state(_schedule(schedule_id)) == ScheduleState.missed
+    _set(schedule_id, enabled=False, missed_at=NOW if state == ScheduleState.missed else None)
+    assert schedule_state(_schedule(schedule_id)) == state
     tomorrow = NOW + timedelta(days=1)
 
     # The editor changes cadence and time without sending enabled.
