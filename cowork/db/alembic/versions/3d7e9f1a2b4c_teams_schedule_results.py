@@ -6,7 +6,7 @@ Teams, as the self-hosted recording proxy pairs them. Existing schedules don't
 post; existing runs have no delivery.
 
 Revision ID: 3d7e9f1a2b4c
-Revises: a7c3e9f1b5d2
+Revises: 520cc442e726
 Create Date: 2026-11-24 00:00:00.000000
 
 """
@@ -18,7 +18,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = "3d7e9f1a2b4c"
-down_revision: Union[str, Sequence[str], None] = "a7c3e9f1b5d2"
+down_revision: Union[str, Sequence[str], None] = "520cc442e726"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
