@@ -807,6 +807,27 @@ def test_auth_host_derivation(monkeypatch, env, namespace, expected):
 
 
 @pytest.mark.parametrize(
+    "origin,expected",
+    [
+        # A desktop signed in to a PR environment: ENV=dev alone would name shared dev's auth.
+        ("https://auth-pr-670.dev.mindshub.ai", "https://auth-pr-670.dev.mindshub.ai"),
+        ("https://auth.staging.mindshub.ai/", "https://auth.staging.mindshub.ai"),
+        # Never a token sent off MindsHub, or in the clear.
+        ("https://auth.example.com", "https://auth.dev.mindshub.ai"),
+        ("https://mindshub.ai.example.com", "https://auth.dev.mindshub.ai"),
+        ("http://auth.dev.mindshub.ai", "https://auth.dev.mindshub.ai"),
+        ("https://auth.dev.mindshub.ai/v1", "https://auth.dev.mindshub.ai"),
+    ],
+)
+def test_the_desktop_names_its_auth_origin(monkeypatch, origin, expected):
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.delenv("POD_NAMESPACE", raising=False)
+    monkeypatch.setenv("COWORK_MINDS_AUTH_ORIGIN", origin)
+
+    assert default_minds_auth_host() == expected
+
+
+@pytest.mark.parametrize(
     "header,expected",
     [
         ("Bearer abc", "abc"),
