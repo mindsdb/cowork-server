@@ -2976,6 +2976,28 @@ def test_each_reason_a_turns_copy_leaves_a_skill_out_has_its_own_warning():
     assert set(harness._SKILL_LEFT_OUT) == set(SkillCopySkip) - {SkillCopySkip.EXCLUDED}
     for template in harness._SKILL_LEFT_OUT.values():
         assert template.count("%s") == 2
+    # A skill that loses an entry root left, or a link, tells the user what to
+    # do, never to ask an administrator.
+    for reason in (SkillCopySkip.ROOT_OWNED, SkillCopySkip.LINK_TARGET_NOT_THE_USERS):
+        assert "administrator" not in harness._SKILL_LEFT_OUT[reason]
+
+
+def test_each_way_a_file_in_the_anton_home_is_left_out_has_its_own_warning_and_refusal():
+    from cowork.harnesses.anton_harness import settings
+
+    left_out = set(private_project.UsersFile) - {private_project.UsersFile.THE_USERS}
+    assert set(private_project._SETTINGS_FILE_LEFT_OUT) == left_out
+    assert set(settings._DATASOURCES_FILE_LEFT_OUT) == left_out
+    assert set(settings._DATASOURCES_FILE_NOT_REWRITTEN) == left_out
+    for found in left_out:
+        assert private_project._SETTINGS_FILE_LEFT_OUT[found].count("%s") == 1
+        refusal = settings._DATASOURCES_FILE_NOT_REWRITTEN[found].format(shown="~/x", engine="e")
+        assert "~/x" in refusal and "the e engine" in refusal
+        roots = found.value.startswith("roots_")
+        for message in (private_project._SETTINGS_FILE_LEFT_OUT[found], settings._DATASOURCES_FILE_LEFT_OUT[found]):
+            # The command keeps its trailing slash, which follows a ~/.anton that is a link.
+            assert (private_project.ROOTS_ANTON_HOME_FIX in message) is roots
+            assert ("Remove it" in message) is (found is private_project.UsersFile.NOT_THE_USERS)
 
 
 @posix_only
