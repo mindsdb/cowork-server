@@ -1579,6 +1579,43 @@ def test_the_cowork_env_is_written_through_its_operators_link_only_off_the_deskt
         assert stat.S_IMODE(operators.stat().st_mode) == 0o600
 
 
+@posix_only
+@pytest.mark.parametrize(
+    "operator",
+    [
+        {"COWORK_TENANCY_MODE": "org"},
+        {"COWORK_DEPLOYMENT_KIND": "self-hosted"},
+        {"COWORK_TRUST_IDENTITY_HEADERS": "true"},
+        {"COWORK_TRUST_IDENTITY_HEADERS": "maybe"},
+    ],
+    ids=["org-mode", "self-hosted", "trusted-identity-headers", "identity-headers-setting-not-a-boolean"],
+)
+def test_the_cowork_env_stays_written_through_its_operators_link_with_the_private_folders_flag_off_the_desktop(
+    operator, tmp_path, monkeypatch
+):
+    # The .env reader and writer read the same gate as every other desktop
+    # rule (keeps_desktop_folders_private). Before, the flag alone decided,
+    # so an org pod or self-hosted container that set it replaced its
+    # operator's linked or mounted .env with a file of its own.
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("COWORK_PRIVATE_PROJECT_DIRS", "true")
+    for name in ("COWORK_TENANCY_MODE", "COWORK_DEPLOYMENT_KIND", "COWORK_TRUST_IDENTITY_HEADERS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in operator.items():
+        monkeypatch.setenv(name, value)
+    operators = tmp_path / "config" / "cowork.env"
+    operators.parent.mkdir()
+    operators.write_text("ANTON_PLANNING_PROVIDER=openai-compatible\n", encoding="utf-8")
+    env = tmp_path / "home" / ".env"
+    env.parent.mkdir(parents=True)
+    env.symlink_to(operators)
+
+    _write_the_cowork_env("auth token", env, monkeypatch)
+
+    assert env.is_symlink()
+    assert "COWORK_AUTH_TOKEN=" in operators.read_text(encoding="utf-8")
+
+
 def _master_key_at(key_path: Path, monkeypatch) -> None:
     """Point the server's master key at the file ``key_path``, with no key given directly."""
     monkeypatch.setenv("MASTER_KEY_PATH", str(key_path))

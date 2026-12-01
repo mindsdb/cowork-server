@@ -425,18 +425,52 @@ def write_settings_file(path: Path, *, text: str) -> None:
         pass
 
 
-def _launcher_keeps_folders_private() -> bool:
-    """Whether the desktop launcher asked for private folders, as COWORK_PRIVATE_PROJECT_DIRS says.
+def keeps_desktop_folders_private(
+    *, private_project_dirs: bool, tenancy_mode: str, deployment_kind: str | None, trust_identity_headers: bool
+) -> bool:
+    """Whether a server keeps its folders private to the desktop's user: the one rule both desktop gates read.
 
-    It is read from the launch environment, where the desktop sets it, since
-    the env-file chain is built before any settings exist. A managed server
-    doesn't set it, and keeps its operator's files as they are.
+    Only the desktop asks for it (COWORK_PRIVATE_PROJECT_DIRS) and gets it:
+    org mode, a self-hosted deployment and one that trusts identity headers
+    keep the operator's files and modes as they are, whatever the flag says.
+    The settings read it as AppSettings.protect_desktop_project_dirs, and the
+    env-file chain's reader and writer, which run before any settings
+    exist, read it from the launch environment
+    (_launcher_keeps_folders_private).
     """
-    raw = launch_value("COWORK_PRIVATE_PROJECT_DIRS")
-    try:
-        return bool(raw) and TypeAdapter(bool).validate_python(raw)
-    except ValidationError:
+    return private_project_dirs and tenancy_mode == "local" and deployment_kind is None and not trust_identity_headers
+
+
+def _launch_flag(name: str) -> bool | None:
+    """The launch environment's boolean ``name``: False when it is unset or empty, None when it isn't a boolean."""
+    raw = launch_value(name)
+    if not raw:
         return False
+    try:
+        return TypeAdapter(bool).validate_python(raw)
+    except ValidationError:
+        return None
+
+
+def _launcher_keeps_folders_private() -> bool:
+    """Whether the server keeps its folders private, by the launch environment (keeps_desktop_folders_private).
+
+    It reads the same four values as AppSettings.protect_desktop_project_dirs
+    from the launch environment, where the desktop sets them, since the
+    env-file chain is built before any settings exist: COWORK_PRIVATE_PROJECT_DIRS
+    true, COWORK_TENANCY_MODE local or unset, no COWORK_DEPLOYMENT_KIND and
+    COWORK_TRUST_IDENTITY_HEADERS off. A value that isn't a boolean reads as
+    the operator's case: the flag as unset, the trust of identity headers as
+    on. So an org pod, a self-hosted container or a server that trusts
+    identity headers keeps its operator's files as they are, even with
+    COWORK_PRIVATE_PROJECT_DIRS set.
+    """
+    return keeps_desktop_folders_private(
+        private_project_dirs=_launch_flag("COWORK_PRIVATE_PROJECT_DIRS") is True,
+        tenancy_mode=launch_value("COWORK_TENANCY_MODE") or "local",
+        deployment_kind=launch_value("COWORK_DEPLOYMENT_KIND") or None,
+        trust_identity_headers=_launch_flag("COWORK_TRUST_IDENTITY_HEADERS") is not False,
+    )
 
 
 def _dev_oauth_env_path() -> Path | None:
@@ -1143,17 +1177,19 @@ class AppSettings(Settings):
 
     @property
     def protect_desktop_project_dirs(self) -> bool:
-        """Whether the server makes each project's .anton private to its user.
+        """Whether the server makes each project's .anton private to its user (keeps_desktop_folders_private).
 
         Only the desktop asks for it (COWORK_PRIVATE_PROJECT_DIRS) and gets it:
         org mode, a self-hosted deployment and one that trusts identity
-        headers keep the operator's modes on project folders.
+        headers keep the operator's modes on project folders. The env-file
+        chain's reader and writer read the same rule from the launch
+        environment (_launcher_keeps_folders_private).
         """
-        return (
-            self.private_project_dirs
-            and self.tenancy_mode == "local"
-            and self.deployment_kind is None
-            and not self.trust_identity_headers
+        return keeps_desktop_folders_private(
+            private_project_dirs=self.private_project_dirs,
+            tenancy_mode=self.tenancy_mode,
+            deployment_kind=self.deployment_kind,
+            trust_identity_headers=self.trust_identity_headers,
         )
 
     deployment_brand_file: Path | None = Field(
