@@ -52,6 +52,7 @@ from cowork.db.scoped import (
     TenantScope,
     unsafe_unscoped_session,
 )
+from cowork.models.message import Message
 from cowork.models.skill import META_CREATED_BY, Skill
 from cowork.models.skill_access import SkillAccess
 from cowork.principal import ORG_MANAGE_ROLE, Principal
@@ -1572,7 +1573,10 @@ def _refuse_to_parse(*_args, **_kwargs):
     raise AssertionError("must not parse a SKILL.md")
 
 
-def _turn_start(org, user: str, viewer: SkillViewer, question: str, *, session: ScopedSession | None = None):
+def _turn_start(
+    org, user: str, viewer: SkillViewer, question: str, *,
+    session: ScopedSession | None = None, conversation: str | None = None,
+):
     """The request's first unit, and the always-on read after it, as handle()
     runs them for ``user``, with the viewer handle() resolved before them."""
     from cowork.handlers.responses import ResponsesHandler
@@ -1582,7 +1586,9 @@ def _turn_start(org, user: str, viewer: SkillViewer, question: str, *, session: 
     handler.harness_name = "anton"
     handler._skill_viewer = viewer
     start = handler._read_turn_start(
-        session or org.as_(user), request=ResponsesRequest(input=question), has_disabled_connections=False,
+        session or org.as_(user),
+        request=ResponsesRequest(input=question, conversation=conversation),
+        has_disabled_connections=False,
     )
     if start.always_on_unread:
         # handle()'s next step: the SKILL.md read, in a unit of its own.
@@ -1593,8 +1599,8 @@ def _turn_start(org, user: str, viewer: SkillViewer, question: str, *, session: 
 def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_caller(org, monkeypatch):
     """The routing gate answers some plain questions itself, without the
     agent, and its answer would not follow an always-on skill. So a turn an
-    always-on skill reaches goes to the agent with no gate call, and skips
-    the gate's history read; a caller it does not reach still meets the gate."""
+    always-on skill reaches goes to the agent with no gate call, though its
+    history is still read; a caller it does not reach still meets the gate."""
     import cowork.handlers.responses as responses
     from cowork.handlers.response_routing import DELEGATED_AGENTIC, RouteDecision
 
@@ -1624,9 +1630,16 @@ def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_
             has_always_on_skills=start.always_on_skills,
         )
 
-    handler, start = _turn_start(org, BOB, _viewer(BOB, teams=(TEAM_ENG,)), "What is 12 times 7?")
+    bob = _viewer(BOB, teams=(TEAM_ENG,))
+    _handler, earlier = _turn_start(org, BOB, bob, "Summarize last week")
+    session = org.as_(BOB)
+    session.add(Message(conversation_id=earlier.conversation_id, role="user", content="Summarize last week", seq=1))
+    session.add(Message(conversation_id=earlier.conversation_id, role="assistant", content="Sales rose 4%.", seq=2))
+    session.commit()
+    handler, start = _turn_start(org, BOB, bob, "What is 12 times 7?", conversation=str(earlier.conversation_id))
     decision, turn_llm = asyncio.run(route(handler, start))
-    assert (start.always_on_skills, start.gate_rows) == (True, [])
+    assert start.always_on_skills is True
+    assert [row.content for row in start.gate_rows] == ["Summarize last week", "Sales rose 4%."]
     assert (decision.route, decision.reason, turn_llm) == (DELEGATED_AGENTIC, "always_on_skills", None)
     assert gate_calls == []
 

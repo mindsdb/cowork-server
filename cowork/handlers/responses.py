@@ -529,16 +529,17 @@ class _TurnStart:
     conversation_id: UUID
     turn_id: int
     # The gate's history: user and assistant rows, oldest first, at most
-    # ANSWER_HISTORY_MESSAGES. Empty when the turn's shape or an
-    # always-on skill skips the gate, and None when the history or always-on
-    # read failed, which sends the turn to the agent.
+    # ANSWER_HISTORY_MESSAGES. Empty when the turn's shape skips the gate,
+    # and None when the history or always-on read failed, which sends the
+    # turn to the agent.
     gate_rows: list[Message] | None
     # Whether an always-on skill reaches the turn (has_always_on_skills),
     # which sends it to the agent: the gate's answer would not follow it.
+    # Its history is still read, for the first take.
     always_on_skills: bool = False
     # An always-on row exists and the gate could run: whether one reaches the
     # turn takes its SKILL.md, read after this unit on the file store's
-    # threads, and the gate's history after that
+    # threads, and the gate's history after that, either way
     # (ResponsesHandler._settle_always_on). gate_rows is unread until then.
     always_on_unread: bool = False
     # Set when the gate could run: whether a file was attached on any turn,
@@ -1521,8 +1522,8 @@ class ResponsesHandler:
     async def _settle_always_on(self, start: _TurnStart) -> _TurnStart:
         """``start`` once its always-on read is done: whether an always-on
         skill reaches the turn, which parses SKILL.md and so runs as a unit on
-        the file store's threads (run_efs_unit), then, when none does, the
-        gate's history in a database unit, as _read_turn_start reads it."""
+        the file store's threads (run_efs_unit), then the gate's history in a
+        database unit, as _read_turn_start reads it."""
         reaches = await run_efs_unit(
             partial(self._reads_always_on_skills, conversation_id=start.conversation_id), scope=self.scope
         )
@@ -1530,12 +1531,10 @@ class ResponsesHandler:
             # The read failed: the turn goes to the agent as when the history
             # read fails.
             return replace(start, gate_rows=None, always_on_unread=False)
-        if reaches:
-            return replace(start, gate_rows=[], always_on_skills=True, always_on_unread=False)
         gate_rows = await run_db(
             partial(self._read_gate_rows, conversation_id=start.conversation_id), scope=self.scope
         )
-        return replace(start, gate_rows=gate_rows, always_on_unread=False)
+        return replace(start, gate_rows=gate_rows, always_on_skills=reaches, always_on_unread=False)
 
     def _reads_always_on_rows(self, session: ScopedSession, *, conversation_id: UUID) -> bool | None:
         """Whether any skill_access row of the org is always on in MindsHub
