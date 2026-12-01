@@ -49,13 +49,18 @@ def main() -> None:
     # No file found is "", which loads nothing.
     dotenv_path = find_dotenv()
     load_dotenv(dotenv_path, override=False)
-    # Settings match environment names in any case and keep the last of two
-    # spellings, which is the one load_dotenv just added: a .env line spelled
-    # cowork_require_auth would otherwise win over COWORK_REQUIRE_AUTH in the
-    # started environment. Drop each name the file spells in another case.
-    spawned_names = {name.upper() for name in spawned}
-    for name in [name for name in os.environ if name not in spawned and name.upper() in spawned_names]:
+    # Settings fold environment names with str.lower() and keep the last of
+    # two spellings, which is the one load_dotenv just added. A settings
+    # object built from here on reads the environment again: each turn's
+    # AntonSettings reads ANTON_* names, so an anton_analytics_enabled=true
+    # line would win over the ANTON_ANALYTICS_ENABLED=false the desktop app
+    # sets when usage events are off. Drop each name the file spells in
+    # another case than a started name; the lifespan logs the names.
+    spawned_names = {name.lower() for name in spawned}
+    dropped = [name for name in os.environ if name not in spawned and name.lower() in spawned_names]
+    for name in dropped:
         del os.environ[name]
+    launch_switches.record_dropped_names(names=dropped)
     # Whatever reads these variables from here on sees the PDF settings the
     # server started with, as does the copy the scrub below captures.
     for name, value in started_with.items():
@@ -87,7 +92,7 @@ def main() -> None:
     # settings say, and agent code can write that file.
     if (
         app_secret.held_handoff() is not None
-        and "COWORK_REQUIRE_AUTH" in spawned
+        and any(name.lower() == "cowork_require_auth" for name in spawned)
         and not settings.require_auth
     ):
         raise SystemExit(

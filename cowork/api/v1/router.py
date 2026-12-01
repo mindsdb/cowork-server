@@ -38,6 +38,7 @@ from cowork.api.v1.endpoints import (
     org_branding,
     pins,
     project_files,
+    project_repositories,
     projects,
     publish,
     push,
@@ -99,6 +100,7 @@ api_router.include_router(connections.router, prefix="/connectors/connections", 
 api_router.include_router(datasources.router, prefix="/connectors/datasources", tags=["connectors"])
 api_router.include_router(oauth.router, prefix="/connectors/oauth", tags=["connectors"])
 api_router.include_router(projects.router, prefix="/projects", tags=["projects"])
+api_router.include_router(project_repositories.router, prefix="/projects", tags=["projects"])
 api_router.include_router(project_files.router, prefix="/projects", tags=["project-files"])
 api_router.include_router(shared_projects.router, prefix="/shared-projects", tags=["shared-projects"])
 api_router.include_router(conversations.router, prefix="/conversations", tags=["conversations"])

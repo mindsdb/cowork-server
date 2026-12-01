@@ -3,7 +3,9 @@
 ``GET /events`` returns one ``env_line_ignored`` event for each ``.env`` line
 that sets a security switch the desktop app set in the launch environment,
 which the server therefore ignores (``cowork.launch_switches``). The list
-covers this start only and is empty for a server started any other way.
+covers this start only. It holds such lines for any ``cowork-server`` start
+whose environment sets a switch, and it is empty for a server that
+``uvicorn cowork.server:app`` starts.
 """
 
 from fastapi import APIRouter, Depends

@@ -390,11 +390,13 @@ class TestCli:
             "and the settings name org tenancy (COWORK_TENANCY_MODE)"
         ]
 
-    def test_value_2_with_auth_off_in_the_launch_environment_exits_with_one_line(self, tmp_path):
+    @pytest.mark.parametrize("name", ["COWORK_REQUIRE_AUTH", "cowork_require_auth"])
+    def test_value_2_with_auth_off_in_the_launch_environment_exits_with_one_line(self, tmp_path, name):
         """The desktop app sets COWORK_REQUIRE_AUTH=true in the launch
         environment, so a hand-off start whose environment turns it off
-        stops with one line the desktop shows."""
-        result = self._run(tmp_path, "2", _line(GOOD), launched_with={"COWORK_REQUIRE_AUTH": "false"})
+        stops with one line the desktop shows. Settings fold names with
+        str.lower(), so another spelling of the name counts too."""
+        result = self._run(tmp_path, "2", _line(GOOD), launched_with={name: "false"})
         assert result.returncode != 0
         assert "UVICORN_STARTED" not in result.stdout
         assert result.stderr.strip().splitlines() == [
