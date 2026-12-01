@@ -692,6 +692,71 @@ def test_an_error_callback_replayed_after_the_sign_in_finished_changes_nothing(t
     assert store.get_outcome("finished-state") == {"status": "success"}
 
 
+def _send_a_code_callback(path: Path, *, state: str, code: str = "a-code") -> str:
+    """Send the Google Drive callback route a code with ``state``, as the provider does when a sign-in finishes, or any caller can; returns the page."""
+    from cowork.common.settings.app_settings import OAuthSettings
+    from cowork.services.connectors.oauth.google import OAuthService
+
+    return OAuthService().callback("google-drive", code, state, "", OAuthSettings(state_path=str(path)), scope=None)
+
+
+def test_a_code_callback_with_a_state_this_server_never_issued_changes_nothing(tmp_path, launcher):
+    # Before, it cleared the sign-in in progress and gave it a last error, so
+    # the user's real callback then answered that the sign-in had expired.
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_a_drive_sign_in(store, "issued-state")
+    before = path.read_bytes()
+
+    page = _send_a_code_callback(path, state="never-issued")
+
+    assert "could not be verified" in page
+    assert path.read_bytes() == before
+    assert store.get_pending("google-drive")["state"] == "issued-state"
+
+
+def test_an_older_sign_ins_late_code_callback_keeps_the_newer_sign_in(tmp_path, launcher):
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_a_drive_sign_in(store, "older-state")
+    _start_a_drive_sign_in(store, "newer-state")
+    before = path.read_bytes()
+
+    _send_a_code_callback(path, state="older-state")
+
+    assert path.read_bytes() == before
+    assert store.get_pending("google-drive")["state"] == "newer-state"
+    assert store.get_outcome("newer-state") == {"status": "pending"}
+
+
+def test_the_users_own_code_callback_still_finishes_the_sign_in(tmp_path, monkeypatch, launcher):
+    from cowork.services.connectors.oauth.google import OAuthService
+
+    monkeypatch.setenv("COWORK_VAULT_DIR", str(tmp_path / "vault"))
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    store.set_pending(
+        "google-drive",
+        state="issued-state",
+        verifier="verifier",
+        redirect_uri="http://127.0.0.1:26866/api/v1/connectors/oauth/google-drive/callback",
+        started_at=datetime.now(timezone.utc).isoformat(),
+        client_id="client-id",
+        client_secret="client-secret",
+    )
+    exchanged: list[str] = []
+
+    def exchange(self, **kwargs):
+        exchanged.append(kwargs["code"])
+        raise RuntimeError("the test ends the sign-in at the token exchange")
+
+    monkeypatch.setattr(OAuthService, "_exchange_code", exchange)
+
+    _send_a_code_callback(path, state="issued-state", code="the-users-code")
+
+    assert exchanged == ["the-users-code"]
+
+
 def test_a_save_keeps_only_the_newest_outcomes_up_to_the_cap(tmp_path):
     now = datetime.now(timezone.utc)
     dated = {

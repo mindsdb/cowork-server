@@ -19,6 +19,7 @@ from cowork.common.settings.app_settings import OAuthSettings
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.services.connectors.oauth import google
 from cowork.services.connectors.oauth.google import OAuthService
+from cowork.services.connectors.oauth.state import PendingSignIn, pending_sign_in
 from cowork.services.connectors.persist import own_vault_for_scope
 from cowork.services.connectors.sealed_vault import SEALED_FIELD
 
@@ -31,6 +32,9 @@ class _FakeStore:
 
     def get_pending(self, service: str) -> dict[str, Any] | None:
         return self.pending.get(service)
+
+    def match_pending(self, service: str, *, state: str) -> PendingSignIn:
+        return pending_sign_in(self.pending.get(service), state=state)
 
     def clear_pending(self, service: str, *, error: str = "") -> None:
         self.pending.pop(service, None)

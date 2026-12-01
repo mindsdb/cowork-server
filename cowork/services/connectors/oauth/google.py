@@ -489,21 +489,24 @@ class OAuthService:
                 success=False,
             )
 
-        pending = store.get_pending(service)
-        if not pending:
+        found = store.match_pending(service, state=state)
+        if found.pending is None:
             return _callback_page(
                 f"{service_label} sign-in expired",
                 f"CoWork could not find a pending {service_label} sign-in request. Start the connection again.",
                 success=False,
             )
 
-        if not state or state != str(pending.get("state", "")).strip():
-            store.clear_pending(service, error=f"{service_label} sign-in state did not match the pending request.")
+        if not found.matches:
+            # Any caller can reach this route, so a state that isn't the
+            # pending sign-in's changes nothing and saves nothing
+            # (match_pending): the sign-in in progress stays.
             return _callback_page(
                 f"{service_label} connection could not be verified",
                 f"CoWork rejected the callback because the {service_label} sign-in state did not match.",
                 success=False,
             )
+        pending = found.pending
 
         if not code:
             store.clear_pending(service, error=f"{service_label} sign-in did not return an authorization code.")

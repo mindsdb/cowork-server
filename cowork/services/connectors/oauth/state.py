@@ -8,7 +8,7 @@ import os
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from cowork.common.paths import dir_atomic_write, pinned_dir
 from cowork.common.private_project import read_the_users_file
@@ -77,6 +77,22 @@ def _newest_outcomes(outcomes: dict[str, dict[str, Any]]) -> dict[str, dict[str,
     oldest = datetime.min.replace(tzinfo=timezone.utc)
     newest = sorted(outcomes.items(), key=lambda item: _dated(item[1]) or oldest, reverse=True)
     return dict(newest[:_OUTCOMES_MAX])
+
+
+class PendingSignIn(NamedTuple):
+    """A service's sign-in in progress, and whether a callback's state is the one it was started under (OAuthStateStore.match_pending)."""
+
+    #: The sign-in in progress, or None when the service has none.
+    pending: dict[str, Any] | None
+    #: Whether the callback's state is the one ``pending`` was started under.
+    matches: bool
+
+
+def pending_sign_in(pending: dict[str, Any] | None, *, state: str) -> PendingSignIn:
+    """``pending``, a service's sign-in in progress or None, and whether a callback's ``state`` is the one it was started under; an empty state never is."""
+    if not pending:
+        return PendingSignIn(pending=None, matches=False)
+    return PendingSignIn(pending=pending, matches=bool(state) and state == str(pending.get("state", "")).strip())
 
 
 class OAuthStateStore:
@@ -278,6 +294,20 @@ class OAuthStateStore:
             if changed:
                 self._save(data=data)
             return changed
+
+    def match_pending(self, service: str, *, state: str) -> PendingSignIn:
+        """The service's sign-in in progress, and whether ``state`` is the one it was started under, in one locked read that saves nothing.
+
+        The provider's callback route takes no credential, so any caller can
+        send any state. A state that isn't the sign-in's in progress changes
+        nothing: the sign-in stays, and nothing is saved, so neither a state
+        this server never issued nor an older sign-in's late callback can
+        clear a newer sign-in. fail_sign_in holds an error callback to the
+        same rule.
+        """
+        with _LOCK:
+            entry = self._load().get(service) or {}
+        return pending_sign_in(entry.get("pending") or None, state=state)
 
     def clear_pending(self, service: str, *, error: str = "") -> None:
         with _LOCK:
