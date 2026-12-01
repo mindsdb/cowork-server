@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from typing import TypeGuard
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import httpx
 
@@ -60,9 +60,12 @@ def _saved_path(saved_dir: Path, client_version: str) -> Path:
 
 def _save(path: Path, payload: object) -> None:
     try:
-        staged = path.with_name(f".{path.name}.tmp")
-        staged.write_text(json.dumps(payload), encoding="utf-8")
-        staged.replace(path)
+        with NamedTemporaryFile(
+            dir=path.parent, suffix=".tmp", mode="w", encoding="utf-8", delete_on_close=False,
+        ) as staged:
+            json.dump(payload, staged)
+            staged.close()
+            Path(staged.name).replace(path)
     except OSError as exc:
         logger.warning("Could not save the Codex model catalog: %s", exc)
 

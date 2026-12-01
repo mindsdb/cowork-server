@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import stat
 import sys
 import tomllib
@@ -154,6 +155,23 @@ def test_catalog_falls_back_to_the_last_one_that_loaded(monkeypatch, tmp_path, c
         assert path is not None
         assert _rows(path) == ["fable"]
         assert json.loads(path.read_text())["models"][0]["auto_review_model_override"] == "fable"
+
+
+def test_overlapping_catalog_saves_publish_each_writers_own_data(monkeypatch, tmp_path, catalog):
+    path = tmp_path / "catalog.json"
+    other_catalog = {"models": [{"slug": "another-model"}]}
+    replace = os.replace
+
+    def finish_other_save_first(source, target):
+        monkeypatch.setattr(os, "replace", replace)
+        codex_models._save(path, other_catalog)
+        assert codex_models._load_saved(path) == other_catalog
+        return replace(source, target)
+
+    monkeypatch.setattr(os, "replace", finish_other_save_first)
+    codex_models._save(path, catalog)
+    assert codex_models._load_saved(path) == catalog
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_a_newer_catalog_replaces_the_saved_one(monkeypatch, tmp_path, catalog):
