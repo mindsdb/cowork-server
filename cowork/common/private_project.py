@@ -808,11 +808,42 @@ def is_the_users_file(path: Path) -> bool:
         return False
 
 
-def check_sqlite_file(path: Path, *, remove_foreign: bool = False) -> bool:
-    """Return whether the file is foreign and, if requested, remove that checked entry.
+class SqliteFileCheck(StrEnum):
+    """What check_sqlite_file found at a SQLite file's name, and whether it removed it."""
 
-    Missing and owned files stay in place. Uncertain ownership stops startup
-    before SQLite can replay a recovery file or cleanup can discard it.
+    #: Nothing is there, or the user's own regular file, or the user's own link to one.
+    KEPT = "kept"
+    #: Another account's file or link, or the user's link to another account's file, left in place.
+    NOT_THE_USERS = "not_the_users"
+    #: The user's own link to nothing (a missing target, a loop, or a path through a file), left in place.
+    LINK_TO_NOTHING = "link_to_nothing"
+    REMOVED_NOT_THE_USERS = "removed_not_the_users"
+    REMOVED_LINK_TO_NOTHING = "removed_link_to_nothing"
+
+
+#: The errors a followed link gives when it leads to nothing: a missing
+#: target (ENOENT; Windows' file- and path-not-found map to it), a loop, or a
+#: path through a file.
+_LINK_TO_NOTHING_ERRNOS = frozenset({errno.ENOENT, errno.ELOOP, errno.ENOTDIR})
+
+
+def check_sqlite_file(
+    path: Path, *, remove_foreign: bool = False, remove_link_to_nothing: bool = False
+) -> SqliteFileCheck:
+    """Check the SQLite database file or companion at ``path`` on the desktop, and remove it when asked.
+
+    The entry's own owner decides first, read without following a link, so
+    another account's file or link is NOT_THE_USERS whatever a link points to,
+    one to nothing included. Only the user's own link is then followed: a link
+    to nothing is LINK_TO_NOTHING, and a link to another account's file is
+    NOT_THE_USERS. With ``remove_foreign`` a NOT_THE_USERS entry is removed,
+    and with ``remove_link_to_nothing`` a LINK_TO_NOTHING one is
+    (_remove_checked_sqlite_file); the result then says so. The owners are
+    the private folder's (_records_no_owner on POSIX,
+    _windows_file_is_the_users on Windows). Any other failure while reading
+    the entry, its target or an owner raises PrivateFolderRefused with reason
+    ``unreadable`` and removes nothing, so SQLite never replays a recovery
+    file nobody checked and startup never discards one it might need.
     """
     try:
         with ExitStack() as held:
@@ -820,28 +851,31 @@ def check_sqlite_file(path: Path, *, remove_foreign: bool = False) -> bool:
                 folder = held.enter_context(pinned_dir(path.parent))
                 seen = dir_lstat(folder, path.name)
             except FileNotFoundError:
-                return False
-            target = dir_stat(folder, path.name, follow_symlinks=True) if _is_link(seen) else seen
+                return SqliteFileCheck.KEPT
+            link = _is_link(seen)
+            if not link and not stat.S_ISREG(seen.st_mode):
+                raise OSError(errno.EINVAL, "expected a regular database file")
+            if not _sqlite_entry_is_the_users(folder, path, seen=seen, link=False):
+                return _remove_checked_sqlite_file(
+                    folder, path, seen=seen, remove=remove_foreign, found=SqliteFileCheck.NOT_THE_USERS
+                )
+            if not link:
+                return SqliteFileCheck.KEPT
+            try:
+                target = dir_stat(folder, path.name, follow_symlinks=True)
+            except OSError as exc:
+                if exc.errno not in _LINK_TO_NOTHING_ERRNOS:
+                    raise
+                return _remove_checked_sqlite_file(
+                    folder, path, seen=seen, remove=remove_link_to_nothing, found=SqliteFileCheck.LINK_TO_NOTHING
+                )
             if not stat.S_ISREG(target.st_mode):
                 raise OSError(errno.EINVAL, "expected a regular database file")
-            if os.name == "nt":
-                foreign = not _windows_file_is_the_users(path, link=_is_link(seen), strict=True)
-            else:
-                foreign = (seen.st_uid != os.geteuid() or target.st_uid != os.geteuid()) and not _records_no_owner(
-                    folder, strict=True
+            if not _sqlite_entry_is_the_users(folder, path, seen=target, link=True):
+                return _remove_checked_sqlite_file(
+                    folder, path, seen=seen, remove=remove_foreign, found=SqliteFileCheck.NOT_THE_USERS
                 )
-            if foreign and remove_foreign:
-                current = dir_lstat(folder, path.name)
-                if not seen.st_ino or not os.path.samestat(seen, current) or seen.st_ctime_ns != current.st_ctime_ns:
-                    raise OSError(errno.EBUSY, "the database file changed during verification")
-                try:
-                    dir_unlink(folder, path.name)
-                except OSError as exc:
-                    raise PrivateFolderRefused(
-                        f"Cowork couldn't remove {shown_from_home(path)} ({exc}). Check its permissions and restart Cowork.",
-                        reason="another_account",
-                    ) from exc
-            return foreign
+            return SqliteFileCheck.KEPT
     except PrivateFolderRefused:
         raise
     except OSError as exc:
@@ -849,6 +883,44 @@ def check_sqlite_file(path: Path, *, remove_foreign: bool = False) -> bool:
             f"Cowork couldn't verify {shown_from_home(path)} ({exc}). Check its ownership and restart Cowork.",
             reason="unreadable",
         ) from exc
+
+
+def _sqlite_entry_is_the_users(folder: PinnedDir, path: Path, *, seen: os.stat_result, link: bool) -> bool:
+    """Whether the SQLite entry at ``path`` is the user's: its own owner, or with ``link`` its target's too.
+
+    ``seen`` is the entry's lstat, or with ``link`` its target's stat. Where
+    the filesystem records no owner, every entry counts as the user's. An
+    owner or probe that can't be read raises OSError (``strict``).
+    """
+    if os.name == "nt":
+        return _windows_file_is_the_users(path, link=link, strict=True)
+    return seen.st_uid == os.geteuid() or _records_no_owner(folder, strict=True)
+
+
+def _remove_checked_sqlite_file(
+    folder: PinnedDir, path: Path, *, seen: os.stat_result, remove: bool, found: SqliteFileCheck
+) -> SqliteFileCheck:
+    """Remove the entry ``seen`` at ``path`` when ``remove``, and return ``found`` or its REMOVED_ value.
+
+    The name must still hold the entry that was checked, the same file with
+    the same change time, or the removal stops (EBUSY) rather than remove
+    something nobody checked.
+    """
+    if not remove:
+        return found
+    current = dir_lstat(folder, path.name)
+    if not seen.st_ino or not os.path.samestat(seen, current) or seen.st_ctime_ns != current.st_ctime_ns:
+        raise OSError(errno.EBUSY, "the database file changed during verification")
+    try:
+        dir_unlink(folder, path.name)
+    except OSError as exc:
+        raise PrivateFolderRefused(
+            f"Cowork couldn't remove {shown_from_home(path)} ({exc}). Check its permissions and restart Cowork.",
+            reason="another_account",
+        ) from exc
+    if found is SqliteFileCheck.LINK_TO_NOTHING:
+        return SqliteFileCheck.REMOVED_LINK_TO_NOTHING
+    return SqliteFileCheck.REMOVED_NOT_THE_USERS
 
 
 def env_file_may_be_read(path: Path) -> bool:

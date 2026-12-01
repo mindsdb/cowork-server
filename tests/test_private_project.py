@@ -4431,6 +4431,81 @@ def test_the_desktop_opens_no_database_file_another_account_owns(desktop_databas
 
 
 @posix_only
+@pytest.mark.parametrize("launcher", ["desktop", "managed"])
+def test_the_users_own_shm_link_to_nothing_is_removed_before_the_desktop_opens_the_database(
+    desktop_database, monkeypatch, caplog, launcher
+):
+    """A -shm only indexes the log, and SQLite rebuilds it, so the user's own link to nothing there goes.
+
+    A managed server keeps its operator's files as they are, so the link stays there.
+    """
+    from cowork.db import session as db_session
+
+    if launcher == "desktop":
+        monkeypatch.setenv("COWORK_PRIVATE_PROJECT_DIRS", "true")
+        monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+        monkeypatch.setenv("COWORK_TRUST_IDENTITY_HEADERS", "false")
+        monkeypatch.delenv("COWORK_DEPLOYMENT_KIND", raising=False)
+    else:
+        monkeypatch.delenv("COWORK_PRIVATE_PROJECT_DIRS", raising=False)
+    get_app_settings.cache_clear()
+    shm = desktop_database.with_name("cowork.db-shm")
+    shm.symlink_to(desktop_database.with_name("gone-shm"))
+    caplog.set_level(logging.WARNING, logger="cowork.common.logger")
+    try:
+        db_session.get_engine(f"sqlite:///{desktop_database}")
+    finally:
+        get_app_settings.cache_clear()
+
+    # A link to nothing doesn't exist() either, so only lexists sees it go.
+    assert os.path.lexists(shm) is (launcher == "managed")
+    assert [(record.event, record.reason) for record in caplog.records if record.name == "cowork.common.logger"] == (
+        [("database_companion_removed", "link_to_nothing")] if launcher == "desktop" else []
+    )
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("name", ["cowork.db-wal", "cowork.db-journal", "cowork.db"])
+def test_the_users_own_link_to_nothing_at_the_database_or_its_recovery_file_stops_startup_and_stays(
+    desktop_database, monkeypatch, name
+):
+    """A log or journal can hold rows the database lacks, and its target can be on a disk that isn't connected."""
+    from cowork.db import session as db_session
+
+    link = desktop_database.with_name(name)
+    if name == "cowork.db":
+        desktop_database.unlink()
+    link.symlink_to(desktop_database.with_name("gone"))
+
+    with pytest.raises(PrivateFolderRefused, match=rf"{re.escape(name)} is a link to a file Cowork can't find") as refused:
+        db_session.get_engine(f"sqlite:///{desktop_database}")
+    assert refused.value.reason == "link_to_nothing"
+    assert link.is_symlink()
+    assert db_session._engines == {}
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_another_accounts_link_to_nothing_beside_the_database_is_removed_without_following_it(
+    desktop_database, monkeypatch, caplog
+):
+    from cowork.db import session as db_session
+
+    wal = desktop_database.with_name("cowork.db-wal")
+    wal.symlink_to(desktop_database.with_name("gone-wal"))
+    report_entries_as_another_accounts(monkeypatch, wal.name)
+    caplog.set_level(logging.WARNING, logger="cowork.common.logger")
+
+    db_session.get_engine(f"sqlite:///{desktop_database}")
+
+    assert not os.path.lexists(wal)
+    assert [(record.event, record.reason) for record in caplog.records if record.name == "cowork.common.logger"] == [
+        ("database_companion_removed", "not_the_users")
+    ]
+
+
+@posix_only
 @pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize("planted", ["another-accounts-key", "link-to-nothing"])
 def test_the_desktop_seals_nothing_with_a_master_key_that_isnt_the_users(tmp_path, monkeypatch, planted):

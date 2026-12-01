@@ -143,13 +143,20 @@ def keep_the_database_to_the_users_files(db_uri: str) -> None:
     account planted beside it would write that account's rows into the
     user's database, such as a provider's address or a tool's command. Such a
     file is none of the user's data, so it is removed, with a warning that
-    names it: the folder that holds it is the user's own. A database file
-    another account owns, or a link to one, raises PrivateFolderRefused
-    naming it. Unreadable ownership metadata stops startup and preserves the file. Elsewhere, where the
+    names it: the folder that holds it is the user's own. A link another
+    account made there is removed the same way, without following it. The
+    user's own link to nothing at ``-shm`` is removed too, with a warning,
+    since that file only indexes the log and SQLite rebuilds it. The user's
+    own link to nothing at the database, its journal or its log stays, and
+    startup stops with a message that names it: the file it pointed to may
+    hold changes the database lacks, on a disk that isn't connected. A
+    database file another account owns, or a link to one, raises
+    PrivateFolderRefused naming it. Ownership that can't be read stops
+    startup and keeps the file (check_sqlite_file). Elsewhere, where the
     operator's files stay as they are (protect_desktop_project_dirs), and for
     a database that isn't a SQLite file, it does nothing.
     """
-    from cowork.common.private_project import PrivateFolderRefused, check_sqlite_file, shown_from_home
+    from cowork.common.private_project import PrivateFolderRefused, SqliteFileCheck, check_sqlite_file, shown_from_home
 
     if not get_app_settings().protect_desktop_project_dirs:
         return
@@ -160,21 +167,45 @@ def keep_the_database_to_the_users_files(db_uri: str) -> None:
         return
     if database is None:
         return
-    if check_sqlite_file(database):
+    checked = check_sqlite_file(database)
+    if checked is SqliteFileCheck.NOT_THE_USERS:
         raise PrivateFolderRefused(
             f"{shown_from_home(database)} belongs to another account on this computer, or is a link to a file "
             "that isn't yours, so Cowork won't open it. Remove it, or ask an administrator to, and restart Cowork.",
             reason="another_account",
         )
+    if checked is SqliteFileCheck.LINK_TO_NOTHING:
+        raise PrivateFolderRefused(
+            f"{shown_from_home(database)} is a link to a file Cowork can't find, so Cowork won't open it. If the "
+            "file it points to is on a disk that isn't connected, connect it; otherwise remove the link. Then "
+            "restart Cowork.",
+            reason="link_to_nothing",
+        )
     for suffix in _SQLITE_COMPANIONS:
         companion = database.with_name(database.name + suffix)
-        if not check_sqlite_file(companion, remove_foreign=True):
-            continue
-        logger.warning(
-            "Removed %s from beside the database: another account owns it, or it is a link to a file that isn't yours",
-            shown_from_home(companion),
-            extra={"event": "database_companion_removed", "reason": "not_the_users"},
-        )
+        checked = check_sqlite_file(companion, remove_foreign=True, remove_link_to_nothing=suffix == "-shm")
+        if checked is SqliteFileCheck.LINK_TO_NOTHING:
+            raise PrivateFolderRefused(
+                f"{shown_from_home(companion)} is a link to a file Cowork can't find, and that file may hold "
+                "changes the database doesn't have yet, so Cowork won't open the database. SQLite won't use a "
+                f"linked file beside the database, so move the file it points to into "
+                f"{shown_from_home(database.parent)} in place of the link, or remove the link if you don't need "
+                "those changes. Then restart Cowork.",
+                reason="link_to_nothing",
+            )
+        if checked is SqliteFileCheck.REMOVED_NOT_THE_USERS:
+            logger.warning(
+                "Removed %s from beside the database: another account owns it, or it is a link to a file that isn't yours",
+                shown_from_home(companion),
+                extra={"event": "database_companion_removed", "reason": "not_the_users"},
+            )
+        elif checked is SqliteFileCheck.REMOVED_LINK_TO_NOTHING:
+            logger.warning(
+                "Removed %s from beside the database: it was a link to a file that doesn't exist, and SQLite "
+                "rebuilds it",
+                shown_from_home(companion),
+                extra={"event": "database_companion_removed", "reason": "link_to_nothing"},
+            )
 
 
 def _create_engine(db_uri: str):
