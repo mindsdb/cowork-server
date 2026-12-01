@@ -85,6 +85,8 @@ MODEL_RESOURCE: dict[str, PersonalResource] = {
     # follow conversations.
     "queued_agent_repairs": PersonalResource.CONVERSATIONS,
     "projects": PersonalResource.PROJECTS,
+    # A project's repositories and local folders belong to it and go with it.
+    "project_repositories": PersonalResource.PROJECTS,
     "artifact_identities": PersonalResource.PROJECTS,
     # The sharing an artifact's owner last chose: MindsHub mode only, where
     # every resource is partitioned, so this entry decides nothing in

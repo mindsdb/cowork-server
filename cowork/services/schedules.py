@@ -14,6 +14,9 @@ from cowork.db.scoped import ScopedSession, unsafe_unscoped_session
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
 from cowork.models.schedule import Schedule, ScheduleRun
+from cowork.schedule_lifecycle import (
+    PASSED, ScheduleConflict, ScheduleEvent, ScheduleState, apply, state_of, time_left,
+)
 from cowork.schedule_timing import advance_occurrence, align_to_rule, normalize_next_run, resolve_timezone
 from cowork.schemas.schedules import AttemptOutcome, Cadence, Recurrence, RunStatus, check_recurrence
 
@@ -22,10 +25,6 @@ logger = get_logger(__name__)
 # Cron slots in a row that may settle failed before the schedule pauses
 # itself.
 MAX_FAILED_SLOTS = 3
-
-
-class ScheduleConflict(Exception):
-    """An action the schedule's state does not allow; the message says why."""
 
 
 class InvalidSchedule(Exception):
@@ -210,31 +209,34 @@ class ScheduleService:
             raise ValueError("Project not found")
         enabled = kwargs.pop("enabled", None)
         # Compared with the state before the edit: a new time below can turn a
-        # missed one-off back on, and the `enabled` the editor sent with the
-        # old state must not pause it again.
-        was_on = _runs_on_its_own(schedule)
+        # missed or done one-off back on, and the `enabled` the editor sent
+        # with the old state must not pause it again.
+        was_on = state_of(schedule) == ScheduleState.active
         timing_changed = any(
             field in kwargs for field in ("cadence", "recurrence", "next_run_at", "timezone")
         )
+        recurrence, next_run_at = schedule.recurrence, schedule.next_run_at
         if timing_changed:
             recurrence, next_run_at = edited_timing(
                 cadence=schedule.cadence, recurrence=schedule.recurrence,
                 next_run_at=schedule.next_run_at, timezone_name=schedule.timezone,
                 changes=kwargs, now=now or datetime.now(timezone.utc),
             )
+            # The editor may resend the stored time on an unrelated edit.
+            # Check the old state before a cadence change alters how it reads.
+            if (
+                state_of(schedule) in (ScheduleState.missed, ScheduleState.done)
+                and _utc(next_run_at) > datetime.now(timezone.utc)
+                and (
+                    _utc(next_run_at) != _utc(schedule.next_run_at)
+                    or kwargs.get("cadence", schedule.cadence) != schedule.cadence
+                )
+            ):
+                apply(schedule, ScheduleEvent.retime)
         for field, value in kwargs.items():
             if value is not None and hasattr(schedule, field):
                 setattr(schedule, field, value)
-        if timing_changed:
-            schedule.recurrence, schedule.next_run_at = recurrence, next_run_at
-        if (
-            schedule.missed_at is not None
-            and _utc(schedule.next_run_at) > datetime.now(timezone.utc)
-        ):
-            # Only one-offs are marked missed. A future time schedules one
-            # again, including when this edit changes it to a recurring task.
-            schedule.missed_at = None
-            schedule.enabled = schedule.paused_at is None and schedule.auto_paused_at is None
+        schedule.recurrence, schedule.next_run_at = recurrence, next_run_at
         self.session.add(schedule)
         if enabled is not None and enabled != was_on:
             return self._pause(schedule) if not enabled else self._resume(schedule)
@@ -296,11 +298,9 @@ class ScheduleService:
         return self._pause(self.get_schedule(schedule_id))
 
     def _pause(self, schedule: Schedule) -> Schedule:
-        """Stop future slots: nothing is due on a disabled schedule. A run
+        """Stop future slots: nothing is due on a paused schedule. A run
         already going finishes; nothing follows it."""
-        schedule.enabled = False
-        if schedule.paused_at is None:
-            schedule.paused_at = datetime.now(timezone.utc)
+        apply(schedule, ScheduleEvent.pause)
         self.session.add(schedule)
         self.session.commit()
         self.session.refresh(schedule)
@@ -310,7 +310,7 @@ class ScheduleService:
         schedule = self.get_schedule(schedule_id)
         # A stale tab may repeat Resume after another request resumed it.
         # Leave its due slot and failure history untouched.
-        return schedule if _runs_on_its_own(schedule) else self._resume(schedule)
+        return schedule if state_of(schedule) == ScheduleState.active else self._resume(schedule)
 
     def _resume(self, schedule: Schedule) -> Schedule:
         """Turn the schedule back on, clearing a pause, an auto-pause and its
@@ -321,14 +321,9 @@ class ScheduleService:
         runs once more (see _slot_left_due). A one-off whose time has passed
         cannot wait for anything; run it now or give it a new time."""
         now = datetime.now(timezone.utc)
-        if schedule.cadence == Cadence.once and _utc(schedule.next_run_at) <= now:
-            raise ScheduleConflict(
-                "This one-time task's time has passed. Run it now, or edit it to give it a new time."
-            )
-        schedule.enabled = True
-        schedule.paused_at = None
-        schedule.auto_paused_at = None
-        schedule.missed_at = None
+        if not time_left(schedule, now):
+            raise ScheduleConflict(PASSED)
+        apply(schedule, ScheduleEvent.resume, now=now)
         schedule.consecutive_failures = 0
         schedule.next_run_at, _ = self._resumed_next_run(schedule, now)
         self.session.add(schedule)
@@ -372,10 +367,6 @@ class ScheduleService:
             .limit(1)
         ).first()
         return last_outcome == AttemptOutcome.failed_before_execution
-
-
-def _runs_on_its_own(schedule: Schedule) -> bool:
-    return schedule.paused_at is None and schedule.auto_paused_at is None and schedule.enabled
 
 
 def count_settled_slot(session: ScopedSession, schedule_id: UUID, *, failed: bool) -> None:
