@@ -923,21 +923,126 @@ def _remove_checked_sqlite_file(
     return SqliteFileCheck.REMOVED_NOT_THE_USERS
 
 
+class UsersFile(StrEnum):
+    """Whether a file the server reads by name in a folder from before the upgrade counts as the user's (check_the_users_file)."""
+
+    #: The user's own file (is_the_users_file), or, in ``~/.anton``, one root
+    #: made there that the user can use (_roots_file_in_the_anton_home).
+    THE_USERS = "the_users"
+    #: In ``~/.anton``, a file root made there that the user can't read, as
+    #: running anton with sudo can leave one. It is left unread.
+    ROOTS_UNREADABLE = "roots_unreadable"
+    #: Anything else, such as another account's file, or a link to one.
+    NOT_THE_USERS = "not_the_users"
+
+
+#: The command that gives the user back what a run of anton with sudo left in
+#: ``~/.anton``. anton's start names the same command for such an entry.
+ROOTS_ANTON_HOME_FIX = 'sudo chown -R "$USER" ~/.anton'
+
+
+def check_the_users_file(path: Path) -> UsersFile:
+    """Whether the existing file at ``path`` counts as the user's, for a reader of a folder from before the upgrade.
+
+    It does when it is the user's own (is_the_users_file). In ``~/.anton`` on
+    macOS and Linux, a file root made there counts too when the user can use
+    it, and one root made that the user can't read is ROOTS_UNREADABLE
+    (_roots_file_in_the_anton_home), as anton's own checks of ``~/.anton``
+    take them. Every other file is NOT_THE_USERS.
+    """
+    if is_the_users_file(path):
+        return UsersFile.THE_USERS
+    return _roots_file_in_the_anton_home(path)
+
+
+def _roots_file_in_the_anton_home(path: Path) -> UsersFile:
+    """How the server takes the file at ``path``, which isn't the user's own, when root may have made it in ``~/.anton``.
+
+    Running anton with sudo leaves files root owns in ``~/.anton``, and root
+    can read every file already, so anton takes such an entry as the user's
+    (anton's ``_root_made``), and the server's readers of ``~/.anton`` agree
+    with it. That holds only on macOS and Linux, only in a ``~/.anton`` the
+    user owns, and only for the entry's own owner, never a link's target:
+
+    * a regular file root owns with one name, or with a second name only the
+      user can have made (_is_own_hard_link), counts as the user's when the
+      user can read it (_user_may_read), and is ROOTS_UNREADABLE when not;
+    * a link root owns with one name counts when it leads to a regular file
+      the user owns.
+
+    Anything else is NOT_THE_USERS: a file root owns with another name, which
+    any account can give root's file on macOS, a link to root's file, a file
+    in any other folder, such as a project's ``.anton`` or the Cowork home,
+    and every file for a process that runs as root. So is a file that can't
+    be read, here or by an lstat.
+    """
+    if os.name == "nt" or os.geteuid() == 0:
+        return UsersFile.NOT_THE_USERS
+    euid = os.geteuid()
+    try:
+        with pinned_dir(path.parent) as folder:
+            held = os.fstat(folder.fd)
+            if held.st_uid != euid or not os.path.samestat(held, os.stat(Path.home() / ".anton")):
+                return UsersFile.NOT_THE_USERS
+            seen = dir_lstat(folder, path.name)
+            if seen.st_uid != 0:
+                return UsersFile.NOT_THE_USERS
+            if stat.S_ISLNK(seen.st_mode):
+                if seen.st_nlink != 1:
+                    return UsersFile.NOT_THE_USERS
+                target = dir_stat(folder, path.name, follow_symlinks=True)
+                if stat.S_ISREG(target.st_mode) and target.st_uid == euid:
+                    return UsersFile.THE_USERS
+                return UsersFile.NOT_THE_USERS
+            if not stat.S_ISREG(seen.st_mode) or (seen.st_nlink != 1 and not _is_own_hard_link(seen)):
+                return UsersFile.NOT_THE_USERS
+            return UsersFile.THE_USERS if _user_may_read(seen) else UsersFile.ROOTS_UNREADABLE
+    except OSError:
+        return UsersFile.NOT_THE_USERS
+
+
+def _user_may_read(st: os.stat_result) -> bool:
+    """Whether POSIX modes let the user read an entry another account owns, whose lstat is ``st``.
+
+    The group's read bit decides when the user is in the entry's group, and
+    the others' read bit when not. Access lists, such as macOS's, are not
+    read. anton's ``_users_access`` reads the same bits.
+    """
+    if st.st_gid == os.getegid() or st.st_gid in os.getgroups():
+        return bool(st.st_mode & stat.S_IRGRP)
+    return bool(st.st_mode & stat.S_IROTH)
+
+
 def env_file_may_be_read(path: Path) -> bool:
-    """Whether a settings chain may keep the ``.env`` file at ``path``: it is missing, or it is the user's own.
+    """Whether a settings chain may keep the ``.env`` file at ``path``: it is missing, or it counts as the user's.
 
     A missing file stays in a chain, which reads it once Cowork writes one
-    there. Any other file, such as one another account planted while an older
-    build left its folder open, or a link to another account's file, is left
-    out, with a warning that names it from ``~`` when it is in the home folder.
+    there. A file counts as the user's as check_the_users_file says, root's
+    readable ``~/.anton/.env`` included. Any other file, such as one another
+    account planted while an older build left its folder open, or a link to
+    another account's file, is left out, with a warning that names it from
+    ``~`` when it is in the home folder. So is a ``~/.anton/.env`` root made
+    that the user can't read, with a warning that gives the command that
+    makes it the user's (ROOTS_ANTON_HOME_FIX).
     """
-    if not os.path.lexists(path) or is_the_users_file(path):
+    if not os.path.lexists(path):
         return True
+    found = check_the_users_file(path)
+    if found is UsersFile.THE_USERS:
+        return True
+    if found is UsersFile.ROOTS_UNREADABLE:
+        logger.warning(
+            "Left %s out of the settings: root owns it, as running anton with sudo can leave it, and you can't "
+            f"read it. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork",
+            shown_from_home(path),
+            extra={"event": "settings_file_left_out", "reason": found.value},
+        )
+        return False
     logger.warning(
         "Left %s out of the settings: another account owns it, or it is a link to a file that isn't "
         "yours. Remove it, or ask an administrator to, and restart Cowork",
         shown_from_home(path),
-        extra={"event": "settings_file_left_out", "reason": "not_the_users"},
+        extra={"event": "settings_file_left_out", "reason": found.value},
     )
     return False
 

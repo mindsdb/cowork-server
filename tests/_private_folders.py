@@ -29,6 +29,11 @@ def with_uid(st: os.stat_result, uid: int) -> os.stat_result:
     return _with_field(st, stat.ST_UID, uid)
 
 
+def with_gid(st: os.stat_result, gid: int) -> os.stat_result:
+    """``st`` with its group replaced by ``gid``, every other field kept."""
+    return _with_field(st, stat.ST_GID, gid)
+
+
 def with_device(st: os.stat_result, device: int) -> os.stat_result:
     """``st`` with its device replaced by ``device``, as a mount point reports it, every other field kept."""
     return _with_field(st, stat.ST_DEV, device)
@@ -142,6 +147,31 @@ def report_entries_as_another_accounts(
         st = real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
         if dir_fd is not None and os.fspath(path) in names and follow_symlinks == follow:
             return with_uid(st, uid)
+        return st
+
+    def lstat_entry(path, *, dir_fd=None):
+        return stat_entry(path, dir_fd=dir_fd, follow_symlinks=False)
+
+    monkeypatch.setattr(os, "stat", stat_entry)
+    monkeypatch.setattr(os, "lstat", lstat_entry)
+
+
+def report_entries_as_roots(
+    monkeypatch, *names: str, gid: int | None = None, link_targets: bool = False
+) -> None:
+    """Make the entries ``names`` report root as their owner when lstat'd by
+    name relative to a folder, as entries a run of anton with sudo left do.
+    With ``link_targets``, what such an entry links to reports root too. With
+    ``gid``, each reports that group as well, so a test picks whether the
+    user's read access comes from the group's bits or the others'."""
+    real_stat = os.stat
+
+    def stat_entry(path, *, dir_fd=None, follow_symlinks=True):
+        st = real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if dir_fd is not None and os.fspath(path) in names and (link_targets or not follow_symlinks):
+            st = with_uid(st, 0)
+            if gid is not None:
+                st = with_gid(st, gid)
         return st
 
     def lstat_entry(path, *, dir_fd=None):

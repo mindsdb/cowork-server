@@ -54,6 +54,7 @@ from tests._private_folders import (
     icacls,
     owned_by_another_account,
     report_entries_as_another_accounts,
+    report_entries_as_roots,
     report_folders_as_another_accounts,
     windows_grants,
     windows_user_sid,
@@ -1005,7 +1006,14 @@ def test_a_marker_at_its_second_name_counts(project, monkeypatch):
 @posix_only
 @pytest.mark.parametrize(
     "case",
-    ["a-renamed-group-writable-file", "a-file-without-the-body", "a-file-with-a-second-name", "a-folder", "a-file-another-account-owns"],
+    [
+        "a-renamed-group-writable-file",
+        "a-file-without-the-body",
+        "a-file-with-a-second-name",
+        "a-folder",
+        "a-file-another-account-owns",
+        "a-file-root-owns",
+    ],
 )
 def test_a_marker_that_is_not_the_users_own_never_skips_the_walk(project, monkeypatch, case):
     # .anton is private already, so only the marker's own checks decide
@@ -1027,12 +1035,17 @@ def test_a_marker_that_is_not_the_users_own_never_skips_the_walk(project, monkey
     elif case == "a-folder":
         marker.mkdir()
     else:
+        # Only the user's own marker counts, never root's, as in anton and
+        # cowork: root's file at its name is refused as an entry.
         _write_marker(marker)
         refused = r"^\.anton/\.private-tree-checked in the project belongs to another account"
     _plant(anton, "context/notes/planted.md")
-    report_entries_as_another_accounts(
-        monkeypatch, *(["planted.md"] if case != "a-file-another-account-owns" else [marker.name])
-    )
+    if case == "a-file-root-owns":
+        report_entries_as_another_accounts(monkeypatch, marker.name, uid=0)
+    else:
+        report_entries_as_another_accounts(
+            monkeypatch, *(["planted.md"] if case != "a-file-another-account-owns" else [marker.name])
+        )
 
     with pytest.raises(PrivateFolderRefused, match=refused):
         _protect(project)
@@ -3769,6 +3782,145 @@ def test_a_settings_chain_keeps_a_legacy_env_that_is_the_users_or_off_the_deskto
     assert _env_file_chain() == [str(legacy), str(legacy_home / ".cowork" / ".env"), ".env"]
 
 
+#: A group the user isn't in, so an entry in it gives the user its others' bits.
+OTHER_GID = max([os.getegid(), *os.getgroups()]) + 1 if hasattr(os, "getegid") else -1
+
+
+def _settings_left_out(caplog) -> list[tuple[str, str, str]]:
+    return [
+        (record.reason, record.args[0], record.getMessage())
+        for record in caplog.records
+        if record.name == LOGGER and getattr(record, "event", None) == "settings_file_left_out"
+    ]
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "case", ["read-by-others", "read-by-the-users-group", "a-one-name-link-to-the-users-file"]
+)
+def test_a_desktop_settings_chain_keeps_a_legacy_env_root_made_that_the_user_can_use(
+    legacy_home, monkeypatch, caplog, case
+):
+    # sudo anton leaves ~/.anton/.env to root. Root reads every file already,
+    # so anton takes it as the user's when the user can use it, and so does
+    # the server's chain.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy = legacy_home / ".anton" / ".env"
+    if case == "a-one-name-link-to-the-users-file":
+        mine = legacy_home / "mine.env"
+        mine.write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
+        legacy.symlink_to(mine)
+        report_entries_as_roots(monkeypatch, ".env")
+    else:
+        legacy.write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
+        if case == "read-by-others":
+            legacy.chmod(0o644)
+            report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID)
+        else:
+            legacy.chmod(0o640)
+            report_entries_as_roots(monkeypatch, ".env", gid=os.getegid())
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert _env_file_chain() == [str(legacy), str(legacy_home / ".cowork" / ".env"), ".env"]
+    assert _settings_left_out(caplog) == []
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("mode", "group"),
+    [(0o600, OTHER_GID), (0o640, OTHER_GID), (0o604, None)],
+    ids=["owner-only", "read-by-another-group", "read-by-others-but-not-the-users-group"],
+)
+def test_a_desktop_settings_chain_leaves_out_a_legacy_env_root_made_that_the_user_cant_read(
+    legacy_home, monkeypatch, caplog, mode, group
+):
+    # Only that file is left out, never ~/.anton, and the warning gives the
+    # command that makes it the user's. In the user's own group, the group's
+    # bits decide, whatever the others' bits say.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy = legacy_home / ".anton" / ".env"
+    legacy.write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
+    legacy.chmod(mode)
+    report_entries_as_roots(monkeypatch, ".env", gid=os.getegid() if group is None else group)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert _env_file_chain() == [str(legacy_home / ".cowork" / ".env"), ".env"]
+    [(reason, shown, message)] = _settings_left_out(caplog)
+    assert (reason, shown) == ("roots_unreadable", "~/.anton/.env")
+    assert 'root owns it, as running anton with sudo can leave it' in message
+    assert 'run sudo chown -R "$USER" ~/.anton, and restart Cowork' in message
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "case",
+    [
+        "a-file-with-a-second-name",
+        "a-link-to-roots-file",
+        "in-the-cowork-home",
+        "in-an-anton-home-another-account-owns",
+    ],
+)
+def test_a_desktop_settings_chain_leaves_out_an_env_root_owns_that_root_alone_cant_have_made_there(
+    legacy_home, monkeypatch, caplog, case
+):
+    # On macOS any account can give root's file a second name, or link to
+    # it, in a folder it can write; the rule holds only in a ~/.anton the
+    # user owns; and only ~/.anton takes root's files, as anton does.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy = legacy_home / ".anton" / ".env"
+    home_env = legacy_home / ".cowork" / ".env"
+    kept = [str(legacy), str(home_env), ".env"]
+    text = "COWORK_PROJECTS_DIR=/somewhere/projects\n"
+    if case == "a-file-with-a-second-name":
+        legacy.write_text(text, encoding="utf-8")
+        legacy.chmod(0o644)
+        os.link(legacy, legacy_home / "elsewhere.env")
+        monkeypatch.setattr(private_project, "_hard_links_protected", lambda: False)
+        report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID)
+        kept.remove(str(legacy))
+    elif case == "a-link-to-roots-file":
+        roots = legacy_home / "roots.env"
+        roots.write_text(text, encoding="utf-8")
+        roots.chmod(0o644)
+        legacy.symlink_to(roots)
+        report_entries_as_roots(monkeypatch, ".env", "roots.env", gid=OTHER_GID, link_targets=True)
+        kept.remove(str(legacy))
+    elif case == "in-the-cowork-home":
+        home_env.parent.mkdir()
+        home_env.write_text(text, encoding="utf-8")
+        home_env.chmod(0o644)
+        report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID)
+        kept.remove(str(home_env))
+    else:
+        legacy.write_text(text, encoding="utf-8")
+        legacy.chmod(0o644)
+        report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID)
+        report_folders_as_another_accounts(monkeypatch)
+        kept.remove(str(legacy))
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert _env_file_chain() == kept
+    assert [reason for reason, _shown, _message in _settings_left_out(caplog)] == ["not_the_users"]
+
+
+@posix_only
+def test_a_projects_anton_keeps_the_strict_rule_for_an_env_root_owns(project, monkeypatch):
+    # A project's .anton never takes root's entries, as its walk refuses
+    # them, so the settings chain leaves root's .env there out too.
+    env = project / ".anton" / ".env"
+    env.parent.mkdir()
+    env.write_text("ANTON_PLANNING_MODEL=roots\n", encoding="utf-8")
+    env.chmod(0o644)
+    report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID)
+
+    assert private_project.env_file_may_be_read(env) is False
+    assert private_project.check_the_users_file(env) is private_project.UsersFile.NOT_THE_USERS
+
+
 @posix_only
 @pytest.mark.usefixtures("desktop")
 def test_a_desktop_server_leaves_out_of_antons_settings_an_env_another_account_planted(tmp_path, monkeypatch):
@@ -4026,6 +4178,55 @@ def test_a_desktop_server_leaves_out_of_antons_data_sources_a_definition_another
 
     assert "run_the_planted_code" not in DatasourceRegistry().get("postgres").test_snippet
     assert planted.read_text(encoding="utf-8") == _PLANTED_ENGINE
+
+
+_ROOTS_ENGINE = _PLANTED_ENGINE.replace("run_the_planted_code", "run_the_users_check")
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("mode", [0o644, 0o600], ids=["the-user-can-read-it", "the-user-cant-read-it"])
+def test_a_desktop_server_takes_a_datasources_file_root_made_in_the_anton_home_as_anton_does(
+    home_with_anton, monkeypatch, caplog, mode
+):
+    # sudo anton leaves ~/.anton/datasources.md to root. A file the user can
+    # read is kept, as anton keeps it. One the user can't read is left out on
+    # its own, and the warning and a connect's refusal give the command that
+    # makes it the user's.
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness.settings import refuse_rewriting_another_accounts_datasources
+    from cowork.server import create_app
+
+    engines = home_with_anton / ".anton" / "datasources.md"
+    engines.write_text(_ROOTS_ENGINE, encoding="utf-8")
+    engines.chmod(mode)
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
+    report_entries_as_roots(monkeypatch, "datasources.md", gid=OTHER_GID)
+    caplog.set_level(logging.WARNING, logger="cowork.harnesses.anton_harness.settings")
+
+    create_app()
+
+    left_out = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "datasources_file_left_out"
+    ]
+    refusal = refuse_rewriting_another_accounts_datasources("acme-warehouse")
+    if mode == 0o644:
+        assert "run_the_users_check" in DatasourceRegistry().get("postgres").test_snippet
+        assert left_out == []
+        assert refusal is None
+    else:
+        assert "run_the_users_check" not in DatasourceRegistry().get("postgres").test_snippet
+        assert [record.reason for record in left_out] == ["roots_unreadable"]
+        assert 'run sudo chown -R "$USER" ~/.anton, and restart Cowork' in left_out[0].getMessage()
+        assert refusal == (
+            "~/.anton/datasources.md belongs to root, as running anton with sudo can leave it, and you can't "
+            "read it, so Cowork won't add the acme-warehouse engine to it. To make it yours, run "
+            'sudo chown -R "$USER" ~/.anton, and try again.'
+        )
+    assert engines.read_text(encoding="utf-8") == _ROOTS_ENGINE
 
 
 def _antons_private_home():
