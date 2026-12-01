@@ -1535,9 +1535,12 @@ class SkillCopySkip(StrEnum):
     NOT_A_FOLDER = "not_a_folder"
     # A folder another disk is mounted on.
     OTHER_DEVICE = "other_device"
-    # A name the copy never copies (_left_out_by_name), or a virtual
-    # environment (_VIRTUAL_ENVIRONMENT_MARKER).
+    # A name the copy never copies (_left_out_by_name).
     EXCLUDED = "excluded"
+    # A folder that holds a pyvenv.cfg of the user's, or of root's or an
+    # administrator's that nobody else can write: a Python virtual
+    # environment by any name (_VIRTUAL_ENVIRONMENT_MARKER).
+    VIRTUAL_ENVIRONMENT = "virtual_environment"
     # A file over SKILL_COPY_FILE_MAX_BYTES, or an entry past a skill's or
     # the turn's total (_CopyBudget).
     OVER_SIZE_CAP = "over_size_cap"
@@ -1989,7 +1992,12 @@ def _copy_skill_entry(
     an administrator's entry that isn't a link is copied when it has no
     group or other write bit and the user can read it, and is left out alone
     as ROOT_OWNED when not (_skill_entry_owner). A name the copy never
-    copies is left out before anything reads it.
+    copies is left out before anything reads it. A folder that holds a
+    pyvenv.cfg is a Python virtual environment, left out alone
+    (VIRTUAL_ENVIRONMENT), by the marker's owner (_skill_entry_owner):
+    another account's marker drops the skill (ANOTHER_ACCOUNT), and root's
+    marker that its group or others can write, or that the user can't read,
+    makes no virtual environment.
     """
     path = parent.path / name
     if link is None and _left_out_by_name(destination.name):
@@ -2089,12 +2097,22 @@ def _copy_skill_entry(
             if not os.path.samestat(seen, current) or current.st_uid != seen.st_uid:
                 return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
             try:
-                dir_lstat(child, _VIRTUAL_ENVIRONMENT_MARKER)
+                marker = dir_lstat(child, _VIRTUAL_ENVIRONMENT_MARKER)
             except FileNotFoundError:
-                pass
-            else:
-                copy.skip(link or path, SkillCopySkip.EXCLUDED, depth=depth, name=destination.name)
-                return None
+                marker = None
+            if marker is not None:
+                # Another account's marker is what a planted entry looks
+                # like, so it drops the skill, as any other would. Root's
+                # marker that others can write, or that the user can't read,
+                # makes no virtual environment: the walk below leaves it out
+                # alone (ROOT_OWNED).
+                marker_path = path / _VIRTUAL_ENVIRONMENT_MARKER
+                marker_owner = _skill_entry_owner(marker_path, seen=marker, owners=copy.owners)
+                if marker_owner is SkillCopySkip.ANOTHER_ACCOUNT:
+                    return SkippedSkillEntry(marker_path, marker_owner)
+                if marker_owner is None:
+                    copy.skip(link or path, SkillCopySkip.VIRTUAL_ENVIRONMENT, depth=depth, name=destination.name)
+                    return None
             if depth > 0 and not copy.take(0):
                 copy.skip(link or path, SkillCopySkip.OVER_SIZE_CAP, depth=depth, name=destination.name)
                 return None

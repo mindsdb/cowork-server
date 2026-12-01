@@ -506,6 +506,10 @@ _SKILL_LEFT_OUT = {
         "Left %s out of the project's skills: %s is a file, or a link to a file, not a folder. Make it a folder "
         "of yours, or a link to one"
     ),
+    SkillCopySkip.VIRTUAL_ENVIRONMENT: (
+        "Left %s out of the project's skills: %s is a Python virtual environment, as its pyvenv.cfg shows, "
+        "and Cowork doesn't copy one. Make the environment in a folder of its own, such as .venv in the skill"
+    ),
     SkillCopySkip.OTHER_DEVICE: (
         "Left %s out of the project's skills: %s is a folder another disk is mounted on, which Cowork doesn't copy"
     ),
@@ -539,6 +543,7 @@ def _report_project_skills(outcomes: list[SkillCopyOutcome]) -> None:
     """Log what the turn's copy of the project's skills left out.
 
     A skill left out whole gets a warning that says why (_SKILL_LEFT_OUT),
+    a skill folder that is itself a Python virtual environment included,
     except an entry the copy leaves out by its name, such as .git, which is
     no skill. A skill the turn has without the files past the copy's limits
     gets one warning per run (_warn_project_skill_copied_in_part), and one

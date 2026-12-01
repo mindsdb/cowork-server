@@ -2882,6 +2882,75 @@ def test_each_reason_a_turns_copy_leaves_a_skill_out_has_its_own_warning():
         assert template.count("%s") == 2
 
 
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize(
+    ("owner", "mode"),
+    [(OTHER_UID, 0o644), (0, 0o664), (0, 0o644)],
+    ids=["another-accounts", "roots-its-group-can-write", "roots-nobody-else-can-write"],
+)
+def test_a_turns_copy_judges_a_pyvenv_cfg_in_a_skill_by_its_owner(tmp_path, monkeypatch, caplog, owner, mode):
+    # In a group-writable team skills/ folder, another account could drop a
+    # pyvenv.cfg into a skill to hide it from every turn with no warning.
+    from cowork.harnesses.anton_harness import harness
+
+    skills = tmp_path / "skills"
+    deploy = _plant_skill(tmp_path, "deploy")
+    (deploy / "steps.md").write_text("Run the deploy.\n", encoding="utf-8")
+    marker = deploy / "pyvenv.cfg"
+    marker.write_text("home = /usr/bin\n", encoding="utf-8")
+    marker.chmod(mode)
+    report_identities_as(monkeypatch, marker, uid=owner, gid=OTHER_GID)
+    caplog.set_level(logging.WARNING)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+    harness._report_project_skills([outcome])
+
+    warnings = [(record.reason, record.args) for record in caplog.records if record.levelno == logging.WARNING]
+    shown = private_project.shown_from_home
+    if owner == OTHER_UID:
+        assert outcome.left_out == SkippedSkillEntry(marker, SkillCopySkip.ANOTHER_ACCOUNT)
+        assert warnings == [("another_account", (shown(deploy), shown(marker)))]
+    elif mode == 0o664:
+        # Root's marker others can write makes no virtual environment.
+        assert outcome.left_out is None
+        assert outcome.skipped == (SkippedSkillEntry(marker, SkillCopySkip.ROOT_OWNED),)
+        assert _copied(tmp_path / "snapshot" / "deploy") == ["SKILL.md", "steps.md"]
+    else:
+        assert outcome.left_out == SkippedSkillEntry(deploy, SkillCopySkip.VIRTUAL_ENVIRONMENT)
+        assert warnings == [("virtual_environment", (shown(deploy), shown(deploy)))]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_warns_of_a_skill_folder_that_is_itself_a_virtual_environment(tmp_path, caplog):
+    # A user who ran python -m venv . inside a skill loses the skill from
+    # every turn, so the warning says why, apart from a name such as .git.
+    from cowork.harnesses.anton_harness import harness
+
+    skills = tmp_path / "skills"
+    tool = _plant_skill(tmp_path, "tool")
+    (tool / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    _write_bytes(skills / ".git" / "HEAD", 10)
+    caplog.set_level(logging.DEBUG)
+
+    outcomes = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+    harness._report_project_skills(outcomes)
+
+    assert {outcome.skill.name: outcome.left_out for outcome in outcomes} == {
+        ".git": SkippedSkillEntry(skills / ".git", SkillCopySkip.EXCLUDED),
+        "tool": SkippedSkillEntry(tool, SkillCopySkip.VIRTUAL_ENVIRONMENT),
+    }
+    shown = private_project.shown_from_home(tool)
+    [warning] = _harness_records(caplog, level=logging.WARNING)
+    assert (warning.event, warning.reason, warning.args) == (
+        "project_skill_left_out",
+        "virtual_environment",
+        (shown, shown),
+    )
+    assert "Python virtual environment" in warning.getMessage()
+
+
 def _write_bytes(path: Path, size: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"x" * size)
