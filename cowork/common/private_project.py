@@ -1541,9 +1541,10 @@ class SkillCopySkip(StrEnum):
     # administrator's that nobody else can write: a Python virtual
     # environment by any name (_VIRTUAL_ENVIRONMENT_MARKER).
     VIRTUAL_ENVIRONMENT = "virtual_environment"
-    # A file over SKILL_COPY_FILE_MAX_BYTES, or an entry past a skill's or
-    # the turn's total (_CopyBudget).
+    # A file over SKILL_COPY_FILE_MAX_BYTES.
     OVER_SIZE_CAP = "over_size_cap"
+    # An entry past a skill's or the turn's total (_CopyBudget).
+    OVER_TOTAL = "over_total"
 
 
 #: The most a turn's copy of a project's skills copies: of one file, of one
@@ -2083,8 +2084,11 @@ def _copy_skill_entry(
                 )
         if stat.S_ISREG(seen.st_mode):
             anton_reads_it = depth == 1 and destination.name in _SKILL_FILES_ANTON_READS
-            if seen.st_size > SKILL_COPY_FILE_MAX_BYTES or not (anton_reads_it or copy.take(seen.st_size)):
+            if seen.st_size > SKILL_COPY_FILE_MAX_BYTES:
                 copy.skip(link or path, SkillCopySkip.OVER_SIZE_CAP, depth=depth, name=destination.name)
+                return None
+            if not (anton_reads_it or copy.take(seen.st_size)):
+                copy.skip(link or path, SkillCopySkip.OVER_TOTAL, depth=depth, name=destination.name)
                 return None
             return _copy_skill_file(parent, name, destination, seen=seen, owners=copy.owners)
         if not stat.S_ISDIR(seen.st_mode):
@@ -2125,7 +2129,7 @@ def _copy_skill_entry(
                     copy.skip(link or path, SkillCopySkip.VIRTUAL_ENVIRONMENT, depth=depth, name=destination.name)
                     return None
             if depth > 0 and not copy.take(0):
-                copy.skip(link or path, SkillCopySkip.OVER_SIZE_CAP, depth=depth, name=destination.name)
+                copy.skip(link or path, SkillCopySkip.OVER_TOTAL, depth=depth, name=destination.name)
                 return None
             destination.mkdir(mode=0o700)
             below = ancestors | {identity}

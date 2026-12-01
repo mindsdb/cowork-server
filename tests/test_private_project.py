@@ -3036,9 +3036,9 @@ def test_a_turns_copy_keeps_a_skills_skill_file_and_stats_past_its_total_and_cut
     [outcome] = outcomes
     assert outcome.left_out is None
     assert outcome.skipped == (
-        SkippedSkillEntry(skill / "A-08.ttf", SkillCopySkip.OVER_SIZE_CAP),
-        SkippedSkillEntry(skill / "A-09.ttf", SkillCopySkip.OVER_SIZE_CAP),
-        SkippedSkillEntry(skill / "z-folder", SkillCopySkip.OVER_SIZE_CAP),
+        SkippedSkillEntry(skill / "A-08.ttf", SkillCopySkip.OVER_TOTAL),
+        SkippedSkillEntry(skill / "A-09.ttf", SkillCopySkip.OVER_TOTAL),
+        SkippedSkillEntry(skill / "z-folder", SkillCopySkip.OVER_TOTAL),
     )
     # Two turns, one warning.
     cuts = [record for record in caplog.records if getattr(record, "event", None) == "project_skill_copied_in_part"]
@@ -3066,7 +3066,7 @@ def test_a_skill_past_the_turns_total_keeps_its_skill_file(tmp_path, monkeypatch
         "z-small",
         "z-small/SKILL.md",
     ]
-    assert outcomes[1].skipped == (SkippedSkillEntry(small / "notes.md", SkillCopySkip.OVER_SIZE_CAP),)
+    assert outcomes[1].skipped == (SkippedSkillEntry(small / "notes.md", SkillCopySkip.OVER_TOTAL),)
 
 
 @posix_only
@@ -3111,6 +3111,42 @@ def test_a_skill_left_out_whole_gives_back_what_it_took_of_the_turns_total(tmp_p
         (None, ()),
     ]
     assert _copied(tmp_path / "snapshot") == ["b-kept", "b-kept/SKILL.md", "b-kept/tool.py"]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_top_level_entry_the_turns_total_cuts_gets_one_warning_per_run_that_names_the_totals(
+    tmp_path, monkeypatch, caplog
+):
+    # Before, a small file at the top of skills/ that the turn's total cut
+    # got a warning at every turn saying it was larger than 512,000 bytes.
+    from cowork.harnesses.anton_harness import harness
+
+    skills = tmp_path / "skills"
+    _write_bytes(skills / "a-big", 995)
+    _write_bytes(skills / "z-notes.txt", 10)
+    monkeypatch.setattr(private_project, "SKILL_COPY_TURN_MAX_BYTES", 1_000)
+    # The once-per-run warning is keyed by the paths, which this test's own
+    # folder makes new.
+    caplog.set_level(logging.WARNING)
+
+    for turn in ("first", "second"):
+        outcomes = private_project.copy_project_skills(skills, tmp_path / turn)
+        harness._report_project_skills(outcomes)
+
+    shown = private_project.shown_from_home(skills / "z-notes.txt")
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert [(record.event, record.reason, record.args) for record in warnings] == [
+        ("project_skill_left_out", "over_total", (shown, shown))
+    ]
+    message = warnings[0].getMessage()
+    assert "comes past the totals a turn copies" in message
+    assert "32,000,000 bytes and 2,000 files and folders of all the project's skills" in message
+    assert "larger than" not in message
+    assert [outcome.left_out for outcome in outcomes] == [
+        None,
+        SkippedSkillEntry(skills / "z-notes.txt", SkillCopySkip.OVER_TOTAL),
+    ]
 
 
 @posix_only

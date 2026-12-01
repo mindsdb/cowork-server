@@ -517,6 +517,13 @@ _SKILL_LEFT_OUT = {
         f"Left %s out of the project's skills: %s is larger than the {SKILL_COPY_FILE_MAX_BYTES:,} bytes "
         "a turn copies of one file"
     ),
+    # Logged once per run (_warn_project_skill_past_the_totals).
+    SkillCopySkip.OVER_TOTAL: (
+        "Left %s out of the project's skills: %s comes past the totals a turn copies, in name order: "
+        f"{SKILL_COPY_SKILL_MAX_BYTES:,} bytes and {SKILL_COPY_SKILL_MAX_ENTRIES:,} files and folders of one "
+        f"skill, and {SKILL_COPY_TURN_MAX_BYTES:,} bytes and {SKILL_COPY_TURN_MAX_ENTRIES:,} files and folders "
+        "of all the project's skills"
+    ),
 }
 
 #: The warning for a skill a turn has without some of its files, past the
@@ -531,11 +538,30 @@ _SKILL_COPIED_IN_PART = (
 )
 
 
+#: The reasons an entry is past the copy's limits (_SKILL_COPIED_IN_PART).
+_PAST_THE_LIMITS = frozenset({SkillCopySkip.OVER_SIZE_CAP, SkillCopySkip.OVER_TOTAL})
+
+
 @cache
 def _warn_project_skill_copied_in_part(shown: str) -> None:
     """Warn once per run that the turn copied the skill named ``shown`` from ``~`` without the files past the copy's limits."""
     logger.warning(
         _SKILL_COPIED_IN_PART, shown, extra={"event": "project_skill_copied_in_part", "reason": "over_size_cap"}
+    )
+
+
+@cache
+def _warn_project_skill_past_the_totals(skill: str, entry: str) -> None:
+    """Warn once per run that the turn left out the entry at the top of skills/, ``skill``, named from ``~``, past the copy's totals; ``entry`` is the same entry.
+
+    The totals cut the same entries at each turn, so the line is logged once
+    per run, as for a skill copied in part.
+    """
+    logger.warning(
+        _SKILL_LEFT_OUT[SkillCopySkip.OVER_TOTAL],
+        skill,
+        entry,
+        extra={"event": "project_skill_left_out", "reason": SkillCopySkip.OVER_TOTAL.value},
     )
 
 
@@ -545,9 +571,11 @@ def _report_project_skills(outcomes: list[SkillCopyOutcome]) -> None:
     A skill left out whole gets a warning that says why (_SKILL_LEFT_OUT),
     a skill folder that is itself a Python virtual environment included,
     except an entry the copy leaves out by its name, such as .git, which is
-    no skill. A skill the turn has without the files past the copy's limits
-    gets one warning per run (_warn_project_skill_copied_in_part), and one
-    without some other entries, such as a link to nothing, one debug line.
+    no skill, and an entry past the copy's totals, which gets one warning
+    per run that names the totals (_warn_project_skill_past_the_totals). A
+    skill the turn has without the files past the copy's limits gets one
+    warning per run (_warn_project_skill_copied_in_part), and one without
+    some other entries, such as a link to nothing, one debug line.
     """
     for outcome in outcomes:
         if outcome.left_out is not None and outcome.left_out.reason is SkillCopySkip.EXCLUDED:
@@ -556,6 +584,8 @@ def _report_project_skills(outcomes: list[SkillCopyOutcome]) -> None:
                 shown_from_home(outcome.skill),
                 extra={"event": "project_skill_entries_left_out", "reason": SkillCopySkip.EXCLUDED.value},
             )
+        elif outcome.left_out is not None and outcome.left_out.reason is SkillCopySkip.OVER_TOTAL:
+            _warn_project_skill_past_the_totals(shown_from_home(outcome.skill), shown_from_home(outcome.left_out.path))
         elif outcome.left_out is not None:
             logger.warning(
                 _SKILL_LEFT_OUT[outcome.left_out.reason],
@@ -564,7 +594,7 @@ def _report_project_skills(outcomes: list[SkillCopyOutcome]) -> None:
                 extra={"event": "project_skill_left_out", "reason": outcome.left_out.reason.value},
             )
         elif outcome.skipped:
-            if any(skipped.reason is SkillCopySkip.OVER_SIZE_CAP for skipped in outcome.skipped):
+            if any(skipped.reason in _PAST_THE_LIMITS for skipped in outcome.skipped):
                 _warn_project_skill_copied_in_part(shown_from_home(outcome.skill))
             first = outcome.skipped[0]
             logger.debug(
