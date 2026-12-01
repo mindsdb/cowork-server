@@ -8,6 +8,9 @@ from fastapi import HTTPException, Request, status
 
 from cowork.common import trusted_hosts
 
+# What require_local answers a caller that isn't on this machine.
+LOCAL_REQUESTS_ONLY = "local requests only"
+
 
 def _is_loopback_ip(value: str | None) -> bool:
     """Whether an address literal is loopback. A host name never is.
@@ -50,7 +53,7 @@ def require_local(request: Request) -> None:
     # such as "localhost" can only have come from a header.
     client = request.client.host if request.client else None
     if not _is_loopback_ip(client):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="local requests only")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=LOCAL_REQUESTS_ONLY)
 
     # The peer address alone is forgeable wherever uvicorn trusts a proxy: the
     # image passes --forwarded-allow-ips '*', so an X-Forwarded-For from any
@@ -63,7 +66,7 @@ def require_local(request: Request) -> None:
     # allowance is for TestClient, which reports its base_url host here.
     server = request.scope.get("server") or ()
     if not (len(server) == 2 and isinstance(server[1], int) and _is_loopback_address(server[0])):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="local requests only")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=LOCAL_REQUESTS_ONLY)
 
     # A loopback TCP peer is not sufficient in a browser: DNS rebinding can
     # make an attacker-controlled hostname resolve to 127.0.0.1. Browsers set

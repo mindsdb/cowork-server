@@ -387,6 +387,18 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/projects/{project_name}/files/{path:path}", ("DELETE",)): CHANGE_A_PROJECTS_FILES,
     ("/api/v1/connectors/custom/{connector_id}", ("PATCH",)): CHANGE_A_CUSTOM_CONNECTOR,
     ("/api/v1/connectors/custom/{connector_id}", ("DELETE",)): CHANGE_A_CUSTOM_CONNECTOR,
+    # A project's repositories and local folders hold the folders and commands
+    # a Code project's resources hold, so they ask the proof as
+    # /coding/projects does.
+    ("/api/v1/projects/{project_id}/repositories", ("POST",)): (
+        "add a repository or folder on this computer to a project, with commands for Code tasks to run"
+    ),
+    ("/api/v1/projects/{project_id}/repositories/{resource_id}", ("PATCH",)): (
+        "change a project repository's folder, remote or commands"
+    ),
+    ("/api/v1/projects/{project_id}/repositories/{resource_id}", ("DELETE",)): (
+        "remove a repository or folder from a project"
+    ),
     # Anton: open a folder on this computer to a chat's turns.
     ("/api/v1/conversations/{conversation_id}/folders", ("POST",)): OPEN_A_FOLDER_TO_ANTON,
     ("/api/v1/tasks/{conversation_id}/folders", ("POST",)): OPEN_A_FOLDER_TO_ANTON,
@@ -596,6 +608,9 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/projects/{project_name}/files/import/sharepoint", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/projects/{project_name}/skill_drafts/{slug}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/projects/preview-mount-file", ("POST",)): CHANGES_NOTHING,
+    # Notices: reading the inbox off. Nothing the agent does waits on one.
+    ("/api/v1/notices/read-all", ("POST",)): "marks the person's notices read; no gate reads a notice's state",
+    ("/api/v1/notices/{notice_id}/read", ("POST",)): "marks one of the person's notices read; no gate reads it",
     # Schedules: these two only stop work. The rest ask for the proof.
     ("/api/v1/schedules/{schedule_id}", ("DELETE",)): STOPS_OR_NARROWS,
     ("/api/v1/schedules/{schedule_id}/pause", ("POST",)): STOPS_OR_NARROWS,

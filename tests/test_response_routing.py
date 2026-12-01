@@ -1062,7 +1062,8 @@ async def test_router_binding_mints_per_turn_key_in_hosted_org_mode(monkeypatch)
     real_client = openai.AsyncOpenAI
     monkeypatch.setattr(
         openai, "AsyncOpenAI",
-        lambda **kwargs: real_client(http_client=http_client, max_retries=0, **kwargs),
+        # anton hands the SDK its own http_client; the mock transport replaces it.
+        lambda **kwargs: real_client(**{**kwargs, "http_client": http_client, "max_retries": 0}),
     )
 
     async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None):
@@ -1829,8 +1830,9 @@ def _router_on_an_endpoint_answering(monkeypatch, status: int, error: dict):
         transport = httpx.MockTransport(
             lambda request: httpx.Response(status, json={"error": error})
         )
+        # anton hands the SDK its own http_client; the mock transport replaces it.
         return real_client(
-            http_client=httpx.AsyncClient(transport=transport), max_retries=0, **kwargs
+            **{**kwargs, "http_client": httpx.AsyncClient(transport=transport), "max_retries": 0}
         )
 
     monkeypatch.setattr(openai, "AsyncOpenAI", _client)
@@ -3429,7 +3431,7 @@ def test_a_message_carries_the_open_doc_and_the_output_choice_ahead_of_the_words
                      "selection": {"blockIds": ["b_1"], "quote": "GA slips"}},
         output="doc",
     )
-    texts = [b["text"] for b in ResponsesHandler._build_harness_input(SimpleNamespace(), request, session=None)]
+    texts = [b["text"] for b in ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), request, session=None)]
     assert texts[0].startswith("<doc-view-context>") and '"quote": "GA slips"' in texts[0]
     assert texts[1] == DOC_OUTPUT_NOTE
     assert texts[2] == "Make the risks section shorter"
@@ -3453,18 +3455,18 @@ def test_a_remote_turn_is_answered_without_the_open_doc_or_the_output_choice(mon
 
     monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
     remote = ResponsesRequest(input="Make the risks section shorter", stream=True, **request_extra)
-    texts = [b["text"] for b in ResponsesHandler._build_harness_input(SimpleNamespace(), remote, session=None)]
+    texts = [b["text"] for b in ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), remote, session=None)]
     assert texts == ["Make the risks section shorter"]
     assert responses._turn_has_doc(remote) is False
 
     # With the request's remote_docs decision, the pod gets the doc tools and the blocks.
-    kept = ResponsesHandler._build_harness_input(SimpleNamespace(), remote, session=None, remote_docs=True)
+    kept = ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), remote, session=None, remote_docs=True)
     assert len(kept) == 2 and kept[-1]["text"] == "Make the risks section shorter"
     assert responses._turn_has_doc(remote, remote_docs=True) is True
 
     # A non-streaming turn runs in this process whatever the backend, doc tools and all.
     here = ResponsesRequest(input="Make the risks section shorter", stream=False, **request_extra)
-    assert len(ResponsesHandler._build_harness_input(SimpleNamespace(), here, session=None)) == 2
+    assert len(ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), here, session=None)) == 2
     assert responses._turn_has_doc(here) is True
 
 

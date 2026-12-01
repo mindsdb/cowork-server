@@ -50,6 +50,9 @@ EVENT_FIELDS = frozenset(
         "trace_id",
         "method",
         "route",
+        # The host an outbound fetch went to, never its full URL, which can
+        # carry credentials (cowork.services.providers.fetch_minds_models).
+        "host",
         "duration_ms",
         "user_id",
         "organization_id",

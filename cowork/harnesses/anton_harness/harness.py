@@ -35,7 +35,7 @@ from cowork.db.units import run_db, run_efs, run_on_unit_threads, run_to_complet
 from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, prompt_text, register
 from cowork.harnesses.anton_harness.agent_files import AgentFiles, read_conversation_attachments
 from cowork.harnesses.anton_harness.preview_checker import build_preview_checker, preview_checker_kwargs
-from cowork.harnesses.memory.policy import memory_policy
+from cowork.harnesses.memory.policy import memory_policy, memory_reads_off
 from cowork.harnesses.memory.turn_layout import (
     TurnMemoryLayout,
     empty_turn_memory,
@@ -677,6 +677,18 @@ def _turn_memory_read(*, session: "ChatSession", learns: bool) -> TurnMemoryRead
     if read is None:
         return None
     return TurnMemoryRead(read=read.learned and learns, entries=read.entries)
+
+
+def _left_out_connections_guidance(disabled_connections: list[dict]) -> str:
+    """Tell a scheduled run which connections its task leaves out, so a run
+    that needed one says which instead of failing vaguely."""
+    names = ", ".join(f"{d['name']} ({d['engine']})" for d in disabled_connections)
+    return (
+        "\n\n## Connections this task leaves out\n"
+        f"This scheduled task is set not to use: {names}. If the task needs one of them, "
+        "don't work around it: say which connection it needs, and that it can be turned back "
+        "on in the task's settings.\n"
+    )
 
 
 def _picked_files_guidance(picked_by_connection: dict[str, list[dict]]) -> str:
@@ -1401,6 +1413,7 @@ class AntonHarness:
                 interactive=interactive,
                 ui_locale=ui_locale,
                 docs=docs,
+                **({"scheduled": True} if schedule_id is not None else {}),
             )
             session, turn_scratch_dir, seed_info = built.session, built.turn_scratch_dir, built.seed_info
             if model_wait is not None:
@@ -1745,6 +1758,7 @@ class AntonHarness:
         interactive: bool = True,
         ui_locale: str | None = None,
         docs: bool = False,
+        scheduled: bool = False,
     ) -> BuiltChatSession:
         """Build the same core runtime the Anton CLI uses, scoped to one project
         (_build_turn_session). The live-app stops its prompt tells ride on the
@@ -1768,6 +1782,7 @@ class AntonHarness:
                 ui_locale=ui_locale,
                 live_app_notices=notices,
                 docs=docs,
+                scheduled=scheduled,
             )
         except BaseException:
             if notices:
@@ -1798,6 +1813,7 @@ class AntonHarness:
         live_app_notices: list[UUID],
         ui_locale: str | None = None,
         docs: bool,
+        scheduled: bool = False,
     ) -> BuiltChatSession:
         """_build_chat_session's work. ``live_app_notices`` gets the launch
         records whose stop the turn's prompt tells, which the turn claimed
@@ -1822,6 +1838,7 @@ class AntonHarness:
             build_cowork_create_skill_draft_tool,
             scope_usage_notes,
         )
+        from .schedule_connector_reporting import build_blocked_connector_tool
         from .schedule_tools import build_schedule_tools
         CONNECT_DATASOURCE_TOOL = build_cowork_connect_datasource_tool()
         PUBLISH_TOOL = build_cowork_publish_tool()
@@ -1911,6 +1928,8 @@ class AntonHarness:
             if interactive and elicitor is not None and channel_context is None
             else []
         )
+        if scheduled and not interactive and disabled_connections:
+            schedule_tools.append(build_blocked_connector_tool(disabled_connections))
 
         _apply_user_credentials(anton_settings, user)
 
@@ -2190,6 +2209,10 @@ class AntonHarness:
                 integration_guidance += describe_project_pages(
                     service.picked_files_by_project(data_vault, conversation.project.name, engine="notion")
                 )
+            if not interactive and disabled_connections:
+                # A scheduled task left these out, so they're hidden from the
+                # turn; without a word the agent would just say it can't.
+                integration_guidance += _left_out_connections_guidance(disabled_connections)
 
             cells = extract_scratchpad_cells(history.events)
             os.environ["ANTON_SCRATCHPAD_PERSIST_SESSION"] = "true"
@@ -2212,12 +2235,17 @@ class AntonHarness:
             # The memory of the person who asked: their own tiers, or the
             # deployment's shared ones, read through the same resolvers as the
             # /memory API. A turn with no person on a trusted-identity
-            # deployment, and every turn there while memory is off, gets two
-            # empty tiers in its scratch folder, memory off and no background
-            # passes, so it reads and writes nobody's memory. The layout is
-            # picked before any real tier's folder is made or read.
+            # deployment, every turn there while memory is off, and a turn
+            # whose own settings (desktop, hosted org mode) say memory is
+            # off, gets two empty tiers in its scratch folder, memory off and
+            # no background passes, so it reads and writes nobody's memory.
+            # The layout is picked before any real tier's folder is made or
+            # read.
             memory_state = memory_policy(memory_enabled=anton_settings.memory_enabled)
-            memory_off = memory_state.off
+            memory_off = memory_state.off or memory_reads_off(
+                memory_enabled=anton_settings.memory_enabled,
+                memory_mode=anton_settings.memory_mode,
+            )
             memory_layout: TurnMemoryLayout | None = None
             if not memory_off:
                 memory_layout = person_turn_memory(
@@ -2366,7 +2394,7 @@ class AntonHarness:
             deployment_kwargs = {} if deployment is None else {
                 "deployment_identity": deployment,
                 "learned_memory_scope": learned_memory_scope(
-                    off=memory_state.off,
+                    off=memory_off,
                     learns=memory_layout.learns,
                     shared=memory_state.shared,
                 ),
@@ -2426,6 +2454,11 @@ class AntonHarness:
                 # brief when the agent acts first); without it the tool hands
                 # the content to the agent. Dropped by an anton without the field.
                 **supported_kwargs(ChatSessionConfig, tool_messages=tool_messages),
+                # Chart blocks, inline artifacts and widgets (ENG-4684), which
+                # this chat draws: on unless the agent setting turned them off
+                # (ENG-4904). Dropped by an anton without the field, which
+                # still decides from `surface`.
+                **supported_kwargs(ChatSessionConfig, inline_visuals=user.inline_visuals is not False),
                 # The app's language (ENG-4149): one line in anton's prompt.
                 # Dropped by an anton without the field, which then answers
                 # in the user's language as it always has.
