@@ -178,6 +178,26 @@ def anton_env_files_put_back():
 
 
 @pytest.fixture(autouse=True)
+def account_directory_unknown():
+    """Give every test an account directory that can't be read, so the host's own groups decide nothing.
+
+    Only uid 0 then counts as an administrator, and every group-writable
+    entry counts as exposed (cowork.common.account_directory). A test of the
+    rule sets the directory it needs, and tests/test_account_directory.py
+    reads this host's own. It patches by hand, not with ``monkeypatch``, for
+    the reason pinned_responses_released gives.
+    """
+    from cowork.common import account_directory
+
+    real = account_directory.process_account_directory
+    account_directory.process_account_directory = lambda: None
+    try:
+        yield
+    finally:
+        account_directory.process_account_directory = real
+
+
+@pytest.fixture(autouse=True)
 def anton_private_home_put_back():
     """Put anton's private-home state back after each test.
 

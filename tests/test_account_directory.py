@@ -1,0 +1,231 @@
+"""Who counts as another account, and whether another account can write an entry (cowork.common.account_directory).
+
+The account directory names each group's members, listed or by primary
+group, and the administrators: every uid 0 account and the members of the
+platform's administrator groups. Where it can't name them all, as for a
+Linux host whose name services read sssd, a macOS group whose members the
+system computes, or a tool that fails, the group's members are unknown, and
+where the whole directory can't be read only uid 0 counts as an
+administrator. cowork's readAccountDirectory and otherMembers pin the same
+cases.
+"""
+from __future__ import annotations
+
+import os
+import stat
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from cowork.common import account_directory
+from cowork.common.account_directory import (
+    AccountDirectory,
+    Exposure,
+    GroupMembers,
+    exposure_of,
+    names_accounts_the_system_may_not_list,
+    read_account_directory,
+)
+from tests._private_folders import with_gid, with_uid
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX owners and modes")
+
+#: dscl's answers on a Mac with one other person's account, ``guest-user``,
+#: an administrator, ``admin-user``, and the user, ``me``.
+_DSCL = {
+    ("/Search", "-read", "/", "CSPSearchPath"): "CSPSearchPath: /Local/Default\n",
+    (".", "-list", "/Groups", "PrimaryGroupID"): (
+        "admin  80\neveryone  12\nstaff  20\nwheel  0\nproject  701\nteam  702\nsolo  703\n"
+    ),
+    (".", "-list", "/Groups", "GroupMembership"): (
+        "admin  root admin-user me\nwheel  root\nproject  me admin-user\nteam  me\nsolo\n"
+    ),
+    (".", "-list", "/Groups", "NestedGroups"): "team  ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C\n",
+    (".", "-list", "/Users", "UniqueID"): "root  0\nadmin-user  501\nguest-user  502\nme  503\n",
+    (".", "-list", "/Users", "PrimaryGroupID"): "root  0\nadmin-user  20\nguest-user  20\nme  20\n",
+}
+
+
+def _dscl(answers: dict[tuple[str, ...], str | None]):
+    def run_tool(tool: str, args: Sequence[str]) -> str | None:
+        assert tool == "/usr/bin/dscl"
+        return answers[tuple(args)]
+
+    return run_tool
+
+
+def _macos(*, search: str | None = None, memberships_unread: bool = False) -> AccountDirectory | None:
+    answers: dict[tuple[str, ...], str | None] = dict(_DSCL)
+    if search is not None:
+        answers[("/Search", "-read", "/", "CSPSearchPath")] = search
+    if memberships_unread:
+        answers[(".", "-list", "/Groups", "GroupMembership")] = None
+    return read_account_directory(platform="darwin", user="me", run_tool=_dscl(answers))
+
+
+def test_a_macs_directory_names_each_groups_members_listed_and_by_primary_group():
+    directory = _macos()
+
+    assert directory is not None
+    assert directory.administrators == {"root", "admin-user", "me"}
+    assert directory.administrator_uids == {0, 501, 503}
+    # staff lists nobody, but it is the primary group of guest-user.
+    assert directory.other_members(20) is GroupMembers.SOME
+    # The user and an administrator are no other members.
+    assert directory.other_members(701) is GroupMembers.NONE
+    assert directory.other_members(703) is GroupMembers.NONE
+    assert directory.other_members(0) is GroupMembers.NONE
+
+
+def test_a_macs_computed_or_nested_group_has_members_nobody_can_name():
+    directory = _macos()
+
+    assert directory is not None
+    # everyone lists nobody in dscl, though every account is in it.
+    assert directory.other_members(12) is GroupMembers.UNKNOWN
+    # team nests another group, whose members its own list doesn't show.
+    assert directory.other_members(702) is GroupMembers.UNKNOWN
+    # A gid the directory doesn't list.
+    assert directory.other_members(4242) is GroupMembers.UNKNOWN
+
+
+def test_a_mac_that_searches_another_directory_has_no_directory_to_read():
+    assert _macos(search="CSPSearchPath:\n /Local/Default\n /Active Directory/EXAMPLE/All Domains\n") is None
+    assert _macos(search="CSPSearchPath: /Local/Default /BSD/local\n") is not None
+
+
+def test_a_directory_a_tool_cant_read_is_unknown():
+    assert _macos(memberships_unread=True) is None
+
+
+@pytest.mark.parametrize(
+    ("conf", "unlisted"),
+    [
+        ("passwd: files systemd\ngroup: files systemd\nhosts: files dns\n", False),
+        ("passwd: files [NOTFOUND=return] db\ngroup: compat\n", False),
+        ("passwd: files sss\ngroup: files sss\n", True),
+        ("passwd: files\ngroup: files ldap  # bound to LDAP\n", True),
+        ("# group: files sss\npasswd: files\n", False),
+        ("", False),
+        (None, True),
+    ],
+    ids=["local-files", "bracketed-action", "sssd", "ldap", "commented-out", "missing-file", "unreadable-file"],
+)
+def test_a_linux_host_whose_name_services_may_not_list_every_account_has_no_directory(conf, unlisted):
+    assert names_accounts_the_system_may_not_list(conf) is unlisted
+
+
+def test_a_linux_host_that_reads_sssd_has_no_directory_to_read(tmp_path):
+    conf = tmp_path / "nsswitch.conf"
+    conf.write_text("passwd: files sss\ngroup: files sss\nshadow: files sss\n", encoding="utf-8")
+
+    assert read_account_directory(platform="linux", user="me", nsswitch=conf) is None
+
+
+@posix_only
+def test_a_linux_name_switch_that_cant_be_read_leaves_the_directory_unknown(tmp_path):
+    # A folder at the name can't be read as a file, whoever runs the test.
+    conf = tmp_path / "nsswitch.conf"
+    conf.mkdir()
+
+    assert read_account_directory(platform="linux", user="me", nsswitch=conf) is None
+
+
+@posix_only
+def test_this_hosts_directory_reads_or_is_unknown():
+    # The real reader, on this host: macOS reads dscl, Linux the name services.
+    directory = read_account_directory()
+
+    if directory is not None:
+        assert 0 in directory.administrator_uids
+        assert "root" in directory.administrators
+
+
+_STAFF_WITH_A_GUEST = AccountDirectory(
+    user="me",
+    members={20: frozenset({"me", "guest-user"}), 701: frozenset({"me", "admin-user"}), 12: None},
+    administrators=frozenset({"root", "admin-user"}),
+    administrator_uids=frozenset({0, 501}),
+)
+
+
+@pytest.fixture
+def staff_with_a_guest(monkeypatch):
+    monkeypatch.setattr(account_directory, "process_account_directory", lambda: _STAFF_WITH_A_GUEST)
+
+
+def _entry(tmp_path: Path, mode: int, *, uid: int | None = None, gid: int = 20) -> os.stat_result:
+    path = tmp_path / "entry"
+    path.write_text("x", encoding="utf-8")
+    path.chmod(mode)
+    seen = with_gid(os.lstat(path), gid)
+    return with_uid(seen, os.geteuid() if uid is None else uid)
+
+
+@posix_only
+@pytest.mark.usefixtures("staff_with_a_guest")
+@pytest.mark.parametrize(
+    ("mode", "uid", "gid", "exposure"),
+    [
+        (0o644, None, 20, None),
+        (0o664, None, 701, None),
+        (0o664, None, 20, Exposure.GROUP_WRITE),
+        (0o664, None, 12, Exposure.GROUP_UNKNOWN),
+        (0o664, None, 4242, Exposure.GROUP_UNKNOWN),
+        (0o646, None, 701, Exposure.OTHER_WRITE),
+        (0o644, 0, 20, None),
+        (0o644, 501, 20, None),
+        (0o600, 502, 701, Exposure.ANOTHER_OWNER),
+    ],
+    ids=[
+        "the-users-own",
+        "group-of-the-user-and-an-administrator",
+        "group-with-another-member",
+        "computed-group",
+        "group-nobody-lists",
+        "other-write",
+        "roots",
+        "an-administrators",
+        "another-accounts",
+    ],
+)
+def test_an_entry_is_exposed_only_when_another_account_can_write_it(tmp_path, mode, uid, gid, exposure):
+    assert exposure_of(_entry(tmp_path, mode, uid=uid, gid=gid)) is exposure
+
+
+@posix_only
+def test_a_directory_that_cant_be_read_counts_only_root_as_an_administrator(tmp_path, monkeypatch):
+    monkeypatch.setattr(account_directory, "process_account_directory", lambda: None)
+
+    assert exposure_of(_entry(tmp_path, 0o644, uid=0)) is None
+    assert exposure_of(_entry(tmp_path, 0o644, uid=501)) is Exposure.ANOTHER_OWNER
+    assert exposure_of(_entry(tmp_path, 0o664, gid=701)) is Exposure.GROUP_UNKNOWN
+
+
+@posix_only
+def test_a_links_own_mode_means_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(account_directory, "process_account_directory", lambda: None)
+    (tmp_path / "link").symlink_to(tmp_path / "anywhere")
+    seen = os.lstat(tmp_path / "link")
+    assert stat.S_ISLNK(seen.st_mode)
+
+    assert exposure_of(with_gid(seen, 4242)) is None
+    assert exposure_of(with_uid(seen, 502)) is Exposure.ANOTHER_OWNER
+
+
+@posix_only
+def test_the_directory_is_read_only_when_an_entry_needs_it(tmp_path, monkeypatch):
+    read: list[None] = []
+
+    def reading():
+        read.append(None)
+        return _STAFF_WITH_A_GUEST
+
+    monkeypatch.setattr(account_directory, "process_account_directory", reading)
+
+    assert exposure_of(_entry(tmp_path, 0o644)) is None
+    assert exposure_of(_entry(tmp_path, 0o646, uid=0)) is Exposure.OTHER_WRITE
+    assert read == []
+    exposure_of(_entry(tmp_path, 0o664))
+    assert read == [None]
