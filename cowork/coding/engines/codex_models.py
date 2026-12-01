@@ -60,7 +60,10 @@ def model_catalog(
     try:
         payload = _fetch_models(endpoint, token, client_version)
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("Codex model catalog unavailable; using fallback metadata for %s: %s", model, exc)
+        logger.warning(
+            "Codex model catalog unavailable; using fallback metadata for %s: %s", model, exc,
+            extra={"event": "codex_catalog_unavailable", "model": model, "error_type": type(exc).__name__},
+        )
         yield None
         return
 
