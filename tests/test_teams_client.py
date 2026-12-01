@@ -319,6 +319,43 @@ async def test_every_reply_is_extended_markdown_so_tables_and_headings_show(sdk,
     await client.aclose()
 
 
+async def test_a_markup_heavy_answer_is_split_by_its_size_once_tags_are_escaped(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    # Fits the route's input limit, but each "<" becomes "&lt;", so the formatted text is about 56,000.
+    text = "<b>x</b>" * 4_000
+
+    sent_id = await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text, mention=("29:ana", "Ana"),
+                                 stream_id="s-1")
+
+    bodies = [json.loads(req.content) for req in teams.requests]
+    assert len(bodies) == 2
+    assert bodies[0]["channelData"]["streamType"] == "final"
+    assert all(body["replyToId"] == "42" for body in bodies)
+    assert {req.url.path for req in teams.requests} == {"/amer/v3/conversations/19:channel;messageid=42/activities"}
+    assert "channelData" not in bodies[1] or not bodies[1]["channelData"].get("streamId")
+    assert bodies[0]["text"].startswith("<at>Ana</at> &lt;b>x&lt;/b>")
+    assert "".join([bodies[0]["text"].removeprefix("<at>Ana</at> "), bodies[1]["text"]]) == sdk.without_images(text)
+    # Teams refuses a message over about 100 KB counted in UTF-16.
+    assert all(len(req.content.decode().encode("utf-16-le")) < 100_000 for req in teams.requests)
+    assert {body["textFormat"] for body in bodies} == {"extendedmarkdown"}
+    assert sent_id == "s-1"
+    await client.aclose()
+
+
+async def test_a_later_part_that_fails_says_the_first_went_out(sdk):
+    answers = iter([httpx.Response(201, json={"id": "reply-1"}), httpx.Response(400)])
+    client = _client(sdk, StandInLogin())
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(answers)))
+
+    with pytest.raises(sdk.TeamsPartlySent) as failed:
+        await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", "<i>" * 20_000)
+
+    assert failed.value.posted == 1
+    assert isinstance(failed.value.__cause__, httpx.HTTPStatusError)
+    await client.aclose()
+
+
 async def test_get_member_returns_the_verified_sign_in_name(sdk):
     teams = StandInTeams()
     client = _client(sdk, StandInLogin(), teams)
