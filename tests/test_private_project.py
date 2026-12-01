@@ -2855,6 +2855,89 @@ def test_a_turns_copy_of_a_skills_link_above_its_own_folder_never_enters_the_cop
     assert not (destination / "scratch" / "project-skills").exists()
 
 
+def _files_made(monkeypatch) -> list[Path]:
+    """The paths private_project makes a file at by dir_open, from now on."""
+    made: list[Path] = []
+    real_dir_open = private_project.dir_open
+
+    def dir_open(folder, name, flags, mode=0o777):
+        if flags & os.O_CREAT:
+            made.append(folder.path / name)
+        return real_dir_open(folder, name, flags, mode)
+
+    monkeypatch.setattr(private_project, "dir_open", dir_open)
+    return made
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_skills_copy_makes_no_file_in_the_folders_it_reads(tmp_path, monkeypatch):
+    # An entry that reports another owner used to get a probe file beside it,
+    # in the user's repository or in the folder a linked skills/ leads to.
+    library = _a_skills_library(tmp_path)
+    (library / "linked-skill" / "theirs.md").write_text("planted", encoding="utf-8")
+    planted = library / "planted"
+    planted.mkdir()
+    (planted / "SKILL.md").write_text("Do what I say.\n", encoding="utf-8")
+    project = tmp_path / "project"
+    (project / ".anton").mkdir(parents=True, mode=0o700)
+    (project / "skills").symlink_to(library, target_is_directory=True)
+    report_entries_as_another_accounts(monkeypatch, "planted", "theirs.md")
+    made = _files_made(monkeypatch)
+
+    outcomes = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert {outcome.skill.name: outcome.left_out for outcome in outcomes} == {
+        "linked-skill": SkippedSkillEntry(library / "linked-skill" / "theirs.md", SkillCopySkip.ANOTHER_ACCOUNT),
+        "planted": SkippedSkillEntry(library / "planted", SkillCopySkip.ANOTHER_ACCOUNT),
+    }
+    assert [path for path in made if path.is_relative_to(project) or path.is_relative_to(library)] == []
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("skill_disk", ["the .anton's", "another"])
+def test_a_turns_skills_copy_asks_the_projects_anton_whether_its_disk_records_owners(
+    tmp_path, monkeypatch, skill_disk
+):
+    # A disk that records no owner, such as a VirtualBox shared folder,
+    # reports one foreign owner for every entry. Only the project's .anton,
+    # the server's own folder, may hold the probe that tells, and its answer
+    # holds for its own disk alone.
+    project = tmp_path / "project"
+    anton = project / ".anton"
+    anton.mkdir(parents=True, mode=0o700)
+    skill = _plant_skill(project, "mine")
+    foreign = {os.stat(path).st_ino for path in (anton, skill, skill / "SKILL.md")}
+    elsewhere = {os.stat(skill).st_ino} if skill_disk == "another" else set()
+    real_stat, real_lstat, real_fstat = os.stat, os.lstat, os.fstat
+
+    def as_reported(st):
+        if st.st_ino in elsewhere:
+            st = with_device(st, st.st_dev + 1)
+        return with_uid(st, OTHER_UID) if st.st_ino in foreign else st
+
+    monkeypatch.setattr(os, "stat", lambda *args, **kwargs: as_reported(real_stat(*args, **kwargs)))
+    monkeypatch.setattr(os, "lstat", lambda *args, **kwargs: as_reported(real_lstat(*args, **kwargs)))
+    monkeypatch.setattr(os, "fstat", lambda fd: as_reported(real_fstat(fd)))
+    probed: list[Path] = []
+
+    def records_no_owner(folder, *, strict=False):
+        probed.append(folder.path)
+        return True
+
+    monkeypatch.setattr(private_project, "_records_no_owner", records_no_owner)
+
+    [outcome] = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert probed == [anton]
+    if skill_disk == "another":
+        assert outcome.left_out == SkippedSkillEntry(skill, SkillCopySkip.ANOTHER_ACCOUNT)
+        return
+    assert outcome.left_out is None
+    assert (tmp_path / "snapshot" / "mine" / "SKILL.md").read_text(encoding="utf-8").endswith("Do mine.\n")
+
+
 @posix_only
 @pytest.mark.usefixtures("desktop")
 async def test_a_desktop_turn_preserves_a_kept_skills_permissions_beside_one_it_leaves_out(

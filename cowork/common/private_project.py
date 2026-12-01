@@ -1121,11 +1121,54 @@ class SkillCopyOutcome(NamedTuple):
     skipped: tuple[SkippedSkillEntry, ...]
 
 
-class _SkillCopy:
-    """One skill's copy: its total and the turn's, the entries it left out alone, and the one among them that leaves out the whole skill."""
+class _OwnersOnTheProjectsDisk:
+    """Whether the disk that holds a project records each entry's owner, asked of the project's .anton alone.
 
-    def __init__(self, *, turn: _CopyBudget) -> None:
+    A filesystem that records no owner, such as a VirtualBox shared folder or
+    a share mounted without the user's uid, reports one foreign owner for
+    every entry, and only a file made there tells that apart from an entry
+    another account owns (_records_no_owner, and on Windows the share probe
+    of _windows_file_is_the_users). A turn's copy of the project's skills
+    makes no file in the folders it reads, which are the user's own, so it
+    asks, once and only when an entry reports a foreign owner, the turn's own
+    check of the project's .anton (_private_child), whose probe, if any,
+    lands in .anton. An entry on that disk then counts by the answer. An
+    entry on any other disk, such as a skills/ that links elsewhere, counts
+    by the owner it reports.
+    """
+
+    def __init__(self, project: Path) -> None:
+        self._project = project
+        # The .anton's disk, and whether it records owners; None until asked.
+        self._answer: tuple[int | None, bool] | None = None
+
+    def recorded(self, device: int) -> bool:
+        """Whether an entry on the disk ``device`` reports its real owner."""
+        if self._answer is None:
+            self._answer = self._ask_the_projects_anton()
+        anton_device, recorded = self._answer
+        return recorded or device != anton_device
+
+    def _ask_the_projects_anton(self) -> tuple[int | None, bool]:
+        """The disk of the project's .anton and whether it records owners; owners count as recorded without one."""
+        try:
+            with (
+                pinned_project(self._project) as project,
+                _private_child(project, ".anton", relative=".anton", create=False) as anton,
+            ):
+                folder = anton.folder
+                seen = os.fstat(folder.fd) if folder.fd is not None else os.stat(folder.path)
+                return seen.st_dev, anton.owners_kept
+        except (FileNotFoundError, PrivateFolderRefused):
+            return None, True
+
+
+class _SkillCopy:
+    """One skill's copy: its total and the turn's, the owners on the project's disk, the entries it left out alone, and the one among them that leaves out the whole skill."""
+
+    def __init__(self, *, turn: _CopyBudget, owners: _OwnersOnTheProjectsDisk) -> None:
         self.turn = turn
+        self.owners = owners
         self.budget = _CopyBudget(bytes_left=SKILL_COPY_SKILL_MAX_BYTES, entries_left=SKILL_COPY_SKILL_MAX_ENTRIES)
         self.skipped: list[SkippedSkillEntry] = []
         self.left_out: SkippedSkillEntry | None = None
@@ -1178,9 +1221,14 @@ def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcom
     a skills library the user keeps elsewhere: the copy reads that folder
     (_enter_skills_root), and changes no mode there either. Anything else at
     ``source`` leaves out every skill, with one outcome that says why.
+
+    The copy makes no file where it reads, not even a probe of who owns what:
+    where an entry reports a foreign owner, it asks the project's .anton
+    whether the disk records owners (_OwnersOnTheProjectsDisk).
     """
     outcomes: list[SkillCopyOutcome] = []
     turn = _CopyBudget(bytes_left=SKILL_COPY_TURN_MAX_BYTES, entries_left=SKILL_COPY_TURN_MAX_ENTRIES)
+    owners = _OwnersOnTheProjectsDisk(source.parent)
     with ExitStack() as held:
         scratch = held.enter_context(pinned_dir(destination.parent))
         # A turn only publishes a fresh snapshot. Refuse a stale destination
@@ -1192,7 +1240,7 @@ def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcom
             raise PrivateFolderRefused("Cowork could not make its turn skills private.", reason="permissions_not_changed")
         copy_folder = os.fstat(private.folder.fd) if private.folder.fd is not None else os.stat(destination)
         try:
-            root = _enter_skills_root(held, source)
+            root = _enter_skills_root(held, source, owners=owners)
             if isinstance(root, _SkillsRoot):
                 with dir_scandir(root.folder) as entries:
                     names = sorted(entry.name for entry in entries)
@@ -1213,7 +1261,7 @@ def copy_project_skills(source: Path, destination: Path) -> list[SkillCopyOutcom
         never_again = {*root.seen, (copy_folder.st_dev, copy_folder.st_ino)}
         for name in names:
             local = destination / name
-            copy = _SkillCopy(turn=turn)
+            copy = _SkillCopy(turn=turn, owners=owners)
             left_out = (
                 _copy_skill_entry(root.folder, name, local, copy=copy, ancestors=set(never_again), depth=0)
                 or copy.left_out
@@ -1236,7 +1284,9 @@ class _SkillsRoot(NamedTuple):
     seen: frozenset[tuple[int, int]]
 
 
-def _enter_skills_root(held: ExitStack, source: Path) -> _SkillsRoot | SkippedSkillEntry | None:
+def _enter_skills_root(
+    held: ExitStack, source: Path, *, owners: _OwnersOnTheProjectsDisk
+) -> _SkillsRoot | SkippedSkillEntry | None:
     """Open the folder at the project's ``source``, its skills/, for a turn's copy, held open in ``held``; None when it is missing.
 
     A real folder must be the user's. A link must be the user's own, by its
@@ -1261,11 +1311,11 @@ def _enter_skills_root(held: ExitStack, source: Path) -> _SkillsRoot | SkippedSk
         identity = os.fstat(folder.fd) if folder.fd is not None else os.stat(source)
         if not os.path.samestat(seen, identity):
             return SkippedSkillEntry(source, SkillCopySkip.CHANGED)
-        owner = _skill_entry_owner(folder, source, seen=identity)
+        owner = _skill_entry_owner(source, seen=identity, owners=owners)
         if owner is not None:
             return SkippedSkillEntry(source, owner)
         return _SkillsRoot(folder, frozenset({(identity.st_dev, identity.st_ino)}))
-    owner = _skill_entry_owner(project, source, seen=seen)
+    owner = _skill_entry_owner(source, seen=seen, owners=owners)
     if owner is not None:
         return SkippedSkillEntry(source, owner)
     try:
@@ -1293,7 +1343,7 @@ def _enter_skills_root(held: ExitStack, source: Path) -> _SkillsRoot | SkippedSk
         # The link, or a folder on the way to its target, went or changed
         # since the stat through it.
         return SkippedSkillEntry(source, SkillCopySkip.CHANGED)
-    if _skill_entry_owner(folder, target, seen=identity) is not None:
+    if _skill_entry_owner(target, seen=identity, owners=owners) is not None:
         return SkippedSkillEntry(source, SkillCopySkip.LINK_TARGET_NOT_THE_USERS)
     return _SkillsRoot(folder, frozenset({(identity.st_dev, identity.st_ino), (seen.st_dev, seen.st_ino)}))
 
@@ -1310,28 +1360,31 @@ def _open_skills_folder(held: ExitStack, parent: PinnedDir, path: Path) -> Pinne
     account may not open the folder.
     """
     if os.name == "nt":
-        import pywintypes
-        import winerror
-
-        try:
-            hold = held.enter_context(_windows_directory(path, link_refusal=_folder_is_a_link(path)))
-        except PrivateFolderRefused:
-            return None
-        except NotADirectoryError:
-            return None
-        except pywintypes.error as exc:
-            if exc.winerror in (winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PATH_NOT_FOUND):
-                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path)) from exc
-            if exc.winerror == winerror.ERROR_ACCESS_DENIED:
-                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path)) from exc
-            raise
-        return _HeldWindowsFolder(None, path, held=hold.handle)
+        return _hold_windows_skills_folder(held, path)
     try:
         return held.enter_context(closing(open_pinned_child(parent, path.name)))
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             return None
         raise
+
+
+def _hold_windows_skills_folder(held: ExitStack, path: Path) -> PinnedDir | None:
+    """_open_skills_folder's Windows half: hold the folder at ``path`` in ``held`` (_windows_directory)."""
+    import pywintypes
+    import winerror
+
+    try:
+        hold = held.enter_context(_windows_directory(path, link_refusal=_folder_is_a_link(path)))
+    except (PrivateFolderRefused, NotADirectoryError):
+        return None
+    except pywintypes.error as exc:
+        if exc.winerror in (winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PATH_NOT_FOUND):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path)) from exc
+        if exc.winerror == winerror.ERROR_ACCESS_DENIED:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path)) from exc
+        raise
+    return _HeldWindowsFolder(None, path, held=hold.handle)
 
 
 def _copy_skill_entry(
@@ -1363,7 +1416,7 @@ def _copy_skill_entry(
         seen = dir_lstat(parent, name)
         if expected is not None and not _is_link(seen) and not os.path.samestat(seen, expected):
             return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
-        owner = _skill_entry_owner(parent, path, seen=seen)
+        owner = _skill_entry_owner(path, seen=seen, owners=copy.owners)
         if owner is not None:
             if link is not None:
                 copy.skip(link, SkillCopySkip.LINK_TARGET_NOT_THE_USERS, depth=depth, name=destination.name)
@@ -1398,8 +1451,13 @@ def _copy_skill_entry(
             if not os.path.samestat(seen, dir_lstat(parent, name)):
                 return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
             target = parent.path / target_name
-            target_folder = the_users_folder(target.parent) if os.name == "nt" else pinned_dir(target.parent)
-            with target_folder as target_parent:
+            with ExitStack() as target_held:
+                if os.name == "nt":
+                    target_parent = _hold_windows_skills_folder(target_held, target.parent)
+                    if target_parent is None:
+                        return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
+                else:
+                    target_parent = target_held.enter_context(pinned_dir(target.parent))
                 resolved = dir_stat(target_parent, target.name, follow_symlinks=True)
                 if not target_seen.st_ino or not os.path.samestat(target_seen, resolved):
                     return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
@@ -1418,7 +1476,7 @@ def _copy_skill_entry(
             if seen.st_size > SKILL_COPY_FILE_MAX_BYTES or not (anton_reads_it or copy.take(seen.st_size)):
                 copy.skip(link or path, SkillCopySkip.OVER_SIZE_CAP, depth=depth, name=destination.name)
                 return None
-            return _copy_skill_file(parent, name, destination, seen=seen)
+            return _copy_skill_file(parent, name, destination, seen=seen, owners=copy.owners)
         if not stat.S_ISDIR(seen.st_mode):
             copy.skip(link or path, SkillCopySkip.NOT_A_FILE_OR_FOLDER, depth=depth, name=destination.name)
             return None
@@ -1433,10 +1491,9 @@ def _copy_skill_entry(
             copy.skip(link or path, SkillCopySkip.OTHER_DEVICE, depth=depth, name=destination.name)
             return None
         with ExitStack() as held:
-            if os.name == "nt":
-                child = held.enter_context(the_users_folder(path))
-            else:
-                child = held.enter_context(closing(open_pinned_child(parent, name)))
+            child = _open_skills_folder(held, parent, path)
+            if child is None:
+                return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
             current = os.fstat(child.fd) if child.fd is not None else path.lstat()
             if not os.path.samestat(seen, current) or current.st_uid != seen.st_uid:
                 return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
@@ -1470,24 +1527,28 @@ def _copy_skill_entry(
         return SkippedSkillEntry(path, SkillCopySkip.UNREADABLE)
 
 
-def _skill_entry_owner(parent: PinnedDir, path: Path, *, seen: os.stat_result) -> SkillCopySkip | None:
-    """None when the entry at ``path`` in ``parent``, which lstat found as ``seen``, is the user's by its own owner; else why not.
+def _skill_entry_owner(
+    path: Path, *, seen: os.stat_result, owners: _OwnersOnTheProjectsDisk
+) -> SkillCopySkip | None:
+    """None when the entry at ``path``, which a stat found as ``seen``, is the user's by its own owner; else why not.
 
-    ROOT_OWNED for an entry root owns on POSIX, and ANOTHER_ACCOUNT for any
-    other owner. Where the filesystem records no owner (_records_no_owner),
-    every entry is the user's.
+    The owners are a private folder's: on POSIX this process's account, on
+    Windows the user, Administrators or SYSTEM. ROOT_OWNED for an entry root
+    owns on POSIX, and ANOTHER_ACCOUNT for any other owner. On a disk that
+    records no owner (``owners``), every entry is the user's. No probe file
+    is made beside the entry.
     """
-    if _home_entry_is_the_users(path, seen=seen):
-        return None
     if os.name == "nt":
+        if _windows_file_is_the_users(path, link=False, probe=False) or not owners.recorded(seen.st_dev):
+            return None
         return SkillCopySkip.ANOTHER_ACCOUNT
-    if _records_no_owner(parent):
+    if seen.st_uid == os.geteuid() or not owners.recorded(seen.st_dev):
         return None
     return SkillCopySkip.ROOT_OWNED if seen.st_uid == 0 else SkillCopySkip.ANOTHER_ACCOUNT
 
 
 def _copy_skill_file(
-    parent: PinnedDir, name: str, destination: Path, *, seen: os.stat_result
+    parent: PinnedDir, name: str, destination: Path, *, seen: os.stat_result, owners: _OwnersOnTheProjectsDisk
 ) -> SkippedSkillEntry | None:
     """Read the checked file through its descriptor, preserving only owner access in the copy.
 
@@ -1510,9 +1571,10 @@ def _copy_skill_file(
             import msvcrt
 
             owner = _handle_owner_sid(msvcrt.get_osfhandle(fd))
-            _windows_owner_is_kept(
-                parent.path, held=parent.held, owner=owner, user_sid=_windows_user_sid(relative=name), relative=name
-            )
+            if not owner_sid_is_accepted(owner, user_sid=_windows_user_sid(relative=name)) and owners.recorded(
+                opened.st_dev
+            ):
+                return SkippedSkillEntry(path, SkillCopySkip.ANOTHER_ACCOUNT)
         with destination.open("xb") as out:
             for chunk in read_bounded(fd, seen.st_size):
                 out.write(chunk)
@@ -3136,14 +3198,16 @@ def _windows_owned_by_user(path: Path, *, follow: bool, relative: str) -> bool:
     return owner_sid_is_accepted(owner, user_sid=_windows_user_sid(relative=relative))
 
 
-def _windows_file_is_the_users(path: Path, *, link: bool, strict: bool = False) -> bool:
+def _windows_file_is_the_users(path: Path, *, link: bool, strict: bool = False, probe: bool = True) -> bool:
     """The Windows half of _entry_is_the_users for the file at ``path``, a link when ``link``.
 
     The file's owner, and a link's target's too, must be the user,
     Administrators or SYSTEM (owner_sid_is_accepted), each read by handle. A
     volume with no access lists records no owner, and neither does a share
     whose probe reports a foreign owner too (_share_records_no_owner), so
-    every file there counts as the user's. False when an owner can't be read.
+    every file there counts as the user's. Without ``probe`` no probe file is
+    made in the file's folder, and a foreign owner on a share answers False.
+    False when an owner can't be read.
     """
     import ntsecuritycon
     import pywintypes
@@ -3161,6 +3225,8 @@ def _windows_file_is_the_users(path: Path, *, link: bool, strict: bool = False) 
         return False
     if all(owner_sid_is_accepted(owner, user_sid=user_sid) for owner in owners):
         return True
+    if not probe:
+        return False
     try:
         held = _open_held_windows_directory(path.parent, access=ntsecuritycon.FILE_READ_ATTRIBUTES)
     except pywintypes.error as exc:
