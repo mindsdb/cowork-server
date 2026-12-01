@@ -197,6 +197,28 @@ def report_entries_as_roots(
     monkeypatch.setattr(os, "lstat", lstat_entry)
 
 
+def report_paths_as(monkeypatch, *paths: Path, uid: int, gid: int | None = None) -> None:
+    """Make the entries at ``paths`` report ``uid`` as their owner, and ``gid``
+    as their group when given, when lstat'd by their full path, as a link's
+    resolution reads each entry on its way (private_project._resolve_link)."""
+    real_stat = os.stat
+    wanted = {os.fspath(path) for path in paths}
+
+    def stat_path(path, *, dir_fd=None, follow_symlinks=True):
+        st = real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if dir_fd is None and not follow_symlinks and os.fspath(path) in wanted:
+            st = with_uid(st, uid)
+            if gid is not None:
+                st = with_gid(st, gid)
+        return st
+
+    def lstat_path(path, *, dir_fd=None):
+        return stat_path(path, dir_fd=dir_fd, follow_symlinks=False)
+
+    monkeypatch.setattr(os, "stat", stat_path)
+    monkeypatch.setattr(os, "lstat", lstat_path)
+
+
 def windows_user_sid() -> str:
     """The SID of the account the tests run as, from the process token."""
     import win32api

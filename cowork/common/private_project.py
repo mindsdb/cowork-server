@@ -73,6 +73,7 @@ from typing import BinaryIO, NamedTuple, TextIO
 from anton.core.tools.skill_format import SKILL_FILE
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_serializer
 
+from cowork.common.account_directory import Exposure, exposure_of, is_administrator
 from cowork.common.paths import (
     O_NOFOLLOW,
     O_NONBLOCK,
@@ -993,24 +994,41 @@ class UsersFile(StrEnum):
     #: The user's own file (is_the_users_file), or, in ``~/.anton``, one root
     #: made there that the user can use (_roots_file_in_the_anton_home).
     THE_USERS = "the_users"
-    #: In ``~/.anton``, a file root made there that the user can't read, as
-    #: running anton with sudo can leave one. It is left unread.
+    #: In ``~/.anton``, a file root made there that the user can't read, or
+    #: a link root made there to an entry the user can't read or reach, to
+    #: nothing, or to one that is neither a file nor a folder, as running
+    #: anton with sudo can leave one. It is left unread.
     ROOTS_UNREADABLE = "roots_unreadable"
+    #: In ``~/.anton``, a file root made there, or a file a link root made
+    #: there leads to, that root or an administrator owns and whose group or
+    #: others can write it. Another account may have written it, so it is
+    #: left unread.
+    ROOTS_WRITABLE = "roots_writable"
+    #: In ``~/.anton``, a link root made there that leads through a folder
+    #: another account can write, or to an entry another account owns. It is
+    #: left unread.
+    ROOTS_LINK_REFUSED = "roots_link_refused"
+    #: In ``~/.anton``, a link root made there whose resolution failed for a
+    #: reason another try may not meet, such as EIO or EMFILE. It is left
+    #: unread.
+    UNCHECKED = "unchecked"
     #: Anything else, such as another account's file, or a link to one.
     NOT_THE_USERS = "not_the_users"
 
 
 #: The command that gives the user back what a run of anton with sudo left in
-#: ``~/.anton``. anton's start names the same command for such an entry.
-ROOTS_ANTON_HOME_FIX = 'sudo chown -R "$USER" ~/.anton'
+#: ``~/.anton``. The trailing slash makes chown follow a ``~/.anton`` that is
+#: itself a link. anton's start and cowork's migration name the same command.
+ROOTS_ANTON_HOME_FIX = 'sudo chown -R "$USER" ~/.anton/'
 
 
 def check_the_users_file(path: Path) -> UsersFile:
     """Whether the existing file at ``path`` counts as the user's, for a reader of a folder from before the upgrade.
 
     It does when it is the user's own (is_the_users_file). In ``~/.anton`` on
-    macOS and Linux, a file root made there counts too when the user can use
-    it, and one root made that the user can't read is ROOTS_UNREADABLE
+    macOS and Linux, a file root made there, or a link root or an
+    administrator made there, counts too when the user can use what it
+    holds, and the other ROOTS_ values say why one is left unread
     (_roots_file_in_the_anton_home), as anton's own checks of ``~/.anton``
     take them. Every other file is NOT_THE_USERS.
     """
@@ -1022,45 +1040,57 @@ def check_the_users_file(path: Path) -> UsersFile:
 def _roots_file_in_the_anton_home(path: Path) -> UsersFile:
     """How the server takes the file at ``path``, which isn't the user's own, when root may have made it in ``~/.anton``.
 
-    Running anton with sudo leaves files root owns in ``~/.anton``, and root
-    can read every file already, so anton takes such an entry as the user's
-    (anton's ``_root_made``), and the server's readers of ``~/.anton`` agree
-    with it. That holds only on macOS and Linux, only in a ``~/.anton`` the
-    user owns, and only for the entry's own owner, never a link's target:
+    Running anton with sudo leaves entries root owns in ``~/.anton``, and
+    root can read every file already, so anton takes such an entry as the
+    user's (anton's ``_root_made``), and the server's readers of
+    ``~/.anton`` agree with it. That holds only on macOS and Linux, only in a
+    ``~/.anton`` the user owns:
 
     * a regular file root owns with one name, or with a second name only the
-      user can have made (_is_own_hard_link), counts as the user's when its
-      modes let the user read it (_user_may_read) and the kernel agrees
-      (``os.access``), and is ROOTS_UNREADABLE when not;
-    * a link root owns with one name counts when it leads to a regular file
-      the user owns.
+      user can have made (_is_own_hard_link), counts as the user's when it
+      has no group or other write bit and its modes let the user read it
+      (_user_may_read) and the kernel agrees (``os.access``). One with such a
+      write bit is ROOTS_WRITABLE: another account may have written it,
+      while sudo makes files 0644 or 0600. One the user can't read is
+      ROOTS_UNREADABLE.
+    * a link root or an administrator owns with one name counts by where it
+      leads (_resolve_link): when it leads, through no folder another
+      account can write, to a regular file of the user's, or to root's or
+      an administrator's with no group or other write bit that the user can
+      read. One that leads through such a folder, or to another account's
+      entry, is ROOTS_LINK_REFUSED. One that leads to root's or an
+      administrator's entry with a write bit is ROOTS_WRITABLE, and one that
+      leads to an entry the user can't read or reach, to nothing or to
+      neither a file nor a folder is ROOTS_UNREADABLE. Any other failure of
+      its resolution, such as EIO, is UNCHECKED.
 
     Anything else is NOT_THE_USERS: a file root owns with another name, which
-    any account can give root's file on macOS, a link to root's file, a file
-    in any other folder, such as a project's ``.anton`` or the Cowork home,
-    and every file for a process that runs as root. So is a file that can't
-    be read, here or by an lstat.
+    any account can give root's file on macOS, the user's own link to a file
+    that isn't the user's, a link to a folder, a file in any other folder,
+    such as a project's ``.anton`` or the Cowork home, and every file for a
+    process that runs as root. So is a file that can't be read, here or by
+    an lstat.
     """
     if os.name == "nt" or os.geteuid() == 0:
         return UsersFile.NOT_THE_USERS
     euid = os.geteuid()
+    anton_home = Path.home() / ".anton"
     try:
         with pinned_dir(path.parent) as folder:
             held = os.fstat(folder.fd)
-            if held.st_uid != euid or not os.path.samestat(held, os.stat(Path.home() / ".anton")):
+            if held.st_uid != euid or not os.path.samestat(held, os.stat(anton_home)):
                 return UsersFile.NOT_THE_USERS
             seen = dir_lstat(folder, path.name)
-            if seen.st_uid != 0:
-                return UsersFile.NOT_THE_USERS
             if stat.S_ISLNK(seen.st_mode):
-                if seen.st_nlink != 1:
+                if seen.st_uid == euid or seen.st_nlink != 1 or not is_administrator(seen.st_uid):
                     return UsersFile.NOT_THE_USERS
-                target = dir_stat(folder, path.name, follow_symlinks=True)
-                if stat.S_ISREG(target.st_mode) and target.st_uid == euid:
-                    return UsersFile.THE_USERS
+                return _roots_link_in_the_anton_home(folder, path.name, seen=seen, anton_home=anton_home)
+            if seen.st_uid != 0:
                 return UsersFile.NOT_THE_USERS
             if not stat.S_ISREG(seen.st_mode) or (seen.st_nlink != 1 and not _is_own_hard_link(seen)):
                 return UsersFile.NOT_THE_USERS
+            if seen.st_mode & _SHARED_WRITE_BITS:
+                return UsersFile.ROOTS_WRITABLE
             # The bits can say yes where the kernel says no: an access list,
             # as macOS keeps, or a group os.getgroups lists that the process
             # doesn't hold, as after the user joined it. A settings chain
@@ -1073,17 +1103,233 @@ def _roots_file_in_the_anton_home(path: Path) -> UsersFile:
         return UsersFile.NOT_THE_USERS
 
 
-def _user_may_read(st: os.stat_result) -> bool:
-    """Whether POSIX modes let the user read an entry another account owns, whose lstat is ``st``.
+def _roots_link_in_the_anton_home(
+    folder: PinnedDir, name: str, *, seen: os.stat_result, anton_home: Path
+) -> UsersFile:
+    """How the server takes the link ``name`` root or an administrator made in ``~/.anton``, the open ``folder``, by where it leads.
 
-    The group's read bit decides when the user is in the entry's group, and
-    the others' read bit when not. Access lists, such as macOS's, are not
-    read here: _roots_file_in_the_anton_home asks the kernel as well. anton's
-    ``_users_access`` reads the same bits.
+    ``seen`` is the link's lstat. The link is read through ``folder``, and
+    resolved from ``~/.anton``'s real path (_resolve_link), which must still
+    be the folder held open, and the link must still be the one ``seen``
+    found once it is read. Any failure of that, or of the resolution, is
+    UNCHECKED: another try may meet none of it.
     """
+    try:
+        target = os.readlink(name, dir_fd=folder.fd)
+        here = Path(os.path.realpath(anton_home))
+        if not os.path.samestat(os.stat(here), os.fstat(folder.fd)):
+            raise OSError(errno.EBUSY, "~/.anton changed while Cowork checked it")
+        resolved = _resolve_link(here, target)
+        current = dir_lstat(folder, name)
+        if not os.path.samestat(current, seen) or current.st_ctime_ns != seen.st_ctime_ns:
+            raise OSError(errno.EBUSY, "the link changed while Cowork checked it")
+    except OSError:
+        return UsersFile.UNCHECKED
+    if resolved.verdict is LinkVerdict.KEPT:
+        kept_a_file = resolved.seen is not None and stat.S_ISREG(resolved.seen.st_mode)
+        return UsersFile.THE_USERS if kept_a_file else UsersFile.NOT_THE_USERS
+    if resolved.verdict is LinkVerdict.REFUSED:
+        return UsersFile.ROOTS_LINK_REFUSED
+    if resolved.verdict is LinkVerdict.WRITABLE:
+        return UsersFile.ROOTS_WRITABLE
+    return UsersFile.ROOTS_UNREADABLE
+
+
+#: The most links one resolution follows, the first included, as Linux's
+#: MAXSYMLINKS allows. More reads as a loop (_resolve_link).
+_LINKS_FOLLOWED_MAX = 40
+
+#: The errors that stop a link's resolution at a folder that passed, so the
+#: link leads to nothing the user can read: nothing there, a file on the way,
+#: a folder the user may not search, or a name past the longest the system
+#: takes. Any other error, such as EIO or EMFILE, raises (_resolve_link).
+_RESOLUTION_STOPS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.ENAMETOOLONG})
+
+
+class LinkVerdict(StrEnum):
+    """What a link root or an administrator made leads to, by its resolution (_resolve_link)."""
+
+    #: Every folder on the way passed, and it leads to the user's own entry,
+    #: or to root's or an administrator's regular file or folder with no
+    #: group or other write bit that the user can read. It counts as the
+    #: user's.
+    KEPT = "kept"
+    #: It leads through a folder another account can write, or to an entry
+    #: another account owns.
+    REFUSED = "refused"
+    #: It leads to root's or an administrator's entry with a group or other
+    #: write bit.
+    WRITABLE = "writable"
+    #: It leads to root's or an administrator's entry the user can't read,
+    #: or through a folder the user may not search.
+    UNREADABLE = "unreadable"
+    #: It leads to root's or an administrator's entry that is neither a
+    #: regular file nor a folder.
+    NOT_A_FILE_OR_FOLDER = "not_a_file_or_folder"
+    #: It leads to nothing: a missing entry, a path through a file, more than
+    #: _LINKS_FOLLOWED_MAX links, or a name past the longest the system takes.
+    TO_NOTHING = "to_nothing"
+
+
+class _ResolvedLink(NamedTuple):
+    """A link's verdict (_resolve_link), with the entry it leads to when it is KEPT."""
+
+    verdict: LinkVerdict
+    #: The entry the link leads to, by a path with no link on it; None unless KEPT.
+    path: Path | None = None
+    #: That entry's lstat; None unless KEPT.
+    seen: os.stat_result | None = None
+
+
+def _resolve_link(folder: Path, target: str) -> _ResolvedLink:
+    """Judge a link that root or an administrator made by where it leads, on POSIX.
+
+    ``folder`` is the link's own folder, by a path with no link on it, and
+    ``target`` what the link holds. The link is resolved as the kernel
+    resolves it, one name at a time, from ``folder`` or from ``/`` for an
+    absolute ``target``, following each link on the way, at most
+    _LINKS_FOLLOWED_MAX links in all. Each folder a name is looked up in must
+    be one no other account can write (account_directory.exposure_of), since
+    such an account could rename that name and put its own in its place. A
+    sticky folder that only its write bits expose, such as ``/tmp``, passes
+    when the entry looked up in it is root's or the user's, since in it only
+    an entry's owner may rename the entry.
+
+    It is KEPT when every folder passed and the entry it leads to is the
+    user's own, or is root's or an administrator's regular file or folder
+    with no group or other write bit that the user can read, by its mode
+    bits (_user_may_read) and by the kernel (``os.access``, which asks to
+    search a folder too). It is REFUSED when a folder on the way failed, or
+    another account owns the entry. Anything else is a LinkVerdict that the
+    caller passes over alone: root's or an administrator's entry with a
+    write bit (WRITABLE), one the user can't read or a folder on the way the
+    user may not search (UNREADABLE), one that is neither a file nor a folder
+    (NOT_A_FILE_OR_FOLDER), and a link to nothing (TO_NOTHING). Any other
+    error, such as EIO or EMFILE, raises the OSError, for the caller's own
+    "try again".
+    """
+    user = os.geteuid()
+    followed = 1
+    current = folder
+    current_seen = os.stat(current)
+    parts = _link_parts(target)
+    if target.startswith("/"):
+        current, current_seen = Path("/"), os.stat("/")
+    while parts:
+        part = parts.pop(0)
+        if part == "..":
+            current = current.parent
+            try:
+                current_seen = os.stat(current)
+            except OSError as exc:
+                return _stopped(exc)
+            continue
+        exposure = exposure_of(current_seen)
+        sticky = bool(current_seen.st_mode & stat.S_ISVTX)
+        if exposure is Exposure.ANOTHER_OWNER or (exposure is not None and not sticky):
+            return _ResolvedLink(LinkVerdict.REFUSED)
+        entry = current / part
+        try:
+            seen = os.lstat(entry)
+        except OSError as exc:
+            # In a sticky folder another account can write, another account
+            # may make the missing entry: nothing shows it is root's or the
+            # user's.
+            return _ResolvedLink(LinkVerdict.REFUSED) if exposure is not None else _stopped(exc)
+        if exposure is not None and seen.st_uid not in (0, user):
+            return _ResolvedLink(LinkVerdict.REFUSED)
+        if stat.S_ISLNK(seen.st_mode):
+            followed += 1
+            if followed > _LINKS_FOLLOWED_MAX:
+                return _ResolvedLink(LinkVerdict.TO_NOTHING)
+            try:
+                held = os.readlink(entry)
+            except OSError as exc:
+                return _stopped(exc)
+            if held.startswith("/"):
+                current, current_seen = Path("/"), os.stat("/")
+            parts[:0] = _link_parts(held)
+            continue
+        if parts:
+            if not stat.S_ISDIR(seen.st_mode):
+                return _ResolvedLink(LinkVerdict.TO_NOTHING)
+            current, current_seen = entry, seen
+            continue
+        return _judge_link_end(entry, seen)
+    # The target ended at a folder, through ``..``.
+    return _judge_link_end(current, current_seen)
+
+
+def _link_parts(target: str) -> list[str]:
+    """The names a link's ``target`` holds, in order, without the empty ones and ``.``."""
+    return [part for part in target.split("/") if part not in ("", ".")]
+
+
+def _stopped(exc: OSError) -> _ResolvedLink:
+    """The verdict for a resolution an error stopped (_RESOLUTION_STOPS); any other error raises it again."""
+    if exc.errno not in _RESOLUTION_STOPS:
+        raise exc
+    return _ResolvedLink(LinkVerdict.UNREADABLE if exc.errno == errno.EACCES else LinkVerdict.TO_NOTHING)
+
+
+def _judge_link_end(path: Path, seen: os.stat_result) -> _ResolvedLink:
+    """The verdict for the entry at ``path``, whose lstat is ``seen``, that a link's resolution reached through folders that passed."""
+    if seen.st_uid == os.geteuid():
+        return _ResolvedLink(LinkVerdict.KEPT, path, seen)
+    if not is_administrator(seen.st_uid):
+        return _ResolvedLink(LinkVerdict.REFUSED)
+    if not (stat.S_ISREG(seen.st_mode) or stat.S_ISDIR(seen.st_mode)):
+        return _ResolvedLink(LinkVerdict.NOT_A_FILE_OR_FOLDER)
+    if seen.st_mode & _SHARED_WRITE_BITS:
+        return _ResolvedLink(LinkVerdict.WRITABLE)
+    wanted = os.R_OK | os.X_OK if stat.S_ISDIR(seen.st_mode) else os.R_OK
+    if not _user_may_read(seen) or not os.access(path, wanted, follow_symlinks=False):
+        return _ResolvedLink(LinkVerdict.UNREADABLE)
+    return _ResolvedLink(LinkVerdict.KEPT, path, seen)
+
+
+def _user_may_read(st: os.stat_result) -> bool:
+    """Whether POSIX modes let the user read an entry another account owns, whose lstat is ``st``; for a folder, read and search it.
+
+    The group's bits decide when the user is in the entry's group, and the
+    others' bits when not. Access lists, such as macOS's, are not read here:
+    each caller asks the kernel as well. anton's ``_users_access`` reads the
+    same bits.
+    """
+    folder = stat.S_ISDIR(st.st_mode)
     if st.st_gid == os.getegid() or st.st_gid in os.getgroups():
-        return bool(st.st_mode & stat.S_IRGRP)
-    return bool(st.st_mode & stat.S_IROTH)
+        wanted = stat.S_IRGRP | (stat.S_IXGRP if folder else 0)
+    else:
+        wanted = stat.S_IROTH | (stat.S_IXOTH if folder else 0)
+    return st.st_mode & wanted == wanted
+
+
+#: Why a settings chain leaves a ``.env`` file out, by what
+#: check_the_users_file found, each naming the file as its one argument. Each
+#: one for an entry root left in ``~/.anton`` gives the command that makes
+#: it the user's (ROOTS_ANTON_HOME_FIX).
+_SETTINGS_FILE_LEFT_OUT = {
+    UsersFile.ROOTS_UNREADABLE: (
+        "Left %s out of the settings: root owns it, as running anton with sudo can leave it, and you can't "
+        f"read it. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork"
+    ),
+    UsersFile.ROOTS_WRITABLE: (
+        "Left %s out of the settings: root owns it, as running anton with sudo can leave it, and its group or "
+        f"others can write it. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork"
+    ),
+    UsersFile.ROOTS_LINK_REFUSED: (
+        "Left %s out of the settings: root made it, and another account owns or can change what it leads to. "
+        f"Run {ROOTS_ANTON_HOME_FIX} to make it yours, then delete it, and restart Cowork"
+    ),
+    UsersFile.UNCHECKED: (
+        "Left %s out of the settings: root made it, and Cowork couldn't check what it leads to. "
+        "Restart Cowork to try again"
+    ),
+    UsersFile.NOT_THE_USERS: (
+        "Left %s out of the settings: another account owns it, or it is a link to a file that isn't "
+        "yours. Remove it, or ask an administrator to, and restart Cowork"
+    ),
+}
 
 
 def env_file_may_be_read(path: Path) -> bool:
@@ -1091,29 +1337,24 @@ def env_file_may_be_read(path: Path) -> bool:
 
     A missing file stays in a chain, which reads it once Cowork writes one
     there. A file counts as the user's as check_the_users_file says, root's
-    readable ``~/.anton/.env`` included. Any other file, such as one another
-    account planted while an older build left its folder open, or a link to
-    another account's file, is left out, with a warning that names it from
-    ``~`` when it is in the home folder. So is a ``~/.anton/.env`` root made
-    that the user can't read, with a warning that gives the command that
-    makes it the user's (ROOTS_ANTON_HOME_FIX).
+    ``~/.anton/.env`` that the user can use included. Any other file is left
+    out, with a warning that names it from ``~`` when it is in the home
+    folder and says why (_SETTINGS_FILE_LEFT_OUT): one another account
+    planted while an older build left its folder open, or a link to another
+    account's file, and, in ``~/.anton``, root's file the user can't read or
+    whose group or others can write it, and root's link that leads through a
+    folder another account can write or to such a file. The warning for an
+    entry root left gives the command that makes it the user's
+    (ROOTS_ANTON_HOME_FIX), and for a link root made that leads somewhere
+    another account can change, says to delete it after that command.
     """
     if not os.path.lexists(path):
         return True
     found = check_the_users_file(path)
     if found is UsersFile.THE_USERS:
         return True
-    if found is UsersFile.ROOTS_UNREADABLE:
-        logger.warning(
-            "Left %s out of the settings: root owns it, as running anton with sudo can leave it, and you can't "
-            f"read it. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork",
-            shown_from_home(path),
-            extra={"event": "settings_file_left_out", "reason": found.value},
-        )
-        return False
     logger.warning(
-        "Left %s out of the settings: another account owns it, or it is a link to a file that isn't "
-        "yours. Remove it, or ask an administrator to, and restart Cowork",
+        _SETTINGS_FILE_LEFT_OUT[found],
         shown_from_home(path),
         extra={"event": "settings_file_left_out", "reason": found.value},
     )
