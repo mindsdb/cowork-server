@@ -22,9 +22,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.common.settings.user_settings import get_user_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
-from cowork.harnesses.memory.policy import resolve_memory_policy
+from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.principal import mindshub_credential
 from cowork.services import voice, voice_operator
 from cowork.services.memory import build_turn_memory
@@ -47,7 +48,8 @@ def _person_memory(scope: TenantScope) -> dict[str, str]:
     """The person's own memory slots (profile, rules), unless memory is off.
     A read error leaves the call without memory rather than without a call."""
     try:
-        if resolve_memory_policy(scope=scope).off:
+        settings = get_user_settings(scope)
+        if memory_reads_off(memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode):
             return {}
         return build_turn_memory(scope).get("global", {})
     except Exception:
@@ -60,6 +62,11 @@ class VoiceOperateRequest(BaseModel):
     snapshot: str = Field(default="", max_length=voice_operator.MAX_SNAPSHOT_CHARS * 2)
     # The person's IANA time zone, from their browser, so dates are counted from their today.
     timezone: str | None = Field(default=None, max_length=64)
+    # The widgets and inline pieces in the open chat, latest first (ENG-4684):
+    # the model sees the first MAX_WIDGETS, each field cut to its bound.
+    widgets: list[voice_operator.ScreenWidget] = Field(
+        default_factory=list, max_length=voice_operator.MAX_WIDGETS * 2
+    )
 
 
 @router.get("/status", response_model=voice.VoiceStatus, dependencies=[Depends(require(AuthenticatedInOrgMode))])
@@ -91,6 +98,8 @@ async def voice_session(
 @router.post("/operate", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_operate(body: VoiceOperateRequest, request: Request) -> dict:
     try:
-        return await voice_operator.operate(mindshub_credential(request), body.messages, body.snapshot, body.timezone)
+        return await voice_operator.operate(
+            mindshub_credential(request), body.messages, body.snapshot, body.timezone, body.widgets
+        )
     except voice_operator.OperatorError as exc:
         raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message}) from exc

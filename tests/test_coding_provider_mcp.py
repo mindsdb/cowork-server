@@ -80,10 +80,10 @@ def test_two_connections_for_one_provider_are_named_by_connection(connection: st
         tools.close()
 
 
-def test_a_failed_connection_is_reported_and_does_not_hide_the_others() -> None:
+def test_a_failed_connection_is_reported_and_does_not_hide_the_others(capsys) -> None:
     def token_for(connection: ProjectConnection) -> str | None:
         if connection.name == "broken":
-            raise WorkspaceError("Reconnect Linear before using this project source")
+            raise WorkspaceError("sensitive provider detail")
         if connection.provider == "github":
             return None
         return "token"
@@ -105,6 +105,7 @@ def test_a_failed_connection_is_reported_and_does_not_hide_the_others() -> None:
             "enterprise": "No hosted tools for this connection",
         }
         # Code Mode only forwards Linear and GitHub, so no token is ever requested for it.
+        assert "sensitive provider detail" not in capsys.readouterr().err
         assert tools.tokens == ["token"]  # type: ignore[attr-defined]
     finally:
         tools.close()

@@ -38,6 +38,7 @@ from cowork.common.request_logging import RequestLoggingMiddleware
 from cowork.common.settings.app_settings import default_draft_env_label, get_app_settings
 from cowork.db.scoped import scope_for_identity
 from cowork.db.units import FilesystemBusy, busy_retry_seconds
+from cowork.services import pdf_viewer
 from cowork.draft_host.token import DraftTokenError, verify_draft_token
 
 logger = logging.getLogger(__name__)
@@ -76,10 +77,11 @@ def draft_csp(frame_origin: str) -> str:
 
     ``frame_origin`` is the validated web origin (settings.draft_frame_origin);
     without one no page may frame a draft. The Cloudflare worker in front of
-    the host sets the same value at the edge.
+    the host sets the same value at the edge. connect-src adds jsDelivr, where
+    anton's pages load data files such as map atlases; it accepts no data.
     """
     ancestors = frame_origin or "'none'"
-    return f"{DRAFT_SANDBOX}; connect-src 'self'; frame-ancestors {ancestors}"
+    return f"{DRAFT_SANDBOX}; connect-src 'self' https://cdn.jsdelivr.net; frame-ancestors {ancestors}"
 
 
 def draft_response_headers(frame_origin: str) -> dict[str, str]:
@@ -219,6 +221,10 @@ async def _draft_response(request: Request, grant: _DraftGrant) -> Response:
             rel_path=request.path_params["rel_path"],
             scope=scope,
             comments=wants_comment_layer(request),
+            # Root-relative: the frame's origin is opaque, and the shim adds
+            # location.origin, which still names this host.
+            pdf_assets=f"/_t/{request.path_params['token']}/{pdf_viewer.ASSET_PREFIX}",
+            dest=request.headers.get("sec-fetch-dest", "").strip().lower(),
         ),
     )
     return response

@@ -155,7 +155,10 @@ def health() -> dict:
     _org_mode = app_settings.tenancy_mode == "org"
     # Present only while this server holds the desktop app's secret: the app
     # then sends it on the routes that need it and pushes MCP tokens to memory.
-    protocol = {"app_secret_protocol": 1} if app_secret.get_app_secret() is not None else {}
+    # 2 while it holds the whole launch hand-off (cowork.app_secret), 1 for
+    # the app secret alone.
+    held = app_secret.held_protocol()
+    protocol = {"app_secret_protocol": held} if held is not None else {}
     return {
         "status": "ok",
         # Runtime feature handshake for desktop clients. A healthy HTTP server
@@ -181,6 +184,8 @@ def health() -> dict:
         # through signed links (cowork/draft_host). The web client reads it at
         # boot and then opens an HTML draft by link instead of through srcdoc.
         "draft_links": get_app_settings().draft_links_enabled(),
+        # Whether the Share panel offers "Public website" (MindsHub mode only).
+        "artifact_websites": get_app_settings().artifact_websites_offered(),
         # Whether the agent works on docs here: always on the desktop; in org
         # mode only with remote docs and ask_user both on, because doc tools
         # answer the pod on the stdin only an interactive turn keeps open.

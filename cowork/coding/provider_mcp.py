@@ -96,7 +96,8 @@ class ProviderTools:
                 try:
                     result.set_result(await session.call_tool(tool, arguments))
                 except Exception as exc:  # noqa: BLE001 - every failure belongs to the caller's tools/call.
-                    result.set_exception(exc)
+                    message = "Reconnect this connection" if isinstance(classify_mcp_error(exc), McpPermanentError) else "Provider tool unavailable"
+                    result.set_exception(RuntimeError(message))
 
     async def _open(self, stack: AsyncExitStack) -> list[dict[str, Any]]:
         hosted = [item for item in self._project.connections if code_provider_mcp_url(item.provider)]
@@ -116,7 +117,7 @@ class ProviderTools:
             except Exception as exc:  # noqa: BLE001 - one dead connection must not hide the others.
                 error = classify_mcp_error(exc) if not isinstance(exc, TimeoutError) else exc
                 self.status[label] = "Reconnect this connection" if isinstance(error, McpPermanentError) else "Unavailable"
-                print(f"{connection.provider} MCP for {label!r} unavailable: {exc}", file=sys.stderr)
+                print(f"{connection.provider} MCP for {label!r} unavailable: {type(exc).__name__}", file=sys.stderr)
                 continue
             exposed = 0
             for tool in tools:
