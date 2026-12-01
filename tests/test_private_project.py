@@ -247,8 +247,29 @@ def _use_directory(monkeypatch, directory: AccountDirectory) -> None:
         "a-deny-entry-with-a-condition",
     ],
 )
-def test_the_owner_only_list_is_told_from_its_sddl(sddl, user_sid, owner_only):
+def test_the_owner_only_list_is_told_from_its_sddl(sddl, user_sid, owner_only, monkeypatch):
+    monkeypatch.setattr(private_project, "_machine_account_domain", lambda: "S-1-5-21-1-2-3")
+
     assert sddl_is_owner_only(sddl, user_sid=user_sid) is owner_only
+
+
+@pytest.mark.parametrize(
+    ("machine", "user_sid", "alias"),
+    [
+        ("S-1-5-21-1-2-3", "S-1-5-21-9-9-9-501", "LG"),
+        ("S-1-5-21-1-2-3", "S-1-5-21-9-9-9-500", "LA"),
+        (None, "S-1-5-21-1-2-3-501", "LG"),
+    ],
+    ids=["a-domains-guest", "a-domains-administrator", "a-machine-whose-domain-cant-be-read"],
+)
+def test_the_machines_own_account_aliases_name_only_the_machines_own_accounts(machine, user_sid, alias, monkeypatch):
+    # LA and LG name the machine's own administrator and guest. Before, they
+    # named any account with RID 500 or 501, so a read grant to the local
+    # guest passed as the user's own for a domain user whose RID is 501.
+    monkeypatch.setattr(private_project, "_machine_account_domain", lambda: machine)
+    sddl = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})(A;OICI;0x1200a9;;;{alias})"
+
+    assert sddl_is_owner_only(sddl, user_sid=user_sid) is False
 
 
 @pytest.mark.parametrize("alias", ["OW", "LS", "NS", "AU", "BU", "WD", "CO", "IU"])

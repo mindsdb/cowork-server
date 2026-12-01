@@ -368,19 +368,52 @@ _SDDL_DACL = re.compile(r"D:(?P<flags>[A-Z_]*)(?P<aces>(?:\([^()]*\))*)")
 _SDDL_ACE = re.compile(r"\(([^()]*)\)")
 _SDDL_DACL_FLAG = re.compile(r"NO_ACCESS_CONTROL|AI|AR|P")
 _SDDL_ALIASES = {"SY": SYSTEM_SID, "BA": ADMINISTRATORS_SID}
-# The machine's own administrator and guest accounts have aliases of their own.
+# The machine's own administrator and guest accounts have aliases of their
+# own, by their RID in the machine's account domain (_machine_account_domain).
 _SDDL_ACCOUNT_ALIASES = {"LA": "500", "LG": "501"}
 # The kinds of entry that only take rights away: deny, object deny and
 # callback deny. Every other kind in a folder's list allows something.
 _SDDL_DENY_KINDS = frozenset({"D", "OD", "XD"})
 
 
+@functools.cache
+def _machine_account_domain() -> str | None:
+    """This Windows machine's account domain, such as ``S-1-5-21-1-2-3``, which the SIDs of its own accounts extend.
+
+    Read once, by looking up the computer's own name (LookupAccountName).
+    None off Windows, and where it can't be read: LA and LG then name no
+    account the user is (_trustee_is), so a grant to either counts as
+    another account's.
+    """
+    if os.name != "nt":
+        return None
+    import pywintypes
+    import win32api
+    import win32security
+
+    try:
+        sid, _domain, _kind = win32security.LookupAccountName(None, win32api.GetComputerName())
+        found = win32security.ConvertSidToStringSid(sid)
+    except pywintypes.error:
+        return None
+    return found if found.startswith("S-1-5-21-") else None
+
+
 def _trustee_is(trustee: str, sid: str) -> bool:
-    """Whether an SDDL entry's trustee names ``sid``, by the SID or by its alias."""
+    """Whether an SDDL entry's trustee names ``sid``, by the SID or by its alias.
+
+    ``LA`` and ``LG`` name the machine's own administrator and guest, so
+    they name ``sid`` only when it is that account of this machine
+    (_machine_account_domain): a domain account with the same RID, such as
+    a domain's guest, is another account.
+    """
     if trustee == sid or _SDDL_ALIASES.get(trustee) == sid:
         return True
     rid = _SDDL_ACCOUNT_ALIASES.get(trustee)
-    return rid is not None and sid.startswith("S-1-5-21-") and sid.rsplit("-", 1)[1] == rid
+    if rid is None:
+        return False
+    domain = _machine_account_domain()
+    return domain is not None and sid == f"{domain}-{rid}"
 
 
 def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
@@ -394,9 +427,10 @@ def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
     it only takes rights away. Windows writes full control as ``FA``, so a
     hex mask doesn't count, and a grant may carry other flags beside OI and
     CI, such as ``NP``. SDDL writes some SIDs by an alias, such as ``LS``,
-    ``AU``, ``BU``, ``WD``, ``NS`` or ``OW``: only ``SY``, ``BA`` and the
-    machine's own ``LA`` and ``LG`` can name one of the three
-    (_trustee_is), so any other alias counts as another account, and the
+    ``AU``, ``BU``, ``WD``, ``NS`` or ``OW``: only ``SY``, ``BA`` and, for a
+    user who is the machine's own administrator or guest, ``LA`` and ``LG``
+    can name one of the three (_trustee_is), so any other alias counts as
+    another account, and the
     apply that follows replaces the list with one that holds none
     (_protect_windows_directory). anton's ``_sddl_is_owner_only`` and
     cowork's ``sddlIsOwnerOnly`` read a list by the same rule.
