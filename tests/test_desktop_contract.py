@@ -57,19 +57,23 @@ _PASSTHROUGH_ENV = (
 
 def _spawn_like_desktop(
     tmp_path, port: int, owner: str | None, port_var: str, proof_key: str | None = None,
-    handoff_line: str | None = None, hold_stdin: bool = False,
+    handoff_line: str | None = None, hold_stdin: bool = False, settings: dict[str, str] | None = None,
 ) -> tuple[subprocess.Popen, "os.PathLike[str]"]:
     # Mirror the env block the desktop app builds before spawning the
     # sidecar. DATABASE_URI is pinned to a fresh SQLite file so the spawned
-    # process cannot touch the shared test DB conftest.py points at.
+    # process cannot touch the shared test DB conftest.py points at, and HOME
+    # to a fresh folder, so nothing the server or anton reads or writes under
+    # the home folder is the developer's own.
     env = {k: os.environ[k] for k in _PASSTHROUGH_ENV if k in os.environ}
     env.update(
         {
             port_var: str(port),
             "COWORK_SERVER_HOST": "127.0.0.1",
             "COWORK_HOME": str(tmp_path / "home"),
+            "HOME": str(tmp_path / "user-home"),
             "DATABASE_URI": f"sqlite:///{tmp_path / 'contract.db'}",
             "PYTHONUNBUFFERED": "1",
+            **(settings or {}),
         }
     )
     # Desktop builds before 2026-07-05 pass no owner.
@@ -130,6 +134,11 @@ def _keeps_answering(proc: subprocess.Popen, port: int, log_path, *, seconds: fl
         assert proc.poll() is None, f"server exited (code {proc.returncode}):\n{_read_log(log_path)}"
         assert httpx.get(f"http://127.0.0.1:{port}/api/v1/health/", timeout=2.0).status_code == 200
         time.sleep(0.5)
+
+
+def _signed(secret: str, message: str) -> str:
+    """What the desktop expects for ``message`` from the server it handed ``secret``."""
+    return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
 
 
 def _logged_events(log_path) -> list[str]:
@@ -234,11 +243,23 @@ def test_desktop_spawn_with_the_launch_hand_off(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     (home / ".env").write_text(f"COWORK_AUTH_TOKEN={earlier}\n", encoding="utf-8")
-    line = json.dumps({"app_secret": "ab" * 32, "auth_token": token, "window_proof": "ef" * 32}) + "\n"
+    secret = "ab" * 32
+    line = json.dumps({"app_secret": secret, "auth_token": token, "window_proof": "ef" * 32}) + "\n"
     proc, log_path = _spawn_like_desktop(tmp_path, port, "owner-token", "COWORK_SERVER_PORT", handoff_line=line)
     try:
         payload = _wait_for_health(proc, port, log_path)
         assert payload["app_secret_protocol"] == 2
+        assert "stdin-watch" in payload["capabilities"]
+
+        # The proof names the process that answered, which is the one the
+        # desktop spawned, so the desktop can require that it alone listens.
+        challenge = secrets.token_hex(32)
+        proved = httpx.get(
+            f"http://127.0.0.1:{port}/api/v1/health/", headers={"X-Cowork-App-Challenge": challenge}, timeout=5.0
+        ).json()
+        assert proved["app_secret_proof"] == _signed(secret, challenge)
+        assert proved["server_pid"] == proc.pid
+        assert proved["app_secret_pid_proof"] == _signed(secret, f"{challenge}:{proc.pid}")
 
         url = f"http://127.0.0.1:{port}/api/v1/settings/"
         assert httpx.get(url, timeout=5.0).status_code == 401
@@ -264,8 +285,9 @@ def test_the_server_exits_within_5_s_of_the_desktop_closing_stdin(tmp_path):
     line = json.dumps(
         {"app_secret": "ab" * 32, "auth_token": token, "window_proof": "ef" * 32, "stdin_held_open": True}
     ) + "\n"
+    # No owner, as the desktop that holds stdin open stamps none.
     proc, log_path = _spawn_like_desktop(
-        tmp_path, port, "owner-token", "COWORK_SERVER_PORT", handoff_line=line, hold_stdin=True,
+        tmp_path, port, None, "COWORK_SERVER_PORT", handoff_line=line, hold_stdin=True,
     )
     try:
         _wait_for_health(proc, port, log_path)
@@ -294,13 +316,46 @@ def test_the_server_exits_within_5_s_of_the_desktop_closing_stdin(tmp_path):
         _stop(proc)
 
 
-def test_a_server_started_without_the_flag_ignores_stdin(tmp_path):
+def _single_tenant_settings() -> dict[str, str]:
+    """Single-tenant mode, as the self-hosted VM runs it. The server refuses
+    that mode without Landlock (cowork.code_sandbox.check_startup), so the
+    case runs only on a kernel that has it, and fails rather than skips on a
+    Linux CI runner (_landlock_required)."""
+    from anton.core.backends.sandbox import MIN_LANDLOCK_ABI
+
+    from cowork import code_sandbox
+    from tests.test_code_sandbox import _landlock_required
+
+    abi = code_sandbox._probe_abi()
+    if abi < MIN_LANDLOCK_ABI:
+        if _landlock_required():
+            pytest.fail(f"this runner must have Landlock ABI {MIN_LANDLOCK_ABI} or later, and it reports ABI {abi}")
+        pytest.skip("single-tenant mode needs Landlock, and this kernel has none")
+    return {
+        "COWORK_TRUST_IDENTITY_HEADERS": "true",
+        "COWORK_REQUIRE_AUTH": "true",
+        "COWORK_AUTH_TOKEN": secrets.token_hex(32),
+        "COWORK_CODE_SANDBOX": "landlock",
+    }
+
+
+@pytest.mark.parametrize("mode", ["local", "single-tenant", "org"])
+def test_a_server_started_without_the_flag_ignores_stdin(tmp_path, mode):
     """No COWORK_APP_SECRET_STDIN, as from a terminal or a supervisor, and
-    stdin at the null device: its immediate end stops nothing."""
+    stdin at the null device: its immediate end stops nothing, in every
+    tenancy the server runs in."""
+    if mode == "single-tenant":
+        settings = _single_tenant_settings()
+    elif mode == "org":
+        # Org mode keeps its pod-local state in the system temp folder unless told otherwise.
+        settings = {"COWORK_TENANCY_MODE": "org", "COWORK_POD_SCRATCH_DIR": str(tmp_path / "pod")}
+    else:
+        settings = {}
     port = _free_port()
-    proc, log_path = _spawn_like_desktop(tmp_path, port, None, "COWORK_SERVER_PORT")
+    proc, log_path = _spawn_like_desktop(tmp_path, port, None, "COWORK_SERVER_PORT", settings=settings)
     try:
-        _wait_for_health(proc, port, log_path)
+        payload = _wait_for_health(proc, port, log_path)
+        assert payload["org_mode"] is (mode == "org")
         _keeps_answering(proc, port, log_path, seconds=3)
         assert "desktop_stdin_closed" not in _logged_events(log_path)
     finally:

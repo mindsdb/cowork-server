@@ -11,6 +11,7 @@ import io
 import logging
 import os
 import pkgutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -301,9 +302,12 @@ def launch_environment_restored(monkeypatch):
     every COWORK_* and MINDSHUB_* variable out of os.environ into
     cowork.common.launch_environment; afterwards this puts the variables and
     the captured values back, so later tests in this worker see the
-    environment conftest built."""
+    environment conftest built. cowork.cli.main parses sys.argv, which holds
+    pytest's own arguments, so this sets it to a bare cowork-server, as the
+    desktop runs it."""
     from cowork.common import launch_environment
 
+    monkeypatch.setattr(sys, "argv", ["cowork-server"])
     monkeypatch.setattr(launch_environment, "_captured", launch_environment._captured)
     saved = {
         name: value

@@ -199,10 +199,14 @@ def test_pdf_settings_written_through_settings_raw_offer_no_pdf_after_a_restart(
     assert load_export_pdf_settings(environ=os.environ).engine is None
 
 
-def test_a_dotenv_that_sets_web_concurrency_still_serves_in_one_process(monkeypatch, tmp_path, uvicorn_stubbed):
+def test_a_dotenv_that_sets_web_concurrency_keeps_the_event_loop_that_starts_subprocesses(
+    monkeypatch, tmp_path, uvicorn_stubbed
+):
     # uvicorn reads WEB_CONCURRENCY as it builds its Config, after the .env
-    # joined the environment, and each worker process it starts reads the PDF
-    # settings afresh.
+    # joined the environment. cli.main serves in one process whatever the
+    # count, but a count above 1 sets use_subprocess, and on Windows uvicorn
+    # then runs the server on the selector event loop, which can't start the
+    # subprocesses anton's cells and artifact backends need.
     env_path = tmp_path / ".env"
     env_path.write_text(PDF_LINES + "WEB_CONCURRENCY=2\n", encoding="utf-8")
     monkeypatch.setenv("WEB_CONCURRENCY", "")
@@ -212,7 +216,7 @@ def test_a_dotenv_that_sets_web_concurrency_still_serves_in_one_process(monkeypa
     cli.main()
 
     assert os.environ["WEB_CONCURRENCY"] == "2"
-    assert [config.workers for config in uvicorn_stubbed] == [1]
+    assert [(config.workers, config.use_subprocess) for config in uvicorn_stubbed] == [(1, False)]
 
 
 def test_pdf_settings_the_server_started_with_are_the_ones_it_keeps(monkeypatch, tmp_path, uvicorn_stubbed):

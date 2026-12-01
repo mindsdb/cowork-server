@@ -241,7 +241,7 @@ class CodingService(
             self._emit,
             self.run_next_queued,
         )
-        self.store.reconcile_interrupted()
+        interrupted = set(self.store.reconcile_interrupted())
         for session in self.store.list_sessions():
             session = self._fail_abandoned_preparation(session)
             try:
@@ -265,6 +265,14 @@ class CodingService(
                 session.runtime_epoch = snapshot.run.epoch
                 session.resource_ids = [item.resource_id for item in snapshot.workspaces]
                 self.store.save_session(session, touch_updated_at=False)
+            if session.id in interrupted:
+                # The process before this one died before its shutdown, which
+                # moves a running turn's run along with the task, so the run
+                # still reads as running.
+                try:
+                    self.control.sync_session(session)
+                except (KeyError, StateConflict):
+                    logger.exception("Could not synchronize Task Run state for interrupted coding task %s", session.id)
             self.project_workspaces.restore_ports(session.id, session.allocated_ports)
         self._expiry_stop = threading.Event()
         # The first retention pass waits one expiry interval so startup is not delayed.

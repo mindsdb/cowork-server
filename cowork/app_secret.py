@@ -26,7 +26,15 @@ carries:
   pipe open until it stops the server. The server then watches the pipe
   (``watch_pipe``) and shuts down when it reaches its end, as when the app
   quits or crashes without stopping it. Without the key, as from an app that
-  closes stdin after the line, nothing watches the pipe.
+  closes stdin after the line, nothing watches the pipe. /health lists
+  ``STDIN_WATCH_CAPABILITY`` in ``capabilities``, so an app can tell a
+  server that does this from an older one, whose children would inherit the
+  open pipe.
+
+With a held secret, /health answers a well-formed ``X-Cowork-App-Challenge``
+header with ``app_secret_proof`` (``proof``), and with ``server_pid`` and
+``app_secret_pid_proof`` (``pid_proof``), which bind the proof to the
+process that answered.
 
 No value, as in a server started from a terminal, reads nothing and leaves
 stdin alone.
@@ -74,6 +82,10 @@ WINDOW_PROOF_HEADER = "X-Cowork-Window-Proof"
 SECRET_PROTOCOL = 1
 #: STDIN_FLAG's value, and /health's app_secret_protocol, for the launch hand-off.
 HANDOFF_PROTOCOL = 2
+#: Listed in /health's capabilities by a server that moves the hand-off's
+#: pipe off descriptor 0 and watches it when the hand-off carries
+#: ``"stdin_held_open": true`` (``_take_stdin``, ``watch_pipe``).
+STDIN_WATCH_CAPABILITY = "stdin-watch"
 #: What starts the one line the server prints when it refuses to start
 #: (cowork.cli.main). The desktop finds that line in the server's output by
 #: this prefix and shows it.
@@ -113,8 +125,8 @@ class LaunchHandoff(BaseModel):
     auth_token: _HandoffSecret
     window_proof: _HandoffSecret
     #: The app keeps stdin open until it stops this server, so the pipe's end
-    #: means the app is gone (watch_pipe). Opt-in: an app that writes the line
-    #: and then closes stdin leaves it out.
+    #: means the app stopped this server, quit or crashed (watch_pipe).
+    #: Opt-in: an app that writes the line and then closes stdin leaves it out.
     stdin_held_open: bool = False
 
 
@@ -164,9 +176,23 @@ def proof(challenge: str | None) -> str | None:
     """HMAC-SHA256 of the app's ``challenge`` keyed by the held secret, in
     lowercase hex: lets the app tell the server it handed the secret to from
     a stand-in on its port. None without a secret or a well-formed challenge."""
+    return _signed(challenge=challenge, pid=None)
+
+
+def pid_proof(challenge: str | None) -> str | None:
+    """HMAC-SHA256, keyed by the held secret, of ``<challenge>:<pid>`` with
+    this process's id, in lowercase hex. /health returns it beside that id as
+    ``server_pid``, so the app can require that the only listener on its port
+    is the process that proved the secret, without looking up the process
+    tree it spawned. None in the cases ``proof`` returns None."""
+    return _signed(challenge=challenge, pid=os.getpid())
+
+
+def _signed(*, challenge: str | None, pid: int | None) -> str | None:
     if _secret is None or challenge is None or not _CHALLENGE_SHAPE.fullmatch(challenge):
         return None
-    return hmac.new(_secret.encode(), challenge.encode(), hashlib.sha256).hexdigest()
+    message = challenge if pid is None else f"{challenge}:{pid}"
+    return hmac.new(_secret.encode(), message.encode(), hashlib.sha256).hexdigest()
 
 
 def _read_line(*, stream: TextIO | None, timeout: float) -> str | None:
@@ -324,9 +350,9 @@ def watch_pipe(*, on_closed: Callable[[], None]) -> threading.Thread | None:
 
     A daemon thread reads the pipe through the reader the hand-off was read
     with, and ignores any line it carries: none is defined yet. The end of
-    the pipe, or a failed read, means the app is gone. ``on_closed`` runs on
-    that thread. Returns the thread, or None when nothing is watched: no
-    hand-off, or one without the key.
+    the pipe, or a failed read, means the app stopped this server, quit or
+    crashed. ``on_closed`` runs on that thread. Returns the thread, or None
+    when nothing is watched: no hand-off, or one without the key.
     """
     if _handoff is None or not _handoff.stdin_held_open:
         return None

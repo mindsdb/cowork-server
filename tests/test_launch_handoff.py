@@ -637,26 +637,57 @@ class TestStdinMove:
 
 
 _WATCH = """
-import atexit, json, sys, time
+import atexit, json, subprocess, sys, time
 import uvicorn
-from cowork import cli
+from cowork import app_secret, cli
+# This script's own arguments: cowork-server takes none.
+startup, shutdown = sys.argv[1:]
+del sys.argv[1:]
 cli.STDIN_CLOSED_EXIT_SECONDS = 1.0
 atexit.register(lambda: print("EXIT_HANDLERS_RAN", flush=True))
-def run(self, sockets=None):
-    self.started = True
-    print("SERVING", flush=True)
-    deadline = time.monotonic() + 1.5
-    while not self.should_exit and time.monotonic() < deadline:
+watchers = []
+real_watch_pipe = app_secret.watch_pipe
+def watch_pipe(**kwargs):
+    watchers.append(real_watch_pipe(**kwargs))
+    return watchers[-1]
+app_secret.watch_pipe = watch_pipe
+def wait_for_should_exit(server):
+    # Only a failing test waits this long.
+    deadline = time.monotonic() + 30
+    while not server.should_exit and time.monotonic() < deadline:
         time.sleep(0.02)
+def run(self, sockets=None):
+    if startup == "slow":
+        print("STARTING", flush=True)
+        # A startup step that the pipe closes during, such as a migration,
+        # and that runs on past the forced exit's deadline.
+        wait_for_should_exit(self)
+        time.sleep(cli.STDIN_CLOSED_EXIT_SECONDS + 1)
+        print("STARTUP_DONE", flush=True)
+    self.started = True
+    serving = {"watching": watchers != [None]}
+    if shutdown == "hang":
+        # As an artifact backend runs: in a session of its own.
+        serving["child"] = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60) # cowork-watch-test-child"], start_new_session=True,
+        ).pid
+    print("SERVING" + json.dumps(serving), flush=True)
+    if serving["watching"]:
+        wait_for_should_exit(self)
+    else:
+        # Nothing else reads the pipe, so its end here shows the close arrived.
+        app_secret._pipe.read()
     print("STOPPED" + json.dumps({
         "should_exit": self.should_exit, "drain": self.config.timeout_graceful_shutdown,
     }), flush=True)
-    if sys.argv[1] == "hang":
+    if shutdown == "hang":
         time.sleep(60)
 uvicorn.Server.run = run
 cli.main()
 print("RETURNED", flush=True)
 """
+#: The command line of the child _WATCH starts in its "hang" mode.
+_SLEEPER = "import time; time.sleep(60) # cowork-watch-test-child"
 
 
 def _logged_events(stderr: str) -> list[str]:
@@ -671,14 +702,47 @@ def _logged_events(stderr: str) -> list[str]:
     return events
 
 
+def _gone(pid: int, *, timeout: float) -> bool:
+    """Whether process ``pid`` ended within ``timeout``; an ended process
+    its new parent has not reaped yet counts."""
+    import psutil
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _kill_the_sleeper(pid: int) -> None:
+    """Kill the child _WATCH started, if it still runs; a pid the system has
+    since given to another process is left alone."""
+    import psutil
+
+    try:
+        process = psutil.Process(pid)
+        if _SLEEPER in process.cmdline():
+            process.kill()
+    except psutil.Error:
+        pass
+
+
 class TestCliWatch:
     """cowork.cli.main wires the pipe's end to the server's stop: in a child
-    process whose Server.run stands in for uvicorn's, watching should_exit."""
+    process whose Server.run stands in for uvicorn's, watching should_exit.
+    The child says when it serves and whether anything watches the pipe, so
+    each step waits on what the child printed, never on a timing window."""
 
-    def _start(self, tmp_path: Path, *, line: str, shutdown: str) -> tuple[subprocess.Popen[str], queue.Queue[str]]:
+    def _start(
+        self, tmp_path: Path, *, line: str, shutdown: str, startup: str = "fast"
+    ) -> tuple[subprocess.Popen[str], queue.Queue[str]]:
         (tmp_path / "home").mkdir(exist_ok=True)
         process = subprocess.Popen(
-            [sys.executable, "-c", _WATCH, shutdown],
+            [sys.executable, "-c", _WATCH, startup, shutdown],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env=_cli_env(tmp_path, "2"), cwd=tmp_path,
         )
@@ -699,7 +763,7 @@ class TestCliWatch:
 
     def test_the_pipes_end_stops_the_server(self, tmp_path):
         process, lines = self._start(tmp_path, line=_line({**GOOD, "stdin_held_open": True}), shutdown="return")
-        _wait_for(lines, "SERVING")
+        assert json.loads(_wait_for(lines, "SERVING")) == {"watching": True}
         process.stdin.close()
         stopped = json.loads(_wait_for(lines, "STOPPED", timeout=10))
         returncode, stderr = self._finish(process, timeout=10)
@@ -714,8 +778,11 @@ class TestCliWatch:
         assert _logged_events(stderr) == ["desktop_stdin_closed"]
 
     def test_without_the_key_the_pipes_end_stops_nothing(self, tmp_path):
+        """Nothing watches the pipe, so nothing can stop the server at its
+        end; the child reads the pipe to its end itself, which shows the
+        close arrived before it reports."""
         process, lines = self._start(tmp_path, line=_line(GOOD), shutdown="return")
-        _wait_for(lines, "SERVING")
+        assert json.loads(_wait_for(lines, "SERVING")) == {"watching": False}
         process.stdin.close()
         stopped = json.loads(_wait_for(lines, "STOPPED", timeout=10))
         _wait_for(lines, "RETURNED", timeout=10)
@@ -724,14 +791,50 @@ class TestCliWatch:
         assert returncode == 0, stderr
         assert "desktop_stdin_closed" not in _logged_events(stderr)
 
-    def test_a_shutdown_that_overruns_ends_the_process(self, tmp_path):
+    def test_a_shutdown_that_overruns_ends_the_process_and_its_children(self, tmp_path):
+        """The forced exit skips the lifespan's shutdown of launched backends,
+        so it stops the server's child processes first, one in a session of
+        its own included."""
         process, lines = self._start(tmp_path, line=_line({**GOOD, "stdin_held_open": True}), shutdown="hang")
-        _wait_for(lines, "SERVING")
+        child = json.loads(_wait_for(lines, "SERVING"))["child"]
+        try:
+            process.stdin.close()
+            closed_at = time.monotonic()
+            _wait_for(lines, "STOPPED", timeout=10)
+            returncode, stderr = self._finish(process, timeout=10)
+            # STDIN_CLOSED_EXIT_SECONDS is 1 s in this child.
+            assert time.monotonic() - closed_at < 5
+            assert returncode == 1
+            assert _logged_events(stderr) == ["desktop_stdin_closed", "desktop_stdin_closed_forced_exit"]
+            assert _gone(child, timeout=5)
+        finally:
+            _kill_the_sleeper(child)
+
+    @pytest.mark.parametrize(
+        ("shutdown", "returncode", "events"),
+        [
+            ("return", 0, ["desktop_stdin_closed"]),
+            ("hang", 1, ["desktop_stdin_closed", "desktop_stdin_closed_forced_exit"]),
+        ],
+    )
+    def test_a_pipe_that_closes_during_startup_lets_startup_finish(self, tmp_path, shutdown, returncode, events):
+        """A migration cut in half can leave a database the next start
+        refuses. So the forced exit's deadline counts from the end of
+        startup, and the startup step outlasts it here and still finishes.
+        A shutdown that overruns after it still ends the process."""
+        process, lines = self._start(
+            tmp_path, line=_line({**GOOD, "stdin_held_open": True}), startup="slow", shutdown=shutdown
+        )
+        _wait_for(lines, "STARTING")
         process.stdin.close()
-        closed_at = time.monotonic()
-        _wait_for(lines, "STOPPED", timeout=10)
-        returncode, stderr = self._finish(process, timeout=10)
-        # STDIN_CLOSED_EXIT_SECONDS is 1 s in this child.
-        assert time.monotonic() - closed_at < 5
-        assert returncode == 1
-        assert _logged_events(stderr) == ["desktop_stdin_closed", "desktop_stdin_closed_forced_exit"]
+        _wait_for(lines, "STARTUP_DONE", timeout=10)
+        child = json.loads(_wait_for(lines, "SERVING", timeout=10)).get("child")
+        try:
+            stopped = json.loads(_wait_for(lines, "STOPPED", timeout=10))
+            code, stderr = self._finish(process, timeout=10)
+            assert stopped == {"should_exit": True, "drain": 1}
+            assert code == returncode, stderr
+            assert _logged_events(stderr) == events
+        finally:
+            if child is not None:
+                _kill_the_sleeper(child)
