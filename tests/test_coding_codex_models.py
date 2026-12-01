@@ -111,11 +111,35 @@ def test_catalog_runs_a_pinned_version_from_its_hidden_row(monkeypatch, catalog)
         assert path is not None
 
 
-@pytest.mark.parametrize("status", [401, 403, 500])
-def test_catalog_falls_back_on_fetch_failure(monkeypatch, status):
-    mock_catalog(monkeypatch, {"error": "upstream error"}, status)
+@pytest.mark.parametrize(("status", "attempts"), [(401, 1), (403, 1), (429, 2), (500, 2)])
+def test_catalog_falls_back_on_fetch_failure(monkeypatch, status, attempts):
+    requests = mock_catalog(monkeypatch, {"error": "upstream error"}, status)
     with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable") as path:
         assert path is None
+    # Only a failure that may pass is worth the second request.
+    assert len(requests) == attempts
+
+
+@pytest.mark.parametrize("failure", ["status", "timeout"])
+def test_catalog_retries_a_transient_failure(monkeypatch, catalog, failure):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if len(requests) == 1:
+            if failure == "timeout":
+                raise httpx.ReadTimeout("Timed out", request=request)
+            return httpx.Response(503, json={"error": "busy"})
+        return httpx.Response(200, json=catalog)
+
+    client_class = httpx.Client
+    monkeypatch.setattr(
+        codex_models.httpx, "Client",
+        lambda **kwargs: client_class(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable") as path:
+        assert path is not None
+    assert len(requests) == 2
 
 
 def test_catalog_files_are_isolated_and_removed_on_failure(monkeypatch, catalog):
@@ -137,8 +161,10 @@ def test_catalog_falls_back_on_transport_and_json_errors(monkeypatch, failure):
             raise httpx.ReadTimeout("Timed out", request=request)
         return httpx.Response(200, content=b"not JSON")
 
-    client = httpx.Client(transport=httpx.MockTransport(respond))
-    monkeypatch.setattr(codex_models.httpx, "Client", lambda **kwargs: client)
+    client_class = httpx.Client
+    monkeypatch.setattr(
+        codex_models.httpx, "Client", lambda **kwargs: client_class(transport=httpx.MockTransport(respond)),
+    )
     with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable") as path:
         assert path is None
 
@@ -316,6 +342,34 @@ def test_session_starts_on_fallback_metadata_for_unlisted_model(monkeypatch, tmp
     # Approve for me task asks the person rather than failing every review.
     assert start.thread_params[0]["approvalsReviewer"] == "user"
     assert start.session._approvals_reviewer == "user"
+    assert start.session.reviewer_unavailable
+    start.session.close()
+
+
+def test_session_tells_the_person_once_that_approvals_come_to_them(monkeypatch, tmp_path, catalog):
+    catalog["models"][0]["slug"] = "fable-alias"
+    mock_catalog(monkeypatch, catalog)
+    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    session = start.session
+    monkeypatch.setattr(session._client, "next_turn_notification", lambda turn_id: SimpleNamespace(
+        method="turn/completed", payload={"turn": {"id": turn_id, "status": "completed"}},
+    ), raising=False)
+    monkeypatch.setattr(session._client, "unregister_turn_notifications", lambda turn_id: None, raising=False)
+    monkeypatch.setattr(session, "_reap_turn_commands", lambda: None)
+
+    first = [event for event in session.events("turn-1") if event.title == "Approvals will come to you"]
+    second = [event for event in session.events("turn-2") if event.title == "Approvals will come to you"]
+
+    assert [event.turn_id for event in first] == ["turn-1"]
+    assert second == []
+    session.close()
+
+
+def test_session_with_a_catalog_keeps_the_reviewer(monkeypatch, tmp_path, catalog):
+    mock_catalog(monkeypatch, catalog)
+    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    assert start.thread_params[0]["approvalsReviewer"] == "auto_review"
+    assert not start.session.reviewer_unavailable
     start.session.close()
 
 
