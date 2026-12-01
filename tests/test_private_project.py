@@ -4155,15 +4155,23 @@ def test_a_desktop_settings_chain_keeps_a_legacy_env_root_made_that_the_user_can
 @posix_only
 @pytest.mark.parametrize(
     ("mode", "group"),
-    [(0o600, OTHER_GID), (0o640, OTHER_GID), (0o604, None)],
-    ids=["owner-only", "read-by-another-group", "read-by-others-but-not-the-users-group"],
+    [(0o600, OTHER_GID), (0o640, OTHER_GID), (0o604, None), (0o044, OTHER_GID)],
+    ids=[
+        "owner-only",
+        "read-by-another-group",
+        "read-by-others-but-not-the-users-group",
+        "read-by-others-but-the-kernel-says-no",
+    ],
 )
 def test_a_desktop_settings_chain_leaves_out_a_legacy_env_root_made_that_the_user_cant_read(
     legacy_home, monkeypatch, caplog, mode, group
 ):
     # Only that file is left out, never ~/.anton, and the warning gives the
     # command that makes it the user's. In the user's own group, the group's
-    # bits decide, whatever the others' bits say.
+    # bits decide, whatever the others' bits say. Where the bits let the
+    # user read and the kernel doesn't, as an access list or a group the
+    # process doesn't hold can make it, the kernel decides: here the file is
+    # really the user's, with no owner bits, so the kernel says no.
     from cowork.common.settings.app_settings import _env_file_chain
 
     legacy = legacy_home / ".anton" / ".env"

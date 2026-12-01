@@ -1029,8 +1029,9 @@ def _roots_file_in_the_anton_home(path: Path) -> UsersFile:
     user owns, and only for the entry's own owner, never a link's target:
 
     * a regular file root owns with one name, or with a second name only the
-      user can have made (_is_own_hard_link), counts as the user's when the
-      user can read it (_user_may_read), and is ROOTS_UNREADABLE when not;
+      user can have made (_is_own_hard_link), counts as the user's when its
+      modes let the user read it (_user_may_read) and the kernel agrees
+      (``os.access``), and is ROOTS_UNREADABLE when not;
     * a link root owns with one name counts when it leads to a regular file
       the user owns.
 
@@ -1060,7 +1061,14 @@ def _roots_file_in_the_anton_home(path: Path) -> UsersFile:
                 return UsersFile.NOT_THE_USERS
             if not stat.S_ISREG(seen.st_mode) or (seen.st_nlink != 1 and not _is_own_hard_link(seen)):
                 return UsersFile.NOT_THE_USERS
-            return UsersFile.THE_USERS if _user_may_read(seen) else UsersFile.ROOTS_UNREADABLE
+            # The bits can say yes where the kernel says no: an access list,
+            # as macOS keeps, or a group os.getgroups lists that the process
+            # doesn't hold, as after the user joined it. A settings chain
+            # that kept such a file would fail on its read, so the kernel is
+            # asked too, as anton's ``_Owners.root_entry`` asks it.
+            if _user_may_read(seen) and os.access(path.name, os.R_OK, dir_fd=folder.fd, follow_symlinks=False):
+                return UsersFile.THE_USERS
+            return UsersFile.ROOTS_UNREADABLE
     except OSError:
         return UsersFile.NOT_THE_USERS
 
@@ -1070,7 +1078,8 @@ def _user_may_read(st: os.stat_result) -> bool:
 
     The group's read bit decides when the user is in the entry's group, and
     the others' read bit when not. Access lists, such as macOS's, are not
-    read. anton's ``_users_access`` reads the same bits.
+    read here: _roots_file_in_the_anton_home asks the kernel as well. anton's
+    ``_users_access`` reads the same bits.
     """
     if st.st_gid == os.getegid() or st.st_gid in os.getgroups():
         return bool(st.st_mode & stat.S_IRGRP)
