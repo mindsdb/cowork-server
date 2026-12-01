@@ -5715,7 +5715,9 @@ def test_another_accounts_link_to_nothing_beside_the_database_is_removed_without
 
 @posix_only
 @pytest.mark.usefixtures("desktop")
-@pytest.mark.parametrize("planted", ["another-accounts-key", "link-to-nothing"])
+@pytest.mark.parametrize(
+    "planted", ["another-accounts-key", "the-users-link-to-nothing", "another-accounts-link-to-nothing"]
+)
 def test_the_desktop_seals_nothing_with_a_master_key_that_isnt_the_users(tmp_path, monkeypatch, planted):
     from cryptography.fernet import Fernet
 
@@ -5734,17 +5736,33 @@ def test_the_desktop_seals_nothing_with_a_master_key_that_isnt_the_users(tmp_pat
         # Followed, a new key would land where the link points.
         elsewhere.parent.mkdir()
         key_path.symlink_to(elsewhere)
+        if planted == "another-accounts-link-to-nothing":
+            report_entries_as_another_accounts(monkeypatch, ".master_key")
     get_app_settings.cache_clear()
     sealing_keys.cache_clear()
     get_fernet.cache_clear()
     try:
-        with pytest.raises(PrivateFolderRefused, match=r"\.master_key belongs to another account on this computer"):
+        with pytest.raises(PrivateFolderRefused) as refused:
             encrypt("the user's API key")
     finally:
         get_app_settings.cache_clear()
         sealing_keys.cache_clear()
         get_fernet.cache_clear()
     assert not elsewhere.exists()
+    shown = private_project.shown_from_home(key_path)
+    if planted == "the-users-link-to-nothing":
+        # Before, the user's own link to a key on a disk that isn't connected
+        # was refused as another account's key.
+        assert refused.value.reason == "link_to_nothing"
+        assert str(refused.value) == (
+            f"{shown} is a link to nothing, so Cowork can't read the key that seals your settings. Reconnect the "
+            "disk or folder that holds the key, or move the key into place, and restart Cowork. Or remove the "
+            "link, and Cowork makes a new key: the settings it sealed before, such as API keys, then need to be "
+            "entered again."
+        )
+    else:
+        assert refused.value.reason == "another_account"
+        assert str(refused.value).startswith(f"{shown} belongs to another account on this computer")
 
 
 @posix_only

@@ -167,12 +167,29 @@ def _refuse_a_key_that_isnt_the_users(key_path: Path) -> None:
     umask allowed it. A key another account put there is one that account
     knows, so it could open every secret sealed with it, and a link there
     would send a new key wherever it points. A missing file passes, and the
-    caller makes the key. The owners are is_the_users_file's.
+    caller makes the key. The owners are is_the_users_file's. The user's own
+    link to nothing, such as one to a key on a disk that isn't connected, is
+    refused too, with reason ``link_to_nothing`` and a message that says so
+    (is_the_users_link_to_nothing): a new key there would leave the settings
+    sealed with the old one unreadable.
     """
-    from cowork.common.private_project import PrivateFolderRefused, is_the_users_file, shown_from_home
+    from cowork.common.private_project import (
+        PrivateFolderRefused,
+        is_the_users_file,
+        is_the_users_link_to_nothing,
+        shown_from_home,
+    )
 
     if not os.path.lexists(key_path) or is_the_users_file(key_path):
         return
+    if is_the_users_link_to_nothing(key_path):
+        raise PrivateFolderRefused(
+            f"{shown_from_home(key_path)} is a link to nothing, so Cowork can't read the key that seals your "
+            "settings. Reconnect the disk or folder that holds the key, or move the key into place, and restart "
+            "Cowork. Or remove the link, and Cowork makes a new key: the settings it sealed before, such as API "
+            "keys, then need to be entered again.",
+            reason="link_to_nothing",
+        )
     raise PrivateFolderRefused(
         f"{shown_from_home(key_path)} belongs to another account on this computer, or is a link to a file that "
         "isn't yours, so Cowork won't seal your settings with it: that account could open them. Remove it, or "

@@ -873,6 +873,27 @@ def is_the_users_file(path: Path) -> bool:
         return False
 
 
+def is_the_users_link_to_nothing(path: Path) -> bool:
+    """Whether ``path`` names a link of the user's own, by its own owner, that leads to nothing: a missing target, a loop, or a path through a file.
+
+    The owners are the private folder's, as check_sqlite_file reads them
+    (_sqlite_entry_is_the_users). False for anything else, and for an entry
+    whose owner can't be read.
+    """
+    try:
+        with pinned_dir(path.parent) as folder:
+            seen = dir_lstat(folder, path.name)
+            if not _is_link(seen) or not _sqlite_entry_is_the_users(folder, path, seen=seen, link=False):
+                return False
+            try:
+                dir_stat(folder, path.name, follow_symlinks=True)
+            except OSError as exc:
+                return exc.errno in _LINK_TO_NOTHING_ERRNOS
+            return False
+    except OSError:
+        return False
+
+
 class SqliteFileCheck(StrEnum):
     """What check_sqlite_file found at a SQLite file's name, and whether it removed it."""
 
