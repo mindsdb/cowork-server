@@ -248,6 +248,22 @@ def test_remote_backend_selected(monkeypatch):
     assert called["buffer"] is kwargs["buffer"]
 
 
+def test_memory_off_reaches_the_remote_producer_through_select_producer(monkeypatch):
+    """handle() computes memory_off once and must thread it through
+    _select_producer into _produce_remote: a dropped kwarg here would bring
+    back project memory and the pod's global mount with every other test
+    (which pass it directly to stream_remote_replies) still green."""
+    monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
+    handler = _handler()
+    handler._produce = lambda **kwargs: (_ for _ in ()).throw(AssertionError("must route remote"))
+    called = {}
+    handler._produce_remote = lambda **kwargs: called.update(kwargs)
+
+    handler._select_producer(**_kwargs(memory_off=True))
+
+    assert called["memory_off"] is True
+
+
 async def _no_earlier_answers(*, conversation_id, scope):
     """The earlier answers' read, finding none, so a turn's figures keep the
     origins this turn gives them."""
@@ -430,6 +446,36 @@ async def test_produce_remote_passes_project_memory_to_turnqueue(monkeypatch):
     )
 
     assert captured["memory"] == expected
+
+
+@pytest.mark.asyncio
+async def test_memory_off_remote_turn_sends_no_project_memory_block(monkeypatch):
+    """A memory-off cloud turn must not hand the pod project memory that
+    exists on disk: _read_remote_turn_inputs(with_memory=not memory_off)
+    is the only thing standing between a stored lesson and the job."""
+    saved = {}
+    handler = _remote_handler(monkeypatch, saved)
+    stored = {"project": {"rules": "shared", "lessons": "learned"}}
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: stored))
+    captured = {}
+
+    async def fake_replies(**kwargs):
+        captured.update(kwargs)
+        yield "turn_completed", {}
+
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
+
+    await handler._produce_remote(
+        conv_id=uuid4(),
+        input_text="hi",
+        original_content="hi",
+        model="anton",
+        harness_id="anton",
+        buffer=_FakeBuffer(),
+        memory_off=True,
+    )
+
+    assert captured["memory"] is None
 
 
 @pytest.mark.asyncio

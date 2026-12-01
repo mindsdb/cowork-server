@@ -196,7 +196,7 @@ def refused_for_shutdown(monkeypatch, caplog, due_schedule):
     import cowork.handlers.responses as responses_mod
 
     class ClosedRegistryHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -299,7 +299,7 @@ async def test_a_run_whose_turn_claim_redis_cannot_answer_leaves_its_slot_due_an
     from _fakes import UnreachableRedis
 
     class ClaimingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -344,7 +344,7 @@ async def test_a_run_a_shutdown_cancels_before_its_turn_starts_tells_its_owner_n
     starting = asyncio.Event()
 
     class StartingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -386,7 +386,7 @@ async def test_a_run_a_shutdown_cancels_mid_turn_is_saved_failed_and_its_slot_st
     streaming = asyncio.Event()
 
     class MidTurnHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):

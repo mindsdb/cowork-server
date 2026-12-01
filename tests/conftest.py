@@ -241,16 +241,25 @@ def cleanup_tmp_projects(tmp_path):
     from cowork.models.artifact_location import ArtifactLocation
     from cowork.models.conversation import Conversation
     from cowork.models.project import Project
+    from cowork.models.project_repository import ProjectRepository
     from cowork.models.shared_resource import SharedResourceAttribution
     from cowork.models.task_object import TaskObject
+    from cowork.services.projects import GENERAL_PROJECT_ID
 
     yield
 
     engine = get_engine(get_app_settings().database.uri)
     with Session(engine) as session:
+        # Never the seeded general row. A project listing re-points it under
+        # this test's root (keep_seeded_general_path puts it back after), and
+        # deleting it would leave every later test in the worker with no
+        # default project.
         leaked_ids = list(
             session.exec(
-                select(Project.id).where(Project.path.startswith(tmp_path.as_posix()))
+                select(Project.id).where(
+                    Project.path.startswith(tmp_path.as_posix()),
+                    Project.id != GENERAL_PROJECT_ID,
+                )
             ).all()
         )
         if not leaked_ids:
@@ -258,6 +267,7 @@ def cleanup_tmp_projects(tmp_path):
         session.exec(delete(TaskObject).where(TaskObject.project_id.in_(leaked_ids)))
         session.exec(delete(ArtifactLocation).where(ArtifactLocation.project_id.in_(leaked_ids)))
         session.exec(delete(Conversation).where(Conversation.project_id.in_(leaked_ids)))
+        session.exec(delete(ProjectRepository).where(ProjectRepository.project_id.in_(leaked_ids)))
         # `artifact_resource_key` always starts with "<project_id>/".
         session.exec(
             delete(SharedResourceAttribution).where(
@@ -799,6 +809,20 @@ def without_gc_pauses():
         yield
     finally:
         gc.enable()
+
+
+@pytest.fixture
+def websites_setting(monkeypatch):
+    """Sets COWORK_ARTIFACT_WEBSITES; the settings cache is cleared after each
+    change and at teardown, even when the test fails."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    def set_to(value: str) -> None:
+        monkeypatch.setenv("COWORK_ARTIFACT_WEBSITES", value)
+        get_app_settings.cache_clear()
+
+    yield set_to
+    get_app_settings.cache_clear()
 
 
 @pytest.fixture
