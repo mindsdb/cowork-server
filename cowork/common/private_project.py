@@ -32,7 +32,8 @@ probe file tells it apart from a folder another account owns. On a local
 Windows volume a foreign owner is refused without a probe.
 
 anton and cowork apply the same rules to the folders they protect, and pin the
-same access-list cases (sddl_is_owner_only).
+same access-list cases (sddl_is_owner_only, which says where anton's check
+differs).
 
 A file in a folder the user had before the upgrade, such as ~/.anton/.env or
 the OAuth state file in the Cowork home, is read only when it is the user's
@@ -442,8 +443,13 @@ def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
     can name one of the three (_trustee_is), so any other alias counts as
     another account, and the
     apply that follows replaces the list with one that holds none
-    (_protect_windows_directory). anton's ``_sddl_is_owner_only`` and
-    cowork's ``sddlIsOwnerOnly`` read a list by the same rule.
+    (_protect_windows_directory). cowork's ``sddlIsOwnerOnly`` reads a list
+    by the same rule. anton's ``_sddl_is_owner_only`` gives the same answer
+    for every row of the SDDL table all three pin, and differs for a
+    callback entry written without a condition, such as
+    ``(XD;OICI;0x2;;;S-1-5-21-9-9-9-1500)`` or ``(XA;OICI;FA;;;SY)``: this
+    check reads such an entry by its kind, as a deny or as a grant to the
+    account it names, where anton's fails on it. All three applies drop it.
 
     ``sddl`` holds the list alone, as _dacl_sddl writes it, and is read
     whole or not at all: a list with an entry this doesn't read, such as a
