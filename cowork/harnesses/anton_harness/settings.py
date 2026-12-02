@@ -221,6 +221,17 @@ _DATASOURCES_FILE_LEFT_OUT = {
         "Left anton's datasources.md out of the data sources: root or an administrator made it, and Cowork "
         "couldn't check what it leads to. Restart Cowork to try again"
     ),
+    UsersFile.OTHER_NAME: (
+        "Left anton's datasources.md out of the data sources: root or an administrator owns it, and it has "
+        "another name, which another account may have made. Delete it, with sudo if root owns the folder that "
+        "holds it, and restart Cowork. Don't change its owner, with sudo chown on ~/.anton or otherwise: that would "
+        "change it at every name"
+    ),
+    UsersFile.ADMINISTRATORS: (
+        "Left anton's datasources.md out of the data sources: root or an administrator owns it, and Cowork takes "
+        "such an entry as yours only in a ~/.anton you own, as a regular file root made there or a link root or "
+        "an administrator made there. Remove it, or make it yours, and restart Cowork"
+    ),
     UsersFile.NOT_THE_USERS: (
         "Left anton's datasources.md out of the data sources: another account owns it, or it is a link to "
         "a file that isn't yours. Remove it, or ask an administrator to, and restart Cowork"
@@ -249,6 +260,17 @@ _DATASOURCES_FILE_NOT_REWRITTEN = {
     UsersFile.UNCHECKED: (
         "{shown} is a link root or an administrator made, and Cowork couldn't check what it leads to, so Cowork "
         "won't add the {engine} engine to it. Try again."
+    ),
+    UsersFile.OTHER_NAME: (
+        "{shown} belongs to root or an administrator and has another name, which another account may have made, "
+        "so Cowork won't add the {engine} engine to it. Delete it, with sudo if root owns the folder that holds "
+        "it, and try again. Don't change its owner, with sudo chown on ~/.anton or otherwise: that would change it "
+        "at every name."
+    ),
+    UsersFile.ADMINISTRATORS: (
+        "{shown} belongs to root or an administrator, and Cowork takes such an entry as yours only in a ~/.anton "
+        "you own, as a regular file root made there or a link root or an administrator made there, so Cowork "
+        "won't add the {engine} engine to it. Remove it, or make it yours, and try again."
     ),
     UsersFile.NOT_THE_USERS: (
         "{shown} belongs to another account on this computer, or is a link to a file "

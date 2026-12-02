@@ -1106,6 +1106,17 @@ class UsersFile(StrEnum):
     #: resolution failed for a reason another try may not meet, such as EIO,
     #: EMFILE or ENAMETOOLONG. It is left unread.
     UNCHECKED = "unchecked"
+    #: A file or a link root or an administrator owns that has another name,
+    #: which another account may have made, as any account can on macOS in a
+    #: folder it can write, except root's file in ``~/.anton`` whose other
+    #: name only the user can have made (_is_own_hard_link). A change of its
+    #: owner would change it at every name, so its warning says to delete it.
+    OTHER_NAME = "other_name"
+    #: Another entry root or an administrator owns: one outside a
+    #: ``~/.anton`` the user owns, such as root's ``.env`` in the Cowork
+    #: home, or one there that is neither root's regular file nor a link,
+    #: such as an administrator's file.
+    ADMINISTRATORS = "administrators"
     #: Anything else, such as another account's file, or a link to one.
     NOT_THE_USERS = "not_the_users"
 
@@ -1124,7 +1135,8 @@ def check_the_users_file(path: Path) -> UsersFile:
     administrator made there, counts too when the user can use what it
     holds, and the other ROOTS_ values say why one is left unread
     (_roots_file_in_the_anton_home), as anton's own checks of ``~/.anton``
-    take them. Every other file is NOT_THE_USERS.
+    take them. Root's or an administrator's other entries are OTHER_NAME
+    or ADMINISTRATORS, and every other file is NOT_THE_USERS.
     """
     return _judge_the_users_file(path).found
 
@@ -1175,13 +1187,17 @@ def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
       or to neither a file nor a folder is ROOTS_UNREADABLE. Any other
       failure of its resolution, such as EIO, is UNCHECKED.
 
-    Anything else is NOT_THE_USERS: a file root owns with another name, which
-    any account can give root's file on macOS, the user's own link to a file
-    that isn't the user's or to a folder, a file in any other folder,
-    such as a project's ``.anton`` or the Cowork home, and every file for a
-    process that runs as root. So is a file that can't be read, here or by
-    an lstat. A THE_USERS finding carries the stat of root's file, or of
-    the file root's link leads to.
+    Root's or an administrator's file or link with another name, which any
+    account can give root's file on macOS, is OTHER_NAME, and root's or an
+    administrator's other entries the rules above don't take are
+    ADMINISTRATORS, such as an administrator's file in ``~/.anton`` or root's
+    file in any other folder, such as a project's ``.anton`` or the Cowork
+    home, so a warning names neither as another account's. Anything else is
+    NOT_THE_USERS: another account's entry, the user's own link to a file
+    that isn't the user's or to a folder, and every file for a process that
+    runs as root. So is a file that can't be read, here or by an lstat. A
+    THE_USERS finding carries the stat of root's file, or of the file root's
+    link leads to.
     """
     if os.name == "nt" or os.geteuid() == 0:
         return _JudgedFile(UsersFile.NOT_THE_USERS)
@@ -1189,18 +1205,21 @@ def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
     anton_home = Path.home() / ".anton"
     try:
         with pinned_dir(path.parent) as folder:
-            held = os.fstat(folder.fd)
-            if held.st_uid != euid or not os.path.samestat(held, os.stat(anton_home)):
-                return _JudgedFile(UsersFile.NOT_THE_USERS)
             seen = dir_lstat(folder, path.name)
+            if seen.st_uid == euid or not is_administrator(seen.st_uid):
+                return _JudgedFile(UsersFile.NOT_THE_USERS)
+            if (
+                not stat.S_ISDIR(seen.st_mode)
+                and seen.st_nlink != 1
+                and not (seen.st_uid == 0 and stat.S_ISREG(seen.st_mode) and _is_own_hard_link(seen))
+            ):
+                return _JudgedFile(UsersFile.OTHER_NAME)
+            if not _is_the_users_anton_home(folder, anton_home):
+                return _JudgedFile(UsersFile.ADMINISTRATORS)
             if stat.S_ISLNK(seen.st_mode):
-                if seen.st_uid == euid or seen.st_nlink != 1 or not is_administrator(seen.st_uid):
-                    return _JudgedFile(UsersFile.NOT_THE_USERS)
                 return _roots_link_in_the_anton_home(folder, path.name, seen=seen, anton_home=anton_home)
-            if seen.st_uid != 0:
-                return _JudgedFile(UsersFile.NOT_THE_USERS)
-            if not stat.S_ISREG(seen.st_mode) or (seen.st_nlink != 1 and not _is_own_hard_link(seen)):
-                return _JudgedFile(UsersFile.NOT_THE_USERS)
+            if seen.st_uid != 0 or not stat.S_ISREG(seen.st_mode):
+                return _JudgedFile(UsersFile.ADMINISTRATORS)
             if seen.st_mode & _SHARED_WRITE_BITS:
                 return _JudgedFile(UsersFile.ROOTS_WRITABLE)
             # The bits can say yes where the kernel says no: an access list,
@@ -1213,6 +1232,15 @@ def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
             return _JudgedFile(UsersFile.ROOTS_UNREADABLE)
     except OSError:
         return _JudgedFile(UsersFile.NOT_THE_USERS)
+
+
+def _is_the_users_anton_home(folder: PinnedDir, anton_home: Path) -> bool:
+    """Whether the open ``folder`` is ``anton_home``, the user's ``~/.anton``, and the user owns it."""
+    held = os.fstat(folder.fd)
+    try:
+        return held.st_uid == os.geteuid() and os.path.samestat(held, os.stat(anton_home))
+    except OSError:
+        return False
 
 
 def _roots_link_in_the_anton_home(
@@ -1445,6 +1473,16 @@ _SETTINGS_FILE_LEFT_OUT = {
         "Left %s out of the settings: root or an administrator made it, and Cowork couldn't check what it leads "
         "to. Restart Cowork to try again"
     ),
+    UsersFile.OTHER_NAME: (
+        "Left %s out of the settings: root or an administrator owns it, and it has another name, which another "
+        "account may have made. Delete it, with sudo if root owns the folder that holds it, and restart Cowork. "
+        "Don't change its owner, with sudo chown on ~/.anton or otherwise: that would change it at every name"
+    ),
+    UsersFile.ADMINISTRATORS: (
+        "Left %s out of the settings: root or an administrator owns it, and Cowork takes such an entry as yours "
+        "only in a ~/.anton you own, as a regular file root made there or a link root or an administrator made "
+        "there. Remove it, or make it yours, and restart Cowork"
+    ),
     UsersFile.NOT_THE_USERS: (
         "Left %s out of the settings: another account owns it, or it is a link to a file that isn't "
         "yours. Remove it, or ask an administrator to, and restart Cowork"
@@ -1469,7 +1507,12 @@ def env_file_may_be_read(path: Path) -> bool:
     another account can change, says to delete it after that command. For
     root's file that its group or others can write, it asks the user to check
     what the file holds first, since the chown makes the file one the
-    settings read, as anton's start asks.
+    settings read, as anton's start asks. Root's or an administrator's file
+    or link with a second name gets a warning that says to delete it and
+    not to change its owner (OTHER_NAME), and any other entry of root's or
+    an administrator's that the rule doesn't take, such as root's file in
+    the Cowork home, one that names root or an administrator
+    (ADMINISTRATORS), never another account.
     """
     if not os.path.lexists(path):
         return True

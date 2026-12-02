@@ -3145,10 +3145,22 @@ def test_each_way_a_file_in_the_anton_home_is_left_out_has_its_own_warning_and_r
         refusal = settings._DATASOURCES_FILE_NOT_REWRITTEN[found].format(shown="~/x", engine="e")
         assert "~/x" in refusal and "the e engine" in refusal
         roots = found.value.startswith("roots_")
-        for message in (private_project._SETTINGS_FILE_LEFT_OUT[found], settings._DATASOURCES_FILE_LEFT_OUT[found]):
+        for message in (
+            private_project._SETTINGS_FILE_LEFT_OUT[found],
+            settings._DATASOURCES_FILE_LEFT_OUT[found],
+            refusal,
+        ):
             # The command keeps its trailing slash, which follows a ~/.anton that is a link.
             assert (private_project.ROOTS_ANTON_HOME_FIX in message) is roots
-            assert ("Remove it" in message) is (found is private_project.UsersFile.NOT_THE_USERS)
+            assert ("Remove it" in message) is (
+                found in (private_project.UsersFile.NOT_THE_USERS, private_project.UsersFile.ADMINISTRATORS)
+            )
+            # Root and an administrator are named as such, never as another account.
+            assert ("another account owns it" in message or "belongs to another account" in message) is (
+                found is private_project.UsersFile.NOT_THE_USERS
+            )
+            # chown would change an entry with another name at every name.
+            assert ("Don't change its owner" in message) is (found is private_project.UsersFile.OTHER_NAME)
 
 
 @posix_only
@@ -6029,6 +6041,7 @@ def test_a_desktop_settings_chain_passes_over_a_link_root_made_that_leads_to_no_
         "a-link-with-a-second-name",
         "in-the-cowork-home",
         "in-an-anton-home-another-account-owns",
+        "an-administrators-file",
     ],
 )
 def test_a_desktop_settings_chain_leaves_out_an_env_root_owns_that_root_alone_cant_have_made_there(
@@ -6036,7 +6049,10 @@ def test_a_desktop_settings_chain_leaves_out_an_env_root_owns_that_root_alone_ca
 ):
     # On macOS any account can give root's file a second name, or link to
     # it, in a folder it can write; the rule holds only in a ~/.anton the
-    # user owns; and only ~/.anton takes root's files, as anton does.
+    # user owns; and only ~/.anton takes root's files, as anton does. The
+    # warning names root or an administrator, never another account, and
+    # says to delete a name another account may have made rather than to
+    # change its owner, which would change it at every name.
     from cowork.common.settings.app_settings import _env_file_chain
 
     legacy = legacy_home / ".anton" / ".env"
@@ -6064,16 +6080,25 @@ def test_a_desktop_settings_chain_leaves_out_an_env_root_owns_that_root_alone_ca
         home_env.chmod(0o644)
         report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID)
         kept.remove(str(home_env))
-    else:
+    elif case == "in-an-anton-home-another-account-owns":
         legacy.write_text(text, encoding="utf-8")
         legacy.chmod(0o644)
         report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID)
         report_folders_as_another_accounts(monkeypatch)
         kept.remove(str(legacy))
+    else:
+        legacy.write_text(text, encoding="utf-8")
+        legacy.chmod(0o644)
+        _use_directory(monkeypatch, _directory(admin=True))
+        report_entries_as_another_accounts(monkeypatch, ".env", uid=ADMIN_UID)
+        kept.remove(str(legacy))
     caplog.set_level(logging.WARNING, logger=LOGGER)
 
     assert _env_file_chain() == kept
-    assert [reason for reason, _shown, _message in _settings_left_out(caplog)] == ["not_the_users"]
+    [(reason, _shown, message)] = _settings_left_out(caplog)
+    assert reason == ("other_name" if "second-name" in case else "administrators")
+    assert "root or an administrator owns it" in message
+    assert "another account owns" not in message
 
 
 @posix_only
@@ -6087,7 +6112,7 @@ def test_a_projects_anton_keeps_the_strict_rule_for_an_env_root_owns(project, mo
     report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID)
 
     assert private_project.env_file_may_be_read(env) is False
-    assert private_project.check_the_users_file(env) is private_project.UsersFile.NOT_THE_USERS
+    assert private_project.check_the_users_file(env) is private_project.UsersFile.ADMINISTRATORS
 
 
 @posix_only
