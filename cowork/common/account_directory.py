@@ -40,6 +40,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import NamedTuple
 
+from cowork.common.launch_environment import launch_value
+
 #: The groups whose members can already act as root: macOS's ``admin``, and
 #: on Linux ``sudo`` (Debian, Ubuntu), ``wheel`` (Fedora, Arch) and ``admin``
 #: (older Ubuntu). cowork's ``ADMINISTRATOR_GROUPS`` names the same ones.
@@ -264,10 +266,15 @@ def _list_linux_directory(nsswitch: Path) -> tuple[list[_Account], list[_Group]]
 
 
 def _org_mode() -> bool:
-    """Whether the server runs in org tenancy, where it starts no process (tests/test_no_subprocess_static.py)."""
-    from cowork.common.settings.app_settings import get_app_settings
+    """Whether the server runs in org tenancy, where it starts no process (tests/test_no_subprocess_static.py).
 
-    return get_app_settings().tenancy_mode == "org"
+    It reads COWORK_TENANCY_MODE from the launch environment, as the
+    settings chain does (app_settings._env_file_chain), and never the
+    settings: the desktop's chain reads the directory while app_settings is
+    still importing, through env_file_may_be_read, before get_app_settings
+    exists.
+    """
+    return launch_value("COWORK_TENANCY_MODE") == "org"
 
 
 def _dscl_output(args: Sequence[str]) -> str | None:

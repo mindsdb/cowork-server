@@ -136,18 +136,13 @@ def test_an_org_server_starts_no_process_to_read_the_directory(monkeypatch):
     # and only the desktop's checks read the directory.
     import subprocess
 
-    from cowork.common.settings.app_settings import get_app_settings
-
     def spawned(*_args, **_kwargs):
         raise AssertionError("an org server must start no process")
 
     monkeypatch.setattr(subprocess, "run", spawned)
     monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
-    get_app_settings.cache_clear()
-    try:
-        assert read_account_directory(platform="darwin", user="me") is None
-    finally:
-        get_app_settings.cache_clear()
+
+    assert read_account_directory(platform="darwin", user="me") is None
 
 
 @posix_only

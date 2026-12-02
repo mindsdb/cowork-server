@@ -4670,6 +4670,52 @@ def test_a_desktop_settings_chain_leaves_out_a_legacy_env_that_isnt_the_users(le
     ]
 
 
+_IMPORT_THE_SETTINGS_WITH_ANOTHER_ACCOUNTS_LINK_AT_THE_LEGACY_ENV = """
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from tests._private_folders import report_identities_as
+
+report_identities_as(pytest.MonkeyPatch(), Path.home() / ".anton" / ".env", uid=int(sys.argv[1]))
+
+from cowork.common.settings.app_settings import Settings
+
+print(json.dumps(Settings.model_config["env_file"]))
+"""
+
+#: A uid no account on a test host has, so the account directory names it
+#: neither the user nor an administrator.
+_NO_ACCOUNTS_UID = 4242
+
+
+@posix_only
+def test_a_desktop_server_imports_its_settings_when_another_accounts_link_is_at_the_legacy_env(tmp_path):
+    # The settings class builds its env-file chain while app_settings is still
+    # importing, and the check of another account's link at ~/.anton/.env reads
+    # the real account directory (is_administrator), which on macOS starts
+    # dscl behind an org-mode guard. That guard must not import app_settings.
+    home = tmp_path / "home"
+    (home / ".anton").mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere.env"
+    elsewhere.write_text("COWORK_SERVER_PORT=1\n", encoding="utf-8")
+    legacy = home / ".anton" / ".env"
+    legacy.symlink_to(elsewhere)
+
+    done = _fresh_python(
+        _IMPORT_THE_SETTINGS_WITH_ANOTHER_ACCOUNTS_LINK_AT_THE_LEGACY_ENV,
+        str(_NO_ACCOUNTS_UID),
+        home=home,
+        env={"COWORK_PRIVATE_PROJECT_DIRS": "true"},
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert str(legacy) not in json.loads(done.stdout.splitlines()[-1])
+    assert "Left ~/.anton/.env out of the settings: another account owns it" in done.stderr
+
+
 @posix_only
 @pytest.mark.parametrize("launcher", ["desktop", "managed"])
 def test_a_settings_chain_keeps_a_legacy_env_that_is_the_users_or_off_the_desktop(legacy_home, monkeypatch, launcher):
