@@ -1341,7 +1341,9 @@ def _judge_the_users_file(path: Path) -> _JudgedFile:
     while the check looked counts whatever that account's program answers,
     even when it refuses a look at its folder by path, and a link it serves
     to whichever file it likes counts too. A reader then opens only the
-    file the look judged, on the same device (_opened_is_the_judged_file).
+    file the look judged, on the same device (_opened_is_the_judged_file),
+    and finds the opened file's own mount in a table read after the open
+    (_opened_files_mount).
     """
     try:
         listed = _others_fuse_devices()
@@ -1488,8 +1490,47 @@ def _others_fuse_devices() -> frozenset[int]:
     the lines whose filesystem type starts with ``fuse`` are parsed, since a
     settings object reads its files, and so this table, at each build.
     """
-    fuse_lines = "\n".join(line for line in _read_mount_table().splitlines() if " - fuse" in line)
+    return _others_fuse_devices_in(_read_mount_table())
+
+
+def _others_fuse_devices_in(table: str) -> frozenset[int]:
+    """_others_fuse_devices for the mount table ``table``, parsing only its FUSE lines."""
+    fuse_lines = "\n".join(line for line in table.splitlines() if " - fuse" in line)
     return frozenset(mount.device for mount in _parse_mount_table(fuse_lines) if _is_fuse_of_another_account(mount))
+
+
+def _opened_files_mount(fd: int) -> UsersFile | None:
+    """OTHERS_FUSE when Linux's mount table, read now, lists the mount of the file open as ``fd`` as a FUSE mount another account made; MOUNT_UNCHECKED when it lists no mount with that file's mount ID, or can't be read; None otherwise.
+
+    A checked read asks this after its open (read_checked_file). Another
+    account can remove its mount after the check and make it again before
+    the open, and the kernel may give the new mount the same device, whose
+    program reports the same file number and owner, so the device check
+    passes (_opened_is_the_judged_file). The opened file's own mount
+    (_mount_id) is what the open reached, whenever it was made. A mount
+    detached while the file stays open goes on serving the file but leaves
+    the table, so an ID the table doesn't list doesn't count, and the
+    kernel gives no other mount that ID while the file holds it. Where
+    Linux gives no mount ID, the opened file's device is compared with the
+    FUSE mounts another account made (_others_fuse_devices_in). None off
+    Linux and where there is no /proc, at once.
+    """
+    try:
+        table = _read_mount_table()
+        if not table:
+            return None
+        mount_id = _mount_id(fd)
+        if mount_id is None:
+            return UsersFile.OTHERS_FUSE if os.fstat(fd).st_dev in _others_fuse_devices_in(table) else None
+        line = next((line for line in table.splitlines() if line.startswith(f"{mount_id} ")), None)
+        if line is None:
+            return UsersFile.MOUNT_UNCHECKED
+        mounts = _parse_mount_table(line)
+        if mounts and _is_fuse_of_another_account(mounts[0]):
+            return UsersFile.OTHERS_FUSE
+    except OSError:
+        return UsersFile.MOUNT_UNCHECKED
+    return None
 
 
 def _on_others_fuse(path: Path, devices: frozenset[int]) -> bool:
@@ -2030,7 +2071,9 @@ class CheckedRead(NamedTuple):
 
     #: The bytes of the file the check judged; None for a missing file and for one left out.
     data: bytes | None = None
-    #: What check_the_users_file found for a file it left out; None otherwise.
+    #: What check_the_users_file found for a file it left out, or what the
+    #: opened file's own mount is when that leaves it out
+    #: (_opened_files_mount); None otherwise.
     found: UsersFile | None = None
     #: True for a file left out because another file took its name at each try.
     changed: bool = False
@@ -2060,9 +2103,12 @@ def read_checked_file(path: Path) -> CheckedRead:
     reads the mount table before and after it looks at the file
     (_judge_the_users_file), so a file on a FUSE mount another account made
     after an earlier check, or while this one looked, doesn't count either
-    (OTHERS_FUSE), and a mount made after the check gives the opened file
+    (OTHERS_FUSE). A mount made after the check gives the opened file
     another device than the file the check judged, so the read checks
-    again. When the open fails at each try, its
+    again, and the read then finds the opened file's own mount in a table
+    read after the open, so a mount removed and made again on the same
+    device in between doesn't count either (_opened_files_mount). When the
+    open fails at each try, its
     last error raises, and so does an error of the read, as a read by name
     raised them.
     """
@@ -2085,6 +2131,9 @@ def read_checked_file(path: Path) -> CheckedRead:
         failure = None
         with os.fdopen(fd, "rb") as stream:
             if _opened_is_the_judged_file(fd, path, judged=judged.seen):
+                mount = _opened_files_mount(fd)
+                if mount is not None:
+                    return CheckedRead(found=mount)
                 return CheckedRead(data=stream.read())
     if failure is not None:
         raise failure

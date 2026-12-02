@@ -7856,6 +7856,109 @@ def test_a_desktop_read_of_a_settings_file_takes_no_link_root_made_whose_way_pas
     assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("others_fuse", "~/.anton/.env")]
 
 
+def _root_mount_line(*, mount_id: str = "30") -> str:
+    """One line of Linux's mount table: root's ext4 mount of the root folder, with ID ``mount_id``."""
+    return f"{mount_id} 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw"
+
+
+def _mount_table_after_the_check(monkeypatch, after: str | Exception) -> list[str]:
+    """Make the check's two reads of the mount table list no mount, and every later read give ``after``, or raise it.
+
+    Returns a record of each read, in order.
+    """
+    reads: list[str] = []
+
+    def table() -> str:
+        reads.append("check" if len(reads) < 2 else "after-the-open")
+        if reads[-1] == "check":
+            return ""
+        if isinstance(after, Exception):
+            raise after
+        return after
+
+    monkeypatch.setattr(private_project, "_read_mount_table", table)
+    return reads
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("listed-again", "others_fuse"),
+        ("detached-again-after-the-open", "mount_unchecked"),
+        ("no-mount-id", "others_fuse"),
+    ],
+)
+def test_a_desktop_read_of_a_settings_file_reads_nothing_from_a_mount_removed_after_its_check_and_made_again_on_the_same_device(
+    legacy_home, monkeypatch, caplog, case, reason
+):
+    # Another account's mount is on the Cowork home while the check looks,
+    # gone at both of the check's reads of the mount table, and made again
+    # before the open. The kernel may give it the same device, and its
+    # program serves the same file number and owner, so the opened file
+    # passes as the one the check judged. The read then finds the opened
+    # file's own mount in a table read after the open: listed as that
+    # account's FUSE mount, or, once that account detaches it again while the
+    # file stays open, not listed at all. Where Linux gives no mount ID, the
+    # opened file's device decides. Before, the read returned the file.
+    env = legacy_home / ".cowork" / ".env"
+    _write_private(env, "COWORK_AUTH_TOKEN=the-users-token\n")
+    report_devices_as(monkeypatch, env.parent, env, device=_FUSE_DEVICE)
+    _use_directory(monkeypatch, _directory())
+    after = _root_mount_line() if case == "detached-again-after-the-open" else _mount_line(device=_FUSE_DEVICE)
+    reads = _mount_table_after_the_check(monkeypatch, after + "\n")
+    monkeypatch.setattr(private_project, "_mount_id", lambda fd: None if case == "no-mount-id" else "977")
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.read_settings_file(env) is None
+    assert reads == ["check", "check", "after-the-open"]
+    assert [(found, shown) for found, shown, _ in _settings_left_out(caplog)] == [(reason, "~/.cowork/.env")]
+
+
+@posix_only
+def test_a_desktop_read_of_a_settings_file_reads_it_when_the_table_after_the_open_lists_its_own_mount_as_no_other_accounts(
+    legacy_home, monkeypatch, caplog
+):
+    # The table read after the open lists another account's FUSE mount
+    # elsewhere, and the opened file's own mount as root's ext4 one, so the
+    # file is read: only the opened file's own mount decides.
+    env = legacy_home / ".cowork" / ".env"
+    _write_private(env, "COWORK_AUTH_TOKEN=the-users-token\n")
+    _use_directory(monkeypatch, _directory())
+    _mount_table_after_the_check(monkeypatch, f"{_root_mount_line()}\n{_mount_line(device=_FUSE_DEVICE)}\n")
+    monkeypatch.setattr(private_project, "_mount_id", lambda fd: "30")
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.read_settings_file(env) == b"COWORK_AUTH_TOKEN=the-users-token\n"
+    assert _settings_left_out(caplog) == []
+
+
+@posix_only
+@pytest.mark.parametrize("failure", ["the-table", "the-mount-id"])
+def test_a_desktop_read_of_a_settings_file_reads_nothing_when_it_cant_check_the_opened_files_mount(
+    legacy_home, monkeypatch, caplog, failure
+):
+    # An error reading the table after the open, or the opened file's mount
+    # ID, such as EMFILE, leaves the file out with a warning to try again,
+    # rather than read it unchecked.
+    env = legacy_home / ".cowork" / ".env"
+    _write_private(env, "COWORK_AUTH_TOKEN=the-users-token\n")
+    emfile = OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+    if failure == "the-table":
+        _mount_table_after_the_check(monkeypatch, emfile)
+    else:
+        _mount_table_after_the_check(monkeypatch, _root_mount_line() + "\n")
+
+        def mount_id(fd):
+            raise emfile
+
+        monkeypatch.setattr(private_project, "_mount_id", mount_id)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.read_settings_file(env) is None
+    assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("mount_unchecked", "~/.cowork/.env")]
+
+
 @posix_only
 @pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize("when", ["at-the-start", "after-the-start"])
@@ -8024,6 +8127,20 @@ def test_on_linux_the_server_reads_its_own_mount_table():
     # The table always lists the mount that holds the root folder.
     assert private_project._parse_mount_table(private_project._read_mount_table())
     assert isinstance(private_project._others_fuse_devices(), frozenset)
+
+
+@linux_only
+def test_on_linux_the_mount_table_lists_an_opened_files_own_mount(tmp_path):
+    # A checked read finds the opened file's own mount in the table read
+    # after the open, by its fdinfo mount ID, so a file on an ordinary mount
+    # reads as on no other account's FUSE mount, not as one it can't check.
+    settings = tmp_path / ".env"
+    settings.write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
+    fd = os.open(settings, os.O_RDONLY)
+    try:
+        assert private_project._opened_files_mount(fd) is None
+    finally:
+        os.close(fd)
 
 
 def _antons_private_home():
