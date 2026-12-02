@@ -59,6 +59,7 @@ NEVER_COPIED = {
     "discovery.json": "{}",
     "openapi.json": "{}",
     ".anton_state.db": "state",
+    ".anton_backend.json": '{"pid": 1, "start_time": 0, "port": 1, "script": "backend.py"}',
     "notes.txt": "a file outside the list",
 }
 

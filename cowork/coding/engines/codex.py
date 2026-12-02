@@ -54,6 +54,9 @@ ADAPTER_VERSION = "1"
 
 _EXPECTED_ACTIVE_TURN = re.compile(r"expected active turn id `([^`]+)`")
 _TERMINAL_NOT_READY = "no active command/exec for process id"
+_REVIEWER_UNAVAILABLE = (
+    "Approve for me couldn't reach its reviewer, so commands that leave the sandbox will ask you in this task."
+)
 _TERMINAL_WRITE_READY_TIMEOUT_SECONDS = 5.0
 _TERMINAL_WRITE_RETRY_SECONDS = 0.02
 _CANCEL_WATCHDOG_TIMEOUT_SECONDS = 5.0
@@ -183,6 +186,9 @@ class CodexEngine:
 
 
 class CodexEngineSession:
+    # Set when Approve for me had to fall back to asking the person.
+    _reviewer_notice_pending = False
+
     def __init__(
         self,
         *,
@@ -210,20 +216,21 @@ class CodexEngineSession:
         # home that owns their rollout files. Keep that home under Cowork's
         # persistent data root instead of inheriting the launching shell's
         # CODEX_HOME (or the user's unrelated Codex Desktop state).
-        codex_home = codex_config.persistent_home(cowork_root)
-        codex_home.mkdir(parents=True, exist_ok=True)
+        codex_home = codex_config.prepare_home(cowork_root=cowork_root)
         self._config_path = codex_home / "config.toml"
         self._config_path.touch(exist_ok=True)
         endpoint = config.inference_base_url or codex_config.local_inference_base_url(get_app_settings().port)
         launch = codex_config.prepare_launch(config, workspace, endpoint)
         client_config = CodexConfig(
             cwd=str(workspace),
-            # Codex talks only to Cowork's loopback inference proxy. Keep the
-            # real credential in the server process, outside agent commands.
+            # Codex talks only to Cowork's loopback inference proxy, with the
+            # session's own credential (RuntimeManager.open_locked mints it).
+            # The real credential stays in the server process, outside agent
+            # commands.
             env=codex_config.client_environment(
                 codex_home,
                 config.environment,
-                config.inference_api_key or codex_config.LOCAL_PROXY_TOKEN,
+                inference_api_key=config.inference_api_key,
             ),
             config_overrides=launch.config_overrides,
             client_name="mindshub_cowork",
@@ -246,7 +253,7 @@ class CodexEngineSession:
         self._approval_policy = launch.approval_policy
         self._approvals_reviewer = launch.approvals_reviewer
         self._sandbox_policy = launch.sandbox_policy
-        self._secrets = tuple(value for value in (credentials.minds_api_key,) if value)
+        self._secrets = tuple(value for value in (credentials.minds_api_key, config.inference_api_key) if value)
         # The MCP servers Codex runs for this thread; they live under the
         # app-server next to the turn's commands and must outlive the turn.
         self._mcp_servers = tuple((server.command, tuple(server.args)) for server in (config.mcp_servers or ()))
@@ -263,7 +270,7 @@ class CodexEngineSession:
         try:
             catalog_path = self._catalog_resources.enter_context(model_catalog(
                 endpoint,
-                config.inference_api_key or codex_config.LOCAL_PROXY_TOKEN,
+                config.inference_api_key,
                 client_config.client_version,
                 config.model,
             ))
@@ -274,9 +281,13 @@ class CodexEngineSession:
             elif self._approvals_reviewer == "auto_review":
                 # The catalog is what points the reviewer at a model MindsHub
                 # serves. Without it every review would fail and deny, so ask
-                # the person instead.
-                logger.warning("No Codex model catalog for %s; approvals go to the person, not the reviewer", config.model)
+                # the person instead, and say so on the next turn.
+                logger.warning(
+                    "No Codex model catalog for %s; approvals go to the person, not the reviewer", config.model,
+                    extra={"event": "codex_reviewer_unavailable", "model": config.model},
+                )
                 self._approvals_reviewer = "user"
+                self._reviewer_notice_pending = True
             thread_params = {**launch.thread_params, "approvalsReviewer": self._approvals_reviewer}
             self._client.start()
             self._client.initialize()
@@ -404,16 +415,31 @@ class CodexEngineSession:
         self._client.register_turn_notifications(response.turn.id)
         return response.turn.id
 
+    def _reviewer_notice(self, turn_id: str) -> Iterator[CodingEvent]:
+        if not self._reviewer_notice_pending:
+            return
+        self._reviewer_notice_pending = False
+        yield CodingEvent(
+            type=EventType.session,
+            title="Approvals will come to you",
+            text=_REVIEWER_UNAVAILABLE,
+            phase="completed",
+            turn_id=turn_id,
+            data={"reason": "reviewer_unavailable", "reviewer": "user", "requestedReviewer": "auto_review"},
+        )
+
     def events(self, turn_id: str) -> Iterator[CodingEvent]:
         goal_state = self._goal_states.get(turn_id)
         if goal_state is not None:
             try:
+                yield from self._reviewer_notice(turn_id)
                 yield from self._goal_events(turn_id, goal_state)
             finally:
                 self._finish_cancel_watchdog(turn_id)
                 self._reap_turn_commands()
             return
         try:
+            yield from self._reviewer_notice(turn_id)
             while True:
                 notification = self._client.next_turn_notification(turn_id)
                 event = codex_events.map_codex_notification(notification.method, notification.payload)

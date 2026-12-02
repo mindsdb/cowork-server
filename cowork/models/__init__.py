@@ -12,6 +12,7 @@ from cowork.models.code_control import CodeControlRecord  # noqa: F401
 from cowork.models.conversation_folder import ConversationFolder  # noqa: F401
 from cowork.models.held_artifact_root import HeldArtifactRoot  # noqa: F401
 from cowork.models.custom_connector import CustomConnector  # noqa: F401
+from cowork.models.project_repository import ProjectRepository  # noqa: F401
 from cowork.models.published_page import PublishedPageOwner  # noqa: F401
 from cowork.models.queued_agent_repair import QueuedAgentRepair  # noqa: F401
 from cowork.models.live_app import (  # noqa: F401
@@ -20,6 +21,7 @@ from cowork.models.live_app import (  # noqa: F401
     LiveAppLaunchRecord,
     LiveAppShare,
 )
+from cowork.models.notice import Notice  # noqa: F401
 from cowork.models.push_device import PushDevice  # noqa: F401
 from cowork.models.setting import Setting  # noqa: F401
 from cowork.models.skill_access import SkillAccess  # noqa: F401

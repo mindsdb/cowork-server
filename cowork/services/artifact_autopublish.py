@@ -35,11 +35,12 @@ from cowork.services.artifact_publish_key import PublishKey
 from cowork.services.product_permissions import ProductPermissionDenied, ProductPermissionUnavailable
 from cowork.services.publish import (
     DatasourceApprovalRequired,
-    MarkdownNotPublishable,
     MarkdownRenderBusy,
+    PageNotPublishable,
     PublishOwnedByOtherUser,
     PublishRejected,
     PublishTooLarge,
+    WebsiteRefused,
     kept_access,
     publish_artifact,
 )
@@ -108,6 +109,9 @@ REASON_UNCHANGED = "unchanged"
 # Another conversion held the server's one slot, so whether a Markdown page
 # changed is unknown: the project's self-heal asks again later.
 REASON_CONVERSION_BUSY = "conversion_busy"
+# A website re-publish skipped because the upload service refused it as not
+# the owner's a short while ago (cowork.services.publish._website_refusals).
+REASON_WEBSITE_REFUSED = "website_refused"
 
 
 @dataclass(frozen=True)
@@ -152,10 +156,14 @@ def needs_publish(folder: Path, artifacts_base: Path) -> PublishDecision:
         _resolve_publish_target,
         compute_publish_md5,
         is_publishable_static,
+        is_widget_folder,
     )
 
     if not _user_files(folder):
         return PublishDecision(None, REASON_NO_CONTENT)
+    if is_widget_folder(folder):
+        # A widget is never published (publish.WidgetPublishRefused).
+        return PublishDecision(None, REASON_NOT_PUBLISHABLE)
 
     try:
         publish_target, published_dir, published_key, is_fullstack = _resolve_publish_target(
@@ -507,10 +515,10 @@ async def _publish_one(
         await _release(artifacts_base, slug, scope=scope)
         _record("skipped", slug=slug, reason="datasource_approval_required")
         return False
-    except MarkdownNotPublishable:
-        # The same Markdown is refused again until it changes: a skip.
+    except PageNotPublishable as exc:
+        # The same file is refused again until it changes: a skip.
         await _release(artifacts_base, slug, scope=scope)
-        _record("skipped", slug=slug, reason="markdown_not_publishable")
+        _record("skipped", slug=slug, reason=exc.detail["code"])
         return False
     except MarkdownRenderBusy:
         # Another conversion held the server's one slot: nothing was tried,
@@ -518,6 +526,12 @@ async def _publish_one(
         await _release(artifacts_base, slug, scope=scope)
         _record("deferred", slug=slug, reason=REASON_CONVERSION_BUSY)
         _ask_again_later(artifacts_base=Path(artifacts_base), scope=scope, project_id=project_id)
+        return False
+    except WebsiteRefused as exc:
+        # publish_artifact logged it with its code. Only a refusal as not the
+        # owner's is remembered there; any other is tried again next pass.
+        await _release(artifacts_base, slug, scope=scope)
+        _record("skipped", slug=slug, reason=REASON_WEBSITE_REFUSED if exc.remembered else exc.code)
         return False
     except Exception as exc:
         # A synchronous failure (a 502 a second in, ValueError from the target

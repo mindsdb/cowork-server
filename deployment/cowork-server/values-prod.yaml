@@ -38,6 +38,14 @@ deployment:
     maxReplicas: 4
     targetCPUUtilizationPercentage: 70
 
+  # Cloud datasource turns and the methods offered, on for prod by the
+  # release gate. Rollback removes both lines; see the chart README.
+  datasourceTurnsEnabled: "true"
+  datasourceCapabilities: '{"manifest_version": 1, "enabled": ["mysql:host-password", "postgres:host-port"]}'
+  # Members' custom API connections on their turns. Rollback removes this line,
+  # as does rolling the scratchpad image back past anton v2.26.11.23.1.
+  customApiTurnsEnabled: "true"
+
   ingress:
     enabled: true
     name: cowork-server
@@ -83,6 +91,12 @@ deployment:
     # Shows the organization picker. The expected-organization boundary refuses
     # a mismatched tab whatever this says; see README.md.
     - name: COWORK_ORGANIZATION_SWITCH_ENABLED
+      value: "true"
+
+    # Gives web turns the doc tools, so people can create and edit docs here.
+    # Needs the anton image and scratchpad-controller that relay host tools
+    # (anton 2.26.11.29.1 and later). Rollback: remove these two lines.
+    - name: COWORK_REMOTE_DOCS
       value: "true"
 
     # The agent's browser on the web: the browser router, served on this host
