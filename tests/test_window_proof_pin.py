@@ -604,6 +604,10 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # start with a dot, so it can't reach .anton/.
     ("/api/v1/projects/{project_id}", ("PATCH",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/projects/{project_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
+    # Project sharing (ENG-4943): MindsHub mode only, for a signed-in person.
+    ("/api/v1/projects/{project_id}/sharing", ("PUT",)): SIGNED_IN_ONLY,
+    ("/api/v1/projects/{project_id}/sharing/notice/dismiss", ("POST",)): SIGNED_IN_ONLY,
+    ("/api/v1/projects/{project_id}/artifacts/{slug}/remove", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/projects/{project_name}/files/upload", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/projects/{project_name}/files/import/sharepoint", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/projects/{project_name}/skill_drafts/{slug}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,

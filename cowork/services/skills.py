@@ -349,7 +349,15 @@ def _used_in(skill: Skill, *, project_name: str | None) -> bool:
     ``metadata.projects`` empty or naming this project."""
     if not skill.enabled:
         return False
-    return not skill.projects or (project_name is not None and project_name in skill.projects)
+    if not skill.projects or project_name is None:
+        return not skill.projects
+    if project_name in skill.projects:
+        return True
+    # A person's own General answers to `general`, the default project's
+    # name (ENG-4943).
+    from cowork.services.projects import GENERAL_PROJECT, is_own_general
+
+    return is_own_general(project_name) and GENERAL_PROJECT in skill.projects
 
 
 def select_turn_skills(

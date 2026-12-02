@@ -610,7 +610,10 @@ class ConversationService:
         # otherwise org A could link a conversation to org B's project and
         # leak its name/path through serialization.
         target_project_id = project_id or self._default_project_id()
-        if self.session.get(Project, target_project_id) is None:
+        # A project the caller can't see (ENG-4943) is not found either.
+        from cowork.services.project_access import visible_project_or_none
+
+        if visible_project_or_none(self.session, target_project_id) is None:
             raise ValueError("Project not found")
         conversation = Conversation(
             topic=topic,
@@ -648,8 +651,11 @@ class ConversationService:
         if topic is not None:
             conversation.topic = topic
         if project_id is not None:
-            # Anchor the move target: the project must be visible in scope.
-            if self.session.get(Project, project_id) is None:
+            # Anchor the move target: the project must be visible in scope,
+            # and to the caller (ENG-4943).
+            from cowork.services.project_access import visible_project_or_none
+
+            if visible_project_or_none(self.session, project_id) is None:
                 raise ValueError("Project not found")
             conversation.project_id = project_id
         self.session.add(conversation)

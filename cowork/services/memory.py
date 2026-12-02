@@ -1043,7 +1043,10 @@ class MemoryService:
     def _resolve_project(self, project_id: UUID | None) -> Project:
         if project_id is None:
             raise ValueError("project_id is required for project-scoped memory.")
-        project = self.session.get(Project, project_id)
+        # A project the caller can't see is not found (ENG-4943).
+        from cowork.services.project_access import visible_project_or_none
+
+        project = visible_project_or_none(self.session, project_id)
         if project is None:
             raise ValueError(f"Project {project_id} not found.")
         return project

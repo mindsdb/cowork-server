@@ -93,7 +93,8 @@ async def test_an_org_member_lists_projects_while_every_default_thread_is_held(o
             )
 
     assert response.status_code == 200, response.text
-    assert [project["name"] for project in response.json()] == ["general"]
+    # The member's own General, made in the listing's database unit (ENG-4943).
+    assert [project["is_default"] for project in response.json()] == [True]
 
 
 @pytest.mark.parametrize(

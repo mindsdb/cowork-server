@@ -87,6 +87,11 @@ MODEL_RESOURCE: dict[str, PersonalResource] = {
     "projects": PersonalResource.PROJECTS,
     # A project's repositories and local folders belong to it and go with it.
     "project_repositories": PersonalResource.PROJECTS,
+    # Who a project is shared with, and the project each person selected:
+    # MindsHub mode only, where every resource is partitioned, so these
+    # entries decide nothing in a personal scope.
+    "project_access": PersonalResource.PROJECTS,
+    "project_selections": PersonalResource.PROJECTS,
     "artifact_identities": PersonalResource.PROJECTS,
     # The sharing an artifact's owner last chose: MindsHub mode only, where
     # every resource is partitioned, so this entry decides nothing in

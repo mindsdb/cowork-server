@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from _project_sharing import projects_shared_with_the_org  # noqa: F401
 from fastapi import UploadFile
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
@@ -977,6 +978,7 @@ def _instructions_project(engine) -> tuple[ScopedSession, Project]:
     return scoped, project
 
 
+@pytest.mark.usefixtures("projects_shared_with_the_org")
 @pytest.mark.parametrize("alias", [".anton/anton.md", ".anton\\anton.md", "link/anton.md"])
 def test_peer_member_cannot_write_instructions_through_the_file_route(org_engine, alias):
     """Ordinary project files are member-wide; `.anton/anton.md` is not.
@@ -1018,6 +1020,7 @@ def test_peer_member_cannot_write_instructions_through_the_file_route(org_engine
     assert anton_md.read_text() == "the creator's rules"
 
 
+@pytest.mark.usefixtures("projects_shared_with_the_org")
 @pytest.mark.asyncio
 async def test_upload_route_cannot_reach_the_instructions_file(org_engine, monkeypatch):
     """The upload route writes project-root children only.
