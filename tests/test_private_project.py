@@ -3943,6 +3943,34 @@ def test_a_turns_copy_leaves_out_a_projects_skills_folder_another_account_owns(t
     assert list((tmp_path / "snapshot").iterdir()) == []
 
 
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_keeps_a_skill_and_leaves_out_alone_its_link_to_another_accounts_file(
+    tmp_path, monkeypatch, caplog
+):
+    # A link of the user's in a skill to another account's file, such as a
+    # teammate's notes, is of no use to the copy. The skill keeps its other
+    # entries, and no warning tells the user to ask an administrator.
+    from cowork.harnesses.anton_harness import harness
+
+    project = tmp_path / "project"
+    skill = _plant_skill(project, "k")
+    theirs = tmp_path / "teammate-notes.md"
+    theirs.write_text("A teammate's notes.\n", encoding="utf-8")
+    (skill / "ref").symlink_to(theirs)
+    report_identities_as(monkeypatch, theirs, uid=OTHER_UID)
+    caplog.set_level(logging.DEBUG)
+
+    outcomes = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+    harness._report_project_skills(outcomes)
+
+    [outcome] = outcomes
+    assert outcome.left_out is None
+    assert outcome.skipped == (SkippedSkillEntry(skill / "ref", SkillCopySkip.LINK_TARGET_NOT_THE_USERS),)
+    assert _copied(tmp_path / "snapshot") == ["k", "k/SKILL.md"]
+    assert _project_skill_warnings(caplog) == []
+
+
 @windows_only
 @pytest.mark.usefixtures("desktop")
 def test_a_turns_copy_follows_a_projects_skills_junction_to_the_users_own_folder_on_windows(tmp_path):
