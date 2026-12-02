@@ -5702,6 +5702,76 @@ def test_a_settings_chain_keeps_a_legacy_env_that_is_the_users_or_off_the_deskto
     assert _env_file_chain() == [str(legacy), str(legacy_home / ".cowork" / ".env"), ".env"]
 
 
+_A_MANAGED_SETTINGS_OBJECT = """
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from tests._private_folders import report_identities_as
+
+report_identities_as(pytest.MonkeyPatch(), Path(sys.argv[1]), uid=int(sys.argv[2]))
+
+from cowork.common.settings import app_settings
+
+
+class Probe(app_settings.Settings):
+    model_config = {**app_settings.Settings.model_config, "env_prefix": "COWORK_"}
+    probe_value: str = "unset"
+
+
+print(json.dumps({
+    "value": Probe().probe_value,
+    "read_by_name": app_settings.Settings.model_config["env_file"],
+    "read_checked": [str(path) for path in app_settings._SETTINGS_FILES_READ_CHECKED],
+}))
+"""
+
+
+@posix_only
+def test_a_managed_settings_object_reads_the_homes_env_by_name_whoever_owns_it(tmp_path):
+    # Off the desktop the operator's file is read as it was, such as one an
+    # operator mounted into a container that reports another owner: by name,
+    # never through the checked read.
+    home = tmp_path / "home"
+    env = home / ".cowork" / ".env"
+    env.parent.mkdir(parents=True)
+    env.write_text("COWORK_PROBE_VALUE=from-the-operators-file\n", encoding="utf-8")
+
+    done = _fresh_python(_A_MANAGED_SETTINGS_OBJECT, str(env), str(_NO_ACCOUNTS_UID), home=home)
+
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout.splitlines()[-1])
+    assert seen["value"] == "from-the-operators-file"
+    assert str(env) in seen["read_by_name"]
+    assert seen["read_checked"] == []
+    assert "out of the settings" not in done.stderr
+
+
+@posix_only
+@pytest.mark.parametrize("reader", ["read_settings_text", "auth_token", "migrations", "raw_settings"])
+def test_a_managed_read_of_the_homes_env_reads_it_whoever_owns_it(legacy_home, monkeypatch, caplog, reader):
+    # The server's other readers of the home's .env keep the operator's file
+    # as they did off the desktop, with no check and no warning.
+    from cowork.common.settings.app_settings import read_settings_text
+
+    monkeypatch.delenv("COWORK_PRIVATE_PROJECT_DIRS")
+    env = legacy_home / ".cowork" / ".env"
+    env.parent.mkdir()
+    env.write_text("COWORK_AUTH_TOKEN=the-operators-token\n", encoding="utf-8")
+    report_identities_as(monkeypatch, env, uid=OTHER_UID)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    if reader == "read_settings_text":
+        read = read_settings_text(env) or ""
+    else:
+        read = _read_through(reader, env, monkeypatch)
+
+    assert "the-operators-token" in read
+    assert _settings_left_out(caplog) == []
+
+
 def _settings_left_out(caplog) -> list[tuple[str, str, str]]:
     return [
         (record.reason, record.args[0], record.getMessage())
