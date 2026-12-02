@@ -484,15 +484,21 @@ _SKILL_LEFT_OUT = {
     SkillCopySkip.CHANGED: (
         "Left %s out of the project's skills: %s changed while Cowork copied it. The next turn copies it again"
     ),
+    # A link the copy leaves out may be one a library root installed holds,
+    # which the user can't remove, so the three link warnings say what to do
+    # with a link in the user's own folders.
     SkillCopySkip.LINK_TO_NOTHING: (
-        "Left %s out of the project's skills: %s is a link to nothing. Remove the link, or point it at a file of yours"
+        "Left %s out of the project's skills: %s is a link to nothing. If the link is in a folder of yours, "
+        "remove it, or point it at a file of yours"
     ),
     SkillCopySkip.LOOP: (
-        "Left %s out of the project's skills: %s leads back into a folder Cowork is already copying. Remove the link"
+        "Left %s out of the project's skills: %s leads back into a folder Cowork is already copying. If the link "
+        "is in a folder of yours, remove it"
     ),
     SkillCopySkip.LINK_TARGET_NOT_THE_USERS: (
         "Left %s out of the project's skills: %s is a link, and another account owns what it leads to or can "
-        "change it, or your account can't read it. Remove the link, or point it at a file or folder of yours"
+        "change it, or your account can't read it. If the link is in a folder of yours, remove it, or point it at "
+        "a file or folder of yours"
     ),
     SkillCopySkip.ROOT_OWNED: (
         "Left %s out of the project's skills: root, or an account that can act as root, owns %s, and its group "

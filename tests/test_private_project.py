@@ -3547,6 +3547,31 @@ def test_a_turns_copy_leaves_out_a_skills_library_root_installed_below_a_folder_
 
 @posix_only
 @pytest.mark.usefixtures("desktop")
+def test_a_link_the_copy_leaves_out_is_to_be_removed_only_from_the_users_own_folders(tmp_path, monkeypatch, caplog):
+    # A link the copy leaves out may be one a library root installed holds,
+    # which the user can't remove, so the warning says what to do with a link
+    # in the user's own folders.
+    from cowork.harnesses.anton_harness import harness
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o775)
+    skills = _a_library_root_installed(monkeypatch, tmp_path, under=shared)
+    _use_directory(monkeypatch, _directory(members={shared.lstat().st_gid: {"me", "guest-user"}}, admin=True))
+    caplog.set_level(logging.WARNING)
+
+    harness._report_project_skills(private_project.copy_project_skills(skills, tmp_path / "snapshot"))
+
+    [warning] = _harness_records(caplog, level=logging.WARNING)
+    assert (warning.event, warning.reason) == ("project_skill_left_out", "link_target_not_the_users")
+    assert warning.getMessage().endswith(
+        "is a link, and another account owns what it leads to or can change it, or your account can't read it. "
+        "If the link is in a folder of yours, remove it, or point it at a file or folder of yours"
+    )
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize("case", ["the-users-link-to-roots-skill", "roots-link-to-the-users-skill"])
 def test_a_turns_copy_follows_a_skill_link_root_made_or_one_to_a_skill_root_installed(tmp_path, monkeypatch, case):
     # A link at skills/<slug> is judged by where it leads, as the skills/
