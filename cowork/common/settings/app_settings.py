@@ -678,6 +678,23 @@ def dotenv_sources(
     return (dotenv_settings,) if checked is None else (dotenv_settings, checked)
 
 
+def settings_env_files(settings_cls: type[BaseSettings]) -> list[str]:
+    """Every ``.env`` file a server settings class that ranks dotenv_sources reads, by name, the lowest ranked first.
+
+    ``model_config["env_file"]`` lists only those pydantic-settings reads by
+    name: on the desktop that is the local ``.env`` alone, and the chain's
+    files in the Cowork home and ``~/.anton``, which every settings object
+    reads checked (_SETTINGS_FILES_READ_CHECKED), rank below it. A caller
+    that names the files the settings read, such as the re-seal command's
+    advice on where a key is still set, asks here, so those files stay in
+    its list.
+    """
+    by_name = settings_cls.model_config.get("env_file") or ()
+    if isinstance(by_name, (str, os.PathLike)):
+        by_name = (by_name,)
+    return [*(str(path) for path in _SETTINGS_FILES_READ_CHECKED), *(os.fspath(name) for name in by_name)]
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=[name for name in _ENV_FILE_CHAIN if Path(name) not in _SETTINGS_FILES_READ_CHECKED],
