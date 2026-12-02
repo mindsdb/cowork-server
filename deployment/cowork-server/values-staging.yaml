@@ -87,6 +87,12 @@ deployment:
     - name: COWORK_ARTIFACT_WEBSITES
       value: "on"
 
+    # Gives web turns the doc tools, so people can create and edit docs here.
+    # Needs the anton image and scratchpad-controller that relay host tools;
+    # see README.md.
+    - name: COWORK_REMOTE_DOCS
+      value: "true"
+
     # SLACK_CONNECTOR_ENABLED (Slack's In-Browser Connect through its MCP
     # server) stays unset everywhere while our Slack app is distributed
     # outside the Marketplace: Slack's MCP refuses such an app, so In-Browser
