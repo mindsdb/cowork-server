@@ -415,7 +415,7 @@ def test_org_runs_full_counts_only_runs_going(schedules):
         schedule = ScheduleService(scoped).get_schedule(schedule_id)
         for _ in range(5):
             finished = _running(schedules(org_id="org-a"))
-            ScheduleRunService(scoped).finish_run(finished.id, status=RunStatus.success)
+            ScheduleRunService(scoped).finish_run(finished.id)
         assert not scheduler.org_runs_full(scoped, schedule)
         for _ in range(scheduler._org_run_limit()):
             _running(schedules(org_id="org-a"))
@@ -632,7 +632,7 @@ def test_lease_renewal_tells_a_deleted_run_from_a_finished_one(schedules):
     running_id, finished_id = _running(running).id, _running(finished).id
     with get_open_session() as session:
         scoped = ScopedSession(session, SYSTEM_SCOPE)
-        ScheduleRunService(scoped).finish_run(finished_id, status=RunStatus.success)
+        ScheduleRunService(scoped).finish_run(finished_id)
         before = _runs(running)[0].lease_expires_at
         assert scheduler._renew_run_lease(scoped, run_id=running_id) is True
         assert _runs(running)[0].lease_expires_at != before
@@ -683,7 +683,7 @@ def test_late_writes_leave_reaped_result_and_streak_untouched(schedules, write):
     with get_open_session() as session:
         scoped = ScopedSession(session, SYSTEM_SCOPE)
         if write == "finish":
-            scheduler._finish_run(scoped, run_id=before.id, conversation_id=None, error=None, status=RunStatus.success)
+            scheduler._finish_run(scoped, run_id=before.id, conversation_id=None, error=None)
         else:
             with pytest.raises(scheduler._LeaseLost):
                 if write == "outcome":
