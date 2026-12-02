@@ -397,7 +397,10 @@ def test_the_check_passes_an_object_deny_entry_that_the_apply_drops():
 
 
 def _as_sddl(entries) -> str:
-    """``entries`` as a protected list in SDDL, written the way Windows writes these kinds, flags and SIDs."""
+    """``entries`` as a protected list in SDDL, written the way Windows writes these kinds, flags and SIDs.
+
+    Windows writes no rights at all for an entry whose mask is 0.
+    """
     aliases = {"S-1-5-18": "SY", "S-1-5-32-544": "BA"}
     written = []
     for entry in entries:
@@ -405,12 +408,21 @@ def _as_sddl(entries) -> str:
         flags = ("OI" if entry.flags & private_project._OBJECT_INHERIT_ACE else "") + (
             "CI" if entry.flags & private_project._CONTAINER_INHERIT_ACE else ""
         )
-        rights = "FA" if entry.mask == _FULL else hex(entry.mask)
+        rights = "FA" if entry.mask == _FULL else hex(entry.mask) if entry.mask else ""
         written.append(f"({kind};{flags};{rights};;;{aliases.get(entry.sid, entry.sid)})")
     return "D:PAI" + "".join(written)
 
 
-@pytest.mark.parametrize("current", [[], [_entry(_DENY, _OICI, 0x2, "S-1-5-19"), _entry(_ALLOW, _OICI, _READ, "S-1-5-19")]])
+@pytest.mark.parametrize(
+    "current",
+    [
+        [],
+        [_entry(_DENY, _OICI, 0x2, "S-1-5-19"), _entry(_ALLOW, _OICI, _READ, "S-1-5-19")],
+        # A deny entry that denies nothing, which the check doesn't read.
+        [_entry(_DENY, _OICI, 0, "S-1-1-0"), _entry(_ALLOW, _OICI, _READ, "S-1-5-19")],
+    ],
+    ids=["an-empty-list", "a-deny-entry-and-a-grant", "a-deny-entry-with-no-rights"],
+)
 def test_the_owner_only_list_passes_its_own_check(current):
     # Otherwise every use would apply it again and walk .anton again.
     built = private_project._owner_only_entries(current, user_sid=USER_SID)

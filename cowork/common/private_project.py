@@ -519,13 +519,19 @@ def _owner_only_entries(current: Iterable[_AccessEntry], *, user_sid: str) -> li
     as OWNER RIGHTS, which Python's own ``os.mkdir(mode=0o700)`` grants, or a
     grant to another account, whoever added it. Dropping a deny entry only
     gives SYSTEM, Administrators or the user more, never another account,
-    since the list grants no one else anything. sddl_is_owner_only accepts
-    the result. It also passes a list that holds an object deny entry, so
-    that entry goes only when the apply runs for another reason.
+    since the list grants no one else anything. A deny entry with no rights
+    in it denies nothing, and Windows writes it with an empty rights field,
+    such as ``(D;OICI;;;;WD)``, which sddl_is_owner_only doesn't read, so it
+    goes too, as anton's apply drops it, and the check passes the list the
+    apply writes. sddl_is_owner_only accepts the result. It also passes a
+    list that holds an object deny entry, so that entry goes only when the
+    apply runs for another reason.
     """
     inherit = _OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE
     denials = [
-        entry for entry in current if entry.kind == _ACCESS_DENIED_ACE_TYPE and not entry.flags & _INHERITED_ACE
+        entry
+        for entry in current
+        if entry.kind == _ACCESS_DENIED_ACE_TYPE and not entry.flags & _INHERITED_ACE and entry.mask
     ]
     grants = [
         _AccessEntry(kind=_ACCESS_ALLOWED_ACE_TYPE, flags=inherit, mask=_FILE_ALL_ACCESS, sid=sid)
