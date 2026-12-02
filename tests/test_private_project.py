@@ -3883,6 +3883,39 @@ def test_a_turns_copy_reads_only_the_folder_its_skills_link_led_to(tmp_path, mon
     assert list((tmp_path / "snapshot").iterdir()) == []
 
 
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_leaves_out_a_projects_skills_link_swapped_for_another_once_its_folder_is_open(
+    tmp_path, monkeypatch
+):
+    # The copy reads the folder only while skills/ is still the link it
+    # checked. Here another link to the same folder takes its place once
+    # the folder is open, so the fresh lstat of skills/ finds another link.
+    library = _a_skills_library(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    skills = project / "skills"
+    skills.symlink_to(library, target_is_directory=True)
+    swapped: list[os.stat_result] = []
+    real_open = private_project._open_skills_folder
+
+    def open_then_swap(held, parent, path):
+        opened = real_open(held, parent, path)
+        if path == Path(os.path.realpath(library)) and not swapped:
+            swapped.append(skills.lstat())
+            (project / "skills.new").symlink_to(library, target_is_directory=True)
+            os.replace(project / "skills.new", skills)
+        return opened
+
+    monkeypatch.setattr(private_project, "_open_skills_folder", open_then_swap)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert not os.path.samestat(swapped[0], skills.lstat())
+    assert outcome.left_out == SkippedSkillEntry(skills, SkillCopySkip.CHANGED)
+    assert list((tmp_path / "snapshot").iterdir()) == []
+
+
 @windows_only
 @pytest.mark.usefixtures("desktop")
 def test_a_turns_copy_follows_a_projects_skills_junction_to_the_users_own_folder_on_windows(tmp_path):
