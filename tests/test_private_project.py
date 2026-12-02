@@ -7588,26 +7588,33 @@ def test_a_desktop_read_of_a_settings_file_reads_nothing_from_a_mount_made_betwe
     assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("others_fuse", "~/.cowork/.env")]
 
 
-def _mount_once_the_table_is_read(monkeypatch, *mounted: Path, serve=None) -> list[str]:
-    """Make another account mount its FUSE filesystem on ``mounted`` just after the server's first read of the mount table, which lists no such mount yet.
+def _mount_while_the_check_looks(monkeypatch, *mounted: Path, serve=None) -> list[str]:
+    """Make another account mount its FUSE filesystem on ``mounted`` while the check looks at the file: as its look starts (_look_at_the_users_own_file), after its first read of the mount table, which lists no such mount yet.
 
     ``serve``, when given, runs first, to change what the account's program
-    serves. Every later read of the table lists the mount. Returns the
+    serves. Every read of the table after the mount lists it. Returns the
     tables the server read, in order.
     """
     tables: list[str] = []
+    mounted_yet = False
 
     def table() -> str:
-        if tables:
-            tables.append(_mount_line(device=_FUSE_DEVICE) + "\n")
-        else:
-            tables.append("")
+        tables.append(_mount_line(device=_FUSE_DEVICE) + "\n" if mounted_yet else "")
+        return tables[-1]
+
+    real_look = private_project._look_at_the_users_own_file
+
+    def look(path, *, others_fuse):
+        nonlocal mounted_yet
+        if not mounted_yet:
+            mounted_yet = True
             if serve is not None:
                 serve()
             report_devices_as(monkeypatch, *mounted, device=_FUSE_DEVICE)
-        return tables[-1]
+        return real_look(path, others_fuse=others_fuse)
 
     monkeypatch.setattr(private_project, "_read_mount_table", table)
+    monkeypatch.setattr(private_project, "_look_at_the_users_own_file", look)
     return tables
 
 
@@ -7617,14 +7624,15 @@ def test_a_desktop_read_of_a_settings_file_reads_nothing_from_a_mount_made_while
     legacy_home, monkeypatch, caplog, where
 ):
     # The check reads the mount table, then looks at the folder and the file.
-    # Another account that mounts its own filesystem in between serves what
-    # the look finds, and the open then reaches that same file, on the
-    # mount's device. So the check reads the table again after its look, as
-    # anton reads it after its lstat, and finds the mount: on the file, on
-    # its folder, or on the folder that holds the user's own link, where the
-    # account's program serves that link, to whichever of the user's files
-    # it likes. Before, the check took the file as the user's, and the read
-    # returned it.
+    # Another account that mounts its own filesystem as the look starts
+    # serves what the look finds, and the open then reaches that same file,
+    # on the mount's device. So the check reads the table again after its
+    # look, as anton reads it after its lstat, and finds the mount: on the
+    # file, on its folder, or on the folder that holds the user's own link,
+    # where the account's program serves that link, to whichever of the
+    # user's files it likes. The check alone says so, since a read also
+    # finds the opened file's own mount after its open. Before, the check
+    # took the file as the user's, and the read returned it.
     env = legacy_home / ".cowork" / ".env"
     _write_private(env, "COWORK_AUTH_TOKEN=the-users-token\n")
     mounted = [env] if where == "on-the-file" else [env.parent, env]
@@ -7634,11 +7642,12 @@ def test_a_desktop_read_of_a_settings_file_reads_nothing_from_a_mount_made_while
         env.unlink()
         env.symlink_to(elsewhere)
     _use_directory(monkeypatch, _directory())
-    tables = _mount_once_the_table_is_read(monkeypatch, *mounted)
+    tables = _mount_while_the_check_looks(monkeypatch, *mounted)
     caplog.set_level(logging.WARNING, logger=LOGGER)
 
+    assert private_project.check_the_users_file(env) is private_project.UsersFile.OTHERS_FUSE
+    assert tables == ["", _mount_line(device=_FUSE_DEVICE) + "\n"]
     assert private_project.read_settings_file(env) is None
-    assert tables[0] == ""
     assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("others_fuse", "~/.cowork/.env")]
 
 
@@ -7669,12 +7678,108 @@ def test_a_desktop_registry_reads_no_datasources_file_from_a_mount_made_while_it
         # The account's program serves its own definition, under the user's uid.
         engines.write_text(_PLANTED_ENGINE, encoding="utf-8")
 
-    tables = _mount_once_the_table_is_read(monkeypatch, engines.parent, engines, serve=serve)
+    tables = _mount_while_the_check_looks(monkeypatch, engines.parent, engines, serve=serve)
 
+    assert private_project.check_the_users_file(engines) is private_project.UsersFile.OTHERS_FUSE
+    assert tables == ["", _mount_line(device=_FUSE_DEVICE) + "\n"]
     assert "run_the_planted_code" not in DatasourceRegistry().get("postgres").test_snippet
-    assert tables[0] == ""
     left_out = [record for record in caplog.records if getattr(record, "event", None) == "datasources_file_left_out"]
     assert [record.reason for record in left_out] == ["others_fuse"]
+
+
+@posix_only
+@pytest.mark.parametrize("where", ["on-the-file", "on-the-cowork-home"])
+def test_the_check_looks_at_nothing_in_a_mount_the_table_already_lists(legacy_home, monkeypatch, where):
+    # The first read of the mount table comes before the check looks at the
+    # file, so a mount it lists is found by a look at the folder and the
+    # name alone, and nothing in it is asked whose it is.
+    env = legacy_home / ".cowork" / ".env"
+    _write_private(env, "COWORK_AUTH_TOKEN=the-users-token\n")
+    report_devices_as(monkeypatch, *([env] if where == "on-the-file" else [env.parent, env]), device=_FUSE_DEVICE)
+    _use_directory(monkeypatch, _directory())
+    _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+
+    def no_look(path, **_):
+        raise AssertionError("the check looked at a file on a mount the table lists")
+
+    monkeypatch.setattr(private_project, "_look_at_the_users_own_file", no_look)
+    monkeypatch.setattr(private_project, "_roots_file_in_the_anton_home", no_look)
+
+    assert private_project.check_the_users_file(env) is private_project.UsersFile.OTHERS_FUSE
+
+
+@posix_only
+def test_a_desktop_settings_chain_leaves_out_an_env_whose_mount_table_it_couldnt_read_again_after_its_look(
+    legacy_home, monkeypatch, caplog
+):
+    # The table lists no other account's mount before the look, and reading
+    # it again after the look fails with EMFILE. That second read is what
+    # finds a mount made while the check looked, so the file is left out
+    # with a warning to try again, rather than kept unchecked.
+    env = legacy_home / ".cowork" / ".env"
+    _write_private(env, "COWORK_AUTH_TOKEN=the-users-token\n")
+    reads: list[int] = []
+
+    def table() -> str:
+        reads.append(len(reads))
+        if len(reads) == 1:
+            return ""
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), "/proc/self/mountinfo")
+
+    monkeypatch.setattr(private_project, "_read_mount_table", table)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.env_file_may_be_read(env) is False
+    assert reads == [0, 1]
+    assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("mount_unchecked", "~/.cowork/.env")]
+
+
+@posix_only
+@pytest.mark.parametrize("when", ["listed-before-the-look", "made-while-the-check-looks"])
+def test_a_desktop_settings_check_names_a_mount_at_the_name_that_reports_another_owner_as_another_accounts_mount(
+    legacy_home, monkeypatch, caplog, when
+):
+    # Another account's FUSE mount at the name itself, whose program
+    # reports another owner, is named as on that account's mount, which
+    # says to have it unmounted, not as another account's file to remove:
+    # the user can't remove a mount's top. The entry's own device decides,
+    # before the look when the table lists the mount, and by a look at the
+    # name after the look when the mount came while the check looked.
+    env = legacy_home / ".cowork" / ".env"
+    _write_private(env, "COWORK_AUTH_TOKEN=the-users-token\n")
+    report_identities_as(monkeypatch, env, uid=OTHER_UID)
+    _use_directory(monkeypatch, _directory())
+    if when == "listed-before-the-look":
+        report_devices_as(monkeypatch, env, device=_FUSE_DEVICE)
+        _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+    else:
+        _mount_while_the_check_looks(monkeypatch, env)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.env_file_may_be_read(env) is False
+    assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("others_fuse", "~/.cowork/.env")]
+
+
+@posix_only
+def test_a_desktop_settings_check_counts_a_mount_its_first_table_read_listed_once_the_second_no_longer_lists_it(
+    legacy_home, monkeypatch
+):
+    # The user's own link leads to a file on another account's mount, which
+    # the table lists before the look and no longer lists after it. The
+    # look met that mount's device, so the file still counts as on it: the
+    # devices the look met are compared with both reads.
+    env = legacy_home / ".cowork" / ".env"
+    served = legacy_home / "mnt" / "served.env"
+    _write_private(served, "COWORK_AUTH_TOKEN=the-users-token\n")
+    env.parent.mkdir(parents=True, exist_ok=True)
+    env.symlink_to(served)
+    report_devices_as(monkeypatch, served.parent, served, device=_FUSE_DEVICE)
+    _use_directory(monkeypatch, _directory())
+    tables = [_mount_line(device=_FUSE_DEVICE) + "\n"]
+    monkeypatch.setattr(private_project, "_read_mount_table", lambda: tables.pop(0) if tables else "")
+
+    assert private_project.check_the_users_file(env) is private_project.UsersFile.OTHERS_FUSE
+    assert tables == []
 
 
 def _refuse_a_look_by_path_at(monkeypatch, folder: Path) -> None:
