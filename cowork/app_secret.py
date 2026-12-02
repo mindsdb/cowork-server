@@ -87,8 +87,9 @@ HANDOFF_PROTOCOL = 2
 #: ``"stdin_held_open": true`` (``_take_stdin``, ``watch_pipe``).
 STDIN_WATCH_CAPABILITY = "stdin-watch"
 #: What starts the one line the server prints when it refuses to start
-#: (cowork.cli.main). The desktop finds that line in the server's output by
-#: this prefix and shows it.
+#: (cowork.cli.main, and cowork.db.migration_backup.back_up_before_migrating
+#: when the copy a migration takes first fails). The desktop finds that line
+#: in the server's output by this prefix and shows it.
 SERVER_REFUSAL_PREFIX = "cowork-server: "
 
 READ_TIMEOUT_SECONDS = 10.0
