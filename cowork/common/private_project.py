@@ -1199,9 +1199,11 @@ _LINKS_FOLLOWED_MAX = 40
 
 #: The errors that stop a link's resolution at a folder that passed, so the
 #: link leads to nothing the user can read: nothing there, a file on the way,
-#: a folder the user may not search, or a name past the longest the system
-#: takes. Any other error, such as EIO or EMFILE, raises (_resolve_link).
-_RESOLUTION_STOPS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.ENAMETOOLONG})
+#: a folder the user may not search, or a loop. Any other error, such as EIO,
+#: EMFILE or ENAMETOOLONG, raises (_resolve_link). cowork's
+#: ``UNRESOLVED_CODES`` and anton's ``_LEADS_NOWHERE_ERRNOS`` are the same
+#: four.
+_RESOLUTION_STOPS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.ELOOP})
 
 
 class LinkVerdict(StrEnum):
@@ -1224,8 +1226,8 @@ class LinkVerdict(StrEnum):
     #: It leads to root's or an administrator's entry that is neither a
     #: regular file nor a folder.
     NOT_A_FILE_OR_FOLDER = "not_a_file_or_folder"
-    #: It leads to nothing: a missing entry, a path through a file, more than
-    #: _LINKS_FOLLOWED_MAX links, or a name past the longest the system takes.
+    #: It leads to nothing: a missing entry, a path through a file, or more
+    #: than _LINKS_FOLLOWED_MAX links.
     TO_NOTHING = "to_nothing"
 
 
@@ -1262,9 +1264,9 @@ def _resolve_link(folder: Path, target: str) -> _ResolvedLink:
     caller passes over alone: root's or an administrator's entry with a
     write bit (WRITABLE), one the user can't read or a folder on the way the
     user may not search (UNREADABLE), one that is neither a file nor a folder
-    (NOT_A_FILE_OR_FOLDER), and a link to nothing (TO_NOTHING). Any other
-    error, such as EIO or EMFILE, raises the OSError, for the caller's own
-    "try again".
+    (NOT_A_FILE_OR_FOLDER), and a link to nothing or a loop (TO_NOTHING).
+    Any other error, such as EIO, EMFILE or ENAMETOOLONG, raises the OSError,
+    for the caller's own "try again" (_RESOLUTION_STOPS).
     """
     user = os.geteuid()
     followed = 1

@@ -4907,6 +4907,18 @@ _ROOT_LINK_CASES = {
     "through-a-folder-whose-group-holds-another-account": ("shared", 0o644, 0, "roots_link_refused"),
     "through-a-folder-whose-group-holds-the-user-and-an-administrator": ("team", 0o644, 0, None),
     "whose-resolution-fails": ("elsewhere", 0o644, 0, "unchecked"),
+    "whose-resolution-meets-a-name-too-long": ("elsewhere", 0o644, 0, "unchecked"),
+    "whose-resolution-meets-a-loop": ("elsewhere", 0o644, 0, "roots_unreadable"),
+}
+
+#: The error the lstat of the target raises, by case. Only a missing entry,
+#: a file on the way, a folder the user may not search and a loop stop a
+#: resolution as leading to nothing the user can read, as in cowork and
+#: anton; any other error is "try again".
+_ROOT_LINK_RESOLUTION_ERRORS = {
+    "whose-resolution-fails": errno.EIO,
+    "whose-resolution-meets-a-name-too-long": errno.ENAMETOOLONG,
+    "whose-resolution-meets-a-loop": errno.ELOOP,
 }
 
 
@@ -4948,12 +4960,13 @@ def test_a_desktop_settings_chain_judges_a_link_root_made_in_the_anton_home_by_w
         report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID, link_targets=True)
     if owner is not None:
         report_paths_as(monkeypatch, target, uid=owner, gid=OTHER_GID)
-    if case == "whose-resolution-fails":
+    if case in _ROOT_LINK_RESOLUTION_ERRORS:
         real_lstat = os.lstat
+        failure = _ROOT_LINK_RESOLUTION_ERRORS[case]
 
         def lstat(path, *, dir_fd=None):
             if dir_fd is None and os.fspath(path) == str(target):
-                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+                raise OSError(failure, os.strerror(failure), str(path))
             return real_lstat(path, dir_fd=dir_fd)
 
         monkeypatch.setattr(os, "lstat", lstat)
