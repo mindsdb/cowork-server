@@ -3916,6 +3916,33 @@ def test_a_turns_copy_leaves_out_a_projects_skills_link_swapped_for_another_once
     assert list((tmp_path / "snapshot").iterdir()) == []
 
 
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_leaves_out_a_projects_skills_folder_another_account_owns(tmp_path, monkeypatch):
+    # A real skills/ folder counts by the owner of the folder the copy
+    # opened, read by its descriptor, as in a shared checkout whose skills/
+    # another account made. Its entries, all the user's own, are then never
+    # read: that account controls their names.
+    project = tmp_path / "project"
+    _plant_skill(project, "mine")
+    skills = project / "skills"
+    theirs = os.stat(skills)
+    real_fstat = os.fstat
+
+    def fstat(fd):
+        st = real_fstat(fd)
+        return with_uid(st, OTHER_UID) if os.path.samestat(st, theirs) else st
+
+    monkeypatch.setattr(os, "fstat", fstat)
+
+    outcomes = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert [(outcome.skill, outcome.left_out) for outcome in outcomes] == [
+        (skills, SkippedSkillEntry(skills, SkillCopySkip.ANOTHER_ACCOUNT))
+    ]
+    assert list((tmp_path / "snapshot").iterdir()) == []
+
+
 @windows_only
 @pytest.mark.usefixtures("desktop")
 def test_a_turns_copy_follows_a_projects_skills_junction_to_the_users_own_folder_on_windows(tmp_path):
