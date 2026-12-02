@@ -15,7 +15,6 @@ import stat
 import threading
 import time
 import unicodedata
-from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -35,7 +34,7 @@ from cowork.api.v1.endpoints.connectors.sharepoint import (
     _granted_site,
     _stored_connection,
 )
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, WindowProof, require
 from cowork.api.v1.pinned_response import PinnedStreamingResponse
 
 from cowork.common.logger import log_context
@@ -80,6 +79,7 @@ from cowork.schemas.project_files import (
     ProjectUploadResult,
 )
 from cowork.schemas.shared_resources import MutableResourceCapabilities
+from cowork.services import folder_listing
 from cowork.schemas.sharepoint import (
     SharePointImportedFile,
     SharePointImportResponse,
@@ -102,6 +102,7 @@ from cowork.services.connectors.sharepoint import (
     SharePointError,
     SharePointErrorKind,
 )
+from cowork.services.project_file_copy import CopyLockBusy, copy_matches_current_file, copy_record_lock, copy_record_path
 from cowork.services.project_file_view import ABSENT_ERRNOS, NOT_A_PROJECT_FILE_NAME, ordinary_path
 from cowork.services.projects import ProjectService
 from cowork.services.product_permissions import require_product_permission
@@ -662,99 +663,7 @@ def _safe_relpath(rel: str | _ValidatedProjectPath, base: Path) -> Path:
     return candidate
 
 
-#: A project directory Cowork allocated holds the agent's own output, so its
-#: size is bounded by what the agent wrote. A folder the user chose can be a
-#: repository or a home directory, and one request used to materialise every
-#: path beneath it with a stat and a resolve each before returning anything.
-_MAX_LISTED_FILES = 2000
-
-#: Entries examined, as opposed to returned. The cap above counts files the
-#: caller may actually see, so on its own an unreadable subtree could still be
-#: walked without limit before any of them were found.
-_MAX_EXAMINED_ENTRIES = 50_000
-
-
-#: The folders in a conversation's workspace that hold copies of the
-#: project's files, which the project's listing skips (_iter_project_files).
 _COPY_DIRNAMES = frozenset({PROJECT_FILES_DIRNAME, REMOVED_DIRNAME})
-
-
-@dataclass
-class _WalkBudget:
-    """Whether the entry ceiling, rather than the file cap, stopped the walk."""
-
-    exhausted: bool = False
-
-
-def _iter_project_files(base: Path, budget: _WalkBudget, *, skip_copies: bool = False) -> Iterator[Path]:
-    """Candidate files under `base`, breadth-first, bounded by entries seen.
-
-    Breadth-first so a truncated listing shows the user's own top-level files
-    instead of whatever a depth-first walk reached inside the first large
-    subdirectory it happened to enter.
-
-    A symlinked directory is neither descended into nor listed, which is what
-    `Path.rglob` did: it yielded the link itself and the caller skipped it as a
-    directory. Every desktop project has `skills/<slug>` directory symlinks
-    from `reconcile_project`, so descending would spend the budget on trees
-    whose entries `_file_meta` then discards for resolving outside `base`.
-
-    With `skip_copies` (org mode), a conversation's copy of the project's
-    files (`conversations/<id>/project-files/`, stage_project_files) and what
-    that copy removed but has not deleted yet
-    (`conversations/<id>/.project-files-removed/`) are neither descended into
-    nor listed, so the listing shows each project file once and the copies
-    spend none of the budget.
-    """
-    copies_parent = base / CONVERSATIONS_DIRNAME
-    queue: deque[Path] = deque([base])
-    examined = 0
-    while queue:
-        try:
-            entries = sorted(queue.popleft().iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            examined += 1
-            if examined > _MAX_EXAMINED_ENTRIES:
-                budget.exhausted = True
-                return
-            try:
-                if entry.is_symlink():
-                    if entry.is_dir():
-                        continue
-                elif entry.is_dir():
-                    if not (
-                        skip_copies
-                        and entry.name in _COPY_DIRNAMES
-                        and entry.parent.parent == copies_parent
-                    ):
-                        queue.append(entry)
-                    continue
-            except OSError:
-                continue
-            yield entry
-
-
-def _file_meta(p: Path, base: Path) -> dict[str, Any] | None:
-    try:
-        st = p.stat()
-    except FileNotFoundError:
-        return None
-    try:
-        resolved = p.resolve()
-        rel = resolved.relative_to(base.resolve())
-    except ValueError:
-        return None
-    return {
-        "path": str(rel).replace("\\", "/"),
-        "name": p.name,
-        "size": st.st_size,
-        "modified": st.st_mtime,
-        "is_dir": p.is_dir(),
-    }
-
-
 def _conversation_workspace_ok(
     rel_posix: str, scoped: ScopedSession, cache: dict | None = None
 ) -> bool:
@@ -809,7 +718,7 @@ def _is_project_files_copy(rel_posix: str, scope: TenantScope) -> bool:
     (`conversations/<id>/project-files/…`,
     `conversations/<id>/.project-files-removed/…`, stage_project_files), in
     org mode, where cloud turns make them. The listing skips both folders
-    (_iter_project_files), and the user routes answer 404 for them as for a
+    during traversal, and the user routes answer 404 for them as for a
     missing file: they are the pod's, the user has the project file itself,
     and a copy a delete has not reached yet is never served. Compared
     case-folded, as a case-insensitive file system would open them."""
@@ -1442,7 +1351,7 @@ COPY_PURGE_SECONDS = 2.0
 
 
 def _remove_project_file_copies(
-    project_path: Path, path: _ValidatedProjectPath, *, only: tuple[str, ...] | None = None,
+    project_path: Path, path: _ValidatedProjectPath, *, scope: TenantScope, only: tuple[str, ...] | None = None,
 ) -> tuple[str, ...]:
     """Remove a deleted project file's copy from every conversation's
     project-files folder in the project (stage_project_files), so nobody
@@ -1458,21 +1367,23 @@ def _remove_project_file_copies(
 
     Runs with no database session (delete_project_file) and stops after
     COPY_PURGE_SECONDS, once it has reached at least one conversation.
-    Returns the conversation folders it did not reach, for a later call."""
+    Returns the conversations still waiting, including one being staged.
+    A later staging of a replacement at the same path keeps its verified copy."""
     if not ordinary_path(path.parts):
         return ()
     deadline = time.monotonic() + COPY_PURGE_SECONDS
+    held = ExitStack()
     try:
-        with ExitStack() as held:
+        try:
             parent = held.enter_context(pinned_dir(project_path.parent, nofollow_base=True))
             project = open_pinned_child(parent, project_path.name)
             held.callback(project.close)
             conversations = open_pinned_child(project, CONVERSATIONS_DIRNAME)
-    except OSError as error:
-        if error.errno not in ABSENT_ERRNOS:
-            logger.warning("could not open the project's conversations to remove a deleted file's copies", exc_info=True)
-        return ()
-    try:
+            held.callback(conversations.close)
+        except OSError as error:
+            if error.errno not in ABSENT_ERRNOS:
+                logger.warning("could not open the project's conversations to remove a deleted file's copies", exc_info=True)
+            return ()
         if only is not None:
             conversation_names = list(only)
         else:
@@ -1493,6 +1404,8 @@ def _remove_project_file_copies(
                 continue
             try:
                 with ExitStack() as opened:
+                    record = copy_record_path(scope, conversation_name)
+                    opened.enter_context(copy_record_lock(record, deadline=deadline))
                     conversation = open_pinned_child(conversations, conversation_name)
                     opened.callback(conversation.close)
                     copies = open_pinned_child(conversation, PROJECT_FILES_DIRNAME)
@@ -1503,8 +1416,12 @@ def _remove_project_file_copies(
                         _opened_pinned_descendant(copies, path.parts[:-1], create=False)
                     )
                     name = os.path.basename(path.parts[-1])
+                    if copy_matches_current_file(record, path.parts, project=project, target=parent):
+                        continue
                     if not stat.S_ISDIR(dir_lstat(parent, name).st_mode):
                         dir_unlink(parent, name)
+            except CopyLockBusy:
+                return tuple(conversation_names[reached:])
             except (OSError, ValueError) as error:
                 # A ValueError is a name dir_unlink refuses (is_child_name).
                 if isinstance(error, OSError) and error.errno in ABSENT_ERRNOS:
@@ -1519,7 +1436,7 @@ def _remove_project_file_copies(
                 )
         return ()
     finally:
-        conversations.close()
+        held.close()
 
 
 async def _finish_removing_project_file_copies(
@@ -1534,7 +1451,8 @@ async def _finish_removing_project_file_copies(
     try:
         while True:
             only = await run_efs(
-                partial(_remove_project_file_copies, project_path, path, only=only), scope=scope, deadline=False,
+                partial(_remove_project_file_copies, project_path, path, scope=scope, only=only),
+                scope=scope, deadline=False,
             )
             if not only:
                 return
@@ -1736,16 +1654,19 @@ def _list_project_files(
     base = _project_dir(project_name, scoped)
     files: list[dict[str, Any]] = []
     _conv_cache: dict = {}
-    budget = _WalkBudget()
+    budget = folder_listing.WalkBudget()
     truncated = False
-    for p in _iter_project_files(base, budget, skip_copies=scoped.scope.org_mode):
-        meta = _file_meta(p, base)
+    def skip_copy(directory: Path) -> bool:
+        return _is_project_files_copy(directory.relative_to(base).as_posix(), scoped.scope)
+
+    for p in folder_listing.iter_folder_files(base, budget, skip_directory=skip_copy if scoped.scope.org_mode else None):
+        meta = folder_listing.file_meta(p, base)
         if not (meta and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)):
             continue
         # Counted after the filters, not before: budgeting candidates let a
         # subtree the caller cannot see (another member's conversation
         # workspace) spend the whole listing on rows that are then dropped.
-        if len(files) >= _MAX_LISTED_FILES:
+        if len(files) >= folder_listing.MAX_LISTED_FILES:
             truncated = True
             break
         files.append(meta)
@@ -1759,7 +1680,7 @@ def _list_project_files(
     # Resolved from disk, not from the capped walk: a truncated listing would
     # otherwise report a real anton.md as synthetic with size 0.
     if truncated and not any(f["path"] == anton_rel for f in files):
-        instructions_meta = _file_meta(_anton_md_path(base), base)
+        instructions_meta = folder_listing.file_meta(_anton_md_path(base), base)
         if instructions_meta:
             files.append(instructions_meta)
     if not any(f["path"] == anton_rel for f in files):
@@ -1804,9 +1725,12 @@ async def read_project_file(
     scope: ScopeDep,
     principal: Principal | None = Depends(get_principal),
 ):
-    return await run_efs_unit(
+    result = await run_efs_unit(
         partial(_read_project_file, project_name=project_name, path=path, principal=principal), scope=scope
     )
+    from cowork.services.content_safety import check_content
+    await check_content(result['content'], purpose='output', scope=scope)
+    return result
 
 
 def _read_project_file(
@@ -2105,7 +2029,7 @@ def _forget_artifact_folder_delete(scoped: ScopedSession, *, project_name: str, 
 @router.put(
     "/{project_name}/files/{path:path}",
     response_model=ProjectFileWriteResponse,
-    dependencies=[Depends(_authorize_artifact_file_mutation)],
+    dependencies=[Depends(require(WindowProof)), Depends(_authorize_artifact_file_mutation)],
     response_model_exclude_unset=True,
 )
 async def write_project_file(
@@ -2115,6 +2039,8 @@ async def write_project_file(
     scope: ScopeDep,
     principal: Principal | None = Depends(get_principal),
 ):
+    from cowork.services.content_safety import check_content
+    await check_content(req.content, purpose='input', scope=scope)
     return await run_efs_unit(
         partial(_write_project_file, project_name=project_name, path=path, req=req, principal=principal), scope=scope
     )
@@ -2302,7 +2228,25 @@ async def upload_project_files(
     # threads. Each upload is read there from its own spool, one at a time and
     # only once the project is found, so a request holds at most one file's
     # bytes in memory.
-    return await run_efs_unit(partial(_write_uploads, project_name=project_name, uploads=files), scope=scope)
+    from cowork.services.content_safety import ContentSafetySettings, MAX_FILE_BYTES, check_file_bytes
+    if not ContentSafetySettings().required:
+        return await run_efs_unit(partial(_write_uploads, project_name=project_name, uploads=files), scope=scope)
+    from io import BytesIO
+    approved = []
+    total = 0
+    try:
+        for upload in files:
+            data = await upload.read(MAX_FILE_BYTES + 1)
+            total += len(data)
+            if total > MAX_FILE_BYTES:
+                raise HTTPException(413, 'These files are too large for a safety check.')
+            await check_file_bytes(data, content_type=upload.content_type or '', purpose='input', scope=scope)
+            # The writer gets exactly the checked bytes, not the mutable spool.
+            approved.append(UploadFile(BytesIO(data), filename=upload.filename, headers=upload.headers))
+        return await run_efs_unit(partial(_write_uploads, project_name=project_name, uploads=approved), scope=scope)
+    finally:
+        for upload in approved:
+            await upload.close()
 
 
 def _write_uploads(scoped: ScopedSession, *, project_name: str, uploads: list[UploadFile]) -> ProjectUploadResponse:
@@ -2527,7 +2471,7 @@ def import_sharepoint_files(
 @router.delete(
     "/{project_name}/files/{path:path}",
     response_model=ProjectFileDeleteResponse,
-    dependencies=[Depends(_authorize_artifact_file_mutation)],
+    dependencies=[Depends(require(WindowProof)), Depends(_authorize_artifact_file_mutation)],
 )
 async def delete_project_file(
     project_name: str,
@@ -2547,7 +2491,7 @@ async def delete_project_file(
     if deleted.copies_in is not None:
         try:
             rest: tuple[str, ...] | None = await run_efs(
-                partial(_remove_project_file_copies, deleted.copies_in, path), scope=scope,
+                partial(_remove_project_file_copies, deleted.copies_in, path, scope=scope), scope=scope,
             )
         except FilesystemBusy:
             # The delete is done; every copy goes after the response.

@@ -36,7 +36,7 @@ class _FakeSession:
     scope = _FakeScope()
 
 
-def _no_memory(session, conv_id, entries, principal):
+def _no_memory(session, conv_id, entries, principal, dispatch_project_id):
     """ResponsesHandler._persist_turn_memory's own signature, so a call that
     leaves an argument out fails as the real one does."""
 
@@ -49,7 +49,7 @@ def _fake_handler(
     (ResponsesHandler._read_remote_turn_inputs, which the channel turn shares)
     with stand-ins. The earlier answers' read is replaced too, by
     ``earlier_answers`` or by one that finds none. The settings and project
-    read (ResponsesHandler._remote_memory_writable) answers
+    read (ResponsesHandler._remote_memory_target) answers
     ``memory_writable``."""
 
     async def no_earlier_answers(*, conversation_id, scope):
@@ -67,7 +67,9 @@ def _fake_handler(
         "_remote_workspace": remote_workspace or (lambda s, c: None),
         "_remote_agent_files": remote_agent_files or (lambda s, c, *, workspace: None),
         "_remote_started_at": lambda s, c: None,
-        "_remote_memory_writable": lambda s, c: memory_writable,
+        "_remote_memory_target": lambda s, c, ws: responses_mod._TurnMemoryTarget(
+            ws.project_id if ws else None, None, memory_writable,
+        ),
     }.items():
         monkeypatch.setattr(responses_mod.ResponsesHandler, name, staticmethod(read))
     # The pod's memory and compaction go through the helpers the browser
@@ -426,7 +428,7 @@ async def test_turn_memory_calls_persist_turn_memory(monkeypatch):
 
     calls = []
 
-    def persist(session, conv_id, entries, principal):
+    def persist(session, conv_id, entries, principal, dispatch_project_id):
         calls.append((entries, principal))
 
     _fake_handler(monkeypatch, persist_turn_memory=persist)
@@ -457,7 +459,7 @@ async def test_an_org_channel_turn_saves_no_memory_and_says_so_at_info(monkeypat
 
     calls = []
 
-    def persist(session, conv_id, entries, principal):
+    def persist(session, conv_id, entries, principal, dispatch_project_id):
         calls.append(entries)
 
     _fake_handler(monkeypatch, persist_turn_memory=persist)
@@ -736,6 +738,7 @@ async def test_a_channel_turn_drops_its_checked_repair_rows_once_its_cards_are_o
     drops the rows of the folders the diff ruled on, as read at turn start."""
     from unittest.mock import AsyncMock, Mock
 
+    from _artifact_cards import make_card
     from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
     from cowork.services import queued_repairs, task_objects
     from cowork.services.queued_repairs import QueuedRepairs
@@ -752,7 +755,7 @@ async def test_a_channel_turn_drops_its_checked_repair_rows_once_its_cards_are_o
     monkeypatch.setattr(task_objects, "turn_artifact_changes", Mock(return_value=task_objects.ArtifactChanges(
         created=[], touched={"made"}, checked_repairs={"fixme"},
     )))
-    monkeypatch.setattr(task_objects, "publish_and_card_turn_artifacts", AsyncMock(return_value=[{"slug": "made"}]))
+    monkeypatch.setattr(task_objects, "publish_and_card_turn_artifacts", AsyncMock(return_value=[make_card(slug="made")]))
     happened: list[tuple] = []
 
     async def drop_behind_a_full_pool(*, conversation_id, repairs, checked, scope):
@@ -770,7 +773,7 @@ async def test_a_channel_turn_drops_its_checked_repair_rows_once_its_cards_are_o
         input_text="run", model="m", turn_rows=[],
     ):
         if isinstance(event, ArtifactCreated):
-            happened.append(("card", event.artifact["slug"]))
+            happened.append(("card", event.artifact.slug))
 
     assert happened == [("card", "made"), ("drop", repairs, {"fixme"})]
 
@@ -913,6 +916,27 @@ async def test_a_cancelled_channel_turn_stays_cancelled_when_the_flag_cannot_be_
     assert_log_fields(logged.output(), **fields)
 
 
+@pytest.mark.asyncio
+async def test_a_channel_turn_drops_connector_drafts(monkeypatch):
+    """A channel member cannot save a card, so the kind is accepted and ignored."""
+    _fake_handler(monkeypatch)
+
+    async def fake_replies(**kwargs):
+        assert "connector_drafts" not in kwargs
+        yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+        yield "turn_connector", {"entries": [{"connector_id": "acme", "label": "Acme", "fields": []}]}
+        yield "turn_delta", {"text": "hi"}
+        yield "turn_completed", {}
+
+    monkeypatch.setattr(remote_turn_mod, "stream_remote_replies", fake_replies)
+
+    events, failure = await _drain(remote_turn_events(
+        scope=_FakeScope(), conv_id=uuid4(), org_id="org-123", user_id=None,
+        input_text="hi", model="anton", turn_rows=[],
+    ))
+
+    assert failure is None
+    assert [type(e).__name__ for e in events] == ["StreamTextDelta"]
 class _Recorded(NamedTuple):
     """One call of record_new_artifacts, as its spy saw it."""
 
@@ -1664,3 +1688,21 @@ async def test_a_busy_file_store_fails_the_channel_turn_before_its_seed_history_
             ))
 
     assert seeded == []
+
+
+@pytest.mark.asyncio
+async def test_a_channel_turn_never_offers_the_pod_host_tools(monkeypatch):
+    """No app watches a channel turn, so its pod never gets doc tools."""
+    _fake_handler(monkeypatch)
+    sent: list[dict] = []
+
+    async def fake_replies(**kwargs):
+        sent.append(kwargs)
+        yield "turn_completed", {}
+
+    monkeypatch.setattr(remote_turn_mod, "stream_remote_replies", fake_replies)
+    await _drain(remote_turn_events(
+        scope=_FakeScope(), conv_id=uuid4(), org_id="org-123", user_id=None,
+        input_text="hi", model="anton", turn_rows=[],
+    ))
+    assert "host_tools" not in sent[0]

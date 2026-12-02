@@ -50,6 +50,9 @@ EVENT_FIELDS = frozenset(
         "trace_id",
         "method",
         "route",
+        # The host an outbound fetch went to, never its full URL, which can
+        # carry credentials (cowork.services.providers.fetch_minds_models).
+        "host",
         "duration_ms",
         "user_id",
         "organization_id",
@@ -100,6 +103,13 @@ EVENT_FIELDS = frozenset(
         "slot",
         "model_alias",
         "managed_connection_file",
+        # A saved connection that won't open with the key file, named as
+        # engine/name or its record's file name
+        # (cowork.services.connectors.sealed_vault.SealedRecordError).
+        "connection",
+        # A vault folder the no-key start check can't search
+        # (cowork.services.sealing.refuse_sealed_state_without_key_file).
+        "vault_folder",
         "retryable",
         "statement_fingerprint",
         # cowork.common.loop_watchdog and the lifespan's step timings.
@@ -112,6 +122,24 @@ EVENT_FIELDS = frozenset(
         "share",
         "step",
         "steps",
+        # A turn key mint's purpose and the lifetimes it asked for and got
+        # (cowork.turnqueue.auth_keys._request_turn_key).
+        "purpose",
+        "requested_ttl_seconds",
+        # The revisions a SQLite migration starts from and goes to, and the
+        # size of the copy it took first (cowork.db.migrations._migrate_sqlite_file).
+        "from_revision",
+        "to_revision",
+        "backup_bytes",
+        "ttl_seconds",
+        # A .env line the launch environment overrides: its file, the name as
+        # the line spells it, and its value (cowork.server.lifespan).
+        "env_file",
+        "env_name",
+        "env_value",
+        # The .env names cowork.cli.main dropped because they spell a launch
+        # environment name in another case, names only.
+        "env_names",
     ]
 )
 HEALTH_PATHS = frozenset(
@@ -236,7 +264,7 @@ def _event_schema(logger, method_name, event_dict):
     for field in EVENT_FIELDS:
         value = event_dict.get(field)
         if (
-            field in ("artifact_slugs", "touched")
+            field in ("artifact_slugs", "touched", "env_names")
             and isinstance(value, (list, tuple))
             and all(type(slug) is str for slug in value)
         ):

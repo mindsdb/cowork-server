@@ -14,8 +14,11 @@ from cowork.db.scoped import ScopedSession, unsafe_unscoped_session
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
 from cowork.models.schedule import Schedule, ScheduleRun
-from cowork.schedule_timing import advance_occurrence, normalize_next_run
-from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus
+from cowork.schedule_lifecycle import (
+    PASSED, ScheduleConflict, ScheduleEvent, ScheduleState, apply, state_of, time_left,
+)
+from cowork.schedule_timing import advance_occurrence, align_to_rule, normalize_next_run, resolve_timezone
+from cowork.schemas.schedules import AttemptOutcome, Cadence, Recurrence, RunStatus, check_recurrence
 
 logger = get_logger(__name__)
 
@@ -24,8 +27,71 @@ logger = get_logger(__name__)
 MAX_FAILED_SLOTS = 3
 
 
-class ScheduleConflict(Exception):
-    """An action the schedule's state does not allow; the message says why."""
+class InvalidSchedule(Exception):
+    """An edit that leaves the schedule's days not fitting its cadence."""
+
+
+_RULE_CADENCES = {Cadence.weekly, Cadence.monthly}
+_INFERRED_DAY = "_inferred_day"
+
+
+def settled_timing(
+    cadence: str, recurrence: dict | None, next_run_at: datetime, timezone_name: str,
+) -> tuple[dict | None, datetime]:
+    """The rule and first run a schedule is saved with.
+
+    Only weekly and monthly tasks hold a rule. A monthly task saved without
+    one runs on its first run's day of the month, which is stored so a short
+    month can't move it for good. The first run moves to the first day the
+    rule allows, at the same time of day. Raises InvalidSchedule when the rule
+    doesn't fit the cadence.
+    """
+    if cadence == Cadence.monthly and not recurrence:
+        local = _utc(next_run_at).astimezone(resolve_timezone(timezone_name))
+        recurrence = {"month_day": local.day, _INFERRED_DAY: True}
+    try:
+        check_recurrence(cadence, Recurrence.model_validate(recurrence) if recurrence else None)
+    except ValueError as exc:
+        raise InvalidSchedule(str(exc)) from exc
+    if cadence not in _RULE_CADENCES:
+        return None, next_run_at
+    return recurrence, align_to_rule(cadence, next_run_at, timezone_name, recurrence)
+
+
+def edited_timing(
+    *, cadence: str, recurrence: dict | None, next_run_at: datetime, timezone_name: str,
+    changes: dict, now: datetime,
+) -> tuple[dict | None, datetime]:
+    """Use the same timing decision for edits and their confirmation cards."""
+    new_cadence = changes.get("cadence", cadence)
+    new_zone = changes.get("timezone", timezone_name)
+    new_start = changes.get("next_run_at", next_run_at)
+    new_rule = changes.get("recurrence", recurrence)
+    if "recurrence" not in changes:
+        if new_cadence != cadence:
+            new_rule = None
+        elif "next_run_at" in changes and recurrence and recurrence.get(_INFERRED_DAY):
+            old_date = _utc(next_run_at).astimezone(resolve_timezone(timezone_name)).date()
+            new_date = _utc(new_start).astimezone(resolve_timezone(new_zone)).date()
+            if new_date != old_date:
+                new_rule = None
+
+    old_rule = {key: value for key, value in recurrence.items() if key != _INFERRED_DAY} if recurrence else None
+    if "next_run_at" not in changes and changes.get("recurrence") and new_rule != old_rule:
+        zone = resolve_timezone(new_zone)
+        local_time = _utc(next_run_at).astimezone(resolve_timezone(timezone_name)).time()
+        today = now.astimezone(zone).date()
+        new_start = datetime.combine(today, local_time, tzinfo=zone)
+        if _utc(new_start) <= now:
+            new_start = datetime.combine(today + timedelta(days=1), local_time, tzinfo=zone)
+
+    return settled_timing(new_cadence, new_rule, new_start, new_zone)
+
+
+def _settle_rule(schedule: Schedule) -> None:
+    schedule.recurrence, schedule.next_run_at = settled_timing(
+        schedule.cadence, schedule.recurrence, schedule.next_run_at, schedule.timezone,
+    )
 
 
 class ScheduleService:
@@ -101,6 +167,8 @@ class ScheduleService:
         timezone: str = "UTC",
         project_id: UUID | None = None,
         enabled: bool = True,
+        recurrence: dict | None = None,
+        disabled_connections: list[dict] | None = None,
     ) -> Schedule:
         # Anchor the parent (same as conversations): the target project must be
         # visible in scope, or a foreign org's project id could be attached.
@@ -111,23 +179,27 @@ class ScheduleService:
             title=title,
             prompt=prompt,
             cadence=cadence,
+            recurrence=recurrence,
             next_run_at=next_run_at,
             model=model,
             timezone=timezone,
             project_id=target_project_id,
             enabled=enabled,
+            disabled_connections=disabled_connections or None,
             # `timezone` is this method's zone-name argument here.
             paused_at=None if enabled else datetime.now(timezone_.utc),
         )
+        _settle_rule(schedule)
         self.session.add(schedule)
         self.session.commit()
         self.session.refresh(schedule)
         return schedule
 
-    def update_schedule(self, schedule_id: UUID, **kwargs) -> Schedule:
+    def update_schedule(self, schedule_id: UUID, *, now: datetime | None = None, **kwargs) -> Schedule:
         """Apply an edit. ``enabled`` pauses or resumes, as those actions do;
         the editor sends the current value with every save, which changes
-        nothing."""
+        nothing. ``now`` is when the edit was shown for approval, so a card
+        answered a little later saves the first run it showed."""
         schedule = self.get_schedule(schedule_id)
         if "project_id" in kwargs and kwargs["project_id"] is None:
             # No project: the caller's default, as at create.
@@ -137,20 +209,34 @@ class ScheduleService:
             raise ValueError("Project not found")
         enabled = kwargs.pop("enabled", None)
         # Compared with the state before the edit: a new time below can turn a
-        # missed one-off back on, and the `enabled` the editor sent with the
-        # old state must not pause it again.
-        was_on = _runs_on_its_own(schedule)
+        # missed or done one-off back on, and the `enabled` the editor sent
+        # with the old state must not pause it again.
+        was_on = state_of(schedule) == ScheduleState.active
+        timing_changed = any(
+            field in kwargs for field in ("cadence", "recurrence", "next_run_at", "timezone")
+        )
+        recurrence, next_run_at = schedule.recurrence, schedule.next_run_at
+        if timing_changed:
+            recurrence, next_run_at = edited_timing(
+                cadence=schedule.cadence, recurrence=schedule.recurrence,
+                next_run_at=schedule.next_run_at, timezone_name=schedule.timezone,
+                changes=kwargs, now=now or datetime.now(timezone.utc),
+            )
+            # The editor may resend the stored time on an unrelated edit.
+            # Check the old state before a cadence change alters how it reads.
+            if (
+                state_of(schedule) in (ScheduleState.missed, ScheduleState.done)
+                and _utc(next_run_at) > datetime.now(timezone.utc)
+                and (
+                    _utc(next_run_at) != _utc(schedule.next_run_at)
+                    or kwargs.get("cadence", schedule.cadence) != schedule.cadence
+                )
+            ):
+                apply(schedule, ScheduleEvent.retime)
         for field, value in kwargs.items():
             if value is not None and hasattr(schedule, field):
                 setattr(schedule, field, value)
-        if (
-            schedule.missed_at is not None
-            and _utc(schedule.next_run_at) > datetime.now(timezone.utc)
-        ):
-            # Only one-offs are marked missed. A future time schedules one
-            # again, including when this edit changes it to a recurring task.
-            schedule.missed_at = None
-            schedule.enabled = schedule.paused_at is None and schedule.auto_paused_at is None
+        schedule.recurrence, schedule.next_run_at = recurrence, next_run_at
         self.session.add(schedule)
         if enabled is not None and enabled != was_on:
             return self._pause(schedule) if not enabled else self._resume(schedule)
@@ -212,11 +298,9 @@ class ScheduleService:
         return self._pause(self.get_schedule(schedule_id))
 
     def _pause(self, schedule: Schedule) -> Schedule:
-        """Stop future slots: nothing is due on a disabled schedule. A run
+        """Stop future slots: nothing is due on a paused schedule. A run
         already going finishes; nothing follows it."""
-        schedule.enabled = False
-        if schedule.paused_at is None:
-            schedule.paused_at = datetime.now(timezone.utc)
+        apply(schedule, ScheduleEvent.pause)
         self.session.add(schedule)
         self.session.commit()
         self.session.refresh(schedule)
@@ -226,7 +310,7 @@ class ScheduleService:
         schedule = self.get_schedule(schedule_id)
         # A stale tab may repeat Resume after another request resumed it.
         # Leave its due slot and failure history untouched.
-        return schedule if _runs_on_its_own(schedule) else self._resume(schedule)
+        return schedule if state_of(schedule) == ScheduleState.active else self._resume(schedule)
 
     def _resume(self, schedule: Schedule) -> Schedule:
         """Turn the schedule back on, clearing a pause, an auto-pause and its
@@ -237,14 +321,9 @@ class ScheduleService:
         runs once more (see _slot_left_due). A one-off whose time has passed
         cannot wait for anything; run it now or give it a new time."""
         now = datetime.now(timezone.utc)
-        if schedule.cadence == Cadence.once and _utc(schedule.next_run_at) <= now:
-            raise ScheduleConflict(
-                "This one-time task's time has passed. Run it now, or edit it to give it a new time."
-            )
-        schedule.enabled = True
-        schedule.paused_at = None
-        schedule.auto_paused_at = None
-        schedule.missed_at = None
+        if not time_left(schedule, now):
+            raise ScheduleConflict(PASSED)
+        apply(schedule, ScheduleEvent.resume, now=now)
         schedule.consecutive_failures = 0
         schedule.next_run_at, _ = self._resumed_next_run(schedule, now)
         self.session.add(schedule)
@@ -260,7 +339,9 @@ class ScheduleService:
     def _resumed_next_run(self, schedule: Schedule, now: datetime) -> tuple[datetime, bool]:
         if self._slot_left_due(schedule, now):
             return _utc(schedule.next_run_at), True
-        return normalize_next_run(schedule.cadence, schedule.next_run_at, schedule.timezone, now=now), False
+        return normalize_next_run(
+            schedule.cadence, schedule.next_run_at, schedule.timezone, now=now, recurrence=schedule.recurrence,
+        ), False
 
     def _slot_left_due(self, schedule: Schedule, now: datetime) -> bool:
         """Whether a resumed recurring schedule keeps its due slot: the last
@@ -272,7 +353,7 @@ class ScheduleService:
         if schedule.cadence == Cadence.once:
             return False
         slot = _utc(schedule.next_run_at)
-        if slot > now or advance_occurrence(schedule.cadence, slot, schedule.timezone) <= now:
+        if slot > now or advance_occurrence(schedule.cadence, slot, schedule.timezone, schedule.recurrence) <= now:
             return False
         # While the slot is still due, a cron run that started at or after it
         # was a run at it.
@@ -286,10 +367,6 @@ class ScheduleService:
             .limit(1)
         ).first()
         return last_outcome == AttemptOutcome.failed_before_execution
-
-
-def _runs_on_its_own(schedule: Schedule) -> bool:
-    return schedule.paused_at is None and schedule.auto_paused_at is None and schedule.enabled
 
 
 def count_settled_slot(session: ScopedSession, schedule_id: UUID, *, failed: bool) -> None:
@@ -344,13 +421,39 @@ def _utc(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _record_lost_run(run: ScheduleRun) -> None:
-    """Record what is known of a run whose process died. One that never
-    claimed execution never started its turn; one that did may have acted.
-    The claim survives deletion of the conversation."""
-    run.outcome = (
-        AttemptOutcome.failed_before_execution if run.execution_claimed_at is None else AttemptOutcome.interrupted
+def run_status(outcome: AttemptOutcome | None, error: str | None = None) -> RunStatus:
+    """A finished run's status, which follows from its outcome. Only a caller
+    with no attempt to classify passes None; then an error alone means failed."""
+    if outcome is None:
+        return RunStatus.failed if error else RunStatus.success
+    return {AttemptOutcome.completed: RunStatus.success, AttemptOutcome.cancelled: RunStatus.cancelled}.get(
+        outcome, RunStatus.failed,
     )
+
+
+def settle_run(
+    run: ScheduleRun, outcome: AttemptOutcome | None, *, error: str | None = None, release_slot: bool,
+    now: datetime | None = None, unavailable_model: str | None = None,
+) -> None:
+    """Finish `run`, staged on the row: the one place a run's ending is
+    written. `release_slot` gives its cron slot back so the next poll claims
+    it again; otherwise the run keeps the slot, which its schedule has used
+    up or will (the caller moves `next_run_at`)."""
+    now = now or datetime.now(timezone.utc)
+    run.finished_at = now
+    run.duration_ms = int((now - _utc(run.started_at)).total_seconds() * 1000)
+    run.outcome, run.status, run.error = outcome, run_status(outcome, error), error
+    run.lease_expires_at = None
+    run.unavailable_model = unavailable_model
+    if release_slot:
+        run.slot_at = None
+
+
+def _lost_outcome(run: ScheduleRun) -> AttemptOutcome:
+    """What is known of a run whose process died. One that never claimed
+    execution never started its turn; one that did may have acted. The claim
+    survives deletion of the conversation."""
+    return AttemptOutcome.failed_before_execution if run.execution_claimed_at is None else AttemptOutcome.interrupted
 
 
 class AbandonedTurn(NamedTuple):
@@ -432,16 +535,28 @@ class ScheduleRunService:
             .limit(1)
         ).first()
 
-    def renew_lease(self, run_id: UUID, lease_seconds: float) -> bool:
+    def renew_lease(self, run_id: UUID, lease_seconds: float) -> bool | None:
         """Extend a running run's lease. False once the run has finished or
-        another replica reaped it, so its process no longer holds the claim."""
-        run = self.session.get(ScheduleRun, run_id)
-        if run is None or run.status != RunStatus.running:
-            return False
-        run.lease_expires_at = datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
-        self.session.add(run)
-        self.session.commit()
-        return True
+        another replica reaped it, and None once the run is gone because its
+        schedule was deleted; either way its process no longer holds the claim.
+
+        One conditional UPDATE renews, so a reap or a delete that commits
+        while it runs makes it match no row instead of being overwritten or
+        failing the flush. Only then is the row read, to tell the two apart.
+        Core statements, for the reason still_exists gives."""
+        raw = unsafe_unscoped_session(self.session)
+        renewed = raw.execute(
+            sa.update(ScheduleRun)
+            .where(ScheduleRun.id == run_id)
+            .where(ScheduleRun.status == RunStatus.running)
+            .values(lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=lease_seconds))
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if renewed:
+            self.session.commit()
+            return True
+        status = raw.execute(sa.select(ScheduleRun.status).where(ScheduleRun.id == run_id)).scalar()
+        return None if status is None else False
 
     def still_running(self, run_id: UUID) -> bool:
         """Whether the run is still `running`, i.e. no replica has reaped it.
@@ -450,24 +565,9 @@ class ScheduleRunService:
         status = raw.execute(sa.select(ScheduleRun.status).where(ScheduleRun.id == run_id)).scalar()
         return status == RunStatus.running
 
-    def has_running_run(self, schedule_id: UUID) -> bool:
-        """
-        Check if the schedule has a running non-manual (cron) run.
-        The scheduler's due-check gates on has_active_run instead, so a
-        manual run in flight also defers the slot (PR #181 review).
-        """
-        run = self.session.exec(
-            self.session.select(ScheduleRun)
-            .where(ScheduleRun.schedule_id == schedule_id)
-            .where(ScheduleRun.status == RunStatus.running)
-            .where(ScheduleRun.is_manual == False)
-            .limit(1)
-        ).first()
-        return run is not None
-
     def has_active_run(self, schedule_id: UUID) -> bool:
-        """Any in-flight run, manual or cron. Drives the UI "running" state
-        (unlike has_running_run, which only guards cron overlap)."""
+        """Any in-flight run, manual or cron. Drives the UI "running" state,
+        and the due-check, so a manual run in flight defers a cron slot."""
         # Anchor: ScheduleRun has no org column, so gate on the parent
         # schedule being visible in scope (request-reachable via _serialize).
         _stmt = self.session.select(Schedule).where(Schedule.id == schedule_id)
@@ -476,26 +576,6 @@ class ScheduleRunService:
         if self.session.exec(_stmt).first() is None:
             return False
         return self._running_run(schedule_id) is not None
-
-    def last_successful_finish(self, schedule_id: UUID) -> datetime | None:
-        """When the schedule's most recent successful run (manual or cron)
-        finished, or None if it never succeeded. Used by the scheduler's
-        freshness guard to skip a due slot right after e.g. a manual run. A
-        trial run doesn't count: it tries the task out, so the slot after it
-        still runs.
-        """
-        run = self.session.exec(
-            self.session.select(ScheduleRun)
-            .where(ScheduleRun.schedule_id == schedule_id)
-            .where(ScheduleRun.status == RunStatus.success)
-            .where(ScheduleRun.trial.is_(False))  # type: ignore[attr-defined]
-            .order_by(ScheduleRun.finished_at.desc())  # type: ignore[union-attr]
-            .limit(1)
-        ).first()
-        if run is None or run.finished_at is None:
-            return None
-        finished = run.finished_at
-        return finished if finished.tzinfo else finished.replace(tzinfo=timezone.utc)
 
     def still_exists(self, conversation_id: UUID | None) -> UUID | None:
         """The conversation id back, or None once the conversation is gone.
@@ -577,29 +657,17 @@ class ScheduleRunService:
         run_id: UUID,
         conversation_id: UUID | None = None,
         error: str | None = None,
-        status: RunStatus | None = None,
         release_slot: bool = False,
         outcome: AttemptOutcome | None = None,
         commit: bool = True,
         unavailable_model: str | None = None,
     ) -> ScheduleRun | None:
-        """Record how the run ended. ``release_slot`` gives its cron slot back,
-        for a run that left the slot due: the next poll can then claim it."""
+        """Record how a run still `running` ended (settle_run); None once it
+        has finished or been reaped."""
         run = self.lock_running_run(run_id)
         if run is None:
             return None
-        now = datetime.now(timezone.utc)
-        run.finished_at = now
-        started_at = run.started_at if run.started_at.tzinfo else run.started_at.replace(tzinfo=timezone.utc)
-        run.duration_ms = int((now - started_at).total_seconds() * 1000)
-        run.status = status or (RunStatus.failed if error else RunStatus.success)
-        run.error = error
-        run.lease_expires_at = None
-        if outcome is not None:
-            run.outcome = outcome
-        run.unavailable_model = unavailable_model
-        if release_slot:
-            run.slot_at = None
+        settle_run(run, outcome, error=error, release_slot=release_slot, unavailable_model=unavailable_model)
         if conversation_id is not None:
             run.conversation_id = self.still_exists(conversation_id)
         self.session.add(run)
@@ -614,7 +682,7 @@ class ScheduleRunService:
             # `running`, which would wedge the schedule until a restart.
             self.session.rollback()
             return self.finish_run(
-                run_id, error=error, status=status, release_slot=release_slot, outcome=outcome,
+                run_id, error=error, release_slot=release_slot, outcome=outcome,
                 unavailable_model=unavailable_model,
             )
         self.session.refresh(run)
@@ -624,6 +692,7 @@ class ScheduleRunService:
         self,
         error: str = "Run orphaned by a server restart before it completed.",
         started_before: datetime | None = None,
+        executed: list[ScheduleRun] | None = None,
     ) -> int:
         """Mark every run still in ``running`` as ``failed``.
 
@@ -639,6 +708,9 @@ class ScheduleRunService:
 
         A reaped run gives its cron slot back, so the slot it left due fires
         again on the next poll, as it did before runs claimed slots.
+
+        Each reaped run that had claimed execution, other than a trial, goes
+        on ``executed``, so the caller can tell its owner it didn't finish.
         """
         query = self.session.select(ScheduleRun).where(ScheduleRun.status == RunStatus.running)
         if started_before is not None:
@@ -646,19 +718,10 @@ class ScheduleRunService:
         runs = self.session.exec(query).all()
         now = datetime.now(timezone.utc)
         for run in runs:
-            started_at = (
-                run.started_at
-                if run.started_at.tzinfo
-                else run.started_at.replace(tzinfo=timezone.utc)
-            )
-            run.finished_at = now
-            run.duration_ms = int((now - started_at).total_seconds() * 1000)
-            run.status = RunStatus.failed
-            run.error = error
-            run.slot_at = None
-            run.lease_expires_at = None
-            _record_lost_run(run)
+            settle_run(run, _lost_outcome(run), error=error, release_slot=True, now=now)
             self.session.add(run)
+            if executed is not None and run.execution_claimed_at is not None and not run.trial:
+                executed.append(run)
         self.session.commit()
         return len(runs)
 
@@ -754,22 +817,14 @@ class ScheduleRunService:
         ).all()
         kept: list[ScheduleRun] = []
         for run in runs:
-            run.finished_at = now
-            run.duration_ms = int((now - _utc(run.started_at)).total_seconds() * 1000)
-            run.status = RunStatus.failed
-            run.error = error
-            lease_expired_at = _utc(run.lease_expires_at)
-            run.lease_expires_at = None
-            _record_lost_run(run)
             if run.conversation_id is not None and abandoned is not None:
                 abandoned.append(AbandonedTurn(
                     conversation_id=str(run.conversation_id),
                     run_started_at=_utc(run.started_at),
-                    lease_expired_at=lease_expired_at,
+                    lease_expired_at=_utc(run.lease_expires_at),
                 ))
-            if run.execution_claimed_at is None:
-                run.slot_at = None
-            else:
+            settle_run(run, _lost_outcome(run), error=error, release_slot=run.execution_claimed_at is None, now=now)
+            if run.execution_claimed_at is not None:
                 if executed is not None:
                     executed.append(run)
                 if run.slot_at is not None:

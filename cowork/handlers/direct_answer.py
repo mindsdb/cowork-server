@@ -7,15 +7,8 @@ no tools. It sees the conversation's visible text (wider than the gate's view),
 the product facts, the gateway's web search, and the `delegate` tool, which
 hands the turn to the agent when Jev was wrong.
 
-Nothing is shown until the answer's opening (`_HOLD_CHARS`, or the whole
-answer when shorter) has arrived and passed the gate's own checks
-(`response_routing.answer_rejection`). A model that writes a preamble and then
-delegates does so inside that window almost always, and an answer that imitates
-an approval card, names another AI product or says it cannot do what the agent
-can shows it there. Before the opening is released, a tool call, a failure, a
-timeout, an empty or cut-off reply, or a rejected opening delegates, so a
-broken fast path only costs time.
-After it, the answer streams, and a failure ends the turn like any other.
+Only complete, bounded answers which pass the gate's checks are released.
+The provider's delta boundaries do not affect that decision.
 """
 from __future__ import annotations
 
@@ -47,13 +40,9 @@ logger = logging.getLogger(__name__)
 # Room for the reasoning a picked effort spends before the reply, which
 # counts against the same limit on providers that think.
 _MAX_TOKENS = 16_384
-# The answer's opening held back and checked before anything is shown.
-_HOLD_CHARS = 300
-# The opening extends to the next word boundary, so a name split across the
-# hold point ("Cla" | "ude") is checked whole. Capped, for scripts written
-# without spaces.
-_HOLD_MAX_CHARS = 600
-_BOUNDARY = re.compile(r"[^\w]")
+# The provider's token limit includes reasoning. Bound the visible answer
+# separately so one large delta or many small deltas cannot exhaust memory.
+_MAX_ANSWER_CHARS = 16_384
 # Until the first decisive event. Generous when Jev expects a web search,
 # which runs on the gateway before any event arrives (about 8s measured for a
 # weather question); otherwise first text comes in a few seconds, so a wrong
@@ -63,6 +52,16 @@ _FIRST_EVENT_SECONDS = 30.0
 _FIRST_EVENT_NO_SEARCH_SECONDS = 10.0
 # Silence between later text events.
 _IDLE_SECONDS = 30.0
+# Cap the entire wait even when a provider trickles events inside the idle window.
+_TOTAL_SECONDS = 60.0
+# A direct answer cannot resolve missing facts from the user's files. An
+# expression of uncertainty on an empty project can be an honest answer.
+_MISSING_INFORMATION = re.compile(
+    r"""(?ix)(?<![\w'’‘"“«])i\s+(?:
+        (?:do\s+not|don['’]t)\s+(?:know\b|have\s+(?:(?:any|enough|that|the)\s+)?information\b)
+      | (?:have\s+no|lack)\s+information\b
+    )"""
+)
 
 _SYSTEM_PROMPT = """You are the fast responder for Cowork, an assistant that analyzes
 data, connects to services, runs code, and builds things for the user. Reply to
@@ -144,58 +143,27 @@ def system_prompt(*, model: str, web_search: bool = True, ui_locale: str | None 
 
 @dataclass
 class DirectAnswer:
-    """An answer whose opening passed its checks: that opening, and the
-    stream to finish. `complete` when the opening is the whole answer."""
+    """The checked answer in provider order, ready for SSE delivery."""
 
-    first_text: str
-    _events: AsyncIterator
-    complete: bool = False
-    # Set when `rest` stopped at a tool call ("tool_call") or a cut-off reply.
-    ended_early: str | None = None
-    # A word cut off at the opening's end, sent first by `rest`.
-    _tail: str = ""
+    chunks: tuple[str, ...]
 
-    async def rest(self, *, log: bool = True) -> AsyncIterator[str]:
-        """The answer's remaining text. A tool call or a cut-off after the
-        opening is shown cannot be taken back: the answer ends where it is,
-        and the log says so, so how often it happens stays countable."""
-        from anton.core.llm.provider import StreamComplete, StreamTextDelta, StreamToolUseStart
+    @property
+    def first_text(self) -> str:
+        return self.chunks[0]
 
-        if self._tail:
-            yield self._tail
-        if self.complete:
-            return
-        try:
-            while True:
-                event = await asyncio.wait_for(anext(self._events, _END), _IDLE_SECONDS)
-                if event is _END:
-                    return
-                if isinstance(event, StreamComplete):
-                    response = event.response
-                    if getattr(response, "tool_calls", None):
-                        self.ended_early = "tool_call"
-                    elif response.stop_reason in {"max_tokens", "length"}:
-                        self.ended_early = "cut_off"
-                    return
-                if isinstance(event, StreamToolUseStart):
-                    self.ended_early = "tool_call"
-                    return
-                if isinstance(event, StreamTextDelta) and event.text:
-                    yield event.text
-        finally:
-            if self.ended_early is not None and log:
-                _log_late("direct_answer_ended_after_release", self.ended_early)
-            await _close(self._events)
+    async def rest(self) -> AsyncIterator[str]:
+        for chunk in self.chunks[1:]:
+            yield chunk
 
     async def close(self) -> None:
-        await _close(self._events)
+        self.chunks = ()
 
 
 @dataclass(frozen=True)
 class Delegated:
     """A direct answer that handed the turn to the agent before anything was
     shown. `why` is the reason, never the model's text: "tool_call",
-    "cut_off", "empty", "timeout", "failed", "no_history", or the gate
+    "cut_off", "too_long", "empty", "timeout", "failed", "no_history", or the gate
     check's reason (`answer_rejection`), such as
     "router_answer_denied_capability"."""
 
@@ -240,37 +208,22 @@ def allowed_products(*, model: str, history: list[dict]) -> frozenset[str]:
     return frozenset(allowed)
 
 
-def _opening_ends(text: str) -> bool:
-    """Whether the held text is a whole opening: past the hold point, and
-    either at a word boundary after it or at the cap."""
-    if len(text.strip()) < _HOLD_CHARS:
-        return False
-    return len(text) >= _HOLD_MAX_CHARS or _BOUNDARY.search(text, _HOLD_CHARS) is not None
-
-
 def first_event_seconds(*, needs_search: bool) -> float:
     """How long the answer may take to start before the turn delegates."""
     return _FIRST_EVENT_SECONDS if needs_search else _FIRST_EVENT_NO_SEARCH_SECONDS
 
 
-def _log_late(event: str, why: str | None) -> None:
-    # Fields, not template values: the log formatter drops those.
-    logger.warning("Direct answer ended after its opening was shown", extra={"event": event, "why": why})
-
-
 async def start_answer(
     binding: RouterBinding, *, history: list[dict], needs_search: bool = True,
-    ui_locale: str | None = None,
+    ui_locale: str | None = None, has_files: bool = False,
 ) -> DirectAnswer | Delegated:
-    """Start the direct answer: a `DirectAnswer` once it begins with text, or
+    """Read the bounded provider response and return a checked `DirectAnswer`, or
     `Delegated` to hand the turn to the agent, saying why. Never raises,
     except the caller's cancel, which closes the model call first.
 
     Web search stays available either way; `needs_search` (Jev's expectation)
     only sets how long the answer may take to start."""
-    from anton.core.llm.provider import StreamComplete, StreamTextDelta, StreamToolUseStart
-
-    from anton.core.llm.provider import StreamReasoningDelta
+    from anton.core.llm.provider import StreamComplete, StreamReasoningDelta, StreamTextDelta, StreamToolUseStart
 
     messages = _text_history(history, max_messages=ANSWER_HISTORY_MESSAGES, max_chars=ANSWER_MESSAGE_CHARS)
     if not messages:
@@ -301,78 +254,64 @@ async def start_answer(
     timeout_seconds = first_event_seconds(needs_search=needs_search)
     started = loop.time()
     deadline = started + timeout_seconds
-    text = ""
-    complete = False
+    total_deadline = started + _TOTAL_SECONDS
+    parts: list[str] = []
+    size = 0
     try:
         while True:
-            if text:
-                # The opening has begun: each later event within the idle window.
-                budget = _IDLE_SECONDS
-            else:
-                budget = deadline - loop.time()
-                if budget <= 0:
-                    raise TimeoutError
+            now = loop.time()
+            budget = min(total_deadline - now, _IDLE_SECONDS if parts else deadline - now)
+            if budget <= 0:
+                raise TimeoutError
             event = await asyncio.wait_for(anext(events, _END), budget)
             if event is _END:
-                complete = True
-                break
+                return _delegating("cut_off" if parts else "empty")
             if isinstance(event, StreamToolUseStart):
-                return await _delegated(events, "tool_call")
+                return _delegating("tool_call")
             if isinstance(event, StreamComplete):
                 # A provider that fills in a tool call across deltas may never
                 # emit the Start; the completed response still names it. A
                 # cut-off reply is evidence the turn was not a quick one.
                 response = event.response
                 if getattr(response, "tool_calls", None):
-                    return await _delegated(events, "tool_call")
+                    return _delegating("tool_call")
                 if response.stop_reason in {"max_tokens", "length"}:
-                    return await _delegated(events, "cut_off")
-                complete = True
+                    return _delegating("cut_off")
                 break
-            if isinstance(event, StreamReasoningDelta) and not text:
+            if isinstance(event, StreamReasoningDelta) and not parts:
                 # Thinking before the reply: the model is working, so the
                 # first text gets the longer wait.
                 deadline = max(deadline, started + _FIRST_EVENT_SECONDS)
                 continue
             if isinstance(event, StreamTextDelta) and event.text:
-                text += event.text
-                if _opening_ends(text):
-                    break
-    except asyncio.CancelledError:
-        # A Stop or shutdown while the answer starts: close the model call
-        # now, rather than when the generator is collected.
-        await _close(events)
-        raise
+                size += len(event.text)
+                if size > _MAX_ANSWER_CHARS:
+                    return _delegating("too_long")
+                parts.append(event.text)
     except TimeoutError:
         logger.warning(
-            "Direct answer did not start in time; delegating",
+            "Direct answer timed out; delegating",
             extra={
                 "event": "direct_answer_timeout",
                 "timeout_seconds": timeout_seconds,
                 "needs_search": needs_search,
             },
         )
-        await _close(events)
         return _delegating("timeout")
     except Exception:
-        logger.warning("[direct] answer failed before it started; delegating", exc_info=True)
-        return await _delegated(events, "failed")
+        logger.warning("[direct] answer failed before release; delegating", exc_info=True)
+        return _delegating("failed")
+    finally:
+        await _close(events)
+    text = "".join(parts)
     if not text.strip():
-        return await _delegated(events, "empty")
+        return _delegating("empty")
     rejection = answer_rejection(text, allowed_products=allowed_products(model=binding.model, history=history))
     if rejection is not None:
-        return await _delegated(events, rejection.reason)
-    if complete:
-        return DirectAnswer(first_text=text, _events=events, complete=True)
-    # Show whole words only: a word still arriving goes out with the rest.
-    cut = max((m.end() for m in _BOUNDARY.finditer(text)), default=len(text))
-    return DirectAnswer(first_text=text[:cut], _events=events, _tail=text[cut:])
-
-
-async def _delegated(events, why: str) -> Delegated:
-    """Close the model call and delegate, saying why (a reason, never the text)."""
-    await _close(events)
-    return _delegating(why)
+        return _delegating(rejection.reason)
+    if has_files and _MISSING_INFORMATION.search(text):
+        return _delegating("files_present")
+    return DirectAnswer(tuple(parts))
 
 
 def _delegating(why: str) -> Delegated:
@@ -381,31 +320,10 @@ def _delegating(why: str) -> Delegated:
 
 
 async def complete_answer(
-    binding: RouterBinding, *, history: list[dict], needs_search: bool = True,
+    binding: RouterBinding, *, history: list[dict], needs_search: bool = True, has_files: bool = False,
 ) -> str | Delegated:
-    """The whole direct answer, for a turn that does not stream, or
-    `Delegated` to hand the turn to the agent. Nothing is shown or saved
-    before it returns, so everything the streamed answer can only log after
-    its opening delegates here instead: a failure part way, a late tool call
-    or cut-off, and a rejected answer, checked whole."""
-    answer = await start_answer(binding, history=history, needs_search=needs_search)
+    """Return the same checked answer for a turn delivered in one response."""
+    answer = await start_answer(binding, history=history, needs_search=needs_search, has_files=has_files)
     if isinstance(answer, Delegated):
         return answer
-    parts = [answer.first_text]
-    try:
-        async for text in answer.rest(log=False):
-            parts.append(text)
-    except Exception:
-        logger.warning("[direct] answer failed part way; delegating", exc_info=True)
-        return _delegating("failed")
-    finally:
-        await answer.close()
-    if answer.ended_early is not None:
-        return _delegating(answer.ended_early)
-    text = "".join(parts).strip()
-    if not text:
-        return _delegating("empty")
-    rejection = answer_rejection(text, allowed_products=allowed_products(model=binding.model, history=history))
-    if rejection is not None:
-        return _delegating(rejection.reason)
-    return text
+    return "".join(answer.chunks).strip()

@@ -408,11 +408,74 @@ def test_identity_headers_never_copy_the_token(stack, tmp_path):
     assert not env.exists() or TOKEN not in env.read_text(encoding="utf-8")
 
 
+def test_identity_headers_take_the_token_a_local_launch_moved_out_of_the_environment(stack):
+    """cowork.cli.main moves COWORK_AUTH_TOKEN out of os.environ before
+    create_app runs (cowork.common.launch_environment); the value it captured
+    is the token the server checks."""
+    from types import MappingProxyType
+
+    from fastapi.testclient import TestClient
+
+    from cowork.common import launch_environment
+
+    stack.delenv("COWORK_AUTH_TOKEN")
+    stack.setattr(launch_environment, "_captured", MappingProxyType({"COWORK_AUTH_TOKEN": TOKEN}))
+    get_app_settings.cache_clear()
+    client = TestClient(cowork_server.create_app())
+    try:
+        assert client.get("/api/v1/conversations/").status_code == 401
+        authed = client.get("/api/v1/conversations/", headers={"Authorization": f"Bearer {TOKEN}"})
+        assert authed.status_code != 401
+    finally:
+        client.close()
+
+
 def test_identity_headers_need_the_token_in_the_environment(stack):
     stack.setenv("COWORK_AUTH_TOKEN", "")
     assert _refusal().startswith(
-        "COWORK_TRUST_IDENTITY_HEADERS needs COWORK_AUTH_TOKEN in the server's environment"
+        "COWORK_TRUST_IDENTITY_HEADERS needs COWORK_AUTH_TOKEN or COWORK_AUTH_TOKEN_FILE "
+        "in the server's environment"
     )
+
+
+def test_identity_headers_take_the_token_from_its_file(stack, tmp_path):
+    token_file = tmp_path / "run" / "COWORK_AUTH_TOKEN"
+    token_file.parent.mkdir()
+    token_file.write_text("token-from-the-file\n", encoding="utf-8")
+    stack.delenv("COWORK_AUTH_TOKEN")
+    stack.setenv("COWORK_AUTH_TOKEN_FILE", str(token_file))
+    get_app_settings.cache_clear()
+
+    app = cowork_server.create_app()
+
+    bearer = [m for m in app.user_middleware if m.cls is cowork_server.BearerTokenMiddleware]
+    assert [m.kwargs["token"] for m in bearer] == ["token-from-the-file"]
+    env = tmp_path / "home" / ".env"
+    assert not env.exists() or "token-from-the-file" not in env.read_text(encoding="utf-8")
+
+
+def test_a_token_from_its_file_gets_no_copy_with_identity_headers_off(stack, tmp_path):
+    """A token the file COWORK_AUTH_TOKEN_FILE names stays off the disk with
+    identity headers off too: no copy goes in cowork-home's .env, and a copy
+    an earlier start wrote there is removed."""
+    token_file = tmp_path / "run" / "COWORK_AUTH_TOKEN"
+    token_file.parent.mkdir()
+    token_file.write_text("token-from-the-file\n", encoding="utf-8")
+    env = tmp_path / "home" / ".env"
+    env.parent.mkdir(parents=True)
+    env.write_text("A=1\nCOWORK_AUTH_TOKEN=an-earlier-copy\n", encoding="utf-8")
+    stack.setenv("COWORK_TRUST_IDENTITY_HEADERS", "false")
+    stack.setenv("COWORK_AUTH_TOKEN", "")
+    stack.setenv("COWORK_AUTH_TOKEN_FILE", str(token_file))
+    get_app_settings.cache_clear()
+
+    app = cowork_server.create_app()
+
+    bearer = [m for m in app.user_middleware if m.cls is cowork_server.BearerTokenMiddleware]
+    assert [m.kwargs["token"] for m in bearer] == ["token-from-the-file"]
+    left = env.read_text(encoding="utf-8")
+    assert "COWORK_AUTH_TOKEN" not in left
+    assert "A=1" in left
 
 
 def test_identity_headers_never_take_the_token_from_cowork_homes_env(stack, tmp_path):
@@ -430,7 +493,8 @@ def test_identity_headers_never_take_the_token_from_cowork_homes_env(stack, tmp_
     get_app_settings.cache_clear()
     assert get_app_settings().auth_token == "only-in-the-file"
     assert _refusal().startswith(
-        "COWORK_TRUST_IDENTITY_HEADERS needs COWORK_AUTH_TOKEN in the server's environment"
+        "COWORK_TRUST_IDENTITY_HEADERS needs COWORK_AUTH_TOKEN or COWORK_AUTH_TOKEN_FILE "
+        "in the server's environment"
     )
 
 
@@ -442,6 +506,31 @@ def test_remove_auth_token_keeps_every_other_line(tmp_path):
     )
     assert remove_auth_token(env) is True
     assert env.read_text(encoding="utf-8") == "A=1\nCOWORK_AUTH_TOKEN_NOTE=kept\nB=2"
+
+
+def test_remove_auth_token_drops_every_spelling_of_the_key(tmp_path):
+    """python-dotenv reads a single-quoted key, and the settings read the name
+    in any case, so each of these lines is the token. A double-quoted key goes
+    too, as the desktop app's filter drops it. Names that only contain the key,
+    and a key with mismatched quotes, stay."""
+    env = tmp_path / ".env"
+    env.write_text(
+        "A=1\n"
+        "'COWORK_AUTH_TOKEN'=one\n"
+        "export 'COWORK_AUTH_TOKEN' = two\n"
+        '"COWORK_AUTH_TOKEN"=three\n'
+        "cowork_auth_token=four\n"
+        "  export Cowork_Auth_Token=five\n"
+        "COWORK_AUTH_TOKEN_OLD=kept\n"
+        "MY_COWORK_AUTH_TOKEN=kept\n"
+        "'COWORK_AUTH_TOKEN\"=kept\n"
+        "B=2\n",
+        encoding="utf-8",
+    )
+    assert remove_auth_token(env) is True
+    assert env.read_text(encoding="utf-8") == (
+        "A=1\nCOWORK_AUTH_TOKEN_OLD=kept\nMY_COWORK_AUTH_TOKEN=kept\n'COWORK_AUTH_TOKEN\"=kept\nB=2\n"
+    )
 
 
 def test_remove_auth_token_replaces_the_file_and_keeps_its_mode(tmp_path):
@@ -1605,7 +1694,7 @@ def test_a_backend_pad_without_the_policy_is_refused_under_the_sandbox(landlock_
     monkeypatch.setattr(_RecordingRuntime, "calls", [])
     monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime", _RecordingRuntime)
     monkeypatch.setattr(scratchpad_runtime, "_pads", {})
-    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda **coding: tuple(coding.values()))
+    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda settings=None, **coding: tuple(coding.values()))
     refusal = "a backend pool's scratchpad was built without a code-sandbox policy"
 
     with pytest.raises(RuntimeError, match=refusal):
@@ -1774,7 +1863,7 @@ async def test_the_pool_hands_its_policy_to_each_pad(monkeypatch, tmp_path):
     monkeypatch.setattr(_RecordingRuntime, "calls", [])
     monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime", _RecordingRuntime)
     monkeypatch.setattr(scratchpad_runtime, "_pads", {})
-    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda **coding: tuple(coding.values()))
+    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda settings=None, **coding: tuple(coding.values()))
     pool = scratchpad_runtime.WorkspaceScopedPool(str(tmp_path), cell_sandbox=policy)
 
     await pool.get_or_create("app")
@@ -1794,7 +1883,7 @@ def test_a_pad_is_never_handed_to_a_caller_under_another_policy(monkeypatch, tmp
     monkeypatch.setattr(_RecordingRuntime, "calls", [])
     monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime", _RecordingRuntime)
     monkeypatch.setattr(scratchpad_runtime, "_pads", {})
-    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda **coding: tuple(coding.values()))
+    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda settings=None, **coding: tuple(coding.values()))
     workspace = str(tmp_path)
 
     pad = scratchpad_runtime.get_or_create("app", workspace_path=workspace, cell_sandbox=alices)
@@ -1882,6 +1971,34 @@ async def _launch_on_port(monkeypatch, *, project: Path, folder: Path, port: int
     monkeypatch.setattr("anton.core.artifacts.backend_launcher.launch_artifact_backend", fake_launch)
     monkeypatch.setattr(artifacts, "_LAUNCHED_BACKENDS", {})
     return await artifacts._launch_backend_locked(folder, project_root=project.resolve(), scope=LOCAL_SCOPE)
+
+
+async def test_a_preview_launch_reuses_a_running_backend(monkeypatch, tmp_path):
+    """The preview only needs the backend up, so it asks anton to hand back the
+    folder's running backend: one the agent has just started must not be
+    stopped and replaced."""
+    from cowork.services import artifacts
+
+    project = _project(tmp_path, "project")
+    folder = _project(project, ".anton", "artifacts", "app")
+    (folder / "metadata.json").write_text(json.dumps({"slug": "app", "port": 1}), encoding="utf-8")
+    seen: dict = {}
+
+    async def fake_launch(
+        *, slug, artifact_folder, scratchpad_pool, tracked_backends, ds_env, health_timeout,
+        reuse_running=False,
+    ):
+        seen["reuse_running"] = reuse_running
+        return {"port": 4242, "pid": 1, "proc": None, "reused": True}
+
+    monkeypatch.setattr("anton.core.artifacts.backend_launcher.launch_artifact_backend", fake_launch)
+    monkeypatch.setattr(artifacts, "_LAUNCHED_BACKENDS", {})
+
+    status = await artifacts._launch_backend_locked(folder, project_root=project.resolve(), scope=LOCAL_SCOPE)
+
+    assert seen == {"reuse_running": True}
+    assert status == (True, "already_running", 4242)
+    assert json.loads((folder / "metadata.json").read_text(encoding="utf-8"))["port"] == 4242
 
 
 async def test_a_launch_writes_its_port_into_metadata(monkeypatch, tmp_path):

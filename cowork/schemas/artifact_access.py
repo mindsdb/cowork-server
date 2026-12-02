@@ -1,7 +1,8 @@
 """Wire shapes of an artifact's sharing: the access a publish takes, one save
 of the Share dialog included (ArtifactAccessRequest), the access state the
 owner reads back (ArtifactAccessView) or a publish answers
-(ArtifactPublishResult), what Stop sharing answers (UnpublishResult), and the
+(ArtifactPublishResult), who anyone who may preview it sees it shared with
+(ArtifactSharedAudienceView), what Stop sharing answers (UnpublishResult), and the
 part of an artifact's card the desktop's GET /api/v1/artifacts/status answers
 (ArtifactStatusView).
 
@@ -24,6 +25,7 @@ from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.services.sharing_contract import AudienceField
 
 if TYPE_CHECKING:
+    from cowork.schemas.artifact_card import ArtifactCard
     from cowork.services.artifact_access import ArtifactRule
 
 # anton's publisher's name for the people outside the organization, by
@@ -34,6 +36,14 @@ PUBLISHER_EMAILS_FIELD = "emails"
 NOTIFY_FIELD = "notify"
 _ALLOWED_EMAILS_REFUSAL = (
     f"{PUBLISHER_EMAILS_FIELD} is not an access field; send {AudienceField.ALLOWED_EMAILS}."
+)
+# A website is open to everyone at its own address, so a save of one carries
+# its mode alone.
+_WEBSITE_EXCLUDED_FIELDS = (
+    "password", "allowed_emails", "org_allowed", "allowed_team_ids", "allowed_user_ids", "owner_only", NOTIFY_FIELD,
+)
+WEBSITE_FIELDS_REFUSAL = (
+    "A public website is open to everyone: send its mode alone, with no password, people, teams or notify."
 )
 
 
@@ -62,7 +72,9 @@ class ArtifactAccessRequest(CamelRequest):
     leaves out (None) keeps what the artifact's rule holds. ``owner_only``
     keeps a rule that names nobody restricted to its owner. ``notify`` names
     the people a Share dialog save added and chose to tell; it is never
-    stored, and the publish takes it on its own.
+    stored, and the publish takes it on its own. A website (MindsHub mode only)
+    carries ``mode`` alone; ``confirmed_by_owner`` is not a field here, so a
+    client or an entry that carries it changes nothing.
 
     Any other field is ignored, except a top-level ``emails`` (anton's name
     for the outside addresses), which an app tab from an older build still
@@ -86,6 +98,14 @@ class ArtifactAccessRequest(CamelRequest):
         if isinstance(data, dict) and PUBLISHER_EMAILS_FIELD in data:
             raise ValueError(_ALLOWED_EMAILS_REFUSAL)
         return data
+
+    @model_validator(mode="after")
+    def _website_takes_its_mode_alone(self) -> ArtifactAccessRequest:
+        if self.mode is AccessMode.WEBSITE and any(
+            getattr(self, name) is not None for name in _WEBSITE_EXCLUDED_FIELDS
+        ):
+            raise ValueError(WEBSITE_FIELDS_REFUSAL)
+        return self
 
     @property
     def restricted(self) -> bool:
@@ -112,6 +132,11 @@ class ArtifactAccessRequest(CamelRequest):
         if AudienceField.ALLOWED_EMAILS in access:
             access[PUBLISHER_EMAILS_FIELD] = access.pop(AudienceField.ALLOWED_EMAILS)
         return access
+
+
+# Only the owner: restricted with nobody named. `owner_only` is what keeps
+# anton's resolve_access from reading an empty restricted list as public.
+OWNER_ONLY_ACCESS = ArtifactAccessRequest(mode=AccessMode.RESTRICTED, allowed_emails=[], owner_only=True)
 
 
 # How each kind of wrong value reads to the person, by pydantic's error type.
@@ -223,6 +248,43 @@ class ArtifactAccessView(CamelResponse):
         )
 
 
+class ArtifactSharedAudienceView(CamelResponse):
+    """Who an artifact is shared with, as anyone who may preview it reads it
+    (GET .../audience): the read-only "Shared with" panel a non-owner opens.
+
+    Built from the access state the owner's GET .../access answers, less what
+    is the owner's alone: never the password (there is no field for it), nor
+    the live page's ids. ``names`` says whether the audience is listed: a
+    member of the artifact's organization sees the teams, people and
+    addresses; anyone else sees only how it is shared (the mode and the two
+    flags), with every list empty."""
+
+    access_mode: AccessMode = AccessMode.PUBLIC
+    owner_only: bool = False
+    org_allowed: bool = False
+    allowed_team_ids: list[str] = Field(default_factory=list)
+    allowed_user_ids: list[str] = Field(default_factory=list)
+    access_emails: list[str] = Field(default_factory=list)
+    names: bool = True
+
+    @classmethod
+    def of_access(cls, state: ArtifactAccessView, *, names: bool) -> ArtifactSharedAudienceView:
+        """``state``'s audience, its lists only when ``names``. A field the
+        state doesn't know (None) reads as none."""
+        listed = {
+            "allowed_team_ids": list(state.allowed_team_ids or []),
+            "allowed_user_ids": list(state.allowed_user_ids or []),
+            "access_emails": list(state.access_emails or []),
+        } if names else {}
+        return cls(
+            access_mode=state.access_mode,
+            owner_only=bool(state.owner_only),
+            org_allowed=bool(state.org_allowed),
+            names=names,
+            **listed,
+        )
+
+
 class ArtifactStatusView(CamelResponse):
     """The published, modified, and access part of an artifact's card that
     the desktop's GET /api/v1/artifacts/status answers, the read the preview
@@ -254,20 +316,32 @@ class ArtifactStatusView(CamelResponse):
     link_owner_recorded: bool | None = None
 
     @classmethod
-    def of_card(cls, card: Mapping[str, Any]) -> ArtifactStatusView:
-        """The status part of ``card``, an artifact card under the app's
-        names (cowork.services.artifacts.card_for_folder). A field the card
-        doesn't carry takes its default."""
+    def of_card(cls, card: ArtifactCard) -> ArtifactStatusView:
+        """The status part of ``card`` (cowork.services.artifacts.card_for_folder).
+        A field the card doesn't carry reads as the card model's default."""
+        return cls.of_access(card, published_url=card.published_url, modified=card.modified)
+
+    @classmethod
+    def of_access(
+        cls,
+        access: ArtifactAccessView | ArtifactCard,
+        *,
+        published_url: str,
+        modified: bool = False,
+    ) -> ArtifactStatusView:
+        """The status of a file with ``access`` state: a file with no
+        metadata.json, which has no card, is never modified. A card carries
+        the access view's fields under the same names."""
         return cls(
-            published_url=card.get("publishedUrl") or "",
-            modified=bool(card.get("modified")),
-            access_mode=card.get("accessMode") or AccessMode.PUBLIC,
-            access_protected=bool(card.get("accessProtected")),
-            access_emails=card.get("accessEmails", []),
-            org_allowed=card.get("orgAllowed", False),
-            owner_only=card.get("ownerOnly", False),
-            artifact_key=card.get("artifactKey") or "",
-            report_id=card.get("reportId") or "",
+            published_url=published_url,
+            modified=modified,
+            access_mode=access.access_mode,
+            access_protected=access.access_protected,
+            access_emails=access.access_emails,
+            org_allowed=access.org_allowed,
+            owner_only=access.owner_only,
+            artifact_key=access.artifact_key,
+            report_id=access.report_id,
         )
 
 
@@ -285,6 +359,9 @@ class ArtifactPublishResult(ArtifactAudienceView):
     # record names the old page, which stays live with the earlier version.
     replaced_link: str | None = None
     result: dict[str, Any] = Field(default_factory=dict)
+    # Saved connections the backend went without because nobody approved
+    # them: metadata.json named them after the approval check.
+    unapproved_datasources: list[dict[str, str]] = Field(default_factory=list)
 
 
 class UnpublishResult(CamelResponse):

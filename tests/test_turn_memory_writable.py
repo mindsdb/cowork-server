@@ -29,7 +29,7 @@ from tests.test_remote_turn import _drain, _fake_handler
 from tests.test_responses_remote_backend import _FakeBuffer, _no_workspace_or_memory_units, _remote_handler
 
 # The real read, kept before the shared test helpers replace it.
-_REMOTE_MEMORY_WRITABLE = ResponsesHandler._remote_memory_writable
+_REMOTE_MEMORY_TARGET = ResponsesHandler._remote_memory_target
 
 # (memory_enabled, memory_mode, project name, whether the server applies the
 # pod's memory changes)
@@ -98,9 +98,11 @@ def test_the_job_and_the_save_read_one_check(monkeypatch, memory_case):
     monkeypatch.setattr(shared_resources, "SharedResourceAccess", FakeAccess)
     session, conv_id, entries = FakeSession(), uuid4(), [{"text": "Use metric units"}]
 
-    job_says = ResponsesHandler._remote_memory_writable(session, conv_id)
-    saved = ResponsesHandler._change_turn_memory(session, conv_id, entries, object(), apply=fake_apply)
+    target = ResponsesHandler._remote_memory_target(session, conv_id, None)
+    job_says = target.writable
+    saved = ResponsesHandler._change_turn_memory(session, conv_id, entries, object(), target.project_id, apply=fake_apply)
 
+    assert target.project_id == str(project.id)  # a local turn can resolve a project without a pod workspace
     assert job_says is memory_case.writable
     assert (saved is not None) is job_says
     assert applied == ([entries] if job_says else [])
@@ -117,18 +119,30 @@ async def test_a_browser_or_scheduled_turns_job_says_whether_memory_is_writable(
     handler.interactive = interactive
     _no_workspace_or_memory_units(monkeypatch)
     monkeypatch.setattr(ResponsesHandler, "_remote_artifacts_context", staticmethod(lambda session, conv_id: None))
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory_writable", staticmethod(_REMOTE_MEMORY_WRITABLE))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory_target", staticmethod(_REMOTE_MEMORY_TARGET))
     monkeypatch.setattr(
         responses_mod, "ConversationService",
         _conversation_service(responses_mod.ConversationService, memory_case.project),
     )
     sent: list = []
+    persisted = []
+
+    async def save(**kwargs):
+        persisted.append(kwargs["forget"])
+
 
     async def fake_replies(**kwargs):
         sent.append(kwargs.get("memory_writable"))
+        # The conversation is now in another writable project and the user's
+        # settings allow memory. The old pod still has its dispatch policy.
+        memory_case.project.id, memory_case.project.name = uuid4(), "destination"
+        monkeypatch.setattr(responses_mod, "get_user_settings", lambda scope=None: UserSettings(memory_enabled=True))
+        yield "turn_memory_forget", {"entries": [{"text": "Use teal", "scope": "global"}]}
+        yield "turn_memory", {"entries": [{"text": "Use teal", "scope": "global", "kind": "always"}]}
         yield "turn_completed", {}
 
     monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
+    monkeypatch.setattr(responses_mod, "save_turn_memory", save)
 
     await handler._produce_remote(
         conv_id=uuid4(), input_text="remember that", original_content="remember that",
@@ -136,6 +150,7 @@ async def test_a_browser_or_scheduled_turns_job_says_whether_memory_is_writable(
     )
 
     assert sent == [memory_case.writable]
+    assert persisted == ([True, False] if memory_case.writable else [])
 
 
 @pytest.mark.asyncio
@@ -149,15 +164,27 @@ async def test_a_channel_turns_job_says_whether_memory_is_writable(monkeypatch, 
     as a browser turn's. An organization's channel turn has no member, and
     none of its memory changes is applied, so its job always says read-only."""
     _fake_handler(monkeypatch)
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory_writable", staticmethod(_REMOTE_MEMORY_WRITABLE))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory_target", staticmethod(_REMOTE_MEMORY_TARGET))
     monkeypatch.setattr(responses_mod, "ConversationService", _conversation_service(object, memory_case.project))
     sent: list = []
+    persisted = []
+
+    async def save(**kwargs):
+        persisted.append(kwargs["forget"])
+
 
     async def fake_replies(**kwargs):
         sent.append(kwargs.get("memory_writable"))
+        # The conversation is now in another writable project and the user's
+        # settings allow memory. The old pod still has its dispatch policy.
+        memory_case.project.id, memory_case.project.name = uuid4(), "destination"
+        monkeypatch.setattr(responses_mod, "get_user_settings", lambda scope=None: UserSettings(memory_enabled=True))
+        yield "turn_memory_forget", {"entries": [{"text": "Use teal", "scope": "global"}]}
+        yield "turn_memory", {"entries": [{"text": "Use teal", "scope": "global", "kind": "always"}]}
         yield "turn_completed", {}
 
     monkeypatch.setattr(remote_turn_mod, "stream_remote_replies", fake_replies)
+    monkeypatch.setattr(remote_turn_mod, "save_turn_memory", save)
 
     _events, failure = await _drain(remote_turn_events(
         scope=scope, conv_id=uuid4(), org_id=scope.org_id, user_id=None,
@@ -166,13 +193,30 @@ async def test_a_channel_turns_job_says_whether_memory_is_writable(monkeypatch, 
 
     assert failure is None
     assert sent == [memory_case.writable and not scope.org_mode]
+    assert persisted == ([True, False] if memory_case.writable and not scope.org_mode else [])
 
 
-def test_a_failed_read_sends_memory_writable(monkeypatch, caplog):
-    """A read that fails tells the pod memory is writable, and the failure is
-    logged. The save checks each change again when it arrives
-    (_change_turn_memory), so a pod told read-only would refuse a save that
-    check applies."""
+@pytest.mark.parametrize("workspace_matches", [None, False, True])
+def test_org_memory_uses_only_the_project_identified_by_the_pod_workspace(monkeypatch, workspace_matches):
+    from cowork.turnqueue.producer import RemoteWorkspace
+
+    project = SimpleNamespace(id=uuid4(), path="/projects/main", name="main")
+    session = SimpleNamespace(scope=TenantScope(org_mode=True, org_id="org"))
+    monkeypatch.setattr(responses_mod, "ConversationService", _conversation_service(object, project))
+    monkeypatch.setattr(responses_mod, "get_user_settings", lambda scope: UserSettings(memory_enabled=True))
+    workspace = None if workspace_matches is None else RemoteWorkspace(
+        project_id=str(project.id if workspace_matches else uuid4()), workspace_rel_path="projects/main",
+    )
+
+    target = ResponsesHandler._remote_memory_target(session, uuid4(), workspace)
+
+    assert target.writable is (workspace_matches is not False)
+    assert target.project_id == (str(project.id) if workspace_matches else None)
+    assert target.project_path == (project.path if workspace_matches else None)
+
+
+def test_an_unreadable_dispatch_policy_is_read_only(monkeypatch, caplog):
+    """An unresolved dispatch project could be a read-only comparison side."""
 
     class Unreadable:
         def __init__(self, session):
@@ -186,9 +230,9 @@ def test_a_failed_read_sends_memory_writable(monkeypatch, caplog):
     # leaves the logger disabled, and caplog would then capture nothing.
     monkeypatch.setattr(responses_mod.logger, "disabled", False)
 
-    assert ResponsesHandler._remote_memory_writable(SimpleNamespace(scope=LOCAL_SCOPE), uuid4()) is True
+    assert ResponsesHandler._remote_memory_target(SimpleNamespace(scope=LOCAL_SCOPE), uuid4(), None).writable is False
     assert [
         (r.levelname, r.getMessage()) for r in caplog.records if r.name == responses_mod.logger.name
     ] == [
-        ("ERROR", "[responses] failed to read whether memory is writable; the pod gets it writable"),
+        ("ERROR", "[responses] failed to resolve the remote turn's memory policy; memory is read-only"),
     ]

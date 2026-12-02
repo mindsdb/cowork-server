@@ -37,7 +37,9 @@ from cowork.db.scoped import (
 )
 from cowork.db.units import FilesystemBusy, conversation_writes, run_db, run_efs, run_efs_unit
 from cowork.handlers.responses import stage_remote_workspace
+from cowork.handlers.turn_errors import PROJECT_FILES_REFUSED_MESSAGE
 from cowork.harnesses.base import ChannelContext, HarnessProvider, get_harness
+from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.models.channel import ChannelBinding, ChannelSession
 from cowork.models.conversation import Conversation
 from cowork.models.message import Message as DBMessage
@@ -49,6 +51,7 @@ from cowork.services.channel_bindings import ChannelBindingService
 from cowork.services.channels import ChannelConfigService, resolve_installation_by_external_account
 from cowork.services.conversations import ConversationService
 from cowork.services.files import store_file, upload_basename
+from cowork.services.project_file_copy import ProjectFilesRefused
 from cowork.services.settings import unit_setting_service
 from cowork.services.skills import SkillService
 from cowork.streaming import turn_claim
@@ -174,8 +177,8 @@ class TurnOutcome:
     used_tools: bool
     # The "path" of each artifact card the turn emitted
     # (response.artifact_created): the artifact's primary file, or its folder
-    # when it has none. The card itself has no typed model; only its path is
-    # read here.
+    # when it has none, read from the serialized card (ArtifactCard.to_json)
+    # the event carries.
     artifact_paths: tuple[str, ...]
 
 
@@ -874,7 +877,7 @@ class AntonChannelRuntime:
     async def _turn_stream(
         self, harness: HarnessProvider, harness_id: str, scope: TenantScope,
         conversation: Conversation, blocks: list[dict], text: str,
-        channel_context: ChannelContext | None, turn_rows: list,
+        channel_context: ChannelContext | None, turn_rows: list, settings: UserSettings,
     ):
         """The one place a channel turn picks in-process vs remote-worker
         execution; the rest of _run_anton is identical either way."""
@@ -894,6 +897,12 @@ class AntonChannelRuntime:
             input_text=text,
             model=None,  # deployment default, same as browser turns with no override
             turn_rows=turn_rows,
+            # Read here, not in remote_turn_events: `settings` is this turn's
+            # own snapshot (_run_anton's use_turn_settings), not a scope that
+            # a unit test may drive with a bare stand-in.
+            memory_off=memory_reads_off(
+                memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode,
+            ),
         )
 
     async def _run_anton(
@@ -957,15 +966,21 @@ class AntonChannelRuntime:
                 events.append(data)
                 accumulate_answer_text(collected, event_type, data)
 
-            stream = await self._turn_stream(
-                harness, harness_id, scope, conversation, blocks, text, channel_context, turn_rows,
-            )
-            remote_failure: RemoteTurnFailed | None = None
+            failure_message = None
             try:
-                async for _chunk in harness.formatter(stream, harness_id, event_sink):
-                    pass
+                stream = await self._turn_stream(
+                    harness, harness_id, scope, conversation, blocks, text, channel_context, turn_rows,
+                    setup.settings,
+                )
+            except ProjectFilesRefused:
+                stream = None
+                failure_message = PROJECT_FILES_REFUSED_MESSAGE
+            try:
+                if stream is not None:
+                    async for _chunk in harness.formatter(stream, harness_id, event_sink):
+                        pass
             except RemoteTurnFailed as exc:
-                remote_failure = exc
+                failure_message = exc.message
             finally:
                 # Persist the user message only after the harness has read this
                 # turn's history (it reads via a fresh query). Persisting earlier
@@ -981,7 +996,7 @@ class AntonChannelRuntime:
                     what="question",
                 )
 
-            reply = remote_failure.message if remote_failure is not None else "".join(collected)
+            reply = failure_message if failure_message is not None else "".join(collected)
             await self._save_turn_row(
                 conversation_id=conversation.id,
                 save=lambda session: ConversationService(session).save_assistant_turn(

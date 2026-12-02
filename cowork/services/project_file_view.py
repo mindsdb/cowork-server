@@ -20,6 +20,7 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -118,12 +119,13 @@ def walk_ordinary_files(
     *,
     state: WalkState,
     max_entries: int | None = None,
+    deadline: float | None = None,
     unreadable: frozenset[int] = ABSENT_ERRNOS,
     component: Callable[[str], bool] | None = None,
 ) -> Iterator[OrdinaryFile]:
     """Yield every ordinary file below the pinned project folder ``root``,
     depth first, until ``max_entries`` (MAX_LIST_ENTRIES when None) entries
-    were examined.
+    were examined or the optional monotonic deadline is reached.
 
     ``component``, for a reader whose view is narrower than the ordinary
     files (a recipient's view of a shared project), is a rule every name on
@@ -135,7 +137,7 @@ def walk_ordinary_files(
     ``unreadable`` is skipped; any other error raises.
     """
     bound = MAX_LIST_ENTRIES if max_entries is None else max_entries
-    yield from _walk(root, (), state=state, max_entries=bound, unreadable=unreadable, component=component)
+    yield from _walk(root, (), state=state, max_entries=bound, deadline=deadline, unreadable=unreadable, component=component)
 
 
 def _walk(
@@ -144,13 +146,14 @@ def _walk(
     *,
     state: WalkState,
     max_entries: int,
+    deadline: float | None,
     unreadable: frozenset[int],
     component: Callable[[str], bool] | None,
 ) -> Iterator[OrdinaryFile]:
     with dir_scandir(directory) as entries:
         for entry in entries:
             state.visited += 1
-            if state.visited > max_entries:
+            if state.visited > max_entries or (deadline is not None and time.monotonic() >= deadline):
                 state.truncated = True
                 return
             if not ordinary_component(entry.name, at_root=not prefix):
@@ -168,7 +171,7 @@ def _walk(
                     try:
                         yield from _walk(
                             child, parts, state=state, max_entries=max_entries, unreadable=unreadable,
-                            component=component,
+                            component=component, deadline=deadline,
                         )
                     finally:
                         child.close()

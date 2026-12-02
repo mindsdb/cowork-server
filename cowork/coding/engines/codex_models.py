@@ -60,7 +60,10 @@ def model_catalog(
     try:
         payload = _fetch_models(endpoint, token, client_version)
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("Codex model catalog unavailable; using fallback metadata for %s: %s", model, exc)
+        logger.warning(
+            "Codex model catalog unavailable; using fallback metadata for %s: %s", model, exc,
+            extra={"event": "codex_catalog_unavailable", "model": model, "error_type": type(exc).__name__},
+        )
         yield None
         return
 
@@ -80,6 +83,10 @@ def model_catalog(
         return
     for row in models:
         row.setdefault("supports_parallel_tool_calls", False)
+        # Codex's approval reviewer defaults to a model MindsHub does not
+        # serve. Review with the task's own model unless the gateway names one.
+        if _is_served(row) and row.get("auto_review_model_override") is None:
+            row["auto_review_model_override"] = row["slug"]
 
     with TemporaryDirectory(prefix="cowork-codex-models-") as directory:
         path = Path(directory) / "models.json"

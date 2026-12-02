@@ -710,7 +710,7 @@ def test_a_remote_turns_memory_save_runs_on_the_file_store_threads(org_conversat
 
     with blocking_guard.watching() as found:
         asyncio.run(save_turn_memory(
-            conv_id=org_conversation.id, entries=[{"text": text, "kind": "always"}],
+            conv_id=org_conversation.id, entries=[{"text": text, "kind": "always"}], dispatch_project_id=None,
             principal=PRINCIPAL, scope=org_conversation.scope, request_id="corr-1",
         ))
 
@@ -860,14 +860,14 @@ async def test_a_busy_file_store_drops_a_memory_save_with_a_warning(monkeypatch,
     applied: list[list[dict]] = []
     monkeypatch.setattr(
         ResponsesHandler, "_persist_turn_memory",
-        staticmethod(lambda session, conv_id, entries, principal: applied.append(entries)),
+        staticmethod(lambda session, conv_id, entries, principal, dispatch_project_id: applied.append(entries)),
     )
     conv_id = uuid4()
 
     with caplog.at_level(logging.WARNING, logger=responses_mod.logger.name):
         async with holding(db_session.settings.storage.efs_slots, LOCAL_SCOPE):
             await save_turn_memory(
-                conv_id=conv_id, entries=[{"text": "remember", "kind": "always"}], principal=PRINCIPAL,
+                conv_id=conv_id, entries=[{"text": "remember", "kind": "always"}], principal=PRINCIPAL, dispatch_project_id=None,
                 scope=TenantScope(org_mode=True, org_id=ORG, user_id=USER), request_id="corr-1",
             )
 

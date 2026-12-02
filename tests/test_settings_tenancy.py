@@ -336,13 +336,13 @@ def test_operator_pinned_keys_are_the_deployment_wide_ones():
 
     for key in (
         "memory_enabled", "memory_mode", "episodic_memory",
-        "planning_provider", "planning_model", "coding_model", "router_model",
+        "planning_provider", "planning_model", "coding_model", "router_model", "image_model",
         "coding_reasoning_effort", "model_mode", "model_overrides", "providers_json",
         "minds_url", "openai_base_url", "publish_url",
         "max_tool_rounds", "max_continuations", "max_turn_tokens",
         # "How the agent acts" keys the recording proxy locks deployment-wide:
         # pinned here too, so a person row can't beat the operator's global one.
-        "proactive_dashboards", "act_first",
+        "proactive_dashboards", "act_first", "inline_visuals",
     ):
         assert setting_is_operator_pinned(key) is True, key
     for key in UserSettings.model_fields:

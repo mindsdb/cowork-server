@@ -1,7 +1,8 @@
 """MindsHub usage, read on behalf of the caller.
 
-Three MindsHub reads behind one route: ``GET /v1/entitlements/me/`` for the free
-Air allowance, ``GET /v1/wallet/`` for the paid balance and auto top up, and
+Three MindsHub reads behind one route: ``GET /v1/entitlements/me/`` for the
+organization's allowance (Free's windows on Free, the plan's on Plus and Pro)
+and the subscription plan, ``GET /v1/wallet/`` for the paid balance and auto top up, and
 ``GET /v1/usage/summary/`` for what the period's credit spend adds up to (the
 same figure the console's "Credit spend this period" shows).
 The desktop shows them above the composer and in Settings so a person sees
@@ -9,7 +10,7 @@ The desktop shows them above the composer and in Settings so a person sees
 
 Same rules as ``mindshub_workspaces``: the sidecar makes the call because
 MindsHub's ingress does not allow Cowork origins, the bearer is the caller's own, and the
-host is the operator's (``default_minds_auth_host``), never the tenant-settable
+host is the operator's (``mindshub_client.mindshub_v1``), never the tenant-settable
 ``minds_url``. Transport and cache come from ``mindshub_client``.
 
 The cache is per credential, not per org or per user id: the allowance and
@@ -22,15 +23,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 from typing import Any, Optional
 
+from cowork.common.numeric import finite_float
 from cowork.schemas.mindshub_usage import (
+    PLAN_STATUSES,
+    PLAN_TIERS,
+    PLAN_WINDOWS,
     MindsHubAutoTopUp,
     MindsHubBalance,
     MindsHubCreditSpend,
     MindsHubFreeTokens,
+    MindsHubPlan,
+    MindsHubPlanWindow,
     MindsHubUsageView,
+    is_one_of,
 )
 from cowork.services.mindshub_client import (
     ENTITLEMENTS_PATH,
@@ -111,13 +118,8 @@ def _parse_free_tokens(payload: Any) -> Optional[MindsHubFreeTokens]:
     # and hand the caller a full allowance on a malformed body. A JSON integer
     # too large for a float raises rather than clamping, which would take the
     # whole usage route down with it.
-    if not isinstance(percent, (int, float)) or isinstance(percent, bool):
-        return None
-    try:
-        percent = float(percent)
-    except (OverflowError, ValueError):
-        return None
-    if not math.isfinite(percent):
+    percent = finite_float(percent)
+    if percent is None:
         return None
 
     percent = max(0.0, min(100.0, percent))
@@ -127,6 +129,90 @@ def _parse_free_tokens(payload: Any) -> Optional[MindsHubFreeTokens]:
         used=_PROPORTION_LIMIT - percent,
         remaining=percent,
         resets_at=resets_at,
+    )
+
+
+def _optional_str(value: Any) -> tuple[bool, Optional[str]]:
+    """``(ok, value)`` for a field that must be a string or null."""
+    if value is None or isinstance(value, str):
+        return True, value
+    return False, None
+
+
+def _percent_used(value: Any) -> Optional[int]:
+    """A window's ``percent_used`` as an int clamped to 0-100, or None when it is not a real number.
+
+    Same rules as the free allowance's percentage: a bool, NaN, an infinity or
+    an integer too large for a float would otherwise slip through as a full or
+    an empty window.
+    """
+    number = finite_float(value)
+    if number is None:
+        return None
+    return int(round(max(0.0, min(100.0, number))))
+
+
+def _parse_plan(payload: Any) -> Optional[MindsHubPlan]:
+    """Read entitlements/me's ``plan`` block (ENG-4186), failing closed.
+
+    Absent means an auth that predates subscriptions, or one whose
+    subscriptions gate is off, and the clients then render no plan surface.
+    Anything malformed reports no plan rather than a guessed one, as
+    ``_parse_free_tokens`` does: a percentage misread as 0 would draw an empty
+    meter for a window that is spent, and an unknown tier or status would make
+    the client claim a plan the person does not have.
+
+    A window name this server does not know is skipped rather than failing the
+    whole block, so a newer auth adding a window does not hide the two known
+    ones. A known window that does not parse fails the block.
+    """
+    if not isinstance(payload, dict):
+        return None
+    plan = payload.get("plan")
+    if not isinstance(plan, dict):
+        return None
+
+    tier = plan.get("tier")
+    status = plan.get("status")
+    if not is_one_of(tier, PLAN_TIERS) or not is_one_of(status, PLAN_STATUSES):
+        return None
+    ok, renews_at = _optional_str(plan.get("renews_at"))
+    if not ok:
+        return None
+    cancel_at_period_end = plan.get("cancel_at_period_end", False)
+    if not isinstance(cancel_at_period_end, bool):
+        return None
+
+    raw_windows = plan.get("windows")
+    if raw_windows is None:
+        raw_windows = []
+    if not isinstance(raw_windows, list):
+        return None
+    windows: list[MindsHubPlanWindow] = []
+    seen: set[str] = set()
+    for raw in raw_windows:
+        if not isinstance(raw, dict):
+            return None
+        name = raw.get("window")
+        if not is_one_of(name, PLAN_WINDOWS):
+            continue
+        if name in seen:
+            return None
+        seen.add(name)
+        percent = _percent_used(raw.get("percent_used"))
+        if percent is None:
+            return None
+        ok, resets_at = _optional_str(raw.get("resets_at"))
+        if not ok:
+            return None
+        windows.append(MindsHubPlanWindow(window=name, percent_used=percent, resets_at=resets_at))
+
+    return MindsHubPlan(
+        tier=tier,
+        status=status,
+        renews_at=renews_at,
+        cancel_at_period_end=cancel_at_period_end,
+        windows=windows,
     )
 
 
@@ -221,6 +307,7 @@ def parse_usage(entitlements: Any, wallet: Any, summary: Any = None) -> MindsHub
         reachable=True,
         is_billing_owner=bool(entitlements.get("is_billing_owner")) if isinstance(entitlements, dict) else False,
         free_tokens=_parse_free_tokens(entitlements),
+        plan=_parse_plan(entitlements),
         balance=_parse_balance(wallet),
         auto_top_up=_parse_auto_top_up(wallet),
         credit_spend=_parse_credit_spend(summary, wallet),

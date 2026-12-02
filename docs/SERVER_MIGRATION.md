@@ -41,7 +41,7 @@ Key structural API changes from the design doc:
 - Artifacts service — still entirely filesystem-based (`<project>/.anton/artifacts/<slug>/`), reading `metadata.json` from disk. No DB table.
 - Publish service — same flow, same `state.json` on disk.
 - Scratchpad — only the cancel stub exists; the full scratchpad is still managed by the harness (Anton core).
-- Connectors/data vault — `LocalDataVault` from Anton core, filesystem-based encrypted credentials.
+- Connectors/data vault — `LocalDataVault` from Anton core, one JSON file per connection on the filesystem.
 
 **Rethought:**
 - **Conversations and messages** — previously stored as episodes on the filesystem by Anton's `HistoryStore`. Now first-class DB entities. Messages are persisted during streaming with a companion `message_events` table that stores the SSE event log for replay, with each run of adjacent text deltas stored as one merged delta.
@@ -59,6 +59,8 @@ The migration from filesystem to SQLite is **additive and non-destructive** — 
 - **Everything else** (artifacts, memory, vault, project files): Remains on the filesystem by design. The DB tracks metadata only where needed (projects, files, pins).
 
 Recovery: `~/.cowork/cowork.db` can be deleted for a clean slate; settings will re-seed from `.env` on next startup. All original data remains at `~/.anton/`.
+
+Schema migrations: startup migrates `~/.cowork/cowork.db` in one transaction, so a migration that fails leaves the file as it was. Before it applies a revision to a database that has tables, it copies the file to `~/.cowork/cowork.db.pre-migration`, which the desktop app renames back over the database after a failed start. The README's [SQLite database](../README.md#sqlite-database) section says when the copy is taken and deleted, and how to restore it by hand.
 
 ## Path Rename: `.anton` to `.cowork`
 

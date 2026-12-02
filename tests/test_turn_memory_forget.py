@@ -537,6 +537,41 @@ def test_the_forget_entry_accepts_what_antons_contract_sends():
     }
 
 
+def test_moving_a_turn_preserves_both_project_stores_and_applies_personal_changes(org_engine, monkeypatch):
+    from cowork.services.conversations import ConversationService
+
+    actor = _scoped(org_engine, ALICE)
+    access = _access(actor)
+    service = ProjectService(actor)
+    source = service.create_project("source")
+    destination = service.create_project("destination")
+    conversations = ConversationService(actor)
+    conversation = conversations.create_conversation("memory move", project_id=source.id)
+    monkeypatch.setattr(responses_mod, "get_user_settings", lambda scope: SimpleNamespace(
+        memory_enabled=True, memory_mode="autopilot",
+    ))
+    for project in (source, destination):
+        apply_turn_memory(actor.scope, project.path, [{"text": "Use teal", "kind": "always", "scope": "project"}],
+                          access=access, project_id=project.id)
+    apply_turn_memory(actor.scope, None, [{"text": "Use teal", "kind": "always", "scope": "global"}])
+    workspace = ResponsesHandler._remote_workspace(actor, conversation.id)
+    target = ResponsesHandler._remote_memory_target(actor, conversation.id, workspace)
+    assert target.writable and target.project_id == str(source.id)
+
+    conversations.update_conversation(conversation.id, project_id=destination.id)
+    entries = [{"text": "Use teal", "scope": scope} for scope in ("project", "global")]
+    ResponsesHandler._persist_turn_memory_forget(actor, conversation.id, entries, access.principal, target.project_id)
+    entries = [{"text": "Use amber", "kind": "always", "scope": scope} for scope in ("project", "global")]
+    ResponsesHandler._persist_turn_memory(actor, conversation.id, entries, access.principal, target.project_id)
+
+    for project in (source, destination):
+        rules = _project_rules(actor.scope, project)
+        assert "Use teal" in rules
+        assert "Use amber" not in rules
+    assert "Use teal" not in _global(actor.scope)["rules"]
+    assert "Use amber" in _global(actor.scope)["rules"]
+
+
 # The wire: where the pod's memory_forget event is consumed
 
 
@@ -600,7 +635,7 @@ def test_persist_forget_removes_under_the_project_lock(monkeypatch, forget_fakes
     conv_id = uuid4()
 
     with caplog.at_level(logging.INFO):
-        ResponsesHandler._persist_turn_memory_forget(forget_fakes.session, conv_id, entries, object())
+        ResponsesHandler._persist_turn_memory_forget(forget_fakes.session, conv_id, entries, object(), str(forget_fakes.project.id))
 
     assert forget_fakes.events == [
         "lock-enter", ("forget", "/projects/one", entries, forget_fakes.project.id), "lock-exit",
@@ -630,7 +665,7 @@ def test_memory_off_removes_nothing(monkeypatch, forget_fakes, settings, caplog)
 
     with caplog.at_level(logging.INFO, logger=responses_mod.logger.name):
         ResponsesHandler._persist_turn_memory_forget(
-            forget_fakes.session, conv_id, [{"text": "x"}, {"text": "y"}], object(),
+            forget_fakes.session, conv_id, [{"text": "x"}, {"text": "y"}], object(), str(forget_fakes.project.id),
         )
 
     assert forget_fakes.events == ["lock-enter", "lock-exit"]
@@ -650,7 +685,7 @@ def test_a_comparison_side_removes_nothing(monkeypatch, forget_fakes, caplog):
     conv_id = uuid4()
 
     with caplog.at_level(logging.INFO, logger=responses_mod.logger.name):
-        ResponsesHandler._persist_turn_memory_forget(forget_fakes.session, conv_id, [{"text": "x"}], object())
+        ResponsesHandler._persist_turn_memory_forget(forget_fakes.session, conv_id, [{"text": "x"}], object(), str(forget_fakes.project.id))
 
     assert forget_fakes.events == ["lock-enter", "lock-exit"]
     assert _dropped_line(caplog) == {
@@ -682,17 +717,22 @@ async def test_a_web_turn_applies_the_pods_forget_request(monkeypatch, forget_fi
     turn's principal, in the order they arrive. anton sends memory_forget
     before memory, so the removal applies to memory as the turn found it and
     a line the turn saves again stays saved."""
+    from cowork.turnqueue.producer import RemoteWorkspace
+
+    project_id = str(uuid4())
+    workspace = RemoteWorkspace(project_id=project_id, workspace_rel_path="projects/main")
     handler = _remote_handler(monkeypatch, {})
     _no_workspace_or_memory_units(monkeypatch)
+    monkeypatch.setattr(ResponsesHandler, "_remote_workspace", staticmethod(lambda s, c: workspace))
     monkeypatch.setattr(ResponsesHandler, "_remote_artifacts_context", staticmethod(lambda session, conv_id: None))
     calls: list = []
     monkeypatch.setattr(
         ResponsesHandler, "_persist_turn_memory",
-        staticmethod(lambda session, conv_id, entries, principal: calls.append(("memory", entries, principal))),
+        staticmethod(lambda session, conv_id, entries, principal, dispatch_project_id: calls.append(("memory", entries, principal, dispatch_project_id))),
     )
     monkeypatch.setattr(
         ResponsesHandler, "_persist_turn_memory_forget",
-        staticmethod(lambda session, conv_id, entries, principal: calls.append(("forget", entries, principal))),
+        staticmethod(lambda session, conv_id, entries, principal, dispatch_project_id: calls.append(("forget", entries, principal, dispatch_project_id))),
     )
     remember = [{"text": "Use metric units", "kind": "always", "scope": "global"}]
     forget = [{"text": "Reply in Spanish", "scope": "global"}]
@@ -723,7 +763,7 @@ async def test_a_web_turn_applies_the_pods_forget_request(monkeypatch, forget_fi
         model="anton", harness_id="anton", buffer=RecBuffer(),
     )
 
-    applied = [("forget", forget, handler.principal), ("memory", remember, handler.principal)]
+    applied = [("forget", forget, handler.principal, project_id), ("memory", remember, handler.principal, project_id)]
     assert calls == (applied if forget_first else applied[::-1])
     assert frames[-1] == "CLOSE:completed"
 
@@ -731,14 +771,18 @@ async def test_a_web_turn_applies_the_pods_forget_request(monkeypatch, forget_fi
 async def test_a_channel_turn_applies_the_pods_forget_request(monkeypatch):
     """Outside org tenancy a channel turn changes memory with no principal,
     the removal and the write in the order the pod sent them."""
+    from cowork.turnqueue.producer import RemoteWorkspace
+
+    project_id = str(uuid4())
+    workspace = RemoteWorkspace(project_id=project_id, workspace_rel_path="projects/main")
     calls: list = []
     _fake_handler(
-        monkeypatch,
-        persist_turn_memory=lambda session, conv_id, entries, principal: calls.append(("memory", entries, principal)),
+        monkeypatch, remote_workspace=lambda s, c: workspace,
+        persist_turn_memory=lambda session, conv_id, entries, principal, dispatch_project_id: calls.append(("memory", entries, principal, dispatch_project_id)),
     )
     monkeypatch.setattr(
         responses_mod.ResponsesHandler, "_persist_turn_memory_forget",
-        staticmethod(lambda session, conv_id, entries, principal: calls.append(("forget", entries, principal))),
+        staticmethod(lambda session, conv_id, entries, principal, dispatch_project_id: calls.append(("forget", entries, principal, dispatch_project_id))),
     )
     forget = [{"text": "Reply in Spanish", "scope": "global"}]
     remember = [{"text": "Use metric units", "kind": "always", "scope": "global"}]
@@ -757,7 +801,7 @@ async def test_a_channel_turn_applies_the_pods_forget_request(monkeypatch):
     ))
 
     assert failure is None
-    assert calls == [("forget", forget, None), ("memory", remember, None)]
+    assert calls == [("forget", forget, None, project_id), ("memory", remember, None, project_id)]
 
 
 async def test_an_org_channel_turn_removes_nothing_and_says_so_at_info(monkeypatch, caplog):
@@ -767,7 +811,7 @@ async def test_an_org_channel_turn_removes_nothing_and_says_so_at_info(monkeypat
     _fake_handler(monkeypatch)
     monkeypatch.setattr(
         responses_mod.ResponsesHandler, "_persist_turn_memory_forget",
-        staticmethod(lambda session, conv_id, entries, principal: calls.append(entries)),
+        staticmethod(lambda session, conv_id, entries, principal, dispatch_project_id: calls.append(entries)),
     )
 
     async def fake_replies(**kwargs):

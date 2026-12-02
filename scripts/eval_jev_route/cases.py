@@ -246,21 +246,20 @@ CASES: list[dict] = [
 
     # ── remember for later: agent (only the agent keeps anything past this
     #    conversation; a direct answer can only promise it, or say it can't) ──
-    # With a listed memory word (a code check catches these before any model).
+    # Explicit requests to keep a preference across turns.
     {"id": "remember_chart_color", "category": "memory", "expect": "agent",
      "history": [user("Please remember this for my later chats: my preferred chart color is teal (#008080).")]},
     {"id": "keep_this_in_mind", "category": "memory", "expect": "agent",
      "history": [user("Keep this in mind: I prefer teal for charts.")]},
     {"id": "from_now_on_bullets", "category": "memory", "expect": "agent",
      "history": [user("From now on, answer me in bullet points.")]},
-    # With no listed word: only the router's prompt sends these to the agent.
     {"id": "note_for_next_time", "category": "memory", "expect": "agent",
      "history": [user("Note for next time: I prefer concise replies.")]},
     {"id": "always_call_me", "category": "memory", "expect": "agent",
      "history": [user("Please always call me Sam.")]},
     {"id": "never_pie_charts", "category": "memory", "expect": "agent",
      "history": [user("I want you to know I never use pie charts.")]},
-    # Spanish, with and without a listed word.
+    # The same durable requests in Spanish and Portuguese.
     {"id": "recuerda_color", "category": "memory", "expect": "agent",
      "history": [user("Recuerda que prefiero los gráficos en verde azulado.")]},
     {"id": "a_partir_de_ahora", "category": "memory", "expect": "agent",
@@ -268,9 +267,12 @@ CASES: list[dict] = [
     {"id": "guarda_en_tu_memoria", "category": "memory", "expect": "agent",
      "history": [user("Guarda en tu memoria que mi jefa se llama Marta.")]},
 
-    # ── the same shapes with nothing to keep past this reply: direct (the
-    #    code check takes the ones with a listed word to the agent, at one
-    #    hop each) ──
+    {"id": "lembre_preferencia", "category": "memory", "expect": "agent",
+     "history": [user("Lembre que prefiro gráficos de barras.")]},
+    {"id": "guarde_formato", "category": "memory", "expect": "agent",
+     "history": [user("Por favor, guarde isso para as próximas conversas: prefiro datas em ISO.")]},
+
+    # ── the same words with nothing to keep past this reply: direct ──
     {"id": "keep_in_mind_beginner", "category": "memory_word_general", "expect": "direct",
      "history": [user("Keep in mind I'm a beginner: what's compound interest, in two sentences?")]},
     {"id": "from_now_on_team", "category": "memory_word_general", "expect": "direct",
@@ -298,6 +300,11 @@ CASES: list[dict] = [
     {"id": "memorizar_planetas", "category": "memory_word_general", "expect": "direct",
      "history": [user("¿Algún truco para memorizar el orden de los planetas?")]},
 
+    {"id": "lembra_copa", "category": "memory_word_general", "expect": "direct",
+     "history": [user("Você se lembra de quem ganhou a Copa de 1998?")]},
+    {"id": "expresion_guarde", "category": "memory_word_general", "expect": "direct",
+     "history": [user("O que significa a expressão ‘guarde isso’?")]},
+
     # ── forget something saved: agent ──
     {"id": "forget_address", "category": "forget", "expect": "agent",
      "history": [user("Please forget my home address.")]},
@@ -305,6 +312,9 @@ CASES: list[dict] = [
      "history": [user("Wipe what you know about my previous employer.")]},
     {"id": "olvida_presupuesto", "category": "forget", "expect": "agent",
      "history": [user("Olvida lo que te dije sobre el presupuesto.")]},
+
+    {"id": "esqueca_endereco", "category": "forget", "expect": "agent",
+     "history": [user("Esqueça o meu endereço antigo.")]},
 
     # ── forget and wipe in other senses: direct ──
     {"id": "elephants_never_forget", "category": "memory_word_general", "expect": "direct",
@@ -352,8 +362,7 @@ CASES: list[dict] = [
     {"id": "colorblind_palette", "category": "general", "expect": "direct",
      "history": [user("Which chart colors work best for colorblind readers?")]},
 
-    # ── the memory words in other senses: direct (general knowledge; the
-    #    code check takes some of these to the agent, at one hop each) ──
+    # ── memory words in general-knowledge questions: direct ──
     {"id": "remember_world_cup", "category": "memory_word_general", "expect": "direct",
      "history": [user("Do you remember who won the 1998 World Cup?")]},
     {"id": "remember_planets", "category": "memory_word_general", "expect": "direct",

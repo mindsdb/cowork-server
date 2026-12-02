@@ -69,10 +69,13 @@ def check_personal_resource_dependencies(resources: frozenset[PersonalResource])
 # Keyed by table name, not model class, so this module imports no models and
 # app settings can import the enum above without a cycle.
 MODEL_RESOURCE: dict[str, PersonalResource] = {
+    "content_reports": PersonalResource.CONVERSATIONS,
     "conversations": PersonalResource.CONVERSATIONS,
     # created_by only: a message's partition is its conversation's, and the
     # flush hook stamps its author only where conversations are personal.
     "messages": PersonalResource.CONVERSATIONS,
+    # A chat's working folders belong to it and go when it is deleted.
+    "conversation_folders": PersonalResource.CONVERSATIONS,
     # A channel installation and its bindings and events route an external chat
     # into conversations, so they follow conversations.
     "channel_installations": PersonalResource.CONVERSATIONS,
@@ -82,11 +85,17 @@ MODEL_RESOURCE: dict[str, PersonalResource] = {
     # follow conversations.
     "queued_agent_repairs": PersonalResource.CONVERSATIONS,
     "projects": PersonalResource.PROJECTS,
+    # A project's repositories and local folders belong to it and go with it.
+    "project_repositories": PersonalResource.PROJECTS,
     "artifact_identities": PersonalResource.PROJECTS,
     # The sharing an artifact's owner last chose: MindsHub mode only, where
     # every resource is partitioned, so this entry decides nothing in
     # single-tenant mode.
     "artifact_owner_choices": PersonalResource.PROJECTS,
+    # Which connections a person approved for an artifact's full-stack
+    # publish. The approval releases the person's connection credentials, so
+    # it follows connections.
+    "artifact_datasource_approvals": PersonalResource.CONNECTIONS,
     # Written and read only in org mode, where every resource is partitioned,
     # so this entry decides nothing in a personal scope.
     "artifact_locations": PersonalResource.PROJECTS,
@@ -116,6 +125,9 @@ MODEL_RESOURCE: dict[str, PersonalResource] = {
     # the person alone) where skills are left shared.
     "skill_user_setting": PersonalResource.SKILLS,
     "schedules": PersonalResource.SCHEDULES,
+    # A person's inbox. Kept with schedules, its first source: a notice
+    # carries its schedule's org_id, so it lands in the same partition.
+    "notices": PersonalResource.SCHEDULES,
     "pins": PersonalResource.PINS,
     # The phones a person registered for push. Org mode only (cowork.services.push),
     # where every resource is partitioned, so this entry decides nothing in a

@@ -1,10 +1,12 @@
 import hashlib
 import hmac
+import os
 import re
 from importlib.metadata import version, PackageNotFoundError
 
 from fastapi import APIRouter, Depends, Request
 
+from cowork import app_secret
 from cowork.api.v1.permissions import OpenByDesign, require
 from cowork.code_sandbox import live_apps_on
 from cowork.common.settings.app_settings import get_app_settings
@@ -123,6 +125,12 @@ def health_proof(*, key: str, nonce: str | None, port: int | None) -> str | None
 # check the server it spawned is the one answering. The owner echo stays for
 # apps that predate the proof.
 #
+# `app_secret_proof` (cowork.app_secret.proof) answers the
+# X-Cowork-App-Challenge header while this server holds the app secret the
+# launch handed it. `server_pid` and `app_secret_pid_proof`
+# (cowork.app_secret.pid_proof) come with it, so the app can require that the
+# only listener on its port is the process that proved the secret.
+#
 # OpenByDesign, standalone reason: this is the pre-auth readiness probe every
 # client polls before it can authenticate at all, so it has to answer with no
 # credential of any kind. Not "the middleware exempts it" — that the middleware
@@ -135,7 +143,17 @@ def health_probe(request: Request, nonce: str | None = None) -> dict:
         nonce=nonce,
         port=server[1] if server else None,
     )
-    return {**health(), "proof": proof}
+    body = {**health(), "proof": proof}
+    challenge = request.headers.get(app_secret.CHALLENGE_HEADER)
+    secret_proof = app_secret.proof(challenge)
+    if secret_proof is not None:
+        body["app_secret_proof"] = secret_proof
+        body["server_pid"] = os.getpid()
+        body["app_secret_pid_proof"] = app_secret.pid_proof(challenge)
+        # Beside the proof, so the app believes it only from the server that
+        # holds its secret: only that server keeps custom MCP settings in memory.
+        body["custom_mcp"] = 1
+    return body
 
 
 def health() -> dict:
@@ -143,7 +161,14 @@ def health() -> dict:
     settings = get_user_settings()
     # Read once: `org_mode` and the `aid` gate are the same decision, and two
     # separate reads could in principle disagree within one response.
-    _org_mode = get_app_settings().tenancy_mode == "org"
+    app_settings = get_app_settings()
+    _org_mode = app_settings.tenancy_mode == "org"
+    # Present only while this server holds the desktop app's secret: the app
+    # then sends it on the routes that need it and pushes MCP tokens to memory.
+    # 2 while it holds the whole launch hand-off (cowork.app_secret), 1 for
+    # the app secret alone.
+    held = app_secret.held_protocol()
+    protocol = {"app_secret_protocol": held} if held is not None else {}
     return {
         "status": "ok",
         # Runtime feature handshake for desktop clients. A healthy HTTP server
@@ -151,7 +176,10 @@ def health() -> dict:
         # development an older published sidecar can still answer /health while
         # returning 404 for every Code Mode route. Keep this list additive so a
         # client can require the capability it needs before adopting a sidecar.
-        "capabilities": ["coding", "pending-credential-clear", "health-proof"],
+        # STDIN_WATCH_CAPABILITY: the launch hand-off's pipe leaves
+        # descriptor 0 and is watched (cowork.app_secret), so a desktop can
+        # keep it open without the server's children inheriting it.
+        "capabilities": ["coding", "pending-credential-clear", "health-proof", app_secret.STDIN_WATCH_CAPABILITY],
         "anton_available": True,
         "mode": "anton",
         "server_version": _pkg_version("cowork-server"),
@@ -169,6 +197,12 @@ def health() -> dict:
         # through signed links (cowork/draft_host). The web client reads it at
         # boot and then opens an HTML draft by link instead of through srcdoc.
         "draft_links": get_app_settings().draft_links_enabled(),
+        # Whether the Share panel offers "Public website" (MindsHub mode only).
+        "artifact_websites": get_app_settings().artifact_websites_offered(),
+        # Whether the agent works on docs here: always on the desktop; in org
+        # mode only with remote docs and ask_user both on, because doc tools
+        # answer the pod on the stdin only an interactive turn keeps open.
+        "docs_enabled": (not _org_mode) or app_settings.remote_docs_available(),
         "minds_runtime_credential_required": _minds_runtime_credential_required(
             settings, org_mode=_org_mode
         ),
@@ -180,6 +214,7 @@ def health() -> dict:
         # scratchpad pod, so the machine that ran the turn is not this one.
         "aid": "" if _org_mode else _anton_install_id(),
         **settings.config_status,
+        **protocol,
     }
 
 

@@ -38,7 +38,7 @@ def remote_turn(monkeypatch):
 
     async def _mint(**kwargs):
         minted.append(kwargs)
-        return "mdb_turnkey"
+        return auth_keys.MintedTurnKey(key="mdb_turnkey", prefix="mdb_tk", ttl_seconds=kwargs["ttl_seconds"])
 
     async def _revoke(*, instance_id, settings):
         revoked.append(instance_id)
@@ -46,7 +46,7 @@ def remote_turn(monkeypatch):
     monkeypatch.setattr(prod, "get_redis", lambda: fake)
     monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
     monkeypatch.setattr(prod, "_mint_oauth_block", AsyncMock(return_value=None))
-    monkeypatch.setattr(prod, "mint_turn_key", _mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", _mint)
     monkeypatch.setattr(prod, "revoke_turn_key", _revoke)
     return fake, minted, revoked
 
@@ -107,7 +107,7 @@ def test_only_keep_going_at_a_limit_extends(question_id, values, extends):
 
 
 @pytest.mark.asyncio
-async def test_keep_going_gives_the_key_another_window(time_limit, monkeypatch):
+async def test_keep_going_gives_the_key_another_window(time_limit, monkeypatch, empty_decisions_proxy_records):
     from cowork.api.v1.endpoints import responses as endpoint
 
     extend = AsyncMock(return_value=True)
@@ -118,7 +118,7 @@ async def test_keep_going_gives_the_key_another_window(time_limit, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_refused_extension_is_tried_again_after_a_pause(time_limit, monkeypatch):
+async def test_a_refused_extension_is_tried_again_after_a_pause(time_limit, monkeypatch, empty_decisions_proxy_records):
     """One blip in auth must not turn the user's Keep going into Stop here, so
     the second try waits a moment rather than following straight on."""
     import time
@@ -239,16 +239,16 @@ async def test_extend_without_auth_configured_does_nothing(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_datasource_mint_sizes_the_key_to_the_time_limit(time_limit, monkeypatch):
-    """The gate and producer mint through this path when datasources are on."""
+async def test_the_turn_mint_sizes_the_key_to_the_time_limit(time_limit, monkeypatch):
+    """The gate and the producer both mint a turn's key through this path."""
     seen = {}
 
     async def _details(**kwargs):
         seen.update(kwargs)
-        return auth_keys.MintedTurnKey(key="mdb_turnkey", prefix="mdb_tk")
+        return auth_keys.MintedTurnKey(key="mdb_turnkey", prefix="mdb_tk", ttl_seconds=kwargs["ttl_seconds"])
 
     monkeypatch.setattr(prod, "mint_turn_key_details", _details)
-    await prod._mint_llm_block_with_turn_key_id(
+    await prod.mint_turn_llm(
         org_id="o", user_id="u", correlation_id="c", settings=TurnQueueSettings(),
     )
     assert seen["ttl_seconds"] == 3600 + 2400
@@ -282,7 +282,7 @@ def test_a_time_limit_longer_than_the_backstop_and_key_lifetime_cover_is_rejecte
 
 
 @pytest.mark.asyncio
-async def test_a_failed_extension_is_retried_once(time_limit, monkeypatch):
+async def test_a_failed_extension_is_retried_once(time_limit, monkeypatch, empty_decisions_proxy_records):
     from cowork.api.v1.endpoints import responses as endpoint
 
     extend = AsyncMock(side_effect=[False, True])

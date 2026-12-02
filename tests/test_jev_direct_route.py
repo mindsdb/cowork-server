@@ -25,7 +25,14 @@ from cowork.handlers.response_routing import (
 )
 from cowork.handlers.responses import ResponsesHandler
 from cowork.streaming.registry import TurnLifecycle
+from cowork.turnqueue.producer import TurnLlm
 from tests._logging_assertions import assert_log_fields
+
+
+def _gate_minted(base_url: str) -> dict:
+    """The turn context the routing gate hands on: the key it minted, at ``base_url``."""
+    return {"llm": TurnLlm(block={"base_url": base_url, "api_key": "turn"}, turn_key_id=None, ttl_seconds=1200)}
+
 
 _TOOL_ROWS = [
     {"role": "user", "content": "Build me a dashboard of our 2025 sales."},
@@ -224,7 +231,7 @@ def test_jev_gate_leaves_other_providers_on_the_llm_gate(monkeypatch):
 def test_jev_gate_is_off_when_the_organization_opted_out(monkeypatch):
     handler = _gate(monkeypatch, _settings(enabled=False), stored_key="k")
 
-    assert handler._jev_gate({"llm": {"base_url": "https://x/v1", "api_key": "turn"}}) == "off"
+    assert handler._jev_gate(_gate_minted("https://x/v1")) == "off"
 
 
 def test_jev_gate_without_a_key_falls_back_to_the_llm_gate(monkeypatch):
@@ -236,7 +243,7 @@ def test_jev_gate_without_a_key_falls_back_to_the_llm_gate(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("turn_llm", "stored_key", "target"), [
     # A remote turn asks on the key the gate minted for it.
-    ({"llm": {"base_url": "https://minds.example/v1", "api_key": "turn"}}, "stored",
+    (_gate_minted("https://minds.example/v1"), "stored",
      jev_route.JevTarget(url="https://minds.example/v1/decisions", api_key="turn", mindshub_gateway=True)),
     # The desktop asks on the stored key, at the chat base URL.
     (None, "stored", jev_route.JevTarget(url="https://api.mindshub.ai/v1/decisions", api_key="stored", mindshub_gateway=True)),
@@ -353,15 +360,14 @@ def _binding(provider, model="opus-5-5"):
 
 
 @pytest.mark.asyncio
-async def test_start_answer_streams_once_text_starts():
+async def test_start_answer_releases_checked_text_in_provider_order():
     provider = _Provider([_text("Revenue was "), _text("$4.81M."), _complete()])
 
     answer = await direct_answer.start_answer(_binding(provider), history=_RECALL)
 
-    # Shorter than the held opening: the whole answer, checked, at once.
-    assert answer.first_text == "Revenue was $4.81M."
-    assert answer.complete is True
-    assert [t async for t in answer.rest()] == []
+    assert provider.closed
+    assert answer.first_text == "Revenue was "
+    assert [t async for t in answer.rest()] == ["$4.81M."]
     call = provider.calls[0]
     assert call["model"] == "opus-5-5"
     assert [t["name"] for t in call["tools"]] == ["delegate"]
@@ -386,7 +392,7 @@ async def test_start_answer_runs_at_the_composers_reasoning_effort():
 
 @pytest.mark.asyncio
 async def test_start_answer_in_the_apps_language_still_delegates_saying_why():
-    """The app's language (ENG-4149) reaches the answer's system prompt, and
+    """The app's language reaches the answer's system prompt, and
     an answer that hands the turn over still says why (Delegated)."""
     from anton.core.llm.provider import StreamToolUseStart
 
@@ -414,9 +420,10 @@ async def test_start_answer_delegates_on_a_tool_call():
 @pytest.mark.parametrize(("events", "why"), [
     ([_complete(tool_calls=[SimpleNamespace(name="delegate")])], "tool_call"),
     ([_text("   "), _complete()], "empty"),
+    ([_text("Only a partial sentence")], "cut_off"),
     ([], "empty"),
 ])
-async def test_start_answer_delegates_when_no_text_comes(events, why):
+async def test_start_answer_delegates_without_a_complete_text_answer(events, why):
     assert await direct_answer.start_answer(_binding(_Provider(events)), history=_RECALL) == direct_answer.Delegated(why)
 
 
@@ -504,7 +511,7 @@ def test_system_prompt_carries_the_product_facts_without_recall_skill():
 
 
 def test_system_prompt_keeps_greetings_off_the_delegate_tool():
-    """ENG-3902: with the line telling it never to deny a capability and to
+    """With the line telling it never to deny a capability and to
     call the delegate tool instead, mindshub_air called the tool on about half
     of plain greetings ("Hi", "Hello!"), each a 12 to 16 s agent turn. One line
     telling it to answer a greeting itself brought that back to staging's
@@ -528,7 +535,7 @@ def test_answer_binding_uses_the_composer_pick_on_the_minted_key(monkeypatch):
     handler = _gate(monkeypatch, _settings(model="sonnet-5-5"))
     binding = handler._answer_binding(
         model="opus-5-5", reasoning_effort="high",
-        turn_llm={"llm": {"base_url": "https://minds.example/v1", "api_key": "turn"}},
+        turn_llm=_gate_minted("https://minds.example/v1"),
     )
 
     assert binding.model == "opus-5-5"
@@ -606,6 +613,22 @@ async def _rows(conversation_id):
     return await run_db(read, scope=LOCAL_SCOPE)
 
 
+async def _answer_events(conversation_id):
+    """The saved events of the conversation's answer, in order."""
+    from cowork.models.message_event import MessageEvent
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import run_db
+    from cowork.services.conversations import ConversationService
+
+    def read(session):
+        messages = ConversationService(session).get_ordered_messages(conversation_id, include_pending=True)
+        answer = next(m for m in messages if m.role == "assistant")
+        rows = session.exec(session.select(MessageEvent).where(MessageEvent.message_id == answer.id)).all()
+        return [r.event_data for r in sorted(rows, key=lambda r: r.sequence_number)]
+
+    return await run_db(read, scope=LOCAL_SCOPE)
+
+
 async def _answer(chunks, *, raise_after=None, delay=0.0):
     async def events():
         for i, chunk in enumerate(chunks):
@@ -613,12 +636,11 @@ async def _answer(chunks, *, raise_after=None, delay=0.0):
                 await asyncio.sleep(delay)
             if raise_after is not None and i == raise_after:
                 raise RuntimeError("stream broke")
-            yield _text(chunk)
-        yield _complete()
+            yield chunk
 
     stream = events()
     first = await anext(stream)
-    return direct_answer.DirectAnswer(first_text=first.text, _events=stream)
+    return SimpleNamespace(first_text=first, rest=lambda: stream, close=stream.aclose)
 
 
 async def _produce(
@@ -629,7 +651,7 @@ async def _produce(
 
     lifecycle = lifecycle or TurnLifecycle()
 
-    async def fake_start(_binding, *, history, needs_search=True, ui_locale=None):
+    async def fake_start(_binding, *, history, needs_search=True, ui_locale=None, has_files=False):
         if started is not None:
             # An answer that has not started yet: wait to be stopped.
             started.set()
@@ -691,6 +713,36 @@ async def test_produce_answer_streams_then_saves_the_turn(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_moderated_direct_answer_finishes_and_releases_its_resources(monkeypatch):
+    from unittest.mock import AsyncMock
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.handlers import responses
+    from cowork.services import content_safety
+
+    monkeypatch.setenv("COWORK_CONTENT_SAFETY_REQUIRED", "true")
+    check = AsyncMock()
+    revoke = AsyncMock()
+    monkeypatch.setattr(content_safety, "check_content", check)
+    monkeypatch.setattr(responses, "revoke_turn_key_quietly", revoke)
+    conversation_id = await _conversation()
+    answer = await _answer(["First ", "second."])
+    close = AsyncMock(wraps=answer.close)
+    monkeypatch.setattr(answer, "close", close)
+    _, buffer, produce = await _produce(
+        monkeypatch, conversation_id, answer, gate_key={"correlation_id": "corr-gate"},
+    )
+
+    await produce
+
+    check.assert_awaited_once_with("First second.", purpose="output", scope=LOCAL_SCOPE)
+    deltas = [_payload(f)["delta"] for f in buffer.frames if f.startswith("event: response.output_text.delta")]
+    assert deltas == ["First second."]
+    assert buffer.status == "completed"
+    close.assert_awaited_once_with()
+    revoke.assert_awaited_once_with("corr-gate")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("delegates", [False, True, "fails"])
 async def test_produce_answer_revokes_the_gate_key_unless_the_agent_takes_the_turn(monkeypatch, delegates):
     """An answered turn runs no agent turn to revoke the gate's key; a
@@ -726,7 +778,7 @@ async def test_produce_answer_revokes_the_gate_key_unless_the_agent_takes_the_tu
 
 @pytest.mark.asyncio
 async def test_produce_answer_writes_in_the_apps_language(monkeypatch):
-    """The streamed direct answer gets the app's language (ENG-4149), as the
+    """The streamed direct answer gets the app's language, as the
     gate and the first take do."""
     conversation_id = await _conversation()
     answer = await _answer(["Hola."])
@@ -844,7 +896,7 @@ async def test_a_delegated_direct_answer_carries_why_in_the_agents_trace_metadat
     async def no_router_binding():
         return None, None
 
-    async def complete_answer(_binding, *, history, needs_search=True):
+    async def complete_answer(_binding, *, history, needs_search=True, has_files=False):
         return delegation
 
     class StopBeforeAgent(Exception):
@@ -887,6 +939,10 @@ async def test_produce_answer_saves_the_partial_answer_on_stop(monkeypatch):
     rows = await _rows(conversation_id)
     assert rows[0][2] is False  # the question rejoined history
     assert rows[1][0] == "assistant" and rows[1][1].startswith("Revenue was")
+    # The saved answer ends on the Stop, so a reload shows it as stopped (ENG-4345).
+    events = await _answer_events(conversation_id)
+    assert events[-1]["type"] == "response.cancelled"
+    assert isinstance(events[-1]["at_ms"], int)
 
 
 @pytest.mark.asyncio
@@ -923,6 +979,36 @@ def test_jev_opt_out_turns_off_antons_completion_check(enabled, verifier_jev):
     assert ("verifier_jev" in applied) is (not enabled)
 
 
+@pytest.mark.parametrize(("enabled", "classify_jev"), [(False, "off"), (True, "on")])
+def test_jev_classify_opt_out_reaches_anton(enabled, classify_jev):
+    """A settings object with the field stands in for an anton that has it;
+    the pinned anton may predate it."""
+    from types import SimpleNamespace
+
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.harnesses.anton_harness.harness import _overlay_user_settings
+
+    anton = SimpleNamespace(classify_jev="on", verifier_jev="on")
+    applied = _overlay_user_settings(anton, UserSettings.model_validate({"jev_classify_enabled": enabled}))
+
+    assert anton.classify_jev == classify_jev
+    assert ("classify_jev" in applied) is (not enabled)
+    assert anton.verifier_jev == "on"
+
+
+def test_an_anton_without_classify_is_left_alone():
+    from types import SimpleNamespace
+
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.harnesses.anton_harness.harness import _overlay_user_settings
+
+    anton = SimpleNamespace(verifier_jev="on")
+    applied = _overlay_user_settings(anton, UserSettings.model_validate({"jev_classify_enabled": False}))
+
+    assert not hasattr(anton, "classify_jev")
+    assert "classify_jev" not in applied
+
+
 def test_route_state_puts_the_latest_message_apart():
     messages = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}]
 
@@ -954,7 +1040,7 @@ async def test_an_own_decision_model_routes_any_provider(monkeypatch, planning, 
     own = {"url": " https://api.typesafe.ai/v1/systemone ", "key": "own-key", "model": "jev-latest"}
     handler = _gate(monkeypatch, _settings(planning=planning, enabled=enabled, own=own), stored_key="minds")
 
-    seen = await _asked(monkeypatch, handler, {"llm": {"base_url": "https://minds/v1", "api_key": "turn"}})
+    seen = await _asked(monkeypatch, handler, _gate_minted("https://minds/v1"))
 
     # Posted to as given: hosts serve the same body at different paths.
     assert seen["target"] == jev_route.JevTarget(url="https://api.typesafe.ai/v1/systemone", api_key="own-key")
@@ -978,7 +1064,7 @@ def test_answer_binding_runs_on_the_users_own_provider(monkeypatch):
     monkeypatch.setattr(responses, "build_llm_client", lambda **_k: SimpleNamespace(planning_provider=planning))
 
     binding = handler._answer_binding(
-        model=None, turn_llm={"llm": {"base_url": "https://minds.example/v1", "api_key": "turn"}},
+        model=None, turn_llm=_gate_minted("https://minds.example/v1"),
     )
 
     assert (binding.provider, binding.model, binding.label) == (planning, "claude-opus-5-5", "anthropic")
@@ -1173,26 +1259,43 @@ async def test_a_delegated_turns_producers_reuse_the_saved_question():
     assert len(await _rows(conversation_id)) == 1
 
 
-# ── the held opening ───────────────────────────────────────────────────────
+# ── the checked answer ───────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_a_long_answer_is_held_until_its_opening_then_streams(monkeypatch):
-    monkeypatch.setattr(direct_answer, "_HOLD_CHARS", 20)
-    provider = _Provider([_text("Revenue was $4.81M "), _text("and churn 2.1%. "), _text("Margin 31%."), _complete()])
+async def test_complete_candidates_are_bounded_even_with_a_single_large_delta(monkeypatch):
+    monkeypatch.setattr(direct_answer, "_MAX_ANSWER_CHARS", 15)
+    for chunks in (["a" * 16], ["a" * 8, "b" * 8]):
+        provider = _Provider([*map(_text, chunks), _complete()])
+        assert await direct_answer.start_answer(_binding(provider), history=_RECALL) == direct_answer.Delegated("too_long")
+        assert provider.closed
 
-    answer = await direct_answer.start_answer(_binding(provider), history=_RECALL)
+    provider = _Provider([_text("a" * 15), _complete()])
+    assert await direct_answer.complete_answer(_binding(provider), history=_RECALL) == "a" * 15
 
-    assert answer.first_text == "Revenue was $4.81M and churn 2.1%. "
-    assert answer.complete is False
-    assert [t async for t in answer.rest()] == ["Margin 31%."]
+
+@pytest.mark.asyncio
+async def test_the_whole_candidate_has_a_deadline_even_when_text_keeps_arriving(monkeypatch):
+    monkeypatch.setattr(direct_answer, "_TOTAL_SECONDS", 0.03)
+
+    class Trickle(_Provider):
+        async def _events(self):
+            try:
+                while True:
+                    yield _text("word ")
+                    await asyncio.sleep(0.005)
+            finally:
+                self.closed = True
+
+    provider = Trickle()
+    assert await direct_answer.start_answer(_binding(provider), history=_RECALL) == direct_answer.Delegated("timeout")
+    assert provider.closed
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ending", [[_tool_start()], [_complete(tool_calls=[{"name": "delegate"}])]])
 async def test_a_preamble_then_delegate_never_reaches_the_user(ending):
-    """The model writes a preamble, then hands the turn to the agent: inside
-    the held opening, so nothing was shown and the agent runs."""
+    """A preamble preceding delegation never reaches the user."""
     provider = _Provider([_text("Let me pull that from your data."), *ending])
 
     assert await direct_answer.start_answer(_binding(provider), history=_RECALL) == direct_answer.Delegated("tool_call")
@@ -1206,7 +1309,7 @@ async def test_a_preamble_then_delegate_never_reaches_the_user(ending):
     ("You can install the ChatGPT desktop app from openai.com.", "router_answer_named_foreign_product"),
     ("Got it! I'll keep teal in mind for your charts.", "router_answer_promised_memory"),
 ])
-async def test_an_opening_the_gate_would_reject_delegates(text, why):
+async def test_an_answer_the_gate_would_reject_delegates(text, why):
     """The LLM gate's own checks (`answer_rejection`) hold on the direct answer."""
     provider = _Provider([_text(text), _complete()])
 
@@ -1219,7 +1322,7 @@ async def test_an_opening_the_gate_would_reject_delegates(text, why):
     "I don't have access to information about specific staff members at the Riverside Auction House or other "
     "businesses... I'd recommend visiting their official website.",
 ])
-async def test_an_opening_that_denies_what_the_agent_can_do_delegates(caplog, text):
+async def test_an_answer_that_denies_what_the_agent_can_do_delegates(caplog, text):
     """The agent would have done it, so the turn goes to the agent and nothing is shown."""
     import logging
 
@@ -1241,16 +1344,10 @@ async def test_a_cut_off_answer_delegates():
 
 
 @pytest.mark.asyncio
-async def test_a_tool_call_after_the_opening_ends_the_answer_where_it_is(monkeypatch, caplog):
-    monkeypatch.setattr(direct_answer, "_HOLD_CHARS", 10)
-    provider = _Provider([_text("Revenue was $4.81M. "), _text("Also "), _tool_start()])
-
-    answer = await direct_answer.start_answer(_binding(provider), history=_RECALL)
-    with caplog.at_level("WARNING"):
-        rest = [t async for t in answer.rest()]
-
-    assert rest == ["Also "]
-    assert any(getattr(r, "event", None) == "direct_answer_ended_after_release" for r in caplog.records)
+async def test_a_late_failure_before_release_delegates():
+    provider = _Provider([_text("Revenue was positive. " * 50), _complete()], raise_after=1)
+    assert await direct_answer.start_answer(_binding(provider), history=_RECALL) == direct_answer.Delegated("failed")
+    assert provider.closed
 
 
 @pytest.mark.asyncio
@@ -1456,25 +1553,44 @@ def test_allowed_products_read_only_the_users_messages():
 
 
 @pytest.mark.asyncio
-async def test_the_held_opening_ends_at_a_word_boundary(monkeypatch):
-    """A name split across the hold point is checked whole, not as "Cla"."""
-    monkeypatch.setattr(direct_answer, "_HOLD_CHARS", 20)
-    provider = _Provider([_text("I can help. I am Cla"), _text("ude, by Anthropic."), _complete()])
+@pytest.mark.parametrize("split", [0, 3, 6, 8, 17])
+@pytest.mark.parametrize("prefix", ["", "Revenue was positive. " * 14, "Revenue was positive. " * 60])
+async def test_a_denial_anywhere_in_a_candidate_delegates_before_release(prefix, split):
+    denial = "I can't save preferences for future chats."
+    provider = _Provider([_text(prefix + denial[:split]), _text(denial[split:]), _complete()])
 
-    answer = await direct_answer.start_answer(_binding(provider, model="muse-spark"), history=_RECALL)
-
-    assert answer == direct_answer.Delegated("router_answer_named_foreign_product")
+    assert await direct_answer.start_answer(_binding(provider), history=_RECALL) == direct_answer.Delegated(
+        "router_answer_denied_capability"
+    )
+    assert provider.closed
 
 
 @pytest.mark.asyncio
-async def test_the_shown_opening_never_ends_inside_a_word(monkeypatch):
-    monkeypatch.setattr(direct_answer, "_HOLD_CHARS", 10)
-    provider = _Provider([_text("Revenue was $4.81M, and marg"), _text("in 31%."), _complete()])
+@pytest.mark.parametrize(("prompt", "answer", "needs_files"), [
+    ("Who is the porter at the Holt Saleroom?", "I don't know who the porter at the Holt Saleroom is.", True),
+    ("Who is the porter at the Holt Saleroom?", "I don’t have information about the porter.", True),
+    ("Hello!", "Hi! How can I help?", False),
+])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_direct_answer_with_missing_information_checks_the_project_files(prompt, answer, needs_files, stream):
+    question = [{"role": "user", "content": prompt}]
 
-    answer = await direct_answer.start_answer(_binding(provider), history=_RECALL)
+    async def ask(_messages):
+        return jev_route.JevRoute(direct=True, p_direct=0.9, needs_search=False)
 
-    assert answer.first_text == "Revenue was $4.81M, and "
-    assert "".join([t async for t in answer.rest()]) == "margin 31%."
+    for has_files in (False, True):
+        route = await decide_route(
+            history=question, has_non_text_input=False, has_attachments=False, has_disabled_connections=False,
+            has_files=has_files, jev=ask,
+        )
+        assert route.route == DIRECT_CONTEXT
+        provider = _Provider([_text(answer), _complete()])
+        read = direct_answer.start_answer if stream else direct_answer.complete_answer
+        reply = await read(_binding(provider), history=question, has_files=route.has_files)
+        if has_files and needs_files:
+            assert reply == direct_answer.Delegated("files_present")
+        else:
+            assert (reply.first_text if stream else reply) == answer
 
 
 @pytest.mark.asyncio
@@ -1483,10 +1599,8 @@ async def test_the_shown_opening_never_ends_inside_a_word(monkeypatch):
     ([_text("More."), _complete(stop_reason="max_tokens")], "cut_off"),
     ([_text(" Install the ChatGPT app."), _complete()], "router_answer_named_foreign_product"),
 ])
-async def test_complete_answer_delegates_what_a_streamed_answer_could_only_log(monkeypatch, ending, why):
-    """Nothing is shown before the whole answer is in hand, so a late tool
-    call, a cut-off or a rejected later passage still reaches the agent."""
-    monkeypatch.setattr(direct_answer, "_HOLD_CHARS", 10)
-    provider = _Provider([_text("Revenue was $4.81M. "), *ending])
-
-    assert await direct_answer.complete_answer(_binding(provider), history=_RECALL) == direct_answer.Delegated(why)
+@pytest.mark.parametrize("read", [direct_answer.start_answer, direct_answer.complete_answer])
+async def test_a_late_tool_call_cut_off_or_rejected_passage_delegates(read, ending, why):
+    provider = _Provider([_text("Revenue was positive. " * 60), *ending])
+    assert await read(_binding(provider), history=_RECALL) == direct_answer.Delegated(why)
+    assert provider.closed

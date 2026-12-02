@@ -66,7 +66,7 @@ async def remote_turn_events(
     turn_rows: list,
     turn_id: int = 0,
     correlation_id: str | None = None,
-    llm: dict | None = None,
+    memory_off: bool = False,
 ):
     """Yields the same stream format_responses_stream renders for local turns.
     Mutates turn_rows in place; raises RemoteTurnFailed on a worker failure.
@@ -85,7 +85,15 @@ async def remote_turn_events(
     snapshot each would check out a second connection while its unit holds
     the first. It is not bound in here, since a context variable this
     generator set across its yields would be reset in the wrong context when
-    a reader that abandoned it leaves the close to another task."""
+    a reader that abandoned it leaves the close to another task. For the same
+    reason `memory_off` is the caller's own read of that snapshot
+    (_turn_stream), not a read made in here.
+
+    `memory_off` tells the controller this turn's settings say memory reads
+    are off. A channel turn always sends `user_id=None`
+    (AntonChannelRuntime._turn_stream), so the controller's own
+    wants_memory_mount already mounts nothing here regardless; this is
+    forwarded for when a channel turn carries a user."""
     from anton.core.llm.provider import StreamTaskProgress, StreamTextDelta
     from cowork.handlers._turn_history import remote_turn_history
     from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated, SkillCreated, TurnContext
@@ -160,9 +168,9 @@ async def remote_turn_events(
             skills=skills,
             # False when the save below drops every memory change the pod
             # sends, so its memory tools say so.
-            memory_writable=inputs.memory_writable and saves_memory,
+            memory_writable=inputs.memory_target.writable and saves_memory and not memory_off,
             correlation_id=correlation_id,
-            llm=llm,
+            memory_off=memory_off,
         ):
             if kind == "progress" and data.get("phase") == "workspace_authorized":
                 artifact_writes_allowed = data.get("workspace_mode") == "persistent"
@@ -190,8 +198,9 @@ async def remote_turn_events(
                         "channel turn memory not saved: an organization's channel turn has no member",
                         extra=log_context(request_id=correlation_id, conversation_id=conv_id),
                     )
-                else:
+                elif inputs.memory_target.writable and not memory_off:
                     await save_turn_memory(
+                        dispatch_project_id=inputs.memory_target.project_id,
                         conv_id=conv_id,
                         entries=entries,
                         principal=None,
@@ -271,6 +280,7 @@ async def remote_turn_events(
             artifacts.base,
             new_slugs=recorded.created,
             touched_slugs=recorded.touched,
+            revisions=recorded.revisions,
             scope=scope,
             project_id=artifacts.project_id,
             project_name=artifacts.project_name,

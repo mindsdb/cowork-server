@@ -32,6 +32,8 @@ from cowork.coding.contracts import (
     TaskCapabilities,
     TaskCapability,
     WorkspaceInspection,
+    WorkspaceMode,
+    WorkspaceModeOptions,
     WorkspaceUsagePage,
 )
 from cowork.coding.control_errors import StateConflict
@@ -72,6 +74,7 @@ from cowork.coding.task_delivery import TaskDeliveryService
 from cowork.coding.terminal_service import TaskTerminalService
 from cowork.coding.turns import RunningTurn, TurnExecutor, fail_turn
 from cowork.coding.workspace import WorkspaceError, WorkspaceManager, _org_mode
+from cowork.coding.workspace_mode import without_in_place, without_worktree, workspace_mode_options
 from cowork.coding.workspace_retention import RetentionPolicy, WorkspaceRetention
 from cowork.coding.workspace_usage import WorkspaceUsage
 from cowork.common.settings.app_settings import get_app_settings
@@ -108,6 +111,8 @@ class CodingService(
             self.workspaces.usage_roots,
             lambda: [session.id for session in self.store.list_sessions()],
         )
+        # Folders waiting for removal count as removed-task storage until they are gone.
+        self.workspaces.pending_removals.on_drained = self.workspace_usage.invalidate
         shell_options = [item.id.value for item in shell_inventory().items]
         available_engines = [item.id for item in self.registry.capabilities() if item.available]
         self.control = ControlPlaneService(
@@ -116,6 +121,7 @@ class CodingService(
             control_store,
         )
         self.project_store = CodeProjectStore(root, self.control.local_computer.id)
+        self._rebind_retired_local_projects()
         self.skill_library = SkillLibraryService(root, self.project_store, self.workspaces.git)
         self.projects = CodeProjectService(
             root,
@@ -126,11 +132,16 @@ class CodingService(
         )
         self.playbooks = PlaybookService(root, self.project_store, self.workspaces.git)
         self.skill_runtime = SkillRuntimeResolver(self.skill_library)
-        self.project_workspaces = ProjectWorkspaceManager(self.workspaces, repository_credentials=local_repository_credentials)
+        self.project_workspaces = ProjectWorkspaceManager(
+            self.workspaces, repository_credentials=local_repository_credentials, computer_id=self.control.local_computer.id,
+        )
         self.delivery = ProjectDeliveryService(self.workspaces.git)
         self._lock = threading.RLock()
         self._running: dict[str, RunningTurn] = {}
         self._maintenance: set[str] = set()
+        # Folders outside a task's own workspace that a maintenance operation
+        # is changing, so no other task's turn or operation changes them too.
+        self._maintenance_roots: dict[str, frozenset[Path]] = {}
         self.approvals = ApprovalBroker(
             self._approval_opened, self._approval_closed,
             lambda session_id: self.store.load_session(session_id).command_approval_grants,
@@ -232,7 +243,7 @@ class CodingService(
             self._emit,
             self.run_next_queued,
         )
-        self.store.reconcile_interrupted()
+        interrupted = set(self.store.reconcile_interrupted())
         for session in self.store.list_sessions():
             session = self._fail_abandoned_preparation(session)
             try:
@@ -245,6 +256,9 @@ class CodingService(
                     exc,
                 )
                 project = None
+            if session.computer_id in self.control.retired_local_computer_ids:
+                session.computer_id = self.control.local_computer.id
+                self.store.save_session(session, touch_updated_at=False)
             snapshot = self.control.migrate_session(session, project)
             if not session.task_id or not session.run_id or not session.computer_id:
                 session.task_id = snapshot.task.id
@@ -253,6 +267,14 @@ class CodingService(
                 session.runtime_epoch = snapshot.run.epoch
                 session.resource_ids = [item.resource_id for item in snapshot.workspaces]
                 self.store.save_session(session, touch_updated_at=False)
+            if session.id in interrupted:
+                # The process before this one died before its shutdown, which
+                # moves a running turn's run along with the task, so the run
+                # still reads as running.
+                try:
+                    self.control.sync_session(session)
+                except (KeyError, StateConflict):
+                    logger.exception("Could not synchronize Task Run state for interrupted coding task %s", session.id)
             self.project_workspaces.restore_ports(session.id, session.allocated_ports)
         self._expiry_stop = threading.Event()
         # The first retention pass waits one expiry interval so startup is not delayed.
@@ -264,6 +286,26 @@ class CodingService(
             daemon=True,
         )
         self._expiry_thread.start()
+
+    def _rebind_retired_local_projects(self) -> None:
+        """Point project folders recorded against a retired local computer at the live one."""
+        retired = self.control.retired_local_computer_ids
+        if not retired:
+            return
+        local_id = self.control.local_computer.id
+
+        def rebind(project: CodeProject) -> None:
+            for resource in project.resources:
+                if resource.computer_id in retired:
+                    resource.computer_id = local_id
+
+        affected = {
+            project.id: rebind
+            for project in self.project_store.list()
+            if any(resource.computer_id in retired for resource in project.resources)
+        }
+        if affected:
+            self.project_store.update_many(affected)
 
     def expire_stale_state(self) -> None:
         """Mark silent computers offline and abandoned leases recovering."""
@@ -304,6 +346,58 @@ class CodingService(
 
     def capabilities(self) -> list[EngineCapabilities]:
         return self.registry.capabilities()
+
+    def workspace_mode_options(
+        self, project_id: str | None, computer_id: str | None, path: str | None = None,
+    ) -> WorkspaceModeOptions:
+        """The workspace modes a new task on this project and computer could use.
+
+        A task with no computer chosen is shown as running here, matching the
+        composer's default target. For a project, or given the folder a
+        folder task would use, the answer also reflects what those folders
+        allow, checked the same way creating the task checks them: any
+        existing folder can be worked in, and a worktree needs a Git
+        repository with a commit.
+        """
+        project = self.projects.get(project_id) if project_id else None
+        runs_locally = computer_id in {None, self.control.local_computer.id}
+        options = workspace_mode_options(
+            project.default_workspace_mode if project else None,
+            runs_locally=runs_locally,
+            org_mode=_org_mode(),
+        )
+        if not runs_locally:
+            return options
+        if WorkspaceMode.in_place in options.supported and (project is not None or path):
+            try:
+                self.session_factory.in_place_roots(project, None, path)
+            except (WorkspaceError, ValueError) as exc:
+                options = without_in_place(options, exc)
+        if project is not None:
+            problem = self.project_workspaces.worktree_problem(project)
+            if not problem:
+                return options
+            fixable = not _org_mode() and self.project_workspaces.folders_to_initialize(project) is not None
+            return without_worktree(options, problem, can_initialize_git=fixable)
+        if not path:
+            return options
+        try:
+            self.workspaces.check_source(path)
+        except WorkspaceError as exc:
+            options = without_worktree(
+                options, exc, can_initialize_git=not _org_mode() and self.workspaces.can_initialize_git(path),
+            )
+        return options
+
+    def initialize_git(self, path: str | None, project_id: str | None = None) -> WorkspaceModeOptions:
+        """Make a folder, or a project's folders, ready for a worktree task, then say what they allow."""
+        if project_id:
+            self.project_workspaces.initialize_git(self.projects.get(project_id))
+            return self.workspace_mode_options(project_id, None)
+        if not path:
+            raise ValueError("Choose a folder or a project")
+        self.workspaces.initialize_git(path)
+        return self.workspace_mode_options(None, None, path)
 
     def inspect_workspace(self, path: str) -> WorkspaceInspection:
         return self.workspaces.inspect(path)
@@ -386,7 +480,7 @@ class CodingService(
                 # Deleting stops preparation. The preparation thread releases
                 # any workspace it has already made once its current step ends.
                 preparing.cancel_requested = True
-                preparing.delete_requested = True
+                preparing.delete_requested.set()
             else:
                 preparing = None
         if preparing is not None:
@@ -406,8 +500,18 @@ class CodingService(
             return
         self.lifecycle.delete_session(session_id)
         self.retention.discard(session)
+        self._discard_deleted_recovery(session.id)
         if session.run_id:
             self.control.delete_task(session.run_id)
+
+    def _discard_deleted_recovery(self, session_id: str) -> None:
+        try:
+            self.workspaces.discard_recovery(session_id)
+        except (OSError, WorkspaceError) as exc:
+            # The task is already gone; leftover recovery files must not fail the delete.
+            logger.warning("Could not remove recovery data for deleted coding task %s: %s", session_id, exc)
+        finally:
+            self.workspace_usage.invalidate()
 
     def rename_session(self, session_id: str, title: str) -> CodingSession:
         return self.lifecycle.rename_session(session_id, title)
@@ -773,7 +877,7 @@ class CodingService(
     def _apply_config_update(session: CodingSession, values: dict) -> None:
         if any(
             name in values and values[name] != getattr(session, name)
-            for name in ("permission_mode", "network_access", "additional_dirs")
+            for name in ("permission_mode", "network_access", "additional_dirs", "writes_allowed")
         ):
             session.command_approval_grants = []
         for name, value in values.items():
@@ -800,21 +904,50 @@ class CodingService(
         self,
         session_id: str,
         active_turn_error: str,
+        *,
+        touches_source: bool = False,
     ) -> Iterator[CodingSession]:
-        """Reserve an idle task for a potentially slow lifecycle operation."""
+        """Reserve an idle task for a potentially slow lifecycle operation.
+
+        The reservation also covers every folder the operation may change that
+        another task can work in: an in-place task's folders, and the source
+        folders when ``touches_source``. It is refused while another task's
+        turn or operation is changing an overlapping folder.
+        """
         with self._lock:
             session = self.get_session(session_id)
             if session_id in self._running:
                 raise RuntimeError(active_turn_error)
             if session_id in self._maintenance:
                 raise RuntimeError("This coding task is already being updated")
+            roots = self._shared_roots(session, touches_source=touches_source)
+            busy = self._shared_folder_conflict(session_id, roots)
+            if busy:
+                raise RuntimeError(busy)
             self._maintenance.add(session_id)
+            self._maintenance_roots[session_id] = roots
         try:
             yield session
         finally:
             with self._lock:
                 self._maintenance.discard(session_id)
+                self._maintenance_roots.pop(session_id, None)
+
+
+_coding_service_lock = threading.Lock()
+
 
 @lru_cache(maxsize=1)
-def get_coding_service() -> CodingService:
+def _cached_coding_service() -> CodingService:
     return CodingService(Path(get_app_settings().coding.root_dir))
+
+
+def get_coding_service() -> CodingService:
+    # lru_cache does not serialize a miss: concurrent first requests would each
+    # build a CodingService, each with its own local computer and expiry thread
+    # that marks the other's local computer offline.
+    with _coding_service_lock:
+        return _cached_coding_service()
+
+
+get_coding_service.cache_clear = _cached_coding_service.cache_clear  # type: ignore[attr-defined]

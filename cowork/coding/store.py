@@ -187,11 +187,14 @@ class CodingStore:
             self._changed.wait(timeout=timeout)
             return self.events_after(session_id, after)
 
-    def reconcile_interrupted(self) -> None:
-        """A new server process cannot own a previous process's active turn."""
+    def reconcile_interrupted(self) -> list[str]:
+        """A new server process cannot own a previous process's active turn.
+        Marks each such task interrupted and returns their ids."""
+        interrupted: list[str] = []
         for session in self.list_sessions():
             if session.status not in {SessionStatus.running, SessionStatus.awaiting_approval}:
                 continue
+            interrupted.append(session.id)
             self.append_event(
                 session.id,
                 CodingEvent(
@@ -202,6 +205,7 @@ class CodingStore:
                 ),
                 self._mark_interrupted,
             )
+        return interrupted
 
     def _compact_events(self, session: CodingSession) -> None:
         path = self._events_path(session.id)

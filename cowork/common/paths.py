@@ -16,11 +16,14 @@ import errno
 import os
 import shutil
 import stat
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+
+from cowork.common.launch_environment import launch_value
 
 _DEFAULT_HOME = Path.home() / ".cowork"
 
@@ -51,16 +54,23 @@ O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # folder as open_pinned_child does, and dir_chmod_folder sets the mode by name.
 O_PATH = getattr(os, "O_PATH", 0)
 
+# Windows antivirus and indexers hold a just-written file open for a moment,
+# and an unlink or rename of that file fails until they let go of it.
+_HELD_FILE_ATTEMPTS = 5
+_HELD_FILE_RETRY_S = 0.2
+
 
 def cowork_home() -> Path:
     """Root directory for all cowork state (default ``~/.cowork``).
 
     Overridable via the ``COWORK_HOME`` env var, which desktop preview/stable
-    builds set to isolate their data. Read from the environment on each call so
-    tests can monkeypatch it; the desktop app sets it before the server process
-    starts, so it is stable for the lifetime of a real run.
+    builds set to isolate their data. Read on each call, from the live
+    environment first so tests can monkeypatch it, then from the value a local
+    launch captured before it removed the variable from the environment
+    (``cowork.common.launch_environment``). The desktop app sets it before the
+    server process starts, so it is stable for the lifetime of a real run.
     """
-    raw = os.environ.get("COWORK_HOME")
+    raw = launch_value("COWORK_HOME")
     return Path(raw).expanduser() if raw else _DEFAULT_HOME
 
 
@@ -247,6 +257,23 @@ def dir_replace(d: PinnedDir, source_name: str, destination_name: str) -> None:
         os.replace(source_name, destination_name, src_dir_fd=d.fd, dst_dir_fd=d.fd)
     else:
         os.replace(d.path / source_name, d.path / destination_name)
+
+
+def retry_while_file_is_held(*, operation: Callable[[], None]) -> None:
+    """Run *operation*, an unlink or rename of a just-written file, and run it
+    again after an OSError, up to five tries 0.2 s apart, so a scanner's brief
+    hold on the file doesn't fail it.
+
+    Raises the last OSError when every try failed.
+    """
+    for attempt in range(_HELD_FILE_ATTEMPTS):
+        try:
+            operation()
+            return
+        except OSError:
+            if attempt == _HELD_FILE_ATTEMPTS - 1:
+                raise
+            time.sleep(_HELD_FILE_RETRY_S)
 
 
 def dir_mkdir(d: PinnedDir, name: str) -> None:

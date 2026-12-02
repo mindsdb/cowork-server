@@ -1,6 +1,7 @@
 import asyncio
 import os
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -12,6 +13,7 @@ from cowork.handlers.response_routing import (
     decide_route,
 )
 from cowork.handlers.responses import ResponsesHandler
+from cowork.turnqueue.producer import TurnLlm
 from tests._logging_assertions import assert_log_fields
 
 
@@ -689,31 +691,6 @@ async def test_handle_keeps_answers_about_a_projects_files_off_the_web(
 
 
 @pytest.mark.asyncio
-async def test_route_request_hands_files_to_decide_route(monkeypatch):
-    import cowork.handlers.responses as responses
-
-    handler = _routing_handler(monkeypatch)
-    seen = {}
-
-    async def fake_decide_route(**kwargs):
-        seen.update(kwargs)
-        return RouteDecision(route=DELEGATED_AGENTIC, reason="files_present")
-
-    monkeypatch.setattr(responses, "decide_route", fake_decide_route)
-    await handler._route_request(
-        conversation_id=None,
-        gate_rows=[],
-        harness_input=[{"type": "text", "text": "hi"}],
-        has_attachments=False,
-        has_disabled_connections=False,
-        has_files=True,
-    )
-
-    assert seen["has_files"] is True
-    assert "has_instructions" not in seen
-
-
-@pytest.mark.asyncio
 async def test_route_request_sends_project_instructions_to_the_agent_before_any_router(monkeypatch):
     """No gate key, no first take and no router: only the agent's prompt carries the instructions."""
     import cowork.handlers.responses as responses
@@ -1381,10 +1358,20 @@ async def test_router_binding_mints_per_turn_key_in_hosted_org_mode(monkeypatch)
     import cowork.turnqueue.producer as producer
     from cowork.common.settings.user_settings import Provider
 
+    import cowork.handlers.response_routing as routing
+
     handler = _routing_handler(monkeypatch)
+    # This test checks key minting and tracing, not the gate's latency
+    # budgets. The first streamed event goes through a real OpenAI client and
+    # can miss the 2s production budget on a loaded CI runner, which falls back
+    # to `delegated_agentic` and fails the route assertion below.
+    monkeypatch.setattr(routing, "_GATE_FIRST_EVENT_SECONDS", 30.0)
+    monkeypatch.setattr(routing, "_GATE_IDLE_SECONDS", 30.0)
+    monkeypatch.setattr(routing, "_GATE_TOTAL_SECONDS", 60.0)
     monkeypatch.setattr(
         responses, "TurnQueueSettings",
-        lambda: SimpleNamespace(backend="remote", is_remote=True, turn_key_ttl_seconds=1200, datasource_enabled=False),
+        lambda: SimpleNamespace(backend="remote", is_remote=True, turn_key_ttl_seconds=1200, datasource_enabled=False,
+                                needs_turn_key_id=False),
     )
     monkeypatch.setattr(
         responses, "get_user_settings",
@@ -1415,15 +1402,16 @@ async def test_router_binding_mints_per_turn_key_in_hosted_org_mode(monkeypatch)
     real_client = openai.AsyncOpenAI
     monkeypatch.setattr(
         openai, "AsyncOpenAI",
-        lambda **kwargs: real_client(http_client=http_client, max_retries=0, **kwargs),
+        # anton hands the SDK its own http_client; the mock transport replaces it.
+        lambda **kwargs: real_client(**{**kwargs, "http_client": http_client, "max_retries": 0}),
     )
 
     async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None):
         minted["corr"] = correlation_id
         minted["workspace_id"] = workspace_id
-        return block
+        return producer.TurnLlm(block=block, turn_key_id=None, ttl_seconds=1200)
 
-    monkeypatch.setattr(producer, "mint_llm_block", fake_mint)
+    monkeypatch.setattr(producer, "mint_turn_llm", fake_mint)
 
     trace_token = set_trace_context(TraceContext(session_id="conv-router"))
     try:
@@ -1443,14 +1431,15 @@ async def test_router_binding_mints_per_turn_key_in_hosted_org_mode(monkeypatch)
     assert binding.label == "minds_cloud"
     assert binding.model == "mindshub_air"
     assert type(binding.provider).__name__ == "OpenAIProvider"
-    assert decision.route == DIRECT_CONTEXT
+    assert decision.route == DIRECT_CONTEXT, decision
     assert len(requests) == 1
     assert requests[0].headers["Langfuse-Session-Id"] == "conv-router"
     # Exercise the installed Anton: assigning the attribute alone also passes
     # with an older dependency that never reads it when building headers.
     metadata = json.loads(requests[0].headers["Langfuse-Metadata"])
     assert metadata["role"] == "router"
-    assert turn_llm == {"correlation_id": minted["corr"], "llm": block}
+    assert turn_llm == {"correlation_id": minted["corr"],
+                        "llm": producer.TurnLlm(block=block, turn_key_id=None, ttl_seconds=1200)}
     # The routing gate's own pre-mint must carry the caller's picked workspace
     # too — this key is what a delegated remote turn ends up reusing as its
     # `llm` block, so skipping it here would silently exempt every hosted-org
@@ -1467,7 +1456,8 @@ async def test_router_binding_omits_workspace_id_when_none_picked(monkeypatch):
     handler = _routing_handler(monkeypatch)
     monkeypatch.setattr(
         responses, "TurnQueueSettings",
-        lambda: SimpleNamespace(backend="remote", is_remote=True, turn_key_ttl_seconds=1200, datasource_enabled=False),
+        lambda: SimpleNamespace(backend="remote", is_remote=True, turn_key_ttl_seconds=1200, datasource_enabled=False,
+                                needs_turn_key_id=False),
     )
     monkeypatch.setattr(
         responses, "get_user_settings",
@@ -1482,9 +1472,12 @@ async def test_router_binding_omits_workspace_id_when_none_picked(monkeypatch):
 
     async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None):
         minted["workspace_id"] = workspace_id
-        return {"provider": "minds-cloud", "api_key": "mdb_test", "base_url": "http://gw/v1"}
+        return producer.TurnLlm(
+            block={"provider": "minds-cloud", "api_key": "mdb_test", "base_url": "http://gw/v1"},
+            turn_key_id=None, ttl_seconds=1200,
+        )
 
-    monkeypatch.setattr(producer, "mint_llm_block", fake_mint)
+    monkeypatch.setattr(producer, "mint_turn_llm", fake_mint)
 
     await handler._router_binding()
 
@@ -1504,7 +1497,8 @@ async def test_router_binding_hands_the_key_prefix_to_the_turn_when_datasources_
     handler = _routing_handler(monkeypatch)
     monkeypatch.setattr(
         responses, "TurnQueueSettings",
-        lambda: SimpleNamespace(backend="remote", is_remote=True, turn_key_ttl_seconds=1200, datasource_enabled=True),
+        lambda: SimpleNamespace(backend="remote", is_remote=True, turn_key_ttl_seconds=1200, datasource_enabled=True,
+                                needs_turn_key_id=True),
     )
     monkeypatch.setattr(
         responses, "get_user_settings",
@@ -1520,17 +1514,48 @@ async def test_router_binding_hands_the_key_prefix_to_the_turn_when_datasources_
 
     async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None):
         minted["workspace_id"] = workspace_id
-        return block, "mdb_gate"
+        return producer.TurnLlm(block=block, turn_key_id="mdb_gate", ttl_seconds=6000)
 
-    monkeypatch.setattr(producer, "_mint_llm_block_with_turn_key_id", fake_mint)
+    monkeypatch.setattr(producer, "mint_turn_llm", fake_mint)
     monkeypatch.setattr(producer, "mint_llm_block", AsyncMock(side_effect=AssertionError("minted without the prefix")))
 
     _, turn_llm = await handler._router_binding()
 
-    assert turn_llm["llm"] == block
-    assert turn_llm["turn_key_id"] == "mdb_gate"
+    assert turn_llm["llm"].block == block
+    assert turn_llm["llm"].turn_key_id == "mdb_gate"
+    # The producer sizes the job's time limit to the key auth actually minted.
+    assert turn_llm["llm"].ttl_seconds == 6000
     # The workspace a person picked binds the key whether or not datasources are on.
     assert minted["workspace_id"] == "ws-picked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("datasource", "custom_api", "prefixed"), [
+    ("false", "true", True), ("true", "false", True), ("false", "false", False),
+])
+async def test_the_gate_mints_a_prefixed_key_when_either_setting_needs_one(monkeypatch, datasource, custom_api, prefixed):
+    """Custom API grants bind to the prefix as datasource grants do, so the gate mints it for either."""
+    import cowork.handlers.responses as responses
+    import cowork.turnqueue.producer as producer
+    from cowork.common.settings.user_settings import Provider
+
+    handler = _routing_handler(monkeypatch)
+    monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
+    monkeypatch.setenv("COWORK_TURN_DATASOURCE_ENABLED", datasource)
+    monkeypatch.setenv("COWORK_TURN_CUSTOM_API_ENABLED", custom_api)
+    monkeypatch.setattr(
+        responses, "get_user_settings",
+        lambda scope: SimpleNamespace(resolved_router_provider=Provider.MINDS_CLOUD, resolved_router_model="kimi",
+                                      resolved_gate_model="mindshub_air", hub_workspace_id=""),
+    )
+    from cowork.turnqueue.auth_keys import MintedTurnKey
+
+    monkeypatch.setattr(producer, "mint_turn_key_details", AsyncMock(
+        return_value=MintedTurnKey(key="mdb_gate.secret", prefix="mdb_gate", ttl_seconds=1200)))
+
+    _, turn_llm = await handler._router_binding()
+
+    assert turn_llm["llm"].turn_key_id == ("mdb_gate" if prefixed else None)
 
 
 @pytest.mark.asyncio
@@ -2145,8 +2170,9 @@ def _router_on_an_endpoint_answering(monkeypatch, status: int, error: dict):
         transport = httpx.MockTransport(
             lambda request: httpx.Response(status, json={"error": error})
         )
+        # anton hands the SDK its own http_client; the mock transport replaces it.
         return real_client(
-            http_client=httpx.AsyncClient(transport=transport), max_retries=0, **kwargs
+            **{**kwargs, "http_client": httpx.AsyncClient(transport=transport), "max_retries": 0}
         )
 
     monkeypatch.setattr(openai, "AsyncOpenAI", _client)
@@ -2173,7 +2199,9 @@ def _gate_warnings(caplog):
 
 
 @pytest.mark.asyncio
-async def test_router_unavailable_logs_the_refusal_without_its_message(monkeypatch, caplog, owned_logger):
+async def test_router_unavailable_logs_the_refusal_without_its_message(
+    monkeypatch, caplog, owned_logger, router_wire_budget,
+):
     """OpenAI refuses the gate's function tool on chat completions when the
     router model reasons. The failure line names that refusal by class and
     status. Provider text can quote the request or echo a credential."""
@@ -2316,7 +2344,9 @@ async def test_router_unavailable_drops_arbitrary_status_and_provider_body_field
 
 
 @pytest.mark.asyncio
-async def test_router_unavailable_logs_the_status_under_antons_own_error(monkeypatch, caplog):
+async def test_router_unavailable_logs_the_status_under_antons_own_error(
+    monkeypatch, caplog, router_wire_budget,
+):
     """anton raises its own error from the SDK's for the statuses it names, so
     the line reads only the status from that cause. Here,
     an Azure deployment that doesn't exist."""
@@ -3349,6 +3379,18 @@ async def test_a_memory_request_goes_to_the_agent_without_a_router_call(monkeypa
     "De ahora en adelante usa el color verde.",
     "Lembre-se de que prefiro gráficos em azul.",
     "Não esqueça que trabalho em Lisboa.",
+    "Esqueça o meu endereço antigo.",
+    "Lembre que prefiro tabelas.",
+    "Guarde isso para as próximas conversas.",
+    "Registre minha preferência por gráficos.",
+    "Recuérdame que prefiero el formato de 24 horas.",
+    "Por favor, anota que prefiero los gráficos de barras.",
+    "Note that I prefer metric units.",
+    "Make a note of it for later.",
+    "Please remember: I work in Vienna.",
+    "Could you keep in mind that our fiscal year starts in May?",
+    "Olvídate de mi dirección anterior.",
+    "Lembre-se do meu formato preferido.",
 ])
 def test_memory_requests_are_named(prompt):
     from cowork.handlers.response_routing import names_memory_request
@@ -3363,6 +3405,16 @@ def test_memory_requests_are_named(prompt):
     "What's the economic outlook going forward?",
     "Let's say the team had forgotten to renew the certificate: what breaks?",
     "¿Recuerdas quién ganó el mundial de 1998?",
+    "Do you remember who won the 1998 World Cup?",
+    "How do I memorize a keyboard shortcut?",
+    "Keep in mind I'm a beginner: what's compound interest?",
+    "Note that the sample is small. What does its mean tell us?",
+    "Note that my sample is small. Is its mean reliable?",
+    "Keep in mind that our sample is small: how wide is its confidence interval?",
+    "Eso me recuerda: ¿qué es un intervalo de confianza?",
+    "Recuérdame qué significa el término EBITDA.",
+    "Você se lembra de quem ganhou a Copa de 1998?",
+    "O que significa a expressão ‘guarde isso’?",
 ])
 def test_plain_questions_are_not_memory_requests(prompt):
     from cowork.handlers.response_routing import names_memory_request
@@ -3400,6 +3452,12 @@ _DENYING_ANSWERS = [
     "I don't have long-term memory.",
     "I don't have a memory feature, so I can't hold on to your teal preference.",
     "I have no persistent memory.",
+    "I lack persistent memory.",
+    "I have no ability to remember what you said across chats.",
+    "Retaining information between chats isn't something I can do.",
+    "Memory isn't something I have access to.",
+    "My memory resets with every chat.",
+    "There's no way for me to save that.",
     "I don't have the capability to remember.",
     "I lack the ability to remember past chats.",
     "I'm not capable of saving preferences.",
@@ -3427,6 +3485,9 @@ _DENYING_ANSWERS = [
 _PLAIN_ANSWERS = [
     "Hello! How can I help you today?",
     "Paris is the capital of France.",
+    "I don't know who won that drawing.",
+    "I don't have information about the attendance.",
+    "Playing the piano isn't something I can do.",
     "You can't divide by zero.",
     "A p-value is the probability of seeing results at least as extreme as yours if the null hypothesis is true.",
     # Honest "I can't" and "I don't": idioms, quotes and privacy answers.
@@ -3511,12 +3572,12 @@ async def test_a_plain_llm_gate_answer_still_ships(answer):
 async def test_files_send_an_llm_gate_turn_to_the_agent(monkeypatch, jev_error):
     _no_gate(monkeypatch)
     jev = _jev_answers(error=jev_error) if jev_error else None
-    decision = await _route_turn("Hi", has_files=True, jev=jev)
+    decision = await _route_turn("Who is the porter at the Holt Saleroom?", has_files=True, jev=jev)
     assert decision == RouteDecision(route=DELEGATED_AGENTIC, reason="files_present")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prompt", ["Hi", "explain a p-value"])
+@pytest.mark.parametrize("prompt", ["Hi", "explain a p-value", "Do you remember who won the 1998 World Cup?"])
 async def test_plain_turns_stay_direct_on_the_llm_gate(monkeypatch, prompt):
     seen = _gate_spy(monkeypatch)
     decision = await _route_turn(prompt)
@@ -3524,7 +3585,7 @@ async def test_plain_turns_stay_direct_on_the_llm_gate(monkeypatch, prompt):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("prompt", "has_files"), [("Hi", False), ("explain a p-value", False), ("Hi", True)])
+@pytest.mark.parametrize(("prompt", "has_files"), [("Hi", False), ("explain a p-value", False), ("Do you remember who won the 1998 World Cup?", False), ("Hi", True)])
 async def test_plain_turns_stay_direct_on_jev(monkeypatch, prompt, has_files):
     _no_gate(monkeypatch)
     decision = await _route_turn(
@@ -3713,7 +3774,8 @@ async def test_a_failed_gate_revokes_the_key_it_minted(monkeypatch):
     llm_block = {"provider": "minds-cloud", "api_key": "turn-key", "base_url": "https://minds.example/v1"}
 
     async def fake_binding():
-        return None, {"correlation_id": "corr-gate", "llm": llm_block}
+        return None, {"correlation_id": "corr-gate",
+                      "llm": TurnLlm(block=llm_block, turn_key_id=None, ttl_seconds=1200)}
 
     handler._router_binding = fake_binding
 
@@ -3750,7 +3812,8 @@ async def test_a_failed_gate_cancels_the_first_take_before_revoking_its_key(monk
     llm_block = {"provider": "minds-cloud", "api_key": "turn-key", "base_url": "https://minds.example/v1"}
 
     async def fake_binding():
-        return None, {"correlation_id": "corr-gate", "llm": llm_block}
+        return None, {"correlation_id": "corr-gate",
+                      "llm": TurnLlm(block=llm_block, turn_key_id=None, ttl_seconds=1200)}
 
     handler._router_binding = fake_binding
     events = []
@@ -3792,7 +3855,8 @@ async def test_a_gate_cancelled_after_its_mint_revokes_the_key(monkeypatch):
     llm_block = {"provider": "minds-cloud", "api_key": "turn-key", "base_url": "https://minds.example/v1"}
 
     async def fake_binding():
-        return None, {"correlation_id": "corr-gate", "llm": llm_block}
+        return None, {"correlation_id": "corr-gate",
+                      "llm": TurnLlm(block=llm_block, turn_key_id=None, ttl_seconds=1200)}
 
     handler._router_binding = fake_binding
 
@@ -3973,3 +4037,166 @@ async def test_pinned_scheduled_turn_bypasses_direct_answers(monkeypatch, schedu
     with pytest.raises(Routed):
         await handler.handle(ResponsesRequest(input="Say hi.", model=model, stream=True))
     assert bool(gate_calls) == (expected == DIRECT_CONTEXT)
+
+
+@pytest.mark.parametrize("request_extra", [
+    {"doc_context": {"artifactId": "a" * 32, "title": "Plan", "mode": "edit",
+                     "selection": {"blockIds": ["b_12345678"], "quote": "The checkout change needs a security review."}}},
+    {"doc_context": {"artifactId": "a" * 32, "title": "Plan", "request": "Shorter, please."}},
+    {"output": "doc"},
+])
+@pytest.mark.asyncio
+async def test_a_turn_about_a_doc_goes_to_the_agent_not_the_gate(monkeypatch, request_extra):
+    """"Make this more concise" on a selection must edit the doc. Answered
+    directly, the rewrite landed in the chat and the doc stayed as it was."""
+    from functools import partial
+
+    import cowork.handlers.responses as responses
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import run_db
+    from cowork.schemas.responses import ResponsesRequest
+    from cowork.services.conversations import ConversationService
+
+    class _NoHistory(ConversationService):
+        def get_ordered_messages(self, *args, **kwargs):
+            raise AssertionError("must not read the gate's history")
+
+        def get_recent_messages(self, *args, **kwargs):
+            raise AssertionError("must not read the gate's history")
+
+    handler = _routing_handler(monkeypatch)
+    monkeypatch.setattr(responses, "ConversationService", _NoHistory)
+    request = ResponsesRequest(input="Make this more concise.", **request_extra)
+
+    start = await run_db(
+        partial(handler._read_turn_start, request=request, has_disabled_connections=False),
+        scope=LOCAL_SCOPE,
+    )
+    decision, turn_llm = await handler._route_request(
+        conversation_id=start.conversation_id,
+        harness_input=start.harness_input,
+        gate_rows=start.gate_rows,
+        has_attachments=False,
+        has_disabled_connections=False,
+        has_doc=responses._turn_needs_doc_agent(request),
+    )
+
+    assert start.gate_rows == []
+    assert decision.route == DELEGATED_AGENTIC
+    assert decision.reason == "doc_context_present"
+    assert turn_llm is None
+
+
+@pytest.mark.parametrize(("doc_context", "needs_agent"), [
+    ({"artifactId": "a" * 32, "title": "Plan"}, False),
+    ({"artifactId": "a" * 32, "selection": {"blockIds": [], "quote": None}}, False),
+    ({"artifactId": "a" * 32, "selection": {"blockIds": ["b_1"]}}, True),
+    ({"artifactId": "a" * 32, "selection": {"quote": "GA slips"}}, True),
+    ({"artifactId": "a" * 32, "request": "Shorter"}, True),
+])
+def test_only_a_selection_or_an_edit_request_on_the_open_doc_skips_the_gate(doc_context, needs_agent):
+    import cowork.handlers.responses as responses
+    from cowork.schemas.responses import ResponsesRequest
+
+    request = ResponsesRequest(input="Thanks!", doc_context=doc_context)
+    assert responses._turn_has_doc(request) is True
+    assert responses._turn_needs_doc_agent(request) is needs_agent
+
+
+@pytest.mark.asyncio
+async def test_with_a_doc_merely_open_the_llm_gate_decides_and_is_told_a_doc_is_open(monkeypatch):
+    """Jev cannot be told about the doc, so the LLM gate decides; it sees one
+    short line, never the doc's ids."""
+    import cowork.handlers.responses as responses
+    from cowork.docs.prompt import doc_context_block
+    from cowork.handlers.response_routing import _SYSTEM_PROMPT, DOC_OPEN_MARKER
+
+    handler = _routing_handler(monkeypatch)
+    handler._jev_gate = lambda _turn_llm: "jev"
+    seen = {}
+
+    async def fake_decide_route(**kwargs):
+        seen.update(kwargs)
+        return RouteDecision(route=DELEGATED_AGENTIC, reason="test")
+
+    monkeypatch.setattr(responses, "decide_route", fake_decide_route)
+    block = doc_context_block({"artifactId": "a" * 32, "title": "Plan"})
+    await handler._route_request(
+        conversation_id=None,
+        gate_rows=[],
+        harness_input=[{"type": "text", "text": block}, {"type": "text", "text": "Thanks!"}],
+        has_attachments=False,
+        has_disabled_connections=False,
+        doc_open=True,
+    )
+
+    assert seen["jev"] is None
+    latest = seen["history"][-1]["content"]
+    assert DOC_OPEN_MARKER in latest and "Thanks!" in latest and "a" * 32 not in latest
+    assert DOC_OPEN_MARKER in _SYSTEM_PROMPT
+
+
+def test_a_message_carries_the_open_doc_and_the_output_choice_ahead_of_the_words_typed():
+    from types import SimpleNamespace
+
+    from cowork.docs.prompt import DOC_OUTPUT_NOTE
+    from cowork.handlers.responses import ResponsesHandler
+    from cowork.schemas.responses import ResponsesRequest
+
+    request = ResponsesRequest(
+        input="Make the risks section shorter",
+        doc_context={"artifactId": "33e65fe7f08743aba742e888db31ae1a", "tab": "t_1", "rev": 7,
+                     "selection": {"blockIds": ["b_1"], "quote": "GA slips"}},
+        output="doc",
+    )
+    texts = [b["text"] for b in ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), request, session=None)]
+    assert texts[0].startswith("<doc-view-context>") and '"quote": "GA slips"' in texts[0]
+    assert texts[1] == DOC_OUTPUT_NOTE
+    assert texts[2] == "Make the risks section shorter"
+
+
+@pytest.mark.parametrize("request_extra", [
+    {"doc_context": {"artifactId": "a" * 32, "title": "Plan", "mode": "edit",
+                     "selection": {"blockIds": ["b_12345678"], "quote": "GA slips"}}},
+    {"output": "doc"},
+])
+def test_a_remote_turn_is_answered_without_the_open_doc_or_the_output_choice(monkeypatch, request_extra):
+    """Without remote_docs the worker pod has no doc tools: the blocks would have
+    the model call tools it doesn't have. Dropped, the turn is any other turn,
+    the gate's to answer as well. With remote_docs the pod gets the tools, and
+    the blocks stay."""
+    from types import SimpleNamespace
+
+    import cowork.handlers.responses as responses
+    from cowork.handlers.responses import ResponsesHandler
+    from cowork.schemas.responses import ResponsesRequest
+
+    monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
+    remote = ResponsesRequest(input="Make the risks section shorter", stream=True, **request_extra)
+    texts = [b["text"] for b in ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), remote, session=None)]
+    assert texts == ["Make the risks section shorter"]
+    assert responses._turn_has_doc(remote) is False
+
+    # With the request's remote_docs decision, the pod gets the doc tools and the blocks.
+    kept = ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), remote, session=None, remote_docs=True)
+    assert len(kept) == 2 and kept[-1]["text"] == "Make the risks section shorter"
+    assert responses._turn_has_doc(remote, remote_docs=True) is True
+
+    # A non-streaming turn runs in this process whatever the backend, doc tools and all.
+    here = ResponsesRequest(input="Make the risks section shorter", stream=False, **request_extra)
+    assert len(ResponsesHandler._build_harness_input(SimpleNamespace(schedule_timezone=None), here, session=None)) == 2
+    assert responses._turn_has_doc(here) is True
+
+
+def test_a_new_conversation_is_titled_by_what_the_person_typed():
+    from cowork.docs.prompt import DOC_OUTPUT_NOTE, doc_context_block
+    from cowork.handlers.responses import _title_text
+
+    blocks = [
+        {"type": "text", "text": doc_context_block({"artifactId": "a" * 32, "title": "Plan", "mode": "edit"})},
+        {"type": "text", "text": DOC_OUTPUT_NOTE},
+        {"type": "text", "text": "Give me three tips for a good team retro."},
+    ]
+    assert _title_text(blocks) == "Give me three tips for a good team retro."
+    # Nothing typed but the context: still a title, not an empty row.
+    assert _title_text(blocks[:1]).startswith("<doc-view-context>")

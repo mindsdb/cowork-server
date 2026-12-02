@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import uuid
 from types import SimpleNamespace
@@ -130,7 +131,9 @@ def test_migrations_take_the_migration_lock_in_their_transaction_before_alembic_
     (env.py's own engine), and startup migrates on a connection it supplies.
     Both take the lock once, before Alembic has written the revision table.
     On PostgreSQL that is inside the transaction Alembic's begin_transaction
-    opens, which SQLite, with no transactional DDL, does not open here."""
+    opens. On a SQLite file, startup takes it inside the one transaction
+    run_schema_migrations opens on its own connection, and the alembic command
+    opens no transaction around it."""
     monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
     get_app_settings.cache_clear()
     uri = _sqlite_uri(tmp_path / "locked.db")
@@ -443,6 +446,39 @@ def test_task_objects_downgrade_guards_missing_table(tmp_path, monkeypatch):
     _downgrade_to(engine, uri, "c4e7a1b9d2f0")  # must not raise
 
     assert _alembic_version(db_path) == "c4e7a1b9d2f0"
+
+
+def test_conversation_folders_upgrade_and_downgrade(tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db_path = tmp_path / "conversation-folders.db"
+    uri = _sqlite_uri(db_path)
+    engine = create_engine(uri)
+    run_schema_migrations(engine, uri)
+    assert _has_table(db_path, "conversation_folders")
+
+    _downgrade_to(engine, uri, "3e4b5f7586d3")
+
+    assert not _has_table(db_path, "conversation_folders")
+    assert _alembic_version(db_path) == "3e4b5f7586d3"
+
+
+def test_conversation_folders_downgrade_guards_missing_table(tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db_path = tmp_path / "conversation-folders-missing.db"
+    uri = _sqlite_uri(db_path)
+    engine = create_engine(uri)
+    run_schema_migrations(engine, uri)
+
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE conversation_folders"))
+
+    _downgrade_to(engine, uri, "3e4b5f7586d3")
+
+    assert _alembic_version(db_path) == "3e4b5f7586d3"
 
 
 def test_shared_resource_audit_upgrade_and_downgrade(tmp_path, monkeypatch):
@@ -1118,14 +1154,17 @@ def test_project_display_name_upgrades_a_populated_projects_table(tmp_path, monk
     assert "reports" in names and "untitled-project" in names
 
 
-def _insert_custom_connector(connection, *, connector_id, org_id=None):
+def _insert_custom_connector(connection, *, connector_id, org_id=None, created_by=None):
     connection.execute(
         text(
             "insert into custom_connectors "
-            "(id, connector_id, label, description, spec, featured, org_id) "
-            "values (:id, :connector_id, :label, '', '{}', 1, :org_id)"
+            "(id, connector_id, label, description, spec, featured, org_id, created_by) "
+            "values (:id, :connector_id, :label, '', '{}', 1, :org_id, :created_by)"
         ),
-        {"id": uuid.uuid4().hex, "connector_id": connector_id, "label": connector_id, "org_id": org_id},
+        {
+            "id": uuid.uuid4().hex, "connector_id": connector_id, "label": connector_id,
+            "org_id": org_id, "created_by": created_by,
+        },
     )
 
 
@@ -1156,17 +1195,63 @@ def test_custom_connector_id_is_unique_per_scope(tmp_path, monkeypatch):
 
     with engine.begin() as connection:
         _insert_custom_connector(connection, connector_id="httpbin")
-        _insert_custom_connector(connection, connector_id="httpbin", org_id="org-a")
-        _insert_custom_connector(connection, connector_id="httpbin", org_id="org-b")
+        _insert_custom_connector(connection, connector_id="httpbin", org_id="org-a", created_by="user-1")
+        _insert_custom_connector(connection, connector_id="httpbin", org_id="org-b", created_by="user-1")
 
     with pytest.raises(IntegrityError):
         with engine.begin() as connection:
             _insert_custom_connector(connection, connector_id="httpbin")
     with pytest.raises(IntegrityError):
         with engine.begin() as connection:
-            _insert_custom_connector(connection, connector_id="httpbin", org_id="org-a")
+            _insert_custom_connector(connection, connector_id="httpbin", org_id="org-a", created_by="user-1")
 
 
+#: The revision before org custom connectors became one per builder.
+PRIOR_TO_PER_BUILDER = "1d5fe417cc0a"
+
+
+def test_custom_connector_id_is_unique_per_builder_in_an_org(tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    uri = _sqlite_uri(tmp_path / "custom_connectors_builder.db")
+    engine = create_engine(uri)
+    run_schema_migrations(engine, uri)
+
+    with engine.begin() as connection:
+        _insert_custom_connector(connection, connector_id="acme", org_id="org-a", created_by="user-1")
+        _insert_custom_connector(connection, connector_id="acme", org_id="org-a", created_by="user-2")
+
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            _insert_custom_connector(connection, connector_id="acme", org_id="org-a", created_by="user-1")
+
+
+def test_custom_connectors_per_builder_upgrade_and_downgrade(tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db = tmp_path / "custom_connectors_per_builder.db"
+    uri = _sqlite_uri(db)
+    engine = create_engine(uri)
+    _upgrade_to(engine, uri, PRIOR_TO_PER_BUILDER)
+    with engine.begin() as connection:
+        _insert_custom_connector(connection, connector_id="acme", org_id="org-a", created_by="user-1")
+    _upgrade_to(engine, uri, "head")
+    with engine.begin() as connection:
+        _insert_custom_connector(connection, connector_id="acme", org_id="org-a", created_by="user-2")
+
+    # Two members share the id, which the one-per-org index cannot hold.
+    with pytest.raises(Exception, match="cannot downgrade custom connectors per builder"):
+        _downgrade_to(engine, uri, PRIOR_TO_PER_BUILDER)
+    assert _alembic_version(db) == expected_head()
+
+    with engine.begin() as connection:
+        connection.execute(text("delete from custom_connectors where created_by = 'user-2'"))
+    _downgrade_to(engine, uri, PRIOR_TO_PER_BUILDER)
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            _insert_custom_connector(connection, connector_id="acme", org_id="org-a", created_by="user-2")
 def _insert_queued_repair(connection, *, conversation_id: str, org_id=None):
     connection.execute(
         text(
@@ -1651,3 +1736,95 @@ def test_artifact_locations_downgrade_guards_missing_table(tmp_path, monkeypatch
     _downgrade_to(engine, uri, "dce94d4bafc0")  # must not raise
 
     assert _alembic_versions(db_path) == {"dce94d4bafc0", MAINS_OWNER_INDEX, ORG_APPEARANCE_DROP}
+
+
+def test_the_custom_connector_check_column_upgrades_and_downgrades(tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db = tmp_path / "custom_connector_check.db"
+    uri = _sqlite_uri(db)
+    engine = create_engine(uri)
+    _upgrade_to(engine, uri, "d4b8e2f6a9c1")
+    with engine.begin() as connection:
+        _insert_custom_connector(connection, connector_id="acme", org_id="org-a", created_by="user-1")
+    _upgrade_to(engine, uri, "head")
+    with engine.begin() as connection:
+        connection.execute(
+            text("update custom_connectors set connection_check = :check where connector_id = 'acme'"),
+            {"check": '{"path": "/v1/me", "headers": {"X-Key": "{api_key}"}}'},
+        )
+
+    _downgrade_to(engine, uri, "d4b8e2f6a9c1")
+
+    with engine.begin() as connection:
+        columns = {row[1] for row in connection.execute(text("pragma table_info(custom_connectors)"))}
+        kept = connection.execute(text("select count(*) from custom_connectors")).scalar()
+    assert "connection_check" not in columns
+    assert kept == 1
+
+
+def test_the_custom_connector_auth_column_upgrades_and_downgrades(tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db = tmp_path / "custom_connector_auth.db"
+    uri = _sqlite_uri(db)
+    engine = create_engine(uri)
+    _upgrade_to(engine, uri, "e5f1a3c7b9d2")
+    with engine.begin() as connection:
+        _insert_custom_connector(connection, connector_id="acme", org_id="org-a", created_by="user-1")
+        connection.execute(
+            text("update custom_connectors set connection_check = :check where connector_id = 'acme'"),
+            {"check": '{"path": "/v1/me"}'},
+        )
+    _upgrade_to(engine, uri, "head")
+    with engine.begin() as connection:
+        connection.execute(
+            text("update custom_connectors set connection_auth = :auth where connector_id = 'acme'"),
+            {"auth": '{"type": "header", "headers": {"X-Key": "{api_key}"}}'},
+        )
+        stored = connection.execute(text("select connection_auth from custom_connectors")).scalar()
+    assert json.loads(stored) == {"type": "header", "headers": {"X-Key": "{api_key}"}}
+
+    _downgrade_to(engine, uri, "e5f1a3c7b9d2")
+
+    with engine.begin() as connection:
+        columns = {row[1] for row in connection.execute(text("pragma table_info(custom_connectors)"))}
+        check = connection.execute(text("select connection_check from custom_connectors")).scalar()
+    assert "connection_auth" not in columns
+    assert json.loads(check) == {"path": "/v1/me"}
+
+
+DATASOURCE_APPROVALS_REVISION = "a8d3f6c1e924"
+
+
+def test_artifact_datasource_approvals_upgrade_and_downgrade(tmp_path, monkeypatch):
+    """One row per artifact folder among rows with no org, and per org; the
+    downgrade drops the table."""
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db_path = tmp_path / "artifact-datasource-approvals.db"
+    uri = _sqlite_uri(db_path)
+    engine = create_engine(uri)
+    run_schema_migrations(engine, uri)
+    assert _has_table(db_path, "artifact_datasource_approvals")
+    insert = text(
+        "INSERT INTO artifact_datasource_approvals (id, org_id, artifact_key, artifact_dir, datasources) "
+        "VALUES (:id, :org, 'artifact/1', '/p/.anton/artifacts/app', '[]')"
+    )
+    with engine.begin() as connection:
+        connection.execute(insert, {"id": "a" * 32, "org": None})
+        connection.execute(insert, {"id": "b" * 32, "org": _ORG})
+        connection.execute(insert, {"id": "c" * 32, "org": _OTHER_ORG})
+        for row_id, org in (("d" * 32, None), ("e" * 32, _ORG)):
+            with pytest.raises(IntegrityError):
+                with connection.begin_nested():
+                    connection.execute(insert, {"id": row_id, "org": org})
+
+    down = ScriptDirectory.from_config(_alembic_config(uri)).get_revision(DATASOURCE_APPROVALS_REVISION).down_revision
+    _downgrade_to(engine, uri, down)
+    assert not _has_table(db_path, "artifact_datasource_approvals")
+    _upgrade_to(engine, uri, "head")
+    assert _has_table(db_path, "artifact_datasource_approvals")

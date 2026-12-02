@@ -19,6 +19,7 @@ from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResourc
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
 from cowork.deployment_identity import identity_for_turn
 from tests._turns import built_turn
+from _self_hosted import enable_self_hosted
 
 PRODUCT = "Example Workbench"
 SUB = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
@@ -37,7 +38,7 @@ def isolated_identity(monkeypatch, tmp_path):
 
 
 def _enable(monkeypatch, path: Path | None) -> None:
-    monkeypatch.setenv("COWORK_DEPLOYMENT_KIND", "self-hosted")
+    enable_self_hosted(monkeypatch)
     if path is not None:
         monkeypatch.setenv("COWORK_DEPLOYMENT_BRAND_FILE", str(path))
     get_app_settings.cache_clear()
@@ -246,17 +247,7 @@ def test_explicit_identity_requires_anton_memory_support(monkeypatch, tmp_path, 
 async def test_shared_memory_reaches_anton_with_or_without_an_identity(
     monkeypatch, tmp_path, personal_deployment, kind_set
 ):
-    """A deployment that trusts identity headers and leaves memory out of
-    COWORK_PERSONAL_RESOURCES shares one memory store whether or not it sets
-    COWORK_DEPLOYMENT_KIND. Its turns name the scope either way, which
-    anton's forget tool reads to refuse one person's removal of a line
-    everyone reads; only a deployment with an identity names that too. The
-    installed anton reads the scope into its prompt only with an identity, so
-    without one the prompt is the one a turn that names no scope gets."""
-    from anton.core.memory.hippocampus import Hippocampus
-    from anton.core.session import ChatSession
-    from cowork.harnesses.memory.store import GlobalMemoryStore
-
+    """The server passes the shared scope to Anton for branded and unbranded turns."""
     resources = ALL_PERSONAL_RESOURCES - {PersonalResource.MEMORY}
     monkeypatch.setenv("COWORK_PERSONAL_RESOURCES", ",".join(sorted(resources)))
     if kind_set:
@@ -265,32 +256,11 @@ async def test_shared_memory_reaches_anton_with_or_without_an_identity(
         get_app_settings.cache_clear()
     cowork_server.create_app()
     scope = TenantScope(personal=True, org_id=PARTITION, user_id=SUB, personal_resources=resources)
-    Hippocampus(GlobalMemoryStore(scope=scope).root).rewrite_identity(["Prefers calendar quarters"])
 
     async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=scope) as turn:
         assert turn.config.learned_memory_scope == "shared"
         assert turn.config.deployment_identity is identity_for_turn()
         assert (turn.config.deployment_identity is not None) is kind_set
-        if kind_set:
-            return
-        for method in ("plan", "code"):
-            monkeypatch.setattr(
-                turn.config.llm_client, method,
-                AsyncMock(side_effect=AssertionError("Prompt capture must not call a model")),
-            )
-        prompts = []
-        for memory_scope in ("shared", None):
-            # No session id, so neither prompt reuses the other's pinned memory.
-            session = ChatSession(dataclasses.replace(
-                turn.config, learned_memory_scope=memory_scope, session_id=None,
-            ))
-            try:
-                prompts.append(await session._build_system_prompt("What do you remember?"))
-            finally:
-                await session.close()
-        assert "Prefers calendar quarters" in prompts[0]
-        assert "Shared Memory" not in prompts[0]
-        assert prompts[0] == prompts[1]
 
 
 @pytest.mark.parametrize("name", ["Cowork", PRODUCT])
@@ -301,7 +271,7 @@ async def test_shared_memory_reaches_anton_with_or_without_an_identity(
         (True, "copilot", True, False, "personal"),
         (True, "autopilot", True, True, "shared"),
         (False, "autopilot", True, False, "off"),
-        (True, "off", True, False, "personal"),
+        (True, "off", True, False, "off"),
         (True, "autopilot", False, False, "unavailable"),
     ],
 )

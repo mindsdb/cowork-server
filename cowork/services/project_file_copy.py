@@ -221,6 +221,7 @@ class ProjectFilesRefusal(StrEnum):
     #: The copy could not finish and its folder could not be emptied, so the
     #: folder may still hold copies the project no longer backs.
     NOT_EMPTIED = "not_emptied"
+    LOCK_UNAVAILABLE = "lock_unavailable"
 
 
 #: The message of a turn's ``project_files_staged`` log line, by its outcome
@@ -245,6 +246,7 @@ _REFUSAL_MESSAGES: dict[ProjectFilesRefusal, str] = {
     ProjectFilesRefusal.NOT_A_CONVERSATION: "its conversation id names no folder",
     ProjectFilesRefusal.NOT_A_PROJECT: "its project's path names no project folder",
     ProjectFilesRefusal.NOT_EMPTIED: "the copy could not finish and its folder could not be emptied",
+    ProjectFilesRefusal.LOCK_UNAVAILABLE: "the copy could not acquire its filesystem lock",
 }
 
 
@@ -303,6 +305,85 @@ def copy_records_root(scope: TenantScope) -> Path:
 def copy_record_path(scope: TenantScope, conversation_id: str | UUID) -> Path:
     """Where the conversation's CopyRecord is kept."""
     return copy_records_root(scope) / f"{UUID(str(conversation_id))}.json"
+
+
+class CopyLockBusy(TimeoutError):
+    """Another staging or purge kept the copy lock past this operation's deadline."""
+
+
+@contextmanager
+def copy_record_lock(record_path: Path, *, deadline: float) -> Iterator[None]:
+    """Serialize changes to a mirror and its record across workers on the shared filesystem."""
+    import fcntl  # Cloud turns run on POSIX.
+
+    # The last UUID byte selects one of 256 permanent locks per organization.
+    # Unlinking a lock file could leave two workers holding locks on different inodes.
+    with pinned_dir(record_path.parent, create=True, nofollow_base=True) as root:
+        name = f".copy-{record_path.stem[-2:]}.lock"
+        flags = os.O_RDWR | O_NOFOLLOW
+        try:
+            fd = dir_open(root, name, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            fd = dir_open(root, name, flags)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise CopyLockBusy("project file copy busy") from None
+                time.sleep(min(0.05, left))
+        yield
+    finally:
+        os.close(fd)
+
+
+def copy_matches_current_file(
+    record_path: Path, parts: tuple[str, ...], *, project: PinnedDir, target: PinnedDir,
+) -> bool:
+    """Whether the mirror holds the current same-name file. Caller holds the copy lock."""
+    with ExitStack() as opened:
+        parent = project
+        try:
+            for component in parts[:-1]:
+                parent = open_pinned_child(parent, component)
+                opened.callback(parent.close)
+            name = parts[-1]
+            source, mirror = dir_lstat(parent, name), dir_lstat(target, name)
+            if any(not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 for info in (source, mirror)):
+                return False
+            if source.st_size != mirror.st_size or stat.S_IMODE(mirror.st_mode) != _COPY_FILE_MODE:
+                return False
+            entry = _read_copy_record(record_path).files.get("/".join(parts))
+            if entry is not None and entry.staged == FileIdentity.of(mirror):
+                return entry.source == FileIdentity.of(source)
+            # The stage may have run out of readback time or failed to save its record.
+            # Only a same-size replacement without a conclusive record needs a byte comparison.
+            if source.st_size > ProjectFileCopyLimits.from_settings().max_file_bytes:
+                return False
+            source_digest = _digest_at(parent, name, source)
+            return source_digest is not None and source_digest == _digest_at(target, name, mirror)
+        except OSError as error:
+            if error.errno in ABSENT_ERRNOS:
+                return False
+            raise
+
+
+def _digest_at(folder: PinnedDir, name: str, expected: os.stat_result) -> bytes | None:
+    """Digest a bounded regular file while its identity at this name stays the same."""
+    identity = FileIdentity.of(expected)
+    fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    try:
+        if FileIdentity.of(os.fstat(fd)) != identity:
+            return None
+        digest = hashlib.sha256()
+        for chunk in read_bounded(fd, expected.st_size, _COPY_CHUNK_BYTES):
+            digest.update(chunk)
+        return digest.digest() if FileIdentity.of(dir_lstat(folder, name)) == identity else None
+    finally:
+        os.close(fd)
 
 
 def remove_copy_record(path: Path) -> None:
@@ -459,28 +540,36 @@ def stage_project_files(
     if project.parent != projects_root(scope=scope):
         return _nothing_staged(ProjectFilesOutcome.SKIPPED)
     limits = limits or ProjectFileCopyLimits.from_settings()
-    try:
-        staged = _stage_project_files(
-            project, conv_seg, record_path=copy_record_path(scope, conv_seg), limits=limits,
-            deadline=started + limits.seconds,
-        )
-    except _ConversationGone:
-        # Emptying the copy here would make the deleted conversation's folder
-        # again, and the copy's with it, where nothing would ever remove them.
-        logger.warning(
-            "A conversation's folder went away while its project files were copied; kept nothing",
-            extra={"event": "project_files_conversation_gone", **log_context(conversation_id=conv_seg)},
-        )
-        return _nothing_staged(ProjectFilesOutcome.CONVERSATION_GONE, elapsed_ms())
-    except Exception:
-        logger.warning(
-            "Could not copy a conversation's project files; emptying its copy",
-            exc_info=True,
-            extra={"event": "project_files_copy_failed", **log_context(conversation_id=conv_seg)},
-        )
-        if _empty_project_files_copy(project, conv_seg):
-            return _nothing_staged(ProjectFilesOutcome.FAILED, elapsed_ms())
-        return _refused(ProjectFilesRefusal.NOT_EMPTIED, elapsed_ms())
+    record_path = copy_record_path(scope, conv_seg)
+    deadline = started + limits.seconds
+    with ExitStack() as held:
+        try:
+            held.enter_context(copy_record_lock(record_path, deadline=deadline))
+        except OSError:
+            logger.warning(
+                "Could not lock a conversation's project files for staging",
+                exc_info=True,
+                extra={"event": "project_files_lock_unavailable", **log_context(conversation_id=conv_seg)},
+            )
+            return _refused(ProjectFilesRefusal.LOCK_UNAVAILABLE, elapsed_ms())
+        try:
+            staged = _stage_project_files(project, conv_seg, record_path=record_path, limits=limits, deadline=deadline)
+        except _ConversationGone:
+            # Emptying the copy here would recreate the deleted conversation's folder.
+            logger.warning(
+                "A conversation's folder went away while its project files were copied; kept nothing",
+                extra={"event": "project_files_conversation_gone", **log_context(conversation_id=conv_seg)},
+            )
+            return _nothing_staged(ProjectFilesOutcome.CONVERSATION_GONE, elapsed_ms())
+        except Exception:
+            logger.warning(
+                "Could not copy a conversation's project files; emptying its copy",
+                exc_info=True,
+                extra={"event": "project_files_copy_failed", **log_context(conversation_id=conv_seg)},
+            )
+            if _empty_project_files_copy(project, conv_seg):
+                return _nothing_staged(ProjectFilesOutcome.FAILED, elapsed_ms())
+            return _refused(ProjectFilesRefusal.NOT_EMPTIED, elapsed_ms())
     return staged._replace(elapsed_ms=elapsed_ms())
 
 
@@ -542,7 +631,7 @@ def _copy_pass(place: _CopyPlace, copy: _Copy) -> None:
     deadline = copy.deadline
     state = WalkState()
     with _MirrorFolders(place.folders) as mirror_folders, closing(
-        walk_ordinary_files(place.source, state=state)
+        walk_ordinary_files(place.source, state=state, deadline=deadline)
     ) as walk:
         for found in walk:
             if time.monotonic() >= deadline:
@@ -1002,6 +1091,13 @@ def _copy_file(
         if out_of_time:
             folders.remove(target, found.name)
             return NotCopiedReason.OUT_OF_TIME
+        # An open descriptor still reads a file after its name is deleted or replaced.
+        try:
+            current = dir_lstat(found.directory, found.name)
+        except FileNotFoundError:
+            return None
+        if FileIdentity.of(current) != FileIdentity.of(source):
+            return None
         return _Copied(
             StagedCopy(source=FileIdentity.of(source), staged=FileIdentity.of(staged)),
             verified=checked is not None,

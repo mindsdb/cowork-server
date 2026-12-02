@@ -31,6 +31,9 @@ def repository(tmp_path: Path) -> Path:
     git(repo, "init")
     git(repo, "config", "user.email", "cowork@example.invalid")
     git(repo, "config", "user.name", "Cowork Test")
+    # A commit starts a detached `git maintenance`, which since git 2.55 holds
+    # .git/objects/maintenance.lock after the commit returns.
+    git(repo, "config", "maintenance.auto", "false")
     (repo / "README.md").write_text("base\n", encoding="utf-8")
     git(repo, "add", ".")
     git(repo, "commit", "-m", "base")
@@ -48,6 +51,18 @@ def wait_for_status(service: CodingService, session_id: str, status: SessionStat
     session = service.get_session(session_id)
     assert session.status == status
     return session
+
+
+def assert_usage_refreshes_after_cleanup(service: CodingService) -> None:
+    assert service.workspaces.pending_removals.wait(30)
+    page = service.workspace_usage_page()
+    assert page.measuring
+    deadline = time.monotonic() + 30
+    while page.measuring and time.monotonic() < deadline:
+        time.sleep(0.01)
+        page = service.workspace_usage_page()
+    assert not page.measuring
+    assert page.removed_task_bytes == 0
 
 
 def wait_for_run_to_follow(service: CodingService, session_id: str) -> CodingSession:
@@ -169,7 +184,10 @@ class FakeSession:
         if self.engine.events_error:
             raise RuntimeError(self.engine.events_error_message)
         if self.engine.block_until_release:
-            self.engine.release_events.wait(timeout=2)
+            self.engine.release_events.wait(timeout=self.engine.release_timeout)
+        if self.engine.events_error_when_closed and self.engine.is_closed:
+            # As the Codex SDK's stream does once its client closes.
+            raise RuntimeError("transport closed")
         if self.engine.block_until_cancel:
             self.cancelled.wait(timeout=2)
             yield CodingEvent(type=EventType.session, data={"status": "interrupted"})
@@ -242,8 +260,11 @@ class FakeEngine:
         self.block_open = block_open
         self.block_until_cancel = block_until_cancel
         self.block_until_release = False
+        # How long a blocked turn waits for release_events before it goes on.
+        self.release_timeout = 2.0
         self.events_error = False
         self.events_error_message = "adapter stream disconnected"
+        self.events_error_when_closed = False
         self.turn_failure_message = ""
         self.block_compact = False
         self.compact_started = threading.Event()
@@ -335,3 +356,28 @@ def close_services() -> None:
     """Stop every service a test built through ``service_with``; the conftest fixture calls this per test."""
     while _open_services:
         _open_services.pop().close_all()
+
+
+def copy_folders_without_git(workspaces) -> None:
+    """Copy folders a worktree cannot use, as tasks created before folder copies stopped did.
+
+    Folder copies are no longer made, but tasks that have one keep working, so
+    their tests still need one.
+    """
+    from cowork.coding.workspace import WorkspaceError
+
+    prepare = workspaces.prepare
+
+    def prepare_or_copy(session_id, raw_path, *args, **kwargs):
+        try:
+            return prepare(session_id, raw_path, *args, **kwargs)
+        except WorkspaceError as exc:
+            if "Initialize Git" not in str(exc) and "first commit" not in str(exc):
+                raise
+            inspection = workspaces.inspect(raw_path)
+            return workspaces._prepare_local_copy(
+                session_id, Path(inspection.repository_root or inspection.path)
+            )
+
+    workspaces.check_source = lambda raw_path: None
+    workspaces.prepare = prepare_or_copy

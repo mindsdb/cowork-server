@@ -139,7 +139,7 @@ def turns(monkeypatch):
     release = asyncio.Event()
 
     class HeldHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -415,7 +415,7 @@ def test_org_runs_full_counts_only_runs_going(schedules):
         schedule = ScheduleService(scoped).get_schedule(schedule_id)
         for _ in range(5):
             finished = _running(schedules(org_id="org-a"))
-            ScheduleRunService(scoped).finish_run(finished.id, status=RunStatus.success)
+            ScheduleRunService(scoped).finish_run(finished.id)
         assert not scheduler.org_runs_full(scoped, schedule)
         for _ in range(scheduler._org_run_limit()):
             _running(schedules(org_id="org-a"))
@@ -625,6 +625,23 @@ async def test_deleting_task_stops_its_turn_and_logs_deletion(schedules, turns, 
         ConversationService(ScopedSession(session, SYSTEM_SCOPE)).delete_conversation(UUID(stopped[0]))
 
 
+def test_lease_renewal_tells_a_deleted_run_from_a_finished_one(schedules):
+    """_renew_lease logs a deletion only for None, so a run deleted with its
+    task must not come back as False, the answer for a finished run."""
+    running, finished = schedules(), schedules()
+    running_id, finished_id = _running(running).id, _running(finished).id
+    with get_open_session() as session:
+        scoped = ScopedSession(session, SYSTEM_SCOPE)
+        ScheduleRunService(scoped).finish_run(finished_id)
+        before = _runs(running)[0].lease_expires_at
+        assert scheduler._renew_run_lease(scoped, run_id=running_id) is True
+        assert _runs(running)[0].lease_expires_at != before
+        assert scheduler._renew_run_lease(scoped, run_id=finished_id) is False
+        assert _runs(finished)[0].lease_expires_at is None
+        ScheduleService(scoped).delete_schedule(running)
+        assert scheduler._renew_run_lease(scoped, run_id=running_id) is None
+
+
 def test_poll_reserves_only_available_org_capacity_before_process_admission(schedules, monkeypatch):
     monkeypatch.setattr(scheduler, "_org_run_limit", lambda: 2)
     _running(schedules(org_id="a"))
@@ -666,7 +683,7 @@ def test_late_writes_leave_reaped_result_and_streak_untouched(schedules, write):
     with get_open_session() as session:
         scoped = ScopedSession(session, SYSTEM_SCOPE)
         if write == "finish":
-            scheduler._finish_run(scoped, run_id=before.id, conversation_id=None, error=None, status=RunStatus.success)
+            scheduler._finish_run(scoped, run_id=before.id, conversation_id=None, error=None)
         else:
             with pytest.raises(scheduler._LeaseLost):
                 if write == "outcome":

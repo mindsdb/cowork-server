@@ -1,6 +1,8 @@
 import asyncio
 import json
+import logging
 from collections import OrderedDict
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +14,7 @@ from cowork.turnqueue.redis_client import cancel_flag_key
 from cowork.handlers import turn_errors as te
 from cowork.services import providers as pv
 from cowork.turnqueue import producer as prod
+from cowork.turnqueue.auth_keys import DATASOURCE_CONNECTIONS_ROUTE, DATASOURCE_GRANTS_ROUTE, MintedTurnKey
 
 from _fakes import QueuedPipeline
 
@@ -26,7 +29,23 @@ def _stub_llm_mint(monkeypatch):
     async def _fake_mint(**kw):
         return "mdb_turnkey"
 
+    async def _fake_mint_details(**kw):
+        return MintedTurnKey(key="mdb_turnkey", prefix="turnkey", ttl_seconds=kw["ttl_seconds"])
+
     monkeypatch.setattr(prod, "mint_turn_key", _fake_mint)
+    # Every turn key mints here (mint_turn_llm); the connector key through mint_turn_key.
+    monkeypatch.setattr(prod, "mint_turn_key_details", _fake_mint_details)
+
+
+def turn_key_details_from(mint):
+    """The turn-key mint as mint_turn_llm calls it, answered by a fake of
+    mint_turn_key: the turn key now comes from mint_turn_key_details, the
+    connector key still from mint_turn_key."""
+
+    async def details(**kw):
+        return MintedTurnKey(key=await mint(**kw), prefix="turnkey", ttl_seconds=kw["ttl_seconds"])
+
+    return details
 
 
 class FakeRedis:
@@ -286,6 +305,67 @@ async def test_turn_failed_keeps_the_workers_reset_at_for_a_timed_stop(
     assert data["reset_at"] == _RESET_AT
 
 
+_BUDGET_STOP = "BudgetExceededError: Server returned 402: budget used up."
+
+
+@pytest.mark.asyncio
+async def test_turn_failed_keeps_the_workers_budget_scope_and_names_it(monkeypatch):
+    data = await _failed_turn(monkeypatch, {"error": _BUDGET_STOP, "budget_scope": "workspace"})
+    assert data["code"] == te.BUDGET_EXCEEDED_CODE
+    assert data["budget_scope"] == "workspace"
+    assert data["message"].startswith("This workspace's spending budget is used up.")
+
+
+@pytest.mark.asyncio
+async def test_turn_failed_keeps_the_workers_budget_period_and_names_it(monkeypatch):
+    data = await _failed_turn(monkeypatch, {"error": _BUDGET_STOP, "budget_scope": "team", "budget_period": "month"})
+    assert data["budget_period"] == "month"
+    assert data["message"].startswith("Your team's monthly spending budget is used up.")
+
+
+@pytest.mark.asyncio
+async def test_turn_failed_keeps_the_workers_budget_model_and_names_it(monkeypatch):
+    import cowork.services.providers as providers
+
+    monkeypatch.setattr(providers, "cached_minds_model_label", lambda m: "Claude Haiku")
+    data = await _failed_turn(
+        monkeypatch,
+        {"error": _BUDGET_STOP, "budget_scope": "team", "budget_period": "day", "budget_model": "haiku-4-5"},
+    )
+    assert data["budget_model"] == "haiku-4-5"
+    assert data["message"].startswith("Your team's daily spending budget for Claude Haiku is used up.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "model"), [(_BUDGET_STOP, "bad model"), (_WALLET_STOP, "haiku-4-5")])
+async def test_turn_failed_drops_a_budget_model_it_cannot_use(monkeypatch, error, model):
+    data = await _failed_turn(monkeypatch, {"error": error, "budget_model": model})
+    assert "budget_model" not in data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "period"),
+    [(_BUDGET_STOP, "week"), (_WALLET_STOP, "day"), (_BUDGET_STOP, None)],
+)
+async def test_turn_failed_drops_a_budget_period_it_cannot_use(monkeypatch, error, period):
+    reply = {"error": error} if period is None else {"error": error, "budget_period": period}
+    data = await _failed_turn(monkeypatch, reply)
+    assert "budget_period" not in data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "scope"),
+    [(_BUDGET_STOP, "Not A Scope!"), (_WALLET_STOP, "workspace"), (_BUDGET_STOP, None)],
+)
+async def test_turn_failed_drops_a_budget_scope_it_cannot_use(monkeypatch, error, scope):
+    # A malformed scope, a scope on another code, and an older worker that sends none.
+    reply = {"error": error} if scope is None else {"error": error, "budget_scope": scope}
+    data = await _failed_turn(monkeypatch, reply)
+    assert "budget_scope" not in data
+
+
 @pytest.mark.asyncio
 async def test_turn_failed_sends_reset_at_in_the_extended_iso_form(monkeypatch):
     # Python parses compact and `Z` forms that a browser's Date may not, so the
@@ -326,6 +406,47 @@ async def test_turn_failed_never_carries_reset_at_outside_the_reset_codes(monkey
     data = await _failed_turn(monkeypatch, {"error": _WALLET_STOP, "reset_at": _RESET_AT})
     assert data["code"] == te.TOKEN_LIMIT_CODE
     assert "reset_at" not in data
+
+
+# ENG-4186's plan stops, under the type names the worker will send them as.
+_WINDOW_STOP = "WindowAllowanceExhaustedError: You have used your plan's 5-hour allowance for 'x'."
+_TIER_STOP = "ModelNotInTierError: Your plan's included allowance does not cover the model 'x'."
+
+
+@pytest.mark.asyncio
+async def test_turn_failed_keeps_a_spent_windows_reset_at_and_window(monkeypatch):
+    data = await _failed_turn(monkeypatch, {"error": _WINDOW_STOP, "reset_at": _RESET_AT, "window": "5h"})
+    assert data["code"] == te.WINDOW_ALLOWANCE_EXHAUSTED_CODE
+    assert data["message"] == te.WINDOW_ALLOWANCE_EXHAUSTED_USER_MESSAGE
+    assert data["reset_at"] == _RESET_AT
+    assert data["window"] == "5h"
+
+
+@pytest.mark.asyncio
+async def test_turn_failed_keeps_a_model_outside_the_tiers_required_tier(monkeypatch):
+    data = await _failed_turn(monkeypatch, {"error": _TIER_STOP, "required_tier": "pro", "reset_at": _RESET_AT})
+    assert data["code"] == te.MODEL_NOT_IN_TIER_CODE
+    assert data["required_tier"] == "pro"
+    # No wait lifts it, so no reset instant rides it.
+    assert "reset_at" not in data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "field", "value"),
+    [
+        (_WINDOW_STOP, "window", "1d"),
+        (_WINDOW_STOP, "window", 5),
+        (_ALLOWANCE_STOP, "window", "5h"),
+        (_TIER_STOP, "required_tier", "enterprise"),
+        (_TIER_STOP, "required_tier", "free"),
+        (_WALLET_STOP, "required_tier", "pro"),
+    ],
+)
+async def test_turn_failed_drops_a_plan_field_it_cannot_use(monkeypatch, error, field, value):
+    # A malformed value, and a value on another code.
+    data = await _failed_turn(monkeypatch, {"error": error, field: value})
+    assert field not in data
 
 
 @pytest.mark.asyncio
@@ -434,6 +555,50 @@ async def test_oversized_request_sheds_whole_project_memory_first(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_memory_off_reaches_the_job_params_with_no_memory_block(monkeypatch):
+    """A turn whose settings say memory reads are off carries no memory
+    block (nothing to send either way) and an explicit memory_off flag, so
+    the controller mounts no global memory tier for it."""
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+
+    await _drain(
+        prod.stream_remote_replies(
+            memory_writable=False,
+            conversation_id="conv-1", org_id="org-1", user_id="user-1", input_text="hi", model="m",
+            memory_off=True,
+        )
+    )
+
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert "memory" not in params
+    assert params["memory_off"] is True
+
+
+@pytest.mark.asyncio
+async def test_memory_on_reaches_the_job_params_with_no_memory_off_flag(monkeypatch):
+    """The same job with memory_off left at its default sends the project
+    memory block and no memory_off key at all, not a false one: an older
+    controller reading only for the key's presence must see nothing."""
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+
+    await _drain(
+        prod.stream_remote_replies(
+            memory_writable=True,
+            conversation_id="conv-1", org_id="org-1", user_id="user-1", input_text="hi", model="m",
+            memory={"project": {"rules": "r"}},
+        )
+    )
+
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params["memory"] == {"project": {"rules": "r"}}
+    assert "memory_off" not in params
+
+
+@pytest.mark.asyncio
 async def test_stream_remote_replies_forwards_started_at_only_when_known(monkeypatch):
     # The pod renders this as the fixed "conversation started" date. Absent
     # entirely when unknown so an older controller sees no new key.
@@ -448,6 +613,7 @@ async def test_stream_remote_replies_forwards_started_at_only_when_known(monkeyp
         return "mdb_turnkey"
 
     monkeypatch.setattr(prod, "mint_turn_key", fake_mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", turn_key_details_from(fake_mint))
 
     async def fake_list_active_connections(**kw):
         return []
@@ -725,6 +891,7 @@ async def test_stream_remote_replies_attaches_oauth_block_with_the_llm_turn_key(
         return "mdb_turnkey"
 
     monkeypatch.setattr(prod, "mint_turn_key", fake_mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", turn_key_details_from(fake_mint))
 
     async def fake_list_active_connections(**kw):
         assert kw["org_id"] == "o1" and kw["user_id"] == "u1"
@@ -748,6 +915,244 @@ async def test_stream_remote_replies_attaches_oauth_block_with_the_llm_turn_key(
     }
 
 
+def _purpose_keyed_mint(calls, *, connector="mdb_connector"):
+    async def fake_mint(**kw):
+        calls.append(kw)
+        if kw.get("purpose") == "connector_token":
+            if isinstance(connector, Exception):
+                raise connector
+            return connector
+        return "mdb_turnkey"
+
+    return fake_mint
+
+
+@pytest.mark.asyncio
+async def test_a_turn_with_datasources_off_builds_its_params(monkeypatch):
+    monkeypatch.setenv("COWORK_TURN_DATASOURCE_ENABLED", "false")
+    calls = []
+    params = await _turn_params(monkeypatch, [{"engine": "gmail", "name": "me"}], _purpose_keyed_mint(calls))
+    assert params["llm"]["api_key"] == "mdb_turnkey"
+    assert params["oauth"]["turn_key"] == "mdb_turnkey"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("time_limit", ["0", "3600"])
+async def test_the_connector_key_lives_as_long_as_the_turn_key(monkeypatch, time_limit):
+    # With a time limit the turn key lives one window (limit + margin) and is
+    # extended on each Keep going; a connector key on the old 20-minute TTL
+    # would die before the first extension.
+    monkeypatch.setenv("COWORK_TURN_DATASOURCE_ENABLED", "false")
+    monkeypatch.setenv("COWORK_TURN_TIME_LIMIT_SECONDS", time_limit)
+    calls = []
+    await _turn_params(monkeypatch, [{"engine": "notion", "name": "acme"}], _purpose_keyed_mint(calls))
+    by_purpose = {c.get("purpose", "execution"): c["ttl_seconds"] for c in calls}
+    assert by_purpose["connector_token"] == by_purpose["execution"]
+    assert by_purpose["execution"] == prod.TurnQueueSettings().turn_key_lifetime_seconds
+
+
+async def _turn_params(monkeypatch, connections, mint, *, details=None):
+    """The job of one turn; ``mint`` answers both mints unless ``details`` answers the turn key's."""
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    monkeypatch.setattr(prod, "mint_turn_key", mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", details or turn_key_details_from(mint))
+
+    async def fake_list_active_connections(**kw):
+        return connections
+
+    monkeypatch.setattr(prod, "list_active_connections", fake_list_active_connections)
+    await _drain(prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="mindshub_air",
+    ))
+    return json.loads(fake.added[0][1]["payload"])["params"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["notion", "hubspot"])
+async def test_an_mcp_connection_gets_anton_a_connector_key_and_the_scratchpad_keeps_the_turn_key(
+    monkeypatch, engine,
+):
+    # The auth service hands MCP tokens only to the connector key; the
+    # scratchpad's env comes from the llm block, so cell code can't fetch them.
+    calls = []
+    params = await _turn_params(
+        monkeypatch,
+        [{"engine": engine, "name": "acme"}, {"engine": "gmail", "name": "me"}],
+        _purpose_keyed_mint(calls),
+    )
+    assert params["oauth"]["turn_key"] == "mdb_connector"
+    assert params["llm"]["api_key"] == "mdb_turnkey"
+    assert "mdb_connector" not in json.dumps({k: v for k, v in params.items() if k != "oauth"})
+    connector_calls = [c for c in calls if c.get("purpose") == "connector_token"]
+    assert len(connector_calls) == 1 and connector_calls[0]["correlation_id"] == "r"
+
+
+@pytest.mark.asyncio
+async def test_with_datasource_grants_on_an_mcp_connection_still_gets_a_connector_key(monkeypatch):
+    monkeypatch.setenv("COWORK_TURN_DATASOURCE_ENABLED", "true")
+    details = AsyncMock(return_value=SimpleNamespace(key="mdb_prefix.secret", prefix="mdb_prefix", ttl_seconds=1200))
+    monkeypatch.setattr(prod, "list_verified_datasource_connections", AsyncMock(return_value=[]))
+    calls = []
+    params = await _turn_params(
+        monkeypatch, [{"engine": "notion", "name": "acme"}], _purpose_keyed_mint(calls), details=details,
+    )
+    assert params["oauth"]["turn_key"] == "mdb_connector"
+    assert params["llm"]["api_key"] == "mdb_prefix.secret"
+
+
+@pytest.mark.asyncio
+async def test_a_turn_without_mcp_connections_mints_no_connector_key(monkeypatch):
+    calls = []
+    params = await _turn_params(monkeypatch, [{"engine": "gmail", "name": "me"}], _purpose_keyed_mint(calls))
+    assert params["oauth"]["turn_key"] == "mdb_turnkey"
+    assert not [c for c in calls if c.get("purpose") == "connector_token"]
+
+
+def _connector_mint_answered_by(monkeypatch, handler):
+    """Turn keys come back at once; the connector-key mint goes through the
+    real auth_keys.mint_turn_key against ``handler``, so its failure carries
+    the same exception chain a real auth answer does."""
+    from cowork.turnqueue import auth_keys
+
+    real_client = httpx.AsyncClient
+
+    class _AuthClient(real_client):
+        def __init__(self, **kw):
+            super().__init__(transport=httpx.MockTransport(handler), **kw)
+
+    monkeypatch.setattr(auth_keys.httpx, "AsyncClient", _AuthClient)
+    settings = SimpleNamespace(auth_internal_base_url="http://auth", auth_internal_secret="s")
+
+    async def mint(**kw):
+        if kw.get("purpose") != "connector_token":
+            return "mdb_turnkey"
+        return await auth_keys.mint_turn_key(**{**kw, "settings": settings})
+
+    return mint
+
+
+_MIXED_CONNECTIONS = [
+    {"engine": "notion", "name": "acme", "picked_files": []},
+    {"engine": "hubspot", "name": "crm"},
+    {"engine": "google_drive", "name": "work"},
+]
+
+
+@pytest.mark.asyncio
+async def test_an_auth_without_the_connector_purpose_falls_back_to_the_turn_key(monkeypatch):
+    # Such an auth still hands MCP tokens to the turn key, so the turn keeps them.
+    mint = _connector_mint_answered_by(
+        monkeypatch, lambda request: httpx.Response(400, json={"purpose": ['"connector_token" is not a valid choice.']}),
+    )
+    params = await _turn_params(monkeypatch, _MIXED_CONNECTIONS, mint)
+    assert params["oauth"]["turn_key"] == "mdb_turnkey"
+    assert params["llm"]["api_key"] == "mdb_turnkey"
+    assert {c["engine"] for c in params["oauth"]["connections"]} == {"notion", "hubspot", "google_drive"}
+
+
+def _timeout(request):
+    raise httpx.ReadTimeout("timed out", request=request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handler", [
+    lambda request: httpx.Response(403, json={"detail": "forbidden"}),
+    lambda request: httpx.Response(400, json={"user_id": ["unknown"]}),
+    lambda request: httpx.Response(503, text="unavailable"),
+    _timeout,
+], ids=["403", "400-other-field", "503", "timeout"])
+async def test_any_other_connector_key_failure_leaves_mcp_connections_out(monkeypatch, handler):
+    mint = _connector_mint_answered_by(monkeypatch, handler)
+    # The module logger rather than caplog: another test in the suite
+    # reconfigures logging, and caplog then records nothing.
+    warnings: list[str] = []
+    monkeypatch.setattr(prod.logger, "warning", lambda msg, *args, **kw: warnings.append(msg % args))
+    params = await _turn_params(monkeypatch, _MIXED_CONNECTIONS, mint)
+
+    assert params["oauth"]["connections"] == [{"engine": "google_drive", "name": "work"}]
+    assert params["oauth"]["turn_key"] == "mdb_turnkey"
+    assert "notion" not in params.get("connectors", {}) and "hubspot" not in params.get("connectors", {})
+    assert any("correlation_id=r" in w for w in warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_with_only_mcp_connections_and_no_connector_key_has_no_oauth_block(monkeypatch):
+    mint = _connector_mint_answered_by(monkeypatch, lambda request: httpx.Response(503))
+    params = await _turn_params(monkeypatch, [{"engine": "notion", "name": "acme"}], mint)
+    assert "oauth" not in params
+    assert "notion" not in params.get("connectors", {})
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_key_mint_revokes_the_connector_key(monkeypatch):
+    fake = FakeRedis(replies=[])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    minted, revoked = [], []
+
+    async def mint(**kw):
+        if kw.get("purpose") == "connector_token":
+            await asyncio.sleep(0.01)  # finishes after the turn-key mint has failed
+            minted.append(kw["correlation_id"])
+            return "mdb_connector"
+        raise prod.product_permissions.ProductPermissionUnavailable()
+
+    async def revoke(*, instance_id, settings):
+        revoked.append((instance_id, list(minted)))
+
+    monkeypatch.setattr(prod, "mint_turn_key", mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", turn_key_details_from(mint))
+    monkeypatch.setattr(prod, "revoke_turn_key", revoke)
+    monkeypatch.setenv("COWORK_TURN_AUTH_INTERNAL_BASE_URL", "http://auth")
+    monkeypatch.setenv("COWORK_TURN_AUTH_INTERNAL_SECRET", "s")
+
+    async def fake_list_active_connections(**kw):
+        return [{"engine": "notion", "name": "acme"}]
+
+    monkeypatch.setattr(prod, "list_active_connections", fake_list_active_connections)
+    events = [kind async for kind, _ in prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="mindshub_air",
+    )]
+
+    assert events == ["turn_failed"]
+    assert revoked == [("r", ["r"])]
+    assert fake.added == []
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_engines_come_from_the_specs(monkeypatch):
+    from cowork.services.connectors.specs._registry import registry
+
+    monkeypatch.setattr(registry, "mcp_engines", lambda: frozenset({"gmail"}))
+    calls = []
+    params = await _turn_params(monkeypatch, [{"engine": "gmail", "name": "me"}], _purpose_keyed_mint(calls))
+    assert params["oauth"]["turn_key"] == "mdb_connector"
+
+
+@pytest.mark.asyncio
+async def test_the_connector_key_mint_overlaps_the_turn_key_mint(monkeypatch):
+    started = asyncio.Event()
+    order = []
+
+    async def mint(**kw):
+        if kw.get("purpose") == "connector_token":
+            order.append("connector")
+            started.set()
+            return "mdb_connector"
+        # The turn-key mint finishes only once the connector mint has started.
+        await asyncio.wait_for(started.wait(), timeout=2)
+        order.append("turn")
+        return "mdb_turnkey"
+
+    params = await _turn_params(monkeypatch, [{"engine": "notion", "name": "acme"}], mint)
+    assert order == ["connector", "turn"]
+    assert params["oauth"]["turn_key"] == "mdb_connector"
+
+
 @pytest.mark.asyncio
 async def test_stream_remote_replies_omits_oauth_block_when_no_connections(monkeypatch):
     fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
@@ -761,6 +1166,7 @@ async def test_stream_remote_replies_omits_oauth_block_when_no_connections(monke
         return []
 
     monkeypatch.setattr(prod, "mint_turn_key", fake_mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", turn_key_details_from(fake_mint))
     monkeypatch.setattr(prod, "list_active_connections", fake_list_active_connections)
 
     await _drain(prod.stream_remote_replies(
@@ -799,6 +1205,74 @@ async def test_stream_remote_replies_attaches_connector_usage_notes(monkeypatch)
     assert params["connectors"] == {"google_drive": {"usage_notes": "NOTE-google_drive"}}
 
 
+_NOTION_PAGES = [
+    {"id": "p1", "name": "Roadmap", "url": "https://www.notion.so/p1", "projects": ["alpha"]},
+    {"id": "p2", "name": "Budget", "url": "https://www.notion.so/p2", "projects": ["beta"]},
+]
+
+
+async def _notion_turn_params(monkeypatch, workspace):
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+
+    async def fake_list_active_connections(**kw):
+        return [{"engine": "notion", "name": "ws-a", "picked_files": _NOTION_PAGES}]
+
+    monkeypatch.setattr(prod, "list_active_connections", fake_list_active_connections)
+    await _drain(prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="mindshub_air",
+        workspace=workspace,
+    ))
+    return json.loads(fake.added[0][1]["payload"])["params"]
+
+
+@pytest.mark.asyncio
+async def test_a_web_turn_names_the_notion_pages_added_to_its_project(monkeypatch):
+    workspace = prod.RemoteWorkspace(project_id="1", workspace_rel_path="projects/alpha", project_name="alpha")
+    params = await _notion_turn_params(monkeypatch, workspace)
+
+    notes = params["connectors"]["notion"]["usage_notes"]
+    assert "notion__notion-fetch" in notes  # the spec's own notes stay first
+    assert "- Roadmap (url: https://www.notion.so/p1, connection: ws-a)" in notes
+    assert "Budget" not in notes
+    # The pod's vault gets engine and name only.
+    assert params["oauth"]["connections"] == [{"engine": "notion", "name": "ws-a"}]
+
+
+@pytest.mark.asyncio
+async def test_a_web_turn_in_another_project_names_none_of_them(monkeypatch):
+    workspace = prod.RemoteWorkspace(project_id="3", workspace_rel_path="projects/gamma", project_name="gamma")
+    params = await _notion_turn_params(monkeypatch, workspace)
+
+    notes = params["connectors"]["notion"]["usage_notes"]
+    assert "Roadmap" not in notes and "Budget" not in notes
+
+
+@pytest.mark.asyncio
+async def test_a_web_turn_names_no_untagged_notion_page(monkeypatch):
+    workspace = prod.RemoteWorkspace(project_id="1", workspace_rel_path="projects/alpha", project_name="alpha")
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+
+    async def fake_list_active_connections(**kw):
+        return [{"engine": "notion", "name": "ws-a", "picked_files": [
+            {"id": "p9", "name": "Untagged", "url": "https://www.notion.so/p9", "projects": []},
+            {"id": "p8", "name": "NoProjectsKey", "url": "https://www.notion.so/p8"},
+        ]}]
+
+    monkeypatch.setattr(prod, "list_active_connections", fake_list_active_connections)
+    await _drain(prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="mindshub_air",
+        workspace=workspace,
+    ))
+    notes = json.loads(fake.added[0][1]["payload"])["params"]["connectors"]["notion"]["usage_notes"]
+    assert "Untagged" not in notes and "NoProjectsKey" not in notes
+
+
 def test_connectors_block_is_none_when_nothing_has_notes(monkeypatch):
     from cowork.services.connectors.specs._registry import registry
 
@@ -818,7 +1292,7 @@ async def test_datasource_grants_are_registered_before_refs_are_enqueued(monkeyp
 
     async def fake_mint_details(**_kw):
         events.append("mint")
-        return SimpleNamespace(key="mdb_prefix.secret", prefix="mdb_prefix")
+        return SimpleNamespace(key="mdb_prefix.secret", prefix="mdb_prefix", ttl_seconds=1200)
 
     async def fake_list(**kw):
         events.append("list")
@@ -884,7 +1358,7 @@ async def test_datasource_grant_mismatch_fails_before_enqueue(monkeypatch):
     monkeypatch.setattr(
         prod,
         "mint_turn_key_details",
-        AsyncMock(return_value=SimpleNamespace(key="mdb_prefix.secret", prefix="mdb_prefix")),
+        AsyncMock(return_value=SimpleNamespace(key="mdb_prefix.secret", prefix="mdb_prefix", ttl_seconds=1200)),
     )
     monkeypatch.setattr(
         prod,
@@ -931,7 +1405,7 @@ async def test_datasource_grant_binding_mismatch_fails_before_enqueue(monkeypatc
     monkeypatch.setattr(
         prod,
         "mint_turn_key_details",
-        AsyncMock(return_value=SimpleNamespace(key="mdb_prefix.secret", prefix="mdb_prefix")),
+        AsyncMock(return_value=SimpleNamespace(key="mdb_prefix.secret", prefix="mdb_prefix", ttl_seconds=1200)),
     )
     monkeypatch.setattr(
         prod,
@@ -983,7 +1457,7 @@ async def test_an_auth_outage_during_turn_setup_ends_the_turn_as_permission_unav
     monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
     monkeypatch.setenv("COWORK_TURN_DATASOURCE_ENABLED", "true")
     calls = {
-        "mint_turn_key_details": AsyncMock(return_value=SimpleNamespace(key="mdb_prefix.secret", prefix="mdb_prefix")),
+        "mint_turn_key_details": AsyncMock(return_value=SimpleNamespace(key="mdb_prefix.secret", prefix="mdb_prefix", ttl_seconds=1200)),
         "list_verified_datasource_connections": AsyncMock(return_value=[{
             "id": 7, "connector_id": "postgres", "name": "events", "status": "verified", "credential_version": 3,
         }]),
@@ -1026,6 +1500,7 @@ async def test_llm_mint_and_oauth_connections_fetch_run_concurrently(monkeypatch
         return []
 
     monkeypatch.setattr(prod, "mint_turn_key", slow_mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", turn_key_details_from(slow_mint))
     monkeypatch.setattr(prod, "list_active_connections", tracking_list_active_connections)
 
     try:
@@ -1053,6 +1528,7 @@ async def test_stream_remote_replies_mints_and_attaches_llm_block(monkeypatch):
         return "mdb_turnkey"
 
     monkeypatch.setattr(prod, "mint_turn_key", _fake_mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", turn_key_details_from(_fake_mint))
 
     await _drain(prod.stream_remote_replies(
         conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi",
@@ -1066,6 +1542,10 @@ async def test_stream_remote_replies_mints_and_attaches_llm_block(monkeypatch):
     assert llm["api_key"] == "mdb_turnkey"
     assert llm["base_url"]
     assert llm["coding_model"]  # rides along so the pod's coding calls stay payable
+    # No image model rides along: nothing is picked and no cached catalog lists
+    # an image model yet (test_the_users_image_model_reaches_the_pod_... covers
+    # the block carrying one).
+    assert "image_model" not in llm
     # Only the internal shared secret authenticates the mint call; no
     # per-tenant credential is looked up or passed.
     assert "credential" not in captured
@@ -1097,6 +1577,7 @@ async def test_stream_remote_replies_forwards_the_active_hub_workspace(monkeypat
         return "mdb_turnkey"
 
     monkeypatch.setattr(prod, "mint_turn_key", _fake_mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", turn_key_details_from(_fake_mint))
 
     await _drain(prod.stream_remote_replies(
         conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi",
@@ -1127,7 +1608,7 @@ async def test_the_active_hub_workspace_binds_the_key_with_datasources_on_too(mo
 
     async def _fake_mint(**kw):
         captured.update(kw)
-        return SimpleNamespace(key="mdb_prefix.secret", prefix="mdb_prefix")
+        return SimpleNamespace(key="mdb_prefix.secret", prefix="mdb_prefix", ttl_seconds=1200)
 
     monkeypatch.setattr(prod, "mint_turn_key_details", _fake_mint)
     monkeypatch.setattr(prod, "list_verified_datasource_connections", AsyncMock(return_value=[]))
@@ -1161,6 +1642,7 @@ async def test_stream_remote_replies_omits_workspace_id_when_none_picked(monkeyp
         return "mdb_turnkey"
 
     monkeypatch.setattr(prod, "mint_turn_key", _fake_mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", turn_key_details_from(_fake_mint))
 
     await _drain(prod.stream_remote_replies(
         conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi",
@@ -1573,10 +2055,7 @@ async def test_turn_memory_forget_reaches_the_caller(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_connector_draft_is_dropped_and_the_turn_goes_on(monkeypatch):
-    """The controller relays a pod's connector line as turn_connector, which
-    this build does nothing with. The reply parses and is dropped, so the
-    turn still completes rather than failing on a kind it can't read."""
+async def test_a_connector_draft_is_forwarded_and_the_turn_goes_on(monkeypatch):
     fake = FakeRedis(replies=[
         ("scratchpad:reply:conv-1", _reply("turn_connector", {"entries": [{"name": "crm"}]})),
         ("scratchpad:reply:conv-1", _reply("turn_completed", {})),
@@ -1585,7 +2064,7 @@ async def test_a_connector_draft_is_dropped_and_the_turn_goes_on(monkeypatch):
     monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
     items = await _drain(prod.stream_remote_replies(
         conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m", memory_writable=True))
-    assert items == [("turn_completed", {})]
+    assert items == [("turn_connector", {"entries": [{"name": "crm"}]}), ("turn_completed", {})]
 
 
 pytestmark = pytest.mark.usefixtures("granted_product_permissions")
@@ -1619,6 +2098,7 @@ async def test_workspace_authority_is_sent_and_acknowledged_before_turn_events(m
 @pytest.mark.parametrize("reply", [
     ("error", {"error": "unsupported op 'anton_turn_v2'"}),
     ("turn_delta", {"text": "must not be shown"}),
+    ("turn_connector", {"entries": [{"connector_id": "acme", "label": "Acme", "fields": []}]}),
     ("turn_completed", {}),
     ("turn_failed", {"code": "permission_unavailable", "error": "private authority detail"}),
 ])
@@ -1685,7 +2165,8 @@ async def test_artifact_authority_outage_stops_before_queue_side_effects(monkeyp
     with pytest.raises(prod.product_permissions.ProductPermissionUnavailable):
         await _drain(prod.stream_remote_replies(
             conversation_id="conv-1", org_id="org", user_id="user", input_text="run",
-            model="m", memory_writable=True, llm={"api_key": "already-minted-key"},
+            memory_writable=True,
+            model="m", llm=prod.TurnLlm(block={"api_key": "already-minted-key"}, turn_key_id=None, ttl_seconds=1200),
         ))
     assert permissions == ["product.execute", "artifact.manage"]
     redis.assert_not_called()
@@ -1707,6 +2188,75 @@ def _echo(refs, **overrides):
 
 
 @pytest.mark.asyncio
+async def test_a_datasource_listing_auth_cannot_answer_logs_no_permission_unavailable(monkeypatch, caplog, owned_logger):
+    """The turn runs without its databases, and no permission_unavailable is
+    logged for an answer nobody got: the producer's own line says what was left out."""
+    from cowork.services.product_permissions import permission_unavailable
+
+    owned_logger("cowork.services.product_permissions", level=logging.WARNING)
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    monkeypatch.setenv("COWORK_TURN_DATASOURCE_ENABLED", "true")
+    monkeypatch.setattr(prod, "mint_turn_key_details", AsyncMock(
+        return_value=MintedTurnKey(key="mdb_prefix.secret", prefix="mdb_prefix", ttl_seconds=1200)))
+    monkeypatch.setattr(prod, "list_verified_datasource_connections", AsyncMock(
+        side_effect=permission_unavailable(route=DATASOURCE_CONNECTIONS_ROUTE, cause=httpx.ReadTimeout("slow"))))
+
+    items = await _drain(prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="m",
+    ))
+
+    assert [kind for kind, _ in items] == ["turn_completed"]
+    assert "datasource" not in json.loads(fake.added[0][1]["payload"])["params"]
+    assert not [
+        r for r in caplog.records
+        if r.name == "cowork.services.product_permissions" and getattr(r, "event", None) == "permission_unavailable"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listing", "grants", "route", "reason"),
+    [
+        (["not an object"], None, DATASOURCE_CONNECTIONS_ROUTE, "listing carries a connection that is not an object"),
+        ([_verified(7)], _echo([(7, 3)], turn_key_id="other"), DATASOURCE_GRANTS_ROUTE,
+         "grant response binding does not match this turn"),
+    ],
+    ids=["listing", "grant-answer"],
+)
+async def test_a_refused_datasource_grant_logs_its_route_and_reason(
+    monkeypatch, caplog, owned_logger, listing, grants, route, reason
+):
+    """The line the console prints for a grant check that fails the turn, not only the 503."""
+    logged = owned_logger("cowork.services.product_permissions", level=logging.WARNING)
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    monkeypatch.setenv("COWORK_TURN_DATASOURCE_ENABLED", "true")
+    monkeypatch.setattr(prod, "mint_turn_key_details", AsyncMock(
+        return_value=MintedTurnKey(key="mdb_prefix.secret", prefix="mdb_prefix", ttl_seconds=1200)))
+    monkeypatch.setattr(prod, "list_verified_datasource_connections", AsyncMock(return_value=listing))
+    monkeypatch.setattr(prod, "register_datasource_grants", AsyncMock(return_value=grants))
+
+    items = await _drain(prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="m",
+    ))
+
+    assert [(kind, data["code"]) for kind, data in items] == [("turn_failed", "permission_unavailable")]
+    [record] = [
+        r for r in caplog.records
+        if r.name == "cowork.services.product_permissions" and getattr(r, "event", None) == "permission_unavailable"
+    ]
+    assert (record.route, record.reason) == (route, reason)
+    line = json.loads(logged.output().strip())
+    assert (line["event"], line["route"], line["reason"]) == ("permission_unavailable", route, reason)
+    assert "mdb_prefix.secret" not in logged.output()
+
+
+@pytest.mark.asyncio
 async def test_a_hosted_turn_registers_grants_against_the_gate_minted_key(monkeypatch):
     """The path a hosted org runs: the routing gate minted the turn key and hands
     its prefix through; the producer registers grants against that key and mints
@@ -1717,7 +2267,7 @@ async def test_a_hosted_turn_registers_grants_against_the_gate_minted_key(monkey
     monkeypatch.setattr(prod, "get_redis", lambda: fake)
     monkeypatch.setenv("COWORK_TURN_DATASOURCE_ENABLED", "true")
     assert TurnQueueSettings().datasource_enabled is True
-    for name in ("mint_turn_key", "mint_turn_key_details", "mint_llm_block", "_mint_llm_block_with_turn_key_id"):
+    for name in ("mint_turn_key", "mint_turn_key_details", "mint_llm_block", "mint_turn_llm"):
         monkeypatch.setattr(prod, name, AsyncMock(side_effect=AssertionError(f"{name} minted a second key")))
     monkeypatch.setattr(prod, "list_verified_datasource_connections", AsyncMock(return_value=[_verified(7)]))
     register = AsyncMock(return_value=_echo([(7, 3)], turn_key_id="mdb_gate"))
@@ -1725,8 +2275,9 @@ async def test_a_hosted_turn_registers_grants_against_the_gate_minted_key(monkey
     block = {"provider": "minds-cloud", "api_key": "mdb_gate.secret", "base_url": "https://minds.internal/v1"}
 
     await _drain(prod.stream_remote_replies(
-        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="m", memory_writable=True,
-        correlation_id="r", llm=block, turn_key_id="mdb_gate",
+        memory_writable=True,
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="m",
+        correlation_id="r", llm=prod.TurnLlm(block=block, turn_key_id="mdb_gate", ttl_seconds=1200),
     ))
 
     assert register.await_args.kwargs["turn_key_id"] == "mdb_gate"
@@ -1758,8 +2309,9 @@ async def test_a_listing_auth_cannot_answer_costs_the_turn_its_databases_not_the
     block = {"provider": "minds-cloud", "api_key": "mdb_gate.secret", "base_url": "https://minds.internal/v1"}
 
     await _drain(prod.stream_remote_replies(
-        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="m", memory_writable=True,
-        correlation_id="r", llm=block, turn_key_id="mdb_gate",
+        memory_writable=True,
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="m",
+        correlation_id="r", llm=prod.TurnLlm(block=block, turn_key_id="mdb_gate", ttl_seconds=1200),
     ))
 
     params = json.loads(fake.added[0][1]["payload"])["params"]
@@ -1802,7 +2354,8 @@ async def _queued_datasource(monkeypatch, listing, *, labels: bool) -> dict | No
     block = {"provider": "minds-cloud", "api_key": "mdb_gate.secret", "base_url": "https://minds.internal/v1"}
     await _drain(prod.stream_remote_replies(
         conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="m",
-        memory_writable=True, correlation_id="r", llm=block, turn_key_id="mdb_gate",
+        memory_writable=True,
+        correlation_id="r", llm=prod.TurnLlm(block=block, turn_key_id="mdb_gate", ttl_seconds=1200),
     ))
     return json.loads(fake.added[0][1]["payload"])["params"].get("datasource")
 
@@ -1885,24 +2438,23 @@ def test_the_connection_cap_applies_to_the_grant_set_not_the_listing():
 
 @pytest.mark.asyncio
 async def test_a_refused_grant_names_the_failed_check_and_never_a_secret(monkeypatch):
-    """Recorded at the module logger rather than through caplog: another test's
-    logging setup must not decide whether this assertion sees the record."""
+    """Carried on the exception for the place that answers it to log
+    (product_permissions.report_permission_unavailable)."""
     from cowork.common.settings.app_settings import TurnQueueSettings
     from cowork.services.product_permissions import ProductPermissionUnavailable
 
-    warnings: list[str] = []
-    monkeypatch.setattr(prod.logger, "warning", lambda msg, *args, **kw: warnings.append(msg % args))
     monkeypatch.setattr(prod, "list_verified_datasource_connections", AsyncMock(return_value=[_verified(7)]))
     monkeypatch.setattr(prod, "register_datasource_grants", AsyncMock(return_value=_echo([(7, 3)], turn_key_id="mdb_other")))
     settings = TurnQueueSettings(
         datasource_enabled=True, datasource_producer_key_id="producer-v1", datasource_producer_key="producer-secret"
     )
-    with pytest.raises(ProductPermissionUnavailable):
+    with pytest.raises(ProductPermissionUnavailable) as raised:
         await prod._mint_datasource_block(
             org_id="o1", user_id="u1", correlation_id="r", turn_key_id="mdb_prefix", disabled=None, settings=settings
         )
-    assert len(warnings) == 1 and "binding" in warnings[0]
-    assert "producer-secret" not in warnings[0] and "mdb_" not in warnings[0]
+    cause = raised.value.auth_cause
+    assert "binding" in cause.reason and cause.route == DATASOURCE_GRANTS_ROUTE
+    assert "producer-secret" not in repr(cause) and "mdb_" not in repr(cause)
 
 
 @pytest.mark.asyncio
@@ -2202,6 +2754,128 @@ async def test_this_turns_own_reply_of_an_unknown_kind_still_fails_it(monkeypatc
         )), timeout=5)
 
 
+async def _connector_drafts_param(monkeypatch, *, enabled, org_id="org-1", user_id="user-1",
+                                  tenancy="org", **kwargs):
+    """The job's `connector_drafts` param, or None when the job leaves it out."""
+    from cowork.common.settings import user_settings
+    from cowork.common.settings.app_settings import get_app_settings
+
+    monkeypatch.setenv("COWORK_TENANCY_MODE", tenancy)
+    monkeypatch.setenv("COWORK_TURN_CONNECTOR_DRAFTS_ENABLED", "true" if enabled else "false")
+    get_app_settings.cache_clear()
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    monkeypatch.setattr(prod, "_mint_oauth_block", AsyncMock(return_value=None))
+    monkeypatch.setattr(user_settings, "get_user_settings",
+                        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id=""))
+    try:
+        await _drain(prod.stream_remote_replies(
+            memory_writable=True,
+            conversation_id="conv-1", org_id=org_id, user_id=user_id, input_text="hi", model="m", **kwargs,
+        ))
+    finally:
+        get_app_settings.cache_clear()
+    return json.loads(fake.added[0][1]["payload"])["params"].get("connector_drafts")
+
+
+async def test_connector_drafts_reach_a_members_org_turn_with_the_setting_on(monkeypatch):
+    assert await _connector_drafts_param(monkeypatch, enabled=True, connector_drafts=True) is True
+
+
+@pytest.mark.parametrize("case", ["setting off", "no user", "local tenancy", "caller did not ask"])
+async def test_connector_drafts_stay_off_otherwise(monkeypatch, case):
+    kwargs = {"enabled": True, "connector_drafts": True}
+    if case == "setting off":
+        kwargs["enabled"] = False
+    elif case == "no user":
+        kwargs["user_id"] = None
+    elif case == "local tenancy":
+        # A user and an org id, but local tenancy without trusted identity
+        # headers is not org mode.
+        kwargs["tenancy"] = "local"
+        monkeypatch.delenv("COWORK_TRUST_IDENTITY_HEADERS", raising=False)
+    else:
+        kwargs.pop("connector_drafts")
+    assert await _connector_drafts_param(monkeypatch, **kwargs) is None
+
+
+async def test_a_turn_connector_reply_is_passed_on(monkeypatch):
+    """The reply kind is accepted and relayed, so a draft does not fail the turn."""
+    reply = json.loads((Path(__file__).parents[1] / "fixtures" / "turn_connector_reply.json").read_text())
+    fake = FakeRedis(replies=[
+        ("scratchpad:reply:conv-1", _reply(reply["kind"], reply["data"])),
+        ("scratchpad:reply:conv-1", _reply("turn_completed", {})),
+    ])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    out = await _drain(prod.stream_remote_replies(memory_writable=True, conversation_id="conv-1", org_id=None, user_id=None,
+                                                  input_text="hi", model="m"))
+    assert ("turn_connector", reply["data"]) in out
+    assert out[-1][0] == "turn_completed"
+
+
+@pytest.mark.asyncio
+async def test_the_users_image_model_reaches_the_pod_and_an_upstream_pick_is_kept(monkeypatch):
+    """Anton reads `llm["image_model"]` on a cloud turn; the producer adds the user's resolved pick."""
+    from cowork.common.settings import user_settings
+
+    def replying_redis() -> FakeRedis:
+        # FakeRedis pops the replies it serves, so each turn gets its own: a turn
+        # that finds none waits out reply_idle_timeout_seconds.
+        fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+        monkeypatch.setattr(prod, "get_redis", lambda: fake)
+        return fake
+
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    mint = AsyncMock(return_value="mdb_turnkey")
+    monkeypatch.setattr(prod, "mint_turn_key", mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", turn_key_details_from(mint))
+    monkeypatch.setattr(
+        user_settings.UserSettings,
+        "image_model_for_agent",
+        property(lambda self: "gpt-image-2.6-sunburst"),
+    )
+
+    fake = replying_redis()
+    await asyncio.wait_for(_drain(prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="mindshub_air",
+    )), timeout=5)
+    assert json.loads(fake.added[0][1]["payload"])["params"]["llm"]["image_model"] == "gpt-image-2.6-sunburst"
+
+    fake = replying_redis()
+    block = {"provider": "minds-cloud", "api_key": "k", "base_url": "https://minds.internal/v1", "image_model": "x"}
+    await asyncio.wait_for(_drain(prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="m",
+        correlation_id="r", llm=prod.TurnLlm(block=block, turn_key_id=None, ttl_seconds=1200),
+    )), timeout=5)
+    assert json.loads(fake.added[0][1]["payload"])["params"]["llm"]["image_model"] == "x"
+
+
+@pytest.mark.asyncio
+async def test_no_image_model_reaches_the_pod_before_mindshub_lists_one(monkeypatch):
+    """image_model_for_agent is None until the cached catalog lists an image model
+    (MindsHub can publish them after this release), and then the block has none."""
+    from cowork.common.settings import user_settings
+
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    mint = AsyncMock(return_value="mdb_turnkey")
+    monkeypatch.setattr(prod, "mint_turn_key", mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", turn_key_details_from(mint))
+    monkeypatch.setattr(user_settings.UserSettings, "image_model_for_agent", property(lambda self: None))
+
+    await asyncio.wait_for(_drain(prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="mindshub_air",
+    )), timeout=5)
+
+    assert "image_model" not in json.loads(fake.added[0][1]["payload"])["params"]["llm"]
+
+
 ROUTER = "https://app.example.test/browser"
 
 
@@ -2220,7 +2894,12 @@ def browser_router(monkeypatch, org_deployment):
     monkeypatch.setattr(prod, "get_redis", lambda: fake)
     monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
     monkeypatch.setattr(prod, "_mint_oauth_block", AsyncMock(return_value=None))
-    settings = SimpleNamespace(limits_enabled=False, browser_enabled=True, resolved_planning_model="m", hub_workspace_id="")
+    # On MindsHub with Jev on: the browser has a decisions model.
+    settings = SimpleNamespace(
+        limits_enabled=False, browser_enabled=True, resolved_planning_model="m", hub_workspace_id="",
+        resolved_planning_provider=user_settings.Provider.MINDS_CLOUD, jev_decisions_enabled=True,
+        decision_model_url="", decision_model_api_key=None,
+    )
     monkeypatch.setattr(user_settings, "get_user_settings", lambda scope=None: settings)
     state = SimpleNamespace(fake=fake, settings=settings, scoped=[], refuse=None)
 
@@ -2267,6 +2946,72 @@ async def test_a_web_turn_scopes_its_key_before_it_queues(browser_router):
     assert BrowserConfig.from_dict(params["browser"]) == config
 
 
+@pytest.fixture
+def own_decision_model(browser_router, monkeypatch):
+    """The organization set up its own decision model, and this deployment
+    serves the decisions proxy. ``admitted`` and ``forgotten`` record the
+    turn keys the proxy is told about; ``refuse`` makes recording fail."""
+    from pydantic import SecretStr
+
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.services import decisions_proxy
+
+    monkeypatch.setenv("COWORK_BROWSER_DECISIONS_URL", "https://app.example.test/api/v1/browse/decisions")
+    get_app_settings.cache_clear()
+    browser_router.settings.decision_model_url = "https://decide.example.test/v1/systemone"
+    browser_router.settings.decision_model_api_key = SecretStr("org-own-key")
+    browser_router.settings.decision_model = "jev-own"
+    state = SimpleNamespace(admitted=[], forgotten=[], refuse=None)
+
+    async def admit(r, **kwargs):
+        if state.refuse is not None:
+            raise state.refuse
+        state.admitted.append(kwargs)
+
+    async def forget(r, **kwargs):
+        state.forgotten.append(kwargs)
+
+    monkeypatch.setattr(decisions_proxy, "admit", admit)
+    monkeypatch.setattr(decisions_proxy, "forget", forget)
+    return state
+
+
+@pytest.mark.asyncio
+async def test_the_organizations_key_never_reaches_the_pod(browser_router, own_decision_model):
+    """A web turn's browser asks the organization's own decision model
+    through this server: the job names the proxy and the model, never the key
+    or the endpoint, and the turn's key is recorded for the proxy until the
+    turn ends."""
+    from anton.core.browser import config as anton_config
+
+    if "decisions_proxy" not in anton_config.BrowserConfig.model_fields:
+        pytest.skip("the installed anton predates the decisions proxy")
+    await _web_turn()
+    payload = browser_router.fake.added[0][1]["payload"]
+    assert "org-own-key" not in payload and "decide.example.test" not in payload
+    params = json.loads(payload)["params"]
+    assert params["browser"]["decisions_proxy"] == {
+        "url": "https://app.example.test/api/v1/browse/decisions", "model": "jev-own",
+    }
+    [admitted] = own_decision_model.admitted
+    assert (admitted["turn_key"], admitted["org_id"], admitted["user_id"], admitted["correlation_id"]) == (
+        "mdb_turnkey", "o1", "u1", "r",
+    )
+    assert own_decision_model.forgotten == [{"correlation_id": "r"}]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_the_proxy_cant_record_asks_jev_on_mindshub(browser_router, own_decision_model):
+    from anton.core.browser import config as anton_config
+
+    if "decisions_proxy" not in anton_config.BrowserConfig.model_fields:
+        pytest.skip("the installed anton predates the decisions proxy")
+    own_decision_model.refuse = ConnectionError("redis down")
+    await _web_turn()
+    params = json.loads(browser_router.fake.added[0][1]["payload"])["params"]
+    assert "decisions_proxy" not in params["browser"] and params["browser"]["base_url"] == ROUTER
+
+
 @pytest.mark.asyncio
 async def test_a_refused_scope_queues_the_turn_without_a_browser(browser_router):
     from cowork.services import browser
@@ -2310,14 +3055,21 @@ async def test_an_unexpected_scope_error_still_queues_the_turn_without_a_browser
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["no person", "browser off"])
+@pytest.mark.parametrize("case", ["no person", "browser off", "no decisions model", "not on MindsHub"])
 async def test_a_turn_without_a_browser_scopes_its_key_to_nothing(browser_router, case):
-    """A channel turn has no person behind it, and a person can turn the
-    browser off: neither carries a block, and each still binds its key to no
-    session first, so code in the turn holding the key can't scope it to a
-    session of its own."""
+    """A channel turn has no person behind it, a person can turn the browser
+    off, and with Jev turned off and no decision model of the organization's
+    own, or an LLM other than MindsHub, it can't run: none carries a block,
+    and each still binds its key to no session first, so code in the turn
+    holding the key can't scope it to a session of its own."""
+    from cowork.common.settings.user_settings import Provider
+
     if case == "browser off":
         browser_router.settings.browser_enabled = False
+    elif case == "no decisions model":
+        browser_router.settings.jev_decisions_enabled = False
+    elif case == "not on MindsHub":
+        browser_router.settings.resolved_planning_provider = Provider.ANTHROPIC
     await _web_turn(user_id=None if case == "no person" else "u1")
 
     assert browser_router.scoped == [("mdb_turnkey", None, 0)]
@@ -2357,6 +3109,27 @@ async def test_the_job_carries_the_organizations_jev_opt_out(monkeypatch, enable
     assert json.loads(fake.added[0][1]["payload"])["params"]["jev_decisions"] is enabled
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_the_job_carries_the_organizations_classify_switch(monkeypatch, enabled):
+    from cowork.common.settings import user_settings
+
+    monkeypatch.setattr(
+        user_settings, "get_user_settings",
+        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id="",
+                                      jev_decisions_enabled=True, jev_classify_enabled=enabled),
+    )
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
+
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params["jev_classify"] is enabled
+    assert params["jev_decisions"] is True
+
+
 @pytest.fixture
 def revokes(monkeypatch):
     """Internal auth configured, as in every hosted deployment; records each
@@ -2377,8 +3150,12 @@ def _turn_with_key(monkeypatch, replies):
     monkeypatch.setattr(prod, "get_redis", lambda: fake)
     monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
     return prod.stream_remote_replies(
-        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m", memory_writable=True,
-        llm={"provider": "minds-cloud", "api_key": "mdb_turnkey", "base_url": "https://gateway.example.test/v1"},
+        memory_writable=True,
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m",
+        llm=prod.TurnLlm(
+            block={"provider": "minds-cloud", "api_key": "mdb_turnkey", "base_url": "https://gateway.example.test/v1"},
+            turn_key_id=None, ttl_seconds=1200,
+        ),
     )
 
 
@@ -2428,8 +3205,12 @@ async def _cancel_mid_turn(monkeypatch, *, stopped: bool) -> None:
     monkeypatch.setattr(prod, "get_redis", lambda: fake)
     monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
     task = asyncio.create_task(_drain(prod.stream_remote_replies(
-        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m", memory_writable=True,
-        llm={"provider": "minds-cloud", "api_key": "mdb_turnkey", "base_url": "https://gateway.example.test/v1"},
+        memory_writable=True,
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m",
+        llm=prod.TurnLlm(
+            block={"provider": "minds-cloud", "api_key": "mdb_turnkey", "base_url": "https://gateway.example.test/v1"},
+            turn_key_id=None, ttl_seconds=1200,
+        ),
     )))
     await fake.waiting.wait()
     if stopped:
@@ -2542,3 +3323,104 @@ async def test_preview_checks_reaches_the_job_only_for_an_interactive_turn(
                                             interactive=interactive, preview_checks=preview_checks))
     params = json.loads(fake.added[0][1]["payload"])["params"]
     assert params.get("preview_checks") is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scheduled", "interactive", "expected"), [
+    (True, False, [{"engine": "gmail", "name": "Work mail"}]),
+    (False, False, None),
+    (True, True, None),
+])
+async def test_only_a_scheduled_job_carries_excluded_labels(monkeypatch, scheduled, interactive, expected):
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m",
+        disabled=[{"engine": "gmail", "name": "Work mail", "extra": "never forwarded"}],
+        scheduled=scheduled, interactive=interactive,
+    ))
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params.get("scheduled_excluded_connectors") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interactive,host_tools,expected", [
+    (True, [{"name": "read_doc", "description": "Read a doc.", "input_schema": {"type": "object"}}], True),
+    (False, [{"name": "read_doc", "description": "Read a doc.", "input_schema": {"type": "object"}}], False),
+    (True, [], False),
+    (True, None, False),
+])
+async def test_host_tools_reach_the_job_only_for_an_interactive_turn(monkeypatch, interactive, host_tools, expected):
+    """Their answers reach the pod on the stdin only an interactive turn keeps open."""
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(memory_writable=True, conversation_id="conv-1", org_id=None, user_id=None,
+                                            input_text="hi", model="m", interactive=interactive,
+                                            host_tools=host_tools))
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params.get("host_tools") == (host_tools if expected else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interactive", [True, False])
+async def test_a_skill_only_dropped_host_tools_wait_for_is_dropped_with_them(monkeypatch, interactive):
+    """It would unlock nothing in the pod; the caller's other skills stay."""
+    from cowork.schemas.turn_skills import TurnSkillEntry
+
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    host_tools = [{"name": "edit_doc", "description": "Edit a doc.", "input_schema": {"type": "object"},
+                   "unlock_skill": "doc-tools"}]
+    skills = {"doc-tools": TurnSkillEntry(files={"SKILL.md": "guide"}),
+              "notes": TurnSkillEntry(files={"SKILL.md": "n"})}
+    await _drain(prod.stream_remote_replies(memory_writable=True, conversation_id="conv-1", org_id=None, user_id=None,
+                                            input_text="hi", model="m", interactive=interactive,
+                                            host_tools=host_tools, skills=skills))
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert sorted(params["skills"]) == (["doc-tools", "notes"] if interactive else ["notes"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_manage,expected", [(True, True), (False, False)])
+async def test_host_tools_reach_the_job_only_for_a_persistent_workspace(monkeypatch, can_manage, expected):
+    """Without artifact.manage the caller may not change artifacts, and the turn end
+    records nothing for a workspace that is not persistent: no doc tools then."""
+    async def allowed(scope, permission):
+        return permission == "product.execute" or can_manage
+
+    monkeypatch.setattr(prod.product_permissions, "has_product_permission", allowed)
+    host_tools = [{"name": "read_doc", "description": "Read a doc.", "input_schema": {"type": "object"}}]
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))],
+                     workspace_mode="persistent" if can_manage else "ephemeral")
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(memory_writable=True, conversation_id="conv-1", org_id=None, user_id=None,
+                                            input_text="hi", model="m", interactive=True,
+                                            host_tools=host_tools))
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params.get("host_tools") == (host_tools if expected else None)
+
+
+@pytest.mark.parametrize("enabled, expected", [(True, True), (False, False), (None, True)])
+async def test_the_job_carries_the_inline_visuals_setting(monkeypatch, enabled, expected):
+    """ENG-4904: the pod teaches inline charts and widgets only when the agent
+    setting is on (the default; a settings object without it reads as on)."""
+    from cowork.common.settings import user_settings
+
+    extra = {} if enabled is None else {"inline_visuals": enabled}
+    monkeypatch.setattr(
+        user_settings, "get_user_settings",
+        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id="", **extra),
+    )
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(
+        memory_writable=True,
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
+
+    assert json.loads(fake.added[0][1]["payload"])["params"]["inline_visuals"] is expected

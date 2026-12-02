@@ -72,7 +72,8 @@ def published(monkeypatch):
     calls = []
 
     def fake_publish(artifact, *, artifacts_base, api_key, publish_url, password=None,
-                     access=None, scope=None, project_id=None, background=False):
+                     access=None, scope=None, project_id=None, background=False,
+                     job_budget_s=None, on_job_accepted=None):
         # The access as anton's publisher is handed it.
         calls.append({"folder": artifact, "api_key": api_key, "access": access.publisher_access(),
                       "scope": scope, "project_id": project_id, "background": background})
@@ -299,6 +300,32 @@ async def test_key_is_revoked_after_reconciliation(base, enabled, key, published
     assert key.revoked is True
 
 
+async def test_key_outlives_a_publish_thread_left_polling(base, enabled, key, monkeypatch):
+    """A timed-out publish thread keeps polling its job with the key, so the
+    key is left to its TTL rather than revoked under it."""
+    import threading
+
+    release = threading.Event()
+
+    def polling_publish(artifact, **kwargs):
+        kwargs["on_job_accepted"]({"job_id": "j"})
+        release.wait(5.0)
+
+    monkeypatch.setattr(ap, "publish_artifact", polling_publish)
+    _make(base, "rep", files={"report.html": "<html></html>"},
+          meta={"slug": "rep", "type": "html-app"})
+
+    try:
+        out = await ap.autopublish_project_artifacts(
+            base, ORG_SCOPE, project_id=PROJECT_ID, touched={"rep"}, timeout_s=0.2,
+        )
+    finally:
+        release.set()
+
+    assert out == set()
+    assert key.revoked is False
+
+
 async def test_nothing_to_publish_mints_no_key(base, enabled, published, monkeypatch):
     minted = []
 
@@ -316,7 +343,8 @@ async def test_nothing_to_publish_mints_no_key(base, enabled, published, monkeyp
             pass
 
     monkeypatch.setattr(ap, "PublishKey", FakeKey)
-    _make(base, "data", files={"rows.csv": "a,b"}, meta={"slug": "data", "type": "dataset"})
+    # A CSV publishes as a page now (ENG-4687); an archive has nothing to publish.
+    _make(base, "data", files={"rows.zip": "PK"}, meta={"slug": "data", "type": "dataset"})
 
     out = await ap.autopublish_project_artifacts(base, ORG_SCOPE, project_id=PROJECT_ID, touched={"data"})
 
@@ -689,6 +717,32 @@ async def test_a_too_large_artifact_is_skipped_without_a_traceback(base, enabled
     assert locks.acquire(base, "rep", ttl_s=600) is True
 
 
+async def test_an_app_whose_connections_need_approval_is_skipped_without_a_traceback(
+    base, enabled, key, monkeypatch, caplog
+):
+    """Only a person can approve connections; autopublish never can."""
+    import logging
+
+    from cowork.services.publish import DatasourceApprovalRequired
+
+    _make(base, "app", files={"report.html": "<html></html>"},
+          meta={"slug": "app", "type": "html-app"})
+
+    def needs_approval(artifact, **kwargs):
+        raise DatasourceApprovalRequired([{"engine": "pg", "name": "a", "label": "pg/a"}])
+
+    monkeypatch.setattr(ap, "publish_artifact", needs_approval)
+    with caplog.at_level(logging.DEBUG, logger="cowork.services.artifact_autopublish"):
+        out = await ap.autopublish_project_artifacts(base, ORG_SCOPE, project_id=PROJECT_ID, touched={"app"})
+
+    assert out == set()
+    assert "result=skipped slug=app reason=datasource_approval_required" in caplog.text
+    assert "result=failed" not in caplog.text
+    assert "artifact autopublish failed" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+    assert locks.acquire(base, "app", ttl_s=600) is True
+
+
 async def test_a_rejected_publish_fails_without_a_second_traceback(base, enabled, key, monkeypatch, caplog):
     """publish_artifact already logged the traceback; the failure line stays."""
     import logging
@@ -709,6 +763,37 @@ async def test_a_rejected_publish_fails_without_a_second_traceback(base, enabled
     assert "result=failed slug=rep error=PublishRejected" in caplog.text
     record = next(r for r in caplog.records if "artifact autopublish failed" in r.getMessage())
     assert not record.exc_info
+    assert locks.acquire(base, "rep", ttl_s=600) is True
+
+
+@pytest.mark.parametrize(
+    ("code", "remembered", "reason"),
+    [
+        ("website_requires_owner", False, "website_requires_owner"),
+        ("website_requires_owner", True, "website_refused"),
+        ("website_not_enabled", False, "website_not_enabled"),
+    ],
+)
+async def test_a_refused_website_is_a_skip_without_a_traceback(
+    base, enabled, key, monkeypatch, caplog, code, remembered, reason,
+):
+    import logging
+
+    from cowork.services.publish import WebsiteRefused
+
+    _make_published(base, "rep", entry={"mode": "website"}, mtime=1_000_000_000)
+
+    def refused(artifact, **kwargs):
+        raise WebsiteRefused(code, remembered=remembered)
+
+    monkeypatch.setattr(ap, "publish_artifact", refused)
+    with caplog.at_level(logging.WARNING, logger="cowork.services.artifact_autopublish"):
+        out = await ap.autopublish_project_artifacts(base, ORG_SCOPE, project_id=PROJECT_ID, touched={"rep"})
+
+    assert out == set()
+    assert f"result=skipped slug=rep reason={reason}" in caplog.text
+    assert "result=failed" not in caplog.text
+    assert "artifact autopublish failed" not in caplog.text
     assert locks.acquire(base, "rep", ttl_s=600) is True
 
 

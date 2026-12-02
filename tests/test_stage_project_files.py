@@ -426,6 +426,29 @@ def test_the_time_budget_bounds_the_walk(project, monkeypatch):
 
 
 @posix_only
+def test_empty_directories_spend_the_copy_time_budget(project, monkeypatch):
+    for i in range(20):
+        (project / f"empty-{i}").mkdir()
+    now = 0.0
+    inspected = []
+    real_lstat = project_file_view.dir_lstat
+
+    def slow_lstat(directory, name):
+        nonlocal now
+        now += 1.0
+        inspected.append(name)
+        return real_lstat(directory, name)
+
+    monkeypatch.setattr(project_file_view.time, "monotonic", lambda: now)
+    monkeypatch.setattr(project_file_view, "dir_lstat", slow_lstat)
+    conv = uuid4()
+    stage(project, conv, seconds=3.0)
+
+    assert len(inspected) == 3
+    assert listing(project, conv).listing_truncated
+
+
+@posix_only
 def test_a_copy_the_budget_cuts_short_is_removed_and_named(project, monkeypatch):
     """The budget is checked between chunks, so one large file can't hold
     the turn's file store slot past it, and a half-written copy is never
@@ -998,6 +1021,66 @@ def test_a_conversation_id_that_is_not_a_uuid_is_refused(org_deployment):
     assert (result.outcome, result.refusal) == (
         ProjectFilesOutcome.REFUSED, project_file_copy.ProjectFilesRefusal.NOT_A_CONVERSATION,
     )
+
+
+@posix_only
+def test_copy_drops_a_source_deleted_after_it_was_opened(project, monkeypatch):
+    source = write(project, "notes.md", "old")
+    conv = uuid4()
+    open_target = project_file_copy._open_copy_target
+
+    def delete_before_creating_target(target, name, **kwargs):
+        source.unlink()
+        return open_target(target, name, **kwargs)
+
+    monkeypatch.setattr(project_file_copy, "_open_copy_target", delete_before_creating_target)
+    result = stage(project, conv)
+
+    assert (result.outcome, result.files) == (ProjectFilesOutcome.STAGED, 0)
+    assert copied(project, conv) == {}
+    record = project_file_copy.copy_record_path(SCOPE, conv)
+    assert project_file_copy.CopyRecord.model_validate_json(record.read_bytes()).files == {}
+
+
+@posix_only
+@pytest.mark.parametrize("record_state", ["verified", "readback incomplete", "record missing", "older record"])
+def test_delayed_delete_keeps_a_newly_staged_replacement_and_removes_the_old_copy(project, monkeypatch, record_state):
+    from cowork.api.v1.endpoints import project_files
+
+    source = write(project, "data/notes.md", "first")
+    refreshed, idle = uuid4(), uuid4()
+    for conv in (refreshed, idle):
+        stage(project, conv)
+    source.unlink()
+    write(project, "data/notes.md", "later")
+    record = project_file_copy.copy_record_path(SCOPE, refreshed)
+    old_record = record.read_bytes()
+    if record_state == "readback incomplete":
+        monkeypatch.setattr(project_file_copy, "_read_back", lambda *_args, **_kwargs: None)
+    stage(project, refreshed)
+    if record_state == "record missing":
+        record.unlink()
+        project_file_copy.copy_record_path(SCOPE, idle).unlink()
+    elif record_state == "older record":
+        record.write_bytes(old_record)
+
+    # The first cleanup meets another holder. Its retry must examine the
+    # completed record before deciding which copy belongs to the old file.
+    path = project_files._validated_project_path("data/notes.md")
+    monkeypatch.setattr(project_files, "COPY_PURGE_SECONDS", 0)
+    with project_file_copy.copy_record_lock(record, deadline=0):
+        blocked = stage(project, refreshed, seconds=0)
+        assert blocked.refusal == project_file_copy.ProjectFilesRefusal.LOCK_UNAVAILABLE
+        pending = project_files._remove_project_file_copies(
+            project, path, only=(str(refreshed), str(idle)), scope=SCOPE,
+        )
+        assert pending == (str(refreshed), str(idle))
+    while pending:
+        pending = project_files._remove_project_file_copies(project, path, only=pending, scope=SCOPE)
+
+    assert copied(project, refreshed) == {"data/notes.md": "later"}
+    assert copied(project, idle) == {}
+    assert source.read_text() == "later"
 
 
 @posix_only
