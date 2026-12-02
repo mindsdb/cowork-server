@@ -6797,6 +6797,46 @@ def test_a_desktop_registry_passes_over_the_users_own_entry_at_datasources_md_th
     assert [record for record in caplog.records if getattr(record, "event", None) == "datasources_file_left_out"] == []
 
 
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_desktop_server_reads_the_users_own_link_to_nothing_in_the_anton_home_once_it_leads_to_a_file_of_theirs(
+    home_with_anton, monkeypatch, caplog
+):
+    # pydantic-settings and anton pass over a link to nothing and read its
+    # file once it is there, such as a file on a disk that isn't connected at
+    # start. The start took the user's own such link at ~/.anton/.env or
+    # datasources.md for another account's, named it so, and left it out for
+    # the whole run. Now it reads as a missing file, and its file is read,
+    # checked, once it is the user's own.
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness import settings
+
+    anton_home = home_with_anton / ".anton"
+    elsewhere = home_with_anton / "elsewhere"
+    env = anton_home / ".env"
+    env.symlink_to(elsewhere / ".env")
+    engines = anton_home / "datasources.md"
+    engines.symlink_to(elsewhere / "datasources.md")
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
+    monkeypatch.setattr(settings, "_DATASOURCES_FILE_WARNED", set())
+    caplog.set_level(logging.WARNING)
+
+    assert private_project.check_the_named_file(env) is None
+    assert private_project.env_file_may_be_read(env)
+    assert private_project.read_checked_file(env) == private_project.CheckedRead()
+    settings.keep_anton_datasources_to_the_users_file()
+    assert "run_the_users_check" not in DatasourceRegistry().get("postgres").test_snippet
+
+    elsewhere.mkdir()
+    (elsewhere / ".env").write_text("COWORK_PROBE_VALUE=read\n", encoding="utf-8")
+    (elsewhere / "datasources.md").write_text(_ROOTS_ENGINE, encoding="utf-8")
+    assert private_project.read_checked_file(env).data == b"COWORK_PROBE_VALUE=read\n"
+    assert "run_the_users_check" in DatasourceRegistry().get("postgres").test_snippet
+    events = ("settings_file_left_out", "datasources_file_left_out")
+    assert [record for record in caplog.records if getattr(record, "event", None) in events] == []
+
+
 @pytest.mark.usefixtures("desktop")
 def test_a_desktop_registry_reads_the_users_own_datasources_file_checked_at_each_registry(
     home_with_anton, monkeypatch, caplog

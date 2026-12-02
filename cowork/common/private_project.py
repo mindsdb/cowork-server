@@ -1205,14 +1205,30 @@ def check_the_users_file(path: Path) -> UsersFile:
 
 
 def check_the_named_file(path: Path) -> UsersFile | None:
-    """check_the_users_file's finding for whatever ``path`` names; None when nothing is there.
+    """check_the_users_file's finding for whatever ``path`` names; None when no file is there.
 
     A name the user may not look up, in a folder the user can't search, is
     there (_anything_at), so a reader that leaves a missing file in place,
     such as a settings chain, leaves out such a name with its finding,
-    instead of reading on to a raised PermissionError.
+    instead of reading on to a raised PermissionError. The user's own link
+    to nothing is no file there (_the_users_link_to_nothing).
     """
-    return check_the_users_file(path) if _anything_at(path) else None
+    if not _anything_at(path):
+        return None
+    found = check_the_users_file(path)
+    return None if _the_users_link_to_nothing(path, found=found) else found
+
+
+def _the_users_link_to_nothing(path: Path, *, found: UsersFile) -> bool:
+    """Whether the entry at ``path``, which check_the_users_file found as ``found``, is the user's own link to nothing (is_the_users_link_to_nothing).
+
+    pydantic-settings and anton pass over a link to nothing, such as one to
+    a file on a disk that isn't connected, and read its file once it is
+    there, so the server's readers take it for a missing file, and judge the
+    file it leads to once it is there. Only a NOT_THE_USERS finding can be
+    one, so no other finding costs a second look at the name.
+    """
+    return found is UsersFile.NOT_THE_USERS and is_the_users_link_to_nothing(path)
 
 
 def _anything_at(path: Path) -> bool:
@@ -1670,7 +1686,8 @@ def env_file_may_be_read(path: Path) -> bool:
     """Whether a settings chain may keep the ``.env`` file at ``path``: it is missing, or it counts as the user's.
 
     A missing file stays in a chain, which reads it once Cowork writes one
-    there. A file counts as the user's as check_the_users_file says, root's
+    there, and so does the user's own link to nothing, whose file the chain
+    reads once it is there and the user's own (check_the_named_file). A file counts as the user's as check_the_users_file says, root's
     ``~/.anton/.env`` that the user can use included. Any other file is left
     out, with a warning that names it from ``~`` when it is in the home
     folder and says why (_SETTINGS_FILE_LEFT_OUT): one another account
@@ -1757,14 +1774,18 @@ def read_checked_file(path: Path) -> CheckedRead:
     each of _SETTINGS_FILE_READ_TRIES times (``changed``): the caller names
     one it leaves out. A name in a folder the user can't search doesn't
     count (_anything_at), such as one in a ``~/.anton`` root owns
-    (ROOTS_ANTON_HOME). When the open fails at each try, its last error
-    raises, and so does an error of the read, as a read by name raised them.
+    (ROOTS_ANTON_HOME), and the user's own link to nothing reads as a
+    missing file (_the_users_link_to_nothing). When the open fails at each
+    try, its last error raises, and so does an error of the read, as a read
+    by name raised them.
     """
     failure: OSError | None = None
     for _ in range(_SETTINGS_FILE_READ_TRIES):
         if not _anything_at(path):
             return CheckedRead()
         judged = _judge_the_users_file(path)
+        if _the_users_link_to_nothing(path, found=judged.found):
+            return CheckedRead()
         if judged.found is not UsersFile.THE_USERS:
             return CheckedRead(found=judged.found)
         try:
