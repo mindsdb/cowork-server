@@ -7,6 +7,8 @@ from pydantic import Field
 from cowork.common.paths import cowork_home
 from cowork.common.private_project import (
     ROOTS_ANTON_HOME_FIX,
+    ROOTS_LINK_ELSEWHERE_FIX,
+    ROOTS_LINK_OUTSIDE_FIX,
     UsersFile,
     check_the_users_file,
     env_file_may_be_read,
@@ -204,13 +206,13 @@ _DATASOURCES_FILE_LEFT_OUT = {
     UsersFile.ROOTS_UNREADABLE: (
         "Left anton's datasources.md out of the data sources: root or an administrator left it, as running anton "
         f"with sudo can, and it is no file you can read. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart "
-        "Cowork"
+        f"Cowork. {ROOTS_LINK_ELSEWHERE_FIX}"
     ),
     UsersFile.ROOTS_WRITABLE: (
         "Left anton's datasources.md out of the data sources: root or an administrator left it, as running anton "
         "with sudo can, and its group or others can write it or the file it leads to. Another account may have "
         "written it, so check what it holds before you make it yours: Cowork reads it once it is. To make it yours, "
-        f"run {ROOTS_ANTON_HOME_FIX}, and restart Cowork"
+        f"run {ROOTS_ANTON_HOME_FIX}, and restart Cowork. {ROOTS_LINK_OUTSIDE_FIX}"
     ),
     UsersFile.ROOTS_LINK_REFUSED: (
         "Left anton's datasources.md out of the data sources: root or an administrator made it, and another "
@@ -225,7 +227,7 @@ _DATASOURCES_FILE_LEFT_OUT = {
         "Left anton's datasources.md out of the data sources: root owns it and the ~/.anton that holds it, as "
         "running anton with sudo before ~/.anton existed can leave them, and Cowork takes root's entries only in "
         f"a ~/.anton you own. To make ~/.anton and what it holds yours, run {ROOTS_ANTON_HOME_FIX}, and restart "
-        "Cowork"
+        f"Cowork. {ROOTS_LINK_ELSEWHERE_FIX}"
     ),
     UsersFile.OTHER_NAME: (
         "Left anton's datasources.md out of the data sources: root or an administrator owns it, and it has "
@@ -250,13 +252,13 @@ _DATASOURCES_FILE_NOT_REWRITTEN = {
     UsersFile.ROOTS_UNREADABLE: (
         "{shown} is an entry root or an administrator left, as running anton with sudo can, and it is no file you "
         "can read, so Cowork won't add the {engine} engine to it. To make it yours, run "
-        f"{ROOTS_ANTON_HOME_FIX}, and try again."
+        f"{ROOTS_ANTON_HOME_FIX}, and try again. {ROOTS_LINK_ELSEWHERE_FIX}, and try again."
     ),
     UsersFile.ROOTS_WRITABLE: (
         "{shown} is an entry root or an administrator left, as running anton with sudo can, and its group or "
         "others can write it or the file it leads to, so Cowork won't add the {engine} engine to it. Another "
         "account may have written it, so check what it holds before you make it yours: Cowork reads it once it "
-        f"is. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and try again."
+        f"is. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and try again. {ROOTS_LINK_OUTSIDE_FIX}, and try again."
     ),
     UsersFile.ROOTS_LINK_REFUSED: (
         "{shown} is a link root or an administrator made, and another account owns or can change what it leads "
@@ -270,7 +272,7 @@ _DATASOURCES_FILE_NOT_REWRITTEN = {
     UsersFile.ROOTS_ANTON_HOME: (
         "{shown} belongs to root, and so does the ~/.anton that holds it, as running anton with sudo before "
         "~/.anton existed can leave them, so Cowork won't add the {engine} engine to it. To make ~/.anton and what "
-        f"it holds yours, run {ROOTS_ANTON_HOME_FIX}, and try again."
+        f"it holds yours, run {ROOTS_ANTON_HOME_FIX}, and try again. {ROOTS_LINK_ELSEWHERE_FIX}, and try again."
     ),
     UsersFile.OTHER_NAME: (
         "{shown} belongs to root or an administrator and has another name, which another account may have made, "

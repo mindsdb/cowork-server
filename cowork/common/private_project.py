@@ -1142,6 +1142,21 @@ class UsersFile(StrEnum):
 #: itself a link. anton's start and cowork's migration name the same command.
 ROOTS_ANTON_HOME_FIX = 'sudo chown -R "$USER" ~/.anton/'
 
+#: What a warning that gives ROOTS_ANTON_HOME_FIX adds for a link root made:
+#: ``chown -R`` changes the link in ``~/.anton``, not a file outside it that
+#: the link leads to, and the user's own link counts only when it leads to
+#: the user's own file (is_the_users_file). ROOTS_LINK_OUTSIDE_FIX is for a
+#: link to root's or an administrator's file that its group or others can
+#: write, and ROOTS_LINK_ELSEWHERE_FIX for a link to anything else that the
+#: user can't read as a file.
+ROOTS_LINK_OUTSIDE_FIX = (
+    "If it is a link to a file outside ~/.anton, that command changes only the link, so delete the link instead"
+)
+ROOTS_LINK_ELSEWHERE_FIX = (
+    "If it is a link to nothing, to a folder, or to a file outside ~/.anton that isn't yours, Cowork won't read it "
+    "after that command either, so delete the link instead"
+)
+
 
 def check_the_users_file(path: Path) -> UsersFile:
     """Whether the existing file at ``path`` counts as the user's, for a reader of a folder from before the upgrade.
@@ -1485,13 +1500,14 @@ def _user_may_read(st: os.stat_result) -> bool:
 _SETTINGS_FILE_LEFT_OUT = {
     UsersFile.ROOTS_UNREADABLE: (
         "Left %s out of the settings: root or an administrator left it, as running anton with sudo can, and it "
-        f"is no file you can read. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork"
+        f"is no file you can read. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork. "
+        f"{ROOTS_LINK_ELSEWHERE_FIX}"
     ),
     UsersFile.ROOTS_WRITABLE: (
         "Left %s out of the settings: root or an administrator left it, as running anton with sudo can, and its "
         "group or others can write it or the file it leads to. Another account may have written it, so check what "
         f"it holds before you make it yours: Cowork reads it once it is. To make it yours, run {ROOTS_ANTON_HOME_FIX}, "
-        "and restart Cowork"
+        f"and restart Cowork. {ROOTS_LINK_OUTSIDE_FIX}"
     ),
     UsersFile.ROOTS_LINK_REFUSED: (
         "Left %s out of the settings: root or an administrator made it, and another account owns or can change "
@@ -1504,7 +1520,8 @@ _SETTINGS_FILE_LEFT_OUT = {
     UsersFile.ROOTS_ANTON_HOME: (
         "Left %s out of the settings: root owns it and the ~/.anton that holds it, as running anton with sudo "
         "before ~/.anton existed can leave them, and Cowork takes root's entries only in a ~/.anton you own. To "
-        f"make ~/.anton and what it holds yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork"
+        f"make ~/.anton and what it holds yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork. "
+        f"{ROOTS_LINK_ELSEWHERE_FIX}"
     ),
     UsersFile.OTHER_NAME: (
         "Left %s out of the settings: root or an administrator owns it, and it has another name, which another "
