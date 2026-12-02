@@ -1813,9 +1813,9 @@ def test_a_side_never_writes_memory_remotely(canonical_client):
     conv = canonical_client.post("/api/v1/conversations/", json={"title": "t", "projectId": project["id"]}).json()
     session = ScopedSession(get_open_session(), LOCAL_SCOPE)
     with patch("cowork.handlers.responses.apply_turn_memory", return_value=1) as apply:
-        ResponsesHandler._persist_turn_memory(session, UUID(side["conversationId"]), [{"x": 1}], None)
+        ResponsesHandler._persist_turn_memory(session, UUID(side["conversationId"]), [{"x": 1}], None, side["projectId"])
         apply.assert_not_called()
-        ResponsesHandler._persist_turn_memory(session, UUID(conv["id"]), [{"x": 1}], None)
+        ResponsesHandler._persist_turn_memory(session, UUID(conv["id"]), [{"x": 1}], None, project["id"])
         apply.assert_called_once()
 
 

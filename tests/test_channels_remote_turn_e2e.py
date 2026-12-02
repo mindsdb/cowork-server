@@ -20,7 +20,10 @@ from cowork.channels.webhooks import drain_background_tasks
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import ScopedSession, TenantScope
 from cowork.db.session import get_open_session
+from cowork.handlers.turn_errors import PROJECT_FILES_REFUSED_MESSAGE
 from cowork.models.channel import ChannelBinding, ChannelEvent, ChannelSession
+from cowork.models.message import Message
+from cowork.services.project_file_copy import ProjectFilesRefusal, ProjectFilesRefused
 from cowork.services.channels import ChannelConfigService
 
 from _fakes import QueuedPipeline
@@ -114,7 +117,7 @@ def test_slack_message_gets_a_reply_via_the_remote_worker(monkeypatch, org_mode_
     )
     monkeypatch.setattr(
         "cowork.handlers.responses.ResponsesHandler._persist_turn_memory",
-        staticmethod(lambda session, conv_id, entries, principal: None),
+        staticmethod(lambda session, conv_id, entries, principal, dispatch_project_id: None),
     )
 
     async def fake_replies(**kwargs):
@@ -188,7 +191,8 @@ def test_slack_message_gets_a_reply_via_the_remote_worker(monkeypatch, org_mode_
         _delete_binding_and_its_rows("slack", "D1", ORG_A)
 
 
-def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch, org_mode_remote_backend):
+@pytest.mark.parametrize("staging_refused", [False, True], ids=["worker_failure", "project_files_refused"])
+def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch, org_mode_remote_backend, staging_refused):
     monkeypatch.setattr(
         "cowork.handlers.responses.ResponsesHandler._stage_remote_workspace_files",
         staticmethod(lambda session, conv_id: None),
@@ -207,10 +211,17 @@ def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch
     )
     monkeypatch.setattr(
         "cowork.handlers.responses.ResponsesHandler._persist_turn_memory",
-        staticmethod(lambda session, conv_id, entries, principal: None),
+        staticmethod(lambda session, conv_id, entries, principal, dispatch_project_id: None),
     )
 
+    if staging_refused:
+        async def refuse_files(*, conv_id, scope):
+            raise ProjectFilesRefused(conv_id, ProjectFilesRefusal.NOT_EMPTIED)
+
+        monkeypatch.setattr("cowork.channels.runtime.stage_remote_workspace", refuse_files)
+
     async def fake_replies(**kwargs):
+        assert not staging_refused, "a refused workspace must never dispatch the worker"
         yield "turn_failed", {"code": "anton_error", "message": "the worker is down"}
 
     monkeypatch.setattr(remote_turn_mod, "stream_remote_replies", fake_replies)
@@ -260,7 +271,8 @@ def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch
 
         sends = [p for (m, p) in posted if m == "chat.postMessage"]
         assert len(sends) == 1
-        assert "the worker is down" in sends[0]["text"]
+        expected = PROJECT_FILES_REFUSED_MESSAGE if staging_refused else "the worker is down"
+        assert sends[0]["text"] == expected
 
         s = get_open_session()
         try:
@@ -270,6 +282,16 @@ def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch
             # The turn ran and produced a result (an error message) — this is
             # not the same "failed" as an unresolved org or an unhandled bug.
             assert row.status == "routed", row.status
+            binding = s.exec(select(ChannelBinding).where(
+                ChannelBinding.channel_type == "slack", ChannelBinding.external_group_id == "D1",
+                ChannelBinding.org_id == ORG_A,
+            )).one()
+            rows = s.exec(select(Message).where(
+                Message.conversation_id == binding.anton_conversation_id,
+            ).order_by(Message.seq)).all()
+            assert [(message.role.value, message.content) for message in rows] == [
+                ("user", "hello bot"), ("assistant", expected),
+            ]
         finally:
             s.close()
     finally:

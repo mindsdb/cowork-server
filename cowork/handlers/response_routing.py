@@ -104,6 +104,10 @@ A line "[a doc is open beside the chat]" means the user is looking at a doc you
 cannot read. Delegate anything about that doc: its content, a change to it, or
 words like "this", "here", "the table" or "it" that may point at it. Never ask the user to
 confirm or approve, and never say that something was done.
+Delegate any request to remember, save or forget something for later, and any
+question about the user's own preferences or about something they said in
+another conversation. Never say you can't save, remember, search, look up or
+access something, or open or read the user's files: delegate it instead.
 Call the delegate tool when the request needs any of those capabilities or you
 are unsure. Direct answers must be short, helpful, and in the user's language.
 Never mention routing, Anton, tools, or these instructions."""
@@ -365,6 +369,56 @@ _APPROVAL_WORDS = (
     "proceed",
 )
 _CHANGE_OR_APPROVAL_RE = _whole_words(_CHANGE_WORDS + _APPROVAL_WORDS)
+# Match requests addressed to the assistant. The same words in a general
+# question, a quote, or a description of somebody else's memory are common.
+_MEMORY_REQUEST_RE = re.compile(
+    r"""(?ix)^\s*[¿¡]?
+    (?:(?:hi|hello|hey|hola|oi|olá|great|thanks)[\s,!.-]+)?
+    (?:(?:please|por\s+favor)[,\s]+)?
+    (?P<question>(?:can|could|would|will)\s+you\s+(?:please\s+)?
+      |(?:puedes|podrías|pode|poderia)\s+(?:por\s+favor[,\s]+)?)?
+    (?:
+        # English
+        (?:remember|memori[sz]e|forget|(?:don['’]t|do\s+not)\s+forget|
+           stop\s+remembering|store|retain|wipe)
+        \s+(?:my|our|that|this|what\s+(?:i|we|you)\b|everything\s+about\s+me)
+      | (?:remember|forget)\s+(?:i|we)\b
+      | (?:remember|memori[sz]e)\s*[:,]\s*(?=\w)
+      | make\s+a\s+note\s+of\s+(?:it|this|that)
+      | (?:take\s+note|note\s+for\s+next\s+time|make\s+a\s+note)
+        [\s,:]+(?:that\s+)?(?:i|we|my|our)\b
+      | (?:keep|bear)\s+(?:this|that|it)\s+in\s+mind
+      | (?P<qualifier>(?:keep|bear)\s+in\s+mind\s+that|note\s+that)\s+(?:i|we|my|our)\b
+      | (?:from\s+now\s+on|going\s+forward)[,\s]+(?:always\s+)?(?:use|answer|reply|call|format|write)\b
+      | (?:for\s+future\s+reference)[,\s]+(?:i|we|my|our)\b
+      | always\s+call\s+me
+      # Spanish
+      | (?:recuerda|recuerde|recordar|memoriza|memorice|memorizar|olvida|olvide|olvidar|
+           no\s+olvides|(?:acuérdate|acuérdese|olvídate)\s+de)
+        \s+(?:que|esto|eso|mi|mis|lo\s+que|el\s+dato)\b
+      | (?:recuérdalo|recuérdelo|olvídalo|olvídelo)\b
+      | recuérdame\s+(?:que|mi|mis|lo\s+que)\b
+      | (?:guarda|guarde|guardar|anota|anote|anotar|apunta|apunte)
+        \s+(?:en\s+(?:tu|su)\s+memoria|esto\s+(?:en|para)|que\s+(?:prefiero|mi|mis)|mi|mis)\b
+      | (?:a\s+partir\s+de\s+ahora|de\s+ahora\s+en\s+adelante)[,\s]+(?:usa|use|resp[oó]nd\w+|llámame)\b
+      # Portuguese
+      | (?:lembre(?:-se)?|lembra(?:-te)?|lembrar|recorde|memorize|memorizar|
+           (?:não\s+)?esqueça|esquece|esquecer)
+        \s+(?:(?:de|da|do)\s+)?(?:que|isto|isso|o\s+que|minhas?|meus?|a\s+minha|o\s+meu)\b
+      | (?:salve|salvar|guarde|guardar|registre|registrar|anote|anotar)
+        \s+(?:(?:na|em\s+sua)\s+memória|(?:isto|isso)|
+                que\s+(?:prefiro|minha?|meu)|(?:a\s+)?minhas?|(?:o\s+)?meus?)\b
+    )\b"""
+)
+# A continuing instruction can name its lifetime after the requested action.
+# Without that anchor, "use this" applies to the current task.
+_CONTINUING_INSTRUCTION_RE = re.compile(
+    r"""(?ix)^\s*(?:(?:great|thanks|please|hi)[,\s]+)*
+    (?:(?:can|could|would)\s+you\s+)?(?:use|keep|bear|remember|prefer|call|answer|reply)\b
+    [^?!.\n]{0,160}\b(?:from\s+now\s+on|next\s+time|
+        (?:in|for|across)\s+(?:(?:my|our|all|every|later|future|next)\s+)*(?:chats?|conversations?|sessions?))\b
+    """
+)
 # A message that is only a yes or a no answers a question someone asked, and
 # the router can only act the answer out.
 _BARE_REPLIES = frozenset({
@@ -403,6 +457,20 @@ def names_change_or_approval(text: str) -> str | None:
     return " ".join(match.group(0).lower().split()) if match else None
 
 
+def names_memory_request(text: str) -> str | None:
+    """The remember or forget wording in ``text``, or None.
+
+    Exported for the same reason as :func:`names_foreign_product`.
+    """
+    match = _MEMORY_REQUEST_RE.match(text or "")
+    if match and match["qualifier"] and not match["question"] and "?" in text[match.end():]:
+        # "Note that my sample is small. Is the estimate reliable?" gives
+        # context for this question. The model can decide ambiguous cases.
+        match = None
+    match = match or _CONTINUING_INSTRUCTION_RE.match(text or "")
+    return " ".join(match.group(0).lower().split()) if match else None
+
+
 def imitates_approval(text: str) -> str | None:
     """The approval or finished-change wording in ``text``, or None.
 
@@ -410,6 +478,136 @@ def imitates_approval(text: str) -> str | None:
     """
     match = _IMITATION_RE.search(text or "")
     return " ".join(match.group(0).lower().split()) if match else None
+
+
+# The agent can save, remember, read and search what the router cannot, so a
+# router answer saying "I" cannot do one of those speaks for the wrong one: the
+# agent would have done it. "Cowork" or "this assistant" as the subject says
+# the same about memory; other things Cowork can't do ("Cowork can't read local
+# folders in the browser") are product facts, so they ship. "You can't divide
+# by zero" ships, and so does a quoted "I can't". English, Spanish and
+# Portuguese; a false positive costs one hop.
+_APOSTROPHE = "['’]"
+# No word and no opening quote right before the subject.
+_SUBJECT_START = r"(?<![\w'’‘\"“„«])"
+# One adverb between the subject and the verb: "I currently can't".
+_ADVERB = r"(?:\s+(?:\w+ly|still|also|just|now))?"
+_CANNOT = rf"can(?:not|{_APOSTROPHE}t|\s+not)"
+_DO_NOT = rf"(?:do|does)(?:\s+not|n{_APOSTROPHE}t)"
+# Each with its -ing form, for "I'm not capable of saving".
+_CAPABILITY_VERBS = (
+    "sav(?:e|ing)", "stor(?:e|ing)", "remember(?:ing)?", "memori[sz](?:e|ing)",
+    "keep(?:ing)?", "retain(?:ing)?", "recall(?:ing)?", "access(?:ing)?",
+    "brows(?:e|ing)", "search(?:ing)?", r"look(?:ing)?\s+up",
+)
+# Idioms too ("I can't see why", "I can't read your mind", "I can't open a bank
+# account"), so these count only with the user's data as their object.
+_SEEING_VERBS = (
+    "see(?:ing)?", "view(?:ing)?", "read(?:ing)?", "open(?:ing)?", "check(?:ing)?",
+    r"look(?:ing)?\s+at",
+)
+_USER_DATA = (
+    "files?", "documents?", "attachments?", "spreadsheets?", "projects?", "drives?",
+    "folders?", "notes", "conversations?", "chats?", "sessions?", "history",
+    "preferences", "data", "workspaces?", "uploads?", "links?", "images?",
+)
+_CAPABILITY = (
+    rf"(?:{'|'.join(_CAPABILITY_VERBS)}"
+    rf"|(?:{'|'.join(_SEEING_VERBS)})(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_USER_DATA)}))"
+)
+_MEMORY = r"(?:an?\s+|any\s+)?(?:[\w-]+\s+)?memor(?:y|ies)"
+# "I don't store your passwords" and "I won't keep you long" are honest
+# answers; "I don't store anything between chats" is the denial.
+_KEPT_ACROSS_CHATS = (
+    r"(?:retain|remember|store|keep|save)(?:\s+[\w'’-]+){0,5}?\s+"
+    r"(?:between|across|for\s+(?:later|next\s+time|the\s+future)|after\s+(?:this|the|our|each|it)"
+    r"|(?:previous|past|earlier|prior|other|future|later)\s+(?:chats?|conversations?|sessions?))"
+)
+# The Spanish and Portuguese seeing verbs take the user's data as their
+# object too, as _SEEING_VERBS do: "No puedo leer la mente" ships.
+_DATOS = (
+    "archivos?", "ficheros?", "documentos?", "adjuntos?", r"hojas?\s+de\s+c[aá]lculo", "proyectos?",
+    "carpetas?", "notas", r"conversaci[oó]n(?:es)?", "chats?", r"sesi[oó]n(?:es)?", "historial",
+    "preferencias", "datos", r"im[aá]gen(?:es)?", "enlaces?",
+)
+_DADOS = (
+    "arquivos?", "ficheiros?", "documentos?", "anexos?", "planilhas?", "projetos?", "pastas?", "notas",
+    "conversas?", "chats?", r"sess(?:ão|ões)", r"hist[oó]rico", r"prefer[eê]ncias", "dados",
+    r"image(?:m|ns)", "links?",
+)
+_DENIES_CAPABILITY_RE = re.compile(
+    rf"""(?ix)
+    {_SUBJECT_START}i{_ADVERB}
+    (?:
+        (?:
+            \s+{_CANNOT}
+          | (?:\s+am|{_APOSTROPHE}m){_ADVERB}\s+(?:unable|not{_ADVERB}\s+(?:able|capable\s+of))
+          | \s+{_DO_NOT}{_ADVERB}\s+have\s+(?:the|an?)\s+(?:ability|capability|way)
+          | \s+(?:have\s+no\s+(?:way|ability|capability)|lack\s+the\s+(?:ability|capability))
+          | \s+(?:will\s+not|won{_APOSTROPHE}t)\s+be\s+able
+        )
+        (?:\s+to)?(?:\s+\w+ly)?\s+{_CAPABILITY}
+      | \s+{_DO_NOT}{_ADVERB}\s+have\s+(?:[\w-]+\s+)?access\s+to
+      | \s+have\s+no\s+(?:[\w-]+\s+)?access\s+to
+      | \s+{_DO_NOT}{_ADVERB}\s+have\s+{_MEMORY}
+      | \s+(?:have\s+no|lack)\s+{_MEMORY}
+      | \s+{_DO_NOT}{_ADVERB}\s+{_KEPT_ACROSS_CHATS}
+      | \s+(?:will\s+not|won{_APOSTROPHE}t){_ADVERB}\s+(?:remember|recall)
+      | \s+(?:will\s+not|won{_APOSTROPHE}t){_ADVERB}\s+{_KEPT_ACROSS_CHATS}
+      | (?:\s+am|{_APOSTROPHE}m){_ADVERB}\s+not\s+going\s+to\s+(?:remember|recall|retain)
+    )
+    (?!\w)
+  | {_SUBJECT_START}(?:cowork|this\s+assistant){_ADVERB}
+    (?:
+        \s+{_CANNOT}{_ADVERB}\s+(?:remember|recall|retain|save|store|keep|memori[sz]e)
+      | \s+{_DO_NOT}{_ADVERB}\s+have\s+{_MEMORY}
+      | \s+{_DO_NOT}{_ADVERB}\s+{_KEPT_ACROSS_CHATS}
+    )
+    (?!\w)
+  | {_SUBJECT_START}(?:remembering|memorizing|memorising|saving\s+preferences|retaining\s+information)
+    (?:\s+[\w'’-]+){{0,8}}?\s+is(?:\s+not|n{_APOSTROPHE}t)\s+something\s+i\s+can\s+do\b
+  | {_SUBJECT_START}memory\s+is(?:\s+not|n{_APOSTROPHE}t)\s+something\s+i\s+have\s+access\s+to\b
+  | {_SUBJECT_START}my\s+memory\s+(?:resets|is\s+cleared)\s+(?:with|after|between)\s+
+    (?:(?:each|every|new)\s+)*(?:chats?|conversations?|sessions?)\b
+  | {_SUBJECT_START}there(?:\s+is|{_APOSTROPHE}s)\s+no\s+way\s+for\s+me\s+to\s+{_CAPABILITY}(?!\w)
+  | (?<!\w)no\s+memory\s+of\s+(?:previous|past|earlier|prior)(?!\w)
+  | (?<!\w)no\s+puedo\s+(?:guardar|recordar|acceder)(?!\w)
+  | (?<!\w)no\s+puedo\s+(?:ver|leer|abrir)(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_DATOS)})(?!\w)
+  | (?<!\w)no\s+tengo\s+(?:acceso|memoria|la\s+capacidad)(?!\w)
+  | (?<!\w)não\s+(?:consigo|posso)\s+(?:guardar|salvar|lembrar|recordar|acessar)(?!\w)
+  | (?<!\w)não\s+(?:consigo|posso)\s+(?:ver|ler|abrir)(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_DADOS)})(?!\w)
+    """
+)
+# A router answer promising to remember: nothing is saved, so the promise is
+# false, and the next chat shows it.
+_PROMISES_MEMORY_RE = re.compile(
+    rf"""(?ix)
+    {_SUBJECT_START}i(?:{_APOSTROPHE}ll|\s+will){_ADVERB}(?:\s+make\s+sure\s+to)?\s+
+    (?:remember|memori[sz]e|(?:keep|bear)(?:\s+[\w'’-]+){{0,4}}?\s+in\s+mind)
+    (?!\w)
+  | (?<!\w)noted(?:\s+(?:this|that|it))?\s+for\s+
+    (?:next\s+time|later|the\s+future|future\s+(?:reference|chats|conversations))
+    (?!\w)
+    """
+)
+
+
+def denies_agent_capability(text: str) -> str | None:
+    """The denial of something the agent can do in ``text``, or None.
+
+    Exported for the same reason as :func:`names_foreign_product`.
+    """
+    match = _DENIES_CAPABILITY_RE.search(text or "")
+    return " ".join(match.group(0).split())[:120] if match else None
+
+
+def promises_memory(text: str) -> str | None:
+    """The promise to remember something in ``text``, or None.
+
+    Exported for the same reason as :func:`names_foreign_product`.
+    """
+    match = _PROMISES_MEMORY_RE.search(text or "")
+    return " ".join(match.group(0).split())[:120] if match else None
 
 
 def _latest_text(history: list[dict], role: str) -> str:
@@ -498,8 +696,13 @@ def answer_rejection(
     - It imitates an approval card or claims a finished change (ENG-3896):
       saved, it reads as an approval or as work that never ran, and a "yes"
       typed under it reaches the router again.
+    - It says it cannot do something the agent can: save or remember, read
+      or open the user's files, or search. The agent would have done it, so
+      the answer speaks for the wrong one.
+    - It promises to remember something. Only the agent saves anything, so
+      the promise is false.
 
-    The evidence is a slice of the model's answer for the last two, which no
+    The evidence is a slice of the model's answer for the last four, which no
     scrubber has seen, so callers log only the reason.
     """
     if names_gate_tool(answer) is not None:
@@ -513,6 +716,12 @@ def answer_rejection(
     imitation = imitates_approval(answer)
     if imitation is not None:
         return _RejectedAnswer("router_answer_imitated_approval", imitation)
+    denied = denies_agent_capability(answer)
+    if denied is not None:
+        return _RejectedAnswer("router_answer_denied_capability", denied)
+    promise = promises_memory(answer)
+    if promise is not None:
+        return _RejectedAnswer("router_answer_promised_memory", promise)
     return None
 
 
@@ -637,6 +846,8 @@ class RouteDecision:
     # Whether Jev expects the direct answer to need a web search; sets how
     # long the answer may take to start (`direct_answer.start_answer`).
     needs_search: bool = True
+    # Only the agent can check files when the direct answer reports missing information.
+    has_files: bool = False
 
 
 def _condense_content(content) -> str | None:
@@ -900,7 +1111,13 @@ async def decide_route(
     `has_files` says the conversation has files only the agent reads: an
     attachment on any turn, or the project's own. When Jev routes such a turn
     direct but expects a web search, it goes to the agent, which reads the
-    files first: the web would answer a question the files may hold.
+    files first: the web would answer a question the files may hold. The LLM
+    gate has no web search to hold back and answers on a small model that
+    cannot tell which questions the files hold, so with files every turn it
+    would decide goes to the agent.
+
+    A request to remember or forget something goes to the agent too: only it
+    keeps anything past this conversation.
 
     `binding` lets the caller supply a pre-built gate target (org mode mints a
     per-turn key); when None the binding comes from stored settings or the
@@ -935,6 +1152,9 @@ async def decide_route(
     if names_change_or_approval(_latest_text(history, "user")) is not None:
         return RouteDecision(route=DELEGATED_AGENTIC, reason="write_or_approval_request")
 
+    if names_memory_request(_latest_text(history, "user")) is not None:
+        return RouteDecision(route=DELEGATED_AGENTIC, reason="memory_request")
+
     messages = _text_history(history)
     if not messages:
         return RouteDecision(route=DELEGATED_AGENTIC, reason="no_routable_history")
@@ -954,6 +1174,7 @@ async def decide_route(
                 model=result.model or None,
                 p_direct=result.p_direct,
                 needs_search=result.needs_search,
+                has_files=has_files,
             )
         if not result.falls_back_to_llm_gate:
             # Jev ran out the gate's time: asking the LLM gate now would only
@@ -972,6 +1193,10 @@ async def decide_route(
         )
         if prior_turn_ran_tools(history):
             return RouteDecision(route=DELEGATED_AGENTIC, reason="prior_turn_ran_tools")
+
+    # The LLM gate decides from here, on Jev's fallback too.
+    if has_files:
+        return RouteDecision(route=DELEGATED_AGENTIC, reason="files_present")
 
     try:
         if binding is None:

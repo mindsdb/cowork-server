@@ -36,19 +36,21 @@ class _FakeSession:
     scope = _FakeScope()
 
 
-def _no_memory(session, conv_id, entries, principal):
+def _no_memory(session, conv_id, entries, principal, dispatch_project_id):
     """ResponsesHandler._persist_turn_memory's own signature, so a call that
     leaves an argument out fails as the real one does."""
 
 
 def _fake_handler(
     monkeypatch, *, persist_turn_memory=None, remote_artifacts_context=None, remote_seed_history=None,
-    remote_agent_files=None, remote_workspace=None, earlier_answers=None,
+    remote_agent_files=None, remote_workspace=None, earlier_answers=None, memory_writable=True,
 ):
     """Replace the reads of ResponsesHandler that the turn's input unit makes
     (ResponsesHandler._read_remote_turn_inputs, which the channel turn shares)
     with stand-ins. The earlier answers' read is replaced too, by
-    ``earlier_answers`` or by one that finds none."""
+    ``earlier_answers`` or by one that finds none. The settings and project
+    read (ResponsesHandler._remote_memory_target) answers
+    ``memory_writable``."""
 
     async def no_earlier_answers(*, conversation_id, scope):
         return ()
@@ -65,6 +67,9 @@ def _fake_handler(
         "_remote_workspace": remote_workspace or (lambda s, c: None),
         "_remote_agent_files": remote_agent_files or (lambda s, c, *, workspace: None),
         "_remote_started_at": lambda s, c: None,
+        "_remote_memory_target": lambda s, c, ws: responses_mod._TurnMemoryTarget(
+            ws.project_id if ws else None, None, memory_writable,
+        ),
     }.items():
         monkeypatch.setattr(responses_mod.ResponsesHandler, name, staticmethod(read))
     # The pod's memory and compaction go through the helpers the browser
@@ -423,7 +428,7 @@ async def test_turn_memory_calls_persist_turn_memory(monkeypatch):
 
     calls = []
 
-    def persist(session, conv_id, entries, principal):
+    def persist(session, conv_id, entries, principal, dispatch_project_id):
         calls.append((entries, principal))
 
     _fake_handler(monkeypatch, persist_turn_memory=persist)
@@ -454,7 +459,7 @@ async def test_an_org_channel_turn_saves_no_memory_and_says_so_at_info(monkeypat
 
     calls = []
 
-    def persist(session, conv_id, entries, principal):
+    def persist(session, conv_id, entries, principal, dispatch_project_id):
         calls.append(entries)
 
     _fake_handler(monkeypatch, persist_turn_memory=persist)

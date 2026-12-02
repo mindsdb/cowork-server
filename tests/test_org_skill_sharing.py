@@ -1935,6 +1935,7 @@ def test_the_producer_sends_the_skills_block(monkeypatch):
         monkeypatch.setattr(producer, "_mint_oauth_block", oauth)
         monkeypatch.setattr(producer, "_mint_datasource_block", datasource)
         gen = producer.stream_remote_replies(
+            memory_writable=True,
             conversation_id="c", org_id=ORG_ID, user_id=BOB, input_text="hi", model="m",
             llm=producer.TurnLlm(block={"api_key": "k"}, turn_key_id=None, ttl_seconds=1200), skills=skills,
         )

@@ -16,11 +16,8 @@ from _self_hosted import enable_self_hosted
 
 
 PRODUCT = "Acme & Co's $workbench"
-# Exact unbranded prompts: the gate's since it delegates write, approval and
-# reply-to-a-question turns and anything about an open doc, the take's since
-# staging 8b1ecf4. These
-# compatibility assertions exercise provider requests, not just the constants.
-DEFAULT_GATE_SHA256 = "b343d70dd550bc75c26370aa840cec7b8e0b615396efacb5dfa6c947d2b41e85"
+# Pin the unbranded provider requests, including the rules for memory and open documents.
+DEFAULT_GATE_SHA256 = "9b5bf369c3c14ab10200c720bcb8a5f6723c6c16bb87971aea9dc8dd7792cb35"
 DEFAULT_TAKE_SHA256 = "423cf10dd88589f84adadb158b7851a89cfd32da4bad967c473062f07a51427a"
 
 
@@ -180,6 +177,21 @@ async def test_configured_product_denials_delegate_and_withdraw_first_takes(monk
     assert not decision.text
     frame = take._queue.get_nowait()
     assert "response.first_take.cleared" in frame
+    assert take._queue.empty()
+
+
+@pytest.mark.parametrize("branded", [False, True])
+async def test_a_first_take_denying_what_the_agent_can_do_is_withdrawn(monkeypatch, tmp_path, branded):
+    """A remember request goes to the agent with the take on screen until the
+    agent answers, so a take saying it can't save is withdrawn."""
+    _initialize(monkeypatch, tmp_path, branded=branded)
+    take_text = "I can't save preferences between chats, but I'll use teal here."
+    history = [{"role": "user", "content": "Please remember this for my later chats: my chart color is teal."}]
+
+    assert not first_take._shippable(take_text)
+    take = first_take.FirstTake(_binding(_Provider(take_text)), history)
+    assert await take._write() == "withdrawn"
+    assert "response.first_take.cleared" in take._queue.get_nowait()
     assert take._queue.empty()
 
 

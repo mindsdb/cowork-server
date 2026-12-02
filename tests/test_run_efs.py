@@ -33,7 +33,11 @@ BOB_UUID = "22222222-2222-4222-8222-222222222222"
 
 
 @pytest.fixture(autouse=True)
-def one_second_wait(monkeypatch):
+def file_store_limits(monkeypatch):
+    # These tests fill the store and a person's share. Use small limits so
+    # filling them never requires starting 100 threads on a shared runner.
+    monkeypatch.setattr(db_session.settings.storage, "efs_slots", 4)
+    monkeypatch.setattr(db_session.settings.storage, "efs_share", 2)
     monkeypatch.setattr(db_session.settings.database, "pool_timeout", 1)
 
 
@@ -47,10 +51,10 @@ async def holding(count: int, scope: TenantScope):
         started.release()
         release.wait(timeout=30)
 
-    calls = [asyncio.create_task(run_efs(blocked, scope=scope)) for _ in range(count)]
-    for _ in range(count):
-        await asyncio.to_thread(started.acquire)
+    calls = [asyncio.create_task(run_efs(blocked, scope=scope, deadline=False)) for _ in range(count)]
     try:
+        for _ in range(count):
+            assert await asyncio.to_thread(started.acquire, True, 5), "a file store worker never started"
         yield
     finally:
         release.set()
@@ -191,7 +195,7 @@ async def test_an_organizations_work_with_no_person_holds_one_share_and_leaves_s
     ]
     try:
         for _ in range(db_session.settings.storage.efs_share):
-            await asyncio.to_thread(started.acquire)
+            assert await asyncio.to_thread(started.acquire, True, 5), "a channel worker never started"
         await asyncio.sleep(0.2)
         assert len(running) == db_session.settings.storage.efs_share
         assert await asyncio.wait_for(run_efs(lambda: "bob", scope=BOB), timeout=0.5) == "bob"

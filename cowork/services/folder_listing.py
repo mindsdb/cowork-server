@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import stat
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,7 +32,9 @@ class WalkBudget:
     exhausted: bool = False
 
 
-def iter_folder_files(base: Path, budget: WalkBudget, *, skip_hidden: bool = False) -> Iterator[Path]:
+def iter_folder_files(
+    base: Path, budget: WalkBudget, *, skip_hidden: bool = False, skip_directory: Callable[[Path], bool] | None = None,
+) -> Iterator[Path]:
     """Candidate files under `base`, breadth-first, bounded by entries seen.
 
     Breadth-first so a truncated listing shows the user's own top-level files
@@ -70,7 +72,8 @@ def iter_folder_files(base: Path, budget: WalkBudget, *, skip_hidden: bool = Fal
                     if entry.is_dir():
                         continue
                 elif entry.is_dir():
-                    queue.append(entry)
+                    if skip_directory is None or not skip_directory(entry):
+                        queue.append(entry)
                     continue
             except OSError:
                 continue

@@ -1092,7 +1092,8 @@ _JOB_READBACK_COUNT = 5
 # Replies a turn streams to the client before it ends; each needs the
 # workspace authorized first. `TurnReply.kind` lists the kinds it accepts.
 _STREAMED_REPLY_KINDS = (
-    "turn_delta", "turn_step", "turn_memory", "turn_skill", "turn_connector", "turn_history", "turn_compaction",
+    "turn_delta", "turn_step", "turn_memory", "turn_memory_forget", "turn_skill", "turn_connector",
+    "turn_history", "turn_compaction",
 )
 
 
@@ -1402,6 +1403,7 @@ async def revoke_turn_key_quietly(correlation_id: str) -> None:
 async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                                 user_id: str | None, input_text: str,
                                 model: str | None,
+                                memory_writable: bool,
                                 turn_id: int = 0,
                                 history: list | None = None,
                                 memory: dict | None = None,
@@ -1433,6 +1435,11 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     channel turns never).
     `tool_messages` tells the pod the client renders a tool's message to the
     user (the cowork UI does; channel turns never).
+    `memory_writable` tells the pod whether this server applies the memory
+    saves and removals it sends (cowork.handlers.responses.turn_memory_writable);
+    with False its memory tools answer that memory is read-only. Required, so
+    every caller decides it: a wrong False makes the pod refuse a save this
+    server would apply, and a wrong True makes it report one that is dropped.
     `connector_drafts` asks for the pod's connector template tool. It reaches
     the job only with the deployment setting on, in org mode, for a turn with
     a user; the caller passes it only where a member sees and saves the card.
@@ -1689,6 +1696,12 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # (mindsdb/scratchpad-controller#124, which merges first).
               **({"ui_locale": ui_locale} if ui_locale else {}),
               **({"memory": memory_block} if memory_block else {}),
+              # False when this server drops every memory save and removal
+              # the turn sends: memory off, its mode "off", a comparison side
+              # or an organization's channel turn. The pod's memory tools then
+              # answer read-only. A controller or pod that predates the field
+              # keeps memory writable, as before.
+              "memory_writable": memory_writable,
               **({"memory_off": True} if memory_off else {}),
               # Only the skills the caller sees, and the pod's whole
               # recallable set, so always present, even empty.
