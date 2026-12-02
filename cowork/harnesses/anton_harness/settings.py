@@ -231,10 +231,10 @@ _DATASOURCES_FILE_LEFT_OUT = {
         "couldn't check what it leads to. Restart Cowork to try again"
     ),
     UsersFile.ROOTS_ANTON_HOME: (
-        "Left anton's datasources.md out of the data sources: root owns it and the ~/.anton that holds it, as "
-        "running anton with sudo before ~/.anton existed can leave them, and Cowork takes root's entries only in "
-        f"a ~/.anton you own. To make ~/.anton and what it holds yours, run {ROOTS_ANTON_HOME_FIX}, and restart "
-        f"Cowork. {ROOTS_LINK_ELSEWHERE_FIX}"
+        "Left anton's datasources.md out of the data sources: root owns the ~/.anton that holds it, as running "
+        "anton with sudo before ~/.anton existed can leave it, and Cowork takes root's entries only in a ~/.anton "
+        f"you own. To make ~/.anton and what it holds yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork. "
+        f"{ROOTS_LINK_ELSEWHERE_FIX}"
     ),
     UsersFile.UNSEARCHABLE_FOLDER: (
         "Left anton's datasources.md out of the data sources: Cowork can't look in the folder that holds it, so it "
@@ -359,9 +359,9 @@ _DATASOURCES_FILE_NOT_REWRITTEN = {
         "won't add the {engine} engine to it. Try again."
     ),
     UsersFile.ROOTS_ANTON_HOME: (
-        "{shown} belongs to root, and so does the ~/.anton that holds it, as running anton with sudo before "
-        "~/.anton existed can leave them, so Cowork won't add the {engine} engine to it. To make ~/.anton and what "
-        f"it holds yours, run {ROOTS_ANTON_HOME_FIX}, and try again. {ROOTS_LINK_ELSEWHERE_FIX}, and try again."
+        "{shown} is in a ~/.anton that root owns, as running anton with sudo before ~/.anton existed can leave it, "
+        "so Cowork won't add the {engine} engine to it. To make ~/.anton and what it holds yours, run "
+        f"{ROOTS_ANTON_HOME_FIX}, and try again. {ROOTS_LINK_ELSEWHERE_FIX}, and try again."
     ),
     UsersFile.UNSEARCHABLE_FOLDER: (
         "{shown} is in a folder Cowork can't look in, so it can't tell whose file it is, and Cowork won't add the "

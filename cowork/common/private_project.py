@@ -1130,9 +1130,9 @@ class UsersFile(StrEnum):
     #: through a folder another account can write, or to an entry another
     #: account owns. It is left unread.
     ROOTS_LINK_REFUSED = "roots_link_refused"
-    #: In ``~/.anton``, a link root or an administrator made there whose
-    #: resolution failed for a reason another try may not meet, such as EIO,
-    #: EMFILE or ENAMETOOLONG. It is left unread.
+    #: In a ``~/.anton`` the user owns, a link root or an administrator made
+    #: there whose resolution failed for a reason another try may not meet,
+    #: such as EIO, EMFILE or ENAMETOOLONG. It is left unread.
     UNCHECKED = "unchecked"
     #: In a ``~/.anton`` root owns, as running anton with sudo before
     #: ``~/.anton`` existed leaves it, root's entry with one name that the
@@ -1140,16 +1140,19 @@ class UsersFile(StrEnum):
     #: others can write is ROOTS_WRITABLE, and root's link there is judged by
     #: where it leads, so one that leads to such a file is ROOTS_WRITABLE and
     #: one that leads through a folder another account can write, or to
-    #: another account's entry, is ROOTS_LINK_REFUSED. So is any name in such
-    #: a ``~/.anton`` the user can't search, as anton makes it 0700, where
-    #: nothing shows what the name holds. The user can't remove an entry from
-    #: root's folder, and the command that makes ``~/.anton`` the user's makes
-    #: the entry the user's too (ROOTS_ANTON_HOME_FIX). It is left unread
-    #: until then.
+    #: another account's entry, is ROOTS_LINK_REFUSED; one whose resolution
+    #: failed is ROOTS_ANTON_HOME too. So is any name in such a ``~/.anton``
+    #: the user can't search, as anton makes it 0700, where nothing shows
+    #: what the name holds or whether anything is there, so the warning names
+    #: the ``~/.anton`` root owns, not the entry's owner. The user can't remove
+    #: an entry from root's folder, and the command that makes ``~/.anton``
+    #: the user's makes the entry the user's too (ROOTS_ANTON_HOME_FIX). It is
+    #: left unread until then.
     ROOTS_ANTON_HOME = "roots_anton_home"
-    #: A name in a folder the user may not search or list, other than a
-    #: ``~/.anton`` root owns (ROOTS_ANTON_HOME), so nothing shows whose
-    #: entry it is. It is left unread.
+    #: On macOS and Linux, a name in a folder the user may not search or
+    #: list, other than a ``~/.anton`` root owns (ROOTS_ANTON_HOME), so
+    #: nothing shows whose entry it is. It is left unread. On Windows such a
+    #: name is NOT_THE_USERS, since the check reads no owner there.
     UNSEARCHABLE_FOLDER = "unsearchable_folder"
     #: A file or a link root or an administrator owns that has another name,
     #: which another account may have made, as any account can on macOS in a
@@ -1191,13 +1194,16 @@ ROOTS_ANTON_HOME_FIX = 'sudo chown -R "$USER" ~/.anton/'
 #: the user's own file (is_the_users_file). ROOTS_LINK_OUTSIDE_FIX is for a
 #: link to root's or an administrator's file that its group or others can
 #: write, and ROOTS_LINK_ELSEWHERE_FIX for a link to anything else that the
-#: user can't read as a file.
+#: user can't read as a file. The user can't delete an entry from a folder
+#: root owns, such as a ``~/.anton`` a run of anton with sudo made, so each
+#: says to use sudo there, as anton's start says.
 ROOTS_LINK_OUTSIDE_FIX = (
-    "If it is a link to a file outside ~/.anton, that command changes only the link, so delete the link instead"
+    "If it is a link to a file outside ~/.anton, that command changes only the link, so delete the link instead, "
+    "with sudo if root owns the folder that holds it"
 )
 ROOTS_LINK_ELSEWHERE_FIX = (
     "If it is a link to nothing, to a folder, or to a file outside ~/.anton that isn't yours, Cowork won't read it "
-    "after that command either, so delete the link instead"
+    "after that command either, so delete the link instead, with sudo if root owns the folder that holds it"
 )
 
 
@@ -1212,7 +1218,9 @@ def check_the_users_file(path: Path) -> UsersFile:
     take them. Root's or an administrator's other entries are OTHER_NAME
     or ADMINISTRATORS, and every other file is NOT_THE_USERS. A name in a
     folder the user may not search or list is ROOTS_ANTON_HOME in a
-    ``~/.anton`` root owns and UNSEARCHABLE_FOLDER anywhere else. On Linux,
+    ``~/.anton`` root owns and UNSEARCHABLE_FOLDER anywhere else, on macOS
+    and Linux; on Windows, where root's rules don't apply, it is
+    NOT_THE_USERS, since the check reads no owner there. On Linux,
     a file on a FUSE mount another account made, or a link to one, is
     OTHERS_FUSE, whatever owner it reports, and one whose mount couldn't be
     checked is MOUNT_UNCHECKED (_on_others_fuse).
@@ -1536,13 +1544,15 @@ def _roots_entry_in_roots_anton_home(
     that file is in ``~/.anton``, the command makes the link and the file
     the user's, and the settings then read the file. One that leads through
     a folder another account can write, or to another account's entry, is
-    ROOTS_LINK_REFUSED, whose warning says to delete it after the command,
-    and one whose resolution failed is UNCHECKED. Anything else is
-    ROOTS_ANTON_HOME.
+    ROOTS_LINK_REFUSED, whose warning says to delete it after the command.
+    Anything else is ROOTS_ANTON_HOME, one whose resolution failed included:
+    no entry of root's counts here, so the resolution only picks the
+    warning, and an error that stays, such as ENAMETOOLONG, would otherwise
+    never give the command.
     """
     if stat.S_ISLNK(seen.st_mode):
         found = _roots_link_in_the_anton_home(folder, name, seen=seen, anton_home=anton_home).found
-        if found in (UsersFile.ROOTS_WRITABLE, UsersFile.ROOTS_LINK_REFUSED, UsersFile.UNCHECKED):
+        if found in (UsersFile.ROOTS_WRITABLE, UsersFile.ROOTS_LINK_REFUSED):
             return found
         return UsersFile.ROOTS_ANTON_HOME
     if stat.S_ISREG(seen.st_mode) and seen.st_mode & _SHARED_WRITE_BITS:
@@ -1811,9 +1821,9 @@ _SETTINGS_FILE_LEFT_OUT = {
         "to. Restart Cowork to try again"
     ),
     UsersFile.ROOTS_ANTON_HOME: (
-        "Left %s out of the settings: root owns it and the ~/.anton that holds it, as running anton with sudo "
-        "before ~/.anton existed can leave them, and Cowork takes root's entries only in a ~/.anton you own. To "
-        f"make ~/.anton and what it holds yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork. "
+        "Left %s out of the settings: root owns the ~/.anton that holds it, as running anton with sudo before "
+        "~/.anton existed can leave it, and Cowork takes root's entries only in a ~/.anton you own. To make "
+        f"~/.anton and what it holds yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork. "
         f"{ROOTS_LINK_ELSEWHERE_FIX}"
     ),
     UsersFile.UNSEARCHABLE_FOLDER: (
