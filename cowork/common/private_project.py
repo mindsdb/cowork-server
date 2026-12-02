@@ -1178,8 +1178,8 @@ class UsersFile(StrEnum):
     OTHERS_FUSE = "others_fuse"
     #: On Linux, a file whose mount the server couldn't check against the
     #: mount table, for an error another try may not meet, such as EMFILE
-    #: reading the table or EIO looking at the file (_others_fuse_devices).
-    #: It is left unread.
+    #: reading the table (_others_fuse_devices) or EIO looking at the file's
+    #: folder (_on_others_fuse). It is left unread.
     MOUNT_UNCHECKED = "mount_unchecked"
 
 
