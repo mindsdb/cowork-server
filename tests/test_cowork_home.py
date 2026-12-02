@@ -432,11 +432,6 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
             "_vault_scratch_dir",
             "pod_local_only(cowork_home() / 'tmp', 'tmp')",
         ),
-        (
-            "cowork/services/connectors/probe.py",
-            "_probe_tmp_dir",
-            "pod_local_only(cowork_home() / 'tmp', 'tmp')",
-        ),
         # A refusal root, not a store: no working folder may overlap any of
         # Cowork's data, whichever organization's stores sit under it.
         ("cowork/services/conversation_folders.py", "_store_roots.raw", "cowork_home()"),
