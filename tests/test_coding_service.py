@@ -1743,22 +1743,120 @@ def test_restart_interrupts_a_local_run_saved_before_its_session(tmp_path: Path)
     assert restarted.control.list_computers().items[0].active_run_count == 0
 
 
-def test_interrupted_local_preparation_can_recreate_a_portable_task_remotely(tmp_path: Path) -> None:
+def test_recreated_build_leases_the_original_project_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     first = service_with(tmp_path, FakeEngine())
     portable_task, remote = remote_task(tmp_path, first)
+    assert first.remote.acquire_lease(remote.id).task.id == portable_task.id
+    project = first.projects.get(portable_task.project_id)
+    environment = ProjectEnvironment(variables={"APP_STAGE": "review"})
+    first.projects.update(project.id, ProjectUpdateRequest(
+        environment=environment,
+        resources=[*project.resources, RepositoryResource(
+            id="extra", name="Unselected repository", source_url="https://example.test/extra.git",
+        )],
+    ))
+    repo = tmp_path / "repo"
+    (repo / "AGENTS.md").write_text("Run the project checks before delivery.\n", encoding="utf-8")
+    git(repo, "add", "AGENTS.md")
+    git(repo, "commit", "-m", "Project guidance")
+    git(repo, "branch", "review-playbook")
+    first.playbooks.configure(project.id, str(repo), "review-playbook")
+    request = SessionCreateRequest(
+        project_id=project.id, resource_ids=["repo"], computer_id=remote.id,
+        prompt="Build", engine_id="fake", workspace_mode="worktree",
+    )
+    original = first.create_session(request, CREDS, "fake", "fake-model")
+    ordinary = first.remote.acquire_lease(remote.id)
+    assert ordinary.task.id == original.id
     pending = first.session_factory.begin(
-        SessionCreateRequest(
-            project_id=portable_task.project_id, computer_id=first.control.local_computer.id,
-            prompt="Run locally", engine_id="fake",
-        ),
+        request.model_copy(update={"computer_id": first.control.local_computer.id}),
         CREDS, "fake", "fake-model",
     )
+    first.projects.update(project.id, ProjectUpdateRequest(environment=ProjectEnvironment(variables={"APP_STAGE": "later"})))
+    first.playbooks.set_enabled(project.id, [])
     restarted = service_with(tmp_path, FakeEngine())
-
     [option] = restarted.recovery_plan(pending.session_id).options
     assert (option.computer.id, option.mode, option.recommended) == (remote.id, "recreate", True)
+
+    def fail_save(*_args, **_kwargs):
+        raise OSError("could not persist worker settings")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restarted.store, "save_session", fail_save)
+        with pytest.raises(OSError, match="worker settings"):
+            restarted.recover(pending.session_id, option.computer.id, allow_recreate=True)
+    assert restarted.remote.acquire_lease(remote.id) is None
+    assert restarted.get_session(pending.session_id).run_status == "interrupted"
     moved = restarted.recover(pending.session_id, option.computer.id, allow_recreate=True)
     assert (moved.computer_id, moved.run_status) == (remote.id, RunStatus.recovering.value)
+    recreated = restarted.remote.acquire_lease(remote.id)
+    assert recreated.task.id == moved.id
+    assert recreated.execution.environment == ordinary.execution.environment == {"APP_STAGE": "review"}
+    assert recreated.execution.developer_instructions == ordinary.execution.developer_instructions
+    assert "Run the project checks before delivery." in recreated.execution.developer_instructions
+    assert "Unselected repository" not in recreated.execution.developer_instructions
+
+
+def test_legacy_build_without_a_workspace_or_snapshot_stays_on_its_original_computer(tmp_path: Path) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    session, worker = remote_task(tmp_path, first)
+    task = first.control.store.get_task(session.task_id)
+    task.execution_project = None
+    first.control.store.save_task(task)
+    # Before snapshots, recovery could move an unprepared remote task to the desktop.
+    run = first.control.store.get_run(session.run_id)
+    run.computer_id = first.control.local_computer.id
+    run.status = RunStatus.recovering
+    first.control.store.save_run(run)
+    first.store.update_session(session.id, lambda current: setattr(current, "computer_id", run.computer_id))
+
+    restarted = service_with(tmp_path, FakeEngine())
+    before = restarted.control.store.get_run(run.id)
+    assert restarted.recovery_plan(session.id).options == []
+    with pytest.raises(RuntimeError, match="resources that only exist on its original computer"):
+        restarted.recover(session.id, worker.id, allow_recreate=True)
+    assert restarted.control.store.get_task(task.id).execution_project is None
+    assert restarted.control.store.get_run(run.id) == before
+    assert restarted.remote.acquire_lease(worker.id) is None
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_plan_recovery_only_reopens_a_prepared_local_workspace(tmp_path: Path, prepared: bool) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    portable_task, remote = remote_task(tmp_path, first)
+    local_id = first.control.local_computer.id
+    pending = first.session_factory.begin(SessionCreateRequest(
+        project_id=portable_task.project_id, computer_id=local_id, task_mode="plan", prompt="Plan", engine_id="fake",
+    ), CREDS, "fake", "fake-model")
+    if prepared:
+        first.session_factory.complete(pending, lambda: False, deleted=lambda: False)
+    restarted = service_with(tmp_path, FakeEngine())
+    options = restarted.recovery_plan(pending.session_id).options
+    assert [(option.computer.id, option.mode) for option in options] == ([(local_id, "restore")] if prepared else [])
+    with pytest.raises(RuntimeError, match="Plan mode"):
+        restarted.recover(pending.session_id, remote.id, allow_recreate=True)
+    if prepared:
+        reopened = restarted.recover(pending.session_id)
+        assert (reopened.computer_id, reopened.task_mode, reopened.run_status) == (local_id, "plan", "ready")
+    else:
+        with pytest.raises(RuntimeError, match="no prepared workspace"):
+            restarted.recover(pending.session_id)
+        assert restarted.get_session(pending.session_id).run_status == "interrupted"
+
+
+def test_old_assignment_cannot_recover_or_lease_a_plan_on_a_worker(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    task, remote = remote_task(tmp_path, service)
+    service.store.update_session(task.id, lambda current: setattr(current, "task_mode", "plan"))
+    run = service.control.store.get_run(task.run_id)
+    run.status = RunStatus.recovering
+    service.control.store.save_run(run)
+    assert service.recovery_plan(task.id).options == []
+    with pytest.raises(RuntimeError, match="Plan mode"):
+        service.recover(task.id, remote.id, allow_recreate=True)
+    assert service.remote.acquire_lease(remote.id) is None
+    stopped = service.control.store.get_run(run.id)
+    assert stopped.status == RunStatus.failed and stopped.lease_id is None
 
 
 def test_restart_preserves_a_remote_approval_even_with_a_stale_session_computer(tmp_path: Path) -> None:

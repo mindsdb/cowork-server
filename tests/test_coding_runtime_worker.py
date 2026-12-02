@@ -330,10 +330,14 @@ def test_runtime_client_gives_up_redelivery_on_a_rejected_event() -> None:
     assert attempts == [1]
 
 
-def test_live_lease_retries_claim_checkpoint_and_ack_after_a_restart(tmp_path: Path) -> None:
+def test_live_lease_retries_claim_checkpoint_and_ack_after_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     lease, _ = _lease_only("restart")
-    lease.run.lease_expires_at = utc_now() - timedelta(seconds=1)
-    renewed = (utc_now() + timedelta(seconds=30)).isoformat()
+    now = utc_now()
+    monkeypatch.setattr("cowork.coding.runtime_client.utc_now", lambda: now)
+    lease.run.lease_expires_at = now + timedelta(milliseconds=250)
+    renewed = (now + timedelta(seconds=30)).isoformat()
     cancel = RuntimeCommand(id="cancel", kind="cancel", run_id=lease.run.id, epoch=lease.run.epoch)
     calls: dict[str, list[dict]] = {"status": [], "claim": [], "ack": [], "checkpoint": []}
 
@@ -344,6 +348,9 @@ def test_live_lease_retries_claim_checkpoint_and_ack_after_a_restart(tmp_path: P
         if operation == "status":
             return httpx.Response(200, json={"lease_expires_at": renewed})
         if len(calls[operation]) == 1:
+            if operation == "claim":
+                # The engine reports progress while the first command poll is outstanding.
+                client.event(lease, "status", {"status": "running"})
             raise httpx.ReadError("response lost during restart")
         if operation == "claim":
             return httpx.Response(200, json={"items": [cancel.model_dump(mode="json")]})
@@ -356,7 +363,6 @@ def test_live_lease_retries_claim_checkpoint_and_ack_after_a_restart(tmp_path: P
             "https://control.example.test", RuntimeIdentity("remote-computer", "token", "Remote"),
             http, sleep=lambda delay: None,
         )
-        client.event(lease, "status", {"status": "running"})
         [claimed] = client.commands(lease)
         engine = Mock()
         CodeOnlyRuntime(tmp_path, client)._route_command(lease, engine, Mock(), "turn-1", threading.Event(), claimed)

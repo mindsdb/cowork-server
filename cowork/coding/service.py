@@ -78,6 +78,7 @@ from cowork.coding.workspace_mode import without_in_place, without_worktree, wor
 from cowork.coding.workspace_retention import RetentionPolicy, WorkspaceRetention
 from cowork.coding.workspace_usage import WorkspaceUsage
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.services.skills import CodeSkillService
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +212,7 @@ class CodingService(
             self.store,
             self.projects,
             self.get_session,
+            self.session_factory,
         )
         self.task_delivery = TaskDeliveryService(
             self.store,
@@ -575,12 +577,13 @@ class CodingService(
         computer_id: str | None = None,
         *,
         allow_recreate: bool = False,
+        code_skills: CodeSkillService | None = None,
     ) -> CodingSession:
-        return self.remote.recover(
-            session_id,
-            computer_id,
-            allow_recreate=allow_recreate,
-        )
+        # Mode changes and recovery must agree on where this task may run.
+        with self.runtimes.session_lock(session_id):
+            return self.remote.recover(
+                session_id, computer_id, allow_recreate=allow_recreate, code_skills=code_skills,
+            )
 
     def resolve_approval(self, session_id: str, approval_id: str, decision: ApprovalDecision) -> CodingSession:
         session = self.get_session(session_id)

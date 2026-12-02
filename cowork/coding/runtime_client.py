@@ -181,7 +181,6 @@ class RemoteRuntimeClient:
     ) -> httpx.Response:
         """Retry only the fenced request; a command's engine action has already run before its ack."""
         attempt = 0
-        expires_at = lease.run.lease_expires_at
         while True:
             attempt += 1
             try:
@@ -194,6 +193,8 @@ class RemoteRuntimeClient:
                 if isinstance(exc, RuntimeClientError) and exc.status_code not in _RETRYABLE_STATUSES:
                     raise
                 delay = min(0.5 * attempt, 2.0)
+                # Another event can renew the lease while this request is in flight.
+                expires_at = lease.run.lease_expires_at
                 if expires_at is None:
                     if attempt >= _UNCONFIRMED_LEASE_ATTEMPTS:
                         raise
