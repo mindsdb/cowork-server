@@ -38,10 +38,13 @@ SHUTDOWN_GRACE_SECONDS = 5
 # the app's lifespan shutdown, which ends the turns in progress.
 STDIN_CLOSED_DRAIN_SECONDS = 1
 # How long the process lives once the desktop app's pipe has closed and the
-# server has started, whatever its shutdown is still doing: under the 5 s a
-# stopped server has to go. A pipe that closes during startup lets startup
-# finish first (_stop_for_closed_stdin).
-STDIN_CLOSED_EXIT_SECONDS = 4.5
+# server has started, whatever its shutdown is still doing. The desktop's stop
+# spends up to 1 s asking the server to checkpoint Code mode tasks before it
+# sends SIGTERM and closes the pipe, so 1 s plus this, plus the 0.3 s for
+# child processes below, stays under the 5 s a stopped server has to go. A
+# pipe that closes during startup lets startup finish first
+# (_stop_for_closed_stdin).
+STDIN_CLOSED_EXIT_SECONDS = 3.5
 # How long that forced exit waits for this server's child processes to end
 # before it kills them.
 STDIN_CLOSED_CHILDREN_SECONDS = 0.3
