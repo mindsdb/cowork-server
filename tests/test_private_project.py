@@ -3585,6 +3585,66 @@ def test_a_turns_copy_leaves_out_a_skills_library_root_installed_below_a_folder_
 
 @posix_only
 @pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("case", ["a-file-the-kernel-wont-let-the-user-read", "a-folder-the-user-cant-search"])
+def test_a_turns_copy_leaves_out_alone_an_entry_of_a_library_root_installed_that_the_user_cant_read(
+    tmp_path, monkeypatch, case
+):
+    # The user reads root's entry by its bits, with the search bit too for a
+    # folder, and by the kernel, which an access list can make say no.
+    skills = _a_library_root_installed(monkeypatch, tmp_path)
+    skill = tmp_path / "lib-skills" / "linked-skill"
+    if case == "a-folder-the-user-cant-search":
+        entry = skill / "docs"
+        entry.mkdir()
+        (entry / "guide.md").write_text("Read me.\n", encoding="utf-8")
+        entry.chmod(0o744)
+    else:
+        entry = skill / "run.py"
+        real_access = os.access
+
+        def access(path, mode, *, dir_fd=None, effective_ids=False, follow_symlinks=True):
+            if dir_fd is None and os.fspath(path) == str(entry):
+                return False
+            return real_access(path, mode, dir_fd=dir_fd, effective_ids=effective_ids, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(os, "access", access)
+    report_identities_as(monkeypatch, entry, uid=0, gid=OTHER_GID)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert outcome.left_out is None
+    assert SkippedSkillEntry(entry, SkillCopySkip.ROOT_OWNED) in outcome.skipped
+    assert not (tmp_path / "snapshot" / "linked-skill" / entry.name).exists()
+    assert (tmp_path / "snapshot" / "linked-skill" / "SKILL.md").is_file()
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_leaves_out_a_skill_whose_link_led_elsewhere_while_it_was_judged(tmp_path, monkeypatch):
+    # The link is followed only to the entry its resolution reached. When
+    # that isn't the one the stat through the link found, something on the
+    # way changed between the two, and the copy reads neither.
+    skills = tmp_path / "project" / "skills"
+    skills.mkdir(parents=True)
+    library = _a_library_root_installed(monkeypatch, tmp_path / "elsewhere").resolve()
+    (skills / "linked").symlink_to(library / "linked-skill", target_is_directory=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    real_resolve = private_project._resolve_link
+
+    def resolve_elsewhere(here: Path, held: str):
+        return real_resolve(here, held)._replace(seen=os.lstat(other))
+
+    monkeypatch.setattr(private_project, "_resolve_link", resolve_elsewhere)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert outcome.left_out == SkippedSkillEntry(skills / "linked", SkillCopySkip.CHANGED)
+    assert list((tmp_path / "snapshot").iterdir()) == []
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
 def test_a_turns_copy_leaves_out_roots_file_in_a_folder_of_the_users_that_roots_skills_link_leads_to(
     tmp_path, monkeypatch
 ):
@@ -5017,8 +5077,13 @@ _ROOT_LINK_CASES = {
     "an-administrators-link-to-the-users-file": ("elsewhere", 0o600, None, None),
     "to-roots-file-its-group-can-write": ("elsewhere", 0o664, 0, "roots_writable"),
     "to-roots-file-the-user-cant-read": ("elsewhere", 0o600, 0, "roots_unreadable"),
+    "to-roots-file-the-kernel-wont-let-the-user-read": ("elsewhere", 0o644, 0, "roots_unreadable"),
     "to-nothing": ("elsewhere", None, 0, "roots_unreadable"),
     "to-another-accounts-file-in-a-sticky-folder": ("public", 0o644, OTHER_UID, "roots_link_refused"),
+    # In a sticky folder others can write, only root's or the user's entry
+    # passes: another account could have made any other name there.
+    "to-an-administrators-file-in-a-sticky-folder": ("public", 0o644, ADMIN_UID, "roots_link_refused"),
+    "to-nothing-in-a-sticky-folder": ("public", None, 0, "roots_link_refused"),
     "through-a-folder-whose-group-holds-another-account": ("shared", 0o644, 0, "roots_link_refused"),
     "through-a-folder-whose-group-holds-the-user-and-an-administrator": ("team", 0o644, 0, None),
     "whose-resolution-fails": ("elsewhere", 0o644, 0, "unchecked"),
@@ -5075,6 +5140,16 @@ def test_a_desktop_settings_chain_judges_a_link_root_made_in_the_anton_home_by_w
         report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID, link_targets=True)
     if owner is not None:
         report_paths_as(monkeypatch, target, uid=owner, gid=OTHER_GID)
+    if case == "to-roots-file-the-kernel-wont-let-the-user-read":
+        # The bits let the user read, and an access list says no.
+        real_access = os.access
+
+        def access(path, mode, *, dir_fd=None, effective_ids=False, follow_symlinks=True):
+            if dir_fd is None and os.fspath(path) == str(target):
+                return False
+            return real_access(path, mode, dir_fd=dir_fd, effective_ids=effective_ids, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(os, "access", access)
     if case in _ROOT_LINK_RESOLUTION_ERRORS:
         real_lstat = os.lstat
         failure = _ROOT_LINK_RESOLUTION_ERRORS[case]
@@ -5108,6 +5183,47 @@ def test_a_desktop_settings_chain_judges_a_link_root_made_in_the_anton_home_by_w
     else:
         assert message.endswith('run sudo chown -R "$USER" ~/.anton/, and restart Cowork')
     assert "Remove it" not in message
+
+
+@posix_only
+@pytest.mark.parametrize("change", ["another-link-at-its-name", "the-same-link-changed"])
+def test_a_desktop_settings_chain_leaves_out_a_link_root_made_that_changes_while_it_is_judged(
+    legacy_home, monkeypatch, caplog, change
+):
+    # The link counts by where it led when it was read. Another link put at
+    # its name meanwhile, or the same link given another owner, was never
+    # judged, so the check asks the user to try again.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy_home.chmod(0o755)
+    folder = legacy_home / "elsewhere"
+    folder.mkdir()
+    folder.chmod(0o755)
+    target = folder / "settings.env"
+    target.write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
+    target.chmod(0o644)
+    legacy = legacy_home / ".anton" / ".env"
+    legacy.symlink_to(target)
+    report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID, link_targets=True)
+    report_paths_as(monkeypatch, target, uid=0, gid=OTHER_GID)
+    real_resolve = private_project._resolve_link
+
+    def resolve_then_change(here: Path, held: str):
+        resolved = real_resolve(here, held)
+        if change == "another-link-at-its-name":
+            swapped = legacy.with_name(".env.swapped")
+            swapped.symlink_to(target)
+            os.replace(swapped, legacy)
+        else:
+            # Its change time moves, as a chown of the link would move it.
+            os.utime(legacy, follow_symlinks=False)
+        return resolved
+
+    monkeypatch.setattr(private_project, "_resolve_link", resolve_then_change)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert _env_file_chain() == [str(legacy_home / ".cowork" / ".env"), ".env"]
+    assert [reason for reason, _shown, _message in _settings_left_out(caplog)] == ["unchecked"]
 
 
 @posix_only
