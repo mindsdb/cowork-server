@@ -50,6 +50,9 @@ EVENT_FIELDS = frozenset(
         "trace_id",
         "method",
         "route",
+        # The host an outbound fetch went to, never its full URL, which can
+        # carry credentials (cowork.services.providers.fetch_minds_models).
+        "host",
         "duration_ms",
         "user_id",
         "organization_id",
@@ -96,6 +99,14 @@ EVENT_FIELDS = frozenset(
         "purpose",
         "requested_ttl_seconds",
         "ttl_seconds",
+        # A .env line the launch environment overrides: its file, the name as
+        # the line spells it, and its value (cowork.server.lifespan).
+        "env_file",
+        "env_name",
+        "env_value",
+        # The .env names cowork.cli.main dropped because they spell a launch
+        # environment name in another case, names only.
+        "env_names",
     ]
 )
 HEALTH_PATHS = frozenset(
@@ -220,7 +231,7 @@ def _event_schema(logger, method_name, event_dict):
     for field in EVENT_FIELDS:
         value = event_dict.get(field)
         if (
-            field in ("artifact_slugs", "touched")
+            field in ("artifact_slugs", "touched", "env_names")
             and isinstance(value, (list, tuple))
             and all(type(slug) is str for slug in value)
         ):

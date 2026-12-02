@@ -7,7 +7,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import dotenv
 import pytest
 import yaml
 from pydantic import BaseModel
@@ -241,12 +240,10 @@ def test_pdf_settings_the_server_started_with_are_the_ones_it_keeps(monkeypatch,
 
 
 def _cli_loads_dotenv(monkeypatch: pytest.MonkeyPatch, *, env_path: Path) -> None:
-    """Make the CLI's load_dotenv() read ``env_path``.
+    """Make the CLI's .env search (find_dotenv) find ``env_path``, which its
+    load_dotenv() then reads.
 
     On the desktop the server is installed under COWORK_HOME, so the CLI's
-    load_dotenv() finds <COWORK_HOME>/.env walking up from the package.
+    search finds <COWORK_HOME>/.env walking up from the package.
     """
-    real_load_dotenv = dotenv.load_dotenv
-    monkeypatch.setattr(
-        dotenv, "load_dotenv", lambda **kwargs: real_load_dotenv(dotenv_path=env_path, **kwargs)
-    )
+    monkeypatch.setattr(cli, "find_dotenv", lambda: str(env_path))
