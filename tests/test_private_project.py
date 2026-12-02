@@ -272,6 +272,25 @@ def test_the_machines_own_account_aliases_name_only_the_machines_own_accounts(ma
     assert sddl_is_owner_only(sddl, user_sid=user_sid) is False
 
 
+@windows_only
+def test_the_machines_own_account_domain_is_read_and_names_its_own_administrator_on_windows(project):
+    # The real lookup of the computer's own name. Windows writes the
+    # machine's own administrator as LA in SDDL, as a runner's account may be,
+    # so a domain that can't be read would leave its owner-only list to the
+    # apply at every use.
+    private_project._machine_account_domain.cache_clear()
+
+    domain = private_project._machine_account_domain()
+
+    assert domain is not None and re.fullmatch(r"S-1-5-21-\d+-\d+-\d+", domain), domain
+    administrator = f"{domain}-500"
+    assert sddl_is_owner_only("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)", user_sid=administrator)
+    anton = project / ".anton"
+    anton.mkdir()
+    _protect(project)
+    assert sddl_is_owner_only(_windows_sddl(anton), user_sid=windows_user_sid())
+
+
 @pytest.mark.parametrize("alias", ["OW", "LS", "NS", "AU", "BU", "WD", "CO", "IU"])
 def test_a_grant_to_any_alias_but_the_three_owners_is_not_owner_only(alias):
     # SDDL writes these accounts and groups by alias. None is SYSTEM,
