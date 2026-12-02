@@ -1124,7 +1124,7 @@ class AppSettings(Settings):
     # webSecurity:false so no Origin header is sent — not needed here.
     # Override for cloud/VPC:  COWORK_ALLOWED_ORIGINS='["https://app.example.com"]'
     # Use ["*"] only when an ingress controller enforces origin filtering upstream.
-    allowed_origins: list[str] = Field(
+    allowed_origins: Annotated[list[str], NoDecode] = Field(
         default=[],
         validation_alias=AliasChoices("COWORK_ALLOWED_ORIGINS"),
         description=(
@@ -1132,6 +1132,17 @@ class AppSettings(Settings):
             "Defaults to localhost on COWORK_LISTEN_PORT and COWORK_RENDERER_PORT."
         ),
     )
+
+    # NoDecode leaves the JSON to this validator, which sees only the value
+    # that won. pydantic-settings would otherwise decode the field in every
+    # source, so a malformed .env line the launch environment overrides
+    # (cowork.launch_switches) would still stop the start.
+    @field_validator("allowed_origins", mode="before")
+    @classmethod
+    def _decode_allowed_origins(cls, value: object) -> object:
+        if isinstance(value, str):
+            return json.loads(value)
+        return value
 
     @model_validator(mode="after")
     def _default_allowed_origins(self) -> "AppSettings":

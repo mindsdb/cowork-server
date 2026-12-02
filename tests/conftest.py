@@ -311,10 +311,14 @@ def launch_environment_restored(monkeypatch):
     every COWORK_* and MINDSHUB_* variable out of os.environ into
     cowork.common.launch_environment; afterwards this puts the variables and
     the captured values back, so later tests in this worker see the
-    environment conftest built."""
+    environment conftest built. The ignored .env lines and dropped names the
+    launch records (cowork.launch_switches) are put back too."""
+    from cowork import launch_switches
     from cowork.common import launch_environment
 
     monkeypatch.setattr(launch_environment, "_captured", launch_environment._captured)
+    monkeypatch.setattr(launch_switches, "_ignored", launch_switches._ignored)
+    monkeypatch.setattr(launch_switches, "_dropped", launch_switches._dropped)
     saved = {
         name: value
         for name, value in os.environ.items()

@@ -17,6 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -312,7 +313,7 @@ _CLI = """
 import functools, json, os, sys
 import uvicorn
 uvicorn.run = lambda *a, **k: print("UVICORN_STARTED")
-from cowork import app_secret, cli
+from cowork import app_secret, cli, launch_switches
 app_secret.read_handoff_from_stdin = functools.partial(app_secret.read_handoff_from_stdin, timeout=1.0)
 cli.main()
 handoff = app_secret.held_handoff()
@@ -321,6 +322,7 @@ print("HELD" + json.dumps({
     "auth_token": handoff.auth_token if handoff else None,
     "app_secret": app_secret.get_app_secret(),
 }))
+print("IGNORED" + json.dumps([[line.file, line.name, line.value] for line in launch_switches.ignored_env_lines()]))
 """
 
 
@@ -328,7 +330,14 @@ _ROOT = Path(__file__).resolve().parents[1]
 
 
 def _cli_env(tmp_path: Path, flag: str | None) -> dict[str, str]:
-    env = {name: value for name, value in os.environ.items() if name != app_secret.STDIN_FLAG}
+    # Without COWORK_REQUIRE_AUTH, which conftest turns off for the tests in
+    # this process: a hand-off start whose environment turns it off refuses
+    # to start, and the desktop app never does.
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in (app_secret.STDIN_FLAG, "COWORK_REQUIRE_AUTH")
+    }
     # The child runs in tmp_path, so without this it imports whatever cowork
     # the interpreter finds, which in a shared virtualenv is another checkout.
     env["PYTHONPATH"] = str(_ROOT)
@@ -338,21 +347,27 @@ def _cli_env(tmp_path: Path, flag: str | None) -> dict[str, str]:
     return env
 
 
+def _printed(*, stdout: str, prefix: str) -> Any:
+    line = next(line for line in stdout.splitlines() if line.startswith(prefix))
+    return json.loads(line[len(prefix):])
+
+
 def _held(stdout: str) -> dict:
-    line = next(line for line in stdout.splitlines() if line.startswith("HELD"))
-    return json.loads(line[len("HELD"):])
+    return _printed(stdout=stdout, prefix="HELD")
 
 
 class TestCli:
     """cowork.cli.main in a child process with uvicorn stubbed out, so the
     real startup order (flag, hand-off, .env, settings, scrub) is what runs."""
 
-    def _run(self, tmp_path: Path, flag: str | None, stdin: str) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self, tmp_path: Path, flag: str | None, stdin: str, *, launched_with: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
         (tmp_path / "home").mkdir(exist_ok=True)
         return subprocess.run(
             [sys.executable, "-c", _CLI],
             input=stdin, capture_output=True, text=True,
-            env=_cli_env(tmp_path, flag), cwd=tmp_path, timeout=60, check=False,
+            env={**_cli_env(tmp_path, flag), **(launched_with or {})}, cwd=tmp_path, timeout=60, check=False,
         )
 
     def test_value_2_holds_the_hand_off(self, tmp_path):
@@ -373,6 +388,47 @@ class TestCli:
         assert result.stderr.strip().splitlines() == [
             f"{app_secret.SERVER_REFUSAL_PREFIX}the desktop app's launch hand-off needs local tenancy, "
             "and the settings name org tenancy (COWORK_TENANCY_MODE)"
+        ]
+
+    @pytest.mark.parametrize("name", ["COWORK_REQUIRE_AUTH", "cowork_require_auth"])
+    def test_value_2_with_auth_off_in_the_launch_environment_exits_with_one_line(self, tmp_path, name):
+        """The desktop app sets COWORK_REQUIRE_AUTH=true in the launch
+        environment, so a hand-off start whose environment turns it off
+        stops with one line the desktop shows. Settings fold names with
+        str.lower(), so another spelling of the name counts too."""
+        result = self._run(tmp_path, "2", _line(GOOD), launched_with={name: "false"})
+        assert result.returncode != 0
+        assert "UVICORN_STARTED" not in result.stdout
+        assert result.stderr.strip().splitlines() == [
+            f"{app_secret.SERVER_REFUSAL_PREFIX}the desktop app's launch hand-off needs bearer auth on, "
+            "and the launch environment turns it off (COWORK_REQUIRE_AUTH)"
+        ]
+
+    def test_value_2_with_auth_off_only_in_the_env_file_starts(self, tmp_path):
+        """Agent code can write cowork-home's .env, so a line there does not
+        stop the start: with the hand-off the bearer check is on whatever the
+        settings say (TestCreateApp)."""
+        (tmp_path / "home").mkdir()
+        (tmp_path / "home" / ".env").write_text("COWORK_REQUIRE_AUTH=false\n", encoding="utf-8")
+        result = self._run(tmp_path, "2", _line(GOOD))
+        assert result.returncode == 0, result.stderr
+        assert "UVICORN_STARTED" in result.stdout
+        assert _held(result.stdout)["protocol"] == 2
+        assert _printed(stdout=result.stdout, prefix="IGNORED") == []
+
+    def test_value_2_names_each_env_line_the_launch_environment_overrides(self, tmp_path):
+        """COWORK_REQUIRE_AUTH=false in cowork-home's .env and in the working
+        folder's, which settings and load_dotenv both read, and true in the
+        launch environment: the server starts and holds one line per file."""
+        (tmp_path / "home").mkdir()
+        (tmp_path / "home" / ".env").write_text("COWORK_REQUIRE_AUTH=false\n", encoding="utf-8")
+        (tmp_path / ".env").write_text("COWORK_REQUIRE_AUTH=false\n", encoding="utf-8")
+        result = self._run(tmp_path, "2", _line(GOOD), launched_with={"COWORK_REQUIRE_AUTH": "true"})
+        assert result.returncode == 0, result.stderr
+        assert "UVICORN_STARTED" in result.stdout
+        assert _printed(stdout=result.stdout, prefix="IGNORED") == [
+            [str((tmp_path / "home" / ".env").resolve()), "COWORK_REQUIRE_AUTH", "false"],
+            [str((tmp_path / ".env").resolve()), "COWORK_REQUIRE_AUTH", "false"],
         ]
 
     @pytest.mark.parametrize(
