@@ -4757,7 +4757,9 @@ def test_a_desktop_task_move_leaves_its_artifacts_while_the_old_anton_holds_anot
 # ── files from before the upgrade in the user's own folders ─────────────────
 
 
-def _fresh_python(script: str, *args: str, home: Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def _fresh_python(
+    script: str, *args: str, home: Path, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     """Run ``script`` with ``args`` in a new interpreter that imports this checkout.
 
     Its home folder and working folder are ``home``, and it gets none of the

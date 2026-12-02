@@ -2099,9 +2099,9 @@ def _copy_skill_entry(
     What such a link leads to is in a library (``in_a_library``), and so is
     each entry in a folder of root's or an administrator's below it, which
     no other account can write; an entry in a folder of the user's isn't,
-    since a team may share it. Any other link is left out alone: one whose target
-    another account owns, or that leads through such a folder or to root's
-    entry with a write bit (LINK_TARGET_NOT_THE_USERS), and a link to
+    since a team may share it. Any other link is left out alone: one whose
+    target another account owns, or that leads through such a folder or to
+    root's entry with a write bit (LINK_TARGET_NOT_THE_USERS), and a link to
     nothing. Root's or an administrator's entry that isn't a link is copied
     in a library when it has no group or other write bit and the user can
     read it, and is left out alone as ROOT_OWNED when not, and anywhere in
