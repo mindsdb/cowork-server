@@ -9,12 +9,13 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
 import httpx
 
-from cowork.coding.contracts import TaskCapability
+from cowork.coding.contracts import TaskCapability, utc_now
 from cowork.coding.control_models import (
     RUNTIME_PROTOCOL_VERSION,
     ComputerCapabilities,
@@ -31,7 +32,7 @@ from cowork.coding.shells import shell_inventory
 from cowork.common.paths import open_fd
 
 
-_EVENT_DELIVERY_ATTEMPTS = 3
+_UNCONFIRMED_LEASE_ATTEMPTS = 3
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 
 
@@ -164,41 +165,52 @@ class RemoteRuntimeClient:
                 payload=payload or {},
             )
             try:
-                self._deliver(event)
+                response = self._post_on_lease(
+                    lease, f"runs/{event.run_id}/events", event.model_dump(mode="json"),
+                )
+                # Each accepted event renews the server's fence. Keep its actual
+                # expiry so command polls can survive a restart even on long turns.
+                expires_at = response.json().get("lease_expires_at")
+                if expires_at:
+                    lease.run.lease_expires_at = datetime.fromisoformat(expires_at)
             finally:
                 self._sequences[lease.run.id] = sequence
 
-    def _deliver(self, event: RuntimeEvent) -> None:
-        """Redeliver the same event id on transient failures; the control plane deduplicates it."""
-
-        for attempt in range(1, _EVENT_DELIVERY_ATTEMPTS + 1):
+    def _post_on_lease(
+        self, lease: RuntimeLease, path: str, payload: dict[str, object], *, params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        """Retry only the fenced request; a command's engine action has already run before its ack."""
+        attempt = 0
+        expires_at = lease.run.lease_expires_at
+        while True:
+            attempt += 1
             try:
                 response = self.client.post(
-                    self._url(f"runs/{event.run_id}/events"),
-                    headers=self._headers(),
-                    json=event.model_dump(mode="json"),
+                    self._url(path), params=params, headers=self._headers(), json=payload,
                 )
-            except httpx.TransportError:
-                if attempt == _EVENT_DELIVERY_ATTEMPTS:
+                self._raise(response)
+                return response
+            except (httpx.TransportError, RuntimeClientError) as exc:
+                if isinstance(exc, RuntimeClientError) and exc.status_code not in _RETRYABLE_STATUSES:
                     raise
-            else:
-                if response.status_code not in _RETRYABLE_STATUSES or attempt == _EVENT_DELIVERY_ATTEMPTS:
-                    self._raise(response)
-                    return
-            self._sleep(0.5 * attempt)
+                delay = min(0.5 * attempt, 2.0)
+                if expires_at is None:
+                    if attempt >= _UNCONFIRMED_LEASE_ATTEMPTS:
+                        raise
+                elif utc_now() + timedelta(seconds=delay) >= expires_at:
+                    raise
+                self._sleep(delay)
 
     def commands(self, lease: RuntimeLease) -> list[RuntimeCommand]:
-        response = self.client.post(
-            self._url(f"runs/{lease.run.id}/commands/claim"),
+        response = self._post_on_lease(
+            lease, f"runs/{lease.run.id}/commands/claim",
             params={"computer_id": self.identity.computer_id},
-            headers=self._headers(),
-            json={
+            payload={
                 "protocol_version": RUNTIME_PROTOCOL_VERSION,
                 "lease_id": lease.lease_id,
                 "epoch": lease.run.epoch,
             },
         )
-        self._raise(response)
         return [RuntimeCommand.model_validate(item) for item in response.json().get("items", [])]
 
     def acknowledge(
@@ -208,11 +220,10 @@ class RemoteRuntimeClient:
         result: dict[str, object] | None = None,
         error: str | None = None,
     ) -> None:
-        response = self.client.post(
-            self._url(f"runs/{lease.run.id}/commands/ack"),
+        self._post_on_lease(
+            lease, f"runs/{lease.run.id}/commands/ack",
             params={"computer_id": self.identity.computer_id},
-            headers=self._headers(),
-            json={
+            payload={
                 "protocol_version": RUNTIME_PROTOCOL_VERSION,
                 "lease_id": lease.lease_id,
                 "epoch": lease.run.epoch,
@@ -221,7 +232,6 @@ class RemoteRuntimeClient:
                 "error": error,
             },
         )
-        self._raise(response)
 
     def inference_endpoint(self, lease: RuntimeLease) -> str:
         return self._url(f"computers/{self.identity.computer_id}/runs/{lease.run.id}/inference")

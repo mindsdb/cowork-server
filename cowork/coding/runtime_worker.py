@@ -14,7 +14,7 @@ import httpx
 
 from cowork.coding.context import classify_engine_failure, goal_status_text
 from cowork.coding.approvals import ApprovalBroker, read_only_refusal
-from cowork.coding.contracts import PERMISSION_LABELS, CodingEvent, EventType, PermissionMode
+from cowork.coding.contracts import PERMISSION_LABELS, ApprovalDecision, CodingEvent, EventType, PermissionMode
 from cowork.coding.control_models import RuntimeCommand
 from cowork.coding.engines.base import (
     EngineCredentials,
@@ -439,11 +439,15 @@ class CodeOnlyRuntime:
         while not stop.wait(1):
             try:
                 for command in self._take_commands(lease):
-                    self._route_command(lease, session, operations, turn_id, cancelled, command)
+                    if stop.is_set():
+                        # The turn ended during the poll. Its idle loop owns this claim.
+                        self._defer_command(command)
+                    else:
+                        self._route_command(lease, session, operations, turn_id, cancelled, command)
                 if stop.is_set():
                     return
                 self.client.event(lease, "checkpoint", {"activeTurn": turn_id})
-            except RuntimeClientError:
+            except (RuntimeClientError, httpx.TransportError):
                 return
 
     def _route_command(
@@ -542,18 +546,21 @@ class CodeOnlyRuntime:
         decision: dict[str, str] = {}
         with self._approval_lock:
             self._approval_waiters[approval_id] = (resolved, decision)
-        self.client.event(lease, "status", {"status": "awaiting_approval"})
-        self.client.event(lease, "approval", {
-            "approvalId": approval_id,
-            "method": method,
-            "params": params or {},
-        })
-        deadline = time.monotonic() + self._approval_timeout_seconds
         try:
+            self.client.event(lease, "status", {"status": "awaiting_approval"})
+            self.client.event(lease, "approval", {
+                "approvalId": approval_id,
+                "method": method,
+                "params": params or {},
+            })
+            deadline = time.monotonic() + self._approval_timeout_seconds
             while time.monotonic() < deadline:
                 if resolved.wait(timeout=5):
                     self.client.event(lease, "status", {"status": "running"})
-                    return {"decision": decision.get("decision", "decline")}
+                    approved = decision.get("decision") in {
+                        ApprovalDecision.approve_once, ApprovalDecision.approve_session,
+                    }
+                    return {"decision": "accept" if approved else "decline"}
                 self.client.event(lease, "checkpoint", {"waitingForApproval": approval_id})
             # The engine will continue after receiving the decline. Persist
             # that transition before returning so the control plane and UI do

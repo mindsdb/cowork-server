@@ -176,7 +176,9 @@ def test_a_task_left_preparing_by_a_stopped_app_is_interrupted_on_restart(
 
     # A second service over the same root stands in for the next app launch;
     # the first process's preparation thread never finishes.
-    restarted = service_with(tmp_path, FakeEngine())
+    first.queue_turn(created.id, "/compact")
+    engine = FakeEngine()
+    restarted = service_with(tmp_path, engine)
     recovered = restarted.get_session(created.id)
 
     assert recovered.status == SessionStatus.interrupted
@@ -186,6 +188,12 @@ def test_a_task_left_preparing_by_a_stopped_app_is_interrupted_on_restart(
     assert restarted.recovery_plan(created.id).options == []
     with pytest.raises(RuntimeError, match="Start a new task"):
         restarted.submit_turn(created.id, "Try again", CREDS)
+    with pytest.raises(RuntimeError, match="Start a new task"):
+        restarted.submit_turn(created.id, "/status", CREDS)
+    with pytest.raises(RuntimeError, match="Start a new task"):
+        restarted.run_next_queued(created.id, CREDS)
+    assert [item.prompt for item in restarted.get_session(created.id).queued_instructions] == ["/compact"]
+    assert not engine.opened.is_set()
     with pytest.raises(RuntimeError, match="Start a new task"):
         restarted.recover(created.id)
     assert restarted.get_session(created.id).run_id == created.run_id

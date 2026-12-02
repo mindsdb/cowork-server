@@ -348,9 +348,9 @@ class CodingTurnOperations:
         ``announced`` means the prompt is already in the timeline, as it is for
         a new task's first turn.
         """
-        # A released workspace is rebuilt before validation reads its files.
-        self.ensure_workspace(session_id, reserved=maintenance_reserved)
         intent = self._validated_command_intent(self.get_session(session_id), prompt, attachments)
+        # Reject invalid commands before rebuilding a released workspace.
+        self.ensure_workspace(session_id, reserved=maintenance_reserved)
         if intent.runs_immediately:
             if maintenance_reserved:
                 return self.commands.run_immediate(session_id, intent, prompt, credentials, announced=announced)
