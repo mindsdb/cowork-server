@@ -229,14 +229,12 @@ class CodingTurnOperations:
         attachments: list[InputReference] | tuple[InputReference, ...] = (),
     ) -> CodingSession:
         session = self.get_session(session_id)
-        intent = self._validated_command_intent(session, prompt, attachments)
-        if not intent.runs_immediately:
-            # A read-only command such as /status must not roll a finished task
-            # into a fresh run; only real turns continue the task.
-            session = self._continue_completed_task(session)
         if self._is_remote(session):
+            intent = self._validated_command_intent(session, prompt, attachments)
+            if not intent.runs_immediately:
+                session = self._continue_completed_task(session)
             return self.remote.queue_turn(session, prompt, attachments, intent)
-        return self._submit_turn(session_id, prompt, credentials, attachments)
+        return self._submit_turn(session_id, prompt, credentials, attachments, continue_completed=True)
 
     def _continue_completed_task(self, session: CodingSession) -> CodingSession:
         if not session.run_id:
@@ -700,11 +698,6 @@ class CodingTurnOperations:
                 if not session.queued_instructions:
                     return session
                 instruction = session.queued_instructions[0]
-                intent = self._validated_command_intent(session, instruction.prompt, instruction.attachments)
-                if not intent.runs_immediately:
-                    # Same rule as submit_turn: a queued /status or /compact
-                    # must not roll a finished task into a fresh run.
-                    session = self._continue_completed_task(session)
                 target_id = instruction.id
                 self.store.update_session(
                     session_id,
@@ -717,6 +710,7 @@ class CodingTurnOperations:
                         credentials,
                         instruction.attachments,
                         maintenance_reserved=True,
+                        continue_completed=True,
                     )
                 except Exception:
                     queued_instruction = instruction

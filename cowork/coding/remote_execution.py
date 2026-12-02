@@ -22,6 +22,7 @@ from cowork.coding.contracts import (
     TaskWorkspace,
 )
 from cowork.coding.control_models import (
+    RecoveryPlan,
     RunStatus,
     RuntimeCommand,
     RuntimeEvent,
@@ -204,11 +205,20 @@ class RemoteExecutionCoordinator:
         )
         return self.get_session(session.id)
 
-    def recovery_plan(self, session_id: str):
+    def _missing_local_workspace(self, session: CodingSession) -> bool:
+        return session.computer_id == self.control.local_computer.id and not session.workspace_path
+
+    def recovery_plan(self, session_id: str) -> RecoveryPlan:
         session = self.get_session(session_id)
         if not session.run_id:
             raise RuntimeError("This task does not have a recoverable run")
-        return self.control.recovery_plan(session.run_id)
+        plan = self.control.recovery_plan(session.run_id)
+        if self._missing_local_workspace(session):
+            # A portable task can still be recreated from Git on another computer.
+            plan.options = [option for option in plan.options if option.mode == "recreate"]
+            if plan.options:
+                plan.options[0].recommended = True
+        return plan
 
     def recover(
         self,
@@ -244,6 +254,8 @@ class RemoteExecutionCoordinator:
                 target = eligible[0].id
             else:
                 raise RuntimeError("No online computer can restore this task with its selected resources")
+        if target == run.computer_id and self._missing_local_workspace(session):
+            raise RuntimeError("This task has no prepared workspace to restore. Start a new task.")
         recovered = self.control.recover_run(run.id, target, allow_recreate=allow_recreate)
 
         def mark_restored(current: CodingSession) -> None:

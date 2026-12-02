@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 
-from cowork.coding.contracts import CodingEvent, CodingSession, SessionStatus, utc_now
+from cowork.coding.contracts import CodingEvent, CodingSession, utc_now
 
 MAX_EVENTS = 6_000
 MAX_EVENT_FILE_BYTES = 32 * 1024 * 1024
@@ -140,6 +140,7 @@ class CodingStore:
             if update is not None:
                 update(session)
             if event.source_event_id and event.source_event_id in source_ids:
+                session.event_count = max(session.event_count, last_sequence)
                 self.save_session(session)
                 return next(item for item in self.events_after(session_id) if item.source_event_id == event.source_event_id)
             event.seq = max(session.event_count, last_sequence) + 1
@@ -187,26 +188,6 @@ class CodingStore:
             self._changed.wait(timeout=timeout)
             return self.events_after(session_id, after)
 
-    def reconcile_interrupted(self) -> list[str]:
-        """A new server process cannot own a previous process's active turn.
-        Marks each such task interrupted and returns their ids."""
-        interrupted: list[str] = []
-        for session in self.list_sessions():
-            if session.status not in {SessionStatus.running, SessionStatus.awaiting_approval}:
-                continue
-            interrupted.append(session.id)
-            self.append_event(
-                session.id,
-                CodingEvent(
-                    type="session",
-                    title="Task interrupted",
-                    text="The app stopped while this task was running. Send a follow-up to resume the same coding session.",
-                    phase="failed",
-                ),
-                self._mark_interrupted,
-            )
-        return interrupted
-
     def _compact_events(self, session: CodingSession) -> None:
         path = self._events_path(session.id)
         events = self.events_after(session.id, 0)[-MAX_EVENTS // 2 :]
@@ -234,10 +215,3 @@ class CodingStore:
         if version != 1:
             raise ValueError(f"unsupported coding session schema {version}")
         return CodingSession.model_validate(raw)
-
-    @staticmethod
-    def _mark_interrupted(session: CodingSession) -> None:
-        session.status = SessionStatus.interrupted
-        session.active_turn_id = None
-        session.pending_approval = None
-        session.pending_question = None

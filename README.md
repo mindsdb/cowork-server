@@ -634,6 +634,12 @@ The three writes declare `WindowProof`. In MindsHub mode a write also takes the 
 
 A project also keeps Code mode's settings in nullable `code_*` columns: connections, environment, skill sources, playbook, default engine, model, reasoning effort, permission mode and workspace mode. NULL reads as `CodeProject`'s default. No route writes them yet, and `/projects` responses leave them out.
 
+### Code mode tasks on local and remote computers
+
+The desktop computer advertises `max_concurrent_runs: null`. Code mode can start or fork another task while other local tasks are running. A remote worker advertises how many runs it supports. The bundled worker advertises one.
+
+After a force-quit or power loss, the next launch marks the local runs that were active as interrupted. Send a follow-up to resume a task in its prepared workspace. If the app stopped before it prepared the workspace, start a new task. A remote worker with a live lease keeps its pending approvals and can continue on that lease after a desktop restart.
+
 ### The desktop launch
 
 The desktop app starts this server with `cowork-server` (`cowork.cli.main`) and hands it its per-launch secrets on stdin, never in the environment or a file (`cowork/app_secret.py`). `COWORK_APP_SECRET_STDIN` in the spawn environment says what the one stdin line carries. The server reads the flag before any `.env` file joins its environment, since agent code can write `<COWORK_HOME>/.env`. `cowork-server` takes no arguments: `--help` and `--version` answer and exit before anything starts, and any other argument stops it with a usage error, so a mistyped flag never starts a server against a real Cowork home.
