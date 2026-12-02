@@ -11,6 +11,7 @@ import io
 import logging
 import os
 import pkgutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -317,10 +318,13 @@ def launch_environment_restored(monkeypatch):
     cowork.common.launch_environment; afterwards this puts the variables and
     the captured values back, so later tests in this worker see the
     environment conftest built. The ignored .env lines and dropped names the
-    launch records (cowork.launch_switches) are put back too."""
+    launch records (cowork.launch_switches) are put back too. cowork.cli.main
+    parses sys.argv, which holds pytest's own arguments, so this sets it to a
+    bare cowork-server, as the desktop runs it."""
     from cowork import launch_switches
     from cowork.common import launch_environment
 
+    monkeypatch.setattr(sys, "argv", ["cowork-server"])
     monkeypatch.setattr(launch_environment, "_captured", launch_environment._captured)
     monkeypatch.setattr(launch_switches, "_ignored", launch_switches._ignored)
     monkeypatch.setattr(launch_switches, "_dropped", launch_switches._dropped)
@@ -333,6 +337,30 @@ def launch_environment_restored(monkeypatch):
     for name in [name for name in os.environ if name.startswith(launch_environment.SCRUBBED_PREFIXES)]:
         del os.environ[name]
     os.environ.update(saved)
+
+
+@pytest.fixture
+def uvicorn_stubbed(monkeypatch):
+    """For a test that runs cowork.cli.main in this process: the uvicorn
+    Config it builds leaves this process's logging alone, and Server.run
+    serves nothing and reports the server started. Returns each Config
+    cli.main built, in order."""
+    import uvicorn
+
+    configs: list[uvicorn.Config] = []
+    real_config = uvicorn.Config
+
+    def build(app, **kwargs):
+        config = real_config(app, **{**kwargs, "log_config": None})
+        configs.append(config)
+        return config
+
+    def run(self, sockets=None):
+        self.started = True
+
+    monkeypatch.setattr(uvicorn, "Config", build)
+    monkeypatch.setattr(uvicorn.Server, "run", run)
+    return configs
 
 
 @pytest.fixture

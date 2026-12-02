@@ -1,12 +1,24 @@
 """CLI entry points for cowork server and developer setup commands."""
 
+import argparse
+import atexit
+import functools
+import logging
 import os
+import sys
+import threading
+import time
+from collections.abc import Sequence
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from typing import NoReturn
 
 import uvicorn
 from dotenv import find_dotenv, load_dotenv
+from uvicorn.main import STARTUP_FAILURE
 
 from cowork import app_secret, launch_switches
+from cowork.coding.processes import terminate_descendants
 from cowork.common.launch_environment import scrub_launch_environment
 from cowork.common.settings.app_settings import (
     EXPORT_PDF_ENGINE_VAR,
@@ -20,9 +32,33 @@ from cowork.dev_setup import run_dev_setup
 # Long enough for in-flight requests to finish, short enough that a supervisor
 # never has to escalate to SIGKILL.
 SHUTDOWN_GRACE_SECONDS = 5
+# The desktop app closes its pipe when it quits or crashes, and also when it
+# stops this server. After a quit or a crash nobody reads the responses still
+# open. After a stop the window may, but an open event stream never ends by
+# itself, so a longer wait would only spend the 5 s the server has to go. The
+# wait for open responses shrinks to this, and the rest of the time goes to
+# the app's lifespan shutdown, which ends the turns in progress.
+STDIN_CLOSED_DRAIN_SECONDS = 1
+# How long the process lives once the desktop app's pipe has closed and the
+# server has started, whatever its shutdown is still doing. The desktop's stop
+# spends up to 1 s asking the server to checkpoint Code mode tasks before it
+# sends SIGTERM and closes the pipe, so 1 s plus this, plus the 0.3 s for
+# child processes below, stays under the 5 s a stopped server has to go. A
+# pipe that closes during startup lets startup finish first
+# (_stop_for_closed_stdin).
+STDIN_CLOSED_EXIT_SECONDS = 3.5
+# How long that forced exit waits for this server's child processes to end
+# before it kills them.
+STDIN_CLOSED_CHILDREN_SECONDS = 0.3
+_STARTED_POLL_SECONDS = 0.05
+
+_log = logging.getLogger(__name__)
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
+    """Run the server. ``argv`` defaults to ``sys.argv[1:]``, as the
+    ``cowork-server`` console script runs it."""
+    _parse_arguments(argv)
     # The environment the server was started with, before the .env file below
     # joins it: settings read it above every .env file, so a .env line for a
     # name set here has no effect.
@@ -112,18 +148,121 @@ def main() -> None:
     # A SIGTERM from the desktop, a logout or a system shutdown must end the
     # process even while a task's event stream is still open; without a bound
     # uvicorn waits for that connection forever and keeps the port.
-    uvicorn.run(
+    config = uvicorn.Config(
         "cowork.server:app",
         host=host,
         port=port,
         reload=False,
         # Left unset, uvicorn takes a worker count from WEB_CONCURRENCY, which
-        # the .env file can set, and each worker process reads the PDF
-        # settings afresh.
+        # the .env file can set. Server.run below serves in this process
+        # whatever the count, but a count above 1 sets the config's
+        # use_subprocess, and on Windows uvicorn then runs the server on the
+        # selector event loop, which can't start a subprocess: anton's cells
+        # and artifact backends would fail to launch.
         workers=1,
         log_config=str(Path(__file__).with_name("logging.json")),
         timeout_graceful_shutdown=SHUTDOWN_GRACE_SECONDS,
     )
+    server = uvicorn.Server(config)
+    stdin_closed = threading.Event()
+    # Only when the launch hand-off says the desktop holds stdin open.
+    app_secret.watch_pipe(
+        on_closed=functools.partial(_stop_for_closed_stdin, server=server, stdin_closed=stdin_closed)
+    )
+    # What uvicorn.run does for one process without reload.
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if stdin_closed.is_set():
+        _end_after_closed_stdin(code=0 if server.started else STARTUP_FAILURE)
+    if not server.started:
+        sys.exit(STARTUP_FAILURE)
+
+
+def _parse_arguments(argv: Sequence[str] | None) -> None:
+    """Answer --help and --version, and refuse any other argument, before
+    anything starts: the stdin read, the settings and the database included.
+    The server takes its configuration from the environment and .env files
+    alone, so a mistyped flag must not start it against a real Cowork home."""
+    parser = argparse.ArgumentParser(
+        prog="cowork-server",
+        description=(
+            "Run the Cowork server. It takes no arguments: its configuration comes from the "
+            "environment and from <COWORK_HOME>/.env (COWORK_HOME defaults to ~/.cowork)."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"cowork-server {_server_version()}")
+    parser.parse_args(argv)
+
+
+def _server_version() -> str:
+    try:
+        return version("cowork-server")
+    except PackageNotFoundError:
+        # A source checkout run without installing the package.
+        return "unknown"
+
+
+def _stop_for_closed_stdin(*, server: uvicorn.Server, stdin_closed: threading.Event) -> None:
+    """Stop the server the way a SIGTERM does, then end the process if its
+    shutdown runs past STDIN_CLOSED_EXIT_SECONDS.
+
+    Runs on the thread that watches stdin (cowork.app_secret.watch_pipe),
+    which is a daemon thread, so a shutdown that finishes in time ends the
+    process (_end_after_closed_stdin) before the wait below does.
+
+    A pipe that closes while the server is still starting lets the startup
+    finish, its migrations included: a migration cut in half can leave a
+    database the next start refuses. Uvicorn finishes a startup whatever
+    should_exit says and then runs its shutdown, so the deadline counts from
+    the moment the server has started. A startup that fails returns from
+    Server.run, and cli.main ends the process.
+
+    A forced exit skips what the lifespan shutdown had left, such as closing
+    Code mode runtimes and launched artifact backends, and the exit handlers.
+    So it first stops this process's child processes, those in sessions of
+    their own included.
+    """
+    stdin_closed.set()
+    # Uvicorn reads the bound when its shutdown starts, after should_exit.
+    server.config.timeout_graceful_shutdown = STDIN_CLOSED_DRAIN_SECONDS
+    server.should_exit = True
+    while not server.started:
+        time.sleep(_STARTED_POLL_SECONDS)
+    time.sleep(STDIN_CLOSED_EXIT_SECONDS)
+    _log.error(
+        "Server shutdown overran after the desktop app closed stdin; exiting now",
+        extra={"event": "desktop_stdin_closed_forced_exit"},
+    )
+    try:
+        terminate_descendants(os.getpid(), timeout=STDIN_CLOSED_CHILDREN_SECONDS)
+    except Exception:
+        _log.exception("Could not stop the server's child processes before the forced exit")
+    os._exit(1)
+
+
+def _end_after_closed_stdin(*, code: int) -> NoReturn:
+    """End the process once the server stopped because the desktop app
+    closed stdin, without the rest of the interpreter's exit.
+
+    The exit handlers run first (logging's flush, multiprocessing's child
+    cleanup, weakref finalizers). Two steps of a normal exit are skipped.
+    The first is threading._shutdown, which runs threading's exit hooks
+    (concurrent.futures pools finish their queued work) and joins every
+    non-daemon thread. So a non-daemon thread still running here, such as an
+    AnyIO worker thread still running a ``def`` route, ends mid-work instead
+    of being joined. The second is the teardown that frees this server's
+    objects, about 1 to 1.5 s of CPU on a fresh server, which the 5 s budget
+    may not have left after the lifespan shutdown. Python threads stop
+    running during that teardown, so _stop_for_closed_stdin's deadline could
+    not cut it short either.
+    """
+    atexit._run_exitfuncs()
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.flush()
+    os._exit(code)
 
 
 def dev_setup_main() -> None:
