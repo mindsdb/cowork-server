@@ -552,7 +552,7 @@ def test_no_new_raw_read_of_a_scrubbed_variable():
 _LAUNCH = """
 import json, os, subprocess, sys
 import uvicorn
-uvicorn.run = lambda *a, **k: None
+uvicorn.Server.run = lambda self, *a, **k: setattr(self, "started", True)
 import cowork
 from cowork import cli
 cli.main()

@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import uvicorn
 import yaml
 from pydantic import BaseModel
 
@@ -108,15 +107,13 @@ def test_an_engine_other_than_render_refuses_startup(monkeypatch):
         create_app()
 
 
-def test_the_cli_refuses_to_start_before_serving(monkeypatch):
-    served: list[str] = []
-    monkeypatch.setattr(cli.uvicorn, "run", lambda app, **_: served.append(app))
+def test_the_cli_refuses_to_start_before_serving(monkeypatch, uvicorn_stubbed):
     monkeypatch.setenv(EXPORT_PDF_ENGINE_VAR, "render")
     monkeypatch.setenv(EXPORT_RENDER_URL_VAR, "ftp://render.internal/")
 
     with pytest.raises(ValueError, match=EXPORT_RENDER_URL_VAR):
         cli.main()
-    assert served == []
+    assert uvicorn_stubbed == []
 
 
 def test_a_refused_render_url_stays_out_of_the_error():
@@ -170,7 +167,7 @@ def test_pdf_settings_only_in_the_dotenv_chain_offer_no_pdf_in_a_fresh_process(t
     assert engine == "None"
 
 
-def test_pdf_settings_written_through_settings_raw_offer_no_pdf_after_a_restart(monkeypatch, tmp_path):
+def test_pdf_settings_written_through_settings_raw_offer_no_pdf_after_a_restart(monkeypatch, tmp_path, uvicorn_stubbed):
     from cowork.api.v1.endpoints import settings as settings_endpoint
     from cowork.db.session import get_open_session
 
@@ -190,7 +187,6 @@ def test_pdf_settings_written_through_settings_raw_offer_no_pdf_after_a_restart(
         session.close()
 
     _cli_loads_dotenv(monkeypatch, env_path=env_path)
-    monkeypatch.setattr(cli.uvicorn, "run", lambda app, **_: None)
     cli.main()
 
     # The server read its PDF settings before the .env joined the environment...
@@ -202,30 +198,27 @@ def test_pdf_settings_written_through_settings_raw_offer_no_pdf_after_a_restart(
     assert load_export_pdf_settings(environ=os.environ).engine is None
 
 
-def test_a_dotenv_that_sets_web_concurrency_still_serves_in_one_process(monkeypatch, tmp_path):
-    # uvicorn reads WEB_CONCURRENCY as it starts, after the .env joined the
-    # environment, and each worker process it starts reads the PDF settings
-    # afresh.
+def test_a_dotenv_that_sets_web_concurrency_keeps_the_event_loop_that_starts_subprocesses(
+    monkeypatch, tmp_path, uvicorn_stubbed
+):
+    # uvicorn reads WEB_CONCURRENCY as it builds its Config, after the .env
+    # joined the environment. cli.main serves in one process whatever the
+    # count, but a count above 1 sets use_subprocess, and on Windows uvicorn
+    # then runs the server on the selector event loop, which can't start the
+    # subprocesses anton's cells and artifact backends need.
     env_path = tmp_path / ".env"
     env_path.write_text(PDF_LINES + "WEB_CONCURRENCY=2\n", encoding="utf-8")
     monkeypatch.setenv("WEB_CONCURRENCY", "")
     monkeypatch.delenv("WEB_CONCURRENCY")
     _cli_loads_dotenv(monkeypatch, env_path=env_path)
-    configs: list[uvicorn.Config] = []
-    # uvicorn.run builds this Config, and starts worker processes when its count is over 1.
-    monkeypatch.setattr(
-        cli.uvicorn,
-        "run",
-        lambda app, **kwargs: configs.append(uvicorn.Config(app, **{**kwargs, "log_config": None})),
-    )
 
     cli.main()
 
     assert os.environ["WEB_CONCURRENCY"] == "2"
-    assert [config.workers for config in configs] == [1]
+    assert [(config.workers, config.use_subprocess) for config in uvicorn_stubbed] == [(1, False)]
 
 
-def test_pdf_settings_the_server_started_with_are_the_ones_it_keeps(monkeypatch, tmp_path):
+def test_pdf_settings_the_server_started_with_are_the_ones_it_keeps(monkeypatch, tmp_path, uvicorn_stubbed):
     """The .env's render URL never replaces the one the server started with:
     not in the cached settings, and not in the launch values the server reads
     once the launch has moved its own variables out of the environment."""
@@ -234,7 +227,6 @@ def test_pdf_settings_the_server_started_with_are_the_ones_it_keeps(monkeypatch,
     monkeypatch.setenv(EXPORT_PDF_ENGINE_VAR, "render")
     monkeypatch.setenv(EXPORT_RENDER_URL_VAR, "http://127.0.0.1:9000")
     _cli_loads_dotenv(monkeypatch, env_path=env_path)
-    monkeypatch.setattr(cli.uvicorn, "run", lambda app, **_: None)
 
     cli.main()
 

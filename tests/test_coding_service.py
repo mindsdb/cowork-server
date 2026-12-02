@@ -1608,6 +1608,58 @@ def test_service_shutdown_marks_an_active_turn_interrupted(tmp_path: Path) -> No
     assert sum(event.title == "Task interrupted" for event in service.events(created.id).items) == 1
 
 
+def test_a_stream_that_raises_once_shutdown_closes_its_runtime_leaves_the_task_interrupted(tmp_path: Path) -> None:
+    """The app's shutdown asks every running turn to cancel and to stop as
+    interrupted, then closes the runtimes, and a closed Codex client makes the
+    turn's stream raise. The task stays interrupted, with its resume notice,
+    after close_all and after a restart; it is not "Task stopped"."""
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    engine.block_until_release = True
+    engine.events_error_when_closed = True
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=1)
+
+    service.close_all()
+    wait_for_turn_thread(created.id)
+
+    closed = wait_for_run_to_follow(service, created.id)
+    assert (closed.status, closed.run_status) == (SessionStatus.interrupted, "interrupted")
+    titles = [event.title for event in service.events(created.id).items]
+    assert "Task interrupted" in titles
+    assert "Task stopped" not in titles
+    restarted = service_with(tmp_path, FakeEngine())
+    after_restart = restarted.get_session(created.id)
+    assert (after_restart.status, after_restart.run_status) == (SessionStatus.interrupted, "interrupted")
+
+
+def test_a_restart_after_the_server_died_mid_turn_interrupts_the_run_too(tmp_path: Path) -> None:
+    """A server that dies before close_all leaves the task and its run
+    running. The next start marks the task interrupted, and its run follows,
+    so the task reads as interrupted and not as working."""
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    engine.block_until_release = True
+    # The first server never gets past this turn while the test runs, as if
+    # it had died there.
+    engine.release_timeout = 60
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=1)
+    running = wait_for_run_to_follow(service, created.id)
+    assert (running.status, running.run_status) == (SessionStatus.running, "running")
+
+    restarted = service_with(tmp_path, FakeEngine())
+
+    after_restart = restarted.get_session(created.id)
+    assert (after_restart.status, after_restart.run_status) == (SessionStatus.interrupted, "interrupted")
+
+
 def test_terminal_replays_output_and_shares_runtime_across_turns(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     engine = FakeEngine()
