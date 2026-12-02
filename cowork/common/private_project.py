@@ -4665,7 +4665,8 @@ def _protect_windows_directory(handle, *, path: Path, relative: str) -> _Windows
     whole, in one call, with one protected from the parent's that grants
     SYSTEM, Administrators and the user full control. Plain deny entries
     stay; an entry with a condition goes, whether it allows or denies, and so
-    does an object deny entry (_owner_only_entries): dropping a deny entry
+    do an object deny entry and a deny entry with no rights
+    (_owner_only_entries): dropping a deny entry
     only gives SYSTEM, Administrators or the user more, never another
     account. Every other grant goes, OWNER RIGHTS and a grant to another
     account included, whoever added it, as the ticket's Windows check
