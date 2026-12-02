@@ -4028,6 +4028,91 @@ def test_a_turns_copy_of_a_skills_link_above_its_own_folder_never_enters_the_cop
     assert not (destination / "scratch" / "project-skills").exists()
 
 
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_of_a_link_back_to_the_skills_folder_never_copies_that_folder_again(tmp_path):
+    # The folder the copy reads is never entered a second time, so a link in
+    # a skill to its own skills/ stops there instead of copying every skill
+    # once more below it.
+    project = tmp_path / "project"
+    skill = _plant_skill(project, "a")
+    _plant_skill(project, "b")
+    (skill / "up").symlink_to("..", target_is_directory=True)
+
+    outcomes = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    by_name = {outcome.skill.name: outcome for outcome in outcomes}
+    assert by_name["a"].left_out is None
+    assert by_name["a"].skipped == (SkippedSkillEntry(skill / "up", SkillCopySkip.LOOP),)
+    assert _copied(tmp_path / "snapshot") == ["a", "a/SKILL.md", "b", "b/SKILL.md"]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_never_reads_in_place_a_store_skill_that_another_accounts_link_leads_to(
+    tmp_path, monkeypatch
+):
+    # Only the user's own link to a store skill makes the turn read that
+    # skill in place. Another account's link at the same name is its entry
+    # in the user's skills, and leaves the skill out.
+    store_skill = _plant_skill(tmp_path / "home", "deploy")
+    skills = tmp_path / "project" / "skills"
+    skills.mkdir(parents=True)
+    (skills / "deploy").symlink_to(store_skill, target_is_directory=True)
+    report_entries_as_another_accounts(monkeypatch, "deploy")
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot", store_skills=[store_skill])
+
+    assert outcome.in_store is None
+    assert outcome.left_out == SkippedSkillEntry(skills / "deploy", SkillCopySkip.ANOTHER_ACCOUNT)
+    assert list((tmp_path / "snapshot").iterdir()) == []
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_skill_file_or_stats_below_a_skills_own_folder_counts_toward_its_total(tmp_path, monkeypatch):
+    # Only the SKILL.md and stats.json anton reads, at the top of a skill,
+    # sit outside the totals. Files of those names deeper down count, or a
+    # library of many such folders would pass every limit.
+    skills = tmp_path / "skills"
+    skill = _plant_skill(tmp_path, "s")
+    _write_bytes(skill / "docs" / "SKILL.md", 60)
+    _write_bytes(skill / "docs" / "stats.json", 60)
+    monkeypatch.setattr(private_project, "SKILL_COPY_SKILL_MAX_BYTES", 100)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert outcome.left_out is None
+    assert outcome.skipped == (SkippedSkillEntry(skill / "docs" / "stats.json", SkillCopySkip.OVER_TOTAL),)
+    assert _copied(tmp_path / "snapshot") == ["s", "s/SKILL.md", "s/docs", "s/docs/SKILL.md"]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_leaves_out_a_skill_whose_file_grew_between_its_check_and_its_open(tmp_path, monkeypatch):
+    # The copy reads at most the size its check found. A file that grew
+    # since is no longer the file it checked, and a copy of its first bytes
+    # would be a file the user never wrote.
+    skills = tmp_path / "skills"
+    skill = _plant_skill(tmp_path, "s")
+    notes = skill / "notes.md"
+    notes.write_text("checked\n", encoding="utf-8")
+    real_open = private_project.dir_open
+
+    def grow_then_open(folder, name, flags, mode=0o777):
+        if name == notes.name:
+            with notes.open("a", encoding="utf-8") as more:
+                more.write("added after the check\n")
+        return real_open(folder, name, flags, mode)
+
+    monkeypatch.setattr(private_project, "dir_open", grow_then_open)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert outcome.left_out == SkippedSkillEntry(notes, SkillCopySkip.CHANGED)
+    assert list((tmp_path / "snapshot").iterdir()) == []
+
+
 def _files_made(monkeypatch) -> list[Path]:
     """The paths private_project makes a file at by dir_open, from now on."""
     made: list[Path] = []
