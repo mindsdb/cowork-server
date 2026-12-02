@@ -63,7 +63,8 @@
           "supports_refresh": true,
           "supports_revoke": true,
           "redirect_host": "localhost",
-          "redirect_port": 47297
+          "redirect_port": 47297,
+          "redirect_relay_path": "/v1/oauth/slack/desktop-callback"
         }
       },
       {
@@ -112,7 +113,8 @@
           "supports_refresh": true,
           "supports_revoke": true,
           "redirect_host": "localhost",
-          "redirect_port": 47297
+          "redirect_port": 47297,
+          "redirect_relay_path": "/v1/oauth/slack/desktop-callback"
         }
       },
       {
