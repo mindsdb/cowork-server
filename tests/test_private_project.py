@@ -6370,8 +6370,18 @@ _ROOTS_ANTON_HOME_LEFT_OUT = (
 )
 
 
+#: What the chain finds for root's .env in a ~/.anton root owns, by case.
+_IN_AN_ANTON_HOME_ROOT_OWNS = {
+    "roots-file-the-user-can-read": "roots_anton_home",
+    "roots-file-its-group-can-write": "roots_writable",
+    "roots-link": "roots_anton_home",
+    "roots-link-to-a-file-its-group-can-write": "roots_writable",
+    "roots-link-to-another-accounts-file": "roots_link_refused",
+}
+
+
 @posix_only
-@pytest.mark.parametrize("case", ["roots-file-the-user-can-read", "roots-file-its-group-can-write", "roots-link"])
+@pytest.mark.parametrize("case", list(_IN_AN_ANTON_HOME_ROOT_OWNS))
 def test_a_desktop_settings_chain_gives_the_chown_command_for_roots_env_in_an_anton_home_root_owns(
     legacy_home, monkeypatch, caplog, case
 ):
@@ -6380,7 +6390,11 @@ def test_a_desktop_settings_chain_gives_the_chown_command_for_roots_env_in_an_an
     # root's folder, so the warning gives the command that makes ~/.anton and
     # what it holds the user's, as anton's start gives it for root's
     # ~/.anton, and never says to remove the file. Before, the warning said
-    # "Remove it, or make it yours" and named no command.
+    # "Remove it, or make it yours" and named no command. Root's link there
+    # is judged by where it leads, as in a ~/.anton the user owns: after the
+    # command, root's link to root's file its group or others can write in
+    # ~/.anton is the user's own link to the user's own file, which the
+    # settings read, so the warning asks the user to check that file first.
     from cowork.common.settings.app_settings import _env_file_chain
 
     legacy = legacy_home / ".anton" / ".env"
@@ -6390,6 +6404,17 @@ def test_a_desktop_settings_chain_gives_the_chown_command_for_roots_env_in_an_an
         mine.write_text(text, encoding="utf-8")
         legacy.symlink_to(mine)
         report_entries_as_roots(monkeypatch, ".env")
+    elif case.startswith("roots-link-to-"):
+        target = legacy.with_name(".env.real")
+        target.write_text(text, encoding="utf-8")
+        legacy.symlink_to(target.name)
+        if case == "roots-link-to-a-file-its-group-can-write":
+            target.chmod(0o664)
+            report_identities_as(monkeypatch, target, uid=0, gid=OTHER_GID)
+        else:
+            target.chmod(0o644)
+            report_identities_as(monkeypatch, target, uid=OTHER_UID)
+        report_identities_as(monkeypatch, legacy, uid=0)
     else:
         legacy.write_text(text, encoding="utf-8")
         legacy.chmod(0o664 if case == "roots-file-its-group-can-write" else 0o644)
@@ -6401,17 +6426,46 @@ def test_a_desktop_settings_chain_gives_the_chown_command_for_roots_env_in_an_an
     assert _env_file_chain() == [str(legacy_home / ".cowork" / ".env"), ".env"]
     [(reason, shown, message)] = _settings_left_out(caplog)
     assert shown == "~/.anton/.env"
-    if case == "roots-file-its-group-can-write":
+    assert reason == _IN_AN_ANTON_HOME_ROOT_OWNS[case]
+    if reason == "roots_writable":
         # Another account may have written it, so the warning asks the user
         # to check it before the command makes it theirs.
-        assert reason == "roots_writable"
         assert "check what it holds before you make it yours" in message
+    elif reason == "roots_link_refused":
+        # The user can delete the link once the command makes it theirs.
+        assert "then delete it" in message
     else:
-        assert reason == "roots_anton_home"
         assert message.startswith(_ROOTS_ANTON_HOME_LEFT_OUT)
+        assert "another account" not in message.split(". ")[0]
     assert 'sudo chown -R "$USER" ~/.anton/' in message
     assert "Remove it" not in message
-    assert "another account" not in message.split(". ")[0]
+
+
+@posix_only
+def test_a_desktop_settings_chain_names_an_administrators_env_in_an_anton_home_root_owns_as_an_administrators(
+    legacy_home, monkeypatch, caplog
+):
+    # Only root's own entries in a ~/.anton root owns get the command that
+    # makes ~/.anton the user's, as anton gives it only for uid 0. An
+    # administrator's file there is named as an administrator's, and since
+    # root owns the folder that holds it, its warning says to remove it with
+    # sudo.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy = legacy_home / ".anton" / ".env"
+    legacy.write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
+    legacy.chmod(0o644)
+    _use_directory(monkeypatch, _directory(admin=True))
+    report_entries_as_another_accounts(monkeypatch, ".env", uid=ADMIN_UID)
+    report_folders_as_another_accounts(monkeypatch, uid=0)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert _env_file_chain() == [str(legacy_home / ".cowork" / ".env"), ".env"]
+    [(reason, shown, message)] = _settings_left_out(caplog)
+    assert (reason, shown) == ("administrators", "~/.anton/.env")
+    assert "root or an administrator owns it" in message
+    assert "Remove it, with sudo if root owns the folder that holds it, or make it yours" in message
+    assert "sudo chown" not in message
 
 
 @posix_only

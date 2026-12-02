@@ -1117,13 +1117,17 @@ class UsersFile(StrEnum):
     #: EMFILE or ENAMETOOLONG. It is left unread.
     UNCHECKED = "unchecked"
     #: In a ``~/.anton`` root owns, as running anton with sudo before
-    #: ``~/.anton`` existed leaves it, root's entry with one name that isn't
-    #: a regular file its group or others can write (that one is
-    #: ROOTS_WRITABLE), and any name in such a ``~/.anton`` the user can't
-    #: search, as anton makes it 0700, where nothing shows what the name
-    #: holds. The user can't remove an entry from root's folder, and the
-    #: command that makes ``~/.anton`` the user's makes the entry the user's
-    #: too (ROOTS_ANTON_HOME_FIX). It is left unread until then.
+    #: ``~/.anton`` existed leaves it, root's entry with one name that the
+    #: other ROOTS_ values don't name: root's regular file its group or
+    #: others can write is ROOTS_WRITABLE, and root's link there is judged by
+    #: where it leads, so one that leads to such a file is ROOTS_WRITABLE and
+    #: one that leads through a folder another account can write, or to
+    #: another account's entry, is ROOTS_LINK_REFUSED. So is any name in such
+    #: a ``~/.anton`` the user can't search, as anton makes it 0700, where
+    #: nothing shows what the name holds. The user can't remove an entry from
+    #: root's folder, and the command that makes ``~/.anton`` the user's makes
+    #: the entry the user's too (ROOTS_ANTON_HOME_FIX). It is left unread
+    #: until then.
     ROOTS_ANTON_HOME = "roots_anton_home"
     #: A name in a folder the user may not search or list, other than a
     #: ``~/.anton`` root owns (ROOTS_ANTON_HOME), so nothing shows whose
@@ -1141,7 +1145,8 @@ class UsersFile(StrEnum):
     #: entry in a ``~/.anton`` another account owns, where the command that
     #: makes ``~/.anton`` the user's would make that account's entries the
     #: user's too; or one in a ``~/.anton`` the user owns that is neither
-    #: root's regular file nor a link.
+    #: root's regular file nor a link. Its warning says to remove it, with
+    #: sudo when root owns the folder that holds it, or to make it the user's.
     ADMINISTRATORS = "administrators"
     #: Anything else, such as another account's file, or a link to one.
     NOT_THE_USERS = "not_the_users"
@@ -1261,13 +1266,18 @@ def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
     Root's or an administrator's file or link with another name, which any
     account can give root's file on macOS, is OTHER_NAME. In a ``~/.anton``
     root owns, as running anton with sudo before ``~/.anton`` existed leaves
-    it, root's regular file its group or others can write is ROOTS_WRITABLE,
-    and root's other entry with one name is ROOTS_ANTON_HOME: the user can't
-    remove either from root's folder, so each warning gives the command that
-    makes ``~/.anton`` the user's (ROOTS_ANTON_HOME_FIX), as anton's start
-    gives it for root's ``~/.anton``. Any name in a ``~/.anton`` root owns
-    that the user can't search, as anton makes it 0700, is ROOTS_ANTON_HOME
-    too (_in_a_folder_the_user_cant_open). Root's or an administrator's other
+    it, root's entry with one name never counts, and the user can't remove
+    it from root's folder, so each warning gives the command that makes
+    ``~/.anton`` the user's (ROOTS_ANTON_HOME_FIX), as anton's start gives it
+    for root's ``~/.anton`` (_roots_entry_in_roots_anton_home). Root's
+    regular file there that its group or others can write is
+    ROOTS_WRITABLE, and so is root's link there that leads to such a file,
+    since the warning asks the user to check what the file holds first.
+    Root's link there that leads through a folder another account can
+    write, or to another account's entry, is ROOTS_LINK_REFUSED. Any other
+    entry of root's there is ROOTS_ANTON_HOME, and so is any name there when
+    the user can't search that ``~/.anton``, as anton makes it 0700
+    (_in_a_folder_the_user_cant_open). Root's or an administrator's other
     entries the rules above don't take are ADMINISTRATORS, such as an
     administrator's file in ``~/.anton``, root's file in a ``~/.anton``
     another account owns, or root's file in any other folder, such as a
@@ -1298,9 +1308,9 @@ def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
             home_owner = _anton_home_owner(folder, anton_home)
             if home_owner != euid:
                 if home_owner == 0 and seen.st_uid == 0:
-                    if stat.S_ISREG(seen.st_mode) and seen.st_mode & _SHARED_WRITE_BITS:
-                        return _JudgedFile(UsersFile.ROOTS_WRITABLE)
-                    return _JudgedFile(UsersFile.ROOTS_ANTON_HOME)
+                    return _JudgedFile(
+                        _roots_entry_in_roots_anton_home(folder, path.name, seen=seen, anton_home=anton_home)
+                    )
                 return _JudgedFile(UsersFile.ADMINISTRATORS)
             if stat.S_ISLNK(seen.st_mode):
                 return _roots_link_in_the_anton_home(folder, path.name, seen=seen, anton_home=anton_home)
@@ -1322,6 +1332,36 @@ def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
         return _JudgedFile(_in_a_folder_the_user_cant_open(path, anton_home))
     except OSError:
         return _JudgedFile(UsersFile.NOT_THE_USERS)
+
+
+def _roots_entry_in_roots_anton_home(
+    folder: PinnedDir, name: str, *, seen: os.stat_result, anton_home: Path
+) -> UsersFile:
+    """What root's entry ``name`` with one name, whose lstat is ``seen``, is in a ``~/.anton`` root owns, the open ``folder``.
+
+    No such entry counts: the user can't remove one from root's folder, and
+    the command that makes ``~/.anton`` the user's (ROOTS_ANTON_HOME_FIX)
+    makes it the user's. Root's regular file that its group or others can
+    write is ROOTS_WRITABLE, so its warning asks the user to check what it
+    holds before that command makes the settings read it. Root's link is
+    judged by where it leads (_roots_link_in_the_anton_home), as in a
+    ``~/.anton`` the user owns. One that leads to root's or an
+    administrator's file with such a write bit is ROOTS_WRITABLE too: when
+    that file is in ``~/.anton``, the command makes the link and the file
+    the user's, and the settings then read the file. One that leads through
+    a folder another account can write, or to another account's entry, is
+    ROOTS_LINK_REFUSED, whose warning says to delete it after the command,
+    and one whose resolution failed is UNCHECKED. Anything else is
+    ROOTS_ANTON_HOME.
+    """
+    if stat.S_ISLNK(seen.st_mode):
+        found = _roots_link_in_the_anton_home(folder, name, seen=seen, anton_home=anton_home).found
+        if found in (UsersFile.ROOTS_WRITABLE, UsersFile.ROOTS_LINK_REFUSED, UsersFile.UNCHECKED):
+            return found
+        return UsersFile.ROOTS_ANTON_HOME
+    if stat.S_ISREG(seen.st_mode) and seen.st_mode & _SHARED_WRITE_BITS:
+        return UsersFile.ROOTS_WRITABLE
+    return UsersFile.ROOTS_ANTON_HOME
 
 
 def _in_a_folder_the_user_cant_open(path: Path, anton_home: Path) -> UsersFile:
@@ -1602,7 +1642,7 @@ _SETTINGS_FILE_LEFT_OUT = {
     UsersFile.ADMINISTRATORS: (
         "Left %s out of the settings: root or an administrator owns it, and Cowork takes such an entry as yours "
         "only in a ~/.anton you own, as a regular file root made there or a link root or an administrator made "
-        "there. Remove it, or make it yours, and restart Cowork"
+        "there. Remove it, with sudo if root owns the folder that holds it, or make it yours, and restart Cowork"
     ),
     UsersFile.NOT_THE_USERS: (
         "Left %s out of the settings: another account owns it, or it is a link to a file that isn't "
