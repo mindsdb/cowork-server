@@ -1399,6 +1399,20 @@ class AppSettings(Settings):
             return None
         return value
 
+    desktop_sandbox: Literal["off", "on"] = Field(
+        default="off",
+        validation_alias=AliasChoices("COWORK_DESKTOP_SANDBOX"),
+        description=(
+            "Whether the agent's code runs under macOS Seatbelt on a single-user "
+            "desktop (cowork.desktop_sandbox). 'on' starts every cell, install, "
+            "health check, app backend and verifier check through sandbox-exec, "
+            "denied Cowork's data homes, Electron's user data, the login keychains "
+            "and ~/.anton, and writing only the project and a private folder. It "
+            "turns no feature off. Ignored off macOS, in org tenancy, and with "
+            "COWORK_CODE_SANDBOX=landlock. The desktop app sets it; 'off' is the "
+            "support switch."
+        ),
+    )
     code_sandbox: Literal["off", "landlock"] = Field(
         default="off",
         validation_alias=AliasChoices("COWORK_CODE_SANDBOX"),
