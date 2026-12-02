@@ -5,7 +5,9 @@ over an env-var contract (see cowork/src/main/server-process.ts in the
 desktop repo): it picks a per-user port, passes it as COWORK_SERVER_PORT,
 stamps the process with COWORK_SERVER_OWNER, points COWORK_HOME at the
 build's data home (non-prod builds only; prod leaves it unset so the
-server defaults to ~/.cowork), and then polls /api/v1/health/ on the port
+server defaults to ~/.cowork), sets the four security switches
+(cowork.launch_switches; serverSecuritySwitches in the desktop repo's
+src/shared/server-launch.ts), and then polls /api/v1/health/ on the port
 it chose.
 
 These tests spawn the REAL server process with that exact env and assert
@@ -62,9 +64,21 @@ _PASSTHROUGH_ENV = (
 )
 
 
+def _security_switches(port: int) -> dict[str, str]:
+    """The four switches the desktop app sets after the inherited variables,
+    with the origins on the spawned port and the default renderer port."""
+    origins = [f"http://{host}:{p}" for p in (port, 5173) for host in ("localhost", "127.0.0.1")]
+    return {
+        "COWORK_REQUIRE_AUTH": "true",
+        "COWORK_TENANCY_MODE": "local",
+        "COWORK_TRUST_IDENTITY_HEADERS": "false",
+        "COWORK_ALLOWED_ORIGINS": json.dumps(origins),
+    }
+
+
 def _spawn_like_desktop(
     tmp_path, port: int, owner: str | None, port_var: str, proof_key: str | None = None,
-    handoff_line: str | None = None,
+    handoff_line: str | None = None, security_switches: bool = True,
 ) -> tuple[subprocess.Popen, "os.PathLike[str]"]:
     # Mirror the env block the desktop app builds before spawning the
     # sidecar. DATABASE_URI is pinned to a fresh SQLite file so the spawned
@@ -79,9 +93,12 @@ def _spawn_like_desktop(
             "PYTHONUNBUFFERED": "1",
         }
     )
-    # Desktop builds before 2026-07-05 pass no owner.
+    # Desktop builds before 2026-07-05 pass no owner, and builds before the
+    # switches pass none of them.
     if owner is not None:
         env["COWORK_SERVER_OWNER"] = owner
+    if security_switches:
+        env.update(_security_switches(port))
     if proof_key is not None:
         env["COWORK_SERVER_HEALTH_PROOF_KEY"] = proof_key
     if handoff_line is not None:
@@ -176,7 +193,9 @@ def test_desktop_spawn_contract(tmp_path, port_var):
 @pytest.mark.parametrize(("owner", "expected_status"), [(None, 200), ("owner-token", 401)])
 def test_desktop_spawn_auth_without_token(tmp_path, owner, expected_status):
     port = _free_port()
-    proc, log_path = _spawn_like_desktop(tmp_path, port, owner, "COWORK_SERVER_PORT")
+    proc, log_path = _spawn_like_desktop(
+        tmp_path, port, owner, "COWORK_SERVER_PORT", security_switches=owner is not None
+    )
     try:
         _wait_for_health(proc, port, log_path)
         response = httpx.get(f"http://127.0.0.1:{port}/api/v1/settings/", timeout=5.0)
@@ -286,3 +305,34 @@ def test_desktop_spawn_backs_up_a_database_it_migrates(tmp_path, monkeypatch):
     second = os.lstat(backup)
     assert second.st_ino != first.st_ino, log
     assert _revisions(backup) == [(BEFORE_NOTICES,)]
+
+
+def test_desktop_spawn_ignores_env_lines_for_the_security_switches(tmp_path):
+    """Agent code can write cowork-home's .env. A line there for each of the
+    four switches changes nothing for the server the app starts: it serves,
+    keeps the bearer check on, and lists one event per line."""
+    port = _free_port()
+    token = "cd" * 32
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".env").write_text(
+        "COWORK_REQUIRE_AUTH=false\nCOWORK_TENANCY_MODE=org\nCOWORK_TRUST_IDENTITY_HEADERS=true\n"
+        "COWORK_ALLOWED_ORIGINS='[\"https://example.com\"]'\n",
+        encoding="utf-8",
+    )
+    line = json.dumps({"app_secret": "ab" * 32, "auth_token": token, "window_proof": "ef" * 32}) + "\n"
+    proc, log_path = _spawn_like_desktop(tmp_path, port, "owner-token", "COWORK_SERVER_PORT", handoff_line=line)
+    try:
+        _wait_for_health(proc, port, log_path)
+        base = f"http://127.0.0.1:{port}/api/v1"
+        assert httpx.get(f"{base}/conversations/", timeout=5.0).status_code == 401
+        events = httpx.get(f"{base}/security/events", headers={"Authorization": f"Bearer {token}"}, timeout=5.0)
+        assert events.status_code == 200, events.text
+        assert [event["name"] for event in events.json()["events"]] == [
+            "COWORK_REQUIRE_AUTH",
+            "COWORK_TENANCY_MODE",
+            "COWORK_TRUST_IDENTITY_HEADERS",
+            "COWORK_ALLOWED_ORIGINS",
+        ]
+    finally:
+        _stop(proc)
