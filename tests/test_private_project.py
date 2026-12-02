@@ -2994,6 +2994,61 @@ def test_a_turns_copy_leaves_out_alone_an_entry_root_owns_in_the_users_own_skill
 @posix_only
 @pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize(
+    "case", ["a-skill-folder-sudo-left", "a-library-skill-its-group-can-write", "a-library-skill-the-user-cant-read"]
+)
+def test_a_skill_root_owns_is_left_out_with_a_warning_that_says_why(tmp_path, monkeypatch, caplog, case):
+    # A run with sudo can leave a skill folder of root's, 0755 and readable,
+    # in the user's own skills/, and the warning says only that. In a
+    # library a link leads to, root's skill is left out only when its group
+    # or others can write it, or the user can't read it, and the warning
+    # says which.
+    from cowork.harnesses.anton_harness import harness
+
+    if case == "a-skill-folder-sudo-left":
+        skills = tmp_path / "skills"
+        entry = _plant_skill(tmp_path, "deploy")
+        entry.chmod(0o755)
+        report_identities_as(monkeypatch, entry, uid=0, gid=OTHER_GID)
+    else:
+        skills = _a_library_root_installed(monkeypatch, tmp_path)
+        entry = (tmp_path / "lib-skills" / "linked-skill").resolve()
+        entry.chmod(0o775 if case == "a-library-skill-its-group-can-write" else 0o750)
+    caplog.set_level(logging.WARNING)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+    harness._report_project_skills([outcome])
+
+    shown = private_project.shown_from_home
+    skill = skills / entry.name
+    said = {
+        "a-skill-folder-sudo-left": (
+            "root_owned",
+            f"root, or an account that can act as root, owns {shown(entry)}, as a run with sudo can leave it. If it "
+            'is in a folder of yours, make it yours with sudo chown -R "$USER" on it',
+        ),
+        "a-library-skill-its-group-can-write": (
+            "roots_writable",
+            f"{shown(entry)} belongs to root, or to an account that can act as root, in a library a link leads to, "
+            "and its group or others can write it, so another account may have changed it. Whoever owns it can take "
+            "that access away with chmod go-w",
+        ),
+        "a-library-skill-the-user-cant-read": (
+            "roots_unreadable",
+            f"{shown(entry)} belongs to root, or to an account that can act as root, in a library a link leads to, "
+            "and your account can't read it",
+        ),
+    }
+    reason, why = said[case]
+    assert outcome.left_out is not None
+    assert (outcome.left_out.path, outcome.left_out.reason.value) == (entry, reason)
+    [warning] = _harness_records(caplog, level=logging.WARNING)
+    assert (warning.event, warning.reason) == ("project_skill_left_out", reason)
+    assert warning.getMessage() == f"Left {shown(skill)} out of the project's skills: {why}"
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize(
     ("mode", "copied"),
     [(0o644, True), (0o646, False), (0o600, False)],
     ids=["read-by-others", "written-by-others", "the-user-cant-read-it"],
@@ -3017,9 +3072,10 @@ def test_a_turns_copy_takes_an_entry_of_a_library_root_installed_when_nobody_els
     [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
 
     assert outcome.left_out is None
-    left_alone = [SkippedSkillEntry(skill / "notes.md", SkillCopySkip.ROOT_OWNED)]
+    left_alone = [SkippedSkillEntry(skill / "notes.md", SkillCopySkip.ROOTS_WRITABLE)]
     if not copied:
-        left_alone.insert(0, SkippedSkillEntry(extra, SkillCopySkip.ROOT_OWNED))
+        reason = SkillCopySkip.ROOTS_WRITABLE if mode & 0o022 else SkillCopySkip.ROOTS_UNREADABLE
+        left_alone.insert(0, SkippedSkillEntry(extra, reason))
     assert outcome.skipped == tuple(left_alone)
     listed = sorted(path.name for path in (tmp_path / "snapshot" / "linked-skill").iterdir())
     assert listed == sorted(["SKILL.md", "run.py", *(["extra.md"] if copied else [])])
@@ -3035,7 +3091,12 @@ def test_each_reason_a_turns_copy_leaves_a_skill_out_has_its_own_warning():
         assert template.count("%s") == 2
     # A skill that loses an entry root left, or a link, tells the user what to
     # do, never to ask an administrator.
-    for reason in (SkillCopySkip.ROOT_OWNED, SkillCopySkip.LINK_TARGET_NOT_THE_USERS):
+    for reason in (
+        SkillCopySkip.ROOT_OWNED,
+        SkillCopySkip.ROOTS_WRITABLE,
+        SkillCopySkip.ROOTS_UNREADABLE,
+        SkillCopySkip.LINK_TARGET_NOT_THE_USERS,
+    ):
         assert "administrator" not in harness._SKILL_LEFT_OUT[reason]
 
 
@@ -3548,7 +3609,7 @@ def test_a_turns_copy_reads_a_skills_library_root_installed_through_folders_nobo
 
     assert outcome.left_out is None
     assert outcome.skipped == (
-        SkippedSkillEntry(library / "linked-skill" / "notes.md", SkillCopySkip.ROOT_OWNED),
+        SkippedSkillEntry(library / "linked-skill" / "notes.md", SkillCopySkip.ROOTS_WRITABLE),
     )
     copied = tmp_path / "snapshot" / "linked-skill"
     assert sorted(path.name for path in copied.iterdir()) == ["SKILL.md", "run.py"]
@@ -3613,7 +3674,7 @@ def test_a_turns_copy_leaves_out_alone_an_entry_of_a_library_root_installed_that
     [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
 
     assert outcome.left_out is None
-    assert SkippedSkillEntry(entry, SkillCopySkip.ROOT_OWNED) in outcome.skipped
+    assert SkippedSkillEntry(entry, SkillCopySkip.ROOTS_UNREADABLE) in outcome.skipped
     assert not (tmp_path / "snapshot" / "linked-skill" / entry.name).exists()
     assert (tmp_path / "snapshot" / "linked-skill" / "SKILL.md").is_file()
 

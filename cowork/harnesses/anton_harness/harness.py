@@ -500,10 +500,23 @@ _SKILL_LEFT_OUT = {
         "change it, or your account can't read it. If the link is in a folder of yours, remove it, or point it at "
         "a file or folder of yours"
     ),
+    # Root's entry in the user's own folders, whatever its mode. A link of
+    # root's with a second name may be in a library, so the command is for an
+    # entry in the user's folders.
     SkillCopySkip.ROOT_OWNED: (
-        "Left %s out of the project's skills: root, or an account that can act as root, owns %s, and its group "
-        'or others can write it, or you can\'t read it. If it is in a folder of yours, make it yours with sudo '
-        'chown -R "$USER" on it'
+        "Left %s out of the project's skills: root, or an account that can act as root, owns %s, as a run with "
+        'sudo can leave it. If it is in a folder of yours, make it yours with sudo chown -R "$USER" on it'
+    ),
+    # The two below are entries of a library a link leads to, which the user
+    # can't change.
+    SkillCopySkip.ROOTS_WRITABLE: (
+        "Left %s out of the project's skills: %s belongs to root, or to an account that can act as root, in a "
+        "library a link leads to, and its group or others can write it, so another account may have changed it. "
+        "Whoever owns it can take that access away with chmod go-w"
+    ),
+    SkillCopySkip.ROOTS_UNREADABLE: (
+        "Left %s out of the project's skills: %s belongs to root, or to an account that can act as root, in a "
+        "library a link leads to, and your account can't read it"
     ),
     SkillCopySkip.NOT_A_FILE_OR_FOLDER: (
         "Left %s out of the project's skills: %s is neither a file nor a folder"
