@@ -3756,27 +3756,50 @@ def test_a_turns_copy_leaves_out_roots_file_in_a_folder_of_the_users_that_roots_
 
 @posix_only
 @pytest.mark.usefixtures("desktop")
-def test_a_link_the_copy_leaves_out_is_to_be_removed_only_from_the_users_own_folders(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize(
+    "case", ["to-a-library-another-account-can-change", "to-nothing", "back-into-the-skills-folder"]
+)
+def test_a_link_the_copy_leaves_out_is_to_be_removed_only_from_the_users_own_folders(
+    tmp_path, monkeypatch, caplog, case
+):
     # A link the copy leaves out may be one a library root installed holds,
-    # which the user can't remove, so the warning says what to do with a link
-    # in the user's own folders.
+    # which the user can't remove, so each warning for a link says what to
+    # do with a link in the user's own folders, and never "Remove the link"
+    # alone.
     from cowork.harnesses.anton_harness import harness
 
-    shared = tmp_path / "shared"
-    shared.mkdir()
-    shared.chmod(0o775)
-    skills = _a_library_root_installed(monkeypatch, tmp_path, under=shared)
-    _use_directory(monkeypatch, _directory(members={shared.lstat().st_gid: {"me", "guest-user"}}, admin=True))
+    shown = private_project.shown_from_home
+    if case == "to-a-library-another-account-can-change":
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        shared.chmod(0o775)
+        skills = link = _a_library_root_installed(monkeypatch, tmp_path, under=shared)
+        _use_directory(monkeypatch, _directory(members={shared.lstat().st_gid: {"me", "guest-user"}}, admin=True))
+        reason = "link_target_not_the_users"
+        why = (
+            "is a link, and another account owns what it leads to or can change it, or your account can't read it. "
+            "If the link is in a folder of yours, remove it, or point it at a file or folder of yours"
+        )
+    else:
+        skills = tmp_path / "project" / "skills"
+        skills.mkdir(parents=True)
+        if case == "to-nothing":
+            link = skills / "broken"
+            link.symlink_to(tmp_path / "missing", target_is_directory=True)
+            reason = "link_to_nothing"
+            why = "is a link to nothing. If the link is in a folder of yours, remove it, or point it at a file of yours"
+        else:
+            link = skills / "again"
+            link.symlink_to(skills, target_is_directory=True)
+            reason = "loop"
+            why = "leads back into a folder Cowork is already copying. If the link is in a folder of yours, remove it"
     caplog.set_level(logging.WARNING)
 
     harness._report_project_skills(private_project.copy_project_skills(skills, tmp_path / "snapshot"))
 
     [warning] = _harness_records(caplog, level=logging.WARNING)
-    assert (warning.event, warning.reason) == ("project_skill_left_out", "link_target_not_the_users")
-    assert warning.getMessage().endswith(
-        "is a link, and another account owns what it leads to or can change it, or your account can't read it. "
-        "If the link is in a folder of yours, remove it, or point it at a file or folder of yours"
-    )
+    assert (warning.event, warning.reason) == ("project_skill_left_out", reason)
+    assert warning.getMessage() == f"Left {shown(link)} out of the project's skills: {shown(link)} {why}"
 
 
 @posix_only
@@ -5267,7 +5290,10 @@ def test_a_desktop_settings_chain_judges_a_link_root_made_in_the_anton_home_by_w
             "restart Cowork"
         )
     elif left_out == "unchecked":
-        assert message.endswith("Cowork couldn't check what it leads to. Restart Cowork to try again")
+        assert message == (
+            "Left ~/.anton/.env out of the settings: root or an administrator made it, and Cowork couldn't check "
+            "what it leads to. Restart Cowork to try again"
+        )
     else:
         assert message.endswith('run sudo chown -R "$USER" ~/.anton/, and restart Cowork')
     assert "Remove it" not in message
@@ -5749,6 +5775,81 @@ def _antons_private_home():
     except ImportError:
         return None
     return private_dir if hasattr(private_dir, "set_private_home") else None
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("case", ["to-another-accounts-file-in-a-sticky-folder", "whose-resolution-fails"])
+def test_a_desktop_server_leaves_out_a_datasources_link_root_made_that_it_cant_take_saying_why(
+    home_with_anton, monkeypatch, caplog, case
+):
+    # sudo anton can leave ~/.anton/datasources.md as a link of root's. One
+    # that leads to another account's file is left out, and the warning and a
+    # connect's refusal say to run the command and then delete it. One whose
+    # resolution fails for another reason asks to try again.
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness.settings import refuse_rewriting_another_accounts_datasources
+    from cowork.server import create_app
+
+    home_with_anton.chmod(0o755)
+    sticky = case == "to-another-accounts-file-in-a-sticky-folder"
+    folder = home_with_anton / ("public" if sticky else "elsewhere")
+    folder.mkdir()
+    folder.chmod(0o1777 if sticky else 0o755)
+    target = folder / "datasources.md"
+    target.write_text(_ROOTS_ENGINE, encoding="utf-8")
+    target.chmod(0o644)
+    engines = home_with_anton / ".anton" / "datasources.md"
+    engines.symlink_to(target)
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
+    report_entries_as_roots(monkeypatch, "datasources.md", gid=OTHER_GID, link_targets=True)
+    if sticky:
+        report_paths_as(monkeypatch, target, uid=OTHER_UID, gid=OTHER_GID)
+    else:
+        report_paths_as(monkeypatch, target, uid=0, gid=OTHER_GID)
+        real_lstat = os.lstat
+
+        def lstat(path, *, dir_fd=None):
+            if dir_fd is None and os.fspath(path) == str(target):
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            return real_lstat(path, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "lstat", lstat)
+    caplog.set_level(logging.WARNING, logger="cowork.harnesses.anton_harness.settings")
+
+    create_app()
+
+    left_out = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "datasources_file_left_out"
+    ]
+    refusal = refuse_rewriting_another_accounts_datasources("acme-warehouse")
+    assert "run_the_users_check" not in DatasourceRegistry().get("postgres").test_snippet
+    if sticky:
+        assert [record.reason for record in left_out] == ["roots_link_refused"]
+        assert left_out[0].getMessage() == (
+            "Left anton's datasources.md out of the data sources: root or an administrator made it, and another "
+            'account owns or can change what it leads to. Run sudo chown -R "$USER" ~/.anton/ to make it yours, '
+            "then delete it, and restart Cowork"
+        )
+        assert refusal == (
+            "~/.anton/datasources.md is a link root or an administrator made, and another account owns or can "
+            "change what it leads to, so Cowork won't add the acme-warehouse engine to it. Run "
+            'sudo chown -R "$USER" ~/.anton/ to make it yours, then delete it, and try again.'
+        )
+    else:
+        assert [record.reason for record in left_out] == ["unchecked"]
+        assert left_out[0].getMessage() == (
+            "Left anton's datasources.md out of the data sources: root or an administrator made it, and Cowork "
+            "couldn't check what it leads to. Restart Cowork to try again"
+        )
+        assert refusal == (
+            "~/.anton/datasources.md is a link root or an administrator made, and Cowork couldn't check what it "
+            "leads to, so Cowork won't add the acme-warehouse engine to it. Try again."
+        )
+    assert target.read_text(encoding="utf-8") == _ROOTS_ENGINE
 
 
 @pytest.fixture
