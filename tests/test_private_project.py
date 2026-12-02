@@ -2956,35 +2956,73 @@ async def test_a_desktop_turn_leaves_out_a_skill_whose_skill_file_links_to_nothi
 @posix_only
 @pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize(
-    ("mode", "copied"),
-    [(0o644, True), (0o664, False), (0o646, False), (0o600, False)],
-    ids=["read-by-others", "written-by-its-group", "written-by-others", "the-user-cant-read-it"],
+    ("mode", "team"),
+    [(0o644, False), (0o664, False), (0o646, False), (0o600, False), (0o644, True)],
+    ids=[
+        "read-by-others",
+        "written-by-its-group",
+        "written-by-others",
+        "the-user-cant-read-it",
+        "a-second-name-in-a-team-folder",
+    ],
 )
-def test_a_turns_copy_takes_an_entry_root_owns_when_nobody_else_can_write_it_and_the_user_can_read_it(
-    tmp_path, monkeypatch, mode, copied
-):
-    # A run with sudo can leave a file root owns in a skill. Root can read
-    # the folder already, so the entry isn't another account's planted one:
-    # it is copied when nobody else can write it and the user can read it,
-    # and left out alone otherwise, so the skill keeps the rest.
+def test_a_turns_copy_leaves_out_alone_an_entry_root_owns_in_the_users_own_skill(tmp_path, monkeypatch, mode, team):
+    # A run with sudo can leave a file root owns in a skill, and in a skills
+    # folder a team shares, another account can give root's file a second
+    # name, such as a system file that says what it chose. Only in a library
+    # a judged link leads to does root's entry count, so here it is left out
+    # alone, whatever its mode, and the skill keeps the rest.
     skills = tmp_path / "skills"
     skill = skills / "example"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("owned notes")
-    (skill / "cache.bin").write_text("left by sudo")
-    (skill / "cache.bin").chmod(mode)
-    report_identities_as(monkeypatch, skill / "cache.bin", uid=0, gid=OTHER_GID)
+    left = skill / "cache.bin"
+    left.write_text("left by sudo")
+    left.chmod(mode)
+    if team:
+        skill.chmod(0o775)
+        os.link(left, tmp_path / "chosen.txt")
+    report_identities_as(monkeypatch, left, uid=0, gid=OTHER_GID)
 
     [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
 
     assert outcome.left_out is None
-    listed = sorted(path.name for path in (tmp_path / "snapshot" / "example").iterdir())
-    if copied:
-        assert outcome.skipped == ()
-        assert listed == ["SKILL.md", "cache.bin"]
-    else:
-        assert outcome.skipped == (SkippedSkillEntry(skill / "cache.bin", SkillCopySkip.ROOT_OWNED),)
-        assert listed == ["SKILL.md"]
+    assert outcome.skipped == (SkippedSkillEntry(left, SkillCopySkip.ROOT_OWNED),)
+    assert sorted(path.name for path in (tmp_path / "snapshot" / "example").iterdir()) == ["SKILL.md"]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize(
+    ("mode", "copied"),
+    [(0o644, True), (0o646, False), (0o600, False)],
+    ids=["read-by-others", "written-by-others", "the-user-cant-read-it"],
+)
+def test_a_turns_copy_takes_an_entry_of_a_library_root_installed_when_nobody_else_can_write_it_and_the_user_can_read_it(
+    tmp_path, monkeypatch, mode, copied
+):
+    # In root's library, root's entry is copied when nobody else can write it
+    # and the user can read it, and left out alone otherwise, so the skill
+    # keeps the rest. The library's notes.md, which its group can write, is
+    # left out alone too.
+    skills = _a_library_root_installed(monkeypatch, tmp_path)
+    skill = tmp_path / "lib-skills" / "linked-skill"
+    extra = skill / "extra.md"
+    extra.write_text("Root wrote this.\n", encoding="utf-8")
+    extra.chmod(mode)
+    report_identities_as(
+        monkeypatch, *(skill.parent, skill, *sorted(skill.iterdir())), uid=0, gid=OTHER_GID
+    )
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+
+    assert outcome.left_out is None
+    left_alone = [SkippedSkillEntry(skill / "notes.md", SkillCopySkip.ROOT_OWNED)]
+    if not copied:
+        left_alone.insert(0, SkippedSkillEntry(extra, SkillCopySkip.ROOT_OWNED))
+    assert outcome.skipped == tuple(left_alone)
+    listed = sorted(path.name for path in (tmp_path / "snapshot" / "linked-skill").iterdir())
+    assert listed == sorted(["SKILL.md", "run.py", *(["extra.md"] if copied else [])])
 
 
 def test_each_reason_a_turns_copy_leaves_a_skill_out_has_its_own_warning():
@@ -3547,6 +3585,32 @@ def test_a_turns_copy_leaves_out_a_skills_library_root_installed_below_a_folder_
 
 @posix_only
 @pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_leaves_out_roots_file_in_a_folder_of_the_users_that_roots_skills_link_leads_to(
+    tmp_path, monkeypatch
+):
+    # Root's link at skills/ that leads to a library of the user's, which a
+    # team may share, makes no library of root's: root's file there is left
+    # out alone, as in any folder of the user's.
+    library = _a_skills_library(tmp_path)
+    library.chmod(0o775)
+    notes = library / "notes.md"
+    notes.write_text("left by sudo\n", encoding="utf-8")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "skills").symlink_to(library, target_is_directory=True)
+    report_identities_as(monkeypatch, project / "skills", notes, uid=0)
+
+    outcomes = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert {outcome.skill.name: outcome.left_out for outcome in outcomes} == {
+        "linked-skill": None,
+        "notes.md": SkippedSkillEntry(notes, SkillCopySkip.ROOT_OWNED),
+    }
+    assert sorted(path.name for path in (tmp_path / "snapshot").iterdir()) == ["linked-skill"]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
 def test_a_link_the_copy_leaves_out_is_to_be_removed_only_from_the_users_own_folders(tmp_path, monkeypatch, caplog):
     # A link the copy leaves out may be one a library root installed holds,
     # which the user can't remove, so the warning says what to do with a link
@@ -3585,12 +3649,18 @@ def test_a_turns_copy_follows_a_skill_link_root_made_or_one_to_a_skill_root_inst
     else:
         mine = _plant_skill(tmp_path / "elsewhere", "linked-skill")
         (skills / "linked").symlink_to(mine, target_is_directory=True)
-        report_identities_as(monkeypatch, skills / "linked", uid=0)
+        # Root's link leads to a folder of the user's, which a team may
+        # share, so root's file there is no library's and is left out alone.
+        mine.chmod(0o775)
+        (mine / "notes.md").write_text("left by sudo\n", encoding="utf-8")
+        report_identities_as(monkeypatch, skills / "linked", mine / "notes.md", uid=0)
 
     [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
 
     assert outcome.left_out is None
     assert (tmp_path / "snapshot" / "linked" / "SKILL.md").is_file()
+    if case == "roots-link-to-the-users-skill":
+        assert outcome.skipped == (SkippedSkillEntry(mine / "notes.md", SkillCopySkip.ROOT_OWNED),)
 
 
 @posix_only
