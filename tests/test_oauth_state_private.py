@@ -692,6 +692,27 @@ def test_an_error_callback_replayed_after_the_sign_in_finished_changes_nothing(t
     assert store.get_outcome("finished-state") == {"status": "success"}
 
 
+def test_an_error_callback_for_a_sign_in_past_its_lifetime_changes_nothing(tmp_path, launcher):
+    # A sign-in nobody polled for longer than an outcome lives is over. A late
+    # error for its state brings back no outcome, and the newer sign-in in
+    # progress stays.
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_a_drive_sign_in(store, "expired-state")
+    _start_a_drive_sign_in(store, "newer-state")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    past = datetime.now(timezone.utc) - state_module._OUTCOME_TTL - timedelta(minutes=1)
+    data["_outcomes"]["expired-state"]["_ts"] = past.isoformat()
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    before = path.read_bytes()
+
+    _send_an_error_callback(path, state="expired-state")
+
+    assert path.read_bytes() == before
+    assert store.get_outcome("expired-state") is None
+    assert store.get_pending("google-drive")["state"] == "newer-state"
+
+
 def _send_a_code_callback(path: Path, *, state: str, code: str = "a-code") -> str:
     """Send the Google Drive callback route a code with ``state``, as the provider does when a sign-in finishes, or any caller can; returns the page."""
     from cowork.common.settings.app_settings import OAuthSettings
