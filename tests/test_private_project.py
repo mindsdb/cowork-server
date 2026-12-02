@@ -4583,6 +4583,54 @@ def test_a_desktop_task_move_leaves_its_artifacts_while_the_old_anton_holds_anot
 # ── files from before the upgrade in the user's own folders ─────────────────
 
 
+def _fresh_python(script: str, *args: str, home: Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run ``script`` with ``args`` in a new interpreter that imports this checkout.
+
+    Its home folder and working folder are ``home``, and it gets none of the
+    server's own variables but ``env``.
+    """
+    checkout = Path(__file__).resolve().parents[1]
+    child_env = {name: value for name, value in os.environ.items() if not name.startswith(("COWORK_", "MINDSHUB_"))}
+    child_env.update(env or {})
+    child_env["HOME"] = str(home)
+    child_env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(checkout), os.environ.get("PYTHONPATH")]))
+    return subprocess.run(
+        [sys.executable, "-c", script, *args],
+        cwd=home,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+
+_IMPORT_THE_SERVER_WITHOUT_GRP_OR_PWD = """
+import sys
+
+# Windows's Python has neither module.
+sys.modules["grp"] = None
+sys.modules["pwd"] = None
+
+import cowork.cli
+import cowork.common.private_project
+import cowork.common.settings.app_settings
+import cowork.harnesses.anton_harness.settings
+"""
+
+
+def test_the_server_imports_where_python_has_no_grp_or_pwd(tmp_path):
+    # Every module that reads the settings imports the account directory
+    # (through private_project), so an import of grp or pwd at its top would
+    # keep the desktop's server from starting on Windows.
+    home = tmp_path / "home"
+    home.mkdir()
+
+    done = _fresh_python(_IMPORT_THE_SERVER_WITHOUT_GRP_OR_PWD, home=home)
+
+    assert done.returncode == 0, done.stderr
+
+
 @pytest.fixture
 def legacy_home(tmp_path, monkeypatch):
     """A home folder with a legacy ~/.anton and no COWORK_HOME, as a prod desktop runs."""

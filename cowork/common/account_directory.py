@@ -20,14 +20,16 @@ Only uid 0 then counts as an administrator, and every group-writable entry
 counts as exposed. cowork's ``readAccountDirectory`` and ``otherMembers``
 (src/main/private-files.ts) read the same sources with the same unknown
 cases, and anton reads them the same way.
+
+Windows has no grp or pwd module, and every server module that reads the
+settings imports this one (through private_project), so they are imported
+only where the directory is read, on macOS or Linux.
 """
 
 from __future__ import annotations
 
 import functools
-import grp
 import os
-import pwd
 import re
 import stat
 import subprocess
@@ -138,17 +140,19 @@ def read_account_directory(
     computed or nested group's members are unknown. ``user`` is the user's
     account name, by default the effective uid's. Elsewhere it reads nothing.
     """
+    if platform != "darwin" and not platform.startswith("linux"):
+        return None
     if user is None:
+        import pwd
+
         try:
             user = pwd.getpwuid(os.geteuid()).pw_name
         except KeyError:
             return None
     if platform == "darwin":
         listed = _list_macos_directory(run_dscl or _dscl_output)
-    elif platform.startswith("linux"):
-        listed = _list_linux_directory(nsswitch)
     else:
-        return None
+        listed = _list_linux_directory(nsswitch)
     if listed is None:
         return None
     accounts, groups = listed
@@ -249,6 +253,9 @@ def _read_nsswitch(path: Path) -> str | None:
 
 def _list_linux_directory(nsswitch: Path) -> tuple[list[_Account], list[_Group]] | None:
     """The accounts and groups the name services list, or None when they may not list them whole."""
+    import grp
+    import pwd
+
     if names_accounts_the_system_may_not_list(_read_nsswitch(nsswitch)):
         return None
     accounts = [_Account(entry.pw_name, entry.pw_uid, entry.pw_gid) for entry in pwd.getpwall()]
