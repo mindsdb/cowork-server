@@ -42,9 +42,10 @@ judged by the same owner rules and probe. In ~/.anton on macOS and Linux, a
 settings file root left there, or a link root or an administrator made there,
 counts too when the user can use what it holds and no other account can have
 changed it (check_the_users_file). On Linux, a file on a FUSE mount
-another account made never counts, by the mount table read at each check,
-since that account's program reports whatever owner it likes
-(_on_others_fuse). A settings chain reads such a
+another account made doesn't count, since that account's program reports
+whatever owner it likes: each check reads the mount table before and after
+it looks at the file, and compares every device that look met with both
+(_judge_the_users_file). A settings chain reads such a
 ``.env`` again at every settings object it builds, and each read checks
 the file again and reads the very file it checked (read_settings_file). A
 folder there whose files the server or anton reads by name, such as the global memory tier or a skill, is
@@ -963,11 +964,40 @@ def is_the_users_file(path: Path) -> bool:
 
 def _the_users_own_file(path: Path) -> os.stat_result | None:
     """The stat of the regular file ``path`` names when is_the_users_file says it is the user's own, through a link at the name; None when it isn't."""
+    looked = _look_at_the_users_own_file(path, others_fuse=frozenset())
+    return None if looked is None else looked.seen
+
+
+def _look_at_the_users_own_file(path: Path, *, others_fuse: frozenset[int]) -> _JudgedFile | None:
+    """THE_USERS, with the file it judged and the devices it met, when the file at ``path`` is the user's own (is_the_users_file); OTHERS_FUSE when the folder it holds open or the entry at the name is on one of ``others_fuse``; None otherwise.
+
+    ``others_fuse`` are the devices of the FUSE mounts another account made,
+    by the mount table read before the look (_others_fuse_devices). The
+    devices are the kernel's, which no filesystem's program can change, and
+    they are compared before the look asks anything else of the entry, so
+    the owner probe (_records_no_owner) is never made on a mount the table
+    lists, even one whose program refuses a look at its folder by path
+    (_on_others_fuse).
+    """
     try:
         with pinned_dir(path.parent) as folder:
-            return _the_users_entry(folder, path.name, seen=dir_lstat(folder, path.name))
+            met = _devices_met(folder)
+            if met & others_fuse:
+                return _JudgedFile(UsersFile.OTHERS_FUSE)
+            seen = dir_lstat(folder, path.name)
+            met |= {seen.st_dev}
+            if met & others_fuse:
+                return _JudgedFile(UsersFile.OTHERS_FUSE)
+            judged = _the_users_entry(folder, path.name, seen=seen)
     except OSError:
         return None
+    return None if judged is None else _JudgedFile(UsersFile.THE_USERS, judged, met | {judged.st_dev})
+
+
+def _devices_met(folder: PinnedDir, *seen: os.stat_result) -> frozenset[int]:
+    """The devices of the open ``folder``, on POSIX, and of each of ``seen``, as the kernel gives them (_others_fuse_finding)."""
+    held = () if folder.fd is None else (os.fstat(folder.fd).st_dev,)
+    return frozenset((*held, *(st.st_dev for st in seen)))
 
 
 def is_the_users_link_to_nothing(path: Path) -> bool:
@@ -1174,14 +1204,15 @@ class UsersFile(StrEnum):
     #: Anything else, such as another account's file, or a link to one.
     NOT_THE_USERS = "not_the_users"
     #: On Linux, a file whose folder or own name is on a FUSE mount another
-    #: account made, or a link to a file on one (_on_others_fuse). That
-    #: account's program reports whatever owner and mode it likes, so no
-    #: owner check holds there. It is left unread, whoever it says owns it.
+    #: account made, or a link to a file on one, or any other file a look
+    #: reached through one (_judge_the_users_file). That account's program
+    #: reports whatever owner and mode it likes, so no owner check holds
+    #: there. It is left unread, whoever it says owns it.
     OTHERS_FUSE = "others_fuse"
     #: On Linux, a file whose mount the server couldn't check against the
     #: mount table, for an error another try may not meet, such as EMFILE
     #: reading the table (_others_fuse_devices) or EIO looking at the file's
-    #: folder (_on_others_fuse). It is left unread.
+    #: folder by path (_on_others_fuse). It is left unread.
     MOUNT_UNCHECKED = "mount_unchecked"
 
 
@@ -1225,9 +1256,10 @@ def check_the_users_file(path: Path) -> UsersFile:
     folder, don't apply on Windows, so there such a name is the user's when
     its owner can be read as the user's, and NOT_THE_USERS otherwise. On
     Linux, a file on a FUSE mount another account made, or a link to one,
-    is OTHERS_FUSE, whatever owner it reports, by the mount table read
-    before and after the check looks at the file, and one whose mount
-    couldn't be checked is MOUNT_UNCHECKED (_judge_the_users_file).
+    or a link in a folder on one, is OTHERS_FUSE, whatever owner it reports,
+    by the mount table read before and after the check looks at the file
+    and by the devices that look met, and one whose mount couldn't be
+    checked is MOUNT_UNCHECKED (_judge_the_users_file).
     """
     return _judge_the_users_file(path).found
 
@@ -1285,6 +1317,11 @@ class _JudgedFile(NamedTuple):
     #: the name after the check (read_settings_file); None unless ``found``
     #: is THE_USERS.
     seen: os.stat_result | None = None
+    #: The devices of every folder and entry the look met on its way to that
+    #: file, that file's included (_devices_met), so the check can tell that
+    #: none is on a FUSE mount another account made (_others_fuse_finding);
+    #: empty unless ``found`` is THE_USERS.
+    met: frozenset[int] = frozenset()
 
 
 def _judge_the_users_file(path: Path) -> _JudgedFile:
@@ -1292,38 +1329,54 @@ def _judge_the_users_file(path: Path) -> _JudgedFile:
 
     On Linux, a file on a FUSE mount another account made is OTHERS_FUSE
     (_others_fuse_finding), by the mount table read twice. The first read
-    comes before the rest of the check looks at the file, so the check asks
-    nothing of a mount the table already lists, whose program would answer
-    the owner probe (_records_no_owner). The second comes after that look,
-    as anton reads its table after its lstat, so a mount another account
-    made in between counts too: the look then found the file, its folder or
-    the link at its name on that mount. A reader then opens only
-    the file the look judged, on the same device (_opened_is_the_judged_file),
-    so a mount made after the second read gives the opened file another
-    device, and the reader checks again.
+    comes before the check looks at the file. The look holds the file's
+    folder open and compares the folder's device and the name's own device
+    with that read before it asks anything else, so it makes no owner probe
+    (_records_no_owner) on a mount the table already lists, whose program
+    would answer it (_look_at_the_users_own_file). The second read comes
+    after the look, as anton reads its table after its lstat. Every device
+    the look met on its way to the file it judged as the user's, the folder
+    it held, the entry at the name and the file a link leads to among them,
+    is compared with both reads. So a mount another account made before or
+    while the check looked counts whatever that account's program answers,
+    even when it refuses a look at its folder by path, and a link it serves
+    to whichever file it likes counts too. A reader then opens only the
+    file the look judged, on the same device (_opened_is_the_judged_file).
     """
-    before = _others_fuse_finding(path)
+    try:
+        listed = _others_fuse_devices()
+    except OSError:
+        return _JudgedFile(UsersFile.MOUNT_UNCHECKED)
+    before = _others_fuse_finding(path, listed)
     if before is not None:
         return _JudgedFile(before)
-    own = _the_users_own_file(path)
-    judged = _JudgedFile(UsersFile.THE_USERS, own) if own is not None else _roots_file_in_the_anton_home(path)
-    after = _others_fuse_finding(path, judged=judged.seen)
+    judged = _look_at_the_users_own_file(path, others_fuse=listed)
+    if judged is None:
+        judged = _roots_file_in_the_anton_home(path)
+    elif judged.found is UsersFile.OTHERS_FUSE:
+        return judged
+    try:
+        listed |= _others_fuse_devices()
+    except OSError:
+        return _JudgedFile(UsersFile.MOUNT_UNCHECKED)
+    after = _others_fuse_finding(path, listed, met=judged.met)
     return judged if after is None else _JudgedFile(after)
 
 
-def _others_fuse_finding(path: Path, *, judged: os.stat_result | None = None) -> UsersFile | None:
-    """OTHERS_FUSE when, by Linux's mount table read now, the file at ``path`` is on a FUSE mount another account made; MOUNT_UNCHECKED when that can't be checked; None otherwise.
+def _others_fuse_finding(path: Path, listed: frozenset[int], *, met: frozenset[int] = frozenset()) -> UsersFile | None:
+    """OTHERS_FUSE when the file at ``path`` is on one of ``listed``, the devices of the FUSE mounts another account made; MOUNT_UNCHECKED when that can't be checked; None otherwise.
 
-    The file is on one when its folder or its own name is
-    (_on_others_fuse), or when ``judged``, the stat of the file the check
-    judged, is, as a link can lead onto such a mount. While the table lists
-    no such mount, None at once, with nothing looked up
-    (_others_fuse_devices). An error reading the table, or looking at the
-    folder or the name, gives MOUNT_UNCHECKED.
+    The file is on one when one of ``met``, the devices a look at the file
+    met (_JudgedFile.met), is, or when its folder or its own name is, by a
+    look at each by path (_on_others_fuse), which picks the reason for a
+    file the look didn't take as the user's. While ``listed`` is empty,
+    None at once, with nothing looked up. An error looking at the folder or
+    the name gives MOUNT_UNCHECKED.
     """
+    if not listed:
+        return None
     try:
-        fuse = _others_fuse_devices()
-        if fuse and (_on_others_fuse(path, fuse) or (judged is not None and judged.st_dev in fuse)):
+        if met & listed or _on_others_fuse(path, listed):
             return UsersFile.OTHERS_FUSE
     except OSError:
         return UsersFile.MOUNT_UNCHECKED
@@ -1334,8 +1387,11 @@ def _others_fuse_finding(path: Path, *, judged: os.stat_result | None = None) ->
 _MOUNT_TABLE = "/proc/self/mountinfo"
 
 #: The errors that show nothing is at a name to look at, or nothing the
-#: user may look at, when _on_others_fuse looks at it: the rest of the check
-#: then finds what is there. Any other error raises.
+#: user may look at, when _on_others_fuse looks at it by path: the rest of
+#: the check then finds what is there. A FUSE program can answer a look
+#: with any of them, so they only leave the reason to the rest of the
+#: check: a file it takes as the user's is judged by the devices its own
+#: look met (_JudgedFile.met). Any other error raises.
 _NOTHING_TO_LOOK_AT = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM})
 
 
@@ -1422,7 +1478,8 @@ def _others_fuse_devices() -> frozenset[int]:
     """The devices of the FUSE mounts another account made (_is_fuse_of_another_account), by Linux's mount table read now.
 
     Read at each check, before and after it looks at the file
-    (_judge_the_users_file), so a mount made after the start counts. Empty
+    (_judge_the_users_file), so a mount made after the start, or while the
+    check looks, counts. Empty
     off Linux and where there is no /proc, and, while the table lists no
     such mount, empty at once, with no account read and nothing looked up.
     Every file on a FUSE mount reports the mount's own device, which the
@@ -1442,10 +1499,14 @@ def _on_others_fuse(path: Path, devices: frozenset[int]) -> bool:
     (_others_fuse_devices). The folder is looked at first, so a name in a
     folder on such a mount counts as on it whatever that account's program
     answers for the name, such as EACCES; the entry's own lstat then finds a
-    mount at the name itself. A name with nothing to look at, or one the
-    user may not look at, is left to the rest of the check, which reads
-    nothing it can't see and compares the file it judged too
-    (_others_fuse_finding). Any other error, such as EIO, raises.
+    mount at the name itself. These looks by path pick the reason for a
+    file the check doesn't take as the user's. A program can refuse them,
+    with EACCES for its own folder, while it still serves what is in that
+    folder, so a file the check takes as the user's is judged by the
+    devices its own look met (_JudgedFile.met), not by these. A name with
+    nothing to look at, or one the user may not look at, is left to the rest
+    of the check (_NOTHING_TO_LOOK_AT). Any other error, such as EIO,
+    raises.
     """
     try:
         if os.stat(path.parent).st_dev in devices:
@@ -1509,7 +1570,8 @@ def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
     that isn't the user's or to a folder, and every file for a process that
     runs as root. So is a file that can't be read, here or by an lstat. A
     THE_USERS finding carries the stat of root's file, or of the file root's
-    link leads to.
+    link leads to, and the devices the look met on its way there
+    (_JudgedFile.met).
     """
     if os.name == "nt" or os.geteuid() == 0:
         return _JudgedFile(UsersFile.NOT_THE_USERS)
@@ -1545,7 +1607,7 @@ def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
             # that kept such a file would fail on its read, so the kernel is
             # asked too, as anton's ``_Owners.root_entry`` asks it.
             if _user_may_read(seen) and os.access(path.name, os.R_OK, dir_fd=folder.fd, follow_symlinks=False):
-                return _JudgedFile(UsersFile.THE_USERS, seen)
+                return _JudgedFile(UsersFile.THE_USERS, seen, _devices_met(folder, seen))
             return _JudgedFile(UsersFile.ROOTS_UNREADABLE)
     except PermissionError:
         # The folder won't let the user open or search it, so its entry
@@ -1626,7 +1688,8 @@ def _roots_link_in_the_anton_home(
     be the folder held open, and the link must still be the one ``seen``
     found once it is read. Any failure of that, or of the resolution, is
     UNCHECKED: another try may meet none of it. A THE_USERS finding carries
-    the stat of the file the link leads to.
+    the stat of the file the link leads to, and the devices of ``folder``,
+    the link and every folder and entry its resolution met.
     """
     try:
         target = os.readlink(name, dir_fd=folder.fd)
@@ -1637,13 +1700,14 @@ def _roots_link_in_the_anton_home(
         current = dir_lstat(folder, name)
         if not os.path.samestat(current, seen) or current.st_ctime_ns != seen.st_ctime_ns:
             raise OSError(errno.EBUSY, "the link changed while Cowork checked it")
+        met = _devices_met(folder, seen) | resolved.met
     except OSError:
         return _JudgedFile(UsersFile.UNCHECKED)
     if resolved.verdict is LinkVerdict.KEPT:
         # A folder the link leads to is no settings file, so it is passed
         # over as one the user can't read as a file.
         if resolved.seen is not None and stat.S_ISREG(resolved.seen.st_mode):
-            return _JudgedFile(UsersFile.THE_USERS, resolved.seen)
+            return _JudgedFile(UsersFile.THE_USERS, resolved.seen, met)
         return _JudgedFile(UsersFile.ROOTS_UNREADABLE)
     if resolved.verdict is LinkVerdict.REFUSED:
         return _JudgedFile(UsersFile.ROOTS_LINK_REFUSED)
@@ -1698,6 +1762,11 @@ class _ResolvedLink(NamedTuple):
     path: Path | None = None
     #: That entry's lstat; None unless KEPT.
     seen: os.stat_result | None = None
+    #: The devices of every folder and entry the resolution looked at on its
+    #: way to that entry, that entry's included, so a settings check can tell
+    #: that none is on a FUSE mount another account made, whose program
+    #: reports whatever owner and mode it likes (_JudgedFile.met).
+    met: frozenset[int] = frozenset()
 
 
 def _resolve_link(folder: Path, target: str) -> _ResolvedLink:
@@ -1724,8 +1793,10 @@ def _resolve_link(folder: Path, target: str) -> _ResolvedLink:
     write bit (WRITABLE), one the user can't read or a folder on the way the
     user may not search (UNREADABLE), one that is neither a file nor a folder
     (NOT_A_FILE_OR_FOLDER), and a link to nothing or a loop (TO_NOTHING).
-    Any other error, such as EIO, EMFILE or ENAMETOOLONG, raises the OSError,
-    for the caller's own "try again" (_RESOLUTION_STOPS).
+    A verdict the resolution reached at its end carries the devices of every
+    folder and entry it looked at (_ResolvedLink.met). Any other error, such
+    as EIO, EMFILE or ENAMETOOLONG, raises the OSError, for the caller's own
+    "try again" (_RESOLUTION_STOPS).
     """
     user = os.geteuid()
     followed = 1
@@ -1734,6 +1805,7 @@ def _resolve_link(folder: Path, target: str) -> _ResolvedLink:
     parts = _link_parts(target)
     if target.startswith("/"):
         current, current_seen = Path("/"), os.stat("/")
+    met = {current_seen.st_dev}
     while parts:
         part = parts.pop(0)
         if part == "..":
@@ -1742,6 +1814,7 @@ def _resolve_link(folder: Path, target: str) -> _ResolvedLink:
                 current_seen = os.stat(current)
             except OSError as exc:
                 return _stopped(exc)
+            met.add(current_seen.st_dev)
             continue
         exposure = exposure_of(current_seen)
         sticky = bool(current_seen.st_mode & stat.S_ISVTX)
@@ -1757,6 +1830,7 @@ def _resolve_link(folder: Path, target: str) -> _ResolvedLink:
             return _ResolvedLink(LinkVerdict.REFUSED) if exposure is not None else _stopped(exc)
         if exposure is not None and seen.st_uid not in (0, user):
             return _ResolvedLink(LinkVerdict.REFUSED)
+        met.add(seen.st_dev)
         if stat.S_ISLNK(seen.st_mode):
             followed += 1
             if followed > _LINKS_FOLLOWED_MAX:
@@ -1767,6 +1841,7 @@ def _resolve_link(folder: Path, target: str) -> _ResolvedLink:
                 return _stopped(exc)
             if held.startswith("/"):
                 current, current_seen = Path("/"), os.stat("/")
+                met.add(current_seen.st_dev)
             parts[:0] = _link_parts(held)
             continue
         if parts:
@@ -1774,9 +1849,9 @@ def _resolve_link(folder: Path, target: str) -> _ResolvedLink:
                 return _ResolvedLink(LinkVerdict.TO_NOTHING)
             current, current_seen = entry, seen
             continue
-        return _judge_link_end(entry, seen)
+        return _judge_link_end(entry, seen)._replace(met=frozenset(met))
     # The target ended at a folder, through ``..``.
-    return _judge_link_end(current, current_seen)
+    return _judge_link_end(current, current_seen)._replace(met=frozenset(met))
 
 
 def _link_parts(target: str) -> list[str]:

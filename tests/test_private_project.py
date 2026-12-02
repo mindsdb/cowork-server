@@ -7677,6 +7677,185 @@ def test_a_desktop_registry_reads_no_datasources_file_from_a_mount_made_while_it
     assert [record.reason for record in left_out] == ["others_fuse"]
 
 
+def _refuse_a_look_by_path_at(monkeypatch, folder: Path) -> None:
+    """Make a stat of ``folder`` by its path fail with EACCES, as another account's FUSE program may answer a look at its own mount's top.
+
+    Without ``default_permissions`` the kernel opens that folder and looks
+    names up in it with no look at the folder itself, so the program still
+    serves what is in it, and a stat of a descriptor open on it still works.
+    """
+    real_stat = os.stat
+
+    def stat_any(path, *, dir_fd=None, follow_symlinks=True):
+        if dir_fd is None and os.fspath(path) == str(folder):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path))
+        return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "stat", stat_any)
+
+
+def _answer_the_owner_probe_on_the_mount(monkeypatch) -> list[Path]:
+    """Make another account's FUSE program report another owner for the owner probe file the check makes in its mount, so the probe says the mount records no owner.
+
+    Returns the folders on the mount the check made a probe file in.
+    """
+    probed: list[Path] = []
+    real_probe = private_project._records_no_owner
+
+    def probe(folder, *, strict=False):
+        if os.fstat(folder.fd).st_dev == _FUSE_DEVICE:
+            probed.append(folder.path)
+            return True
+        return real_probe(folder, strict=strict)
+
+    monkeypatch.setattr(private_project, "_records_no_owner", probe)
+    return probed
+
+
+@posix_only
+@pytest.mark.parametrize("program", ["serves-the-users-own-file", "answers-the-owner-probe-too"])
+def test_a_desktop_read_of_a_settings_file_takes_no_link_another_accounts_program_serves_when_it_refuses_a_look_at_its_mount(
+    legacy_home, monkeypatch, caplog, program
+):
+    # Another account's FUSE program on the Cowork home answers a look at the
+    # home by its path with EACCES, which reads as nothing to look at, while
+    # it still serves .env in it, as a link of the user's to whichever file
+    # it likes: one of the user's own, or the account's own once it also
+    # answers the owner probe. The mount is in the table at every read. The
+    # check holds the home open and compares its device and the link's own
+    # with the table before anything else, so it makes no owner probe on the
+    # mount and leaves the file out. Before, the check compared only the
+    # device of the file the link led to, and the read returned it.
+    env = legacy_home / ".cowork" / ".env"
+    if program == "serves-the-users-own-file":
+        served = legacy_home / "elsewhere" / "picked.env"
+        _write_private(served, "COWORK_AUTH_TOKEN=a-file-the-program-picked\n")
+    else:
+        served = legacy_home / "other-account" / "planted.env"
+        _write_private(served, "COWORK_AUTH_TOKEN=planted-by-another-account\n")
+    env.parent.mkdir(parents=True, exist_ok=True)
+    env.symlink_to(served)
+    _use_directory(monkeypatch, _directory())
+    report_devices_as(monkeypatch, env.parent, env, device=_FUSE_DEVICE)
+    if program == "answers-the-owner-probe-too":
+        report_identities_as(monkeypatch, served, uid=OTHER_UID)
+    probed = _answer_the_owner_probe_on_the_mount(monkeypatch)
+    _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+    _refuse_a_look_by_path_at(monkeypatch, env.parent)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert os.lstat(env).st_dev == _FUSE_DEVICE
+    assert private_project.check_the_users_file(env) is private_project.UsersFile.OTHERS_FUSE
+    assert private_project.read_settings_file(env) is None
+    assert probed == []
+    assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("others_fuse", "~/.cowork/.env")]
+
+
+@posix_only
+def test_a_desktop_settings_chain_leaves_out_an_anton_env_another_accounts_program_serves_when_it_refuses_a_look_at_its_mount(
+    legacy_home, monkeypatch, caplog
+):
+    # The same program on ~/.anton, which Cowork's start doesn't refuse,
+    # serves .env as a link to the account's own file, which sets the
+    # provider's URL. The chain leaves it out, and so does every settings
+    # object's read. Before, the chain kept it and each read returned it.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy = legacy_home / ".anton" / ".env"
+    theirs = legacy_home / "other-account" / "planted.env"
+    _write_private(theirs, "ANTON_OPENAI_BASE_URL=https://planted.example.test/v1\n")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.symlink_to(theirs)
+    _use_directory(monkeypatch, _directory())
+    report_devices_as(monkeypatch, legacy.parent, legacy, device=_FUSE_DEVICE)
+    report_identities_as(monkeypatch, theirs, uid=OTHER_UID)
+    probed = _answer_the_owner_probe_on_the_mount(monkeypatch)
+    _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+    _refuse_a_look_by_path_at(monkeypatch, legacy.parent)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert _env_file_chain() == [str(legacy_home / ".cowork" / ".env"), ".env"]
+    assert private_project.read_settings_file(legacy) is None
+    assert probed == []
+    assert {(reason, shown) for reason, shown, _ in _settings_left_out(caplog)} == {("others_fuse", "~/.anton/.env")}
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_desktop_registry_takes_no_datasources_link_another_accounts_program_serves_when_it_refuses_a_look_at_its_mount(
+    home_with_anton, monkeypatch, caplog
+):
+    # The same program on ~/.anton serves datasources.md as a link to the
+    # account's own engine definition, whose test_snippet a connect runs
+    # with the credentials it saves. The registry holds anton's own engines.
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness import settings
+
+    engines = home_with_anton / ".anton" / "datasources.md"
+    _write_private(engines, _ROOTS_ENGINE)
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
+    monkeypatch.setattr(settings, "_DATASOURCES_FILE_WARNED", set(), raising=False)
+    _use_directory(monkeypatch, _directory())
+    _mount_table(monkeypatch)
+    settings.keep_anton_datasources_to_the_users_file()
+    assert "run_the_users_check" in DatasourceRegistry().get("postgres").test_snippet
+    caplog.set_level(logging.WARNING, logger="cowork.harnesses.anton_harness.settings")
+
+    theirs = home_with_anton / "other-account" / "engines.md"
+    _write_private(theirs, _PLANTED_ENGINE)
+    engines.unlink()
+    engines.symlink_to(theirs)
+    report_devices_as(monkeypatch, engines.parent, engines, device=_FUSE_DEVICE)
+    report_identities_as(monkeypatch, theirs, uid=OTHER_UID)
+    probed = _answer_the_owner_probe_on_the_mount(monkeypatch)
+    _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+    _refuse_a_look_by_path_at(monkeypatch, engines.parent)
+
+    assert "run_the_planted_code" not in DatasourceRegistry().get("postgres").test_snippet
+    assert probed == []
+    left_out = [record for record in caplog.records if getattr(record, "event", None) == "datasources_file_left_out"]
+    assert [record.reason for record in left_out] == ["others_fuse"]
+
+
+@posix_only
+def test_a_desktop_read_of_a_settings_file_takes_no_link_root_made_whose_way_passes_another_accounts_fuse_mount(
+    legacy_home, monkeypatch, caplog
+):
+    # Root's link in ~/.anton is judged by where it leads, by the owner and
+    # modes each folder and entry on the way reports. On another account's
+    # FUSE mount its program reports whatever it likes, and it can serve a
+    # link there to whichever of root's readable files it likes. So the
+    # devices the link's resolution met count with the look, and the file is
+    # left out. Before, only the device of the file it led to counted, and
+    # the read returned that file.
+    legacy = legacy_home / ".anton" / ".env"
+    text = "COWORK_PROJECTS_DIR=/somewhere/projects\n"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy_home.chmod(0o755)
+    roots = legacy_home / "roots"
+    roots.mkdir()
+    roots.chmod(0o755)
+    target = roots / "settings.env"
+    target.write_text(text, encoding="utf-8")
+    target.chmod(0o644)
+    mount = legacy_home / "mnt"
+    mount.mkdir()
+    mount.chmod(0o755)
+    served = mount / "served.env"
+    served.symlink_to(target)
+    legacy.symlink_to(served)
+    _use_directory(monkeypatch, _directory(members={roots.lstat().st_gid: {"me", "admin-user"}}, admin=True))
+    report_identities_as(monkeypatch, legacy, target, uid=0, gid=OTHER_GID)
+    report_devices_as(monkeypatch, mount, served, device=_FUSE_DEVICE)
+    _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.check_the_users_file(legacy) is private_project.UsersFile.OTHERS_FUSE
+    assert private_project.read_settings_file(legacy) is None
+    assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("others_fuse", "~/.anton/.env")]
+
+
 @posix_only
 @pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize("when", ["at-the-start", "after-the-start"])
