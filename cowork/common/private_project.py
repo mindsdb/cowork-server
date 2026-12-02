@@ -1119,10 +1119,16 @@ class UsersFile(StrEnum):
     #: In a ``~/.anton`` root owns, as running anton with sudo before
     #: ``~/.anton`` existed leaves it, root's entry with one name that isn't
     #: a regular file its group or others can write (that one is
-    #: ROOTS_WRITABLE). The user can't remove an entry from root's folder,
-    #: and the command that makes ``~/.anton`` the user's makes the entry the
-    #: user's too (ROOTS_ANTON_HOME_FIX). It is left unread until then.
+    #: ROOTS_WRITABLE), and any name in such a ``~/.anton`` the user can't
+    #: search, as anton makes it 0700, where nothing shows what the name
+    #: holds. The user can't remove an entry from root's folder, and the
+    #: command that makes ``~/.anton`` the user's makes the entry the user's
+    #: too (ROOTS_ANTON_HOME_FIX). It is left unread until then.
     ROOTS_ANTON_HOME = "roots_anton_home"
+    #: A name in a folder the user may not search or list, other than a
+    #: ``~/.anton`` root owns (ROOTS_ANTON_HOME), so nothing shows whose
+    #: entry it is. It is left unread.
+    UNSEARCHABLE_FOLDER = "unsearchable_folder"
     #: A file or a link root or an administrator owns that has another name,
     #: which another account may have made, as any account can on macOS in a
     #: folder it can write, except root's file in ``~/.anton`` whose other
@@ -1171,9 +1177,39 @@ def check_the_users_file(path: Path) -> UsersFile:
     holds, and the other ROOTS_ values say why one is left unread
     (_roots_file_in_the_anton_home), as anton's own checks of ``~/.anton``
     take them. Root's or an administrator's other entries are OTHER_NAME
-    or ADMINISTRATORS, and every other file is NOT_THE_USERS.
+    or ADMINISTRATORS, and every other file is NOT_THE_USERS. A name in a
+    folder the user may not search or list is ROOTS_ANTON_HOME in a
+    ``~/.anton`` root owns and UNSEARCHABLE_FOLDER anywhere else.
     """
     return _judge_the_users_file(path).found
+
+
+def check_the_named_file(path: Path) -> UsersFile | None:
+    """check_the_users_file's finding for whatever ``path`` names; None when nothing is there.
+
+    A name the user may not look up, in a folder the user can't search, is
+    there (_anything_at), so a reader that leaves a missing file in place,
+    such as a settings chain, leaves out such a name with its finding,
+    instead of reading on to a raised PermissionError.
+    """
+    return check_the_users_file(path) if _anything_at(path) else None
+
+
+def _anything_at(path: Path) -> bool:
+    """Whether ``path`` names an entry, or a name the user may not look up in its folder; False when nothing is there.
+
+    ``os.path.lexists`` answers False for both, since an lstat in a folder
+    the user can't search fails with EACCES, such as in a ``~/.anton`` root
+    owns, which anton makes 0700. A reader by name, such as
+    ``Path.is_file``, raises PermissionError there.
+    """
+    try:
+        os.lstat(path)
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 class _JudgedFile(NamedTuple):
@@ -1229,12 +1265,15 @@ def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
     and root's other entry with one name is ROOTS_ANTON_HOME: the user can't
     remove either from root's folder, so each warning gives the command that
     makes ``~/.anton`` the user's (ROOTS_ANTON_HOME_FIX), as anton's start
-    gives it for root's ``~/.anton``. Root's or an administrator's other
+    gives it for root's ``~/.anton``. Any name in a ``~/.anton`` root owns
+    that the user can't search, as anton makes it 0700, is ROOTS_ANTON_HOME
+    too (_in_a_folder_the_user_cant_open). Root's or an administrator's other
     entries the rules above don't take are ADMINISTRATORS, such as an
     administrator's file in ``~/.anton``, root's file in a ``~/.anton``
     another account owns, or root's file in any other folder, such as a
     project's ``.anton`` or the Cowork home, so a warning names neither as
-    another account's. Anything else is
+    another account's. A name in any other folder the user can't search is
+    UNSEARCHABLE_FOLDER. Anything else is
     NOT_THE_USERS: another account's entry, the user's own link to a file
     that isn't the user's or to a folder, and every file for a process that
     runs as root. So is a file that can't be read, here or by an lstat. A
@@ -1277,8 +1316,32 @@ def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
             if _user_may_read(seen) and os.access(path.name, os.R_OK, dir_fd=folder.fd, follow_symlinks=False):
                 return _JudgedFile(UsersFile.THE_USERS, seen)
             return _JudgedFile(UsersFile.ROOTS_UNREADABLE)
+    except PermissionError:
+        # The folder won't let the user open or search it, so its entry
+        # can't be looked up.
+        return _JudgedFile(_in_a_folder_the_user_cant_open(path, anton_home))
     except OSError:
         return _JudgedFile(UsersFile.NOT_THE_USERS)
+
+
+def _in_a_folder_the_user_cant_open(path: Path, anton_home: Path) -> UsersFile:
+    """What the entry at ``path`` is when the user may not open or search its folder, so nothing shows whose it is.
+
+    In a ``~/.anton`` root owns, as running anton with sudo before
+    ``~/.anton`` existed leaves it, 0700 as anton makes it, that is
+    ROOTS_ANTON_HOME: the command that makes ``~/.anton`` the user's
+    (ROOTS_ANTON_HOME_FIX) makes what it holds the user's too, and the user
+    can't remove anything from root's folder. In any other folder it is
+    UNSEARCHABLE_FOLDER.
+    """
+    try:
+        held = os.stat(path.parent)
+        home = os.stat(anton_home)
+    except OSError:
+        return UsersFile.UNSEARCHABLE_FOLDER
+    if home.st_uid == 0 and os.path.samestat(held, home):
+        return UsersFile.ROOTS_ANTON_HOME
+    return UsersFile.UNSEARCHABLE_FOLDER
 
 
 def _anton_home_owner(folder: PinnedDir, anton_home: Path) -> int | None:
@@ -1527,6 +1590,10 @@ _SETTINGS_FILE_LEFT_OUT = {
         f"make ~/.anton and what it holds yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork. "
         f"{ROOTS_LINK_ELSEWHERE_FIX}"
     ),
+    UsersFile.UNSEARCHABLE_FOLDER: (
+        "Left %s out of the settings: Cowork can't look in the folder that holds it, so it can't tell whose file "
+        "it is. Make that folder one you can open, or ask an administrator to, and restart Cowork"
+    ),
     UsersFile.OTHER_NAME: (
         "Left %s out of the settings: root or an administrator owns it, and it has another name, which another "
         "account may have made. Delete it, with sudo if root owns the folder that holds it, and restart Cowork. "
@@ -1569,12 +1636,15 @@ def env_file_may_be_read(path: Path) -> bool:
     not to change its owner (OTHER_NAME), and any other entry of root's or
     an administrator's that the rule doesn't take, such as root's file in
     the Cowork home, one that names root or an administrator
-    (ADMINISTRATORS), never another account.
+    (ADMINISTRATORS), never another account. A name in a folder the user
+    can't search is left out too (check_the_named_file), so no reader of the
+    chain raises a PermissionError at it: in a ``~/.anton`` root owns, as
+    anton leaves it 0700 after a run with sudo, with that command
+    (ROOTS_ANTON_HOME), and elsewhere with a warning that says Cowork can't
+    look in its folder (UNSEARCHABLE_FOLDER).
     """
-    if not os.path.lexists(path):
-        return True
-    found = check_the_users_file(path)
-    if found is UsersFile.THE_USERS:
+    found = check_the_named_file(path)
+    if found is None or found is UsersFile.THE_USERS:
         return True
     logger.warning(
         _SETTINGS_FILE_LEFT_OUT[found],
@@ -1630,12 +1700,14 @@ def read_checked_file(path: Path) -> CheckedRead:
     No data for a missing file, or for one that doesn't count, whose
     finding it gives (``found``), or when the opened file is another one
     each of _SETTINGS_FILE_READ_TRIES times (``changed``): the caller names
-    one it leaves out. When the open fails at each try, its last error
+    one it leaves out. A name in a folder the user can't search doesn't
+    count (_anything_at), such as one in a ``~/.anton`` root owns
+    (ROOTS_ANTON_HOME). When the open fails at each try, its last error
     raises, and so does an error of the read, as a read by name raised them.
     """
     failure: OSError | None = None
     for _ in range(_SETTINGS_FILE_READ_TRIES):
-        if not os.path.lexists(path):
+        if not _anything_at(path):
             return CheckedRead()
         judged = _judge_the_users_file(path)
         if judged.found is not UsersFile.THE_USERS:

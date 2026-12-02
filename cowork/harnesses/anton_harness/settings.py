@@ -11,7 +11,7 @@ from cowork.common.private_project import (
     ROOTS_LINK_ELSEWHERE_FIX,
     ROOTS_LINK_OUTSIDE_FIX,
     UsersFile,
-    check_the_users_file,
+    check_the_named_file,
     env_file_may_be_read,
     read_checked_file,
     shown_from_home,
@@ -196,10 +196,13 @@ def _datasources_file_check() -> UsersFile:
     its group and others can't write it, as anton takes it, and so does a
     link root made there that leads, through no folder another account can
     write, to such a file or to the user's own. The other ROOTS_ values say
-    why one doesn't.
+    why one doesn't. A name in a ``~/.anton`` the user can't search, such as
+    one root owns, which anton makes 0700, is no missing file
+    (check_the_named_file): in root's it is ROOTS_ANTON_HOME, whose warning
+    gives the command that makes ``~/.anton`` the user's.
     """
-    path = _users_datasources_file()
-    return check_the_users_file(path) if os.path.lexists(path) else UsersFile.THE_USERS
+    found = check_the_named_file(_users_datasources_file())
+    return UsersFile.THE_USERS if found is None else found
 
 
 #: Why anton's data sources leave out ``~/.anton/datasources.md``, by what
@@ -230,6 +233,11 @@ _DATASOURCES_FILE_LEFT_OUT = {
         "running anton with sudo before ~/.anton existed can leave them, and Cowork takes root's entries only in "
         f"a ~/.anton you own. To make ~/.anton and what it holds yours, run {ROOTS_ANTON_HOME_FIX}, and restart "
         f"Cowork. {ROOTS_LINK_ELSEWHERE_FIX}"
+    ),
+    UsersFile.UNSEARCHABLE_FOLDER: (
+        "Left anton's datasources.md out of the data sources: Cowork can't look in the folder that holds it, so it "
+        "can't tell whose file it is. Make that folder one you can open, or ask an administrator to, and restart "
+        "Cowork"
     ),
     UsersFile.OTHER_NAME: (
         "Left anton's datasources.md out of the data sources: root or an administrator owns it, and it has "
@@ -274,7 +282,13 @@ class _DatasourcesFileReadChecked(Path):
     read checks the file again and reads the very file it checked. One that
     doesn't count, or one another file replaced at each try, reads as empty,
     so the registry holds anton's own engines alone, with a warning named
-    once per process for each reason. A path made from this one, such as its
+    once per process for each reason. anton reads the file only when
+    ``is_file`` says so, as ``Path.is_file`` answers: a missing file, and the
+    user's own folder, FIFO or link to nothing at the name, are passed over
+    without a word, as before. A name in a ``~/.anton`` the user can't
+    search, where ``Path.is_file`` raises PermissionError, is read, so the
+    checked read names it: in one root owns, with the command that makes it
+    the user's (ROOTS_ANTON_HOME). A path made from this one, such as its
     folder, is a plain path.
     """
 
@@ -282,8 +296,11 @@ class _DatasourcesFileReadChecked(Path):
         return Path(*pathsegments)
 
     def is_file(self, *, follow_symlinks: bool = True) -> bool:
-        # The read below decides; a missing file reads as no engines.
-        return os.path.lexists(self)
+        # The read below decides whether what is there counts.
+        try:
+            return super().is_file()
+        except PermissionError:
+            return True
 
     def read_text(self, encoding: str | None = None, errors: str | None = None, newline: str | None = None) -> str:
         read = read_checked_file(self)
@@ -332,6 +349,10 @@ _DATASOURCES_FILE_NOT_REWRITTEN = {
         "{shown} belongs to root, and so does the ~/.anton that holds it, as running anton with sudo before "
         "~/.anton existed can leave them, so Cowork won't add the {engine} engine to it. To make ~/.anton and what "
         f"it holds yours, run {ROOTS_ANTON_HOME_FIX}, and try again. {ROOTS_LINK_ELSEWHERE_FIX}, and try again."
+    ),
+    UsersFile.UNSEARCHABLE_FOLDER: (
+        "{shown} is in a folder Cowork can't look in, so it can't tell whose file it is, and Cowork won't add the "
+        "{engine} engine to it. Make that folder one you can open, or ask an administrator to, and try again."
     ),
     UsersFile.OTHER_NAME: (
         "{shown} belongs to root or an administrator and has another name, which another account may have made, "

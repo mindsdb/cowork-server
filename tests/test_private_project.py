@@ -6459,6 +6459,260 @@ def test_a_desktop_server_gives_the_chown_command_for_roots_datasources_file_in_
     assert "run_the_users_check" not in DatasourceRegistry().get("postgres").test_snippet
 
 
+#: A desktop start in a ~/.anton root owns that the user can't search, as a
+#: run of sudo anton before ~/.anton existed leaves it: anton makes it 0700.
+#: The settings import, an AppSettings, anton's data sources and a connect's
+#: refusal each run once.
+_A_DESKTOP_START_IN_AN_ANTON_HOME_ROOT_OWNS_THAT_THE_USER_CANT_SEARCH = """
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from tests._private_folders import report_identities_as
+
+anton_home = Path.home() / ".anton"
+report_identities_as(pytest.MonkeyPatch(), anton_home, uid=0)
+anton_home.chmod(0)
+try:
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.common.settings import app_settings
+    from cowork.harnesses.anton_harness import settings as harness
+
+    projects_dir = app_settings.AppSettings().project.root_dir
+    harness.keep_anton_datasources_to_the_users_file()
+    seen = {
+        "projects_dir": projects_dir,
+        "read_checked": [str(path) for path in app_settings._SETTINGS_FILES_READ_CHECKED],
+        "registry_reads": os.fspath(DatasourceRegistry._USER_PATH),
+        "refusal": harness.refuse_rewriting_another_accounts_datasources("acme-warehouse"),
+    }
+finally:
+    anton_home.chmod(0o700)
+print(json.dumps(seen))
+"""
+
+
+@posix_only
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root searches any folder")
+def test_a_desktop_server_starts_and_gives_the_chown_command_in_an_anton_home_root_owns_that_the_user_cant_search(
+    tmp_path,
+):
+    # anton makes ~/.anton 0700, so after a run of sudo anton before
+    # ~/.anton existed the user can't even look a name up in it. Before, the
+    # chain took ~/.anton/.env for a missing file and kept it, and the first
+    # settings object raised PermissionError while cowork.db.session
+    # imported, so the server never started and no message gave the command
+    # that makes ~/.anton the user's. Now the start leaves both files out with
+    # that command and goes on.
+    home = tmp_path / "home"
+    anton_home = home / ".anton"
+    anton_home.mkdir(parents=True)
+    (anton_home / ".env").write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
+    (anton_home / "datasources.md").write_text(_ROOTS_ENGINE, encoding="utf-8")
+
+    done = _fresh_python(
+        _A_DESKTOP_START_IN_AN_ANTON_HOME_ROOT_OWNS_THAT_THE_USER_CANT_SEARCH,
+        home=home,
+        env={"COWORK_PRIVATE_PROJECT_DIRS": "true"},
+    )
+
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout.splitlines()[-1])
+    assert seen["projects_dir"] != "/somewhere/projects"
+    assert seen["read_checked"] == [str(home / ".cowork" / ".env")]
+    assert seen["registry_reads"] == os.devnull
+    assert seen["refusal"].startswith(
+        "~/.anton/datasources.md belongs to root, and so does the ~/.anton that holds it"
+    )
+    assert done.stderr.count(_ROOTS_ANTON_HOME_LEFT_OUT) == 1
+    assert done.stderr.count(
+        "Left anton's datasources.md out of the data sources: root owns it and the ~/.anton that holds it"
+    ) == 1
+    for text in (done.stderr, seen["refusal"]):
+        assert 'sudo chown -R "$USER" ~/.anton/' in text
+        assert "Remove it" not in text
+        assert "PermissionError" not in text
+
+
+@posix_only
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root searches any folder")
+@pytest.mark.parametrize("owner", ["root", "the-user"])
+def test_a_desktop_settings_chain_leaves_out_an_env_in_an_anton_home_the_user_cant_search(
+    legacy_home, monkeypatch, caplog, owner
+):
+    # A name in a folder the user can't search is no missing file: the chain
+    # leaves it out with a warning, the chown command in root's ~/.anton.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    anton_home = legacy_home / ".anton"
+    (anton_home / ".env").write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
+    if owner == "root":
+        report_identities_as(monkeypatch, anton_home, uid=0)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    anton_home.chmod(0)
+    try:
+        chain = _env_file_chain()
+    finally:
+        anton_home.chmod(0o700)
+
+    assert chain == [str(legacy_home / ".cowork" / ".env"), ".env"]
+    [(reason, shown, message)] = _settings_left_out(caplog)
+    assert shown == "~/.anton/.env"
+    if owner == "root":
+        assert reason == "roots_anton_home"
+        assert message.startswith(_ROOTS_ANTON_HOME_LEFT_OUT)
+    else:
+        assert reason == "unsearchable_folder"
+        assert message.startswith(
+            "Left ~/.anton/.env out of the settings: Cowork can't look in the folder that holds it"
+        )
+        assert "sudo chown" not in message
+    assert "another account" not in message
+
+
+_SETTINGS_OBJECTS_AFTER_ANOTHER_ACCOUNT_RENAMES_A_LINK_INTO_A_FOLDER_THE_USER_CANT_SEARCH_OVER_A_CHECKED_ENV = """
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from tests._private_folders import report_identities_as
+
+env = Path(sys.argv[1])
+locked = Path(sys.argv[2])
+from cowork.common.settings import app_settings
+
+
+class Probe(app_settings.Settings):
+    model_config = {**app_settings.Settings.model_config, "env_prefix": "COWORK_"}
+    probe_value: str = "unset"
+
+
+seen = {"first": Probe().probe_value}
+# Another account that can write the folder renames its own link over the
+# name once the start has checked the chain, one that leads into a folder
+# this user can't search.
+planted = env.with_name(".env.planted")
+planted.symlink_to(locked / "planted.env")
+report_identities_as(pytest.MonkeyPatch(), planted, uid=int(sys.argv[3]))
+os.replace(planted, env)
+locked.chmod(0)
+try:
+    seen["after_another_accounts_link"] = Probe().probe_value
+    seen["again"] = Probe().probe_value
+finally:
+    locked.chmod(0o700)
+print(json.dumps(seen))
+"""
+
+
+@posix_only
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root searches any folder")
+@pytest.mark.parametrize("where", [".anton", ".cowork"], ids=["legacy-env", "cowork-home-env"])
+def test_a_desktop_settings_object_builds_after_another_account_renames_a_link_into_a_folder_the_user_cant_search_over_a_checked_env(
+    tmp_path, where
+):
+    # pydantic-settings asked each name of the chain whether it was a file,
+    # by name and through a link, before the checked read. A link into a
+    # folder the user can't search made that ask raise PermissionError, so
+    # every settings object from then on failed, every request and turn with
+    # it. Now the checked read alone decides, and leaves the link out.
+    home = tmp_path / "home"
+    env = home / where / ".env"
+    env.parent.mkdir(parents=True)
+    env.write_text("COWORK_PROBE_VALUE=checked\n", encoding="utf-8")
+    env.chmod(0o600)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "planted.env").write_text("COWORK_PROBE_VALUE=planted\n", encoding="utf-8")
+
+    done = _fresh_python(
+        _SETTINGS_OBJECTS_AFTER_ANOTHER_ACCOUNT_RENAMES_A_LINK_INTO_A_FOLDER_THE_USER_CANT_SEARCH_OVER_A_CHECKED_ENV,
+        str(env),
+        str(locked),
+        str(_NO_ACCOUNTS_UID),
+        home=home,
+        env={"COWORK_PRIVATE_PROJECT_DIRS": "true"},
+    )
+
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout.splitlines()[-1])
+    assert seen == {"first": "checked", "after_another_accounts_link": "unset", "again": "unset"}
+    assert done.stderr.count(f"Left ~/{where}/.env out of the settings: another account owns it") == 1
+
+
+@posix_only
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root searches any folder")
+@pytest.mark.usefixtures("desktop")
+def test_a_desktop_registry_names_a_datasources_file_in_an_anton_home_root_owns_that_the_user_cant_search(
+    home_with_anton, monkeypatch, caplog
+):
+    # anton asks is_file before each read. Path.is_file raised PermissionError
+    # in a ~/.anton the user can't search, and the checked read took the name
+    # for a missing file, so a ~/.anton that root came to own after the start
+    # read as no engines without a word. Now the read names it, with the
+    # command that makes ~/.anton the user's.
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness import settings
+
+    anton_home = home_with_anton / ".anton"
+    engines = anton_home / "datasources.md"
+    engines.write_text(_ROOTS_ENGINE, encoding="utf-8")
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
+    monkeypatch.setattr(settings, "_DATASOURCES_FILE_WARNED", set())
+    caplog.set_level(logging.WARNING, logger="cowork.harnesses.anton_harness.settings")
+    settings.keep_anton_datasources_to_the_users_file()
+    assert "run_the_users_check" in DatasourceRegistry().get("postgres").test_snippet
+
+    report_identities_as(monkeypatch, anton_home, uid=0)
+    anton_home.chmod(0)
+    try:
+        snippets = [DatasourceRegistry().get("postgres").test_snippet for _ in range(2)]
+    finally:
+        anton_home.chmod(0o755)
+
+    assert all("run_the_users_check" not in snippet for snippet in snippets)
+    left_out = [record for record in caplog.records if getattr(record, "event", None) == "datasources_file_left_out"]
+    assert [record.reason for record in left_out] == ["roots_anton_home"]
+    assert 'sudo chown -R "$USER" ~/.anton/' in left_out[0].getMessage()
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("entry", ["folder", "fifo", "link-to-nothing"])
+def test_a_desktop_registry_passes_over_the_users_own_entry_at_datasources_md_that_is_no_file_without_a_word(
+    home_with_anton, monkeypatch, caplog, entry
+):
+    # anton passes over a datasources.md that is no regular file, as
+    # Path.is_file answers. The checked read took the user's own folder, FIFO
+    # or link to nothing there for a file to judge, and named it as another
+    # account's. Now anton passes it over, as before.
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness import settings
+
+    engines = home_with_anton / ".anton" / "datasources.md"
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
+    monkeypatch.setattr(settings, "_DATASOURCES_FILE_WARNED", set())
+    caplog.set_level(logging.WARNING, logger="cowork.harnesses.anton_harness.settings")
+    settings.keep_anton_datasources_to_the_users_file()
+    if entry == "folder":
+        engines.mkdir()
+    elif entry == "fifo":
+        os.mkfifo(engines)
+    else:
+        engines.symlink_to(home_with_anton / "nothing-here.md")
+
+    assert DatasourceRegistry().get("postgres") is not None
+    assert [record for record in caplog.records if getattr(record, "event", None) == "datasources_file_left_out"] == []
+
+
 @posix_only
 def test_a_projects_anton_keeps_the_strict_rule_for_an_env_root_owns(project, monkeypatch):
     # A project's .anton never takes root's entries, as its walk refuses
