@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 import uvicorn
+from dotenv import find_dotenv
 
 from cowork import app_secret
 from cowork.common.launch_environment import scrub_launch_environment
@@ -12,6 +13,7 @@ from cowork.common.settings.app_settings import (
     EXPORT_RENDER_URL_VAR,
     get_app_settings,
     get_export_pdf_settings,
+    load_env_file,
 )
 from cowork.dev_setup import run_dev_setup
 
@@ -39,11 +41,15 @@ def main() -> None:
         except app_secret.LaunchHandoffError as error:
             raise SystemExit(f"{app_secret.SERVER_REFUSAL_PREFIX}{error}") from None
     started_with = {name: os.environ.get(name) for name in (EXPORT_PDF_ENGINE_VAR, EXPORT_RENDER_URL_VAR)}
-    try:
-        from dotenv import load_dotenv
-        load_dotenv(override=False)
-    except ImportError:
-        pass
+    # python-dotenv looks for the file in this package's folder and each one
+    # above it. A desktop build that installs the server under the Cowork
+    # home finds <COWORK_HOME>/.env, which another account may have planted
+    # while an older build left the home open, so on the desktop the file is
+    # read checked, and it never decides whether the server keeps its folders
+    # private (load_env_file).
+    dotenv_path = find_dotenv()
+    if dotenv_path:
+        load_env_file(Path(dotenv_path))
     # Whatever reads these variables from here on sees the PDF settings the
     # server started with, as does the copy the scrub below captures.
     for name, value in started_with.items():

@@ -5072,21 +5072,30 @@ def test_a_desktop_task_move_leaves_its_artifacts_while_the_old_anton_holds_anot
 
 
 def _fresh_python(
-    script: str, *args: str, home: Path, env: dict[str, str] | None = None
+    script: str,
+    *args: str,
+    home: Path,
+    env: dict[str, str] | None = None,
+    packages: Path | None = None,
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``script`` with ``args`` in a new interpreter that imports this checkout.
 
-    Its home folder and working folder are ``home``, and it gets none of the
-    server's own variables but ``env``.
+    Its home folder is ``home``, its working folder is ``cwd`` (``home`` by
+    default), and it gets none of the server's own variables but ``env``.
+    With ``packages``, it imports the server's package from that folder
+    first, as an installed server does.
     """
     checkout = Path(__file__).resolve().parents[1]
     child_env = {name: value for name, value in os.environ.items() if not name.startswith(("COWORK_", "MINDSHUB_"))}
     child_env.update(env or {})
     child_env["HOME"] = str(home)
-    child_env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(checkout), os.environ.get("PYTHONPATH")]))
+    child_env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [str(packages) if packages else None, str(checkout), os.environ.get("PYTHONPATH")])
+    )
     return subprocess.run(
         [sys.executable, "-c", script, *args],
-        cwd=home,
+        cwd=cwd or home,
         env=child_env,
         capture_output=True,
         text=True,
@@ -5326,6 +5335,108 @@ def test_a_desktop_antons_settings_never_read_an_env_another_account_renamed_ove
     # and anton's chain reads only its local .env by name.
     assert AntonSettings(_env_file=None).planning_model not in ("changed-by-the-user", "from-the-working-folder")
     assert AntonSettings.model_config["env_file"] == [".env"]
+
+
+_A_START_OF_THE_INSTALLED_SERVER = """
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from tests._private_folders import report_identities_as
+
+if sys.argv[1] == "another-accounts":
+    report_identities_as(pytest.MonkeyPatch(), Path(os.environ["COWORK_HOME"]) / ".env", uid=int(sys.argv[2]))
+
+import uvicorn
+
+uvicorn.run = lambda *args, **kwargs: None
+
+import cowork
+from cowork import cli
+
+cli.main()
+
+from cowork.common.launch_environment import launch_value
+from cowork.common.settings import app_settings
+
+print(json.dumps({
+    "package": cowork.__file__,
+    "anton_value": os.environ.get("ANTON_PROBE_VALUE"),
+    "gates": {
+        name: launch_value(name)
+        for name in ("COWORK_TRUST_IDENTITY_HEADERS", "cowork_tenancy_mode", "COWOR\\u212a_PRIVATE_PROJECT_DIRS")
+    },
+    "keeps_folders_private": app_settings._launcher_keeps_folders_private(),
+}))
+"""
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("owner", "launcher"),
+    [("another-accounts", "desktop"), ("the-users", "desktop"), ("another-accounts", "managed")],
+    ids=["another-accounts-file-on-the-desktop", "the-users-file-on-the-desktop", "another-accounts-file-off-the-desktop"],
+)
+def test_a_start_of_the_installed_server_loads_the_homes_env_only_when_it_is_the_users_and_never_its_gates(
+    tmp_path, owner, launcher
+):
+    # A desktop build installs the server under the Cowork home, and the start
+    # loads the .env file python-dotenv finds in the package's folder or one
+    # above it: <COWORK_HOME>/.env. Before load_env_file it loaded the file by
+    # name, unchecked, so another account's file reached the environment, and
+    # one line there turned the desktop's checks off for the whole run.
+    home = tmp_path / "home"
+    cowork_home = home / ".cowork-staging"
+    packages = cowork_home / "uv" / "tools" / "cowork-server" / "lib" / "python3.12" / "site-packages"
+    packages.mkdir(parents=True)
+    (packages / "cowork").symlink_to(Path(__file__).resolve().parents[1] / "cowork", target_is_directory=True)
+    env = cowork_home / ".env"
+    gates = "COWORK_TRUST_IDENTITY_HEADERS=true\n"
+    if launcher == "desktop":
+        # Two spellings the settings fold to the names they read, one with
+        # a Kelvin sign for its K.
+        gates += "cowork_tenancy_mode=org\nCOWOR\u212a_PRIVATE_PROJECT_DIRS=false\n"
+    env.write_text(f"ANTON_PROBE_VALUE=from-{owner}\n{gates}", encoding="utf-8")
+    env.chmod(0o600)
+    launch = {"COWORK_HOME": str(cowork_home), "COWORK_REQUIRE_AUTH": "true"}
+    if launcher == "desktop":
+        launch["COWORK_PRIVATE_PROJECT_DIRS"] = "true"
+
+    # The working folder is the package's too, so python-dotenv looks from
+    # there whether it starts at the module or, under a tracer, at the
+    # working folder.
+    done = _fresh_python(
+        _A_START_OF_THE_INSTALLED_SERVER,
+        owner,
+        str(_NO_ACCOUNTS_UID),
+        home=home,
+        env=launch,
+        packages=packages,
+        cwd=packages,
+    )
+
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout.splitlines()[-1])
+    assert seen["package"] == str(packages / "cowork" / "__init__.py")
+    left_out = "Left ~/.cowork-staging/.env out of the settings: another account owns it"
+    if launcher == "managed":
+        # A server started any other way loads the file as it did.
+        assert seen["anton_value"] == "from-another-accounts"
+        assert seen["gates"]["COWORK_TRUST_IDENTITY_HEADERS"] == "true"
+        assert seen["keeps_folders_private"] is False
+        assert left_out not in done.stderr
+        return
+    assert seen["gates"] == dict.fromkeys(seen["gates"])
+    assert seen["keeps_folders_private"] is True
+    if owner == "another-accounts":
+        assert seen["anton_value"] is None
+        assert left_out in done.stderr
+    else:
+        assert seen["anton_value"] == "from-the-users"
+        assert left_out not in done.stderr
 
 
 def _rename_over_after_each_check(monkeypatch, env: Path, *, contents: list[str], uid: int | None = None) -> None:

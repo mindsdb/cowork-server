@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from dotenv import dotenv_values
+from dotenv import dotenv_values, load_dotenv
 from pydantic import (
     AliasChoices,
     Field,
@@ -409,12 +409,12 @@ def settings_file_may_be_read(path: Path) -> bool:
     Every reader and writer of ``<COWORK_HOME>/.env`` and the legacy
     ``~/.anton/.env`` asks here, as the settings chain does
     (_env_file_chain), and on the desktop each reads the file checked again,
-    from the very file the check judged (read_settings_text, and the
-    settings chain's SettingsFilesReadChecked): a file another account
-    planted, even one renamed over the name after a check, is then never
-    read, and never rewritten as the user's own file, which the chain would
-    keep from the next start on. A write of root's readable
-    ``~/.anton/.env`` replaces it with the user's own file
+    from the very file the check judged (read_settings_text, the start's
+    load_env_file, and the settings chain's SettingsFilesReadChecked): a
+    file another account planted, even one renamed over the name after a
+    check, is then never read, and never rewritten as the user's own file,
+    which the chain would keep from the next start on. A write of root's
+    readable ``~/.anton/.env`` replaces it with the user's own file
     (write_settings_file).
     """
     return not _launcher_keeps_folders_private() or env_file_may_be_read(path)
@@ -437,6 +437,51 @@ def read_settings_text(path: Path) -> str | None:
         return None
     with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as text:
         return text.read()
+
+
+#: The launch variables that decide whether the server keeps its folders
+#: private (_launcher_keeps_folders_private). On the desktop the ``.env``
+#: file the start loads into the environment sets none of them
+#: (load_env_file), so the launch alone decides.
+LAUNCH_GATE_VARIABLES = (
+    "COWORK_PRIVATE_PROJECT_DIRS",
+    "COWORK_TENANCY_MODE",
+    "COWORK_DEPLOYMENT_KIND",
+    "COWORK_TRUST_IDENTITY_HEADERS",
+)
+
+
+def load_env_file(path: Path) -> None:
+    """Load the ``.env`` file at ``path`` into the environment, under every name the launch set, as cowork.cli.main does at start.
+
+    cowork.cli.main finds that file as python-dotenv does, in the folder of
+    the server's package or the nearest one above it, so for a desktop
+    build that installs the server under the Cowork home it is
+    ``<COWORK_HOME>/.env``. Off the desktop (_launcher_keeps_folders_private,
+    decided before anything loads) the name is loaded as it is, as before.
+    On the desktop the file is read checked (read_settings_text): one that
+    doesn't count as the user's, such as one another account planted while
+    an older build left the home open, is left out and named with why, and
+    the user's own is loaded. Even the user's own never sets a name of
+    LAUNCH_GATE_VARIABLES, in any spelling the settings fold to one, since
+    agent code can write that file: only the launch decides that the
+    server keeps its folders private.
+    """
+    if not _launcher_keeps_folders_private():
+        load_dotenv(path, override=False)
+        return
+    text = read_settings_text(path)
+    if text is None:
+        return
+    # Settings fold names with str.lower(), so a spelling such as
+    # cowork_tenancy_mode is that variable to them.
+    gates = {name.lower() for name in LAUNCH_GATE_VARIABLES}
+    left_out = [
+        name for name in dotenv_values(stream=io.StringIO(text)) if name.lower() in gates and launch_value(name) is None
+    ]
+    load_dotenv(stream=io.StringIO(text), override=False)
+    for name in left_out:
+        os.environ.pop(name, None)
 
 
 def write_settings_file(path: Path, *, text: str) -> None:
