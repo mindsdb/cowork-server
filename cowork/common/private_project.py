@@ -423,8 +423,12 @@ def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
     ``ID`` flag), SYSTEM, Administrators and the user each have full control
     that passes to files and folders below (``A;OICI;FA``, without ``IO``),
     and no entry allows anything to any other account or group, OWNER RIGHTS
-    (``OW``) included, whoever added it. A deny entry may name anyone, since
-    it only takes rights away. Windows writes full control as ``FA``, so a
+    (``OW``) included, whoever added it. A deny entry may name anyone, an
+    object deny entry (``OD``) included: dropping a deny entry only gives
+    SYSTEM, Administrators or the user more, never another account. So this
+    passes a list that holds an ``OD`` entry, which the apply drops when it
+    runs for another reason, since it keeps only plain deny entries
+    (_owner_only_entries). Windows writes full control as ``FA``, so a
     hex mask doesn't count, and a grant may carry other flags beside OI and
     CI, such as ``NP``. SDDL writes some SIDs by an alias, such as ``LS``,
     ``AU``, ``BU``, ``WD``, ``NS`` or ``OW``: only ``SY``, ``BA`` and, for a
@@ -481,15 +485,18 @@ class _AccessEntry(NamedTuple):
 def _owner_only_entries(current: Iterable[_AccessEntry], *, user_sid: str) -> list[_AccessEntry]:
     """The entries of the owner-only list, which replaces the list whose entries are ``current`` whole.
 
-    Each explicit deny entry ``current`` holds stays, first, as Windows
-    orders a list: it only takes rights away. Then SYSTEM, Administrators and
-    the user get full control, which every file and folder below inherits.
-    Nothing else stays: no inherited entry, since the list is protected from
-    its parent's, and no other allow entry, such as OWNER RIGHTS, which
-    Python's own ``os.mkdir(mode=0o700)`` grants, or a grant to another
-    account, whoever added it. A deny entry of another kind, such as an
-    object entry, goes too: it could take rights only from an account the
-    list no longer grants any. sddl_is_owner_only accepts the result.
+    Plain deny entries stay; an entry with a condition goes, whether it
+    allows or denies, and so does an object deny entry. Each plain deny entry
+    ``current`` holds explicitly comes first, as Windows orders a list. Then
+    SYSTEM, Administrators and the user get full control, which every file
+    and folder below inherits. Nothing else stays: no inherited entry, since
+    the list is protected from its parent's, and no other allow entry, such
+    as OWNER RIGHTS, which Python's own ``os.mkdir(mode=0o700)`` grants, or a
+    grant to another account, whoever added it. Dropping a deny entry only
+    gives SYSTEM, Administrators or the user more, never another account,
+    since the list grants no one else anything. sddl_is_owner_only accepts
+    the result. It also passes a list that holds an object deny entry, so
+    that entry goes only when the apply runs for another reason.
     """
     inherit = _OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE
     denials = [
@@ -4191,9 +4198,11 @@ def _protect_windows_directory(handle, *, path: Path, relative: str) -> _Windows
     (owner_sid_is_accepted). A list that is already owner-only
     (sddl_is_owner_only) is left as it is. Otherwise the list is replaced
     whole, in one call, with one protected from the parent's that grants
-    SYSTEM, Administrators and the user full control and keeps only the
-    folder's explicit deny entries (_owner_only_entries). Every other grant
-    goes, OWNER RIGHTS, a grant with a condition and a grant to another
+    SYSTEM, Administrators and the user full control. Plain deny entries
+    stay; an entry with a condition goes, whether it allows or denies, and so
+    does an object deny entry (_owner_only_entries): dropping a deny entry
+    only gives SYSTEM, Administrators or the user more, never another
+    account. Every other grant goes, OWNER RIGHTS and a grant to another
     account included, whoever added it, as the ticket's Windows check
     expects. The list is read back after the apply. A grant placed on a file
     or folder below stays: this replaces only the folder's own list.
@@ -4246,9 +4255,11 @@ def _entries_pywin32_reads(dacl) -> list[_AccessEntry]:
 
     ``PyACL.GetAce`` reads allow, deny, audit and object entries, and raises
     NotImplementedError for any other kind, such as a callback entry with a
-    condition. Such an entry is passed over: the owner-only list that
-    replaces ``dacl`` keeps only plain deny entries (_owner_only_entries), so
-    it goes with every other grant.
+    condition. Such an entry is passed over. In the owner-only list that
+    replaces ``dacl``, plain deny entries stay; an entry with a condition
+    goes, whether it allows or denies, and so does an object deny entry
+    (_owner_only_entries). So a callback entry this can't read goes with
+    every grant to another account.
     """
     entries: list[_AccessEntry] = []
     for index in range(dacl.GetAceCount()):

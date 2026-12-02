@@ -331,6 +331,34 @@ def test_the_owner_only_list_replaces_every_grant_and_keeps_the_folders_own_deny
     ]
 
 
+#: ACCESS_DENIED_OBJECT_ACE_TYPE, an object deny entry (``OD`` in SDDL).
+_OBJECT_DENY = 6
+
+
+def test_the_check_passes_an_object_deny_entry_that_the_apply_drops():
+    # Plain deny entries stay; an object deny entry goes. Dropping a deny
+    # entry gives no other account anything, so the check needs no apply for
+    # it, and a list that holds one keeps it until an apply runs for another
+    # reason.
+    sddl = (
+        "D:PAI(OD;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD)"
+        f"(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})"
+    )
+    current = [
+        _entry(_OBJECT_DENY, _OICI, 0x2, "S-1-1-0"),
+        _entry(_DENY, _OICI, 0x2, "S-1-5-21-9-9-9-1500"),
+        _entry(_ALLOW, _OICI, _READ, "S-1-5-19"),
+    ]
+
+    assert sddl_is_owner_only(sddl, user_sid=USER_SID) is True
+    assert private_project._owner_only_entries(current, user_sid=USER_SID) == [
+        _entry(_DENY, _OICI, 0x2, "S-1-5-21-9-9-9-1500"),
+        _entry(_ALLOW, _OICI, _FULL, "S-1-5-18"),
+        _entry(_ALLOW, _OICI, _FULL, "S-1-5-32-544"),
+        _entry(_ALLOW, _OICI, _FULL, USER_SID),
+    ]
+
+
 def _as_sddl(entries) -> str:
     """``entries`` as a protected list in SDDL, written the way Windows writes these kinds, flags and SIDs."""
     aliases = {"S-1-5-18": "SY", "S-1-5-32-544": "BA"}
