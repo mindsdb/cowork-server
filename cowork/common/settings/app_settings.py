@@ -1790,16 +1790,6 @@ class AppSettings(Settings):
         ),
     )  # COWORK_PUBLIC_BASE_URL
 
-    @field_validator("public_base_url")
-    @classmethod
-    def _validate_public_base_url(cls, v: str) -> str:
-        # Its host is trusted by the Host check, which compares ASCII names only.
-        if not v.isascii():
-            raise ValueError(
-                f"COWORK_PUBLIC_BASE_URL {v!r} must use the ASCII (xn--) spelling of its host."
-            )
-        return v
-
     conversation_link_template: str = Field(
         default="",
         validation_alias=AliasChoices("COWORK_CONVERSATION_LINK_TEMPLATE"),

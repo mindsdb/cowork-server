@@ -1447,6 +1447,13 @@ def create_app() -> FastAPI:
     # public base URL's host is the operator's own tunnel or domain.
     if settings.tenancy_mode == "local" and not settings.require_auth and handoff is None:
         public_host = urlparse(settings.public_base_url).hostname or ""
+        # The check compares ASCII names, so only the host must be ASCII;
+        # webhook URLs keep the configured path as it is.
+        if not public_host.isascii():
+            raise RuntimeError(
+                f"COWORK_PUBLIC_BASE_URL host {public_host!r} must use its ASCII (xn--) spelling, "
+                "the form browsers send as Host."
+            )
         app.add_middleware(
             RebindingHostMiddleware,
             allowed_hosts=[*settings.allowed_hosts, public_host],

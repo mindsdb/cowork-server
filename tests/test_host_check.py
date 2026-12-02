@@ -244,20 +244,36 @@ def test_ipv6_public_base_url_trusts_no_extra_name(monkeypatch, tmp_path):
     assert client.get("/api/v1/conversations/", headers={"host": "2001"}).status_code == 403
 
 
-@pytest.mark.parametrize(
-    ("name", "value"),
-    [
-        ("COWORK_ALLOWED_HOSTS", "straße.example"),
-        ("COWORK_PUBLIC_BASE_URL", "https://straße.example"),
-    ],
-)
-def test_unicode_configured_host_refuses_to_start(monkeypatch, tmp_path, name, value):
-    # "straße".casefold() is "strasse", a different domain than the xn--strae-oqa a browser sends.
+# "straße".casefold() is "strasse", a different domain than the xn--strae-oqa a browser sends.
+def test_unicode_allowed_host_refuses_to_start(monkeypatch, tmp_path):
     monkeypatch.setenv("COWORK_HOME", str(tmp_path))
-    monkeypatch.setenv(name, value)
+    monkeypatch.setenv("COWORK_ALLOWED_HOSTS", "straße.example")
     get_app_settings.cache_clear()
     with pytest.raises(ValueError, match="xn--"):
         get_app_settings()
+
+
+def test_unicode_public_url_host_refuses_to_start_with_the_host_check(monkeypatch, tmp_path):
+    with pytest.raises(RuntimeError, match="xn--"):
+        _app(monkeypatch, tmp_path, COWORK_REQUIRE_AUTH="false", COWORK_PUBLIC_BASE_URL="https://straße.example")
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"COWORK_TENANCY_MODE": "org", "COWORK_PUBLIC_BASE_URL": "https://portal.example/café"},
+        {"COWORK_TENANCY_MODE": "org", "COWORK_PUBLIC_BASE_URL": "https://straße.example"},
+        {"COWORK_REQUIRE_AUTH": "true", "COWORK_PUBLIC_BASE_URL": "https://straße.example"},
+        {"COWORK_REQUIRE_AUTH": "false", "COWORK_PUBLIC_BASE_URL": "https://portal.example/café"},
+    ],
+)
+def test_public_url_starts_when_its_host_is_ascii_or_unchecked(monkeypatch, tmp_path, env):
+    app = _app(monkeypatch, tmp_path, **env)
+
+    assert get_app_settings().public_base_url == env["COWORK_PUBLIC_BASE_URL"]
+    if env.get("COWORK_REQUIRE_AUTH") == "false":
+        client = TestClient(app)
+        assert client.get("/api/v1/conversations/", headers={"host": "portal.example"}).status_code == 200
 
 
 def test_ascii_spelling_of_a_unicode_host_is_accepted(monkeypatch, tmp_path):
