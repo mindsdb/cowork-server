@@ -6531,6 +6531,42 @@ def test_the_users_own_link_to_nothing_at_the_database_or_its_recovery_file_stop
     assert db_session._engines == {}
 
 
+@windows_only
+@pytest.mark.usefixtures("desktop")
+def test_the_users_own_shm_link_to_nothing_is_removed_before_the_desktop_opens_the_database_on_windows(
+    desktop_database, caplog
+):
+    # Windows reads the link's own owner first, follows the link only then,
+    # and gives a missing target the errno of a link to nothing.
+    from cowork.db import session as db_session
+
+    shm = desktop_database.with_name("cowork.db-shm")
+    shm.symlink_to(desktop_database.with_name("gone-shm"))
+    caplog.set_level(logging.WARNING, logger="cowork.common.logger")
+
+    db_session.get_engine(f"sqlite:///{desktop_database}")
+
+    assert not os.path.lexists(shm)
+    assert [(record.event, record.reason) for record in caplog.records if record.name == "cowork.common.logger"] == [
+        ("database_companion_removed", "link_to_nothing")
+    ]
+
+
+@windows_only
+@pytest.mark.usefixtures("desktop")
+def test_the_users_own_wal_link_to_nothing_stops_startup_and_stays_on_windows(desktop_database):
+    from cowork.db import session as db_session
+
+    wal = desktop_database.with_name("cowork.db-wal")
+    wal.symlink_to(desktop_database.with_name("gone-wal"))
+
+    with pytest.raises(PrivateFolderRefused, match=r"cowork\.db-wal is a link to a file Cowork can't find") as refused:
+        db_session.get_engine(f"sqlite:///{desktop_database}")
+    assert refused.value.reason == "link_to_nothing"
+    assert wal.is_symlink()
+    assert db_session._engines == {}
+
+
 @posix_only
 @pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize("name", ["cowork.db-shm", "cowork.db-wal"])
