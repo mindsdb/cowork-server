@@ -5594,6 +5594,34 @@ def test_a_desktop_read_of_a_settings_file_leaves_out_one_another_file_takes_the
     ]
 
 
+@posix_only
+def test_a_desktop_read_of_roots_settings_file_makes_one_owner_probe_file_however_often_it_reads(
+    legacy_home, monkeypatch
+):
+    # Every settings object reads root's ~/.anton/.env again, and its owner
+    # check asks whether ~/.anton's disk records owners with a probe file.
+    # Once a probe there has said it does, no later read makes one.
+    legacy = legacy_home / ".anton" / ".env"
+    legacy.write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
+    legacy.chmod(0o644)
+    report_identities_as(monkeypatch, legacy, uid=0, gid=OTHER_GID)
+    probes: list[str] = []
+    real_dir_open = private_project.dir_open
+
+    def dir_open(folder, name, *args, **kwargs):
+        if name.startswith(".cowork-owner-probe-"):
+            probes.append(name)
+        return real_dir_open(folder, name, *args, **kwargs)
+
+    monkeypatch.setattr(private_project, "dir_open", dir_open)
+
+    for _ in range(5):
+        assert private_project.read_settings_file(legacy) == b"COWORK_PROJECTS_DIR=/somewhere/projects\n"
+
+    assert len(probes) == 1
+    assert _probes_left(legacy.parent) == []
+
+
 @windows_only
 def test_a_desktop_read_of_a_settings_file_takes_the_owner_from_the_opened_files_handle_on_windows(
     tmp_path, monkeypatch

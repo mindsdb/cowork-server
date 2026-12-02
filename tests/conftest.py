@@ -203,6 +203,21 @@ def account_directory_unknown():
 
 
 @pytest.fixture(autouse=True)
+def owner_probe_answers_forgotten():
+    """Forget the folders an owner probe found to record owners, before and after each test.
+
+    private_project keeps them for the whole process
+    (_FOLDERS_THAT_RECORD_OWNERS), and a later test's folder may get the
+    device and number of one a test before it removed.
+    """
+    from cowork.common import private_project
+
+    private_project._FOLDERS_THAT_RECORD_OWNERS.clear()
+    yield
+    private_project._FOLDERS_THAT_RECORD_OWNERS.clear()
+
+
+@pytest.fixture(autouse=True)
 def anton_private_home_put_back():
     """Put anton's private-home state back after each test.
 

@@ -757,14 +757,28 @@ def _open_folder(parent: PinnedDir, name: str, *, relative: str) -> PinnedDir:
         raise
 
 
+#: The folders, by device and number, where a probe file reported this
+#: process's own account, so their filesystem records owners
+#: (_records_no_owner). A check that runs again at every settings object,
+#: such as the one of root's ``~/.anton/.env``, then makes no probe file
+#: there again. Only that answer is kept, since it can only leave more out.
+_FOLDERS_THAT_RECORD_OWNERS: set[tuple[int, int]] = set()
+
+
 def _records_no_owner(folder: PinnedDir, *, strict: bool = False) -> bool:
     """Whether the filesystem under ``folder`` records no owner.
 
     A file this process just made there reports another account too, as on a
     VirtualBox shared folder or a CIFS share mounted without ``uid=``. False
     when the file reports this process's account, or can't be made: the
-    folder's foreign owner is then real, and the caller refuses it.
+    folder's foreign owner is then real, and the caller refuses it. A folder
+    whose probe file once reported this process's account is False from then
+    on, with no probe file (_FOLDERS_THAT_RECORD_OWNERS).
     """
+    held = os.fstat(folder.fd) if folder.fd is not None else None
+    identity = None if held is None else (held.st_dev, held.st_ino)
+    if identity in _FOLDERS_THAT_RECORD_OWNERS:
+        return False
     name = f".cowork-owner-probe-{secrets.token_hex(8)}"
     try:
         fd = dir_open(folder, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
@@ -773,13 +787,16 @@ def _records_no_owner(folder: PinnedDir, *, strict: bool = False) -> bool:
             raise
         return False
     try:
-        return os.fstat(fd).st_uid != os.geteuid()
+        records_none = os.fstat(fd).st_uid != os.geteuid()
     finally:
         os.close(fd)
         try:
             dir_unlink(folder, name)
         except OSError:
             pass
+    if not records_none and identity is not None:
+        _FOLDERS_THAT_RECORD_OWNERS.add(identity)
+    return records_none
 
 
 def _make_owner_only(folder: PinnedDir, *, path: Path, mode: int = 0o700) -> bool:
