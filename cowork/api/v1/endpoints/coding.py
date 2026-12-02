@@ -137,7 +137,11 @@ from cowork.services.skills import CodeSkillService
 # route and fails on one that neither declares WindowProof nor names its
 # caller there.
 router = APIRouter(
-    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(SingleUserOnly)), Depends(refuse_code_mode_in_sandbox)]
+    dependencies=[
+        Depends(require(LoopbackDesktopOnly)),
+        Depends(refuse_code_mode_in_sandbox),
+        Depends(require(SingleUserOnly)),
+    ]
 )
 logger = logging.getLogger(__name__)
 
