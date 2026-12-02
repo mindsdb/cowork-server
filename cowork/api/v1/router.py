@@ -47,6 +47,7 @@ from cowork.api.v1.endpoints import (
     schedules,
     shared_projects,
     search,
+    security,
     settings,
     skill_sharing,
     skills,
@@ -136,6 +137,7 @@ api_router.include_router(
     runtime_credential.router, prefix="/runtime-credential", tags=["runtime-credential"]
 )
 api_router.include_router(search.router, prefix="/search", tags=["search"])
+api_router.include_router(security.router, prefix="/security", tags=["security"])
 api_router.include_router(coding.router, prefix="/coding", tags=["coding"])
 api_router.include_router(coding_personal_skills.router, prefix="/coding/skills/personal", tags=["coding"])
 api_router.include_router(coding_runtime.router, prefix="/coding/runtime", tags=["coding-runtime"])
