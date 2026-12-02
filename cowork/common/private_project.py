@@ -380,7 +380,14 @@ _SDDL_ALIASES = {"SY": SYSTEM_SID, "BA": ADMINISTRATORS_SID}
 _SDDL_ACCOUNT_ALIASES = {"LA": "500", "LG": "501"}
 # The kinds of entry that only take rights away: deny, object deny and
 # callback deny. Every other kind in a folder's list allows something.
+# anton's ``_SDDL_DENY_KINDS`` is the same set.
 _SDDL_DENY_KINDS = frozenset({"D", "OD", "XD"})
+# The kinds of entry that carry a condition: callback allow, deny and audit,
+# and their object forms. sddl_is_owner_only fails on each, whether or not
+# its condition is written out, and the apply drops each, whether it allows
+# or denies (_owner_only_entries). anton's ``_SDDL_CALLBACK_KINDS`` is the
+# same set.
+_SDDL_CALLBACK_KINDS = frozenset({"XA", "XD", "XU", "ZA", "ZD", "ZU"})
 
 
 @functools.cache
@@ -443,20 +450,17 @@ def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
     can name one of the three (_trustee_is), so any other alias counts as
     another account, and the
     apply that follows replaces the list with one that holds none
-    (_protect_windows_directory). cowork's ``sddlIsOwnerOnly`` reads a list
-    by the same rule. anton's ``_sddl_is_owner_only`` gives the same answer
-    for every row of the SDDL table all three pin, and differs for a
-    callback entry written without a condition, such as
-    ``(XD;OICI;0x2;;;S-1-5-21-9-9-9-1500)`` or ``(XA;OICI;FA;;;SY)``: this
-    check reads such an entry by its kind, as a deny or as a grant to the
-    account it names, where anton's fails on it. All three applies drop it.
+    (_protect_windows_directory).
 
     ``sddl`` holds the list alone, as _dacl_sddl writes it, and is read
     whole or not at all: a list with an entry this doesn't read, such as a
     callback entry (``XA``, ``ZA`` or ``XD``) with its condition in
     parentheses, isn't owner-only. Reading up to that entry would pass over
     it and every entry after it, such as a grant with a condition that holds
-    for every account. The apply that follows writes a list without it.
+    for every account. A callback entry written without its condition, such
+    as ``(XA;OICI;FA;;;SY)`` or ``(XD;OICI;0x2;;;S-1-5-21-9-9-9-1500)``,
+    fails it too (_SDDL_CALLBACK_KINDS), as anton's ``_sddl_is_owner_only``
+    fails on it. The apply that follows writes a list without it.
     """
     match = _SDDL_DACL.fullmatch(sddl)
     if match is None or "P" not in _SDDL_DACL_FLAG.findall(match["flags"]):
@@ -470,7 +474,7 @@ def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
         kind, ace_flags, rights, trustee = fields[0], fields[1], fields[2], fields[5]
         # Each ACE flag is two letters, so "CIOI" holds CI and OI, not IO.
         flags = {ace_flags[i : i + 2] for i in range(0, len(ace_flags), 2)}
-        if "ID" in flags:
+        if "ID" in flags or kind in _SDDL_CALLBACK_KINDS:
             return False
         if kind in _SDDL_DENY_KINDS:
             continue

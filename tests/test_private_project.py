@@ -226,15 +226,21 @@ def _use_directory(monkeypatch, directory: AccountDirectory) -> None:
             USER_SID,
             False,
         ),
-        # A callback entry written without its condition is read by its kind,
-        # as cowork reads it: a deny, or a grant to the account it names.
-        # anton's check fails on both; all three applies drop them.
+        # A callback entry written without its condition fails the check
+        # too, a deny or a grant to one of the three, as anton's check fails
+        # on it. The apply drops it.
         (
             f"D:PAI(XD;OICI;0x2;;;S-1-5-21-9-9-9-1500)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})",
             USER_SID,
-            True,
+            False,
         ),
-        (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})(XA;OICI;FA;;;SY)", USER_SID, True),
+        (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})(XA;OICI;FA;;;SY)", USER_SID, False),
+        (
+            f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})"
+            "(ZA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;SY)",
+            USER_SID,
+            False,
+        ),
     ],
     ids=[
         "owner-only",
@@ -259,6 +265,7 @@ def _use_directory(monkeypatch, directory: AccountDirectory) -> None:
         "a-deny-entry-with-a-condition",
         "a-callback-deny-without-its-condition",
         "a-callback-grant-to-system-without-its-condition",
+        "an-object-callback-grant-to-system-without-its-condition",
     ],
 )
 def test_the_owner_only_list_is_told_from_its_sddl(sddl, user_sid, owner_only, monkeypatch):
