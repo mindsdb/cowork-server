@@ -241,6 +241,20 @@ def _use_directory(monkeypatch, directory: AccountDirectory) -> None:
             USER_SID,
             False,
         ),
+        # The check fails closed on what it doesn't read, as anton's does: a
+        # deny entry with empty rights, an entry with a seventh field, and a
+        # list flag it doesn't know.
+        (
+            f"D:PAI(D;OICI;;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})",
+            USER_SID,
+            False,
+        ),
+        (
+            f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})(D;OICI;FA;;;WD;x)",
+            USER_SID,
+            False,
+        ),
+        (f"D:PX(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USER_SID})", USER_SID, False),
     ],
     ids=[
         "owner-only",
@@ -266,6 +280,9 @@ def _use_directory(monkeypatch, directory: AccountDirectory) -> None:
         "a-callback-deny-without-its-condition",
         "a-callback-grant-to-system-without-its-condition",
         "an-object-callback-grant-to-system-without-its-condition",
+        "a-deny-entry-with-empty-rights",
+        "an-entry-with-a-seventh-field",
+        "a-list-flag-it-doesnt-know",
     ],
 )
 def test_the_owner_only_list_is_told_from_its_sddl(sddl, user_sid, owner_only, monkeypatch):

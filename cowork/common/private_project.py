@@ -371,8 +371,14 @@ def owner_sid_is_accepted(owner_sid: str, *, user_sid: str) -> bool:
 # list's flags, then each entry in parentheses. An entry with a condition,
 # such as the callback grant ``(XA;OICI;FA;;;WD;(Member_of {SID(WD)}))``,
 # holds parentheses of its own, so a list that has one doesn't match whole.
-_SDDL_DACL = re.compile(r"D:(?P<flags>[A-Z_]*)(?P<aces>(?:\([^()]*\))*)")
+_SDDL_DACL = re.compile(r"D:(?P<flags>(?:NO_ACCESS_CONTROL|AI|AR|P)*)(?P<aces>(?:\([^()]*\))*)")
 _SDDL_ACE = re.compile(r"\(([^()]*)\)")
+#: One entry's six fields: its kind, flags, rights, object, inherited object
+#: and account. anton's ``_SDDL_ACE`` reads the same six, so an entry with
+#: empty rights, or with a field more or less, is one neither reads.
+_SDDL_ACE_FIELDS = re.compile(
+    r"(?P<kind>[A-Z]+);(?P<flags>[A-Z]*);(?P<rights>[A-Za-z0-9]+);[^;]*;[^;]*;(?P<trustee>[A-Za-z0-9-]+)"
+)
 _SDDL_DACL_FLAG = re.compile(r"NO_ACCESS_CONTROL|AI|AR|P")
 _SDDL_ALIASES = {"SY": SYSTEM_SID, "BA": ADMINISTRATORS_SID}
 # The machine's own administrator and guest accounts have aliases of their
@@ -460,7 +466,10 @@ def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
     for every account. A callback entry written without its condition, such
     as ``(XA;OICI;FA;;;SY)`` or ``(XD;OICI;0x2;;;S-1-5-21-9-9-9-1500)``,
     fails it too (_SDDL_CALLBACK_KINDS), as anton's ``_sddl_is_owner_only``
-    fails on it. The apply that follows writes a list without it.
+    fails on it. So does a list flag this doesn't know, such as ``D:PX``,
+    and an entry this doesn't read as six fields (_SDDL_ACE_FIELDS), such as
+    a deny entry with empty rights, ``(D;OICI;;;;WD)``, which anton's check
+    fails on too. The apply that follows writes a list without it.
     """
     match = _SDDL_DACL.fullmatch(sddl)
     if match is None or "P" not in _SDDL_DACL_FLAG.findall(match["flags"]):
@@ -468,10 +477,10 @@ def sddl_is_owner_only(sddl: str, *, user_sid: str) -> bool:
     owners = (SYSTEM_SID, ADMINISTRATORS_SID, user_sid)
     full_control: set[str] = set()
     for ace in _SDDL_ACE.findall(match["aces"]):
-        fields = ace.split(";")
-        if len(fields) < 6:
+        fields = _SDDL_ACE_FIELDS.fullmatch(ace)
+        if fields is None:
             return False
-        kind, ace_flags, rights, trustee = fields[0], fields[1], fields[2], fields[5]
+        kind, ace_flags, rights, trustee = fields["kind"], fields["flags"], fields["rights"], fields["trustee"]
         # Each ACE flag is two letters, so "CIOI" holds CI and OI, not IO.
         flags = {ace_flags[i : i + 2] for i in range(0, len(ace_flags), 2)}
         if "ID" in flags or kind in _SDDL_CALLBACK_KINDS:
