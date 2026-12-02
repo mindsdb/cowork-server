@@ -3328,6 +3328,30 @@ def test_a_turns_copy_leaves_out_a_link_to_a_name_it_never_copies(tmp_path, fold
 
 @posix_only
 @pytest.mark.usefixtures("desktop")
+def test_a_turns_copy_reads_a_skill_whose_link_at_the_top_of_skills_leads_to_a_hidden_folder(tmp_path, caplog):
+    # The link's own name is the skill's, so a skill the user keeps in a
+    # hidden folder of theirs is copied, as before the copy left out a link
+    # by its target's name, and no line says it was left out.
+    from cowork.harnesses.anton_harness import harness
+
+    kept = tmp_path / ".team-skills"
+    kept.mkdir()
+    (kept / "SKILL.md").write_text("---\nname: team\ndescription: team\n---\nDo team.\n", encoding="utf-8")
+    skills = tmp_path / "project" / "skills"
+    skills.mkdir(parents=True)
+    (skills / "team").symlink_to(kept, target_is_directory=True)
+    caplog.set_level(logging.DEBUG)
+
+    [outcome] = private_project.copy_project_skills(skills, tmp_path / "snapshot")
+    harness._report_project_skills([outcome])
+
+    assert outcome == private_project.SkillCopyOutcome(skills / "team", None, ())
+    assert _copied(tmp_path / "snapshot") == ["team", "team/SKILL.md"]
+    assert [record for record in caplog.records if getattr(record, "event", "").startswith("project_skill")] == []
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
 def test_a_skill_left_out_whole_gives_back_what_it_took_of_the_turns_total(tmp_path, monkeypatch):
     # The first skill, in name order, copies a file before its SKILL.md is
     # found too large and the skill dropped. Before, that file still counted

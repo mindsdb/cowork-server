@@ -2122,8 +2122,8 @@ def _copy_skill_entry(
     read it, and is left out alone when not (ROOTS_WRITABLE or
     ROOTS_UNREADABLE), and anywhere in the user's own folders (ROOT_OWNED;
     _skill_entry_owner). A name the copy never
-    copies is left out before anything reads it, and so is a link whose
-    target has such a name. A folder that holds a
+    copies is left out before anything reads it, and so is a link in a
+    skill whose target has such a name. A folder that holds a
     pyvenv.cfg is a Python virtual environment, left out alone
     (VIRTUAL_ENVIRONMENT), by the marker's owner (_skill_entry_owner):
     another account's marker drops the skill (ANOTHER_ACCOUNT), and root's
@@ -2183,9 +2183,12 @@ def _copy_skill_entry(
             if not os.path.samestat(seen, dir_lstat(parent, name)):
                 return SkippedSkillEntry(path, SkillCopySkip.CHANGED)
             target = parent.path / target_name
-            # A link to a name the copy never copies, such as deps ->
-            # node_modules or src -> .git, is left out by that name too.
-            if target.name not in ("", ".", "..") and _left_out_by_name(target.name):
+            # A link in a skill to a name the copy never copies, such as
+            # deps -> node_modules or src -> .git, is left out by that name
+            # too. At the top of skills/, the link's own name is the skill's,
+            # so a skill kept in a hidden folder, such as team ->
+            # ~/.team-skills, is copied.
+            if depth > 0 and target.name not in ("", ".", "..") and _left_out_by_name(target.name):
                 copy.skip(link or path, SkillCopySkip.EXCLUDED, depth=depth, name=destination.name)
                 return None
             with ExitStack() as target_held:
