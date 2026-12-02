@@ -6576,8 +6576,9 @@ def test_a_desktop_server_starts_and_gives_the_chown_command_in_an_anton_home_ro
     # chain took ~/.anton/.env for a missing file and kept it, and the first
     # settings object raised PermissionError while cowork.db.session
     # imported, so the server never started and no message gave the command
-    # that makes ~/.anton the user's. Now the start leaves both files out with
-    # that command and goes on.
+    # that makes ~/.anton the user's. Now the server's settings and anton's
+    # data sources leave both files out with that command, and every settings
+    # object builds.
     home = tmp_path / "home"
     anton_home = home / ".anton"
     anton_home.mkdir(parents=True)
