@@ -41,7 +41,10 @@ own (is_the_users_file, read_the_users_file): a regular file the user owns,
 judged by the same owner rules and probe. In ~/.anton on macOS and Linux, a
 settings file root left there, or a link root or an administrator made there,
 counts too when the user can use what it holds and no other account can have
-changed it (check_the_users_file). A settings chain reads such a
+changed it (check_the_users_file). On Linux, a file on a FUSE mount
+another account made never counts, by the mount table read at each check,
+since that account's program reports whatever owner it likes
+(_on_others_fuse). A settings chain reads such a
 ``.env`` again at every settings object it builds, and each read checks
 the file again and reads the very file it checked (read_settings_file). A
 folder there whose files the server or anton reads by name, such as the global memory tier or a skill, is
@@ -1165,6 +1168,16 @@ class UsersFile(StrEnum):
     ADMINISTRATORS = "administrators"
     #: Anything else, such as another account's file, or a link to one.
     NOT_THE_USERS = "not_the_users"
+    #: On Linux, a file whose folder or own name is on a FUSE mount another
+    #: account made, or a link to a file on one (_on_others_fuse). That
+    #: account's program reports whatever owner and mode it likes, so no
+    #: owner check holds there. It is left unread, whoever it says owns it.
+    OTHERS_FUSE = "others_fuse"
+    #: On Linux, a file whose mount the server couldn't check against the
+    #: mount table, for an error another try may not meet, such as EMFILE
+    #: reading the table or EIO looking at the file (_others_fuse_devices).
+    #: It is left unread.
+    MOUNT_UNCHECKED = "mount_unchecked"
 
 
 #: The command that gives the user back what a run of anton with sudo left in
@@ -1199,7 +1212,10 @@ def check_the_users_file(path: Path) -> UsersFile:
     take them. Root's or an administrator's other entries are OTHER_NAME
     or ADMINISTRATORS, and every other file is NOT_THE_USERS. A name in a
     folder the user may not search or list is ROOTS_ANTON_HOME in a
-    ``~/.anton`` root owns and UNSEARCHABLE_FOLDER anywhere else.
+    ``~/.anton`` root owns and UNSEARCHABLE_FOLDER anywhere else. On Linux,
+    a file on a FUSE mount another account made, or a link to one, is
+    OTHERS_FUSE, whatever owner it reports, and one whose mount couldn't be
+    checked is MOUNT_UNCHECKED (_on_others_fuse).
     """
     return _judge_the_users_file(path).found
 
@@ -1260,11 +1276,150 @@ class _JudgedFile(NamedTuple):
 
 
 def _judge_the_users_file(path: Path) -> _JudgedFile:
-    """check_the_users_file's finding for the existing file at ``path``, with the stat of the file it judged."""
+    """check_the_users_file's finding for the existing file at ``path``, with the stat of the file it judged.
+
+    On Linux, while the mount table lists a FUSE mount another account made
+    (_others_fuse_devices), a file on one is OTHERS_FUSE (_on_others_fuse):
+    its folder or its own name, looked at before any owner, and the file
+    the rest of the check judged, which a link may lead onto such a mount.
+    The reader then opens only that judged file (_opened_is_the_judged_file),
+    on the same device, so nothing that account's program serves is read.
+    """
+    try:
+        fuse = _others_fuse_devices()
+        if fuse and _on_others_fuse(path, fuse):
+            return _JudgedFile(UsersFile.OTHERS_FUSE)
+    except OSError:
+        return _JudgedFile(UsersFile.MOUNT_UNCHECKED)
     own = _the_users_own_file(path)
-    if own is not None:
-        return _JudgedFile(UsersFile.THE_USERS, own)
-    return _roots_file_in_the_anton_home(path)
+    judged = _JudgedFile(UsersFile.THE_USERS, own) if own is not None else _roots_file_in_the_anton_home(path)
+    if judged.seen is not None and judged.seen.st_dev in fuse:
+        # A link that leads onto such a mount.
+        return _JudgedFile(UsersFile.OTHERS_FUSE)
+    return judged
+
+
+#: Linux's mount table for this process (_read_mount_table).
+_MOUNT_TABLE = "/proc/self/mountinfo"
+
+#: The errors that show nothing is at a name to look at, or nothing the
+#: user may look at, when _on_others_fuse looks at it: the rest of the check
+#: then finds what is there. Any other error raises.
+_NOTHING_TO_LOOK_AT = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM})
+
+
+class _MountLine(NamedTuple):
+    """One line of Linux's mount table (_parse_mount_table)."""
+
+    #: The device each file on the mount reports as its ``st_dev``.
+    device: int
+    #: Its filesystem type, such as ``ext4`` or ``fuse.sshfs``.
+    fs_type: str
+    #: Its superblock options, such as ``user_id=1001`` for a FUSE mount.
+    super_options: tuple[str, ...]
+
+
+def _read_mount_table() -> str:
+    """The text of Linux's mount table for this process; empty off Linux, without a look, and where there is no /proc.
+
+    Any other error reading it, such as EMFILE, raises: an empty answer
+    would read a file on another account's FUSE mount unchecked.
+    """
+    if not sys.platform.startswith("linux"):
+        return ""
+    try:
+        with open(_MOUNT_TABLE, encoding="utf-8", errors="surrogateescape") as table:
+            return table.read()
+    except FileNotFoundError:
+        return ""
+
+
+def _parse_mount_table(text: str) -> list[_MountLine]:
+    """The lines of ``text``, as Linux's ``/proc/self/mountinfo`` holds them, in order.
+
+    Each line holds the mount ID, its parent's, the device as
+    ``major:minor``, the root, the mount point, the mount options and
+    optional fields, then ``-``, the filesystem type, the source and the
+    superblock options. A path there holds no space, which the table writes
+    as an octal escape. A line without a device or a ``-`` is passed over.
+    anton's ``_parse_mount_table`` and cowork's ``mountInfoLines`` read the
+    same fields.
+    """
+    lines: list[_MountLine] = []
+    for line in text.splitlines():
+        fields = line.split(" ")
+        try:
+            major, minor = (int(number) for number in fields[2].split(":"))
+            separator = fields.index("-", 6)
+        except (IndexError, ValueError):
+            continue
+        after = fields[separator + 1 :]
+        lines.append(
+            _MountLine(
+                device=os.makedev(major, minor),
+                fs_type=after[0] if after else "",
+                super_options=tuple(after[2].split(",")) if len(after) > 2 else (),
+            )
+        )
+    return lines
+
+
+def _is_fuse_of_another_account(mount: _MountLine) -> bool:
+    """Whether ``mount`` is a FUSE mount another account made.
+
+    fusermount lets any account that can write a folder or a file mount its
+    own filesystem there, and the kernel records that account as the
+    mount's ``user_id``. With ``user_allow_other`` in ``/etc/fuse.conf`` the
+    user's processes then read what that account's program serves, with
+    whatever owner and mode it reports, such as the user's own uid and 0600.
+    Root's mount, an administrator's, who can act as root already
+    (is_administrator), and the user's own are no other account's; a
+    ``user_id`` that is no number is. The account directory is read only
+    for a ``user_id`` that is neither the user's nor root's. anton's
+    ``_is_fuse_of_another_account`` and cowork's ``isFuseMountOfAnotherAccount``
+    take the same rule.
+    """
+    if not (mount.fs_type in ("fuse", "fuseblk") or mount.fs_type.startswith("fuse.")):
+        return False
+    maker = next((option.removeprefix("user_id=") for option in mount.super_options if option.startswith("user_id=")), None)
+    if maker is None or maker in (str(os.geteuid()), "0"):
+        return False
+    return not (maker.isascii() and maker.isdigit()) or not is_administrator(int(maker))
+
+
+def _others_fuse_devices() -> frozenset[int]:
+    """The devices of the FUSE mounts another account made (_is_fuse_of_another_account), by Linux's mount table read now.
+
+    Read again at each check, so a mount made after the start counts. Empty
+    off Linux and where there is no /proc, and, while the table lists no
+    such mount, empty at once, with no account read and nothing looked up.
+    Every file on a FUSE mount reports the mount's own device, which the
+    kernel gives, not the account's program, and so does a bind mount of
+    it. Any other error reading the table raises (_read_mount_table).
+    """
+    return frozenset(mount.device for mount in _parse_mount_table(_read_mount_table()) if _is_fuse_of_another_account(mount))
+
+
+def _on_others_fuse(path: Path, devices: frozenset[int]) -> bool:
+    """Whether the folder that holds ``path``, through a link when it is one, or the entry at ``path`` itself, is on one of ``devices``.
+
+    ``devices`` are the FUSE mounts another account made
+    (_others_fuse_devices). The folder is looked at first, so a name in a
+    folder on such a mount counts as on it whatever that account's program
+    answers for the name, such as EACCES; the entry's own lstat then finds a
+    mount at the name itself. A name with nothing to look at, or one the
+    user may not look at, is left to the rest of the check, which reads
+    nothing it can't see and compares the file it judged too
+    (_judge_the_users_file). Any other error, such as EIO, raises.
+    """
+    try:
+        if os.stat(path.parent).st_dev in devices:
+            return True
+        return os.lstat(path).st_dev in devices
+    except OSError as exc:
+        if exc.errno in _NOTHING_TO_LOOK_AT:
+            return False
+        raise
 
 
 def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
@@ -1679,6 +1834,14 @@ _SETTINGS_FILE_LEFT_OUT = {
         "Left %s out of the settings: another account owns it, or it is a link to a file that isn't "
         "yours. Remove it, or ask an administrator to, and restart Cowork"
     ),
+    UsersFile.OTHERS_FUSE: (
+        "Left %s out of the settings: it sits on a filesystem another account mounted, whose program reports "
+        "whatever owner and mode it likes. Ask an administrator to unmount it, and restart Cowork"
+    ),
+    UsersFile.MOUNT_UNCHECKED: (
+        "Left %s out of the settings: Cowork couldn't check whether it sits on a filesystem another account "
+        "mounted. Restart Cowork to try again"
+    ),
 }
 
 
@@ -1713,7 +1876,11 @@ def env_file_may_be_read(path: Path) -> bool:
     chain raises a PermissionError at it: in a ``~/.anton`` root owns, as
     anton leaves it 0700 after a run with sudo, with that command
     (ROOTS_ANTON_HOME), and elsewhere with a warning that says Cowork can't
-    look in its folder (UNSEARCHABLE_FOLDER).
+    look in its folder (UNSEARCHABLE_FOLDER). On Linux, a file on a FUSE
+    mount another account made, or a link to one, is left out with a warning
+    that says so and to have it unmounted (OTHERS_FUSE), whatever owner its
+    program reports, and so is one whose mount couldn't be checked, with a
+    warning to try again (MOUNT_UNCHECKED).
     """
     found = check_the_named_file(path)
     if found is None or found is UsersFile.THE_USERS:
@@ -1775,7 +1942,9 @@ def read_checked_file(path: Path) -> CheckedRead:
     one it leaves out. A name in a folder the user can't search doesn't
     count (_anything_at), such as one in a ``~/.anton`` root owns
     (ROOTS_ANTON_HOME), and the user's own link to nothing reads as a
-    missing file (_the_users_link_to_nothing). When the open fails at each
+    missing file (_the_users_link_to_nothing). On Linux the mount table is
+    read again at each read, so a file on a FUSE mount another account made
+    after an earlier check doesn't count either (OTHERS_FUSE). When the open fails at each
     try, its last error raises, and so does an error of the read, as a read
     by name raised them.
     """

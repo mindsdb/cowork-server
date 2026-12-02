@@ -63,6 +63,7 @@ from tests._private_folders import (
     report_entries_as_roots,
     report_folders_as_another_accounts,
     report_identities_as,
+    report_devices_as,
     report_paths_as,
     windows_grants,
     windows_user_sid,
@@ -7261,6 +7262,305 @@ def test_a_desktop_registry_never_reads_a_datasources_file_another_account_renam
     os.replace(mine, engines)
     assert "run_the_users_change" in DatasourceRegistry().get("postgres").test_snippet
     assert engines.read_text(encoding="utf-8").count("run_the_users_change") == 1
+
+
+# ── a settings file on another account's FUSE mount (Linux) ────────────────
+
+#: A device no disk on a test host reports, as another account's FUSE mount
+#: reports its own (report_devices_as).
+_FUSE_DEVICE = os.makedev(0, 999_983) if hasattr(os, "makedev") else -1
+
+
+def _mount_line(*, device: int, fs_type: str = "fuse.sshfs", maker: int | str = OTHER_UID) -> str:
+    """One line of Linux's mount table: a mount of ``fs_type`` on ``device`` that the account ``maker`` made."""
+    return (
+        f"977 30 {os.major(device)}:{os.minor(device)} / /home/me/mnt\\040x rw,nosuid,nodev,relatime shared:500 - "
+        f"{fs_type} b@example.test:/x rw,user_id={maker},group_id={OTHER_GID},allow_other"
+    )
+
+
+def _mount_table(monkeypatch, *lines: str) -> None:
+    """Make the server read ``lines`` as Linux's mount table, as on Linux (private_project._read_mount_table)."""
+    monkeypatch.setattr(private_project, "_read_mount_table", lambda: "".join(f"{line}\n" for line in lines))
+
+
+def _write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o600)
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "case",
+    [
+        "anton-home-is-the-mount",
+        "anton-home-is-a-mount-whose-program-refuses-each-lookup",
+        "env-is-the-mount",
+        "link-onto-the-mount",
+        "cowork-home-is-the-mount",
+    ],
+)
+def test_a_desktop_settings_chain_leaves_out_an_env_on_another_accounts_fuse_mount(
+    legacy_home, monkeypatch, caplog, case
+):
+    # On Linux with user_allow_other, an account that can write ~/.anton, as
+    # an older build left it, can mount its own FUSE filesystem there, and its
+    # program reports whatever owner and mode it likes, such as the user's own
+    # uid and 0600. anton and cowork leave such a file out, and so does the
+    # server, by the mount table. Before, the chain kept it, since it reported
+    # the user as its owner. The folder is looked at first, so a program that
+    # refuses each lookup in its mount gets no other account's warning.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy = legacy_home / ".anton" / ".env"
+    home_env = legacy_home / ".cowork" / ".env"
+    for env in (legacy, home_env):
+        _write_private(env, "COWORK_PROJECTS_DIR=/somewhere/projects\n")
+    left_out = home_env if case == "cowork-home-is-the-mount" else legacy
+    if case == "link-onto-the-mount":
+        # The user's own link, to a file another account's program serves.
+        served = legacy_home / "mnt" / "served.env"
+        _write_private(served, "COWORK_PROJECTS_DIR=/somewhere/projects\n")
+        legacy.unlink()
+        legacy.symlink_to(served)
+        mounted = [served.parent, served]
+    elif case == "env-is-the-mount":
+        mounted = [legacy]
+    elif case == "anton-home-is-a-mount-whose-program-refuses-each-lookup":
+        mounted = [legacy.parent]
+        real_stat = os.stat
+        real_fstat = os.fstat
+        anton_home = os.stat(legacy.parent)
+
+        def refused(path, *, dir_fd=None, follow_symlinks=True):
+            # Each lookup of the name, by full path or in the open ~/.anton.
+            if os.fspath(path) == str(legacy) or (
+                dir_fd is not None and os.fspath(path) == ".env" and os.path.samestat(real_fstat(dir_fd), anton_home)
+            ):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+            return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(os, "stat", refused)
+        monkeypatch.setattr(os, "lstat", lambda path, *, dir_fd=None: refused(path, dir_fd=dir_fd, follow_symlinks=False))
+    else:
+        mounted = [left_out.parent, left_out]
+    report_devices_as(monkeypatch, *mounted, device=_FUSE_DEVICE)
+    _use_directory(monkeypatch, _directory())
+    _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    chain = _env_file_chain()
+
+    assert chain == [str(path) for path in (legacy, home_env) if path != left_out] + [".env"]
+    [(reason, shown, message)] = _settings_left_out(caplog)
+    assert (reason, shown) == ("others_fuse", f"~/{left_out.relative_to(legacy_home).as_posix()}")
+    assert message.endswith(
+        "it sits on a filesystem another account mounted, whose program reports whatever owner and mode it likes. "
+        "Ask an administrator to unmount it, and restart Cowork"
+    )
+
+
+@posix_only
+def test_a_desktop_settings_object_reads_nothing_from_an_env_once_another_account_mounts_its_filesystem_there(
+    legacy_home, monkeypatch, caplog
+):
+    # The start checks the chain once, and every settings object reads its
+    # files checked again, so a mount made after the start counts too: the
+    # table is read again at each read. Once the mount is gone, the user's
+    # file is read again.
+    from anton.config.settings import AntonSettings
+
+    from cowork.harnesses.anton_harness.settings import keep_anton_settings_to_the_users_files
+
+    env = legacy_home / ".cowork" / ".env"
+    _write_private(env, "ANTON_PLANNING_MODEL=checked-by-the-server\n")
+    monkeypatch.chdir(legacy_home)
+    monkeypatch.setitem(AntonSettings.model_config, "env_file", [".env", str(env)])
+    monkeypatch.delenv("ANTON_PLANNING_MODEL", raising=False)
+    _use_directory(monkeypatch, _directory())
+    _mount_table(monkeypatch)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    keep_anton_settings_to_the_users_files()
+
+    assert AntonSettings().planning_model == "checked-by-the-server"
+    report_devices_as(monkeypatch, env.parent, env, device=_FUSE_DEVICE)
+    _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+    assert AntonSettings().planning_model != "checked-by-the-server"
+    assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("others_fuse", "~/.cowork/.env")]
+    _mount_table(monkeypatch)
+    assert AntonSettings().planning_model == "checked-by-the-server"
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("when", ["at-the-start", "after-the-start"])
+def test_a_desktop_server_reads_no_datasources_file_on_another_accounts_fuse_mount(
+    home_with_anton, monkeypatch, caplog, when
+):
+    # A definition in ~/.anton/datasources.md overrides a built-in engine,
+    # its test_snippet included, which a connect runs with the credentials it
+    # saves. Another account's program on a FUSE mount at ~/.anton can serve
+    # one under the user's uid. The server leaves it out at the start, at
+    # every registry once the mount is made after the start, and refuses a
+    # connect that would make anton rewrite it.
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness import settings
+
+    engines = home_with_anton / ".anton" / "datasources.md"
+    _write_private(engines, _ROOTS_ENGINE)
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
+    monkeypatch.setattr(settings, "_DATASOURCES_FILE_WARNED", set(), raising=False)
+    _use_directory(monkeypatch, _directory())
+    caplog.set_level(logging.WARNING, logger="cowork.harnesses.anton_harness.settings")
+
+    def mount() -> None:
+        # The account's program serves its own definition, under the user's uid.
+        engines.write_text(_PLANTED_ENGINE, encoding="utf-8")
+        report_devices_as(monkeypatch, engines.parent, engines, device=_FUSE_DEVICE)
+        _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+
+    if when == "at-the-start":
+        mount()
+    else:
+        _mount_table(monkeypatch)
+    settings.keep_anton_datasources_to_the_users_file()
+    if when == "after-the-start":
+        assert "run_the_users_check" in DatasourceRegistry().get("postgres").test_snippet
+        mount()
+
+    for _ in range(2):
+        assert "run_the_planted_code" not in DatasourceRegistry().get("postgres").test_snippet
+    left_out = [record for record in caplog.records if getattr(record, "event", None) == "datasources_file_left_out"]
+    assert [record.reason for record in left_out] == ["others_fuse"]
+    assert left_out[0].getMessage() == (
+        "Left anton's datasources.md out of the data sources: it sits on a filesystem another account mounted, whose "
+        "program reports whatever owner and mode it likes. Ask an administrator to unmount it, and restart Cowork"
+    )
+    assert settings.refuse_rewriting_another_accounts_datasources("acme-warehouse") == (
+        "~/.anton/datasources.md sits on a filesystem another account mounted, whose program reports whatever owner "
+        "and mode it likes, so Cowork won't add the acme-warehouse engine to it. Ask an administrator to unmount it, "
+        "and try again."
+    )
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("fs_type", "maker", "others"),
+    [
+        ("fuse.sshfs", OTHER_UID, True),
+        ("fuse", OTHER_UID, True),
+        ("fuseblk", OTHER_UID, True),
+        ("fuse.sshfs", "not-a-number", True),
+        ("fuse.sshfs", "the-user", False),
+        ("fuse.sshfs", 0, False),
+        ("fuse.sshfs", ADMIN_UID, False),
+        ("ext4", OTHER_UID, False),
+        ("fusectl", OTHER_UID, False),
+    ],
+)
+def test_the_mount_table_names_only_the_fuse_mounts_another_account_made(monkeypatch, fs_type, maker, others):
+    # Root's mount, an administrator's, who can act as root already, and the
+    # user's own are no other account's, as anton and cowork take them. A
+    # line the table can't hold is passed over.
+    _use_directory(monkeypatch, _directory(admin=True))
+    _mount_table(
+        monkeypatch,
+        "not a line of the table",
+        _mount_line(device=_FUSE_DEVICE, fs_type=fs_type, maker=os.geteuid() if maker == "the-user" else maker),
+    )
+
+    assert private_project._others_fuse_devices() == (frozenset({_FUSE_DEVICE}) if others else frozenset())
+
+
+@posix_only
+def test_the_check_reads_no_account_and_looks_nothing_up_for_mounts_while_the_table_lists_no_other_accounts_fuse_mount(
+    legacy_home, monkeypatch
+):
+    # The mount table is read at each check, and while it lists no FUSE mount
+    # another account could have made, the check goes on at once, as cowork's
+    # othersFuseTopOf does: no account is read and no name is looked at. The
+    # user's own FUSE mount and root's don't leave a file out.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy = legacy_home / ".anton" / ".env"
+    _write_private(legacy, "COWORK_PROJECTS_DIR=/somewhere/projects\n")
+    device = os.stat(legacy).st_dev
+    _mount_table(
+        monkeypatch,
+        _mount_line(device=device, fs_type="ext4"),
+        _mount_line(device=device, maker=os.geteuid()),
+        _mount_line(device=device, maker=0),
+    )
+
+    def no_directory():
+        raise AssertionError("the check read the account directory")
+
+    def no_look(path, devices):
+        raise AssertionError("the check looked for a mount")
+
+    monkeypatch.setattr(account_directory, "process_account_directory", no_directory)
+    monkeypatch.setattr(private_project, "_on_others_fuse", no_look)
+
+    assert _env_file_chain() == [str(legacy), str(legacy_home / ".cowork" / ".env"), ".env"]
+
+
+@posix_only
+@pytest.mark.parametrize("failure", ["the-table", "the-folder"])
+def test_a_desktop_settings_chain_leaves_out_an_env_whose_mount_it_couldnt_check(
+    legacy_home, monkeypatch, caplog, failure
+):
+    # An error another try may not meet, reading the mount table or looking
+    # at the file's folder while the table lists another account's FUSE
+    # mount, leaves the file out with a warning to try again, as anton
+    # refuses it, rather than read it unchecked.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy = legacy_home / ".anton" / ".env"
+    _write_private(legacy, "COWORK_PROJECTS_DIR=/somewhere/projects\n")
+    if failure == "the-table":
+
+        def table() -> str:
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), "/proc/self/mountinfo")
+
+        monkeypatch.setattr(private_project, "_read_mount_table", table)
+    else:
+        _use_directory(monkeypatch, _directory())
+        _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+        real_stat = os.stat
+
+        def stat_path(path, *, dir_fd=None, follow_symlinks=True):
+            if dir_fd is None and os.fspath(path) == str(legacy.parent):
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(os, "stat", stat_path)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert _env_file_chain() == [str(legacy_home / ".cowork" / ".env"), ".env"]
+    [(reason, shown, message)] = _settings_left_out(caplog)
+    assert (reason, shown) == ("mount_unchecked", "~/.anton/.env")
+    assert message.endswith("Restart Cowork to try again")
+
+
+@pytest.mark.skipif(sys.platform.startswith("linux"), reason="the mount table off Linux")
+def test_off_linux_the_server_reads_no_mount_table(monkeypatch):
+    def no_open(*args, **kwargs):
+        raise AssertionError("opened a file")
+
+    monkeypatch.setattr(builtins, "open", no_open)
+
+    assert private_project._read_mount_table() == ""
+    assert private_project._others_fuse_devices() == frozenset()
+
+
+@linux_only
+def test_on_linux_the_server_reads_its_own_mount_table():
+    # The table always lists the mount that holds the root folder.
+    assert private_project._parse_mount_table(private_project._read_mount_table())
+    assert isinstance(private_project._others_fuse_devices(), frozenset)
 
 
 def _antons_private_home():

@@ -199,7 +199,9 @@ def _datasources_file_check() -> UsersFile:
     why one doesn't. A name in a ``~/.anton`` the user can't search, such as
     one root owns, which anton makes 0700, is no missing file
     (check_the_named_file): in root's it is ROOTS_ANTON_HOME, whose warning
-    gives the command that makes ``~/.anton`` the user's.
+    gives the command that makes ``~/.anton`` the user's. On Linux a file on
+    a FUSE mount another account made, or a link to one, is OTHERS_FUSE,
+    whatever owner its program reports.
     """
     found = check_the_named_file(_users_datasources_file())
     return UsersFile.THE_USERS if found is None else found
@@ -255,6 +257,15 @@ _DATASOURCES_FILE_LEFT_OUT = {
         "Left anton's datasources.md out of the data sources: another account owns it, or it is a link to "
         "a file that isn't yours. Remove it, or ask an administrator to, and restart Cowork"
     ),
+    UsersFile.OTHERS_FUSE: (
+        "Left anton's datasources.md out of the data sources: it sits on a filesystem another account mounted, "
+        "whose program reports whatever owner and mode it likes. Ask an administrator to unmount it, and restart "
+        "Cowork"
+    ),
+    UsersFile.MOUNT_UNCHECKED: (
+        "Left anton's datasources.md out of the data sources: Cowork couldn't check whether it sits on a "
+        "filesystem another account mounted. Restart Cowork to try again"
+    ),
 }
 
 #: Why anton's data sources leave out ``~/.anton/datasources.md`` when
@@ -278,9 +289,10 @@ class _DatasourcesFileReadChecked(Path):
     (``_parse_file``, which asks ``is_file`` and then ``read_text``). The
     server checks the file once at start, so another account that could
     still write ``~/.anton``, while an older build left it open, could
-    rename its own file over the checked one after that, and its
-    ``test_snippet`` would run with the credentials a connect saves. So each
-    read checks the file again and reads the very file it checked. One that
+    rename its own file over the checked one after that, or, on Linux, mount
+    its own FUSE filesystem there, and its ``test_snippet`` would run with
+    the credentials a connect saves. So each read checks the file again,
+    the mount table included, and reads the very file it checked. One that
     doesn't count, or one another file replaced at each try, reads as empty,
     so the registry holds anton's own engines alone, with a warning named
     once per process for each reason. anton reads the file only when
@@ -372,6 +384,14 @@ _DATASOURCES_FILE_NOT_REWRITTEN = {
         "that isn't yours, so Cowork won't add the {engine} engine to it. Remove it, or ask an "
         "administrator to, and try again."
     ),
+    UsersFile.OTHERS_FUSE: (
+        "{shown} sits on a filesystem another account mounted, whose program reports whatever owner and mode it "
+        "likes, so Cowork won't add the {engine} engine to it. Ask an administrator to unmount it, and try again."
+    ),
+    UsersFile.MOUNT_UNCHECKED: (
+        "Cowork couldn't check whether {shown} sits on a filesystem another account mounted, so it won't add the "
+        "{engine} engine to it. Try again."
+    ),
 }
 
 
@@ -391,7 +411,9 @@ def keep_anton_datasources_to_the_users_file() -> None:
     it, as anton takes it, and the warning for an entry root left there that
     doesn't count gives the command that makes it the user's
     (ROOTS_ANTON_HOME_FIX), after asking the user to check what a file its
-    group or others can write holds. The caller runs it once at
+    group or others can write holds. On Linux a file on a FUSE mount another
+    account made is left out too, by the mount table, whatever owner its
+    program reports (OTHERS_FUSE). The caller runs it once at
     start, after make_anton_home_private. With an anton that has
     set_private_home, that call has closed ``~/.anton`` to other accounts by
     then on every platform: 0700 on macOS and Linux, and on Windows the

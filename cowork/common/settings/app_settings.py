@@ -379,11 +379,14 @@ def _env_file_chain() -> list[str]:
     counts as the user's (settings_file_may_be_read). An older build left
     both folders open to other accounts where the umask allowed it, and a
     ``.env`` another account planted there could point the database, the
-    key file or a provider's URL somewhere it chose. Every settings object
+    key file or a provider's URL somewhere it chose. On Linux, one on a FUSE
+    mount another account made there, whose program reports whatever owner
+    it likes, is left out too, by the mount table (check_the_users_file's
+    OTHERS_FUSE). Every settings object
     then reads each of the two that stay checked again, from the very file
     the check judged (dotenv_sources), so one another account renames over
-    the name after this check is never read either. The local ``.env``
-    stays as it is, read by name.
+    the name, or mounts its own filesystem on, after this check is never
+    read either. The local ``.env`` stays as it is, read by name.
     """
     if launch_value("COWORK_TENANCY_MODE") == "org":
         return [".env"]
@@ -405,7 +408,8 @@ def settings_file_may_be_read(path: Path) -> bool:
     the user's own, or a ``~/.anton/.env`` root made that the user can read
     and that its group and others can't write, or that a link root or an
     administrator made there leads to through no folder another account can
-    write (check_the_users_file).
+    write (check_the_users_file). On Linux a file on a FUSE mount another
+    account made never counts, by the mount table read at each check.
     Every reader and writer of ``<COWORK_HOME>/.env`` and the legacy
     ``~/.anton/.env`` asks here, as the settings chain does
     (_env_file_chain), and on the desktop each reads the file checked again,
