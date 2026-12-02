@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 from typing import NamedTuple
 
+import psutil
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
@@ -14,7 +15,11 @@ from alembic.script import ScriptDirectory
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import StaticPool
 
-from cowork.db.migration_backup import back_up_before_migrating, remove_leftover_backup
+from cowork.db.migration_backup import (
+    back_up_before_migrating,
+    failure_reason,
+    remove_leftover_backup,
+)
 from cowork.db.session import sqlite_database_file
 from cowork.services.shared_resources import advisory_lock_key
 
@@ -199,8 +204,11 @@ def run_schema_migrations(engine: Engine, db_uri: str) -> None:
 
     A SQLite file migrates on a connection of its own, in one transaction,
     after a copy of the file is taken (_migrate_sqlite_file); *engine* is not
-    used for it. Every other database, PostgreSQL and in-memory SQLite
-    included, migrates in one transaction on *engine*.
+    used for it. Every other database migrates on *engine*. PostgreSQL holds
+    the whole migration in one transaction there. In-memory SQLite and a
+    SQLite URI with a query string run on the engine's legacy-mode driver,
+    which opens no transaction before DDL, so each schema change there still
+    commits on its own.
 
     On PostgreSQL the app's engine can carry statement and idle-in-transaction
     timeouts (cowork.db.session.postgres_session_options). The migration turns
@@ -278,10 +286,14 @@ def _migrate_sqlite_file(*, config: Config, database_file: Path) -> None:
     if not pending:
         try:
             remove_leftover_backup(database_file=database_file)
-        except OSError as error:
+        except (OSError, psutil.Error) as error:
             logger.warning(
                 "Could not remove a leftover migration backup",
-                extra={"event": "migration_backup_not_removed", "error_type": type(error).__name__},
+                extra={
+                    "event": "migration_backup_not_removed",
+                    "error_type": type(error).__name__,
+                    "reason": failure_reason(error=error),
+                },
             )
 
 

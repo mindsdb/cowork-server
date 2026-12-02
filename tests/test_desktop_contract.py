@@ -34,7 +34,7 @@ from sqlalchemy import create_engine
 
 from cowork.common.settings.app_settings import get_app_settings
 from test_migration_backup import BEFORE_NOTICES
-from test_schema_migrations import _upgrade_to
+from test_schema_migrations import _downgrade_to, _upgrade_to
 
 
 def _free_port() -> int:
@@ -230,29 +230,59 @@ def test_desktop_spawn_with_the_launch_hand_off(tmp_path):
         _stop(proc)
 
 
-def test_desktop_spawn_backs_up_a_database_it_migrates(tmp_path, monkeypatch):
-    """The desktop app restores <db>.pre-migration over the database after a
-    start that took it fails (src/main/migration-backup.ts in the desktop
-    repo), so the name is part of the spawn contract. A start that migrates an
-    older database leaves the copy there, at the revision it migrated from."""
-    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
-    get_app_settings.cache_clear()
-    database = tmp_path / "contract.db"
-    uri = f"sqlite:///{database}"
+def _move_database(uri: str, revision: str, *, move) -> None:
+    """Upgrade or downgrade the contract database with *move*, outside any
+    server, as an older or newer build left it."""
     engine = create_engine(uri)
     try:
-        _upgrade_to(engine, uri, BEFORE_NOTICES)
+        move(engine, uri, revision)
     finally:
         engine.dispose()
         get_app_settings.cache_clear()
+
+
+def _start_like_desktop_until_healthy(tmp_path) -> str:
+    """Spawn the server as the desktop app does, wait for /health, stop it,
+    and return its output."""
     port = _free_port()
     proc, log_path = _spawn_like_desktop(tmp_path, port, "owner-token", "COWORK_SERVER_PORT")
     try:
         _wait_for_health(proc, port, log_path)
     finally:
         _stop(proc)
+    return _read_log(log_path)
 
+
+def _revisions(database) -> list[tuple[str]]:
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        return connection.execute("SELECT version_num FROM alembic_version").fetchall()
+
+
+def test_desktop_spawn_backs_up_a_database_it_migrates(tmp_path, monkeypatch):
+    """The desktop app renames <db>.pre-migration back over the database after
+    a start that took it fails (src/main/migration-backup.ts in the desktop
+    repo), so the name is part of the spawn contract. A start that migrates an
+    older database leaves the copy there, at the revision it migrated from.
+
+    The desktop app judges a copy fresh by its identity (inode, size and mtime
+    in ns, read with lstat) recorded before the spawn, not by any clock. So a
+    second migrating start must leave a copy with a new inode, which the
+    server's write to a temp file and rename over the backup name gives."""
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+    uri = f"sqlite:///{tmp_path / 'contract.db'}"
     backup = tmp_path / "contract.db.pre-migration"
-    assert backup.is_file(), _read_log(log_path)
-    with contextlib.closing(sqlite3.connect(backup)) as copy:
-        assert copy.execute("SELECT version_num FROM alembic_version").fetchall() == [(BEFORE_NOTICES,)]
+    _move_database(uri, BEFORE_NOTICES, move=_upgrade_to)
+
+    log = _start_like_desktop_until_healthy(tmp_path)
+
+    assert backup.is_file(), log
+    assert _revisions(backup) == [(BEFORE_NOTICES,)]
+    first = os.lstat(backup)
+
+    _move_database(uri, BEFORE_NOTICES, move=_downgrade_to)
+    log = _start_like_desktop_until_healthy(tmp_path)
+
+    second = os.lstat(backup)
+    assert second.st_ino != first.st_ino, log
+    assert _revisions(backup) == [(BEFORE_NOTICES,)]

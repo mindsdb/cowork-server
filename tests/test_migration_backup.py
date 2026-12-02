@@ -1,12 +1,14 @@
 """A SQLite file migrates in one transaction, after a copy of it is taken.
 
-The Cowork desktop app's src/main/migration-backup.ts restores
-``<db>.pre-migration`` over the database after a start that took the copy
-fails. These tests pin when the copy is taken, what it holds, when it is removed, and
-that a migration that fails leaves the database file as it was.
+The Cowork desktop app's src/main/migration-backup.ts renames
+``<db>.pre-migration`` back over the database after a start that took the
+copy fails. These tests pin when the copy is taken, what it holds, when it is
+removed, and that a migration that fails leaves the database file as it was.
 """
 
 import contextlib
+import errno
+import json
 import logging
 import os
 import shutil
@@ -15,13 +17,17 @@ import stat
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil
 import pytest
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.pool import StaticPool
 
+from cowork.app_secret import SERVER_REFUSAL_PREFIX
+from cowork.common import paths
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.common.structured_logging import make_formatter
 from cowork.db import migration_backup, migrations
-from cowork.db.migration_backup import MigrationBackupFailed, back_up_before_migrating, migration_backup_path
+from cowork.db.migration_backup import MigrationBackupError, migration_backup_path
 from cowork.db.migrations import INITIAL_REVISION, DatabaseSchemaAheadError, run_schema_migrations
 from test_schema_migrations import (
     _alembic_version,
@@ -130,6 +136,20 @@ def _seed(path: Path) -> None:
         connection.commit()
 
 
+def _seed_project(path: Path, *, run: int) -> None:
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        connection.execute(
+            "INSERT INTO projects (id, name, path, is_active) VALUES (?, ?, ?, 1)",
+            (f"p{run}", f"run {run}", f"/projects/run-{run}"),
+        )
+        connection.commit()
+
+
+def _project_names(path: Path) -> set[str]:
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        return {row[0] for row in connection.execute("SELECT name FROM projects")}
+
+
 def _dump(path: Path) -> list[str]:
     with contextlib.closing(sqlite3.connect(path)) as connection:
         return list(connection.iterdump())
@@ -146,7 +166,12 @@ def _entries_beside(path: Path) -> list[str]:
 
 
 def _age(path: Path) -> None:
-    os.utime(path, (LONG_AGO, LONG_AGO), follow_symlinks=False)
+    os.utime(path, (LONG_AGO, LONG_AGO))
+
+
+def _cannot_open_the_temp(*, connection, destination):
+    """Fail the copy with SQLite's own error, which carries its code's name."""
+    connection.execute("VACUUM INTO ?", (str(destination.parent / "gone" / destination.name),))
 
 
 def test_a_revision_that_fails_after_changing_the_schema_leaves_the_file_unchanged(tmp_path, probe_revision):
@@ -255,6 +280,8 @@ def test_a_database_from_a_newer_build_takes_no_backup_and_keeps_the_one_there(t
 
 
 def test_three_migrating_runs_leave_one_backup_and_no_temp(tmp_path):
+    """Each run seeds its own row first, so only a copy the last run replaced
+    holds the last run's row."""
     path, uri = _database_at(tmp_path, BEFORE_NOTICES)
     engine = create_engine(uri)
     try:
@@ -262,12 +289,16 @@ def test_three_migrating_runs_leave_one_backup_and_no_temp(tmp_path):
             if run:
                 _downgrade_to(engine, uri, BEFORE_NOTICES)
                 engine.dispose()
+            _seed_project(path, run=run)
             _migrate(uri)
     finally:
         engine.dispose()
 
+    backup = path.parent / "cowork.db.pre-migration"
     assert _entries_beside(path) == ["cowork.db.pre-migration"]
-    assert _alembic_version(path.parent / "cowork.db.pre-migration") == BEFORE_NOTICES
+    assert _alembic_version(backup) == BEFORE_NOTICES
+    # A migration also adds its own rows, such as the general project.
+    assert {"run 0", "run 1", "run 2"} <= _project_names(backup)
 
 
 def test_a_pre_alembic_database_is_backed_up_before_the_stamp(tmp_path):
@@ -290,6 +321,10 @@ def test_a_pre_alembic_database_is_backed_up_before_the_stamp(tmp_path):
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
 def test_a_link_planted_at_the_temp_name_is_not_followed(tmp_path):
+    """_write_backup unlinks whatever sits at the temp name before it creates
+    the temp, so this test pins that unlink. The link is gone by the time the
+    ``O_CREAT | O_EXCL | O_NOFOLLOW`` open runs, so that open's
+    ``O_NOFOLLOW`` is never exercised here."""
     path, uri = _database_at(tmp_path, BEFORE_NOTICES)
     victim = tmp_path / "victim.txt"
     victim.write_bytes(b"keep")
@@ -316,12 +351,90 @@ def test_a_failed_copy_refuses_the_migration_and_leaves_no_temp(tmp_path, monkey
 
     monkeypatch.setattr(migration_backup, "_vacuum_into", vacuum_into_a_full_disk)
 
-    with pytest.raises(MigrationBackupFailed):
+    with pytest.raises(MigrationBackupError):
         _migrate(uri)
 
     assert _dump(path) == before
     assert _alembic_version(path) == BEFORE_NOTICES
     assert _entries_beside(path) == []
+
+
+@pytest.mark.parametrize(
+    ("failing_step", "error_type", "reason"),
+    [("copy", "OperationalError", "SQLITE_CANTOPEN"), ("rename", "PermissionError", "EACCES")],
+)
+def test_a_failed_copy_logs_its_type_and_reason_as_fields_the_json_log_keeps(
+    tmp_path, monkeypatch, caplog, owned_logger, failing_step, error_type, reason
+):
+    """The JSON formatter keeps only the extra fields EVENT_FIELDS names and
+    no exception text, and the deployments log at WARNING, so the type and
+    reason reach the operator only as this record's fields."""
+    owned_logger(migration_backup.logger.name, level=logging.WARNING)
+    path, uri = _database_at(tmp_path, BEFORE_NOTICES)
+    if failing_step == "copy":
+        monkeypatch.setattr(migration_backup, "_vacuum_into", _cannot_open_the_temp)
+    else:
+        def held_for_good(folder, source_name, destination_name):
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        monkeypatch.setattr(migration_backup, "dir_replace", held_for_good)
+        monkeypatch.setattr(paths, "_HELD_FILE_RETRY_S", 0)
+
+    with pytest.raises(MigrationBackupError):
+        _migrate(uri)
+
+    [record] = [
+        record for record in caplog.records
+        if record.name == migration_backup.logger.name and record.levelno >= logging.WARNING
+    ]
+    line = json.loads(make_formatter().format(record))
+    assert {field: line.get(field) for field in ("log_level", "event", "error_type", "reason")} == {
+        "log_level": "ERROR",
+        "event": "migration_backup_failed",
+        "error_type": error_type,
+        "reason": reason,
+    }
+    assert _entries_beside(path) == []
+
+
+def test_a_failed_copy_prints_the_refusal_line_the_desktop_app_shows(tmp_path, monkeypatch, capsys):
+    """The desktop app shows the server's line that starts with
+    SERVER_REFUSAL_PREFIX as the start error. Without it, a start that stopped
+    here reads only "exited"."""
+    _path, uri = _database_at(tmp_path, BEFORE_NOTICES)
+    monkeypatch.setattr(migration_backup, "_vacuum_into", _cannot_open_the_temp)
+
+    with pytest.raises(MigrationBackupError) as refused:
+        _migrate(uri)
+
+    assert f"{SERVER_REFUSAL_PREFIX}{refused.value}" in capsys.readouterr().err.splitlines()
+    assert "Free some disk space" in str(refused.value)
+
+
+def test_a_rename_a_scanner_holds_up_is_tried_again(tmp_path, monkeypatch):
+    """Windows antivirus and indexers hold a just-written file open for a
+    moment, and the rename over the backup name fails until they let go."""
+    path, uri = _database_at(tmp_path, BEFORE_NOTICES)
+    replace = migration_backup.dir_replace
+    holds = iter([PermissionError(errno.EACCES, "held"), PermissionError(errno.EACCES, "held")])
+    tries: list[str] = []
+
+    def held_twice(folder, source_name, destination_name):
+        tries.append(source_name)
+        hold = next(holds, None)
+        if hold is not None:
+            raise hold
+        replace(folder, source_name, destination_name)
+
+    monkeypatch.setattr(migration_backup, "dir_replace", held_twice)
+    monkeypatch.setattr(paths, "_HELD_FILE_RETRY_S", 0)
+
+    _migrate(uri)
+
+    assert tries == ["cowork.db.pre-migration.tmp"] * 3
+    assert _entries_beside(path) == ["cowork.db.pre-migration"]
+    assert _alembic_version(path.parent / "cowork.db.pre-migration") == BEFORE_NOTICES
+    assert _alembic_version(path) == expected_head()
 
 
 class _RecordingPostgresConnection:
@@ -457,23 +570,23 @@ def test_a_backup_this_process_took_stays_at_a_later_start(tmp_path):
 def test_nothing_is_removed_while_the_desktop_app_restores(tmp_path):
     path, uri = _database_at(tmp_path, expected_head())
     backup = path.parent / "cowork.db.pre-migration"
-    backup.write_bytes(b"the copy the restore reads")
+    backup.write_bytes(b"the copy the restore renames back")
     _age(backup)
     restoring = path.parent / "cowork.db.pre-migration.restoring"
     restoring.write_bytes(b"the restore's intent")
 
     _migrate(uri)
 
-    assert backup.read_bytes() == b"the copy the restore reads"
+    assert backup.read_bytes() == b"the copy the restore renames back"
     assert restoring.read_bytes() == b"the restore's intent"
 
 
 def test_a_leftover_that_cannot_be_removed_is_logged_and_the_start_goes_on(tmp_path, monkeypatch, owned_logger):
     logged = owned_logger(migrations.logger.name, level=logging.WARNING)
-    path, uri = _database_at(tmp_path, expected_head())
+    _path, uri = _database_at(tmp_path, expected_head())
 
     def refuse(*, database_file):
-        raise PermissionError("the folder is read-only")
+        raise PermissionError(errno.EACCES, "Permission denied")
 
     monkeypatch.setattr(migrations, "remove_leftover_backup", refuse)
 
@@ -484,24 +597,32 @@ def test_a_leftover_that_cannot_be_removed_is_logged_and_the_start_goes_on(tmp_p
         log_level="WARNING",
         event="migration_backup_not_removed",
         error_type="PermissionError",
+        reason="EACCES",
     )
 
 
-def test_a_caller_backs_up_a_database_from_its_path_alone(tmp_path):
-    path, _uri = _database_at(tmp_path, BEFORE_NOTICES)
-    _seed(path)
+def test_a_start_time_that_cannot_be_read_is_logged_and_the_start_goes_on(tmp_path, monkeypatch, owned_logger):
+    """psutil raises its own error, not an OSError, when it can't read this
+    process's start time."""
+    logged = owned_logger(migrations.logger.name, level=logging.WARNING)
+    path, uri = _database_at(tmp_path, expected_head())
+    backup = path.parent / "cowork.db.pre-migration"
+    backup.write_bytes(b"left by an earlier process")
+    _age(backup)
 
-    backup = back_up_before_migrating(database_file=path)
+    class _ProcessWithNoStartTime:
+        def create_time(self) -> float:
+            raise psutil.AccessDenied()
 
-    assert backup.path == path.parent / "cowork.db.pre-migration"
-    assert backup.size_bytes == backup.path.stat().st_size
-    assert _dump(backup.path) == _dump(path)
+    monkeypatch.setattr(migration_backup, "psutil", SimpleNamespace(Process=_ProcessWithNoStartTime))
 
+    _migrate(uri)
 
-def test_a_backup_of_a_missing_database_fails_and_creates_nothing(tmp_path):
-    path = tmp_path / "cowork.db"
-
-    with pytest.raises(MigrationBackupFailed):
-        back_up_before_migrating(database_file=path)
-
-    assert sorted(entry.name for entry in tmp_path.iterdir()) == []
+    assert backup.read_bytes() == b"left by an earlier process"
+    assert_log_fields(
+        logged.output(),
+        log_level="WARNING",
+        event="migration_backup_not_removed",
+        error_type="AccessDenied",
+        reason="unknown",
+    )

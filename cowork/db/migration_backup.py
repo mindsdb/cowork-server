@@ -2,20 +2,27 @@
 
 Every name here derives from the database file's path alone, so a process that
 knows only that path finds the copy. The Cowork desktop app's
-src/main/migration-backup.ts mirrors these names: it restores the copy over the
-database after a start that took the copy fails, and it creates the restore
-intent file while it does so. Old desktop builds keep running new server
-releases, so a name here never changes.
+src/main/migration-backup.ts mirrors these names. After a start that took the
+copy fails, the desktop app puts the copy back by a rename: it writes the
+restore intent file, which records the copy's identity, deletes SQLite's
+``-journal``, ``-wal`` and ``-shm`` files, renames the copy over the database,
+and then deletes the intent file. A restore it can't finish leaves the intent
+file, and the next spawn finishes the restore. Old desktop builds keep running
+new server releases, so a name here never changes.
 """
 
 import contextlib
+import errno
+import logging
 import os
 import sqlite3
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
 import psutil
 
+from cowork.app_secret import SERVER_REFUSAL_PREFIX
 from cowork.common.paths import (
     O_NOFOLLOW,
     PinnedDir,
@@ -25,15 +32,23 @@ from cowork.common.paths import (
     dir_replace,
     dir_unlink,
     pinned_dir,
+    retry_while_file_is_held,
 )
+
+logger = logging.getLogger(__name__)
 
 # Mirrored by the Cowork desktop app's src/main/migration-backup.ts.
 BACKUP_SUFFIX = ".pre-migration"
 TEMP_SUFFIX = ".pre-migration.tmp"
 RESTORING_SUFFIX = ".pre-migration.restoring"
 
+_BACKUP_FAILED_MESSAGE = (
+    "Could not back up the database before migrating it, so nothing was migrated. "
+    "Free some disk space or check that the database's folder is writable, then start again."
+)
 
-class MigrationBackupFailed(RuntimeError):
+
+class MigrationBackupError(RuntimeError):
     """The copy a migration takes first could not be written, so nothing migrated."""
 
 
@@ -42,8 +57,10 @@ class MigrationBackupNames(NamedTuple):
 
     backup: str
     temp: str
-    # Created by the desktop app while it restores; the server only reads
-    # whether it exists.
+    # Written by the desktop app before it renames the backup over the
+    # database, and deleted once the rename is done. A restore the desktop app
+    # can't finish leaves it for the next spawn. The server only reads whether
+    # it exists.
     restoring: str
 
 
@@ -66,35 +83,30 @@ def migration_backup_path(*, database_file: Path) -> Path:
     return database_file.with_name(migration_backup_names(database_file=database_file).backup)
 
 
-def back_up_before_migrating(
-    *, database_file: Path, connection: sqlite3.Connection | None = None
-) -> MigrationBackup:
+def back_up_before_migrating(*, database_file: Path, connection: sqlite3.Connection) -> MigrationBackup:
     """Copy *database_file* to its backup name, replacing any earlier backup.
+
+    *connection* is the migration's own autocommit connection to
+    *database_file*, so the copy holds exactly what the migration then
+    changes.
 
     The copy is a ``VACUUM INTO`` a temp file this call first creates with
     ``O_CREAT | O_EXCL | O_NOFOLLOW`` and mode 0600: a planted link or file at
     the temp name is removed, never written through, and ``VACUUM INTO`` keeps
-    the mode of a file that already exists, so the copy is private like the
-    database. The temp is flushed to disk and renamed over the backup name, so
-    the backup name always holds a whole copy.
+    the mode of a file that already exists, so the copy is owner-only on
+    POSIX. The temp is flushed to disk and renamed over the backup name, so the
+    backup name always holds a whole copy. The rename is retried while a
+    scanner holds the just-written temp (retry_while_file_is_held).
 
-    *connection* is an autocommit connection to *database_file*. A migration
-    passes its own, so the copy holds exactly what it then migrates. Without
-    one, this call opens the file read-only, which never creates it, and closes
-    it again.
-
-    Raises MigrationBackupFailed, with the temp removed, when a step fails: a
-    full disk, a read-only folder or a locked database.
+    Raises MigrationBackupError, with the temp removed, when a step fails: a
+    full disk, a read-only folder or a locked database. Before it raises, it
+    logs ``migration_backup_failed`` with the error's type and reason, and
+    prints the server's refusal line on stderr, which the desktop app shows as
+    the start error.
     """
     names = migration_backup_names(database_file=database_file)
     try:
-        with contextlib.ExitStack() as stack:
-            if connection is None:
-                read_only = database_file.resolve().as_uri() + "?mode=ro"
-                connection = stack.enter_context(
-                    contextlib.closing(sqlite3.connect(read_only, uri=True, autocommit=True))
-                )
-            folder = stack.enter_context(pinned_dir(database_file.parent))
+        with pinned_dir(database_file.parent) as folder:
             try:
                 return _write_backup(folder=folder, names=names, connection=connection)
             except BaseException:
@@ -102,10 +114,16 @@ def back_up_before_migrating(
                     _unlink_if_present(folder=folder, name=names.temp)
                 raise
     except (OSError, sqlite3.Error) as error:
-        raise MigrationBackupFailed(
-            "Could not back up the database before migrating it, so nothing was migrated. "
-            "Free some disk space or check that the database's folder is writable, then start again."
-        ) from error
+        logger.error(
+            "Could not back up the database before migrating it",
+            extra={
+                "event": "migration_backup_failed",
+                "error_type": type(error).__name__,
+                "reason": failure_reason(error=error),
+            },
+        )
+        print(f"{SERVER_REFUSAL_PREFIX}{_BACKUP_FAILED_MESSAGE}", file=sys.stderr, flush=True)
+        raise MigrationBackupError(_BACKUP_FAILED_MESSAGE) from error
 
 
 def remove_leftover_backup(*, database_file: Path) -> None:
@@ -113,9 +131,11 @@ def remove_leftover_backup(*, database_file: Path) -> None:
 
     Runs at a start that has nothing to migrate. A file whose mtime is at or
     after this process's start is this process's own and stays. Nothing is
-    removed while the desktop app's restore intent file exists, since that
-    restore copies from the backup. Raises OSError when a file can't be
-    checked or removed.
+    removed while the desktop app's restore intent file exists: that restore
+    renames the backup over the database, and a restore the desktop app could
+    not finish runs again at its next spawn. Raises OSError when a file can't
+    be checked or removed, and psutil.Error when this process's start time
+    can't be read.
     """
     names = migration_backup_names(database_file=database_file)
     started_at = psutil.Process().create_time()
@@ -128,6 +148,18 @@ def remove_leftover_backup(*, database_file: Path) -> None:
                     dir_unlink(folder, name)
             except FileNotFoundError:
                 continue
+
+
+def failure_reason(*, error: BaseException) -> str:
+    """A short name for what failed, which a log keeps where it drops the
+    error's text: the errno name of an OSError (ENOSPC, EACCES), or SQLite's
+    name for its error code (SQLITE_FULL, SQLITE_BUSY). "unknown" when the
+    error carries neither."""
+    if isinstance(error, OSError) and error.errno is not None:
+        return errno.errorcode.get(error.errno, str(error.errno))
+    if isinstance(error, sqlite3.Error):
+        return getattr(error, "sqlite_errorname", None) or "unknown"
+    return "unknown"
 
 
 def _write_backup(
@@ -143,7 +175,7 @@ def _write_backup(
         size_bytes = os.fstat(fd).st_size
     finally:
         os.close(fd)
-    dir_replace(folder, names.temp, names.backup)
+    retry_while_file_is_held(operation=lambda: dir_replace(folder, names.temp, names.backup))
     try:
         dir_fsync(folder)
     except OSError:

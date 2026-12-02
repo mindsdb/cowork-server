@@ -56,8 +56,9 @@ SECRET_PROTOCOL = 1
 #: STDIN_FLAG's value, and /health's app_secret_protocol, for the launch hand-off.
 HANDOFF_PROTOCOL = 2
 #: What starts the one line the server prints when it refuses to start
-#: (cowork.cli.main). The desktop finds that line in the server's output by
-#: this prefix and shows it.
+#: (cowork.cli.main, and cowork.db.migration_backup.back_up_before_migrating
+#: when the copy a migration takes first fails). The desktop finds that line
+#: in the server's output by this prefix and shows it.
 SERVER_REFUSAL_PREFIX = "cowork-server: "
 
 READ_TIMEOUT_SECONDS = 10.0
