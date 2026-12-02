@@ -34,9 +34,11 @@ from cowork.api.v1.endpoints import (
     mindshub_workspaces,
     live_apps,
     memory,
+    notices,
     org_branding,
     pins,
     project_files,
+    project_repositories,
     projects,
     publish,
     push,
@@ -45,6 +47,7 @@ from cowork.api.v1.endpoints import (
     schedules,
     shared_projects,
     search,
+    security,
     settings,
     skill_sharing,
     skills,
@@ -97,6 +100,7 @@ api_router.include_router(connections.router, prefix="/connectors/connections", 
 api_router.include_router(datasources.router, prefix="/connectors/datasources", tags=["connectors"])
 api_router.include_router(oauth.router, prefix="/connectors/oauth", tags=["connectors"])
 api_router.include_router(projects.router, prefix="/projects", tags=["projects"])
+api_router.include_router(project_repositories.router, prefix="/projects", tags=["projects"])
 api_router.include_router(project_files.router, prefix="/projects", tags=["project-files"])
 api_router.include_router(shared_projects.router, prefix="/shared-projects", tags=["shared-projects"])
 api_router.include_router(conversations.router, prefix="/conversations", tags=["conversations"])
@@ -107,6 +111,7 @@ api_router.include_router(conversations.router, prefix="/tasks", tags=["tasks"])
 api_router.include_router(responses.router, prefix="/responses", tags=["responses"])
 api_router.include_router(files.router, prefix="/files", tags=["files"])
 api_router.include_router(schedules.router, prefix="/schedules", tags=["schedules"])
+api_router.include_router(notices.router, prefix="/notices", tags=["notices"])
 api_router.include_router(pins.router, prefix="/pins", tags=["pins"])
 api_router.include_router(content_reports.router, prefix="/content-reports", tags=["content-reports"])
 api_router.include_router(push.router, prefix="/push", tags=["push"])
@@ -132,6 +137,7 @@ api_router.include_router(
     runtime_credential.router, prefix="/runtime-credential", tags=["runtime-credential"]
 )
 api_router.include_router(search.router, prefix="/search", tags=["search"])
+api_router.include_router(security.router, prefix="/security", tags=["security"])
 api_router.include_router(coding.router, prefix="/coding", tags=["coding"])
 api_router.include_router(coding_personal_skills.router, prefix="/coding/skills/personal", tags=["coding"])
 api_router.include_router(coding_runtime.router, prefix="/coding/runtime", tags=["coding-runtime"])

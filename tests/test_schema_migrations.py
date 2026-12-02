@@ -131,7 +131,9 @@ def test_migrations_take_the_migration_lock_in_their_transaction_before_alembic_
     (env.py's own engine), and startup migrates on a connection it supplies.
     Both take the lock once, before Alembic has written the revision table.
     On PostgreSQL that is inside the transaction Alembic's begin_transaction
-    opens, which SQLite, with no transactional DDL, does not open here."""
+    opens. On a SQLite file, startup takes it inside the one transaction
+    run_schema_migrations opens on its own connection, and the alembic command
+    opens no transaction around it."""
     monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
     get_app_settings.cache_clear()
     uri = _sqlite_uri(tmp_path / "locked.db")

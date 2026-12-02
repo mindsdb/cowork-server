@@ -97,7 +97,8 @@ def test_reconcile_marks_orphaned_turn_interrupted(tmp_path: Path) -> None:
     item.active_turn_id = "turn-1"
     store.save_session(item)
 
-    store.reconcile_interrupted()
+    # The service syncs the run of each task named here (CodingService.__init__).
+    assert store.reconcile_interrupted() == [item.id]
 
     restored = store.load_session(item.id)
     assert restored.status == SessionStatus.interrupted

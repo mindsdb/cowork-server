@@ -4,9 +4,13 @@ from datetime import datetime, timezone
 from enum import Enum
 from uuid import UUID
 
-from pydantic import computed_field, field_validator
+from typing import Literal
 
+from pydantic import Field, computed_field, field_validator, model_validator
+
+from cowork.schedule_lifecycle import ScheduleState, allowed_actions, state_of
 from cowork.schemas.base import CamelRequest, CamelResponse
+from cowork.schemas.connectors import DisabledConnection
 
 
 # The `model` value a schedule stores when it should run on the account's
@@ -45,6 +49,66 @@ class Cadence(str, Enum):
     daily = "daily"
     weekdays = "weekdays"
     weekly = "weekly"
+    monthly = "monthly"
+
+
+Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+_WEEK_ORDER = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+class Recurrence(CamelRequest):
+    """Which days a weekly or monthly task runs on. The time of day is the
+    task's next run's, in its zone.
+
+    - Weekly: ``days``, such as ``["mon", "wed", "fri"]``.
+    - Monthly: ``month_day`` (1-31; a shorter month runs on its last day), or
+      ``week`` (1-4, or -1 for the last) with ``weekday``, such as the first
+      Monday.
+    """
+
+    days: list[Weekday] | None = Field(default=None, min_length=1)
+    month_day: int | None = Field(default=None, ge=1, le=31)
+    week: Literal[1, 2, 3, 4, -1] | None = None
+    weekday: Weekday | None = None
+
+    @field_validator("days")
+    @classmethod
+    def _unique_in_week_order(cls, days: list[str] | None) -> list[str] | None:
+        if days is None:
+            return None
+        return sorted(set(days), key=_WEEK_ORDER.index)
+
+    @model_validator(mode="after")
+    def _one_rule(self) -> "Recurrence":
+        if (self.week is None) != (self.weekday is None):
+            raise ValueError("`week` and `weekday` go together, as in the first Monday")
+        rules = [self.days is not None, self.month_day is not None, self.week is not None]
+        if sum(rules) != 1:
+            raise ValueError("Give one rule: `days`, `monthDay`, or `week` with `weekday`")
+        return self
+
+    def stored(self) -> dict:
+        """As the schedule's `recurrence` column holds it."""
+        return self.model_dump(exclude_none=True)
+
+
+class RecurrenceResponse(CamelResponse):
+    days: list[str] | None = None
+    month_day: int | None = None
+    week: int | None = None
+    weekday: str | None = None
+
+
+def check_recurrence(cadence: str, recurrence: "Recurrence | None") -> None:
+    """A rule fits its cadence: `days` for weekly, a day of the month for
+    monthly, and none for any other cadence."""
+    if recurrence is None:
+        return
+    if cadence == Cadence.weekly and recurrence.days is not None:
+        return
+    if cadence == Cadence.monthly and recurrence.days is None:
+        return
+    raise ValueError(f"A {Cadence(cadence).value} task can't take that `recurrence`")
 
 
 class RunStatus(str, Enum):
@@ -65,6 +129,7 @@ class AttemptOutcome(str, Enum):
     # The turn ended on its own, but a change it asked approval for was
     # refused: nobody approved it while the run waited, so it wasn't made.
     writes_refused = "writes_refused"
+    connector_blocked = "connector_blocked"
     # Failed before the agent could act: setup or permission, or a turn whose
     # stream shows nothing but its start, its memory read and its failure.
     failed_before_execution = "failed_before_execution"
@@ -78,33 +143,6 @@ class AttemptOutcome(str, Enum):
     # No terminal record says how the turn ended, or a failure after handoff
     # prevents determining what the turn did.
     uncertain = "uncertain"
-
-
-class ScheduleState(str, Enum):
-    """What a schedule will do next, for display."""
-
-    active = "active"
-    # The user paused it: nothing starts on its own until it is resumed.
-    paused = "paused"
-    # Repeated failures paused it.
-    auto_paused = "auto_paused"
-    # A one-off whose time passed while the app could not run it, by too much
-    # to run on its own. Run now still runs it.
-    missed = "missed"
-    # A one-off that has run.
-    done = "done"
-
-
-def schedule_state(schedule) -> ScheduleState:
-    if schedule.auto_paused_at is not None:
-        return ScheduleState.auto_paused
-    if schedule.paused_at is not None:
-        return ScheduleState.paused
-    if schedule.missed_at is not None:
-        return ScheduleState.missed
-    if not schedule.enabled:
-        return ScheduleState.done if schedule.cadence == Cadence.once else ScheduleState.paused
-    return ScheduleState.active
 
 
 def _utc_next_run(value: datetime | None) -> datetime | None:
@@ -121,12 +159,21 @@ class ScheduleCreateRequest(CamelRequest):
     prompt: str
     cadence: Cadence
     next_run_at: datetime
+    # Weekly and monthly only; see Recurrence.
+    recurrence: Recurrence | None = None
     model: str | None = None
     timezone: str = "UTC"
     project_id: UUID | None = None
     enabled: bool = True
+    # Connections the task's runs leave out; none means every connection.
+    disabled_connections: list[DisabledConnection] | None = None
 
     _next_run_utc = field_validator("next_run_at")(_utc_next_run)
+
+    @model_validator(mode="after")
+    def _recurrence_fits(self) -> "ScheduleCreateRequest":
+        check_recurrence(self.cadence, self.recurrence)
+        return self
 
 
 class ScheduleUpdateRequest(CamelRequest):
@@ -134,10 +181,14 @@ class ScheduleUpdateRequest(CamelRequest):
     prompt: str | None = None
     cadence: Cadence | None = None
     next_run_at: datetime | None = None
+    # Checked against the cadence it ends up with, by ScheduleService.
+    recurrence: Recurrence | None = None
     model: str | None = None
     timezone: str | None = None
     project_id: UUID | None = None
     enabled: bool | None = None
+    # Replaces the list; [] gives the task every connection again.
+    disabled_connections: list[DisabledConnection] | None = None
 
     _next_run_utc = field_validator("next_run_at")(_utc_next_run)
 
@@ -147,11 +198,16 @@ class ScheduleResponse(CamelResponse):
     title: str
     prompt: str
     cadence: str
+    # Which days a weekly or monthly task runs on; see Recurrence. Absent on
+    # other cadences, and on a weekly task saved before rules existed, which
+    # runs on its next run's weekday.
+    recurrence: RecurrenceResponse | None = None
     timezone: str
     next_run_at: datetime
     enabled: bool
     project_id: UUID
     model: str
+    disabled_connections: list[DisabledConnection] | None = None
     last_run_at: datetime | None
     last_result_conversation_id: UUID | None
     last_error: str | None
@@ -173,7 +229,13 @@ class ScheduleResponse(CamelResponse):
     @computed_field
     @property
     def state(self) -> ScheduleState:
-        return schedule_state(self)
+        return state_of(self)
+
+    @computed_field
+    @property
+    def actions(self) -> list[Literal["pause", "resume"]]:
+        """Which of pause and resume the task allows now."""
+        return allowed_actions(self)
 
 
 class RunTrigger(str, Enum):
@@ -202,6 +264,16 @@ class ScheduleRunResponse(CamelResponse):
     # manual run.
     slot_at: datetime | None = None
     created_at: datetime | None
+    execution_claimed_at: datetime | None = Field(default=None, exclude=True)
+
+    @computed_field
+    @property
+    def phase(self) -> Literal["claimed", "executing", "finished"]:
+        """A run going is `claimed` until its turn is handed off, which can
+        then be stopped by its conversation, and `executing` after."""
+        if self.status != RunStatus.running:
+            return "finished"
+        return "claimed" if self.execution_claimed_at is None else "executing"
 
     @computed_field
     @property

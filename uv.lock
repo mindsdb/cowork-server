@@ -142,7 +142,7 @@ wheels = [
 
 [[package]]
 name = "anton-agent"
-version = "2.26.11.23.1"
+version = "2.26.11.29.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anthropic" },
@@ -164,9 +164,9 @@ dependencies = [
     { name = "truststore" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b1/46/5b55359ad4b37f58d8cbf6c488059fffc258dde44cff65467fa93c519933/anton_agent-2.26.11.23.1.tar.gz", hash = "sha256:fad26e2be525ff275aaf5d7a2f065a490e7accbf8ae7ff89816c0fe299ad0fe9", size = 7678092, upload-time = "2026-11-23T02:25:19.774Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/d0/2beb977886941255508caa6fecc487b7b74fd7c9fdf8f20d09d650e3d8de/anton_agent-2.26.11.29.1.tar.gz", hash = "sha256:7a450d643f2b2c11fcb477714ab1ae8305721d9639d7c379adfb7b6a8b3cc15c", size = 7806757, upload-time = "2026-11-29T22:11:13.999Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6b/e6/c9b0c3ef1b0e09582d4195af437bd96806c403ca773df917a6d8947c56e1/anton_agent-2.26.11.23.1-py3-none-any.whl", hash = "sha256:fbc38ca3f89bc50878289318e5818a7c5ba95be41e40c28ca1efc5daa5d9f145", size = 4542456, upload-time = "2026-11-23T02:25:17.969Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/54/cd80feacafd5aff9bed2ceb99e57261e9dc8b7525057e751b9263463633f/anton_agent-2.26.11.29.1-py3-none-any.whl", hash = "sha256:52d4cfba1112ce4bcf0a397d2102ba01f6c30f838239d7924643a6a100eceb27", size = 4600751, upload-time = "2026-11-29T22:11:11.783Z" },
 ]
 
 [[package]]
@@ -423,6 +423,7 @@ dependencies = [
     { name = "psycopg2-binary" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "pygments" },
     { name = "pyjwt" },
     { name = "pypdf" },
     { name = "python-docx" },
@@ -460,7 +461,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.4" },
     { name = "aiohttp", marker = "extra == 'channels'", specifier = ">=3.9.0" },
     { name = "alembic", specifier = ">=1.17.0" },
-    { name = "anton-agent", specifier = ">=2.26.11.23.1,<3" },
+    { name = "anton-agent", specifier = ">=2.26.11.29.1,<3" },
     { name = "anyio", specifier = ">=4.14.2" },
     { name = "beautifulsoup4", specifier = "==4.15.0" },
     { name = "cryptography", specifier = ">=48.0.0,<51" },
@@ -480,6 +481,7 @@ requires-dist = [
     { name = "psycopg2-binary", specifier = ">=2.9" },
     { name = "pydantic", specifier = ">=2.12.5" },
     { name = "pydantic-settings", specifier = ">=2.14.2" },
+    { name = "pygments", specifier = "==2.20.0" },
     { name = "pyjwt", specifier = ">=2.15.0" },
     { name = "pypdf", specifier = "==6.21.4" },
     { name = "python-docx", specifier = "==1.2.0" },

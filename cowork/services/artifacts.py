@@ -680,21 +680,18 @@ def published_access_view(
 ) -> ArtifactAccessView:
     """Owner-side access state for the primary file, from `.published.json`.
 
-    The mode (public|password|restricted) plus the mode-specific state needed
-    to pre-fill the publish dialog on re-publish: the password (password) and
-    who a restricted artifact is shared with. The plaintext password and the
-    email list are owner-only (`.published.json` never enters the published
-    bundle), so callers must only return this to the artifact's owner (the
+    The mode (public|password|restricted|website) plus the mode-specific state needed to pre-fill
+    the publish dialog on re-publish: the password (password) and who a restricted artifact is
+    shared with. The plaintext password and the email list are owner-only (`.published.json` never
+    enters the published bundle), so callers must only return this to the artifact's owner (the
     local/authenticated session).
 
-    In MindsHub mode the entry doesn't say who a restricted artifact is
-    shared with: MindsHub's rule is the one record of it, which GET /access
-    reads (cowork.services.publish.stored_artifact_rule). So the audience
-    reads as unknown here (ArtifactAccessView.audience_unknown), even for an
-    entry written before that: a card never shows a copy that could have
-    gone stale or been planted, nor an empty audience it doesn't know. An
-    entry whose mode is none of the three reads as public, the mode anton's
-    publisher republishes it in.
+    In MindsHub mode the entry doesn't say who a restricted artifact is shared with: MindsHub's rule
+    is the one record of it, which GET /access reads (cowork.services.publish.stored_artifact_rule).
+    So the audience reads as unknown here (ArtifactAccessView.audience_unknown), even for an entry
+    written before that: a card never shows a copy that could have gone stale or been planted, nor
+    an empty audience it doesn't know. An entry whose mode is none of the four reads as public, the
+    mode anton's publisher republishes it in.
     """
     if primary is None:
         return ArtifactAccessView()
@@ -2696,17 +2693,24 @@ async def _launch_backend_locked(
     # backend sees only what it declared. Absent on an older anton pin.
     import inspect
 
-    if "ds_env" in inspect.signature(launch_artifact_backend).parameters:
-        env_kwargs = {"ds_env": extra_env}
-    else:
-        env_kwargs = {"extra_env": extra_env}
+    launcher_params = inspect.signature(launch_artifact_backend).parameters
+    launch_kwargs: dict = {"ds_env": extra_env} if "ds_env" in launcher_params else {"extra_env": extra_env}
+    # The preview only needs the backend up. Without reuse, a preview that
+    # waited on anton's folder lock behind the agent's launch would stop the
+    # backend the agent has just started and returned. Where projects are
+    # partitioned the proxy trusts only backends this server launched, so
+    # those keep starting their own. Absent on an older anton pin.
+    if "reuse_running" in launcher_params and (
+        scope is None or not scope.partitioned_for(PersonalResource.PROJECTS)
+    ):
+        launch_kwargs["reuse_running"] = True
 
     result = await launch_artifact_backend(
         slug=slug,
         artifact_folder=artifact_dir,
         scratchpad_pool=pool,
         tracked_backends=_LAUNCHED_BACKENDS.setdefault(str(project_root), {}),
-        **env_kwargs,
+        **launch_kwargs,
         health_timeout=45.0,
     )
     if isinstance(result, str):
@@ -2729,6 +2733,8 @@ async def _launch_backend_locked(
         # successful write.
         logger.warning("Could not persist backend port to metadata: %s", exc)
 
+    if result.get("reused"):
+        return BackendStatus(running=True, detail="already_running", port=new_port)
     logger.info(
         "Auto-launched artifact backend via anton helper: slug=%s port=%d pid=%s",
         slug, new_port, result.get("pid"),
