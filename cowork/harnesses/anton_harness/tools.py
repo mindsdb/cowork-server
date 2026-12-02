@@ -1412,7 +1412,10 @@ async def _cowork_connect_datasource(session: Any, tc_input: dict) -> str:
     On the desktop, an engine anton doesn't know is refused first while
     ~/.anton/datasources.md is a file that isn't the user's own
     (refuse_rewriting_another_accounts_datasources): anton would read that
-    file and write it back as the user's.
+    file and write it back as the user's. That check reads ~/.anton, and the
+    process's first check that needs the account directory reads it too,
+    which on macOS runs dscl, so it runs in a worker thread, off the event
+    loop.
     """
     from anton.tools import handle_connect_datasource
 
@@ -1421,7 +1424,7 @@ async def _cowork_connect_datasource(session: Any, tc_input: dict) -> str:
     from cowork.services.connectors.layered_vault import FilteredDataVault, LayeredDataVault
     from cowork.services.connectors.sealed_vault import SEALED_FIELD, RecordTooLargeError, ReservedFieldError
 
-    refused = refuse_rewriting_another_accounts_datasources(str(tc_input.get("engine", "")))
+    refused = await asyncio.to_thread(refuse_rewriting_another_accounts_datasources, str(tc_input.get("engine", "")))
     if refused is not None:
         return refused
 

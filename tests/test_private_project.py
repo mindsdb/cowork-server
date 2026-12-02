@@ -5596,6 +5596,29 @@ async def test_a_desktop_connect_of_an_engine_anton_doesnt_know_leaves_a_planted
     assert (known, handled) == ("connected", ["postgres"])
 
 
+async def test_a_connect_checks_the_datasources_file_off_the_event_loop(monkeypatch):
+    # The check reads ~/.anton, and the process's first check that needs the
+    # account directory runs dscl on macOS, for up to a minute if
+    # opendirectoryd hangs: neither may stop every other request.
+    from cowork.harnesses.anton_harness import settings as harness_settings
+    from cowork.harnesses.anton_harness import tools as harness_tools
+
+    checked_on: list[threading.Thread] = []
+
+    def check(engine: str) -> str:
+        checked_on.append(threading.current_thread())
+        return f"refused {engine}"
+
+    monkeypatch.setattr(harness_settings, "refuse_rewriting_another_accounts_datasources", check)
+
+    answer = await harness_tools._cowork_connect_datasource(
+        SimpleNamespace(_data_vault=None), {"engine": "acme-warehouse"}
+    )
+
+    assert answer == "refused acme-warehouse"
+    assert len(checked_on) == 1 and checked_on[0] is not threading.current_thread()
+
+
 @posix_only
 @pytest.mark.usefixtures("desktop")
 def test_a_desktop_skill_folder_that_holds_another_accounts_entry_is_left_out_and_unlinked(monkeypatch):
