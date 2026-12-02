@@ -1,8 +1,8 @@
 """The per-launch secrets the desktop app hands the server it starts.
 
 The app sets ``COWORK_APP_SECRET_STDIN`` in the spawn environment and writes
-one JSON line to the server's stdin, then closes it. The flag's value names
-what the line carries:
+one JSON line to the server's stdin. The flag's value names what the line
+carries:
 
 - ``1`` (``SECRET_PROTOCOL``): ``{"app_secret": "<hex>"}``. A line that is
   missing, late or malformed leaves the server in legacy mode, where nothing
@@ -16,7 +16,28 @@ what the line carries:
   app's own window sends as ``X-Cowork-Window-Proof``
   (``window_proof_matches``).
 
-No value, as in a server started from a terminal, reads nothing.
+  The read moves the pipe off descriptor 0 first (``_take_stdin``): the
+  server keeps it on a descriptor no child process inherits, and points
+  descriptor 0 at the null device, so git, terminals, the Codex app-server
+  and anton's cells never read from the app's pipe. Every later read of the
+  pipe goes through the one reader the hand-off was read with.
+
+  A hand-off that carries ``"stdin_held_open": true`` says the app keeps the
+  pipe open until it stops the server. The server then watches the pipe
+  (``watch_pipe``) and shuts down when it reaches its end, as when the app
+  quits or crashes without stopping it. Without the key, as from an app that
+  closes stdin after the line, nothing watches the pipe. /health lists
+  ``STDIN_WATCH_CAPABILITY`` in ``capabilities``, so an app can tell a
+  server that does this from an older one, whose children would inherit the
+  open pipe.
+
+With a held secret, /health answers a well-formed ``X-Cowork-App-Challenge``
+header with ``app_secret_proof`` (``proof``), and with ``server_pid`` and
+``app_secret_pid_proof`` (``pid_proof``), which bind the proof to the
+process that answered.
+
+No value, as in a server started from a terminal, reads nothing and leaves
+stdin alone.
 
 These secrets live only in this module: never in ``os.environ`` (the local
 Scratchpad inherits the server's environment), never on disk, never in a
@@ -26,21 +47,27 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import logging
+import os
 import re
 import sys
 import threading
+from collections.abc import Callable
 from typing import Annotated, TextIO
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
+
+from cowork.common.paths import open_fd
 
 # The desktop app (cowork repository) mirrors the names and numbers below,
 # under the same names: STDIN_FLAG, HANDOFF_PROTOCOL, WINDOW_PROOF_HEADER and
 # SERVER_REFUSAL_PREFIX in src/shared/server-launch.ts, and HEADER and
 # CHALLENGE_HEADER in src/main/app-secret.ts. It also builds the hand-off line
-# with LaunchHandoff's three keys (app_secret, auth_token and window_proof), in
-# launchStdinLine (src/shared/server-launch.ts) and in scripts/start-server.mjs.
+# with LaunchHandoff's keys (app_secret, auth_token, window_proof and
+# stdin_held_open), in launchStdinLine (src/shared/server-launch.ts) and in
+# scripts/start-server.mjs.
 # Its installer builds (.github/workflows/build-macos-pkg.yml,
 # build-linux-deb.yml and build-windows-installer.yml) read the
 # HANDOFF_PROTOCOL line below from the server wheel they bake as the install
@@ -55,6 +82,10 @@ WINDOW_PROOF_HEADER = "X-Cowork-Window-Proof"
 SECRET_PROTOCOL = 1
 #: STDIN_FLAG's value, and /health's app_secret_protocol, for the launch hand-off.
 HANDOFF_PROTOCOL = 2
+#: Listed in /health's capabilities by a server that moves the hand-off's
+#: pipe off descriptor 0 and watches it when the hand-off carries
+#: ``"stdin_held_open": true`` (``_take_stdin``, ``watch_pipe``).
+STDIN_WATCH_CAPABILITY = "stdin-watch"
 #: What starts the one line the server prints when it refuses to start
 #: (cowork.cli.main, and cowork.db.migration_backup.back_up_before_migrating
 #: when the copy a migration takes first fails). The desktop finds that line
@@ -71,6 +102,9 @@ _NOT_UTF8 = "the launch hand-off on stdin is not valid UTF-8"
 
 _log = logging.getLogger(__name__)
 _secret: str | None = None
+#: The one reader the launch hand-off was read through, held beside it so
+#: that later reads of the app's pipe lose nothing to its read-ahead.
+_pipe: TextIO | None = None
 
 
 def _secret_shape(value: str) -> str:
@@ -91,6 +125,10 @@ class LaunchHandoff(BaseModel):
     app_secret: _HandoffSecret
     auth_token: _HandoffSecret
     window_proof: _HandoffSecret
+    #: The app keeps stdin open until it stops this server, so the pipe's end
+    #: means the app stopped this server, quit or crashed (watch_pipe).
+    #: Opt-in: an app that writes the line and then closes stdin leaves it out.
+    stdin_held_open: bool = False
 
 
 class LaunchHandoffError(Exception):
@@ -139,9 +177,23 @@ def proof(challenge: str | None) -> str | None:
     """HMAC-SHA256 of the app's ``challenge`` keyed by the held secret, in
     lowercase hex: lets the app tell the server it handed the secret to from
     a stand-in on its port. None without a secret or a well-formed challenge."""
+    return _signed(challenge=challenge, pid=None)
+
+
+def pid_proof(challenge: str | None) -> str | None:
+    """HMAC-SHA256, keyed by the held secret, of ``<challenge>:<pid>`` with
+    this process's id, in lowercase hex. /health returns it beside that id as
+    ``server_pid``, so the app can require that the only listener on its port
+    is the process that proved the secret, without looking up the process
+    tree it spawned. None in the cases ``proof`` returns None."""
+    return _signed(challenge=challenge, pid=os.getpid())
+
+
+def _signed(*, challenge: str | None, pid: int | None) -> str | None:
     if _secret is None or challenge is None or not _CHALLENGE_SHAPE.fullmatch(challenge):
         return None
-    return hmac.new(_secret.encode(), challenge.encode(), hashlib.sha256).hexdigest()
+    message = challenge if pid is None else f"{challenge}:{pid}"
+    return hmac.new(_secret.encode(), message.encode(), hashlib.sha256).hexdigest()
 
 
 def _read_line(*, stream: TextIO | None, timeout: float) -> str | None:
@@ -208,11 +260,17 @@ def read_handoff_from_stdin(
     """Read the app's ``HANDOFF_PROTOCOL`` line from ``stream`` (stdin by
     default) and hold the hand-off it carries, its app secret included.
 
+    Without ``stream`` the read first moves the pipe off descriptor 0
+    (``_take_stdin``). The reader it reads through is held for later reads of
+    the pipe (``watch_pipe``).
+
     Raises LaunchHandoffError, and holds nothing, when the line is missing,
     late, malformed or incomplete: the caller stops the start, and nothing
     falls back to a token from ``.env``.
     """
-    global _secret, _handoff
+    global _secret, _handoff, _pipe
+    if stream is None:
+        stream = _take_stdin()
     line = _read_line(stream=stream, timeout=timeout)
     if line is None:
         raise LaunchHandoffError(f"no launch hand-off arrived on stdin within {timeout:g} s")
@@ -227,7 +285,99 @@ def read_handoff_from_stdin(
         raise LaunchHandoffError(_describe(error=error)) from None
     _handoff = handoff
     _secret = handoff.app_secret
+    _pipe = stream
     return handoff
+
+
+def _take_stdin() -> TextIO:
+    """Move the app's pipe off descriptor 0 and return the one reader this
+    module reads it through.
+
+    Every process the server starts later (git, terminals, the Codex
+    app-server, anton's cells, any ``subprocess`` call that leaves ``stdin``
+    unset) inherits descriptor 0. ``os.dup`` copies the pipe to a descriptor
+    no child inherits (PEP 446: close-on-exec on POSIX, a handle that is not
+    inheritable on Windows), and descriptor 0 then points at the null device,
+    so a child reads an empty stdin and never the app's pipe.
+
+    Raises LaunchHandoffError when there is no stdin, as when the parent
+    started this process with fd 0 closed, or when the move fails.
+    """
+    if sys.stdin is None:
+        raise LaunchHandoffError(_NO_STDIN)
+    try:
+        private = os.dup(0)
+    except OSError:
+        raise LaunchHandoffError(_NO_STDIN) from None
+    try:
+        null = open_fd(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(null, 0)
+        finally:
+            os.close(null)
+        if sys.platform == "win32":
+            _point_std_input_at_fd_0()
+    except OSError:
+        os.close(private)
+        raise LaunchHandoffError("the server could not move the launch hand-off's pipe off stdin") from None
+    # Strict UTF-8 whatever the locale, so bytes that are not UTF-8 raise
+    # UnicodeDecodeError, which _read_line names.
+    return io.TextIOWrapper(io.open(private, "rb"), encoding="utf-8", errors="strict")
+
+
+def _point_std_input_at_fd_0() -> None:
+    """Make the process's standard input handle the one descriptor 0 holds.
+
+    ``subprocess`` on Windows hands a child ``GetStdHandle(STD_INPUT_HANDLE)``
+    when its ``stdin`` is unset and another stream is redirected. The C
+    runtime's ``_dup2`` updates that handle only in a console program, so a
+    server run by ``pythonw.exe`` would still hand children the app's pipe.
+    """
+    import _winapi
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.SetStdHandle.argtypes = (wintypes.DWORD, wintypes.HANDLE)
+    kernel32.SetStdHandle.restype = wintypes.BOOL
+    if not kernel32.SetStdHandle(_winapi.STD_INPUT_HANDLE, msvcrt.get_osfhandle(0)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def watch_pipe(*, on_closed: Callable[[], None]) -> threading.Thread | None:
+    """Call ``on_closed`` once the app's pipe reaches its end, when the held
+    hand-off says the app keeps it open (``stdin_held_open``).
+
+    A daemon thread reads the pipe through the reader the hand-off was read
+    with, and ignores any line it carries: none is defined yet. The end of
+    the pipe, or a failed read, means the app stopped this server, quit or
+    crashed. ``on_closed`` runs on that thread. Returns the thread, or None
+    when nothing is watched: no hand-off, or one without the key.
+    """
+    if _handoff is None or not _handoff.stdin_held_open:
+        return None
+    if _pipe is None:
+        raise RuntimeError("a launch hand-off is held without the pipe it was read from")
+    watcher = threading.Thread(
+        target=_read_to_end, kwargs={"pipe": _pipe, "on_closed": on_closed}, name="app-stdin-watch", daemon=True
+    )
+    watcher.start()
+    return watcher
+
+
+def _read_to_end(*, pipe: TextIO, on_closed: Callable[[], None]) -> None:
+    reason = "eof"
+    try:
+        while pipe.readline(_MAX_LINE):
+            pass
+    except (OSError, ValueError):
+        reason = "read_error"
+    _log.warning(
+        "The desktop app closed the server's stdin; shutting down",
+        extra={"event": "desktop_stdin_closed", "reason": reason},
+    )
+    on_closed()
 
 
 def _describe(*, error: ValidationError) -> str:

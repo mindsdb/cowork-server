@@ -462,7 +462,10 @@ async def test_the_server_keeps_answering_while_a_hostile_markdown_page_publishe
     assert answered.status_code == 413, answered.text
     assert answered.json()["detail"]["code"] == "markdown_not_publishable"
     assert len(latencies) > 10
-    assert max(latencies) < 0.5, f"liveness took {max(latencies):.3f}s"
+    # A render on the loop would hold every request for the whole 3 s wall
+    # set above. Half of it still catches that, and leaves room for a CI
+    # runner whose other workers start real server processes meanwhile.
+    assert max(latencies) < 1.5, f"liveness took {max(latencies):.3f}s"
 
 
 # ─── publish_artifact() flow ─────────────────────────────────────────────

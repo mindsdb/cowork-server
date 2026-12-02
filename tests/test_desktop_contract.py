@@ -78,17 +78,21 @@ def _security_switches(port: int) -> dict[str, str]:
 
 def _spawn_like_desktop(
     tmp_path, port: int, owner: str | None, port_var: str, proof_key: str | None = None,
-    handoff_line: str | None = None, security_switches: bool = True,
+    handoff_line: str | None = None, hold_stdin: bool = False, settings: dict[str, str] | None = None,
+    security_switches: bool = True,
 ) -> tuple[subprocess.Popen, "os.PathLike[str]"]:
     # Mirror the env block the desktop app builds before spawning the
     # sidecar. DATABASE_URI is pinned to a fresh SQLite file so the spawned
-    # process cannot touch the shared test DB conftest.py points at.
+    # process cannot touch the shared test DB conftest.py points at, and HOME
+    # to a fresh folder, so nothing the server or anton reads or writes under
+    # the home folder is the developer's own.
     env = {k: os.environ[k] for k in _PASSTHROUGH_ENV if k in os.environ}
     env.update(
         {
             port_var: str(port),
             "COWORK_SERVER_HOST": "127.0.0.1",
             "COWORK_HOME": str(tmp_path / "home"),
+            "HOME": str(tmp_path / "user-home"),
             "DATABASE_URI": f"sqlite:///{tmp_path / 'contract.db'}",
             "PYTHONUNBUFFERED": "1",
         }
@@ -99,6 +103,9 @@ def _spawn_like_desktop(
         env["COWORK_SERVER_OWNER"] = owner
     if security_switches:
         env.update(_security_switches(port))
+    # A test's own settings come last, so a mode it names wins over the switches.
+    if settings:
+        env.update(settings)
     if proof_key is not None:
         env["COWORK_SERVER_HEALTH_PROOF_KEY"] = proof_key
     if handoff_line is not None:
@@ -111,14 +118,21 @@ def _spawn_like_desktop(
         proc = subprocess.Popen(
             [sys.executable, "-c", "from cowork.cli import main; main()"],
             env=env,
-            stdin=subprocess.PIPE if handoff_line is not None else None,
+            # Without a hand-off, stdin is the null device, as for a server
+            # started by a supervisor.
+            stdin=subprocess.PIPE if handoff_line is not None else subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
         )
     if handoff_line is not None:
-        # One line, then EOF, as the desktop app writes it.
         proc.stdin.write(handoff_line.encode())
-        proc.stdin.close()
+        if hold_stdin:
+            # The line, then stdin stays open until the caller closes it, as
+            # a desktop that sends "stdin_held_open": true does.
+            proc.stdin.flush()
+        else:
+            # One line, then EOF, as a desktop without that key writes it.
+            proc.stdin.close()
     return proc, log_path
 
 
@@ -138,6 +152,32 @@ def _read_log(log_path) -> str:
         return log_path.read_text(errors="replace")[-4000:]
     except OSError:
         return "<no server output captured>"
+
+
+def _keeps_answering(proc: subprocess.Popen, port: int, log_path, *, seconds: float) -> None:
+    """The server stays up and answers /health for ``seconds``."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        assert proc.poll() is None, f"server exited (code {proc.returncode}):\n{_read_log(log_path)}"
+        assert httpx.get(f"http://127.0.0.1:{port}/api/v1/health/", timeout=2.0).status_code == 200
+        time.sleep(0.5)
+
+
+def _signed(secret: str, message: str) -> str:
+    """What the desktop expects for ``message`` from the server it handed ``secret``."""
+    return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+
+
+def _logged_events(log_path) -> list[str]:
+    events = []
+    for line in log_path.read_text(errors="replace").splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and "event" in record:
+            events.append(record["event"])
+    return events
 
 
 def _wait_for_health(proc: subprocess.Popen, port: int, log_path, deadline_s: float = 90.0) -> dict:
@@ -232,11 +272,23 @@ def test_desktop_spawn_with_the_launch_hand_off(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     (home / ".env").write_text(f"COWORK_AUTH_TOKEN={earlier}\n", encoding="utf-8")
-    line = json.dumps({"app_secret": "ab" * 32, "auth_token": token, "window_proof": "ef" * 32}) + "\n"
+    secret = "ab" * 32
+    line = json.dumps({"app_secret": secret, "auth_token": token, "window_proof": "ef" * 32}) + "\n"
     proc, log_path = _spawn_like_desktop(tmp_path, port, "owner-token", "COWORK_SERVER_PORT", handoff_line=line)
     try:
         payload = _wait_for_health(proc, port, log_path)
         assert payload["app_secret_protocol"] == 2
+        assert "stdin-watch" in payload["capabilities"]
+
+        # The proof names the process that answered, which is the one the
+        # desktop spawned, so the desktop can require that it alone listens.
+        challenge = secrets.token_hex(32)
+        proved = httpx.get(
+            f"http://127.0.0.1:{port}/api/v1/health/", headers={"X-Cowork-App-Challenge": challenge}, timeout=5.0
+        ).json()
+        assert proved["app_secret_proof"] == _signed(secret, challenge)
+        assert proved["server_pid"] == proc.pid
+        assert proved["app_secret_pid_proof"] == _signed(secret, f"{challenge}:{proc.pid}")
 
         url = f"http://127.0.0.1:{port}/api/v1/settings/"
         assert httpx.get(url, timeout=5.0).status_code == 401
@@ -245,6 +297,100 @@ def test_desktop_spawn_with_the_launch_hand_off(tmp_path):
         text = (home / ".env").read_text(encoding="utf-8")
         assert "COWORK_AUTH_TOKEN" not in text
         assert token not in text
+        # This desktop closed stdin after the line and sent no
+        # "stdin_held_open", so nothing reads the closed pipe as its exit.
+        _keeps_answering(proc, port, log_path, seconds=2)
+    finally:
+        _stop(proc)
+
+
+def test_the_server_exits_within_5_s_of_the_desktop_closing_stdin(tmp_path):
+    """With "stdin_held_open": true the desktop holds stdin open for the
+    server's life, so its end means the desktop quit or crashed without
+    stopping the server. The server then stops within 5 s, even while an
+    event stream is open."""
+    port = _free_port()
+    token = "cd" * 32
+    line = json.dumps(
+        {"app_secret": "ab" * 32, "auth_token": token, "window_proof": "ef" * 32, "stdin_held_open": True}
+    ) + "\n"
+    # No owner, as the desktop that holds stdin open stamps none.
+    proc, log_path = _spawn_like_desktop(
+        tmp_path, port, None, "COWORK_SERVER_PORT", handoff_line=line, hold_stdin=True,
+    )
+    try:
+        _wait_for_health(proc, port, log_path)
+        # Held open while the pipe closes, as the window's event streams are.
+        with httpx.stream(
+            "GET",
+            f"http://127.0.0.1:{port}/api/v1/docs/events",
+            params={"conversation_id": str(uuid.uuid4())},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=httpx.Timeout(5.0, read=None),
+        ) as stream:
+            assert stream.status_code == 200
+            proc.stdin.close()
+            closed_at = time.monotonic()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pytest.fail(f"server still running 15 s after stdin closed:\n{_read_log(log_path)}")
+            took = time.monotonic() - closed_at
+        assert took < 5, f"server took {took:.1f} s to exit after stdin closed:\n{_read_log(log_path)}"
+        # Its own shutdown finished before the forced exit's deadline.
+        assert proc.returncode == 0, _read_log(log_path)
+        assert "desktop_stdin_closed" in _logged_events(log_path)
+        assert "desktop_stdin_closed_forced_exit" not in _logged_events(log_path)
+    finally:
+        _stop(proc)
+
+
+def _single_tenant_settings() -> dict[str, str]:
+    """Single-tenant mode, as the self-hosted VM runs it. The server refuses
+    that mode without Landlock (cowork.code_sandbox.check_startup), so the
+    case runs only on a kernel that has it, and fails rather than skips on a
+    Linux CI runner (_landlock_required)."""
+    from anton.core.backends.sandbox import MIN_LANDLOCK_ABI
+
+    from cowork import code_sandbox
+    from tests.test_code_sandbox import _landlock_required
+
+    abi = code_sandbox._probe_abi()
+    if abi < MIN_LANDLOCK_ABI:
+        if _landlock_required():
+            pytest.fail(f"this runner must have Landlock ABI {MIN_LANDLOCK_ABI} or later, and it reports ABI {abi}")
+        pytest.skip("single-tenant mode needs Landlock, and this kernel has none")
+    return {
+        "COWORK_TRUST_IDENTITY_HEADERS": "true",
+        "COWORK_REQUIRE_AUTH": "true",
+        "COWORK_AUTH_TOKEN": secrets.token_hex(32),
+        "COWORK_CODE_SANDBOX": "landlock",
+    }
+
+
+@pytest.mark.parametrize("mode", ["local", "single-tenant", "org"])
+def test_a_server_started_without_the_flag_ignores_stdin(tmp_path, mode):
+    """No COWORK_APP_SECRET_STDIN, as from a terminal or a supervisor, and
+    stdin at the null device: its immediate end stops nothing, in every
+    tenancy the server runs in."""
+    if mode == "single-tenant":
+        settings = _single_tenant_settings()
+    elif mode == "org":
+        # Org mode keeps its pod-local state in the system temp folder unless told otherwise.
+        settings = {"COWORK_TENANCY_MODE": "org", "COWORK_POD_SCRATCH_DIR": str(tmp_path / "pod")}
+    else:
+        settings = {}
+    port = _free_port()
+    # Not a desktop launch, so without the desktop's security switches: org
+    # tenancy refuses the COWORK_REQUIRE_AUTH they set.
+    proc, log_path = _spawn_like_desktop(
+        tmp_path, port, None, "COWORK_SERVER_PORT", settings=settings, security_switches=False,
+    )
+    try:
+        payload = _wait_for_health(proc, port, log_path)
+        assert payload["org_mode"] is (mode == "org")
+        _keeps_answering(proc, port, log_path, seconds=3)
+        assert "desktop_stdin_closed" not in _logged_events(log_path)
     finally:
         _stop(proc)
 
