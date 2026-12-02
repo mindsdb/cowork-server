@@ -33,7 +33,7 @@ from cowork.api.v1.permissions import (
     require,
 )
 from cowork.common.paths import cowork_home
-from cowork.common.private_project import shown_from_home
+from cowork.common.private_project import PrivateFolderRefused, shown_from_home
 from cowork.db.scoped import ScopedSession, TenantScope, get_tenant_scope, unsafe_unscoped_session
 from cowork.db.session import get_session
 from cowork.db.units import run_db
@@ -1190,7 +1190,10 @@ def _merge_raw_settings(*, content: str, session: Session) -> None:
     so two saves never interleave their read and write. A value the database
     sync refuses (ValueError) answers 400 and leaves .env untouched; any
     other failure answers 500. A .env the server may not read or change
-    (settings_file_may_be_read) answers 409.
+    (settings_file_may_be_read) answers 409, and so does one whose folder
+    sits on a FUSE mount another account made, or one whose mount can't be
+    checked, which write_settings_file refuses with a message that says
+    which, after the database sync.
     """
     from cowork.migrations import sync_env_vars_to_db
 
@@ -1227,6 +1230,8 @@ def _merge_raw_settings(*, content: str, session: Session) -> None:
             write_settings_file(_ENV_PATH, text="\n".join(lines) + "\n")
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
+        except PrivateFolderRefused as e:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
         except Exception as e:
             raise HTTPException(status_code=500, detail="Settings could not be saved.") from e
 

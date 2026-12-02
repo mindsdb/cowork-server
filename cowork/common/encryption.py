@@ -18,7 +18,7 @@ from pathlib import Path
 from cryptography.fernet import Fernet, MultiFernet
 
 from cowork.common.launch_environment import launch_value
-from cowork.common.paths import O_NOFOLLOW, open_fd
+from cowork.common.paths import O_NOFOLLOW, dir_open, pinned_dir
 
 logger = logging.getLogger(__name__)
 
@@ -150,13 +150,21 @@ def _load_or_create_master_key() -> bytes:
     # On the desktop an exclusive 0600 create that follows no link, so a link
     # at the name, one to nothing included, never takes the new key
     # elsewhere, even one put there after _refuse_a_key_that_isnt_the_users.
-    try:
-        fd = open_fd(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        # Another start made the key first: use that one.
-        return key_path.read_bytes().strip()
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(key)
+    # It is made in the folder held open, and on Linux never in one on a
+    # FUSE mount another account made, or whose mount can't be checked
+    # (refuse_writing_on_others_fuse): that account's program would get the
+    # key, whatever it answers for the name.
+    from cowork.common.private_project import refuse_writing_on_others_fuse
+
+    with pinned_dir(key_path.parent) as folder:
+        refuse_writing_on_others_fuse(folder, path=key_path)
+        try:
+            fd = dir_open(folder, key_path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            # Another start made the key first: use that one.
+            return key_path.read_bytes().strip()
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(key)
     return key
 
 

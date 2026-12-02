@@ -32,8 +32,8 @@ from pydantic_settings import (
 from pydantic_settings.sources.utils import parse_env_vars
 
 from cowork.common.launch_environment import captured_environment, launch_value
-from cowork.common.paths import atomic_write_file, cowork_home, open_fd
-from cowork.common.private_project import env_file_may_be_read, read_settings_file
+from cowork.common.paths import cowork_home, dir_atomic_write, open_fd, pinned_dir
+from cowork.common.private_project import env_file_may_be_read, read_settings_file, refuse_writing_on_others_fuse
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
@@ -494,15 +494,24 @@ def write_settings_file(path: Path, *, text: str) -> None:
     """Write ``text`` as the settings file at ``path``, such as ``<COWORK_HOME>/.env``, a 0600 file.
 
     On the desktop (_launcher_keeps_folders_private) a new 0600 file under a
-    unique name is renamed over the name (atomic_write_file), so a link or a
-    second name another account planted there is replaced, never written
-    through. A managed server keeps its operator's file as it was: it is
-    written in place, through a link at the name, and set to 0600, as before.
-    So a file an operator mounts at the name, which a rename can't replace,
-    or links there from elsewhere, keeps working.
+    unique name is renamed over the name in the folder held open
+    (dir_atomic_write), so a link or a second name another account planted
+    there is replaced, never written through. On Linux the write first finds
+    that folder's own mount, by the kernel's mount ID, and raises
+    PrivateFolderRefused, writing nothing, when it is a FUSE mount another
+    account made or can't be checked (refuse_writing_on_others_fuse). That
+    account's program could answer that no file is at the name, so the
+    settings check finds nothing to refuse, and the auth token and provider
+    keys this file holds would go to that program. A managed server keeps
+    its operator's file as it was: it is written in place, through a link at
+    the name, and set to 0600, as before. So a file an operator mounts at
+    the name, which a rename can't replace, or links there from elsewhere,
+    keeps working.
     """
     if _launcher_keeps_folders_private():
-        atomic_write_file(path, content=text.encode("utf-8"))
+        with pinned_dir(path.parent) as folder:
+            refuse_writing_on_others_fuse(folder, path=path)
+            dir_atomic_write(folder, path.name, content=text.encode("utf-8"))
         return
     fd = open_fd(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:

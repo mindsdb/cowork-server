@@ -1559,6 +1559,49 @@ def _on_others_fuse(path: Path, devices: frozenset[int]) -> bool:
         raise
 
 
+#: Why a desktop writer won't write a file in a folder whose own mount
+#: refuse_writing_on_others_fuse found, naming the file as ``shown``.
+_NOT_WRITTEN_ON_OTHERS_FUSE = {
+    UsersFile.OTHERS_FUSE: (
+        "Cowork won't write {shown}: the folder that holds it sits on a filesystem another account mounted, whose "
+        "program gets whatever Cowork writes there. Ask an administrator to unmount it, and restart Cowork."
+    ),
+    UsersFile.MOUNT_UNCHECKED: (
+        "Cowork won't write {shown}: it couldn't check whether the folder that holds it sits on a filesystem "
+        "another account mounted. Restart Cowork to try again."
+    ),
+}
+
+
+def refuse_writing_on_others_fuse(folder: PinnedDir, *, path: Path) -> None:
+    """Raise PrivateFolderRefused when the open ``folder``, where a desktop writer is about to write the file ``path``, sits on a FUSE mount another account made, or when its mount can't be checked.
+
+    For a writer of a secret on the desktop: the Cowork home's ``.env``,
+    which holds the auth token and provider keys (write_settings_file), a
+    new master key, the OAuth state file and the database's folder. A
+    file written there would go to that account's program, which gets the
+    bytes whatever owner and mode it reports, and which can answer that no
+    file is at the name, so no check of the file's name holds. So the
+    folder's own mount decides: the one the folder's descriptor is on,
+    found by its mount ID in a mount table read after the open
+    (_opened_files_mount), both of which the kernel gives. A write through
+    the same descriptor lands on that mount, even when another mount is
+    made on the folder's path after the open. ``reason`` is ``others_fuse``
+    for another account's FUSE mount, and ``mount_unchecked`` when the
+    table can't be read or doesn't list the folder's mount, such as one
+    detached while it is open: the writer writes nothing then either. On
+    Linux only: off Linux, on Windows (no descriptor) and where there is no
+    /proc, it reads nothing and passes, as the checked reads do.
+    """
+    if folder.fd is None:
+        return
+    found = _opened_files_mount(folder.fd)
+    if found is not None:
+        raise PrivateFolderRefused(
+            _NOT_WRITTEN_ON_OTHERS_FUSE[found].format(shown=shown_from_home(path)), reason=found.value
+        )
+
+
 def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
     """How the server takes the file at ``path``, which isn't the user's own, when root may have made it in ``~/.anton``.
 

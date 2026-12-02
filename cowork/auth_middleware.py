@@ -36,7 +36,13 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
-from cowork.common.settings.app_settings import read_settings_text, settings_file_may_be_read, write_settings_file
+from cowork.common.private_project import PrivateFolderRefused, shown_from_home
+from cowork.common.settings.app_settings import (
+    get_app_settings,
+    read_settings_text,
+    settings_file_may_be_read,
+    write_settings_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +140,11 @@ def remove_auth_token(env_path: Path) -> bool:
     one another account planted in the desktop's Cowork home while an older
     build left it open, is left as it is, unread, with the settings chain's
     warning. Rewriting it would make it the user's own file, which the chain
-    would then read from the next start on.
+    would then read from the next start on. On the desktop the kept lines
+    are written as every desktop write of the file is (write_settings_file):
+    a new 0600 file renamed over the name, and none in a folder on a FUSE
+    mount another account made, or one whose mount can't be checked, where
+    the file is left as it is, with a warning (_warn_settings_not_written).
     """
     existing = read_settings_text(env_path)
     if existing is None:
@@ -142,6 +152,14 @@ def remove_auth_token(env_path: Path) -> bool:
     kept = _TOKEN_LINE_RE.sub("", existing)
     if kept == existing:
         return False
+    if get_app_settings().protect_desktop_project_dirs:
+        try:
+            write_settings_file(env_path, text=kept)
+        except PrivateFolderRefused as refused:
+            _warn_settings_not_written(env_path, refused)
+            return False
+        logger.info("auth: removed COWORK_AUTH_TOKEN from %s", env_path)
+        return True
     mode = stat.S_IMODE(env_path.stat().st_mode)
     handle = tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", dir=env_path.parent, prefix=".env-", delete=False
@@ -195,7 +213,11 @@ def _write_token(env_path: Path, token: str) -> bool:
 
     A file the server may not read or change (settings_file_may_be_read) is
     left as it is, with the settings chain's warning, and the token isn't
-    written: another account could read it there.
+    written: another account could read it there. Nor is it written in a
+    folder on a FUSE mount another account made, or one whose mount can't
+    be checked, whatever that account's program answers for the file
+    (write_settings_file): the file is left as it is, with a warning
+    (_warn_settings_not_written).
     """
     if not settings_file_may_be_read(env_path):
         return False
@@ -213,5 +235,19 @@ def _write_token(env_path: Path, token: str) -> bool:
     # link or a second name at .env is replaced, never written through; a
     # managed server's file is written in place, as before
     # (write_settings_file).
-    write_settings_file(env_path, text=new_text)
+    try:
+        write_settings_file(env_path, text=new_text)
+    except PrivateFolderRefused as refused:
+        _warn_settings_not_written(env_path, refused)
+        return False
     return True
+
+
+def _warn_settings_not_written(env_path: Path, refused: PrivateFolderRefused) -> None:
+    """Log that the desktop left the settings file at ``env_path`` unwritten, with why (write_settings_file)."""
+    logger.warning(
+        "auth: left %s unwritten: %s",
+        shown_from_home(env_path),
+        refused,
+        extra={"event": "settings_file_not_written", "reason": refused.reason},
+    )

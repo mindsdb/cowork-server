@@ -152,11 +152,23 @@ def keep_the_database_to_the_users_files(db_uri: str) -> None:
     hold changes the database lacks, on a disk that isn't connected. A
     database file another account owns, or a link to one, raises
     PrivateFolderRefused naming it. Ownership that can't be read stops
-    startup and keeps the file (check_sqlite_file). Elsewhere, where the
-    operator's files stay as they are (protect_desktop_project_dirs), and for
-    a database that isn't a SQLite file, it does nothing.
+    startup and keeps the file (check_sqlite_file). On Linux, a database
+    whose folder sits on a FUSE mount another account made, or one whose
+    mount can't be checked, raises PrivateFolderRefused before anything is
+    opened (refuse_writing_on_others_fuse): SQLite would write every row,
+    the sealed settings among them, to that account's program. Elsewhere,
+    where the operator's files stay as they are
+    (protect_desktop_project_dirs), and for a database that isn't a SQLite
+    file, it does nothing.
     """
-    from cowork.common.private_project import PrivateFolderRefused, SqliteFileCheck, check_sqlite_file, shown_from_home
+    from cowork.common.paths import pinned_dir
+    from cowork.common.private_project import (
+        PrivateFolderRefused,
+        SqliteFileCheck,
+        check_sqlite_file,
+        refuse_writing_on_others_fuse,
+        shown_from_home,
+    )
 
     if not get_app_settings().protect_desktop_project_dirs:
         return
@@ -167,6 +179,15 @@ def keep_the_database_to_the_users_files(db_uri: str) -> None:
         return
     if database is None:
         return
+    try:
+        with pinned_dir(database.parent) as folder:
+            refuse_writing_on_others_fuse(folder, path=database)
+    except PrivateFolderRefused:
+        raise
+    except OSError:
+        # No folder yet, or one Cowork can't open: check_sqlite_file says
+        # so, as it always has.
+        pass
     checked = check_sqlite_file(database)
     if checked is SqliteFileCheck.NOT_THE_USERS:
         raise PrivateFolderRefused(

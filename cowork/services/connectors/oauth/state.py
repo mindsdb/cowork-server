@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from cowork.common.paths import dir_atomic_write, pinned_dir
-from cowork.common.private_project import read_the_users_file
+from cowork.common.private_project import PrivateFolderRefused, read_the_users_file, refuse_writing_on_others_fuse
 from cowork.common.settings.app_settings import get_app_settings
 
 _log = logging.getLogger(__name__)
@@ -149,7 +149,8 @@ class OAuthStateStore:
     def _save(self, *, data: dict[str, Any]) -> None:
         # Outcomes older than _OUTCOME_TTL go with every save, so the ones
         # never polled don't pile up, and past _OUTCOMES_MAX the oldest go
-        # too. A failed save logs its errno and raises.
+        # too. A failed save logs its errno, or a refusal's reason, and
+        # raises.
         now = datetime.now(timezone.utc)
         outcomes = data.get("_outcomes")
         if outcomes:
@@ -167,10 +168,8 @@ class OAuthStateStore:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
                 self._path.write_text(text, encoding="utf-8")
         except OSError as exc:
-            _log.warning(
-                "Could not save the OAuth state file",
-                extra={"event": "oauth_state_save_failed", "reason": errno.errorcode.get(exc.errno, "unknown")},
-            )
+            reason = exc.reason if isinstance(exc, PrivateFolderRefused) else errno.errorcode.get(exc.errno, "unknown")
+            _log.warning("Could not save the OAuth state file", extra={"event": "oauth_state_save_failed", "reason": reason})
             raise
 
     def _save_private(self, *, content: bytes) -> None:
@@ -184,11 +183,15 @@ class OAuthStateStore:
         since it can be a home folder the user chose. On Windows, Python gives
         a folder made with 0o700 an owner-only access list that drops the
         entries the profile passes down, so there the folder takes the
-        default.
+        default. On Linux nothing is written in a folder on a FUSE mount
+        another account made, or one whose mount can't be checked, whose
+        program would get the client secret: that raises
+        PrivateFolderRefused (refuse_writing_on_others_fuse).
         """
         folder_mode = 0o777 if _IS_WINDOWS else 0o700
         self._path.parent.mkdir(mode=folder_mode, parents=True, exist_ok=True)
         with pinned_dir(self._path.parent) as folder:
+            refuse_writing_on_others_fuse(folder, path=self._path)
             dir_atomic_write(folder, self._path.name, content=content)
 
     def read_all(self) -> dict[str, Any]:
