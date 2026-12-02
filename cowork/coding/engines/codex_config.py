@@ -9,6 +9,7 @@ from typing import Any
 
 from cowork.coding.contracts import PermissionMode, TerminalShellPreference
 from cowork.coding.engines.base import EngineInputReference, EngineSessionConfig
+from cowork.coding.private_state import denied_paths, private_roots
 from cowork.coding.shells import resolve_shell, shell_environment
 from cowork.common.launch_environment import launch_value
 
@@ -41,7 +42,10 @@ class CodexLaunchConfig:
 
     approval_policy: str
     approvals_reviewer: str
-    sandbox_policy: dict[str, Any]
+    # None when a permissions profile in ``config_overrides`` carries the
+    # sandbox. Codex drops the profile for any thread or turn that names a
+    # sandbox policy of its own, so none may be sent with it.
+    sandbox_policy: dict[str, Any] | None
     config_overrides: tuple[str, ...]
     thread_params: dict[str, Any]
 
@@ -157,6 +161,63 @@ def sandbox_policy(
     }
 
 
+PERMISSIONS_PROFILE = "cowork"
+
+
+def uses_permissions_profile(permission_mode: PermissionMode, platform: str | None = None) -> bool:
+    """Whether the task's sandbox is a profile that keeps it out of Cowork's own state.
+
+    Codex's built-in sandbox policies read the whole disk and cannot except a
+    folder; a permissions profile can. Only the macOS sandbox is verified to
+    hold one: on Linux a denied path that does not exist becomes a stand-in
+    file, and Windows is untested.
+    """
+    return (platform or sys.platform) == "darwin" and permission_mode != PermissionMode.full_access
+
+
+def permissions_profile(
+    permission_mode: PermissionMode,
+    additional_dirs: tuple[str, ...] = (),
+    network_access: bool = False,
+    denied: tuple[Path, ...] = (),
+) -> list[str]:
+    """Config overrides for a profile with the built-in policy's reach, less ``denied``.
+
+    A more specific path wins, so a denied entry holds inside a writable
+    folder and a writable folder holds inside a denied one.
+    """
+    filesystem = {":root": "read"}
+    if permission_mode != PermissionMode.read_only:
+        filesystem.update({":workspace_roots": "write", ":slash_tmp": "write", ":tmpdir": "write"})
+        filesystem.update({path: "write" for path in additional_dirs})
+    filesystem.update({str(path): "none" for path in denied})
+    table = ",".join(f"{toml_string(path)}={toml_string(access)}" for path, access in filesystem.items())
+    return [
+        f"default_permissions={toml_string(PERMISSIONS_PROFILE)}",
+        f"permissions.{PERMISSIONS_PROFILE}.filesystem={{{table}}}",
+        f"permissions.{PERMISSIONS_PROFILE}.network={{enabled={'true' if network_access else 'false'}}}",
+    ]
+
+
+def readable_private_folders(config: EngineSessionConfig, workspace: Path) -> list[Path]:
+    """What a task reads inside Cowork's own folders.
+
+    Its workspaces and the checkouts they share Git objects with, its skills,
+    and Codex's shell snapshot, which every command sources. The snapshots
+    folder still holds other tasks' snapshots; narrowing it needs Codex to
+    say which file is this thread's.
+    """
+    folders = [workspace, *(Path(item) for item in config.additional_dirs)]
+    folders += [Path(item) for item in config.skill_roots or ()]
+    if config.cowork_root:
+        root = Path(config.cowork_root)
+        home = persistent_home(root)
+        folders += [root / "workspaces", root / "worktrees", root / "repositories", home / "shell_snapshots", home / "skills"]
+        # Sessions made before task-scoped skills read Code's shared skills.
+        folders.append(root.parent / "code-skills")
+    return folders
+
+
 def interactive_shell(
     preference: TerminalShellPreference | str = TerminalShellPreference.auto,
 ) -> list[str]:
@@ -253,7 +314,9 @@ REQUEST_MAX_RETRIES = 1
 STREAM_MAX_RETRIES = 2
 
 
-def prepare_launch(config: EngineSessionConfig, workspace: Path, endpoint: str) -> CodexLaunchConfig:
+def prepare_launch(
+    config: EngineSessionConfig, workspace: Path, endpoint: str, *, platform: str | None = None,
+) -> CodexLaunchConfig:
     """Translate Cowork runtime controls into one consistent Codex launch policy."""
     permission = PermissionMode.read_only if config.task_mode == "plan" else config.permission_mode
     resolved_approval = "never" if config.task_mode == "plan" else approval_policy(permission)
@@ -265,12 +328,17 @@ def prepare_launch(config: EngineSessionConfig, workspace: Path, endpoint: str) 
         permission = PermissionMode.read_only
         resolved_reviewer = "user"
     resolved_sandbox = sandbox_mode(permission)
-    resolved_policy = sandbox_policy(
+    resolved_policy: dict[str, Any] | None = sandbox_policy(
         permission,
         workspace,
         config.additional_dirs,
         config.network_access,
     )
+    profile: list[str] = []
+    if uses_permissions_profile(permission, platform):
+        denied = denied_paths(private_roots(), readable_private_folders(config, workspace))
+        profile = permissions_profile(permission, config.additional_dirs, config.network_access, tuple(denied))
+        resolved_policy = None
     overrides = [
         'model_provider="mindshub"',
         f"model={toml_string(config.model)}",
@@ -282,7 +350,7 @@ def prepare_launch(config: EngineSessionConfig, workspace: Path, endpoint: str) 
         f"model_providers.mindshub.stream_max_retries={STREAM_MAX_RETRIES}",
         f"model_auto_compact_token_limit={auto_compact_token_limit()}",
         f"approval_policy={toml_string(resolved_approval)}",
-        f"sandbox_mode={toml_string(resolved_sandbox)}",
+        *(profile or [f"sandbox_mode={toml_string(resolved_sandbox)}"]),
         f"web_search={toml_string('live' if config.web_search else 'disabled')}",
         # The app-server reads the inference credential from its own
         # environment, and every command it starts (the agent's shell calls
@@ -332,10 +400,11 @@ def prepare_launch(config: EngineSessionConfig, workspace: Path, endpoint: str) 
         "modelProvider": "mindshub",
         "approvalPolicy": resolved_approval,
         "approvalsReviewer": resolved_reviewer,
-        "sandbox": resolved_sandbox,
         "serviceTier": config.service_tier,
         "personality": config.personality,
     }
+    if resolved_policy is not None:
+        thread_params["sandbox"] = resolved_sandbox
     if config.developer_instructions:
         thread_params["developerInstructions"] = config.developer_instructions
     return CodexLaunchConfig(
