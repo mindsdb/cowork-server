@@ -115,6 +115,67 @@ def test_a_linux_host_whose_name_services_may_not_list_every_account_has_no_dire
     assert names_accounts_the_system_may_not_list(conf) is unlisted
 
 
+@posix_only
+def test_a_linux_directory_names_each_groups_members_listed_and_by_primary_group(tmp_path, monkeypatch):
+    # The name services' own entries, as pwd.getpwall and grp.getgrall give
+    # them on a Ubuntu host whose umask 002 makes the user's files writable by
+    # the user's own group.
+    import grp
+    import pwd
+    from types import SimpleNamespace
+
+    def account(name: str, uid: int, gid: int) -> SimpleNamespace:
+        return SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=gid)
+
+    def group(name: str, gid: int, *members: str) -> SimpleNamespace:
+        return SimpleNamespace(gr_name=name, gr_gid=gid, gr_mem=list(members))
+
+    monkeypatch.setattr(
+        pwd,
+        "getpwall",
+        lambda: [
+            account("root", 0, 0),
+            account("me", 1000, 1000),
+            account("sudoer", 1001, 1001),
+            account("wheeler", 1002, 1002),
+            account("boss", 1003, 115),
+            account("guest", 1004, 100),
+        ],
+    )
+    monkeypatch.setattr(
+        grp,
+        "getgrall",
+        lambda: [
+            group("root", 0),
+            group("me", 1000),
+            group("sudo", 27, "sudoer"),
+            group("wheel", 10, "wheeler"),
+            group("admin", 115),
+            group("users", 100),
+            group("team", 2000, "me", "sudoer"),
+            group("shared", 2001, "me", "guest"),
+        ],
+    )
+    conf = tmp_path / "nsswitch.conf"
+    conf.write_text("passwd: files systemd\ngroup: files systemd\n", encoding="utf-8")
+
+    directory = read_account_directory(platform="linux", user="me", nsswitch=conf)
+
+    assert directory is not None
+    # sudo and wheel by their listed members, admin by its primary-group account.
+    assert directory.administrators == {"root", "sudoer", "wheeler", "boss"}
+    assert directory.administrator_uids == {0, 1001, 1002, 1003}
+    # The user's own group, which lists nobody, has the user alone.
+    assert directory.other_members(1000) is GroupMembers.NONE
+    # The user and an administrator are no other members.
+    assert directory.other_members(2000) is GroupMembers.NONE
+    # users lists nobody, but it is the primary group of guest.
+    assert directory.other_members(100) is GroupMembers.SOME
+    assert directory.other_members(2001) is GroupMembers.SOME
+    # A gid the name services don't list.
+    assert directory.other_members(4242) is GroupMembers.UNKNOWN
+
+
 def test_a_linux_host_that_reads_sssd_has_no_directory_to_read(tmp_path):
     conf = tmp_path / "nsswitch.conf"
     conf.write_text("passwd: files sss\ngroup: files sss\nshadow: files sss\n", encoding="utf-8")
