@@ -973,7 +973,7 @@ def step_stream_events(data: dict) -> list:
         StreamTurnEnded,
         ToolCall,
     )
-    from anton.core.interaction.elicit import AskAnswer, AskOption, AskRequest
+    from anton.core.interaction.elicit import AskAnswer, AskOption
 
     step = data.get("step")
     if step == "tool_start":
@@ -1037,7 +1037,11 @@ def step_stream_events(data: dict) -> list:
                 for option in data.get("options") or []
                 if isinstance(option, dict)
             )
-            return [StreamAskUser(id=question_id, request=AskRequest(
+            from cowork.harnesses.anton_harness.elicitor import RemoteAskRequest
+
+            summary = data.get("summary")
+            return [StreamAskUser(id=question_id, request=RemoteAskRequest(
+                summary=summary if question_id.startswith("write:") and isinstance(summary, str) else "",
                 prompt=str(data.get("prompt") or ""),
                 kind="choice",
                 timeout_s=(
