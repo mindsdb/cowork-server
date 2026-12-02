@@ -1755,6 +1755,8 @@ def test_a_walk_where_linux_gives_no_mount_id_finishes_by_devices_alone(project,
 
     assert _mode(notes) == 0o700
     assert linked.stat().st_nlink == 1 and elsewhere.stat().st_nlink == 1
+    # The name outside .anton keeps its mode: the walk cuts the name first.
+    assert _mode(elsewhere) == 0o664
     assert not (anton / "scratchpad-venvs").exists()
     assert _markers(anton) == [private_project.PRIVATE_TREE_MARKER]
 
