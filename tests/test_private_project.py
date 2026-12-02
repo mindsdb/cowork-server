@@ -6738,6 +6738,48 @@ def test_a_desktop_settings_chain_leaves_out_an_env_in_an_anton_home_the_user_ca
     assert "another account" not in message
 
 
+@windows_only
+@pytest.mark.parametrize("owner", ["the-user", "another-account"])
+def test_a_desktop_settings_check_judges_a_name_in_a_folder_the_user_cant_list_by_its_owner_on_windows(
+    tmp_path, caplog, owner
+):
+    # Root's rules, which leave out a name in a folder the user can't search
+    # (unsearchable_folder, or roots_anton_home in a ~/.anton root owns),
+    # are for macOS and Linux. Windows lets the user look up a name in a
+    # folder it can't list or traverse (bypass traverse checking), so there
+    # the name is judged by its owner: the user's when its owner reads as
+    # the user's, and another account's otherwise.
+    folder = tmp_path / "locked"
+    folder.mkdir()
+    env = folder / ".env"
+    env.write_bytes(b"COWORK_PROJECTS_DIR=C:\\somewhere\\projects\r\n")
+    if owner == "another-account":
+        icacls(env, "/setowner", f"*{LOCAL_SERVICE_SID}")
+    user = windows_user_sid()
+    icacls(folder, "/deny", f"*{user}:(RD,X)")
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    try:
+        with pytest.raises(PermissionError):
+            os.listdir(folder)
+        found = private_project.check_the_named_file(env)
+        kept = private_project.env_file_may_be_read(env)
+        data = private_project.read_settings_file(env)
+    finally:
+        # Give the folder back so pytest can remove it.
+        icacls(folder, "/remove:d", f"*{user}")
+
+    if owner == "the-user":
+        assert (found, kept, data) == (
+            private_project.UsersFile.THE_USERS,
+            True,
+            b"COWORK_PROJECTS_DIR=C:\\somewhere\\projects\r\n",
+        )
+        assert _settings_left_out(caplog) == []
+    else:
+        assert (found, kept, data) == (private_project.UsersFile.NOT_THE_USERS, False, None)
+        assert {reason for reason, _, _ in _settings_left_out(caplog)} == {"not_the_users"}
+
+
 _SETTINGS_OBJECTS_AFTER_ANOTHER_ACCOUNT_RENAMES_A_LINK_INTO_A_FOLDER_THE_USER_CANT_SEARCH_OVER_A_CHECKED_ENV = """
 import json
 import os
