@@ -82,6 +82,7 @@ USER_SID = "S-1-5-21-1-2-3-1001"
 @pytest.fixture(autouse=True)
 def _each_folder_warns_afresh(monkeypatch):
     monkeypatch.setattr(private_project, "_WARNED_MODES_NOT_KEPT", set())
+    monkeypatch.setattr(private_project, "_SETTINGS_FILES_WARNED", set())
 
 
 @pytest.fixture
@@ -5203,6 +5204,278 @@ def test_a_desktop_server_imports_its_settings_when_another_accounts_link_is_at_
     assert done.returncode == 0, done.stderr
     assert str(legacy) not in json.loads(done.stdout.splitlines()[-1])
     assert "Left ~/.anton/.env out of the settings: another account owns it" in done.stderr
+
+
+_SETTINGS_OBJECTS_AFTER_ANOTHER_ACCOUNT_RENAMES_ITS_FILE_OVER_A_CHECKED_ENV = """
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from tests._private_folders import report_identities_as
+
+env = Path(sys.argv[1])
+from cowork.common.settings import app_settings
+
+
+class Probe(app_settings.Settings):
+    model_config = {**app_settings.Settings.model_config, "env_prefix": "COWORK_"}
+    probe_value: str = "unset"
+    probe_rank: str = "unset"
+
+
+seen = {
+    "read_by_name": app_settings.Settings.model_config["env_file"],
+    "read_checked": [str(path) for path in getattr(app_settings, "_SETTINGS_FILES_READ_CHECKED", [])],
+    "first": Probe().probe_value,
+    "rank": Probe().probe_rank,
+}
+# Another account that can write the folder renames its own file over the
+# name once the start has checked the chain.
+planted = env.with_name(".env.planted")
+planted.write_text("COWORK_PROBE_VALUE=planted\\n", encoding="utf-8")
+report_identities_as(pytest.MonkeyPatch(), planted, uid=int(sys.argv[2]))
+os.replace(planted, env)
+seen["after_another_accounts_file"] = Probe().probe_value
+seen["again"] = Probe().probe_value
+# The user's own change, such as the server's own write, is read.
+mine = env.with_name(".env.mine")
+mine.write_text("COWORK_PROBE_VALUE=changed-by-the-user\\n", encoding="utf-8")
+os.replace(mine, env)
+seen["after_the_users_change"] = Probe().probe_value
+print(json.dumps(seen))
+"""
+
+
+@posix_only
+@pytest.mark.parametrize("where", [".anton", ".cowork"], ids=["legacy-env", "cowork-home-env"])
+def test_a_desktop_settings_object_never_reads_an_env_another_account_renamed_over_the_checked_one(tmp_path, where):
+    # The chain is checked once, when the settings import, and every settings
+    # object reads its files again: each read checks the file again and reads
+    # the file it checked, so a file renamed over the name after the start is
+    # never read, while a later change of the user's own still is.
+    home = tmp_path / "home"
+    env = home / where / ".env"
+    env.parent.mkdir(parents=True)
+    env.write_text("COWORK_PROBE_VALUE=checked\nCOWORK_PROBE_RANK=from-the-checked-file\n", encoding="utf-8")
+    env.chmod(0o600)
+    # The working folder's own .env, read by name, outranks the checked files
+    # as it did in the chain.
+    (home / ".env").write_text("COWORK_PROBE_RANK=from-the-working-folder\n", encoding="utf-8")
+
+    done = _fresh_python(
+        _SETTINGS_OBJECTS_AFTER_ANOTHER_ACCOUNT_RENAMES_ITS_FILE_OVER_A_CHECKED_ENV,
+        str(env),
+        str(_NO_ACCOUNTS_UID),
+        home=home,
+        env={"COWORK_PRIVATE_PROJECT_DIRS": "true"},
+    )
+
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout.splitlines()[-1])
+    assert seen["first"] == "checked"
+    assert seen["rank"] == "from-the-working-folder"
+    assert seen["after_another_accounts_file"] == "unset"
+    assert seen["again"] == "unset"
+    assert seen["after_the_users_change"] == "changed-by-the-user"
+    # Named once, however many settings objects leave it out.
+    assert done.stderr.count(f"Left ~/{where}/.env out of the settings: another account owns it") == 1
+    # pydantic-settings reads only the local .env by name.
+    assert seen["read_by_name"] == [".env"]
+    assert seen["read_checked"] == [str(home / ".anton" / ".env"), str(home / ".cowork" / ".env")]
+
+
+@posix_only
+def test_a_desktop_antons_settings_never_read_an_env_another_account_renamed_over_a_checked_one(
+    legacy_home, monkeypatch
+):
+    from anton.config.settings import AntonSettings
+
+    from cowork.harnesses.anton_harness.settings import keep_anton_settings_to_the_users_files
+
+    env = legacy_home / ".cowork" / ".env"
+    env.parent.mkdir()
+    env.write_text("ANTON_PLANNING_MODEL=checked-by-the-server\n", encoding="utf-8")
+    # anton's chain lists the working folder's .env first, so the files after
+    # it outrank it, read checked or not.
+    monkeypatch.chdir(legacy_home)
+    (legacy_home / ".env").write_text(
+        "ANTON_PLANNING_MODEL=from-the-working-folder\nANTON_CODING_MODEL=from-the-working-folder\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setitem(AntonSettings.model_config, "env_file", [".env", str(env)])
+    monkeypatch.delenv("ANTON_PLANNING_MODEL", raising=False)
+    monkeypatch.delenv("ANTON_CODING_MODEL", raising=False)
+
+    keep_anton_settings_to_the_users_files()
+
+    assert AntonSettings().planning_model == "checked-by-the-server"
+    assert AntonSettings().coding_model == "from-the-working-folder"
+    planted = env.with_name(".env.planted")
+    planted.write_text("ANTON_PLANNING_MODEL=planted-by-another-account\n", encoding="utf-8")
+    report_identities_as(monkeypatch, planted, uid=OTHER_UID)
+    os.replace(planted, env)
+    assert AntonSettings().planning_model == "from-the-working-folder"
+    mine = env.with_name(".env.mine")
+    mine.write_text("ANTON_PLANNING_MODEL=changed-by-the-user\n", encoding="utf-8")
+    os.replace(mine, env)
+    assert AntonSettings().planning_model == "changed-by-the-user"
+    # A settings object built with .env files of its own reads those alone,
+    # and anton's chain reads only its local .env by name.
+    assert AntonSettings(_env_file=None).planning_model not in ("changed-by-the-user", "from-the-working-folder")
+    assert AntonSettings.model_config["env_file"] == [".env"]
+
+
+def _rename_over_after_each_check(monkeypatch, env: Path, *, contents: list[str], uid: int | None = None) -> None:
+    """Rename a new file holding the next of ``contents`` over ``env`` right after each owner check reads its name, while any are left.
+
+    The check reads the name by lstat in its pinned folder (is_the_users_file),
+    so each rename lands between the check and the read that follows it. With
+    ``uid``, each new file reports that owner, as another account's does.
+    """
+    news = []
+    for number, content in enumerate(contents):
+        new = env.with_name(f".env.new-{number}")
+        new.write_text(content, encoding="utf-8")
+        news.append(new)
+    if uid is not None:
+        report_identities_as(monkeypatch, *news, uid=uid)
+    checked_lstat = os.lstat
+
+    def lstat(path, *, dir_fd=None):
+        st = checked_lstat(path, dir_fd=dir_fd)
+        if dir_fd is not None and os.fspath(path) == env.name and news:
+            os.replace(news.pop(0), env)
+        return st
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+def _read_through(reader: str, env: Path, monkeypatch) -> str:
+    """What ``reader``, one of the server's readers of a settings file, reads from ``env``, as text."""
+    if reader == "read_settings_file":
+        data = private_project.read_settings_file(env)
+        return "" if data is None else data.decode("utf-8")
+    if reader == "auth_token":
+        from cowork import auth_middleware
+
+        return auth_middleware._read_token(env)
+    from cowork import migrations
+    from cowork.api.v1.endpoints import settings as settings_api
+
+    monkeypatch.setattr(migrations, "_ENV_PATH", env)
+    monkeypatch.setattr(settings_api, "_ENV_PATH", env)
+    if reader == "migrations":
+        return json.dumps(migrations._parse_env_file())
+    return json.dumps(settings_api._read_env_dict())
+
+
+@posix_only
+@pytest.mark.parametrize("reader", ["read_settings_file", "auth_token", "migrations", "raw_settings"])
+def test_a_desktop_read_of_a_settings_file_never_reads_another_accounts_file_renamed_over_it_after_the_check(
+    legacy_home, monkeypatch, caplog, reader
+):
+    env = legacy_home / ".cowork" / ".env"
+    env.parent.mkdir()
+    env.write_text("COWORK_AUTH_TOKEN=the-users-token\n", encoding="utf-8")
+    _rename_over_after_each_check(monkeypatch, env, contents=["COWORK_AUTH_TOKEN=planted\n"], uid=OTHER_UID)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    read = _read_through(reader, env, monkeypatch)
+
+    assert "planted" not in read
+    assert _settings_left_out(caplog) == [
+        (
+            "not_the_users",
+            "~/.cowork/.env",
+            "Left ~/.cowork/.env out of the settings: another account owns it, or it is a link to a file that isn't "
+            "yours. Remove it, or ask an administrator to, and restart Cowork",
+        )
+    ]
+
+
+@posix_only
+def test_a_desktop_read_of_a_settings_file_never_reads_another_accounts_file_its_disk_gave_the_checked_files_number(
+    legacy_home, monkeypatch, caplog
+):
+    # A disk may give a new file the number of one just removed, so the read
+    # compares the owner too.
+    env = legacy_home / ".cowork" / ".env"
+    env.parent.mkdir()
+    env.write_text("COWORK_AUTH_TOKEN=the-users-token\n", encoding="utf-8")
+    checked = os.lstat(env)
+    _rename_over_after_each_check(monkeypatch, env, contents=["COWORK_AUTH_TOKEN=planted\n"], uid=OTHER_UID)
+    reported_fstat = os.fstat
+
+    def fstat(fd):
+        st = reported_fstat(fd)
+        return with_inode(with_device(st, checked.st_dev), checked.st_ino) if st.st_uid == OTHER_UID else st
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.read_settings_file(env) is None
+    assert [reason for reason, _, _ in _settings_left_out(caplog)] == ["not_the_users"]
+
+
+@posix_only
+def test_a_desktop_read_of_a_settings_file_reads_the_users_own_file_renamed_over_it_after_the_check(
+    legacy_home, monkeypatch, caplog
+):
+    # As the server's own write does: the next try checks and reads the new file.
+    env = legacy_home / ".cowork" / ".env"
+    env.parent.mkdir()
+    env.write_text("COWORK_AUTH_TOKEN=before\n", encoding="utf-8")
+    _rename_over_after_each_check(monkeypatch, env, contents=["COWORK_AUTH_TOKEN=after\n"])
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.read_settings_file(env) == b"COWORK_AUTH_TOKEN=after\n"
+    assert _settings_left_out(caplog) == []
+
+
+@posix_only
+def test_a_desktop_read_of_a_settings_file_leaves_out_one_another_file_takes_the_place_of_at_each_try(
+    legacy_home, monkeypatch, caplog
+):
+    env = legacy_home / ".cowork" / ".env"
+    env.parent.mkdir()
+    env.write_text("COWORK_AUTH_TOKEN=first\n", encoding="utf-8")
+    tries = private_project._SETTINGS_FILE_READ_TRIES
+    _rename_over_after_each_check(
+        monkeypatch, env, contents=[f"COWORK_AUTH_TOKEN=new-{n}\n" for n in range(tries)]
+    )
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.read_settings_file(env) is None
+    assert private_project.read_settings_file(env) == f"COWORK_AUTH_TOKEN=new-{tries - 1}\n".encode()
+    assert _settings_left_out(caplog) == [
+        (
+            "changed",
+            "~/.cowork/.env",
+            "Left ~/.cowork/.env out of the settings: another file took its place each time Cowork read it, as "
+            "when another account replaces it. Restart Cowork to try again",
+        )
+    ]
+
+
+@windows_only
+def test_a_desktop_read_of_a_settings_file_takes_the_owner_from_the_opened_files_handle_on_windows(
+    tmp_path, monkeypatch
+):
+    env = tmp_path / ".env"
+    env.write_bytes(b"COWORK_AUTH_TOKEN=the-users-token\r\n")
+
+    # The bytes as they are on disk, line ends included.
+    assert private_project.read_settings_file(env) == b"COWORK_AUTH_TOKEN=the-users-token\r\n"
+    fd = os.open(env, os.O_RDONLY | os.O_BINARY)
+    try:
+        assert private_project._windows_opened_file_is_the_users(fd, env)
+        monkeypatch.setattr(private_project, "_handle_owner_sid", lambda handle: LOCAL_SERVICE_SID)
+        assert not private_project._windows_opened_file_is_the_users(fd, env)
+    finally:
+        os.close(fd)
 
 
 @posix_only

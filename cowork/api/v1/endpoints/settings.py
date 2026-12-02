@@ -74,6 +74,7 @@ from cowork.common.settings.app_settings import (
     RECOMMENDED_MODELS,
     RECOMMENDED_PAIR,
     default_minds_api_host,
+    read_settings_text,
     settings_file_may_be_read,
     write_settings_file,
 )
@@ -1155,14 +1156,12 @@ def _parse_dotenv_content(content: str) -> dict[str, str]:
 
 
 def _read_env_dict() -> dict[str, str]:
-    """The dotenv's keys, or none for a missing file or one the server may not read (settings_file_may_be_read)."""
-    if not _ENV_PATH.exists() or not settings_file_may_be_read(_ENV_PATH):
-        return {}
+    """The dotenv's keys, or none for a missing file or one the server may not read (read_settings_text)."""
     try:
-        return _parse_dotenv_content(_ENV_PATH.read_text(encoding="utf-8"))
+        text = read_settings_text(_ENV_PATH)
     except Exception:
-        pass
-    return {}
+        return {}
+    return {} if text is None else _parse_dotenv_content(text)
 
 
 # LoopbackDesktopOnly: /raw dumps the dotenv verbatim, every provider secret

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -20,12 +21,19 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, EnvSettingsSource, NoDecode, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    DotEnvSettingsSource,
+    EnvSettingsSource,
+    NoDecode,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 from pydantic_settings.sources.utils import parse_env_vars
 
 from cowork.common.launch_environment import captured_environment, launch_value
 from cowork.common.paths import atomic_write_file, cowork_home, open_fd
-from cowork.common.private_project import env_file_may_be_read
+from cowork.common.private_project import env_file_may_be_read, read_settings_file
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
@@ -367,11 +375,15 @@ def _env_file_chain() -> list[str]:
     one of them.
 
     On the desktop (_launcher_keeps_folders_private), the legacy file and
-    ``<COWORK_HOME>/.env`` stay in the chain only when each is missing or the
-    user's own (settings_file_may_be_read). An older build left both folders
-    open to other accounts where the umask allowed it, and a ``.env`` another
-    account planted there could point the database, the key file or a
-    provider's URL somewhere it chose. The local ``.env`` stays as it is.
+    ``<COWORK_HOME>/.env`` stay in the chain only when each is missing or
+    counts as the user's (settings_file_may_be_read). An older build left
+    both folders open to other accounts where the umask allowed it, and a
+    ``.env`` another account planted there could point the database, the
+    key file or a provider's URL somewhere it chose. Every settings object
+    then reads each of the two that stay checked again, from the very file
+    the check judged (dotenv_sources), so one another account renames over
+    the name after this check is never read either. The local ``.env``
+    stays as it is, read by name.
     """
     if launch_value("COWORK_TENANCY_MODE") == "org":
         return [".env"]
@@ -396,12 +408,35 @@ def settings_file_may_be_read(path: Path) -> bool:
     write (check_the_users_file).
     Every reader and writer of ``<COWORK_HOME>/.env`` and the legacy
     ``~/.anton/.env`` asks here, as the settings chain does
-    (_env_file_chain): a file another account planted is then never read,
-    and never rewritten as the user's own file, which the chain would keep
-    from the next start on. A write of root's readable ``~/.anton/.env``
-    replaces it with the user's own file (write_settings_file).
+    (_env_file_chain), and on the desktop each reads the file checked again,
+    from the very file the check judged (read_settings_text, and the
+    settings chain's SettingsFilesReadChecked): a file another account
+    planted, even one renamed over the name after a check, is then never
+    read, and never rewritten as the user's own file, which the chain would
+    keep from the next start on. A write of root's readable
+    ``~/.anton/.env`` replaces it with the user's own file
+    (write_settings_file).
     """
     return not _launcher_keeps_folders_private() or env_file_may_be_read(path)
+
+
+def read_settings_text(path: Path) -> str | None:
+    """The text of the settings file at ``path``, such as ``<COWORK_HOME>/.env``; None when it is missing or the server may not read it.
+
+    On the desktop (_launcher_keeps_folders_private) the file is read
+    checked, from the very file the check judged (read_settings_file), so a
+    file another account renamed over the name after an earlier check is
+    never read; one that doesn't count is named once with why. A managed
+    server reads the name as it is, as before. The text is decoded as UTF-8
+    with its line ends made ``\\n``, as ``Path.read_text`` reads it.
+    """
+    if not _launcher_keeps_folders_private():
+        return path.read_text(encoding="utf-8") if path.exists() else None
+    data = read_settings_file(path)
+    if data is None:
+        return None
+    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as text:
+        return text.read()
 
 
 def write_settings_file(path: Path, *, text: str) -> None:
@@ -534,9 +569,73 @@ class LaunchEnvironmentSource(EnvSettingsSource):
         )
 
 
+class SettingsFilesReadChecked(DotEnvSettingsSource):
+    """A settings class's ``.env`` files, each read checked at every settings object it builds (read_settings_file).
+
+    pydantic-settings' own source reads each name of its chain again at
+    every settings object, following a link there, with no check. On the
+    desktop the server gives this source the files of its chain in the
+    Cowork home and ``~/.anton`` (dotenv_sources), and those of anton's
+    chain outside the working folder
+    (keep_anton_settings_to_the_users_files). Each read checks the file
+    again and reads the very file it checked, so a file another account
+    renamed over a name after the start's check is never read, and a change
+    the user or the server makes later still is. Each file is parsed as
+    pydantic-settings parses one, in order, the last one winning.
+    """
+
+    def _read_env_file(self, file_path: Path) -> Mapping[str, str | None]:
+        data = read_settings_file(file_path)
+        if data is None:
+            return {}
+        with io.TextIOWrapper(io.BytesIO(data), encoding=self.env_file_encoding or "utf8") as text:
+            values = dotenv_values(stream=text)
+        return parse_env_vars(values, self.case_sensitive, self.env_ignore_empty, self.env_parse_none_str)
+
+
+def settings_files_read_checked(
+    settings_cls: type[BaseSettings], dotenv_settings: PydanticBaseSettingsSource, *, files: Sequence[Path]
+) -> SettingsFilesReadChecked | None:
+    """The source that reads ``files`` checked for ``settings_cls``, beside its chain's ``dotenv_settings``; None when there is none.
+
+    None, too, for a settings object built with ``.env`` files of its own
+    (``_env_file=``), which reads those alone, by name, as before.
+    """
+    if not files or getattr(dotenv_settings, "env_file", None) is not settings_cls.model_config.get("env_file"):
+        return None
+    return SettingsFilesReadChecked(settings_cls, env_file=list(files))
+
+
+#: The ``.env`` chain the settings read (_env_file_chain), fixed at import.
+_ENV_FILE_CHAIN = _env_file_chain()
+
+#: On the desktop (_launcher_keeps_folders_private), the chain's files in the
+#: Cowork home and ``~/.anton``, which every settings object reads checked
+#: (dotenv_sources), so pydantic-settings reads only the local ``.env`` by
+#: name. Off the desktop none: it reads every name of the chain, as before.
+_SETTINGS_FILES_READ_CHECKED = (
+    [Path(name) for name in _ENV_FILE_CHAIN if os.path.isabs(name)] if _launcher_keeps_folders_private() else []
+)
+
+
+def dotenv_sources(
+    settings_cls: type[BaseSettings], dotenv_settings: PydanticBaseSettingsSource
+) -> tuple[PydanticBaseSettingsSource, ...]:
+    """A server settings class's ``.env`` sources, highest first.
+
+    The chain's names pydantic-settings reads by name come first: on the
+    desktop only the local ``.env``, which outranks the others as it did in
+    the chain. Then, on the desktop, the chain's files in the Cowork home
+    and ``~/.anton``, read checked (SettingsFilesReadChecked). Every class
+    that sets its own sources ranks them where it ranked the dotenv source.
+    """
+    checked = settings_files_read_checked(settings_cls, dotenv_settings, files=_SETTINGS_FILES_READ_CHECKED)
+    return (dotenv_settings,) if checked is None else (dotenv_settings, checked)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=_env_file_chain(),
+        env_file=[name for name in _ENV_FILE_CHAIN if Path(name) not in _SETTINGS_FILES_READ_CHECKED],
         env_file_encoding="utf-8",
         env_nested_delimiter="_",
         extra="ignore",
@@ -550,7 +649,7 @@ class Settings(BaseSettings):
             init_settings,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            dotenv_settings,
+            *dotenv_sources(settings_cls, dotenv_settings),
             file_secret_settings,
         )
 
@@ -742,7 +841,7 @@ class OAuthSettings(Settings):
             init_settings,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            dotenv_settings,
+            *dotenv_sources(settings_cls, dotenv_settings),
             _dev_oauth_settings_source,
             file_secret_settings,
         )
@@ -1163,7 +1262,7 @@ class AppSettings(Settings):
             SecretFileSettingsSource(settings_cls),
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            dotenv_settings,
+            *dotenv_sources(settings_cls, dotenv_settings),
             file_secret_settings,
         )
 

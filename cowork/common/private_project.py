@@ -40,8 +40,10 @@ own (is_the_users_file, read_the_users_file): a regular file the user owns,
 judged by the same owner rules and probe. In ~/.anton on macOS and Linux, a
 settings file root left there, or a link root or an administrator made there,
 counts too when the user can use what it holds and no other account can have
-changed it (check_the_users_file). A folder there whose files the
-server or anton reads by name, such as the global memory tier or a skill, is
+changed it (check_the_users_file). A settings chain reads such a
+``.env`` again at every settings object it builds, and each read checks
+the file again and reads the very file it checked (read_settings_file). A
+folder there whose files the server or anton reads by name, such as the global memory tier or a skill, is
 used only while every entry in it is the user's (first_entry_not_the_users).
 A file the server appends to there by its fixed name, such as a turn's
 stream buffer, is never written through: anything at the name but the user's
@@ -911,11 +913,16 @@ def is_the_users_file(path: Path) -> bool:
     as the user's (_entry_is_the_users). False for a missing file, a link to
     nothing, anything but a regular file, and a file whose owner can't be read.
     """
+    return _the_users_own_file(path) is not None
+
+
+def _the_users_own_file(path: Path) -> os.stat_result | None:
+    """The stat of the regular file ``path`` names when is_the_users_file says it is the user's own, through a link at the name; None when it isn't."""
     try:
         with pinned_dir(path.parent) as folder:
-            return _entry_is_the_users(folder, path.name, seen=dir_lstat(folder, path.name), follow_links=True)
+            return _the_users_entry(folder, path.name, seen=dir_lstat(folder, path.name))
     except OSError:
-        return False
+        return None
 
 
 def is_the_users_link_to_nothing(path: Path) -> bool:
@@ -1102,12 +1109,29 @@ def check_the_users_file(path: Path) -> UsersFile:
     (_roots_file_in_the_anton_home), as anton's own checks of ``~/.anton``
     take them. Every other file is NOT_THE_USERS.
     """
-    if is_the_users_file(path):
-        return UsersFile.THE_USERS
+    return _judge_the_users_file(path).found
+
+
+class _JudgedFile(NamedTuple):
+    """What check_the_users_file found at a file's name, with the file it judged."""
+
+    found: UsersFile
+    #: The stat of the regular file judged as the user's, through a link at
+    #: the name when it is one, so a read can tell that file from one put at
+    #: the name after the check (read_settings_file); None unless ``found``
+    #: is THE_USERS.
+    seen: os.stat_result | None = None
+
+
+def _judge_the_users_file(path: Path) -> _JudgedFile:
+    """check_the_users_file's finding for the existing file at ``path``, with the stat of the file it judged."""
+    own = _the_users_own_file(path)
+    if own is not None:
+        return _JudgedFile(UsersFile.THE_USERS, own)
     return _roots_file_in_the_anton_home(path)
 
 
-def _roots_file_in_the_anton_home(path: Path) -> UsersFile:
+def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
     """How the server takes the file at ``path``, which isn't the user's own, when root may have made it in ``~/.anton``.
 
     Running anton with sudo leaves entries root owns in ``~/.anton``, and
@@ -1139,50 +1163,52 @@ def _roots_file_in_the_anton_home(path: Path) -> UsersFile:
     that isn't the user's or to a folder, a file in any other folder,
     such as a project's ``.anton`` or the Cowork home, and every file for a
     process that runs as root. So is a file that can't be read, here or by
-    an lstat.
+    an lstat. A THE_USERS finding carries the stat of root's file, or of
+    the file root's link leads to.
     """
     if os.name == "nt" or os.geteuid() == 0:
-        return UsersFile.NOT_THE_USERS
+        return _JudgedFile(UsersFile.NOT_THE_USERS)
     euid = os.geteuid()
     anton_home = Path.home() / ".anton"
     try:
         with pinned_dir(path.parent) as folder:
             held = os.fstat(folder.fd)
             if held.st_uid != euid or not os.path.samestat(held, os.stat(anton_home)):
-                return UsersFile.NOT_THE_USERS
+                return _JudgedFile(UsersFile.NOT_THE_USERS)
             seen = dir_lstat(folder, path.name)
             if stat.S_ISLNK(seen.st_mode):
                 if seen.st_uid == euid or seen.st_nlink != 1 or not is_administrator(seen.st_uid):
-                    return UsersFile.NOT_THE_USERS
+                    return _JudgedFile(UsersFile.NOT_THE_USERS)
                 return _roots_link_in_the_anton_home(folder, path.name, seen=seen, anton_home=anton_home)
             if seen.st_uid != 0:
-                return UsersFile.NOT_THE_USERS
+                return _JudgedFile(UsersFile.NOT_THE_USERS)
             if not stat.S_ISREG(seen.st_mode) or (seen.st_nlink != 1 and not _is_own_hard_link(seen)):
-                return UsersFile.NOT_THE_USERS
+                return _JudgedFile(UsersFile.NOT_THE_USERS)
             if seen.st_mode & _SHARED_WRITE_BITS:
-                return UsersFile.ROOTS_WRITABLE
+                return _JudgedFile(UsersFile.ROOTS_WRITABLE)
             # The bits can say yes where the kernel says no: an access list,
             # as macOS keeps, or a group os.getgroups lists that the process
             # doesn't hold, as after the user joined it. A settings chain
             # that kept such a file would fail on its read, so the kernel is
             # asked too, as anton's ``_Owners.root_entry`` asks it.
             if _user_may_read(seen) and os.access(path.name, os.R_OK, dir_fd=folder.fd, follow_symlinks=False):
-                return UsersFile.THE_USERS
-            return UsersFile.ROOTS_UNREADABLE
+                return _JudgedFile(UsersFile.THE_USERS, seen)
+            return _JudgedFile(UsersFile.ROOTS_UNREADABLE)
     except OSError:
-        return UsersFile.NOT_THE_USERS
+        return _JudgedFile(UsersFile.NOT_THE_USERS)
 
 
 def _roots_link_in_the_anton_home(
     folder: PinnedDir, name: str, *, seen: os.stat_result, anton_home: Path
-) -> UsersFile:
+) -> _JudgedFile:
     """How the server takes the link ``name`` root or an administrator made in ``~/.anton``, the open ``folder``, by where it leads.
 
     ``seen`` is the link's lstat. The link is read through ``folder``, and
     resolved from ``~/.anton``'s real path (_resolve_link), which must still
     be the folder held open, and the link must still be the one ``seen``
     found once it is read. Any failure of that, or of the resolution, is
-    UNCHECKED: another try may meet none of it.
+    UNCHECKED: another try may meet none of it. A THE_USERS finding carries
+    the stat of the file the link leads to.
     """
     try:
         target = os.readlink(name, dir_fd=folder.fd)
@@ -1194,17 +1220,18 @@ def _roots_link_in_the_anton_home(
         if not os.path.samestat(current, seen) or current.st_ctime_ns != seen.st_ctime_ns:
             raise OSError(errno.EBUSY, "the link changed while Cowork checked it")
     except OSError:
-        return UsersFile.UNCHECKED
+        return _JudgedFile(UsersFile.UNCHECKED)
     if resolved.verdict is LinkVerdict.KEPT:
         # A folder the link leads to is no settings file, so it is passed
         # over as one the user can't read as a file.
-        kept_a_file = resolved.seen is not None and stat.S_ISREG(resolved.seen.st_mode)
-        return UsersFile.THE_USERS if kept_a_file else UsersFile.ROOTS_UNREADABLE
+        if resolved.seen is not None and stat.S_ISREG(resolved.seen.st_mode):
+            return _JudgedFile(UsersFile.THE_USERS, resolved.seen)
+        return _JudgedFile(UsersFile.ROOTS_UNREADABLE)
     if resolved.verdict is LinkVerdict.REFUSED:
-        return UsersFile.ROOTS_LINK_REFUSED
+        return _JudgedFile(UsersFile.ROOTS_LINK_REFUSED)
     if resolved.verdict is LinkVerdict.WRITABLE:
-        return UsersFile.ROOTS_WRITABLE
-    return UsersFile.ROOTS_UNREADABLE
+        return _JudgedFile(UsersFile.ROOTS_WRITABLE)
+    return _JudgedFile(UsersFile.ROOTS_UNREADABLE)
 
 
 #: The most links one resolution follows, the first included, as Linux's
@@ -1438,6 +1465,125 @@ def env_file_may_be_read(path: Path) -> bool:
         extra={"event": "settings_file_left_out", "reason": found.value},
     )
     return False
+
+
+#: Why a settings chain leaves out a ``.env`` file whose name held another
+#: file at each open than the one its check had just judged, naming the
+#: file as its one argument (read_settings_file).
+_SETTINGS_FILE_CHANGED = (
+    "Left %s out of the settings: another file took its place each time Cowork read it, as when another account "
+    "replaces it. Restart Cowork to try again"
+)
+
+#: How many times read_settings_file checks and opens a file again when the
+#: file it opened isn't the one its check judged, as when a write renames a
+#: new file over the name between the two.
+_SETTINGS_FILE_READ_TRIES = 3
+
+#: The names and reasons read_settings_file has warned of, so a file left
+#: out at every settings object a process builds is named once.
+_SETTINGS_FILES_WARNED: set[tuple[str, str]] = set()
+
+
+def read_settings_file(path: Path) -> bytes | None:
+    """The bytes of the ``.env`` file at ``path`` when it counts as the user's, read from the very file the check judged.
+
+    For a desktop settings chain, which reads each of its files again at
+    every settings object it builds, the server's own settings and anton's
+    AntonSettings alike. Each read checks the file again, as
+    check_the_users_file does, root's ``~/.anton/.env`` that the user can
+    use included. It then opens the name, following a link there as the
+    check does, and reads only when the opened file is the one the check
+    judged (_opened_is_the_judged_file). So a file another account renamed
+    over the name after the start's check is never read, and a change the
+    user or the server makes later still is.
+
+    None for a missing file, and for one that doesn't count, which is
+    named once per process with the reason (_SETTINGS_FILE_LEFT_OUT), as
+    env_file_may_be_read names one. When the opened file is another one
+    each of _SETTINGS_FILE_READ_TRIES times, it is left out too, named once
+    with _SETTINGS_FILE_CHANGED. When the open fails at each try, its last
+    error raises, and so does an error of the read, as the chain's read by
+    name raised them.
+    """
+    failure: OSError | None = None
+    for _ in range(_SETTINGS_FILE_READ_TRIES):
+        if not os.path.lexists(path):
+            return None
+        judged = _judge_the_users_file(path)
+        if judged.found is not UsersFile.THE_USERS:
+            _warn_settings_file_left_out_once(path, judged.found.value, _SETTINGS_FILE_LEFT_OUT[judged.found])
+            return None
+        try:
+            fd = open_fd(path, os.O_RDONLY | O_NONBLOCK)
+        except OSError as exc:
+            # Another file may have taken the name since the check, one that
+            # leads nowhere or that the user can't read: check it again.
+            failure = exc
+            continue
+        failure = None
+        with os.fdopen(fd, "rb") as stream:
+            if _opened_is_the_judged_file(fd, path, judged=judged.seen):
+                return stream.read()
+    if failure is not None:
+        raise failure
+    _warn_settings_file_left_out_once(path, "changed", _SETTINGS_FILE_CHANGED)
+    return None
+
+
+def _opened_is_the_judged_file(fd: int, path: Path, *, judged: os.stat_result | None) -> bool:
+    """Whether the file open as ``fd`` is the one check_the_users_file judged at ``path``, whose stat is ``judged``.
+
+    On macOS and Linux it must be the same file, by its device and number,
+    with the same owner, so a file another account made where the judged
+    one was never passes, even one its disk gave the same number. Windows
+    gives no such number on every disk, so there the opened file's own
+    owner must be one the check accepts (_windows_opened_file_is_the_users).
+    """
+    if judged is None:
+        return False
+    if os.name == "nt":
+        return _windows_opened_file_is_the_users(fd, path)
+    opened = os.fstat(fd)
+    return os.path.samestat(opened, judged) and opened.st_uid == judged.st_uid
+
+
+def _windows_opened_file_is_the_users(fd: int, path: Path) -> bool:
+    """Whether the Windows file open as ``fd`` at ``path`` has an owner the check accepts, read from its own handle.
+
+    The owner must be the user, Administrators or SYSTEM
+    (owner_sid_is_accepted). A disk with no access lists records no owner,
+    and neither does a share whose probe file reports a foreign owner too
+    (_share_records_no_owner), so any file there passes, as
+    _windows_file_is_the_users takes one. False when Windows won't show an
+    owner, as the check answers then.
+    """
+    import msvcrt
+
+    import ntsecuritycon
+    import pywintypes
+
+    if not _volume_keeps_acls(path):
+        return True
+    try:
+        user_sid = _windows_user_sid(relative=path.name)
+        if owner_sid_is_accepted(_handle_owner_sid(msvcrt.get_osfhandle(fd)), user_sid=user_sid):
+            return True
+        held = _open_held_windows_directory(path.parent, access=ntsecuritycon.FILE_READ_ATTRIBUTES)
+    except (OSError, pywintypes.error):
+        return False
+    try:
+        return _share_records_no_owner(path.parent, held=held, user_sid=user_sid)
+    finally:
+        held.Close()
+
+
+def _warn_settings_file_left_out_once(path: Path, reason: str, message: str) -> None:
+    """Log ``message``, which names ``path`` as its one argument, with ``reason``, once per process for that file and reason."""
+    if (str(path), reason) in _SETTINGS_FILES_WARNED:
+        return
+    _SETTINGS_FILES_WARNED.add((str(path), reason))
+    logger.warning(message, shown_from_home(path), extra={"event": "settings_file_left_out", "reason": reason})
 
 
 def shown_from_home(path: Path) -> str:
@@ -2975,16 +3121,28 @@ def _entry_is_the_users(folder: PinnedDir, name: str, *, seen: os.stat_result, f
     filesystem that records no owner from a real foreign owner
     (_records_no_owner), as for a private folder.
     """
-    link = _is_link(seen)
-    if link and not follow_links:
+    if _is_link(seen) and not follow_links:
         return False
+    return _the_users_entry(folder, name, seen=seen) is not None
+
+
+def _the_users_entry(folder: PinnedDir, name: str, *, seen: os.stat_result) -> os.stat_result | None:
+    """The stat of the regular file that the entry ``name`` in ``folder``, which lstat found as ``seen``, is or links to, when it is a file of the user's own; None when it isn't.
+
+    _entry_is_the_users with ``follow_links``. A link is followed once, and
+    the stat returned is the one judged, so a reader can tell that file from
+    one put at the name after the check (read_settings_file).
+    """
+    link = _is_link(seen)
     target = dir_stat(folder, name, follow_symlinks=True) if link else seen
     if not stat.S_ISREG(target.st_mode):
-        return False
+        return None
     if os.name == "nt":
-        return _windows_file_is_the_users(folder.path / name, link=link)
+        return target if _windows_file_is_the_users(folder.path / name, link=link) else None
     euid = os.geteuid()
-    return (seen.st_uid == euid and target.st_uid == euid) or _records_no_owner(folder)
+    if (seen.st_uid == euid and target.st_uid == euid) or _records_no_owner(folder):
+        return target
+    return None
 
 
 def _cut_second_name(folder: PinnedDir, name: str, *, seen: os.stat_result, relative: str) -> None:

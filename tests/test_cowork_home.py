@@ -285,6 +285,7 @@ _IMPORT_TIME_PATHS = r"""
 import json, os
 from pathlib import Path
 
+from cowork.common.settings import app_settings
 from cowork.common.settings.app_settings import Settings
 import cowork.migrations as migrations
 import cowork.api.v1.endpoints.settings as settings_api
@@ -297,10 +298,10 @@ from cowork.db.scoped import LOCAL_SCOPE
 paths = {
     # model_config, not _env_file_chain(): this is the value pydantic-settings
     # reads, so appending a shared path straight to model_config cannot slip
-    # past this probe.
+    # past this probe. On the desktop the files it reads checked count too.
     "dotenv_chain": [
         str(p) for p in (Settings.model_config.get("env_file") or ()) if os.path.isabs(str(p))
-    ],
+    ] + [str(p) for p in app_settings._SETTINGS_FILES_READ_CHECKED],
     "migrations_env": [str(migrations._ENV_PATH)],
     "settings_endpoint_env": [str(settings_api._ENV_PATH)],
     "memory_sources": [str(p) for p, _ in memory_migration._MIGRATION_SOURCES],

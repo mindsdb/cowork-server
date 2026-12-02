@@ -36,7 +36,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
-from cowork.common.settings.app_settings import settings_file_may_be_read, write_settings_file
+from cowork.common.settings.app_settings import read_settings_text, settings_file_may_be_read, write_settings_file
 
 logger = logging.getLogger(__name__)
 
@@ -130,15 +130,15 @@ def remove_auth_token(env_path: Path) -> bool:
     over it: a kill midway never leaves a torn .env, and a link or second
     name at env_path is replaced rather than written through.
 
-    A file the server may not read or change (settings_file_may_be_read),
-    such as one another account planted in the desktop's Cowork home while
-    an older build left it open, is left as it is, unread, with the settings
-    chain's warning. Rewriting it would make it the user's own file, which
-    the chain would then read from the next start on.
+    A file the server may not read or change (read_settings_text), such as
+    one another account planted in the desktop's Cowork home while an older
+    build left it open, is left as it is, unread, with the settings chain's
+    warning. Rewriting it would make it the user's own file, which the chain
+    would then read from the next start on.
     """
-    if not env_path.exists() or not settings_file_may_be_read(env_path):
+    existing = read_settings_text(env_path)
+    if existing is None:
         return False
-    existing = env_path.read_text(encoding="utf-8")
     kept = _TOKEN_LINE_RE.sub("", existing)
     if kept == existing:
         return False
@@ -180,12 +180,12 @@ _TOKEN_LINE_RE = re.compile(
 def _read_token(env_path: Path) -> str:
     """Extract COWORK_AUTH_TOKEN from env_path; return '' if not found.
 
-    Also '' for a file the server may not read (settings_file_may_be_read),
-    as remove_auth_token leaves one.
+    Also '' for a file the server may not read (read_settings_text), as
+    remove_auth_token leaves one.
     """
-    if not env_path.exists() or not settings_file_may_be_read(env_path):
+    text = read_settings_text(env_path)
+    if text is None:
         return ""
-    text = env_path.read_text(encoding="utf-8")
     m = _TOKEN_RE.search(text)
     return m.group(1).strip().strip('"').strip("'") if m else ""
 
@@ -200,7 +200,7 @@ def _write_token(env_path: Path, token: str) -> bool:
     if not settings_file_may_be_read(env_path):
         return False
     env_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    existing = read_settings_text(env_path) or ""
 
     if _TOKEN_RE.search(existing):
         # Replace the existing line instead of duplicating it.

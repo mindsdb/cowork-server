@@ -163,18 +163,23 @@ def app_settings_rebuilt_after_a_test_replaced_them():
 
 @pytest.fixture(autouse=True)
 def anton_env_files_put_back():
-    """Put anton's ``.env`` chain back after each test.
+    """Put anton's ``.env`` chain back after each test, and the files the server reads checked for it.
 
-    A desktop create_app edits the chain in place
+    A desktop create_app edits the chain in place and moves its files
+    outside the working folder to a source that reads them checked
     (keep_anton_settings_to_the_users_files), and a test that makes a file
     report another owner would otherwise leave it out for every later test.
     """
     from anton.config.settings import AntonSettings
 
+    from cowork.harnesses.anton_harness import settings
+
     files = AntonSettings.model_config["env_file"]
     before = list(files)
+    checked_before = list(settings._ANTON_FILES_READ_CHECKED)
     yield
     files[:] = before
+    settings._ANTON_FILES_READ_CHECKED[:] = checked_before
 
 
 @pytest.fixture(autouse=True)

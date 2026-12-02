@@ -13,7 +13,7 @@ from cowork.common.private_project import (
     shown_from_home,
 )
 from cowork.common.settings import Settings
-from cowork.common.settings.app_settings import default_publish_url
+from cowork.common.settings.app_settings import default_publish_url, settings_files_read_checked
 
 
 logger = logging.getLogger(__name__)
@@ -106,26 +106,71 @@ def make_anton_home_private() -> None:
 
 
 def keep_anton_settings_to_the_users_files() -> None:
-    """Leave out of anton's own settings every ``.env`` file that isn't the user's.
+    """Leave out of anton's own settings every ``.env`` file that isn't the user's, and read each one kept checked.
 
     anton builds its chain once, at import: the local ``.env``,
-    ``<cwd>/.anton/.env``, ``~/.anton/.env`` and ``~/.cowork/.env``. Every
-    AntonSettings this process builds, the harness's and anton's own inside a
-    turn, reads it. anton's command line checks ~/.anton before it reads the
-    chain, but this process never runs that check. So on the desktop the
-    server keeps only the chain's files that count as the user's
-    (env_file_may_be_read): the user's own, and in ``~/.anton`` root's file,
-    or a link root or an administrator made there, that the user can use and
-    no other account can have changed. It edits the chain in place, as
-    anton's own ``refuse_anton_dir_env`` edits it. The local ``.env`` stays, as in the server's own chain. The
-    caller runs it once at start, before any AntonSettings is built.
+    ``<cwd>/.anton/.env``, ``~/.anton/.env`` and ``~/.cowork/.env``, the
+    last one winning. Every AntonSettings this process builds, the
+    harness's and anton's own inside a turn, reads it again, and anton's
+    command line checks ``~/.anton`` before it reads the chain, but this
+    process never runs that check. So on the desktop the server keeps only
+    the chain's files that count as the user's (env_file_may_be_read): the
+    user's own, and in ``~/.anton`` root's file, or a link root or an
+    administrator made there, that the user can use and no other account
+    can have changed. The local ``.env``, the chain's one relative name,
+    stays, read by name, as in the server's own chain. Every AntonSettings
+    then reads each kept file checked again, from the very file the check
+    judged (_antons_settings_sources), ranked over the local ``.env``, where
+    the chain put them, so a file another account renamed over a name after
+    this check is never read either. It edits the chain in place, as
+    anton's own ``refuse_anton_dir_env`` edits it. The caller runs it once
+    at start, before any AntonSettings is built.
     """
     from anton.config.settings import AntonSettings
 
     files = AntonSettings.model_config.get("env_file")
     if not isinstance(files, list):
         return
-    files[:] = [name for name in files if not os.path.isabs(name) or env_file_may_be_read(Path(name))]
+    _ANTON_FILES_READ_CHECKED[:] = [
+        Path(name) for name in files if os.path.isabs(name) and env_file_may_be_read(Path(name))
+    ]
+    files[:] = [name for name in files if not os.path.isabs(name)]
+    _read_antons_settings_files_checked(AntonSettings)
+
+
+#: The files of anton's ``.env`` chain outside the working folder that
+#: every AntonSettings reads checked on the desktop
+#: (keep_anton_settings_to_the_users_files); none elsewhere.
+_ANTON_FILES_READ_CHECKED: list[Path] = []
+
+#: AntonSettings' own settings_customise_sources, which
+#: _antons_settings_sources wraps once it is in place.
+_antons_own_sources = None
+
+
+def _read_antons_settings_files_checked(anton_settings: type) -> None:
+    """Make ``anton_settings`` rank _ANTON_FILES_READ_CHECKED among its sources (_antons_settings_sources), once per process."""
+    global _antons_own_sources
+    own = anton_settings.settings_customise_sources.__func__
+    if own is _antons_settings_sources:
+        return
+    _antons_own_sources = own
+    anton_settings.settings_customise_sources = classmethod(_antons_settings_sources)
+
+
+def _antons_settings_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings):
+    """AntonSettings' own sources, with _ANTON_FILES_READ_CHECKED read checked just over its chain's local ``.env``.
+
+    Those files came after the local ``.env`` in anton's chain, so they
+    outrank it, and every source anton ranks over its chain still outranks
+    them (settings_files_read_checked).
+    """
+    sources = _antons_own_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings)
+    checked = settings_files_read_checked(settings_cls, dotenv_settings, files=_ANTON_FILES_READ_CHECKED)
+    if checked is None or dotenv_settings not in sources:
+        return sources
+    at = sources.index(dotenv_settings)
+    return (*sources[:at], checked, *sources[at:])
 
 
 def _users_datasources_file() -> Path:
