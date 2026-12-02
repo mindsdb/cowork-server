@@ -46,6 +46,10 @@ MAX_PART_UNITS = 38_000
 _STARTS_A_BLOCK = re.compile(r"( {4}|\t)|\s*([-*+][ \t]|\d+[.)][ \t]|#|\||```|~~~|>)")
 # A "<" that could open an HTML tag or comment: <img, <svg, </p>, <!--, <?xml.
 _TAG_START = re.compile(r"<(?=[A-Za-z/!?])")
+# A line that opens or closes a fenced code block: its fence and what follows it.
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+# Room kept in each part for closing a code block the split cuts through and reopening it in the next.
+_FENCE_ROOM = 80
 
 
 def without_images(text: str) -> str:
@@ -65,9 +69,15 @@ def _units(text: str) -> int:
 
 
 def split_text(text: str, limit: int = MAX_PART_UNITS) -> list[str]:
-    """TEXT as parts of at most LIMIT UTF-16 units: at paragraphs, then lines, then characters."""
+    """TEXT as parts of at most LIMIT UTF-16 units: at paragraphs, then lines, then characters. A code
+    block cut between parts is closed at the end of one and reopened at the start of the next, since
+    each Teams message is rendered on its own."""
     if _units(text) <= limit:
         return [text]
+    return _carry_fences(_split(text, limit - _FENCE_ROOM))
+
+
+def _split(text: str, limit: int) -> list[str]:
     parts: list[str] = []
     current = ""
     for piece in (p for paragraph in text.split("\n\n") for p in _pieces(paragraph, limit)):
@@ -80,6 +90,40 @@ def split_text(text: str, limit: int = MAX_PART_UNITS) -> list[str]:
     if current:
         parts.append(current)
     return parts
+
+
+def _carry_fences(parts: list[str]) -> list[str]:
+    carried: list[str] = []
+    reopen = None
+    for part in parts:
+        if reopen is not None:
+            part = f"{reopen}\n{part}"
+        fence = _open_fence(part)
+        if fence is None:
+            reopen = None
+        else:
+            marker, reopen = fence
+            part = f"{part}\n{marker}"
+        carried.append(part)
+    return carried
+
+
+def _open_fence(text: str) -> tuple[str, str] | None:
+    """The fence and opening line of a code block TEXT leaves open, as CommonMark reads it: closed by
+    a line of the same character at least as long, with nothing after it."""
+    opened = None
+    for line in text.split("\n"):
+        match = _FENCE.fullmatch(line)
+        if match is None:
+            continue
+        fence, rest = match.groups()
+        if opened is None:
+            if not (fence[0] == "`" and "`" in rest):
+                opening = f"{fence}{rest}"
+                opened = (fence, opening if _units(opening) <= _FENCE_ROOM // 2 else fence)
+        elif fence[0] == opened[0][0] and len(fence) >= len(opened[0]) and not rest.strip():
+            opened = None
+    return opened
 
 
 def _cut_at(line: str, limit: int) -> int:
