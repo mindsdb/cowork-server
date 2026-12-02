@@ -136,16 +136,17 @@ def remove_as_root(*paths: Path) -> None:
     _as_root("rm", "-rf", *(str(path) for path in paths))
 
 
-def report_folders_as_another_accounts(monkeypatch) -> None:
+def report_folders_as_another_accounts(monkeypatch, *, uid: int = OTHER_UID) -> None:
     """Make every open folder report another account as its owner, as a
     folder another account made does, while a file this process makes still
     reports this process's own account. That is what tells a folder another
-    account owns from a mount that records no owners."""
+    account owns from a mount that records no owners. With ``uid`` 0 each
+    reports root, as a folder a run with sudo made does."""
     real_fstat = os.fstat
 
     def fstat(fd):
         st = real_fstat(fd)
-        return with_uid(st, OTHER_UID) if stat.S_ISDIR(st.st_mode) else st
+        return with_uid(st, uid) if stat.S_ISDIR(st.st_mode) else st
 
     monkeypatch.setattr(os, "fstat", fstat)
 

@@ -6258,6 +6258,102 @@ def test_a_desktop_settings_chain_leaves_out_an_env_root_owns_that_root_alone_ca
     assert "another account owns" not in message
 
 
+_ROOTS_ANTON_HOME_LEFT_OUT = (
+    "Left ~/.anton/.env out of the settings: root owns it and the ~/.anton that holds it, as running anton with sudo "
+    "before ~/.anton existed can leave them, and Cowork takes root's entries only in a ~/.anton you own. To make "
+    '~/.anton and what it holds yours, run sudo chown -R "$USER" ~/.anton/, and restart Cowork'
+)
+
+
+@posix_only
+@pytest.mark.parametrize("case", ["roots-file-the-user-can-read", "roots-file-its-group-can-write", "roots-link"])
+def test_a_desktop_settings_chain_gives_the_chown_command_for_roots_env_in_an_anton_home_root_owns(
+    legacy_home, monkeypatch, caplog, case
+):
+    # A run of sudo anton before ~/.anton existed leaves ~/.anton itself to
+    # root, since macOS's sudo keeps HOME. The user can't remove an entry from
+    # root's folder, so the warning gives the command that makes ~/.anton and
+    # what it holds the user's, as anton's start gives it for root's
+    # ~/.anton, and never says to remove the file. Before, the warning said
+    # "Remove it, or make it yours" and named no command.
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy = legacy_home / ".anton" / ".env"
+    text = "COWORK_PROJECTS_DIR=/somewhere/projects\n"
+    if case == "roots-link":
+        mine = legacy_home / "mine.env"
+        mine.write_text(text, encoding="utf-8")
+        legacy.symlink_to(mine)
+        report_entries_as_roots(monkeypatch, ".env")
+    else:
+        legacy.write_text(text, encoding="utf-8")
+        legacy.chmod(0o664 if case == "roots-file-its-group-can-write" else 0o644)
+        report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID)
+    # ~/.anton reports root, as does every folder the check holds open.
+    report_folders_as_another_accounts(monkeypatch, uid=0)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert _env_file_chain() == [str(legacy_home / ".cowork" / ".env"), ".env"]
+    [(reason, shown, message)] = _settings_left_out(caplog)
+    assert shown == "~/.anton/.env"
+    if case == "roots-file-its-group-can-write":
+        # Another account may have written it, so the warning asks the user
+        # to check it before the command makes it theirs.
+        assert reason == "roots_writable"
+        assert "check what it holds before you make it yours" in message
+    else:
+        assert reason == "roots_anton_home"
+        assert message.startswith(_ROOTS_ANTON_HOME_LEFT_OUT)
+    assert 'sudo chown -R "$USER" ~/.anton/' in message
+    assert "Remove it" not in message
+    assert "another account" not in message.split(". ")[0]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_desktop_server_gives_the_chown_command_for_roots_datasources_file_in_an_anton_home_root_owns(
+    home_with_anton, monkeypatch, caplog
+):
+    # Root's datasources.md in a ~/.anton root owns is left out, and the
+    # warning and a connect's refusal give the command that makes ~/.anton
+    # and what it holds the user's, never "Remove it".
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness.settings import (
+        keep_anton_datasources_to_the_users_file,
+        refuse_rewriting_another_accounts_datasources,
+    )
+
+    engines = home_with_anton / ".anton" / "datasources.md"
+    engines.write_text(_ROOTS_ENGINE, encoding="utf-8")
+    engines.chmod(0o644)
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
+    report_entries_as_roots(monkeypatch, "datasources.md", gid=OTHER_GID)
+    report_folders_as_another_accounts(monkeypatch, uid=0)
+    caplog.set_level(logging.WARNING, logger="cowork.harnesses.anton_harness.settings")
+
+    keep_anton_datasources_to_the_users_file()
+
+    [left_out] = [record for record in caplog.records if getattr(record, "event", None) == "datasources_file_left_out"]
+    assert left_out.reason == "roots_anton_home"
+    assert left_out.getMessage().startswith(
+        "Left anton's datasources.md out of the data sources: root owns it and the ~/.anton that holds it, as "
+        "running anton with sudo before ~/.anton existed can leave them, and Cowork takes root's entries only in a "
+        '~/.anton you own. To make ~/.anton and what it holds yours, run sudo chown -R "$USER" ~/.anton/, and '
+        "restart Cowork"
+    )
+    refusal = refuse_rewriting_another_accounts_datasources("acme-warehouse")
+    assert refusal is not None
+    assert refusal.startswith(
+        "~/.anton/datasources.md belongs to root, and so does the ~/.anton that holds it, as running anton with "
+        "sudo before ~/.anton existed can leave them, so Cowork won't add the acme-warehouse engine to it. To make "
+        '~/.anton and what it holds yours, run sudo chown -R "$USER" ~/.anton/, and try again.'
+    )
+    for text in (left_out.getMessage(), refusal):
+        assert "Remove it" not in text
+    assert "run_the_users_check" not in DatasourceRegistry().get("postgres").test_snippet
+
+
 @posix_only
 def test_a_projects_anton_keeps_the_strict_rule_for_an_env_root_owns(project, monkeypatch):
     # A project's .anton never takes root's entries, as its walk refuses

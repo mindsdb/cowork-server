@@ -221,6 +221,12 @@ _DATASOURCES_FILE_LEFT_OUT = {
         "Left anton's datasources.md out of the data sources: root or an administrator made it, and Cowork "
         "couldn't check what it leads to. Restart Cowork to try again"
     ),
+    UsersFile.ROOTS_ANTON_HOME: (
+        "Left anton's datasources.md out of the data sources: root owns it and the ~/.anton that holds it, as "
+        "running anton with sudo before ~/.anton existed can leave them, and Cowork takes root's entries only in "
+        f"a ~/.anton you own. To make ~/.anton and what it holds yours, run {ROOTS_ANTON_HOME_FIX}, and restart "
+        "Cowork"
+    ),
     UsersFile.OTHER_NAME: (
         "Left anton's datasources.md out of the data sources: root or an administrator owns it, and it has "
         "another name, which another account may have made. Delete it, with sudo if root owns the folder that "
@@ -260,6 +266,11 @@ _DATASOURCES_FILE_NOT_REWRITTEN = {
     UsersFile.UNCHECKED: (
         "{shown} is a link root or an administrator made, and Cowork couldn't check what it leads to, so Cowork "
         "won't add the {engine} engine to it. Try again."
+    ),
+    UsersFile.ROOTS_ANTON_HOME: (
+        "{shown} belongs to root, and so does the ~/.anton that holds it, as running anton with sudo before "
+        "~/.anton existed can leave them, so Cowork won't add the {engine} engine to it. To make ~/.anton and what "
+        f"it holds yours, run {ROOTS_ANTON_HOME_FIX}, and try again."
     ),
     UsersFile.OTHER_NAME: (
         "{shown} belongs to root or an administrator and has another name, which another account may have made, "
