@@ -976,7 +976,7 @@ class AntonChannelRuntime:
                 stream = None
                 failure_message = PROJECT_FILES_REFUSED_MESSAGE
             try:
-                if stream is not None:
+                if failure_message is None:
                     async for _chunk in harness.formatter(stream, harness_id, event_sink):
                         pass
             except RemoteTurnFailed as exc:
