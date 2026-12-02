@@ -244,6 +244,28 @@ def anton_private_home_put_back():
 
 
 @pytest.fixture(autouse=True)
+def anton_datasources_file_put_back():
+    """Put back where anton's registry reads the user's engines after each test, and the reasons named for that file.
+
+    A desktop create_app points DatasourceRegistry._USER_PATH at a checked
+    read of that test's ``~/.anton/datasources.md``, or at os.devnull, for
+    the whole process (keep_anton_datasources_to_the_users_file), and names
+    a file it leaves out once per process. Left set, a later test on the
+    same worker would read the earlier test's home, or miss a warning.
+    """
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness import settings
+
+    path = DatasourceRegistry._USER_PATH
+    warned = set(settings._DATASOURCES_FILE_WARNED)
+    yield
+    DatasourceRegistry._USER_PATH = path
+    settings._DATASOURCES_FILE_WARNED.clear()
+    settings._DATASOURCES_FILE_WARNED.update(warned)
+
+
+@pytest.fixture(autouse=True)
 def close_coding_services():
     yield
     from tests.support.coding.service_fakes import close_services
