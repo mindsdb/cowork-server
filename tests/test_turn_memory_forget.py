@@ -384,6 +384,42 @@ def _alices_project_rule(engine, text: str = "Deploy on green only"):
     return project
 
 
+def test_a_project_profile_is_dropped_and_valid_siblings_can_be_saved_and_forgotten(org_engine, caplog):
+    alice = _scoped(org_engine, ALICE)
+    project = ProjectService(alice).create_project("chart-style")
+    access = _access(alice)
+    target = "Use teal for the chart bars"
+    control = "Title reports Cedar"
+    personal = "Prefer Celsius everywhere"
+    legacy = "Name: Alice"
+    ambiguous = "My private nickname is Clover"
+    entries = [
+        {"text": ambiguous, "kind": "profile", "scope": "project"},
+        {"text": target, "kind": "always", "scope": "project"},
+        {"text": control, "kind": "always", "scope": "project"},
+        {"text": personal, "kind": "profile", "scope": "global"},
+        {"text": legacy, "kind": "profile"},
+    ]
+    assert apply_turn_memory(alice.scope, project.path, entries, access=access, project_id=project.id) == 4
+    [warning] = _refusals(caplog)
+    assert (warning.event, warning.count) == ("turn_memory_project_profile_dropped", 1)
+    assert ambiguous not in str(vars(warning))
+
+    memory = build_turn_memory(alice.scope, project.path)
+    assert all(ambiguous not in content for slots in memory.values() for content in slots.values())
+    assert target in memory["project"]["rules"] and control in memory["project"]["rules"]
+    assert "profile" not in memory["project"]
+    profile = memory["global"]["profile"]
+    assert personal in profile and legacy in profile
+    assert target not in profile and control not in profile
+
+    assert apply_turn_forget(alice.scope, project.path, [{"text": target, "scope": "project"}],
+                             access=access, project_id=project.id) == 1
+    memory = build_turn_memory(alice.scope, project.path)
+    assert target not in memory["project"]["rules"] and control in memory["project"]["rules"]
+    assert memory["global"]["profile"] == profile
+
+
 def test_a_project_rule_is_removed_by_its_author(org_engine, caplog):
     project = _alices_project_rule(org_engine)
     alice = _scoped(org_engine, ALICE)
@@ -562,14 +598,17 @@ def test_moving_a_turn_preserves_both_project_stores_and_applies_personal_change
     entries = [{"text": "Use teal", "scope": scope} for scope in ("project", "global")]
     ResponsesHandler._persist_turn_memory_forget(actor, conversation.id, entries, access.principal, target.project_id)
     entries = [{"text": "Use amber", "kind": "always", "scope": scope} for scope in ("project", "global")]
+    entries.append({"text": "Use violet for project charts", "kind": "profile", "scope": "project"})
     ResponsesHandler._persist_turn_memory(actor, conversation.id, entries, access.principal, target.project_id)
 
     for project in (source, destination):
         rules = _project_rules(actor.scope, project)
         assert "Use teal" in rules
         assert "Use amber" not in rules
+        assert "Use violet" not in rules
     assert "Use teal" not in _global(actor.scope)["rules"]
     assert "Use amber" in _global(actor.scope)["rules"]
+    assert "Use violet" not in _global(actor.scope).get("profile", "")
 
 
 # The wire: where the pod's memory_forget event is consumed

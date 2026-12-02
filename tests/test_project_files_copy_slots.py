@@ -27,11 +27,6 @@ def member(index: int) -> TenantScope:
     return TenantScope(org_mode=True, org_id="org-1", user_id=f"member-{index}")
 
 
-@pytest.fixture(autouse=True)
-def one_second_wait(monkeypatch):
-    monkeypatch.setattr(db_session.settings.database, "pool_timeout", 1)
-
-
 def test_the_copy_slots_default_to_8_and_read_the_environment(monkeypatch):
     monkeypatch.delenv("COWORK_TURN_PROJECT_FILES_COPY_SLOTS", raising=False)
     assert TurnQueueSettings().project_files_copy_slots == 8
@@ -66,22 +61,28 @@ async def test_full_copy_slots_leave_the_file_store_to_everyone_else_and_refuse_
         release.wait(timeout=30)
         return index
 
-    loop = asyncio.get_running_loop()
-    began = loop.time()
+    # Start the holders before timing the contenders, so the setup doesn't
+    # spend their one-second slot deadline on thread startup.
     copies = [
         asyncio.create_task(run_efs_copy(lambda index=index: copying(index), scope=member(index)))
-        for index in range(20)
+        for index in range(slots)
     ]
     try:
         for _ in range(slots):
-            await asyncio.to_thread(started.acquire)
+            assert await asyncio.to_thread(started.acquire, True, 5), "a copy worker never started"
+        monkeypatch.setattr(db_session.settings.database, "pool_timeout", 1)
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        waiting = [
+            asyncio.create_task(run_efs_copy(lambda index=index: copying(index), scope=member(index)))
+            for index in range(slots, 20)
+        ]
+        copies.extend(waiting)
         await asyncio.sleep(0.2)
         assert units._efs_slots().borrowed_tokens == slots
 
         assert await asyncio.wait_for(run_efs(lambda: "bob", scope=BOB), timeout=0.5) == "bob"
 
-        waiting = [copy for index, copy in enumerate(copies) if index not in ran]
-        assert len(waiting) == 20 - slots
         await asyncio.wait(waiting, timeout=3)
         assert all(isinstance(copy.exception(), FilesystemBusy) for copy in waiting)
         assert 0.8 <= loop.time() - began <= 2.5
@@ -109,7 +110,8 @@ async def test_a_copy_refused_for_a_copy_slot_names_the_copy_slots_and_whose_cop
 
     held = asyncio.create_task(run_efs_copy(copying, scope=member(0)))
     try:
-        await asyncio.to_thread(started.acquire)
+        assert await asyncio.to_thread(started.acquire, True, 5), "the copy worker never started"
+        monkeypatch.setattr(db_session.settings.database, "pool_timeout", 1)
         with pytest.raises(FilesystemBusy) as refused:
             await run_efs_copy(lambda: "a second copy", scope=member(1))
         with pytest.raises(FilesystemBusy) as channel_refused:

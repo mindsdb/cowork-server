@@ -201,11 +201,6 @@ class _WireEngram(BaseModel):
         return value[:64]
 
     @property
-    def targets_project(self) -> bool:
-        """Identity is global-only; everything else honours the declared scope."""
-        return self.kind != "profile" and self.scope == "project"
-
-    @property
     def slot(self) -> MemorySlot:
         return MemorySlot.LESSONS if self.kind == "lesson" else MemorySlot.RULES
 
@@ -229,15 +224,26 @@ def _validated_engrams(entries: list[dict]) -> list[_WireEngram]:
     text is only forged structure, is skipped here rather than at a slot file.
     """
     validated: list[_WireEngram] = []
+    project_profiles = 0
     for raw in entries:
         try:
             entry = _WireEngram.model_validate(raw)
         except ValidationError:
             continue
+        if entry.kind == "profile" and entry.scope == "project":
+            # Older pods defaulted a missing tool scope to project, even for
+            # personal facts. Neither tier is safe to infer from this pair.
+            project_profiles += 1
+            continue
         text = _one_line(entry.text)
         if not text:
             continue
         validated.append(entry.model_copy(update={"text": text}))
+    if project_profiles:
+        logger.warning(
+            "Dropped remote-turn profile entries with project scope",
+            extra={"event": "turn_memory_project_profile_dropped", "count": project_profiles},
+        )
     return validated
 
 
@@ -319,16 +325,18 @@ def apply_turn_memory(
     from anton.core.memory.hippocampus import Hippocampus
 
     validated = _validated_engrams(entries)
+    if not validated:
+        return 0
 
     global_hc = Hippocampus(GlobalMemoryStore(scope=scope).root)
     applied = 0
     for entry in validated:
-        if entry.targets_project:
+        if entry.scope == "project":
             continue
         _encode_engram(global_hc, entry)
         applied += 1
 
-    project_entries = [entry for entry in validated if entry.targets_project]
+    project_entries = [entry for entry in validated if entry.scope == "project"]
     if not project_entries:
         return applied
     if project_path is None:

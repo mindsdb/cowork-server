@@ -138,7 +138,10 @@ async def test_a_browser_or_scheduled_turns_job_says_whether_memory_is_writable(
         memory_case.project.id, memory_case.project.name = uuid4(), "destination"
         monkeypatch.setattr(responses_mod, "get_user_settings", lambda scope=None: UserSettings(memory_enabled=True))
         yield "turn_memory_forget", {"entries": [{"text": "Use teal", "scope": "global"}]}
-        yield "turn_memory", {"entries": [{"text": "Use teal", "scope": "global", "kind": "always"}]}
+        yield "turn_memory", {"entries": [
+            {"text": "Use teal", "scope": "global", "kind": "always"},
+            {"text": "Use violet for project charts", "scope": "project", "kind": "profile"},
+        ]}
         yield "turn_completed", {}
 
     monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
