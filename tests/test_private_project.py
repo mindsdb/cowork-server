@@ -5337,6 +5337,29 @@ def test_a_desktop_antons_settings_never_read_an_env_another_account_renamed_ove
     assert AntonSettings.model_config["env_file"] == [".env"]
 
 
+@posix_only
+def test_a_second_keep_of_antons_settings_still_reads_the_files_the_first_kept(legacy_home, monkeypatch):
+    # The first call moves the chain's files outside the working folder to the
+    # source that reads them checked, so a second call, as from an app built
+    # twice in one process, finds only the local .env.
+    from anton.config.settings import AntonSettings
+
+    from cowork.harnesses.anton_harness.settings import keep_anton_settings_to_the_users_files
+
+    env = legacy_home / ".cowork" / ".env"
+    env.parent.mkdir()
+    env.write_text("ANTON_PLANNING_MODEL=checked-by-the-server\n", encoding="utf-8")
+    monkeypatch.chdir(legacy_home)
+    monkeypatch.setitem(AntonSettings.model_config, "env_file", [".env", str(env)])
+    monkeypatch.delenv("ANTON_PLANNING_MODEL", raising=False)
+
+    keep_anton_settings_to_the_users_files()
+    keep_anton_settings_to_the_users_files()
+
+    assert AntonSettings().planning_model == "checked-by-the-server"
+    assert AntonSettings.model_config["env_file"] == [".env"]
+
+
 _A_START_OF_THE_INSTALLED_SERVER = """
 import json
 import os

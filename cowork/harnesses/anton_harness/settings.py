@@ -124,17 +124,19 @@ def keep_anton_settings_to_the_users_files() -> None:
     the chain put them, so a file another account renamed over a name after
     this check is never read either. It edits the chain in place, as
     anton's own ``refuse_anton_dir_env`` edits it. The caller runs it once
-    at start, before any AntonSettings is built.
+    at start, before any AntonSettings is built. A later call that finds
+    no name outside the working folder in the chain, as the first call
+    left it, keeps the files that call kept.
     """
     from anton.config.settings import AntonSettings
 
     files = AntonSettings.model_config.get("env_file")
     if not isinstance(files, list):
         return
-    _ANTON_FILES_READ_CHECKED[:] = [
-        Path(name) for name in files if os.path.isabs(name) and env_file_may_be_read(Path(name))
-    ]
-    files[:] = [name for name in files if not os.path.isabs(name)]
+    outside = [Path(name) for name in files if os.path.isabs(name)]
+    if outside:
+        _ANTON_FILES_READ_CHECKED[:] = [path for path in outside if env_file_may_be_read(path)]
+        files[:] = [name for name in files if not os.path.isabs(name)]
     _read_antons_settings_files_checked(AntonSettings)
 
 
