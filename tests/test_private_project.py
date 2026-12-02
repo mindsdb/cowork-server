@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -5318,6 +5319,8 @@ def test_a_desktop_settings_chain_leaves_out_a_link_root_made_that_changes_while
     target.chmod(0o644)
     legacy = legacy_home / ".anton" / ".env"
     legacy.symlink_to(target)
+    # The change time the check reads in its first lstat.
+    checked_ctime = os.lstat(legacy).st_ctime_ns
     report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID, link_targets=True)
     report_paths_as(monkeypatch, target, uid=0, gid=OTHER_GID)
     real_resolve = private_project._resolve_link
@@ -5330,7 +5333,12 @@ def test_a_desktop_settings_chain_leaves_out_a_link_root_made_that_changes_while
             os.replace(swapped, legacy)
         else:
             # Its change time moves, as a chown of the link would move it.
-            os.utime(legacy, follow_symlinks=False)
+            # A kernel stamps it from a clock that may tick only every few
+            # milliseconds, so the link is touched until the stamp moves.
+            deadline = time.monotonic() + 5
+            while os.lstat(legacy).st_ctime_ns == checked_ctime and time.monotonic() < deadline:
+                os.utime(legacy, follow_symlinks=False)
+            assert os.lstat(legacy).st_ctime_ns != checked_ctime
         return resolved
 
     monkeypatch.setattr(private_project, "_resolve_link", resolve_then_change)
