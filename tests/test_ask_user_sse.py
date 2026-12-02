@@ -70,6 +70,17 @@ async def test_ask_user_carries_a_self_contained_payload():
         {"value": "pg", "label": "postgres", "detail": "primary"},
         {"value": "my", "label": "mysql", "detail": ""},
     ]
+    assert "summary" not in data, "only an approval card names a change"
+
+
+async def test_an_approval_card_carries_its_change_in_one_line():
+    # anton's ApprovalRequest.summary; a stand-in until the pinned anton has it.
+    card = SimpleNamespace(
+        prompt="**Approve this change?**", select="one", allow_custom=False, timeout_s=300, options=(),
+        summary="delete `report.pdf`",
+    )
+    frames, _ = await _events(StreamAskUser(id="write:a", request=card))
+    assert _payload(frames, "response.ask_user")["summary"] == "delete `report.pdf`"
 
 
 async def test_ask_user_answered_carries_the_outcome():
