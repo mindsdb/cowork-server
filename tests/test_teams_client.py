@@ -343,6 +343,34 @@ async def test_a_markup_heavy_answer_is_split_by_its_size_once_tags_are_escaped(
     await client.aclose()
 
 
+async def test_a_code_example_split_across_messages_stays_code_in_each(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    # Each "<" becomes "&lt;", so the example outgrows one message after escaping.
+    example = "\n".join(f"<tr><td>{n}</td></tr>" for n in range(2_000))
+    text = f"Here is the table:\n\n```html\n{example}\n```\n\nThat's all."
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text)
+
+    texts = [json.loads(req.content)["text"] for req in teams.requests]
+    assert len(texts) == 2
+    first, second = texts
+    assert first.startswith("Here is the table:\n\n```html\n") and first.endswith("&lt;/tr>\n```")
+    assert second.startswith("```html\n&lt;tr>") and second.endswith("```\n\nThat's all.")
+    assert first.removesuffix("\n```") + "\n" + second.removeprefix("```html\n") == sdk.without_images(text)
+    assert all(len(req.content.decode().encode("utf-16-le")) < 100_000 for req in teams.requests)
+    await client.aclose()
+
+
+def test_a_code_block_closed_before_the_cut_isnt_carried(sdk):
+    text = "```\nshort\n```\n\n" + "word " * 9_000
+
+    first, *rest = sdk.split_text(text, limit=30_000)
+
+    assert first == "```\nshort\n```"
+    assert rest and not any(part.startswith("```") or part.endswith("```") for part in rest)
+
+
 async def test_a_later_part_that_fails_says_the_first_went_out(sdk):
     answers = iter([httpx.Response(201, json={"id": "reply-1"}), httpx.Response(400)])
     client = _client(sdk, StandInLogin())
