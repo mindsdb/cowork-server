@@ -10,7 +10,8 @@ mode bits, and at least 0600. A link the user made to
 the user's own file keeps working, and a project folder or .anton that is
 itself a link is refused with a message that says so. Once .anton is private,
 one walk checks every entry below it the same way, behind a marker that only
-the user's own marker file satisfies.
+the user's own marker file satisfies (on Windows, one the user, Administrators
+or SYSTEM owns).
 
 Where the guard is about another account, most POSIX tests make only the folder
 or entry report another owner, while a file this process makes reports its own,

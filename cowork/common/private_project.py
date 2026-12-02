@@ -16,10 +16,11 @@ Once .anton is private, one walk checks every entry below it the same way
 (_check_tree_once), and leaves a marker so it runs only once. A use that has
 to close .anton or .anton/memory again walks again, whatever the marker says,
 since another account may have added an entry while it was open. A marker
-counts only when it is a regular file with one name, the user owns it, it has
-no group or other mode bits on POSIX, and it holds the marker's JSON body. A
-file another account planted at the marker's name, or one of the user's files
-renamed to it, never counts.
+counts only when it is a regular file with one name, the user owns it (on
+Windows, the user, Administrators or SYSTEM), it has no group or other mode
+bits on POSIX, and it holds the marker's JSON body. A file another account
+planted at the marker's name, or one of the user's files renamed to it, never
+counts.
 
 A filesystem that keeps no modes, such as WSL's ``/mnt/c``, exFAT or an SMB
 share, or a Windows drive with no access lists, such as FAT or exFAT, leaves
@@ -36,7 +37,10 @@ same access-list cases (sddl_is_owner_only).
 A file in a folder the user had before the upgrade, such as ~/.anton/.env or
 the OAuth state file in the Cowork home, is read only when it is the user's
 own (is_the_users_file, read_the_users_file): a regular file the user owns,
-judged by the same owner rules and probe. A folder there whose files the
+judged by the same owner rules and probe. In ~/.anton on macOS and Linux, a
+settings file root left there, or a link root or an administrator made there,
+counts too when the user can use what it holds and no other account can have
+changed it (check_the_users_file). A folder there whose files the
 server or anton reads by name, such as the global memory tier or a skill, is
 used only while every entry in it is the user's (first_entry_not_the_users).
 A file the server appends to there by its fixed name, such as a turn's
@@ -1983,11 +1987,12 @@ def _enter_skills_root(
 
     A regular file at ``source`` is NOT_A_FOLDER, and a FIFO, a socket or a
     device is NOT_A_FILE_OR_FOLDER, both by the lstat, before anything opens
-    it. A real folder must be the user's (_skill_entry_owner). A link must be
-    the user's own, by its own owner, and lead to a folder
-    the user owns. A link that root or an administrator made, with one name,
-    and the user's own link to a folder root or an administrator owns, such
-    as a library installed under /opt, are judged by where they lead
+    it. A real folder must be the user's, by the owner of the folder opened
+    (_skill_entry_owner). The user's own link, by its own owner, is followed
+    to a folder the user owns. A link that root or an administrator made,
+    with one name, and the user's own link to a folder root or an
+    administrator owns, such as a library installed under /opt, are judged
+    by where they lead
     (_skill_link_leads_to): through no folder another account can write, to
     a folder of the user's or to root's or an administrator's with no group
     or other write bit that the user can read and search. The folder is then
@@ -3658,9 +3663,10 @@ def _extended_path(path: str | Path) -> str:
 def _is_tree_marker(protected: _Protected, name: str, *, relative: str) -> bool:
     """Whether ``name`` in the private folder holds the walk's own marker.
 
-    It does only when it is a regular file with one name, the user owns it,
-    it has no group or other mode bits on POSIX, and it holds a marker's JSON
-    body (PrivateTreeMarker). A file another account planted at the name, or
+    It does only when it is a regular file with one name, the user owns it
+    (on Windows, the user, Administrators or SYSTEM; _owns_marker), it has no
+    group or other mode bits on POSIX, and it holds a marker's JSON body
+    (PrivateTreeMarker). A file another account planted at the name, or
     one of the user's files renamed to it, never counts. The owner check is
     skipped where the filesystem records no owner, and the mode check where it
     keeps no modes. On Windows a marker whose owner Windows won't show the user
@@ -3702,7 +3708,13 @@ def _is_tree_marker(protected: _Protected, name: str, *, relative: str) -> bool:
 
 
 def _owns_marker(folder: PinnedDir, name: str, *, seen: os.stat_result, relative: str) -> bool:
-    """Whether the user owns the marker ``name`` in ``folder``; on Windows, an owner Windows won't show refuses."""
+    """Whether the user owns the marker ``name`` in ``folder`` (on Windows, the user, Administrators or SYSTEM).
+
+    On POSIX only the user's own uid counts, so root's marker doesn't. On
+    Windows an elevated run's files belong to Administrators, which counts
+    like root, and a marker whose owner Windows won't show the user refuses
+    the folder, named by ``relative``.
+    """
     if os.name != "nt":
         return seen.st_uid == os.geteuid()
     import pywintypes

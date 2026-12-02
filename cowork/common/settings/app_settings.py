@@ -390,7 +390,10 @@ def settings_file_may_be_read(path: Path) -> bool:
     desktop (_launcher_keeps_folders_private) it is always True. On the
     desktop it is True only for a missing file or one that counts as the
     user's (env_file_may_be_read, which logs a file it leaves out), such as
-    the user's own, or a ``~/.anton/.env`` root made that the user can read.
+    the user's own, or a ``~/.anton/.env`` root made that the user can read
+    and that its group and others can't write, or that a link root or an
+    administrator made there leads to through no folder another account can
+    write (check_the_users_file).
     Every reader and writer of ``<COWORK_HOME>/.env`` and the legacy
     ``~/.anton/.env`` asks here, as the settings chain does
     (_env_file_chain): a file another account planted is then never read,

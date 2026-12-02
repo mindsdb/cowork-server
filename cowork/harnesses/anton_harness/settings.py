@@ -113,9 +113,11 @@ def keep_anton_settings_to_the_users_files() -> None:
     AntonSettings this process builds, the harness's and anton's own inside a
     turn, reads it. anton's command line checks ~/.anton before it reads the
     chain, but this process never runs that check. So on the desktop the
-    server keeps only the chain's files that are the user's own
-    (env_file_may_be_read), in place, as anton's own ``refuse_anton_dir_env``
-    edits it. The local ``.env`` stays, as in the server's own chain. The
+    server keeps only the chain's files that count as the user's
+    (env_file_may_be_read): the user's own, and in ``~/.anton`` root's file,
+    or a link root or an administrator made there, that the user can use and
+    no other account can have changed. It edits the chain in place, as
+    anton's own ``refuse_anton_dir_env`` edits it. The local ``.env`` stays, as in the server's own chain. The
     caller runs it once at start, before any AntonSettings is built.
     """
     from anton.config.settings import AntonSettings
