@@ -546,9 +546,13 @@ def _launcher_keeps_folders_private() -> bool:
     the trust of identity headers as on. So an org pod, a self-hosted
     container or a server that trusts identity headers keeps its
     operator's files as they are, even with COWORK_PRIVATE_PROJECT_DIRS
-    set. AppSettings.protect_desktop_project_dirs is this same answer, so a
-    ``.env`` file never decides it: on the desktop the start's load of the
-    ``.env`` above the package adds none of the four (load_env_file).
+    set. AppSettings.protect_desktop_project_dirs is this same answer. On
+    the desktop a ``.env`` file never decides it, since the start's load of
+    the ``.env`` above the package adds none of the four (load_env_file).
+    Off the desktop that load adds the file's lines by name, as before, so a
+    ``COWORK_PRIVATE_PROJECT_DIRS=true`` line there can turn the answer on
+    for the rest of the run, though never off. The env-file chain, fixed at
+    import, still reads its files by name then (_SETTINGS_FILES_READ_CHECKED).
     """
     return keeps_desktop_folders_private(
         private_project_dirs=_launch_flag("COWORK_PRIVATE_PROJECT_DIRS") is True,
@@ -1356,11 +1360,15 @@ class AppSettings(Settings):
         org mode, a self-hosted deployment and one that trusts identity
         headers keep the operator's modes on project folders. It is the very
         answer the env-file chain's reader and writer read, from the launch
-        environment alone, so the two gates never differ. A ``.env`` file
-        doesn't decide it, even where it sets COWORK_TENANCY_MODE,
+        environment, so the two gates never differ. On the desktop a ``.env``
+        file doesn't decide it, even where it sets COWORK_TENANCY_MODE,
         COWORK_DEPLOYMENT_KIND or COWORK_TRUST_IDENTITY_HEADERS for the rest
         of the settings: agent code can write ``<COWORK_HOME>/.env``, and a
         line there would otherwise turn the desktop's checks off for the run.
+        Off the desktop the start loads the ``.env`` above the package by
+        name, as before, so a ``COWORK_PRIVATE_PROJECT_DIRS=true`` line there
+        can turn it on for the rest of the run, never off
+        (_launcher_keeps_folders_private).
         """
         return _launcher_keeps_folders_private()
 
