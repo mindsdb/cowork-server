@@ -1053,22 +1053,23 @@ class UsersFile(StrEnum):
     #: made there that the user can use (_roots_file_in_the_anton_home).
     THE_USERS = "the_users"
     #: In ``~/.anton``, a file root made there that the user can't read, or
-    #: a link root made there to an entry the user can't read or reach, to
-    #: nothing, or to one that is neither a file nor a folder, as running
-    #: anton with sudo can leave one. It is left unread.
+    #: a link root or an administrator made there to an entry the user can't
+    #: read or reach, to nothing, to a folder, or to one that is neither a
+    #: file nor a folder, as running anton with sudo can leave one. It is
+    #: left unread.
     ROOTS_UNREADABLE = "roots_unreadable"
-    #: In ``~/.anton``, a file root made there, or a file a link root made
-    #: there leads to, that root or an administrator owns and whose group or
-    #: others can write it. Another account may have written it, so it is
-    #: left unread.
+    #: In ``~/.anton``, a file root made there, or a file a link root or an
+    #: administrator made there leads to, that root or an administrator owns
+    #: and whose group or others can write it. Another account may have
+    #: written it, so it is left unread.
     ROOTS_WRITABLE = "roots_writable"
-    #: In ``~/.anton``, a link root made there that leads through a folder
-    #: another account can write, or to an entry another account owns. It is
-    #: left unread.
+    #: In ``~/.anton``, a link root or an administrator made there that leads
+    #: through a folder another account can write, or to an entry another
+    #: account owns. It is left unread.
     ROOTS_LINK_REFUSED = "roots_link_refused"
-    #: In ``~/.anton``, a link root made there whose resolution failed for a
-    #: reason another try may not meet, such as EIO or EMFILE. It is left
-    #: unread.
+    #: In ``~/.anton``, a link root or an administrator made there whose
+    #: resolution failed for a reason another try may not meet, such as EIO,
+    #: EMFILE or ENAMETOOLONG. It is left unread.
     UNCHECKED = "unchecked"
     #: Anything else, such as another account's file, or a link to one.
     NOT_THE_USERS = "not_the_users"
@@ -1118,13 +1119,13 @@ def _roots_file_in_the_anton_home(path: Path) -> UsersFile:
       read. One that leads through such a folder, or to another account's
       entry, is ROOTS_LINK_REFUSED. One that leads to root's or an
       administrator's entry with a write bit is ROOTS_WRITABLE, and one that
-      leads to an entry the user can't read or reach, to nothing or to
-      neither a file nor a folder is ROOTS_UNREADABLE. Any other failure of
-      its resolution, such as EIO, is UNCHECKED.
+      leads to an entry the user can't read or reach, to nothing, to a folder
+      or to neither a file nor a folder is ROOTS_UNREADABLE. Any other
+      failure of its resolution, such as EIO, is UNCHECKED.
 
     Anything else is NOT_THE_USERS: a file root owns with another name, which
     any account can give root's file on macOS, the user's own link to a file
-    that isn't the user's, a link to a folder, a file in any other folder,
+    that isn't the user's or to a folder, a file in any other folder,
     such as a project's ``.anton`` or the Cowork home, and every file for a
     process that runs as root. So is a file that can't be read, here or by
     an lstat.
@@ -1184,8 +1185,10 @@ def _roots_link_in_the_anton_home(
     except OSError:
         return UsersFile.UNCHECKED
     if resolved.verdict is LinkVerdict.KEPT:
+        # A folder the link leads to is no settings file, so it is passed
+        # over as one the user can't read as a file.
         kept_a_file = resolved.seen is not None and stat.S_ISREG(resolved.seen.st_mode)
-        return UsersFile.THE_USERS if kept_a_file else UsersFile.NOT_THE_USERS
+        return UsersFile.THE_USERS if kept_a_file else UsersFile.ROOTS_UNREADABLE
     if resolved.verdict is LinkVerdict.REFUSED:
         return UsersFile.ROOTS_LINK_REFUSED
     if resolved.verdict is LinkVerdict.WRITABLE:
@@ -1370,20 +1373,21 @@ def _user_may_read(st: os.stat_result) -> bool:
 #: it the user's (ROOTS_ANTON_HOME_FIX).
 _SETTINGS_FILE_LEFT_OUT = {
     UsersFile.ROOTS_UNREADABLE: (
-        "Left %s out of the settings: root owns it, as running anton with sudo can leave it, and you can't "
-        f"read it. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork"
+        "Left %s out of the settings: root or an administrator left it, as running anton with sudo can, and it "
+        f"is no file you can read. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork"
     ),
     UsersFile.ROOTS_WRITABLE: (
-        "Left %s out of the settings: root owns it, as running anton with sudo can leave it, and its group or "
-        f"others can write it. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork"
+        "Left %s out of the settings: root or an administrator left it, as running anton with sudo can, and its "
+        f"group or others can write it or the file it leads to. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and "
+        "restart Cowork"
     ),
     UsersFile.ROOTS_LINK_REFUSED: (
-        "Left %s out of the settings: root made it, and another account owns or can change what it leads to. "
-        f"Run {ROOTS_ANTON_HOME_FIX} to make it yours, then delete it, and restart Cowork"
+        "Left %s out of the settings: root or an administrator made it, and another account owns or can change "
+        f"what it leads to. Run {ROOTS_ANTON_HOME_FIX} to make it yours, then delete it, and restart Cowork"
     ),
     UsersFile.UNCHECKED: (
-        "Left %s out of the settings: root made it, and Cowork couldn't check what it leads to. "
-        "Restart Cowork to try again"
+        "Left %s out of the settings: root or an administrator made it, and Cowork couldn't check what it leads "
+        "to. Restart Cowork to try again"
     ),
     UsersFile.NOT_THE_USERS: (
         "Left %s out of the settings: another account owns it, or it is a link to a file that isn't "

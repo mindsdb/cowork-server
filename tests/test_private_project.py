@@ -4821,7 +4821,7 @@ def test_a_desktop_settings_chain_leaves_out_a_legacy_env_root_made_that_the_use
     assert _env_file_chain() == [str(legacy_home / ".cowork" / ".env"), ".env"]
     [(reason, shown, message)] = _settings_left_out(caplog)
     assert (reason, shown) == ("roots_unreadable", "~/.anton/.env")
-    assert 'root owns it, as running anton with sudo can leave it' in message
+    assert "root or an administrator left it, as running anton with sudo can, and it is no file you can read" in message
     assert 'run sudo chown -R "$USER" ~/.anton/, and restart Cowork' in message
 
 
@@ -4909,8 +4909,9 @@ def test_a_desktop_settings_chain_leaves_out_a_legacy_env_root_made_that_its_gro
     [(reason, shown, message)] = _settings_left_out(caplog)
     assert (reason, shown) == (left_out, "~/.anton/.env")
     assert message == (
-        "Left ~/.anton/.env out of the settings: root owns it, as running anton with sudo can leave it, and its "
-        'group or others can write it. To make it yours, run sudo chown -R "$USER" ~/.anton/, and restart Cowork'
+        "Left ~/.anton/.env out of the settings: root or an administrator left it, as running anton with sudo can, "
+        "and its group or others can write it or the file it leads to. To make it yours, run "
+        'sudo chown -R "$USER" ~/.anton/, and restart Cowork'
     )
 
 
@@ -5003,14 +5004,49 @@ def test_a_desktop_settings_chain_judges_a_link_root_made_in_the_anton_home_by_w
     assert (reason, shown) == (left_out, "~/.anton/.env")
     if left_out == "roots_link_refused":
         assert message == (
-            "Left ~/.anton/.env out of the settings: root made it, and another account owns or can change what "
-            'it leads to. Run sudo chown -R "$USER" ~/.anton/ to make it yours, then delete it, and restart Cowork'
+            "Left ~/.anton/.env out of the settings: root or an administrator made it, and another account owns or "
+            'can change what it leads to. Run sudo chown -R "$USER" ~/.anton/ to make it yours, then delete it, and '
+            "restart Cowork"
         )
     elif left_out == "unchecked":
         assert message.endswith("Cowork couldn't check what it leads to. Restart Cowork to try again")
     else:
         assert message.endswith('run sudo chown -R "$USER" ~/.anton/, and restart Cowork')
     assert "Remove it" not in message
+
+
+@posix_only
+@pytest.mark.parametrize("leads_to", ["a-folder", "a-device"])
+def test_a_desktop_settings_chain_passes_over_a_link_root_made_that_leads_to_no_file(
+    legacy_home, monkeypatch, caplog, leads_to
+):
+    # Root's link to its own folder, or to a device, holds nothing that could
+    # be another account's, and it is no settings file either: it is passed
+    # over alone with the command, never refused with "Remove it".
+    from cowork.common.settings.app_settings import _env_file_chain
+
+    legacy_home.chmod(0o755)
+    if leads_to == "a-folder":
+        target = legacy_home / "elsewhere" / "settings.d"
+        target.mkdir(parents=True)
+        target.chmod(0o755)
+        report_paths_as(monkeypatch, target, uid=0, gid=OTHER_GID)
+    else:
+        target = Path(os.devnull)
+    legacy = legacy_home / ".anton" / ".env"
+    legacy.symlink_to(target)
+    report_entries_as_roots(monkeypatch, ".env", gid=OTHER_GID, link_targets=True)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    chain = _env_file_chain()
+
+    assert chain == [str(legacy_home / ".cowork" / ".env"), ".env"]
+    [(reason, shown, message)] = _settings_left_out(caplog)
+    assert (reason, shown) == ("roots_unreadable", "~/.anton/.env")
+    assert message == (
+        "Left ~/.anton/.env out of the settings: root or an administrator left it, as running anton with sudo can, "
+        'and it is no file you can read. To make it yours, run sudo chown -R "$USER" ~/.anton/, and restart Cowork'
+    )
 
 
 @posix_only
@@ -5384,22 +5420,22 @@ def test_a_desktop_server_takes_a_datasources_file_root_made_in_the_anton_home_a
         assert "run_the_users_check" not in DatasourceRegistry().get("postgres").test_snippet
         assert [record.reason for record in left_out] == ["roots_writable"]
         assert left_out[0].getMessage() == (
-            "Left anton's datasources.md out of the data sources: root owns it, as running anton with sudo can "
-            'leave it, and its group or others can write it. To make it yours, run sudo chown -R "$USER" ~/.anton/, '
-            "and restart Cowork"
+            "Left anton's datasources.md out of the data sources: root or an administrator left it, as running anton "
+            "with sudo can, and its group or others can write it or the file it leads to. To make it yours, run "
+            'sudo chown -R "$USER" ~/.anton/, and restart Cowork'
         )
         assert refusal == (
-            "~/.anton/datasources.md belongs to root, as running anton with sudo can leave it, and its group or "
-            "others can write it, so Cowork won't add the acme-warehouse engine to it. To make it yours, run "
-            'sudo chown -R "$USER" ~/.anton/, and try again.'
+            "~/.anton/datasources.md is an entry root or an administrator left, as running anton with sudo can, and "
+            "its group or others can write it or the file it leads to, so Cowork won't add the acme-warehouse "
+            'engine to it. To make it yours, run sudo chown -R "$USER" ~/.anton/, and try again.'
         )
     else:
         assert "run_the_users_check" not in DatasourceRegistry().get("postgres").test_snippet
         assert [record.reason for record in left_out] == ["roots_unreadable"]
         assert 'run sudo chown -R "$USER" ~/.anton/, and restart Cowork' in left_out[0].getMessage()
         assert refusal == (
-            "~/.anton/datasources.md belongs to root, as running anton with sudo can leave it, and you can't "
-            "read it, so Cowork won't add the acme-warehouse engine to it. To make it yours, run "
+            "~/.anton/datasources.md is an entry root or an administrator left, as running anton with sudo can, and "
+            "it is no file you can read, so Cowork won't add the acme-warehouse engine to it. To make it yours, run "
             'sudo chown -R "$USER" ~/.anton/, and try again.'
         )
     assert engines.read_text(encoding="utf-8") == _ROOTS_ENGINE

@@ -153,21 +153,23 @@ def _datasources_file_check() -> UsersFile:
 #: check_the_users_file found.
 _DATASOURCES_FILE_LEFT_OUT = {
     UsersFile.ROOTS_UNREADABLE: (
-        "Left anton's datasources.md out of the data sources: root owns it, as running anton with sudo can "
-        f"leave it, and you can't read it. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork"
+        "Left anton's datasources.md out of the data sources: root or an administrator left it, as running anton "
+        f"with sudo can, and it is no file you can read. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart "
+        "Cowork"
     ),
     UsersFile.ROOTS_WRITABLE: (
-        "Left anton's datasources.md out of the data sources: root owns it, as running anton with sudo can "
-        f"leave it, and its group or others can write it. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and "
-        "restart Cowork"
+        "Left anton's datasources.md out of the data sources: root or an administrator left it, as running anton "
+        "with sudo can, and its group or others can write it or the file it leads to. To make it yours, run "
+        f"{ROOTS_ANTON_HOME_FIX}, and restart Cowork"
     ),
     UsersFile.ROOTS_LINK_REFUSED: (
-        "Left anton's datasources.md out of the data sources: root made it, and another account owns or can "
-        f"change what it leads to. Run {ROOTS_ANTON_HOME_FIX} to make it yours, then delete it, and restart Cowork"
+        "Left anton's datasources.md out of the data sources: root or an administrator made it, and another "
+        f"account owns or can change what it leads to. Run {ROOTS_ANTON_HOME_FIX} to make it yours, then delete "
+        "it, and restart Cowork"
     ),
     UsersFile.UNCHECKED: (
-        "Left anton's datasources.md out of the data sources: root made it, and Cowork couldn't check what it "
-        "leads to. Restart Cowork to try again"
+        "Left anton's datasources.md out of the data sources: root or an administrator made it, and Cowork "
+        "couldn't check what it leads to. Restart Cowork to try again"
     ),
     UsersFile.NOT_THE_USERS: (
         "Left anton's datasources.md out of the data sources: another account owns it, or it is a link to "
@@ -179,22 +181,23 @@ _DATASOURCES_FILE_LEFT_OUT = {
 #: first), by what check_the_users_file found; the engine is named second.
 _DATASOURCES_FILE_NOT_REWRITTEN = {
     UsersFile.ROOTS_UNREADABLE: (
-        "{shown} belongs to root, as running anton with sudo can leave it, and you can't read it, so Cowork "
-        f"won't add the {{engine}} engine to it. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and try again."
+        "{shown} is an entry root or an administrator left, as running anton with sudo can, and it is no file you "
+        "can read, so Cowork won't add the {engine} engine to it. To make it yours, run "
+        f"{ROOTS_ANTON_HOME_FIX}, and try again."
     ),
     UsersFile.ROOTS_WRITABLE: (
-        "{shown} belongs to root, as running anton with sudo can leave it, and its group or others can write it, "
-        f"so Cowork won't add the {{engine}} engine to it. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and try "
-        "again."
+        "{shown} is an entry root or an administrator left, as running anton with sudo can, and its group or "
+        "others can write it or the file it leads to, so Cowork won't add the {engine} engine to it. To make it "
+        f"yours, run {ROOTS_ANTON_HOME_FIX}, and try again."
     ),
     UsersFile.ROOTS_LINK_REFUSED: (
-        "{shown} is a link root made, and another account owns or can change what it leads to, so Cowork won't "
-        f"add the {{engine}} engine to it. Run {ROOTS_ANTON_HOME_FIX} to make it yours, then delete it, and try "
-        "again."
+        "{shown} is a link root or an administrator made, and another account owns or can change what it leads "
+        f"to, so Cowork won't add the {{engine}} engine to it. Run {ROOTS_ANTON_HOME_FIX} to make it yours, then "
+        "delete it, and try again."
     ),
     UsersFile.UNCHECKED: (
-        "{shown} is a link root made, and Cowork couldn't check what it leads to, so Cowork won't add the "
-        "{engine} engine to it. Try again."
+        "{shown} is a link root or an administrator made, and Cowork couldn't check what it leads to, so Cowork "
+        "won't add the {engine} engine to it. Try again."
     ),
     UsersFile.NOT_THE_USERS: (
         "{shown} belongs to another account on this computer, or is a link to a file "
