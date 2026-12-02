@@ -5152,7 +5152,8 @@ def test_a_desktop_settings_chain_leaves_out_a_legacy_env_root_made_that_its_gro
     assert (reason, shown) == (left_out, "~/.anton/.env")
     assert message == (
         "Left ~/.anton/.env out of the settings: root or an administrator left it, as running anton with sudo can, "
-        "and its group or others can write it or the file it leads to. To make it yours, run "
+        "and its group or others can write it or the file it leads to. Another account may have written it, so "
+        "check what it holds before you make it yours: Cowork reads it once it is. To make it yours, run "
         'sudo chown -R "$USER" ~/.anton/, and restart Cowork'
     )
 
@@ -5719,13 +5720,15 @@ def test_a_desktop_server_takes_a_datasources_file_root_made_in_the_anton_home_a
         assert [record.reason for record in left_out] == ["roots_writable"]
         assert left_out[0].getMessage() == (
             "Left anton's datasources.md out of the data sources: root or an administrator left it, as running anton "
-            "with sudo can, and its group or others can write it or the file it leads to. To make it yours, run "
-            'sudo chown -R "$USER" ~/.anton/, and restart Cowork'
+            "with sudo can, and its group or others can write it or the file it leads to. Another account may have "
+            "written it, so check what it holds before you make it yours: Cowork reads it once it is. To make it "
+            'yours, run sudo chown -R "$USER" ~/.anton/, and restart Cowork'
         )
         assert refusal == (
             "~/.anton/datasources.md is an entry root or an administrator left, as running anton with sudo can, and "
             "its group or others can write it or the file it leads to, so Cowork won't add the acme-warehouse "
-            'engine to it. To make it yours, run sudo chown -R "$USER" ~/.anton/, and try again.'
+            "engine to it. Another account may have written it, so check what it holds before you make it yours: "
+            'Cowork reads it once it is. To make it yours, run sudo chown -R "$USER" ~/.anton/, and try again.'
         )
     else:
         assert "run_the_users_check" not in DatasourceRegistry().get("postgres").test_snippet

@@ -1378,8 +1378,9 @@ _SETTINGS_FILE_LEFT_OUT = {
     ),
     UsersFile.ROOTS_WRITABLE: (
         "Left %s out of the settings: root or an administrator left it, as running anton with sudo can, and its "
-        f"group or others can write it or the file it leads to. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and "
-        "restart Cowork"
+        "group or others can write it or the file it leads to. Another account may have written it, so check what "
+        f"it holds before you make it yours: Cowork reads it once it is. To make it yours, run {ROOTS_ANTON_HOME_FIX}, "
+        "and restart Cowork"
     ),
     UsersFile.ROOTS_LINK_REFUSED: (
         "Left %s out of the settings: root or an administrator made it, and another account owns or can change "
@@ -1410,7 +1411,10 @@ def env_file_may_be_read(path: Path) -> bool:
     folder another account can write or to such a file. The warning for an
     entry root left gives the command that makes it the user's
     (ROOTS_ANTON_HOME_FIX), and for a link root made that leads somewhere
-    another account can change, says to delete it after that command.
+    another account can change, says to delete it after that command. For
+    root's file that its group or others can write, it asks the user to check
+    what the file holds first, since the chown makes the file one the
+    settings read, as anton's start asks.
     """
     if not os.path.lexists(path):
         return True

@@ -159,8 +159,9 @@ _DATASOURCES_FILE_LEFT_OUT = {
     ),
     UsersFile.ROOTS_WRITABLE: (
         "Left anton's datasources.md out of the data sources: root or an administrator left it, as running anton "
-        "with sudo can, and its group or others can write it or the file it leads to. To make it yours, run "
-        f"{ROOTS_ANTON_HOME_FIX}, and restart Cowork"
+        "with sudo can, and its group or others can write it or the file it leads to. Another account may have "
+        "written it, so check what it holds before you make it yours: Cowork reads it once it is. To make it yours, "
+        f"run {ROOTS_ANTON_HOME_FIX}, and restart Cowork"
     ),
     UsersFile.ROOTS_LINK_REFUSED: (
         "Left anton's datasources.md out of the data sources: root or an administrator made it, and another "
@@ -187,8 +188,9 @@ _DATASOURCES_FILE_NOT_REWRITTEN = {
     ),
     UsersFile.ROOTS_WRITABLE: (
         "{shown} is an entry root or an administrator left, as running anton with sudo can, and its group or "
-        "others can write it or the file it leads to, so Cowork won't add the {engine} engine to it. To make it "
-        f"yours, run {ROOTS_ANTON_HOME_FIX}, and try again."
+        "others can write it or the file it leads to, so Cowork won't add the {engine} engine to it. Another "
+        "account may have written it, so check what it holds before you make it yours: Cowork reads it once it "
+        f"is. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and try again."
     ),
     UsersFile.ROOTS_LINK_REFUSED: (
         "{shown} is a link root or an administrator made, and another account owns or can change what it leads "
@@ -222,7 +224,8 @@ def keep_anton_datasources_to_the_users_file() -> None:
     counts when the user can read it and its group and others can't write
     it, as anton takes it, and the warning for an entry root left there that
     doesn't count gives the command that makes it the user's
-    (ROOTS_ANTON_HOME_FIX). The caller runs it once at
+    (ROOTS_ANTON_HOME_FIX), after asking the user to check what a file its
+    group or others can write holds. The caller runs it once at
     start, after make_anton_home_private. With an anton that has
     set_private_home, that call has closed ``~/.anton`` to other accounts by
     then on every platform: 0700 on macOS and Linux, and on Windows the
