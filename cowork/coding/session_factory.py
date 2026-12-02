@@ -225,6 +225,8 @@ class CodingSessionFactory:
         says whether another task holds any of the given folders.
         """
         project = self.projects.get(request.project_id) if request.project_id else None
+        if project is not None and not project.resources:
+            raise ValueError("Add a folder or repository to this project before starting a coding task")
         if request.repository_setup is not None and project is not None:
             if request.computer_id not in {None, self.control.local_computer.id}:
                 raise ValueError("Repository choices are available on this computer. Switch to this computer first")

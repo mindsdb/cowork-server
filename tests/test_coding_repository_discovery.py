@@ -23,6 +23,9 @@ from cowork.coding.workspace import WorkspaceError, WorkspaceManager
 from test_coding_integrations import public_resolver, service
 from test_coding_projects import git, repository
 
+
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
+
 FIELDS = {("github", "work"): {"access_token": "test-secret"}}
 REPOSITORY = {"full_name": "acme/private", "private": True, "default_branch": "staging", "archived": False}
 
@@ -285,14 +288,18 @@ def test_manual_public_repository_does_not_inherit_a_projects_github_connection(
 
 
 @pytest.mark.parametrize("removed", [False, True])
-def test_legacy_saved_connector_does_not_become_a_clone_requirement(tmp_path, removed):
+def test_legacy_saved_connector_does_not_become_a_clone_requirement(tmp_path, removed, desktop_project_catalogue):
+    from cowork.coding.project_import import import_code_projects
     # Exact serialization from staging 9930ce43: a manual URL inherited the sole
     # connection. It predates any explicit request to use that connection for Git.
     raw = json.loads((Path(__file__).parent / "fixtures/code-project-inferred-connector-v2.json").read_text())
     if removed:
         raw["connections"] = []
     store = CodeProjectStore(tmp_path)
-    (store.root / "legacy-public.json").write_text(json.dumps(raw))
+    legacy = Path(desktop_project_catalogue.coding.root_dir) / "projects"
+    legacy.mkdir(parents=True)
+    (legacy / "legacy-public.json").write_text(json.dumps(raw))
+    assert import_code_projects() == 1
     resolve_credentials = Mock(side_effect=WorkspaceError("Connection unavailable"))
     manager = ProjectWorkspaceManager(WorkspaceManager(tmp_path), repository_credentials=resolve_credentials)
 

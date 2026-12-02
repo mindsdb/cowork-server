@@ -139,6 +139,8 @@ _ALLOWED_UNSCOPED_ROOT_READS: dict[str, str] = {
     "services/skills.py": "remove_project_memory_tiers walks the shared root with an O_NOFOLLOW guard",
     "api/v1/endpoints/settings.py": "cowork_home() for the .env a desktop setting writes",
     "coding/engines/codex.py": "the coding product's skill root; the proxy refuses coding on the shipped stack",
+    "coding/project_import.py": "first-launch import of the old single-user desktop catalogue; "
+    "org and trusted-identity deployments return before opening it",
     "coding/service.py": "the coding store is owner-checked and the proxy refuses coding on the shipped stack",
     "streaming/backend.py": "turn stream buffers are owner-checked, not a per-person filesystem store",
 }

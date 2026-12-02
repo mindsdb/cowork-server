@@ -456,7 +456,8 @@ class CodingSession(BaseModel):
     computer_status: Literal["online", "offline", "draining"] | None = None
     computer_is_local: bool = True
     task_capabilities: TaskCapabilities = Field(default_factory=TaskCapabilities)
-    resource_ids: list[str] = Field(default_factory=list, max_length=64)
+    # A full-project snapshot can contain more resources than an explicit selection.
+    resource_ids: list[str] = Field(default_factory=list)
     scope_all_project_resources: bool = True
     runtime_epoch: int = Field(default=1, ge=1)
     project_id: str | None = None

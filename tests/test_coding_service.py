@@ -90,6 +90,9 @@ from cowork.coding.turns import EventBuffer, finish_turn, mark_running, terminal
 from cowork.coding.workspace import WorkspaceError
 
 
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
+
+
 def test_event_buffer_preserves_terminal_phase_when_coalescing_deltas() -> None:
     emitted: list[CodingEvent] = []
     buffer = EventBuffer(emitted.append)
@@ -3096,7 +3099,7 @@ def test_project_delivery_can_publish_a_selected_repository_with_its_own_copy(tm
     assert integrations.calls[0]["body"] == "Server-specific reviewer context"
 
 
-def test_deleting_a_project_removes_its_managed_playbook_cache(tmp_path: Path) -> None:
+def test_removing_code_setup_discards_the_playbook_cache_and_keeps_the_project(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     (repo / "AGENTS.md").write_text("Keep tests green.\n", encoding="utf-8")
     git(repo, "add", "AGENTS.md")
@@ -3121,8 +3124,11 @@ def test_deleting_a_project_removes_its_managed_playbook_cache(tmp_path: Path) -
     service.delete_project(project.id)
 
     assert not cache.exists()
-    with pytest.raises(KeyError):
-        service.projects.get(project.id)
+    remaining = service.projects.get(project.id)
+    assert remaining.id == project.id
+    assert remaining.playbook is None
+    assert remaining.resources == []
+    assert repo.is_dir()
 
 
 def test_failed_project_setup_is_visible_to_the_agent_without_stranding_the_task(tmp_path: Path) -> None:
@@ -3299,3 +3305,172 @@ def test_a_task_on_a_git_repository_keeps_write_access(tmp_path: Path, mode: Wor
     assert engine.configs[-1].writes_allowed is True
     ready = next(event for event in service.events(created.id).items if event.title == "Task workspace ready")
     assert "Until you allow writes" not in (ready.text or "")
+
+
+@pytest.mark.parametrize("full_delete", [False, True])
+@pytest.mark.parametrize("first", ["create", "delete"])
+def test_task_start_and_project_removal_reserve_the_same_project(tmp_path, monkeypatch, first, full_delete):
+    import asyncio
+    from uuid import UUID
+    from cowork.api.v1.endpoints import projects as projects_api
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    service = service_with(tmp_path, FakeEngine())
+    repo = repository(tmp_path)
+    project = service.projects.create(ProjectCreateRequest(
+        name="Work", folders=[ProjectFolder(id="repo", name="Repo", path=str(repo))],
+        default_engine_id="fake", default_model="fake-model", environment=ProjectEnvironment(port_names=[]),
+    ))
+    monkeypatch.setattr(coding_service_module, "get_coding_service", lambda: service)
+    entered, resume = threading.Event(), threading.Event()
+
+    def pause():
+        entered.set()
+        assert resume.wait(10)
+
+    if first == "create":
+        original = service.control.create_task_run
+
+        def before_persist(*args, **kwargs):
+            pause()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(service.control, "create_task_run", before_persist)
+    elif full_delete:
+        async def before_final_delete(*args, **kwargs):
+            await asyncio.to_thread(pause)
+
+        monkeypatch.setattr(projects_api, "_take_down_published_pages", before_final_delete)
+    else:
+        original = service.project_has_tasks
+
+        def before_setup_delete(*args, **kwargs):
+            pause()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(service, "project_has_tasks", before_setup_delete)
+
+    def create():
+        return service.create_session(
+            SessionCreateRequest(project_id=project.id, prompt="Go", workspace_mode=WorkspaceMode.in_place),
+            CREDS, "fake", "fake-model",
+        )
+
+    def delete():
+        if full_delete:
+            return asyncio.run(projects_api.delete_project(UUID(project.id), LOCAL_SCOPE, principal=None))
+        return service.delete_project(project.id)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+        winner = workers.submit(create if first == "create" else delete)
+        try:
+            assert entered.wait(10)
+            if first == "delete":
+                with pytest.raises(StateConflict, match="being removed"):
+                    create()
+            elif full_delete:
+                with pytest.raises(HTTPException) as exc:
+                    delete()
+                assert exc.value.status_code == 409
+            else:
+                with pytest.raises(StateConflict, match="task is starting"):
+                    delete()
+        finally:
+            resume.set()
+        result = winner.result(timeout=10)
+    if first == "create":
+        wait_for_status(service, result.id, SessionStatus.completed)
+        assert service.project_has_tasks(project.id)
+        assert service.projects.get(project.id).resources
+    else:
+        assert not service.project_has_tasks(project.id)
+        with pytest.raises(KeyError if full_delete else ValueError):
+            create()
+
+
+def test_fork_of_a_pre_import_task_keeps_the_canonical_owner_and_resource_mapping(tmp_path):
+    from uuid import UUID
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.models.code_project_import import CodeProjectAlias
+
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    original = service.projects.create(ProjectCreateRequest(name="Unrelated Project"))
+    imported = service.projects.create(ProjectCreateRequest(
+        name="Imported Project", folders=[ProjectFolder(id="old", name="Repo", path=str(repo))],
+        default_engine_id="fake", default_model="fake-model", environment=ProjectEnvironment(port_names=[]),
+    ))
+    parent = service.create_session(
+        SessionCreateRequest(project_id=imported.id, prompt="Go", workspace_mode=WorkspaceMode.in_place),
+        CREDS, "fake", "fake-model",
+    )
+    parent = wait_for_status(service, parent.id, SessionStatus.completed)
+    service.store.update_session(parent.id, lambda item: setattr(item, "project_id", original.id))
+    task = service.control.store.get_task(parent.task_id)
+    task.project_id = original.id
+    task.execution_project.id = original.id
+    service.control.store.save_task(task)
+    imported.resources[0].id = "new"
+    imported.resources[0].commands = [ProjectCommand(id="check", label="Check", argv=["check"], phase="validate")]
+    service.project_store.save(imported)
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        db.add(CodeProjectAlias(
+            legacy_id=original.id, legacy_uuid=UUID(original.id), project_id=UUID(imported.id),
+            resource_ids={"old": "new"}, preferred=True, collision=True, imported_at=utc_now(),
+        ))
+
+    child = service.fork_session(parent.id, CREDS)
+    assert child.project_id == imported.id
+    saved_task = service.control.store.get_task(child.task_id)
+    assert saved_task.project_id == imported.id
+    assert saved_task.execution_project.id == original.id
+    assert saved_task.execution_project.resources[0].id == "old"
+    assert service.refresh_project_commands(child.id).validate_count == 1
+    assert service.project_has_tasks(imported.id)
+    assert not service.project_has_tasks(original.id)
+
+
+def test_all_resources_of_a_large_import_are_recorded_for_a_connected_computer(tmp_path):
+    from uuid import UUID
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.models.project import Project
+    from cowork.services.project_repositories import ProjectRepositoryService
+
+    service = service_with(tmp_path, FakeEngine())
+    remote, _ = service.control.register_runtime(
+        service.control.issue_registration_token(), "Build computer",
+        ComputerCapabilities(platform="linux", architecture="test", runtime_version="test", agent_engines=["fake"]),
+    )
+    imported = service.projects.create(ProjectCreateRequest(name="Merged", default_engine_id="fake"))
+    resources = [
+        RepositoryResource(id=f"repo-{i}", name=f"Repo {i}", source_url=f"https://example.test/repo-{i}.git")
+        for i in range(65)
+    ]
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        ProjectRepositoryService(db).stage_resources(db.get(Project, UUID(imported.id)), resources, importing=True)
+
+    session = service.create_session(
+        SessionCreateRequest(project_id=imported.id, computer_id=remote.id, prompt="Work"),
+        CREDS, "fake", "fake-model",
+    )
+    assert session.resource_ids == [item.id for item in resources]
+    assert service.get_session(session.id).resource_ids == session.resource_ids
+    snapshot = service.control.store.get_task(session.task_id).execution_project
+    assert [item.id for item in snapshot.resources] == session.resource_ids
+
+
+def test_chat_only_desktop_can_delete_a_project_without_starting_code(tmp_path, monkeypatch):
+    import asyncio
+    from uuid import UUID
+    from cowork.api.v1.endpoints import projects as projects_api
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.services.projects import ProjectService
+
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        identifier = str(ProjectService(db).create_project("Chat").id)
+    monkeypatch.setattr(coding_service_module, "get_coding_service", lambda: pytest.fail("unexpected runtime"))
+    asyncio.run(projects_api.delete_project(UUID(identifier), LOCAL_SCOPE, principal=None))
+    assert not (tmp_path / "coding" / "control").exists()

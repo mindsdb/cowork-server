@@ -108,6 +108,35 @@ def db_schema():
     yield
 
 
+@pytest.fixture
+def desktop_project_catalogue(tmp_path, monkeypatch):
+    """A fresh desktop for tests that previously owned only a JSON store."""
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.db import session as db_session
+    from cowork.models.project import Project
+    from cowork.services.projects import GENERAL_PROJECT, GENERAL_PROJECT_ID
+
+    settings = get_app_settings()
+    uri = f"sqlite:///{tmp_path / 'cowork.db'}"
+    monkeypatch.setenv("DATABASE_URI", uri)
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "managed-projects"))
+    monkeypatch.setenv("COWORK_CODING_DIR", str(tmp_path / "coding"))
+    monkeypatch.setattr(settings.database, "uri", uri)
+    monkeypatch.setattr(db_session.settings.database, "uri", uri)
+    monkeypatch.setattr(settings.coding, "root_dir", str(tmp_path / "coding"))
+    projects = tmp_path / "managed-projects"
+    monkeypatch.setattr(settings.project, "root_dir", str(projects))
+    general = projects / GENERAL_PROJECT
+    general.mkdir(parents=True)
+    engine = db_session.get_engine(uri)
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(Project(id=GENERAL_PROJECT_ID, name=GENERAL_PROJECT, path=str(general)))
+        session.commit()
+    yield settings
+    engine.dispose()
+
+
 @pytest.fixture(autouse=True)
 def keep_seeded_general_path():
     """Put the seeded ``general`` row's path back after each test.

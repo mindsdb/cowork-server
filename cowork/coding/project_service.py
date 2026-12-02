@@ -33,7 +33,6 @@ class CodeProjectService:
         self.workspaces = workspaces or WorkspaceManager(root)
         self.validator = validator
         self.computer_id = computer_id
-        self._upgrade_legacy_resources()
 
     def list(self) -> ProjectPage:
         return ProjectPage(items=self.store.list())
@@ -59,20 +58,25 @@ class CodeProjectService:
         return self.store.create(self._validated(project))
 
     def update(self, project_id: str, request: ProjectUpdateRequest) -> CodeProject:
-        project = self.get(project_id)
-        values = {name: getattr(request, name) for name in request.model_fields_set}
-        if "folders" in values and values["folders"] is not None:
-            values["resources"] = self._resources_from_folders(values.pop("folders"), project.resources)
-        if "name" in values and values["name"] is not None:
-            values["name"] = self._name(values["name"])
-        return self.store.save(self._validated(CodeProject.model_validate({
-            **project.model_dump(mode="python"),
-            **values,
-        })))
+        def apply(project: CodeProject) -> None:
+            values = {name: getattr(request, name) for name in request.model_fields_set}
+            if values.get("folders") is not None:
+                values["resources"] = self._resources_from_folders(values.pop("folders"), project.resources)
+            if values.get("name") is not None:
+                values["name"] = self._name(values["name"])
+            updated = CodeProject.model_validate({**project.model_dump(), **values})
+            if "resources" in values:
+                updated = self._normalize(updated)
+            if self.validator:
+                self.validator(updated)
+            for name in values:
+                setattr(project, name, getattr(updated, name))
 
-    def delete(self, project_id: str, active_session_count: int) -> None:
-        if active_session_count:
-            raise WorkspaceError("Delete this project's coding tasks before deleting the Code Project")
+        return self.store.update(project_id, apply)
+
+    def delete(self, project_id: str, has_tasks: bool) -> None:
+        if has_tasks:
+            raise WorkspaceError("Remove this project's coding tasks before removing its Code setup")
         self.store.delete(project_id)
 
     def inspect_folders(self, project_id: str):
@@ -116,7 +120,7 @@ class CodeProjectService:
         seen_repositories: set[str] = set()
         for resource in project.resources:
             raw_path = resource.local_path if isinstance(resource, RepositoryResource) else resource.path
-            if not raw_path:
+            if not raw_path or resource.computer_id not in {None, self.computer_id}:
                 normalized.append(resource)
                 continue
             inspection = self.workspaces.inspect(raw_path)
@@ -156,7 +160,7 @@ class CodeProjectService:
         normalized = " ".join(value.split())
         if not normalized:
             raise ValueError("Code Project name cannot be empty")
-        return normalized[:120]
+        return normalized[:255]
 
     def _resources_from_folders(
         self,
@@ -197,16 +201,3 @@ class CodeProjectService:
                     commands=folder.commands,
                 ))
         return resources
-
-    def _upgrade_legacy_resources(self) -> None:
-        """Idempotently classify schema-1 folders without losing local paths."""
-        for project in self.store.list():
-            if project.schema_version == 2 and any(isinstance(item, RepositoryResource) for item in project.resources):
-                continue
-            resources = self._resources_from_folders(project.folders, project.resources)
-            if resources != project.resources or project.schema_version != 2:
-                self.store.save(CodeProject.model_validate({
-                    **project.model_dump(mode="python"),
-                    "schema_version": 2,
-                    "resources": resources,
-                }))

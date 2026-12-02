@@ -326,6 +326,17 @@ def prepare_launch(config: EngineSessionConfig, workspace: Path, endpoint: str) 
             value = launch_value(name)
             if value is not None:
                 overrides.append(f"mcp_servers.mindshub_code.env.{name}={toml_string(value)}")
+        configured_db = launch_value("DATABASE_URI")
+        if configured_db and configured_db.startswith("sqlite:///"):
+            from sqlalchemy.engine import URL
+            from cowork.db.session import sqlite_database_file
+
+            # Only forward an ordinary desktop file path. A server database URL
+            # may embed credentials and the MCP's arguments are visible locally.
+            database_file = sqlite_database_file(db_uri=configured_db)
+            if database_file is not None and not str(database_file).startswith("file:"):
+                file_uri = URL.create("sqlite", database=str(database_file.resolve()))
+                overrides.append(f"mcp_servers.mindshub_code.env.DATABASE_URI={toml_string(str(file_uri))}")
     thread_params = {
         "cwd": str(workspace),
         "model": config.model,

@@ -159,6 +159,7 @@ def test_the_integration_mcp_server_gets_the_store_paths_the_server_started_with
 
     from cowork.common import launch_environment
 
+    monkeypatch.delenv("DATABASE_URI", raising=False)
     for name in codex_config.INTEGRATION_MCP_ENVIRONMENT:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(launch_environment, "_captured", MappingProxyType({
@@ -180,6 +181,7 @@ def test_the_integration_mcp_server_gets_no_env_table_when_nothing_was_set(monke
 
     from cowork.common import launch_environment
 
+    monkeypatch.delenv("DATABASE_URI", raising=False)
     for name in codex_config.INTEGRATION_MCP_ENVIRONMENT:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(launch_environment, "_captured", MappingProxyType({}))
@@ -187,3 +189,14 @@ def test_the_integration_mcp_server_gets_no_env_table_when_nothing_was_set(monke
     parsed = tomllib.loads("\n".join(_integration_launch().config_overrides))
 
     assert "env" not in parsed["mcp_servers"]["mindshub_code"]
+
+
+def test_local_integration_mcp_follows_the_desktop_database_file_only(monkeypatch, tmp_path):
+    configured = f"sqlite:///{tmp_path / 'project catalogue.db'}"
+    monkeypatch.setenv("DATABASE_URI", configured)
+    env = tomllib.loads("\n".join(_integration_launch().config_overrides))["mcp_servers"]["mindshub_code"]["env"]
+    assert env["DATABASE_URI"] == configured
+
+    monkeypatch.setenv("DATABASE_URI", "postgresql://example.invalid/cowork")
+    mcp = tomllib.loads("\n".join(_integration_launch().config_overrides))["mcp_servers"]["mindshub_code"]
+    assert "DATABASE_URI" not in mcp.get("env", {})

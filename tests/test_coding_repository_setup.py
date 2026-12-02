@@ -23,6 +23,9 @@ from cowork.coding.repository_setup_models import TaskRepositorySetup
 from cowork.coding.workspace import WorkspaceError, WorkspaceManager
 
 
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
+
+
 def project_for(*repos: Path) -> CodeProject:
     return CodeProject(
         id="project",

@@ -15,6 +15,7 @@ import contextlib
 import logging
 import signal
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import fakeredis.aioredis
@@ -236,6 +237,46 @@ async def test_only_remote_turns_take_sigterm_from_uvicorn(monkeypatch, quiet_li
         assert during is uvicorn_handle_exit
     else:
         assert during is not uvicorn_handle_exit
+
+
+@pytest.mark.parametrize("deployment", ["org_deployment", "personal_deployment"])
+async def test_shared_server_never_opens_the_old_desktop_catalogue(
+    deployment, request, quiet_lifespan, tmp_path, monkeypatch,
+):
+    from sqlmodel import Session, select
+
+    from cowork.coding import project_import
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.db.session import get_engine
+    from cowork.models.project import Project
+    from cowork.services import scratchpad_sessions
+    from cowork.streaming import recovery
+
+    request.getfixturevalue(deployment)
+    root = tmp_path / "coding"
+    catalogue = root / "projects"
+    catalogue.mkdir(parents=True)
+    (catalogue / "sample.json").write_text('{"id":"sample","name":"private-legacy-catalogue","resources":[]}')
+    settings = get_app_settings()
+    monkeypatch.setattr(settings.coding, "root_dir", str(root))
+    monkeypatch.setattr(project_import, "_read_sources", lambda *a: pytest.fail("opened the desktop catalogue"))
+    # The turn and scratchpad recovery scans use separate stores on shared deployments.
+    # Keep this fixture restricted to the Project catalogue throughout startup and teardown.
+    monkeypatch.setattr(recovery, "seal_orphan_turns_in_history", lambda *a: None)
+    monkeypatch.setattr(recovery, "seal_orphan_buffers", lambda *a: None)
+    monkeypatch.setattr(recovery, "gc_old_buffers", lambda *a, **kw: None)
+    monkeypatch.setattr(scratchpad_sessions, "sweep_orphan_sessions", lambda *a: None)
+    original_iterdir = Path.iterdir
+
+    def checked_iterdir(path):
+        assert path != catalogue, "enumerated the old desktop catalogue"
+        return original_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", checked_iterdir)
+    async with server.lifespan(FastAPI()):
+        pass
+    with Session(get_engine(settings.database.uri)) as db:
+        assert db.exec(select(Project).where(Project.name == "private-legacy-catalogue")).first() is None
 
 
 async def test_ending_remote_turns_refuses_new_ones_and_lets_their_scheduled_runs_finish(

@@ -4,6 +4,11 @@ from sqlmodel import Field, Relationship
 from cowork.models.base import BaseSQLModel
 
 
+# SQLite ignores VARCHAR lengths. Keep its original declaration so upgrading
+# an existing desktop never rebuilds the projects table and its expression indexes.
+_CODE_IDENTIFIER = sa.String(255).with_variant(sa.String(), "postgresql")
+
+
 class Project(BaseSQLModel, table=True):
     __tablename__ = "projects"
 
@@ -47,10 +52,13 @@ class Project(BaseSQLModel, table=True):
         },
     )
 
+    code_aliases: list["CodeProjectAlias"] = Relationship(
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+
     # Code mode's settings for the project, one column each. NULL means
     # CodeProject's default; cowork.services.project_repositories reads and
-    # writes them through ProjectCodeSettings. No route writes them yet. The JSON
-    # ones store None as SQL NULL, as the columns the revision added hold.
+    # writes them through ProjectCodeSettings. JSON columns store None as SQL NULL.
     code_connections: list[dict] | None = Field(
         default=None,
         sa_type=sa.JSON(none_as_null=True),  # type: ignore
@@ -71,8 +79,8 @@ class Project(BaseSQLModel, table=True):
         sa_type=sa.JSON(none_as_null=True),  # type: ignore
         description="Code mode's playbook, as PlaybookReference",
     )
-    code_default_engine_id: str | None = Field(default=None, max_length=255, description="Code mode's default engine")
-    code_default_model: str | None = Field(default=None, max_length=255, description="Code mode's default model")
+    code_default_engine_id: str | None = Field(default=None, sa_type=_CODE_IDENTIFIER, description="Code mode's default engine")
+    code_default_model: str | None = Field(default=None, sa_type=_CODE_IDENTIFIER, description="Code mode's default model")
     code_default_reasoning_effort: str | None = Field(
         default=None, max_length=32, description="Code mode's default reasoning effort"
     )

@@ -14,7 +14,7 @@ from sqlmodel import Session
 
 from cowork import capability_tokens
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox
-from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.api.v1.permissions import LoopbackDesktopOnly, SingleUserOnly, WindowProof, require
 from cowork.coding.connector_capabilities import (
     ConnectorCapability,
     ConnectorCapabilityIssueRequest,
@@ -137,7 +137,7 @@ from cowork.services.skills import CodeSkillService
 # route and fails on one that neither declares WindowProof nor names its
 # caller there.
 router = APIRouter(
-    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(refuse_code_mode_in_sandbox)]
+    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(SingleUserOnly)), Depends(refuse_code_mode_in_sandbox)]
 )
 logger = logging.getLogger(__name__)
 
@@ -476,6 +476,18 @@ def create_code_project(body: ProjectCreateRequest, session: SessionDep, scope: 
 @router.get("/projects/{project_id}")
 def get_code_project(project_id: str):
     return _call(_service().projects.get, project_id)
+
+
+@router.get("/projects/legacy/{project_id}")
+def resolve_legacy_code_project(project_id: str):
+    return {"id": _call(_service().project_store.resolve_legacy_id, project_id)}
+
+
+@router.post("/projects/import-notice/consume", dependencies=[Depends(require(WindowProof))])
+def consume_code_project_import_notice():
+    from cowork.coding.project_import import consume_import_notice
+
+    return {"count": consume_import_notice()}
 
 
 @router.patch("/projects/{project_id}", dependencies=[Depends(require(WindowProof))])

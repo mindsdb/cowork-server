@@ -38,6 +38,9 @@ from cowork.coding.service import CodingService
 from cowork.coding.workspace import WorkspaceError
 
 
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
+
+
 def hold_preparation(monkeypatch: pytest.MonkeyPatch, service: CodingService) -> tuple[threading.Event, threading.Event]:
     """Pause workspace preparation until the test releases it."""
     started, release = threading.Event(), threading.Event()

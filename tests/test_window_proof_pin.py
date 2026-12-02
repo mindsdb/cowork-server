@@ -201,7 +201,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "change a Code project's folders, commands, environment variables, connections or default "
         "permission mode, which its new tasks take"
     ),
-    ("/api/v1/coding/projects/{project_id}", ("DELETE",)): "delete a Code project",
+    ("/api/v1/coding/projects/{project_id}", ("DELETE",)): "remove the project's Code setup",
+    ("/api/v1/coding/projects/import-notice/consume", ("POST",)): (
+        "dismiss the one-time project import notice before the person sees it"
+    ),
     ("/api/v1/coding/sessions/{session_id}/project-commands/refresh", ("POST",)): (
         "copy a Code project's current commands onto an existing task"
     ),

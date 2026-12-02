@@ -35,6 +35,8 @@ EVENT_FIELDS = frozenset(
         "provider_error",
         "conversation_id",
         "project_id",
+        # Basename of a legacy Code project skipped by the desktop import.
+        "project_file",
         "schedule_id",
         "turn_id",
         # The turn whose saved question refused a stale start

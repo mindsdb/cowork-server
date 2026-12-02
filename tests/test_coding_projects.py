@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -10,7 +9,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from cowork.coding import project_store as project_store_module
+from cowork.coding.project_import import import_code_projects
 from cowork.coding.contracts import SourceContext, WorkspaceKind
 from cowork.coding.control_models import ExecutionWorkspace, WorkspaceStatus
 from cowork.coding.local_copy import LocalCopyError, LocalCopyManager
@@ -32,6 +31,9 @@ from cowork.coding.project_workspaces import ProjectWorkspaceManager
 from cowork.coding.session_factory import project_instructions, task_title
 from cowork.coding.workspace import GitIdentityMissingError, GitRunner, WorkspaceError, WorkspaceManager
 from tests.support.coding.service_fakes import copy_folders_without_git
+
+
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -143,6 +145,9 @@ def test_legacy_project_folders_migrate_once_without_losing_paths(tmp_path: Path
         ],
     }), encoding="utf-8")
 
+    (root / "control").mkdir()
+    (root / "control" / "local-computer-id").write_text("computer-local")
+    assert import_code_projects() == 1
     service = CodeProjectService(root, computer_id="computer-local")
     migrated = service.get("legacy")
 
@@ -157,92 +162,95 @@ def test_legacy_project_folders_migrate_once_without_losing_paths(tmp_path: Path
     assert len(CodeProjectService(root, computer_id="computer-local").get("legacy").resources) == 2
 
 
-def test_project_store_instances_share_catalogue_lock_and_atomic_temp_paths(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    root = tmp_path / "coding"
-    first_store = CodeProjectStore(root)
-    second_store = CodeProjectStore(root)
-    assert first_store._lock is second_store._lock
+def test_store_instances_serialize_concurrent_edits(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
 
-    folder = tmp_path / "project"
-    folder.mkdir()
-    project = CodeProject(
-        id="shared",
-        name="Shared",
-        folders=[ProjectFolder(id="project", name="Project", path=str(folder))],
-    )
-    first_store.create(project)
-    sources: list[Path] = []
-    real_replace = os.replace
+    a, b = CodeProjectStore(tmp_path), CodeProjectStore(tmp_path)
+    project = a.create(CodeProject(id="shared", name="Shared"))
+    barrier = threading.Barrier(2)
 
-    def record_replace(source, target) -> None:
-        sources.append(Path(source))
-        real_replace(source, target)
+    def change(store, key):
+        barrier.wait()
+        store.update(project.id, lambda value: value.environment.variables.update({key: "1"}))
 
-    monkeypatch.setattr(project_store_module.os, "replace", record_replace)
-    threads = [
-        threading.Thread(target=store.save, args=(project.model_copy(deep=True),))
-        for store in (first_store, second_store)
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-    assert len(sources) == 2
-    assert sources[0] != sources[1]
-    assert all(path.name.startswith(".shared.") for path in sources)
-    assert not list(first_store.root.glob("*.tmp"))
-    assert second_store.get(project.id).name == "Shared"
+    with ThreadPoolExecutor(2) as pool:
+        finished = [pool.submit(change, store, key) for store, key in ((a, "ONE"), (b, "TWO"))]
+        for future in finished:
+            future.result()
+    assert b.get(project.id).environment.variables == {"ONE": "1", "TWO": "1"}
+    assert not list((tmp_path / "projects").glob("*.json"))
 
 
-def test_related_project_updates_roll_back_after_a_mid_write_failure(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    store = CodeProjectStore(tmp_path / "coding")
-    first_folder = tmp_path / "first"
-    second_folder = tmp_path / "second"
-    first_folder.mkdir()
-    second_folder.mkdir()
-    first = store.create(
-        CodeProject(
-            id="first",
-            name="First",
-            folders=[ProjectFolder(id="first", name="First", path=str(first_folder))],
-        )
-    )
-    second = store.create(
-        CodeProject(
-            id="second",
-            name="Second",
-            folders=[ProjectFolder(id="second", name="Second", path=str(second_folder))],
-        )
-    )
-    second_target = store.root / "second.json"
-    real_replace = os.replace
-    failed = False
+def test_related_project_updates_roll_back_after_a_mid_batch_failure(tmp_path):
+    store = CodeProjectStore(tmp_path)
+    first = store.create(CodeProject(id="first", name="First"))
+    second = store.create(CodeProject(id="second", name="Second"))
 
-    def fail_second_project_once(source, target) -> None:
-        nonlocal failed
-        if Path(target) == second_target and not failed:
-            failed = True
-            raise OSError("simulated storage failure")
-        real_replace(source, target)
+    def fail(project):
+        raise ValueError("the second edit failed")
 
-    monkeypatch.setattr(project_store_module.os, "replace", fail_second_project_once)
-
-    def rename(value: str):
-        return lambda project: setattr(project, "name", value)
-
-    with pytest.raises(OSError, match="simulated storage failure"):
-        store.update_many({first.id: rename("Changed first"), second.id: rename("Changed second")})
-
+    with pytest.raises(ValueError, match="second edit failed"):
+        store.update_many({first.id: lambda value: setattr(value, "name", "Changed first"), second.id: fail})
     assert store.get(first.id).name == "First"
     assert store.get(second.id).name == "Second"
-    assert not (store.root / ".transaction.json").exists()
+
+
+def test_remove_setup_keeps_project_chat_directory_and_sql_identity(tmp_path):
+    from uuid import UUID
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.models.project import Project
+
+    store = CodeProjectStore(tmp_path)
+    folder = tmp_path / "chosen"
+    folder.mkdir()
+    (folder / "readme.txt").write_text("my work")
+    code = store.create(CodeProject(
+        id="legacy-id",
+        name="Product",
+        folders=[ProjectFolder(id="file", name="Files", path=str(folder))],
+        environment=ProjectEnvironment(variables={"MODE": "dev"}),
+    ))
+    store.delete("legacy-id")
+    assert store.get(code.id).resources == []
+    assert store.get("legacy-id").environment.variables == {}
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        project = db.get(Project, UUID(code.id))
+        assert project.path == str(folder.resolve())
+        assert project.code_environment is None
+    assert (folder / "readme.txt").read_text() == "my work"
+
+
+def test_over_limit_merge_allows_edits_and_removals_before_new_resources(tmp_path):
+    from uuid import UUID
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.models.project import Project
+    from cowork.services.project_repositories import ProjectRepositoryService, ProjectResourceConflictError
+
+    resources = [
+        RepositoryResource(id=f"r{i}", name=f"Repo {i}", source_url=f"https://example.org/r{i}.git")
+        for i in range(26)
+    ]
+    store = CodeProjectStore(tmp_path)
+    code = store.create(CodeProject(id="oversized", name="Oversized"))
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        ProjectRepositoryService(db).stage_code_project(
+            db.get(Project, UUID(code.id)), code.model_copy(update={"resources": resources[:25]}), importing=True
+        )
+    projected = store.get(code.id)
+    assert len(projected.resources) == len(projected.folders) == 25
+    projected.resources[0].name = "Edited"
+    assert store.save(projected).resources[0].name == "Edited"
+    projected.resources = [*projected.resources[:23], resources[25]]
+    with pytest.raises(ProjectResourceConflictError):
+        store.save(projected)
+    projected.resources = resources[:23]
+    assert len(store.save(projected).resources) == 23
+    projected.resources.append(resources[25])
+    assert len(store.save(projected).resources) == 24
+    with pytest.raises(ProjectResourceConflictError):
+        store.create(CodeProject(name="New oversized", id="new-oversized", resources=resources))
 
 
 def test_task_titles_are_compact_and_end_cleanly() -> None:
@@ -772,7 +780,7 @@ def test_playbook_configure_restores_the_previous_cache_when_metadata_save_fails
     ))
     playbooks = PlaybookService(root, store)
     initial = playbooks.configure("playbook-rollback", str(source), branch)
-    cache = root / "playbooks" / "playbook-rollback"
+    cache = Path(store.get("playbook-rollback").playbook.cache_path)
     (source / "AGENTS.md").write_text("Second guidance.\n", encoding="utf-8")
     git(source, "add", ".")
     git(source, "commit", "-m", "second guidance")
@@ -811,7 +819,7 @@ def test_playbook_apply_restores_the_applied_revision_when_metadata_save_fails(
     git(source, "add", ".")
     git(source, "commit", "-m", "second guidance")
     playbooks.refresh("playbook-apply-rollback")
-    cache = root / "playbooks" / "playbook-apply-rollback"
+    cache = Path(store.get("playbook-apply-rollback").playbook.cache_path)
 
     def fail_update(*_args, **_kwargs):
         raise OSError("disk full")
@@ -1008,3 +1016,22 @@ def test_project_rejects_multiple_folders_from_one_git_repository(tmp_path: Path
                 ],
             )
         )
+
+
+def test_an_update_accepts_an_imported_long_engine_or_model_only_if_unchanged(tmp_path):
+    from uuid import UUID
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.models.project import Project
+
+    service = CodeProjectService(tmp_path)
+    project = service.create(ProjectCreateRequest(name="Imported"))
+    existing = "legacy-" + "x" * 270
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        row = db.get(Project, UUID(project.id))
+        row.code_default_engine_id = existing
+        row.code_default_model = existing
+    updated = service.update(project.id, ProjectUpdateRequest(name="Renamed", default_engine_id=existing, default_model=existing))
+    assert updated.default_engine_id == updated.default_model == existing
+    with pytest.raises(ValueError, match="limited to 255"):
+        service.update(project.id, ProjectUpdateRequest(default_model=existing + "-new"))

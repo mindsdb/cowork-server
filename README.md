@@ -614,7 +614,9 @@ All endpoints live under `/api/v1/`. Key resource groups:
 
 ### A project's repositories
 
-A project holds up to 24 repositories and local folders. Each one is a `RepositoryResource` or `LocalFolderResource` (`cowork/coding/project_models.py`), the shapes Code mode's projects use, stored as a row of `project_repositories`.
+A desktop Project is the same record in chats and Code mode. `GET /api/v1/coding/projects` and `GET /api/v1/projects/` list the same project IDs and display names. A chat needs no repository. A project-backed coding task needs at least one. A remote-only project uses its Cowork-managed folder for chats.
+
+A new project accepts up to 24 repositories and local folders. Each is a `RepositoryResource` or `LocalFolderResource` stored in `project_repositories`. `POST /api/v1/projects/` accepts an optional `repositories` list and creates the project and its resources together. An imported project with more than 24 resources keeps all of them. It accepts further additions once it has fewer than 24.
 
 - `GET /api/v1/projects/{project_id}/repositories` lists them in order, and `POST` adds one at the end (201).
 - `PATCH .../repositories/{resource_id}` changes only the fields its body sets. A resource's `id` and `kind` never change, and a new `source_url` derives the provider and repository again. A change whose merged resource breaks its kind's rules answers FastAPI's 422, as a `POST` body does.
@@ -626,7 +628,9 @@ A body that names the server's machine answers 403 and changes nothing, wherever
 
 The three writes declare `WindowProof`. In MindsHub mode a write also takes the creator-or-admin check a rename takes. Every route answers 404 for a project outside the caller's organization, or outside the caller's own partition on a server that trusts identity headers, and a shared project's recipients get 404 as on the other project routes.
 
-A project also keeps Code mode's settings in nullable `code_*` columns: connections, environment, skill sources, playbook, default engine, model, reasoning effort, permission mode and workspace mode. NULL reads as `CodeProject`'s default. No route writes them yet, and `/projects` responses leave them out.
+Code mode reads and writes the project's connections, environment, skill sources, playbook, default engine, model, reasoning effort, permission mode, and workspace mode. Removing Code setup clears these settings and the project's resources. The Project, conversations, and folders remain available. A coding task must be removed before its project's setup or the Project itself can be deleted.
+
+On the first single-user desktop start after upgrade, the server imports legacy Code Project files. A match on a project's only local folder keeps the existing Project and makes the old Code ID an alias. Saved tasks retain their original workspace and repository scope. If an unrelated Project already owns that UUID, its URLs keep working and the saved coding task follows the imported project to its fresh ID. The server leaves the original JSON files in place for rollback and logs the filenames of skipped unreadable records. A server in organization mode or configured to trust identity headers skips the import.
 
 ### The desktop launch
 

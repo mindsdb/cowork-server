@@ -152,10 +152,8 @@ def test_the_settings_keep_code_projects_rules():
         ProjectCodeSettings(connections=[ProjectConnection(provider="github", name="gh")] * 2)
     with pytest.raises(ValueError, match="same skill source"):
         ProjectCodeSettings(skill_sources=[ProjectSkillSource(source_id="team")] * 2)
-    with pytest.raises(ValueError):
-        ProjectCodeSettings(default_engine_id="x" * 256)
-    with pytest.raises(ValueError):
-        ProjectCodeSettings(default_model="x" * 256)
+    assert ProjectCodeSettings(default_engine_id="x" * 256).default_engine_id == "x" * 256
+    assert ProjectCodeSettings(default_model="x" * 256).default_model == "x" * 256
     assert ProjectCodeSettings(default_model="gpt-5.6-sol").default_model == "gpt"
 
     settings = ProjectCodeSettings(
@@ -217,16 +215,16 @@ def test_a_project_with_rows_and_settings_builds_a_code_project(db):
     assert built.default_model == "gpt"
 
 
-def test_a_long_display_name_is_cut_to_a_code_projects_limit(db):
+def test_the_code_project_preserves_the_full_display_name(db):
     project = _project_row(db, display_name="x" * 255)
     service = _service(db)
     service.add_resource(project, RESOURCE.validate_python(_remote()))
 
-    assert service.code_project_for(project).name == "x" * 120
+    assert service.code_project_for(project).name == "x" * 255
 
 
-def test_a_project_with_no_rows_builds_no_code_project(db):
-    assert _service(db).code_project_for(_project_row(db)) is None
+def test_a_project_with_no_rows_is_a_chat_only_code_project(db):
+    assert _service(db).code_project_for(_project_row(db)).resources == []
 
 
 def test_a_code_projects_times_are_utc_and_move_with_every_row_write(db):
@@ -670,6 +668,29 @@ def test_trusted_headers_keep_one_persons_project_from_another(personal_api):
     assert personal_api.patch(f"{url}/remote", json={"name": "x"}, headers=two).status_code == 404
     assert personal_api.delete(f"{url}/remote", headers=two).status_code == 404
     assert len(_repositories(personal_api, gamma["id"], headers=_person(USER_A))) == 1
+
+
+@pytest.mark.parametrize("deployment", ["org_api", "personal_api"])
+def test_create_with_repositories_refuses_local_data_before_creating_the_project(deployment, request, tmp_path):
+    client = request.getfixturevalue(deployment)
+    headers = A if deployment == "org_api" else _person(USER_A)
+    name = f"resources-{uuid4().hex[:8]}"
+    url = "/api/v1/projects/"
+    response = client.post(url, headers=headers, json={
+        "name": name, "repositories": [_remote(), _checkout(str(tmp_path / "local-checkout"))],
+    })
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == LOCAL_RESOURCE_REFUSAL
+    assert name not in {row["name"] for row in client.get(url, headers=headers).json()}
+
+    remote_only = client.post(url, headers=headers, json={"name": name, "repositories": [_remote()]})
+    assert remote_only.status_code == 201, remote_only.text
+    assert [row["id"] for row in _repositories(client, remote_only.json()["id"], headers=headers)] == ["remote"]
+    for response in (
+        client.get("/api/v1/coding/projects", headers=headers),
+        client.post("/api/v1/coding/projects/import-notice/consume", headers=headers),
+    ):
+        assert response.status_code == 403, response.text
 
 
 def test_a_row_the_operator_view_adds_stays_in_its_projects_partition(personal_deployment, tmp_path, monkeypatch):

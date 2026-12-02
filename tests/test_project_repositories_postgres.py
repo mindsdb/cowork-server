@@ -179,3 +179,26 @@ def test_two_writers_never_take_a_project_past_its_limit(postgres_engine):
 
     assert "refused" in outcome, outcome
     assert _count(postgres_engine, project.id) == MAX_PROJECT_RESOURCES
+
+
+def test_import_revision_preserves_long_identifiers_and_refuses_a_lossy_downgrade(postgres_engine):
+    config = Config("alembic.ini")
+    previous = "520cc442e726"
+    identifier = _project(postgres_engine).id
+    with postgres_engine.begin() as connection:
+        connection.execute(text("UPDATE projects SET code_default_engine_id = :value WHERE id = :id"),
+                           {"value": "e" * 384, "id": identifier})
+    with pytest.raises(RuntimeError, match="exceed 255"):
+        command.downgrade(config, previous)
+    with postgres_engine.begin() as connection:
+        assert connection.execute(text("SELECT code_default_engine_id FROM projects WHERE id = :id"),
+                                  {"id": identifier}).scalar_one() == "e" * 384
+        assert inspect(connection).has_table("code_project_aliases")
+        connection.execute(text("UPDATE projects SET code_default_engine_id = 'codex' WHERE id = :id"), {"id": identifier})
+    command.downgrade(config, previous)
+    columns = {column["name"]: column["type"] for column in inspect(postgres_engine).get_columns("projects")}
+    assert columns["code_default_engine_id"].length == columns["code_default_model"].length == 255
+    assert not inspect(postgres_engine).has_table("code_project_aliases")
+    command.upgrade(config, "head")
+    columns = {column["name"]: column["type"] for column in inspect(postgres_engine).get_columns("projects")}
+    assert columns["code_default_engine_id"].length is columns["code_default_model"].length is None

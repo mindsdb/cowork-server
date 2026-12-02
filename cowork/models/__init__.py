@@ -8,6 +8,7 @@ from cowork.models.channel import (  # noqa: F401
     ChannelInstallation,
     ChannelSession,
 )
+from cowork.models.code_project_import import CodeProjectAlias, CodeProjectImportFile, CodeProjectImportState  # noqa: F401
 from cowork.models.code_control import CodeControlRecord  # noqa: F401
 from cowork.models.conversation_folder import ConversationFolder  # noqa: F401
 from cowork.models.held_artifact_root import HeldArtifactRoot  # noqa: F401

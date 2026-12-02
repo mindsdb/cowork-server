@@ -5,6 +5,7 @@ import logging
 import threading
 import uuid
 from collections.abc import Iterable
+from contextlib import nullcontext
 from pathlib import Path
 
 from cowork.coding.commands import CommandIntent
@@ -24,6 +25,7 @@ from cowork.coding.contracts import (
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.control_models import TERMINAL_RUN_STATUSES, RunStatus, RuntimeCommand, RuntimeEvent, TaskRun
 from cowork.coding.engines.base import EngineCredentials, EngineInputReference, EngineSession
+from cowork.coding.project_activity import project_activity
 from cowork.coding.reasoning import ModelLevels
 from cowork.coding.session_factory import PendingLocalSession
 from cowork.coding.turns import RunningTurn, fail_turn, mark_running
@@ -74,15 +76,22 @@ class CodingTurnOperations:
             with self._lock:
                 return self._shared_folder_conflict("", roots) is not None
 
-        begun = self.session_factory.begin(
-            request,
-            credentials,
-            default_engine,
-            default_model,
-            code_skills,
-            model_levels=model_levels,
-            folder_busy=folder_busy,
-        )
+        # Resolve aliases before reserving; begin re-reads the live setup under the
+        # reservation, then persists the task before releasing it.
+        admission = nullcontext()
+        if request.project_id:
+            canonical_id = self.project_store.canonical_id(request.project_id)
+            admission = project_activity(canonical_id, deleting=False)
+        with admission:
+            begun = self.session_factory.begin(
+                request,
+                credentials,
+                default_engine,
+                default_model,
+                code_skills,
+                model_levels=model_levels,
+                folder_busy=folder_busy,
+            )
         if isinstance(begun, CodingSession):
             intent = self._validated_command_intent(begun, request.prompt, request.attachments)
             self.remote.queue_turn(begun, request.prompt, request.attachments, intent)

@@ -16,6 +16,9 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.services.skills import CodeSkillService, SkillService
 
 
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
+
+
 class GitSpy(GitRunner):
     def __init__(self) -> None:
         self.calls: list[tuple[str, ...]] = []
@@ -166,7 +169,7 @@ def test_project_creation_saves_validated_skill_configuration_once(tmp_path: Pat
                 skill_sources=[ProjectSkillSource(source_id="missing", enabled_paths=[skill_path])],
             )
         )
-    assert [item.name for item in service.projects.list().items] == ["Product"]
+    assert {item.name for item in service.projects.list().items} == {"Product", "general"}
 
 
 def test_project_skill_assignments_are_atomic_across_projects(tmp_path: Path) -> None:

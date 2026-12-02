@@ -37,6 +37,7 @@ from cowork.coding.contracts import (
     WorkspaceUsagePage,
 )
 from cowork.coding.control_errors import StateConflict
+from cowork.db.scoped import ScopedSession
 from cowork.coding.control_models import CodeTask, RunStatus
 from cowork.coding.control_service import ControlPlaneService
 from cowork.coding.control_store import ControlPlaneStore
@@ -64,6 +65,7 @@ from cowork.coding.service_delivery import CodingDeliveryOperations
 from cowork.coding.service_terminals import CodingTerminalOperations
 from cowork.coding.service_turns import CodingTurnOperations
 from cowork.coding.service_workspace_files import CodingWorkspaceFilesOperations
+from cowork.coding.project_activity import project_activity
 from cowork.coding.session_factory import CodingSessionFactory
 from cowork.coding.session_lifecycle import SessionLifecycleOperations
 from cowork.coding.shells import shell_inventory
@@ -397,7 +399,10 @@ class CodingService(
     def list_sessions(self, include_archived: bool = False) -> SessionPage:
         sessions = self.store.list_sessions()
         visible = sessions if include_archived else [item for item in sessions if not item.archived]
-        return SessionPage(items=[self._control_view(item) for item in visible])
+        ids = self.project_store.saved_ids((item.project_id, item.created_at) for item in visible if item.project_id)
+        return SessionPage(items=[
+            self._control_view(item, project_id=ids.get((item.project_id, item.created_at))) for item in visible
+        ])
 
     def get_session(self, session_id: str) -> CodingSession:
         try:
@@ -433,8 +438,12 @@ class CodingService(
         self.control.set_run_status(run.id, RunStatus.failed)
         return self.store.load_session(session.id)
 
-    def _control_view(self, session: CodingSession) -> CodingSession:
+    def _control_view(self, session: CodingSession, *, project_id: str | None = None) -> CodingSession:
         """Project canonical Task Run state onto the compatibility session."""
+        if session.project_id:
+            project_id = project_id or self.project_store.resolve_saved_id(session.project_id, session.created_at)
+            if project_id != session.project_id:
+                session = session.model_copy(update={"project_id": project_id})
 
         if not session.run_id:
             return session
@@ -459,10 +468,16 @@ class CodingService(
             "last_error": run.last_error or session.last_error,
         })
 
+    def project_has_tasks(self, project_id: str, *, session: ScopedSession | None = None) -> bool:
+        records = [*self.store.list_sessions(), *self.control.store.list_tasks()]
+        refs = ((item.project_id, item.created_at) for item in records if item.project_id)
+        return project_id in self.project_store.saved_ids(refs, session=session).values()
+
     def delete_project(self, project_id: str) -> None:
-        task_count = sum(1 for item in self.store.list_sessions() if item.project_id == project_id)
-        self.projects.delete(project_id, task_count)
-        self.playbooks.cleanup(project_id)
+        canonical_id = self.project_store.canonical_id(project_id)
+        with project_activity(canonical_id, deleting=True):
+            self.projects.delete(canonical_id, self.project_has_tasks(canonical_id))
+            self.playbooks.cleanup(canonical_id)
 
     def delete_session(self, session_id: str) -> None:
         session = self.get_session(session_id)
@@ -704,7 +719,7 @@ class CodingService(
         if not session.project_id or not session.task_id:
             raise WorkspaceError("This task is not linked to a Code Project")
         project = self.projects.get(session.project_id)
-        task = self.control.refresh_task_commands(session.task_id, project)
+        task = self.control.refresh_task_commands(session.task_id, project, project_store=self.project_store)
         self._push_commands_to_active_lease(session, task)
         # The snapshot holds only the resources in the task's scope, so its
         # commands are exactly the ones this task can be offered.
@@ -940,6 +955,24 @@ def get_coding_service() -> CodingService:
     # that marks the other's local computer offline.
     with _coding_service_lock:
         return _cached_coding_service()
+
+
+def desktop_project_has_tasks(project_id: str, session: ScopedSession) -> bool:
+    """A chat-only desktop can delete a Project without starting a coding runtime."""
+    root = Path(get_app_settings().coding.root_dir)
+    if not (root / "sessions").exists() and not (root / "control").exists():
+        return False
+    return get_coding_service().project_has_tasks(project_id, session=session)
+
+
+def close_cached_coding_service() -> None:
+    """A server that never served Code mode has no coding runtime to close."""
+    with _coding_service_lock:
+        if not _cached_coding_service.cache_info().currsize:
+            return
+        service = _cached_coding_service()
+        _cached_coding_service.cache_clear()
+    service.close_all()
 
 
 get_coding_service.cache_clear = _cached_coding_service.cache_clear  # type: ignore[attr-defined]

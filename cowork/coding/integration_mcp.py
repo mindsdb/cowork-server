@@ -18,7 +18,9 @@ class CodeIntegrationMcp:
         self.session = CodingStore(root).load_session(session_id)
         if not self.session.project_id:
             raise RuntimeError("This coding task is not linked to a Code Project")
-        self.project = CodeProjectStore(root).get(self.session.project_id)
+        store = CodeProjectStore(root)
+        project_id = store.resolve_saved_id(self.session.project_id, self.session.created_at)
+        self.project = store.get(project_id)
         self.integrations = DeveloperIntegrationService(None)
 
     def handle(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:

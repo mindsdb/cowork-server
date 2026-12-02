@@ -632,6 +632,10 @@ async def lifespan(app: FastAPI):
     from cowork.services.projects import resolve_shared_root
 
     await run_efs(resolve_shared_root, scope=SYSTEM_SCOPE, deadline=False)
+    clock.begin("code_project_import")
+    from cowork.coding.project_import import import_code_projects
+
+    await asyncio.to_thread(import_code_projects)
     clock.begin("published_page_backfill")
     # Ownership recovery runs before the first request can mint a page. A pass
     # that cannot read publish history or verify the publisher does not stop
@@ -837,7 +841,7 @@ async def lifespan(app: FastAPI):
         from cowork.handlers.jev_route import close_client as close_jev_client
         from cowork.services.artifacts import shutdown_launched_backends
         from cowork.services.scratchpad_runtime import close_all as close_scratchpads
-        from cowork.coding.service import get_coding_service
+        from cowork.coding.service import close_cached_coding_service
 
         # Uvicorn's request drain is bounded by the image command. Persist
         # interrupted turns before their database and runtime resources close.
@@ -880,7 +884,7 @@ async def lifespan(app: FastAPI):
             # As before the gather: a failed wait for the closes ends the teardown.
             raise closes
         await app.state.channel_adapters.shutdown()
-        get_coding_service().close_all()
+        close_cached_coding_service()
         shutdown_launched_backends()
         await close_scratchpads()
         await close_proxy_client()

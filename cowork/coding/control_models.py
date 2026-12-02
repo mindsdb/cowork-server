@@ -156,6 +156,8 @@ class CodeTask(BaseModel):
     # project can evolve independently without silently broadening an existing
     # task or changing the repositories used by a recovered run.
     execution_project: CodeProject | None = None
+    # Forks inherit the parent's frozen resource IDs, including pre-import IDs.
+    execution_project_saved_at: datetime | None = None
     repository_setup: TaskRepositorySetup | None = None
     source_contexts: list[SourceContext] = Field(default_factory=list, max_length=24)
     deliveries: list[DeliveryRecord] = Field(default_factory=list, max_length=250)

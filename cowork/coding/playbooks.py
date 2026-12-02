@@ -170,7 +170,9 @@ class PlaybookService:
         reference = project.playbook
         if reference is None:
             return PlaybookStatus(configured=False)
-        cache = Path(reference.cache_path or self._cache(project.id))
+        cache = self._cache(project.id)
+        if reference.cache_path and Path(reference.cache_path).resolve() != cache.resolve():
+            raise WorkspaceError("The managed playbook cache is unavailable; reconnect the playbook")
         current = reference.applied_revision
         available = reference.available_revision
         diff = ""
@@ -212,6 +214,14 @@ class PlaybookService:
         return [item.model_copy(update={"enabled": item.path not in disabled}) for item in self._discover(cache)]
 
     def _cache(self, project_id: str) -> Path:
+        # A folder match can make a different UUID canonical without moving
+        # the original project's managed Git checkout.
+        previous = self.projects.preferred_legacy_id(project_id)
+        if previous is not None:
+            return self.root / previous
+        if self.projects.resolve_legacy_id(project_id) != project_id:
+            # An unrelated imported project owns the old cache of this name.
+            return self.root / f".project-{project_id}"
         return self.root / project_id
 
     def _revision(self, cache: Path, ref: str) -> str:

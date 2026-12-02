@@ -9,10 +9,15 @@ from pathlib import Path
 
 from tests.support.coding.service_fakes import CREDS, FakeEngine, copy_folders_without_git, git, repository, service_with, wait_for_status
 
+import pytest
+
 from cowork.coding.contracts import SessionCreateRequest, SessionStatus, WorkspaceKind, WorkspaceMode
 from cowork.coding.project_models import ProjectCreateRequest, ProjectFolder
 from cowork.coding.workspace import UsageRoots
 from cowork.coding.workspace_usage import WorkspaceUsage, tree_bytes
+
+
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
 
 
 

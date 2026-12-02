@@ -154,7 +154,7 @@ ProjectResource = Annotated[
 
 # The longest name a Code project takes. A project's display name can be
 # longer, so a CodeProject built from a project cuts it to this.
-CODE_PROJECT_NAME_MAX_LEN = 120
+CODE_PROJECT_NAME_MAX_LEN = 255
 
 # The most repositories and folders one project holds, a Code project's and a
 # project's own rows alike (cowork.services.project_repositories).
@@ -277,8 +277,8 @@ class ProjectCodeSettings(BaseModel):
     """Code mode's settings for a project, apart from its resources.
 
     The fields, types, defaults and rules are CodeProject's own, so a
-    project's stored settings always build a CodeProject. The engine and model
-    ids also stop at the 255 characters their project columns hold.
+    project's stored settings always build a CodeProject. Old Code Projects
+    could hold longer model and engine IDs than a new request accepts.
     tests/test_project_repositories.py pins each default against CodeProject's.
     """
 
@@ -286,8 +286,8 @@ class ProjectCodeSettings(BaseModel):
     environment: ProjectEnvironment = Field(default_factory=ProjectEnvironment)
     skill_sources: list[ProjectSkillSource] = Field(default_factory=list, max_length=24)
     playbook: PlaybookReference | None = None
-    default_engine_id: str = Field(default="codex", max_length=255)
-    default_model: str = Field(default="gpt", max_length=255)
+    default_engine_id: str = "codex"
+    default_model: str = "gpt"
     default_reasoning_effort: ReasoningEffort | None = None
     permission_mode: PermissionMode = PermissionMode.supervised
     default_workspace_mode: WorkspaceMode | None = None
@@ -307,10 +307,10 @@ class CodeProject(BaseModel):
     schema_version: int = 2
     id: str
     name: str = Field(min_length=1, max_length=CODE_PROJECT_NAME_MAX_LEN)
-    resources: list[ProjectResource] = Field(min_length=1, max_length=MAX_PROJECT_RESOURCES)
+    resources: list[ProjectResource] = Field(default_factory=list)
     # Compatibility projection used by the existing workspace/review layer.
     # New durable code must use ``resources`` as its source of truth.
-    folders: list[ProjectFolder] = Field(default_factory=list, max_length=24)
+    folders: list[ProjectFolder] = Field(default_factory=list)
     playbook: PlaybookReference | None = None
     skill_sources: list[ProjectSkillSource] = Field(default_factory=list, max_length=24)
     connections: list[ProjectConnection] = Field(default_factory=list, max_length=24)
@@ -333,7 +333,7 @@ class CodeProject(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def migrate_legacy_folders(cls, value):
-        if not isinstance(value, dict) or value.get("resources") or not value.get("folders"):
+        if not isinstance(value, dict) or "resources" in value or not value.get("folders"):
             return value
         value = dict(value)
         computer_id = value.pop("_migration_computer_id", None) or "local"
@@ -380,14 +380,14 @@ class CodeProject(BaseModel):
 
 
 class ProjectCreateRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
-    resources: list[ProjectResource] | None = Field(default=None, min_length=1, max_length=MAX_PROJECT_RESOURCES)
-    folders: list[ProjectFolder] | None = Field(default=None, min_length=1, max_length=24)
+    name: str = Field(min_length=1, max_length=CODE_PROJECT_NAME_MAX_LEN)
+    resources: list[ProjectResource] | None = Field(default=None, max_length=MAX_PROJECT_RESOURCES)
+    folders: list[ProjectFolder] | None = Field(default=None, max_length=MAX_PROJECT_RESOURCES)
     connections: list[ProjectConnection] = Field(default_factory=list, max_length=24)
     environment: ProjectEnvironment = Field(default_factory=ProjectEnvironment)
     skill_sources: list[ProjectSkillSource] = Field(default_factory=list, max_length=24)
-    default_engine_id: str = "codex"
-    default_model: str = "gpt"
+    default_engine_id: str = Field(default="codex", max_length=255)
+    default_model: str = Field(default="gpt", max_length=255)
     # None means "use the model's own default"; tasks may still override it.
     default_reasoning_effort: ReasoningEffort | None = None
     permission_mode: PermissionMode = PermissionMode.supervised
@@ -396,19 +396,20 @@ class ProjectCreateRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_resources(self) -> ProjectCreateRequest:
-        if bool(self.resources) == bool(self.folders):
-            raise ValueError("provide exactly one project resource list")
+        if self.resources is not None and self.folders is not None:
+            raise ValueError("provide only one project resource list")
         return self
 
 
 class ProjectUpdateRequest(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=120)
-    folders: list[ProjectFolder] | None = Field(default=None, min_length=1, max_length=24)
-    resources: list[ProjectResource] | None = Field(default=None, min_length=1, max_length=MAX_PROJECT_RESOURCES)
+    name: str | None = Field(default=None, min_length=1, max_length=CODE_PROJECT_NAME_MAX_LEN)
+    folders: list[ProjectFolder] | None = None
+    resources: list[ProjectResource] | None = None
     playbook: PlaybookReference | None = None
     connections: list[ProjectConnection] | None = Field(default=None, max_length=24)
     environment: ProjectEnvironment | None = None
     skill_sources: list[ProjectSkillSource] | None = Field(default=None, max_length=24)
+    # Updates compare with the stored values so an imported longer ID can be echoed.
     default_engine_id: str | None = None
     default_model: str | None = None
     default_reasoning_effort: ReasoningEffort | None = None
@@ -423,6 +424,7 @@ class ProjectUpdateRequest(BaseModel):
 
 
 class ProjectPage(BaseModel):
+    unified_projects: bool = True
     items: list[CodeProject]
 
 

@@ -3,11 +3,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from cowork.coding.contracts import CodingSession, TaskWorkspace, WorkspaceKind
 from cowork.coding.integration_mcp import CodeIntegrationMcp
 from cowork.coding.project_models import CodeProject, ProjectConnection, ProjectFolder
 from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.store import CodingStore
+
+
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
 
 
 def test_agent_neutral_mcp_exposes_project_context_as_read_only_tools(tmp_path: Path) -> None:

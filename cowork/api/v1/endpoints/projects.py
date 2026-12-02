@@ -1,7 +1,7 @@
 import logging
 import os
 from collections.abc import Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from functools import partial
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
-from cowork.db.scoped import ScopedSession, TenantScopeDep
+from cowork.db.scoped import ScopedSession, TenantScopeDep, tenant_scope_required
 from cowork.db.units import run_db, run_efs_unit
 from cowork.harnesses.memory.registry import MemorySlot
 from cowork.harnesses.memory.store import PROJECT_SLOTS, ProjectMemoryStore
@@ -30,6 +30,7 @@ from cowork.services.projects import (
     ProjectPathNotAllowedError,
     ProjectService,
 )
+from cowork.services.project_repositories import carries_local_data, refuse_local_data_on_shared_deployments
 from cowork.services.shared_resources import (
     PROJECT,
     PROJECT_INSTRUCTIONS,
@@ -324,7 +325,7 @@ async def require_local_for_chosen_folder(
     loopback default inside the container. The service refuses org
     deployments outright as a second layer.
     """
-    if body.path is None:
+    if body.path is None and not any(carries_local_data(resource) for resource in body.repositories):
         return
     require_local(request)
 
@@ -356,6 +357,8 @@ def _create_project(
     claim_token = None
     project_id = uuid4() if session.scope.org_mode else None
     try:
+        for resource in body.repositories:
+            refuse_local_data_on_shared_deployments(resource)
         with ExitStack() as locks:
             try:
                 if project_id is not None:
@@ -381,6 +384,7 @@ def _create_project(
                     body.name,
                     project_id=project_id,
                     path=Path(body.path) if body.path is not None else None,
+                    repositories=body.repositories,
                 )
                 if claim is not None and claim_token is not None:
                     finalized = access.finalize_claim(
@@ -437,6 +441,10 @@ def _update_project(
     pending_guards: list[tuple[object, str]] = []
     legacy_guards: list[object] = []
     try:
+        if not session.scope.partitioned and not tenant_scope_required() and session.get(Project, project_id) is None:
+            from cowork.coding.project_identity import resolve_project_id
+
+            project_id = resolve_project_id(session, str(project_id)) or project_id
         current = service.get_project(project_id)
         resource_key = project_resource_key(current.id)
         access.recover_stale_claim(
@@ -674,14 +682,36 @@ async def delete_project(
     scope: TenantScopeDep,
     principal: Principal | None = Depends(get_principal),
 ):
-    await _take_down_published_pages(scope, project_id=project_id, principal=principal)
-    return await run_efs_unit(partial(_delete_project, project_id=project_id, principal=principal), scope=scope)
+    from cowork.coding.control_errors import StateConflict
+    from cowork.coding.project_activity import project_activity
+
+    reservation = nullcontext()
+    if not scope.partitioned and not tenant_scope_required():
+        reservation = project_activity(str(project_id), deleting=True)
+    try:
+        with reservation:
+            await _take_down_published_pages(scope, project_id=project_id, principal=principal)
+            return await run_efs_unit(partial(_delete_project, project_id=project_id, principal=principal), scope=scope)
+    except StateConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 _TAKE_DOWN_FAILED = (
     "Could not take down the published page of {name}, so the project was not "
     "deleted. Try again in a moment."
 )
+
+
+def _refuse_project_with_code_tasks(session: ScopedSession, project_id: UUID) -> None:
+    if session.scope.partitioned or tenant_scope_required():
+        return
+    from cowork.coding.service import desktop_project_has_tasks
+
+    if desktop_project_has_tasks(str(project_id), session):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Remove this project's coding tasks before deleting the project.",
+        )
 
 
 def _take_down_plan(session: ScopedSession, *, project_id: UUID, principal: Principal | None):
@@ -709,6 +739,7 @@ def _take_down_plan(session: ScopedSession, *, project_id: UUID, principal: Prin
                 project.created_by,
                 detail="Only the project creator or an organization admin can delete this project",
             )
+        _refuse_project_with_code_tasks(session, project_id)
         service._refuse_while_others_use(project_id)
         if not _delete_removes_folder(service, project):
             return None
@@ -841,6 +872,7 @@ def _delete_project(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="The General project is immutable",
                 )
+            _refuse_project_with_code_tasks(session, project_id)
             if not service.delete_project(project_id):
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,

@@ -125,6 +125,10 @@ class SessionLifecycleOperations:
             title=f"{parent.title} (fork)"[:200],
             prompt=parent_task.prompt if parent_task else "",
             project=project,
+            owner_project_id=parent.project_id,
+            execution_project_saved_at=(
+                parent_task.execution_project_saved_at or parent_task.created_at if parent_task else None
+            ),
             requested_resource_ids=None,
             computer_id=parent.computer_id,
             engine_id=parent.engine_id,
@@ -200,6 +204,7 @@ class SessionLifecycleOperations:
             child = self.store.load_session(parent.id).model_copy(
                 update={
                     "id": new_id,
+                    "project_id": parent.project_id,
                     "title": f"{parent.title} (fork)"[:200],
                     "task_id": control_snapshot.task.id,
                     "run_id": control_snapshot.run.id,

@@ -6,6 +6,7 @@ from sqlalchemy import create_engine, pool
 from sqlalchemy.engine import make_url
 from sqlmodel import SQLModel
 
+import cowork.models.code_project_import  # noqa: F401
 import cowork.models.code_control  # noqa: F401
 import cowork.models.comparison  # noqa: F401
 import cowork.models.artifact_identity  # noqa: F401

@@ -3,8 +3,8 @@
 Each row of ``project_repositories`` holds one RepositoryResource or
 LocalFolderResource, and the rows keep CodeProject's rules: a resource id once
 per project, a location once per project (``resource_location``, compared
-case-insensitively), and at most MAX_PROJECT_RESOURCES rows. So a project
-with at least one row always builds a valid CodeProject
+case-insensitively). New projects hold at most MAX_PROJECT_RESOURCES rows;
+a legacy merge preserves all existing resources. Each Project builds a CodeProject
 (``ProjectRepositoryService.code_project_for``).
 
 A row that names this machine, a local folder, a local checkout, a local
@@ -20,14 +20,15 @@ from __future__ import annotations
 import hashlib
 import ntpath
 import posixpath
+from collections import defaultdict
 from datetime import datetime, timezone
+from uuid import UUID
 
 import sqlalchemy as sa
 from pydantic import TypeAdapter
 
 from cowork.coding.git_transport import is_absolute_machine_path, is_local_git_source
 from cowork.coding.project_models import (
-    CODE_PROJECT_NAME_MAX_LEN,
     MAX_PROJECT_RESOURCES,
     CodeProject,
     LocalFolderResource,
@@ -202,20 +203,9 @@ class ProjectRepositoryService:
                 f"A project holds at most {MAX_PROJECT_RESOURCES} repositories and folders"
             )
         self._refuse_duplicates(resource, rows)
-        self.session.add(
-            ProjectRepository(
-                project_id=project.id,
-                resource_id=resource.id,
-                kind=resource.kind,
-                position=max((row.position for row in rows), default=-1) + 1,
-                resource=resource.model_dump(mode="json"),
-                location_key=location_key(resource),
-                # The project's own partition, also where the scope stamps
-                # none (the operator view on a server that trusts identity
-                # headers), so the project's owner reads the row.
-                org_id=project.org_id,
-            )
-        )
+        self.session.add(self._new_row(
+            project=project, resource=resource, position=max((row.position for row in rows), default=-1) + 1,
+        ))
         self._commit(locked)
         return resource
 
@@ -245,12 +235,71 @@ class ProjectRepositoryService:
         self.session.delete(self._row(rows, resource_id))
         self._commit(locked)
 
-    def code_project_for(self, project: Project) -> CodeProject | None:
-        """The project as a CodeProject, or None while it holds no resource,
-        since a CodeProject holds at least one."""
+    @staticmethod
+    def _new_row(*, project: Project, resource: ProjectResource, position: int) -> ProjectRepository:
+        return ProjectRepository(
+            project_id=project.id,
+            resource_id=resource.id,
+            kind=resource.kind,
+            position=position,
+            resource=resource.model_dump(mode="json"),
+            location_key=location_key(resource),
+            org_id=project.org_id,
+        )
+
+    def stage_resources(
+        self, project: Project, resources: list[ProjectResource], *, importing: bool = False
+    ) -> None:
+        """Replace the parent's ordered rows in the current transaction."""
         rows = self._rows(project)
-        if not rows:
-            return None
+        existing_ids = {row.resource_id for row in rows}
+        would_exceed_limit = len(resources) > MAX_PROJECT_RESOURCES or len(rows) > MAX_PROJECT_RESOURCES
+        if not importing and would_exceed_limit and any(resource.id not in existing_ids for resource in resources):
+            raise ProjectResourceConflictError(
+                f"A project holds at most {MAX_PROJECT_RESOURCES} repositories and folders"
+            )
+        staged: list[ProjectRepository] = []
+        resource_ids = set()
+        locations = set()
+        for item in resources:
+            refuse_local_data_on_shared_deployments(item)
+            row = self._new_row(project=project, resource=with_machine_paths(item), position=len(staged))
+            if row.resource_id in resource_ids or row.location_key in locations:
+                raise ProjectResourceConflictError("The project already holds this repository or folder")
+            resource_ids.add(row.resource_id)
+            locations.add(row.location_key)
+            staged.append(row)
+        if len(staged) == len(rows) and all(
+            old.resource == new.resource for old, new in zip(rows, staged, strict=True)
+        ):
+            return
+        for row in rows:
+            self.session.delete(row)
+        self.session.flush()
+        for row in staged:
+            self.session.add(row)
+
+    def stage_code_project(self, project: Project, code: CodeProject, *, importing: bool = False) -> None:
+        self.stage_resources(project, code.resources, importing=importing)
+        store_code_settings(project, ProjectCodeSettings.model_validate(code, from_attributes=True))
+        self.session.add(project)
+
+    def code_project_for(self, project: Project) -> CodeProject:
+        """Project either API's record into Code mode, including chat-only projects."""
+        return self._code_project(project, self._rows(project))
+
+    def code_projects_for(self, projects: list[Project]) -> list[CodeProject]:
+        if not projects:
+            return []
+        by_project: dict[UUID, list[ProjectRepository]] = defaultdict(list)
+        for row in self.session.exec(
+            self.session.select(ProjectRepository).order_by(ProjectRepository.position)
+        ).all():
+            by_project[row.project_id].append(row)
+        return [self._code_project(project, by_project[project.id]) for project in projects]
+
+    @staticmethod
+    def _code_project(project: Project, rows: list[ProjectRepository]) -> CodeProject:
         resources = [_RESOURCE.validate_python(row.resource) for row in rows]
         # Every row write stamps the project's modified_at (_commit), so it is
         # when the Code project last changed.
@@ -261,7 +310,7 @@ class ProjectRepositoryService:
         }
         return CodeProject(
             id=str(project.id),
-            name=display_label(project)[:CODE_PROJECT_NAME_MAX_LEN],
+            name=display_label(project),
             resources=resources,
             **code_settings(project).model_dump(),
             **times,
@@ -276,21 +325,26 @@ class ProjectRepositoryService:
         return list(self.session.exec(statement).all())
 
     def _lock(self, project: Project) -> tuple[Project, list[ProjectRepository]]:
-        """The project's own row, locked, and its rows, read after the lock.
+        """Read repository rows after acquiring the parent's write lock."""
+        self.lock_for_change(project)
+        return project, self._rows(project)
 
-        Every write takes it first, so two writers to one project on Postgres
-        count and check the rows one after the other, and a project never ends
-        up past MAX_PROJECT_RESOURCES. SQLAlchemy renders no FOR UPDATE on
-        SQLite. There the limit holds because run_db gives SQLite one unit slot
-        (cowork.db.units._slots), so only one of these writes runs at a time.
+    def lock_for_change(self, project: Project) -> None:
+        """Serialize both Code's synchronous writers and the projects API.
+
+        SQLite ignores FOR UPDATE. A real update before the read reserves its
+        writer lock until commit, including for concurrent processes.
         """
+        if self.session.get_bind().dialect.name == "sqlite":
+            project.modified_at = utc_now()
+            self.session.add(project)
+            self.session.flush()
         locked = self.session.exec(
-            self.session.select(Project).where(Project.id == project.id).with_for_update()
+            self.session.select(Project).where(Project.id == project.id).with_for_update().execution_options(populate_existing=True)
         ).first()
         if locked is None:
             # Deleted since the caller read it.
             raise ProjectResourceNotFoundError("Project not found")
-        return locked, self._rows(project)
 
     @staticmethod
     def _row(rows: list[ProjectRepository], resource_id: str) -> ProjectRepository:
