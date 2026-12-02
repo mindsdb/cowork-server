@@ -5119,13 +5119,16 @@ def _fresh_python(
     env: dict[str, str] | None = None,
     packages: Path | None = None,
     cwd: Path | None = None,
+    script_file: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``script`` with ``args`` in a new interpreter that imports this checkout.
 
     Its home folder is ``home``, its working folder is ``cwd`` (``home`` by
     default), and it gets none of the server's own variables but ``env``.
     With ``packages``, it imports the server's package from that folder
-    first, as an installed server does.
+    first, as an installed server does. With ``script_file``, the script is
+    written there and run as that file, as a console script runs, so its
+    ``__main__`` has a ``__file__``; otherwise it runs with ``-c``.
     """
     checkout = Path(__file__).resolve().parents[1]
     child_env = {name: value for name, value in os.environ.items() if not name.startswith(("COWORK_", "MINDSHUB_"))}
@@ -5134,8 +5137,13 @@ def _fresh_python(
     child_env["PYTHONPATH"] = os.pathsep.join(
         filter(None, [str(packages) if packages else None, str(checkout), os.environ.get("PYTHONPATH")])
     )
+    if script_file is not None:
+        script_file.write_text(script, encoding="utf-8")
+        command = [sys.executable, str(script_file), *args]
+    else:
+        command = [sys.executable, "-c", script, *args]
     return subprocess.run(
-        [sys.executable, "-c", script, *args],
+        command,
         cwd=cwd or home,
         env=child_env,
         capture_output=True,
@@ -5407,6 +5415,11 @@ import os
 import sys
 from pathlib import Path
 
+# python-dotenv looks from the working folder under a tracer, as it does
+# for a script with no file. A console script runs with neither, so it
+# looks from the module that calls it.
+sys.settrace(None)
+
 import pytest
 
 from tests._private_folders import report_identities_as
@@ -5429,6 +5442,7 @@ from cowork.common.settings import app_settings
 print(json.dumps({
     "package": cowork.__file__,
     "anton_value": os.environ.get("ANTON_PROBE_VALUE"),
+    "launch_flag": launch_value("COWORK_PRIVATE_PROJECT_DIRS"),
     "gates": {
         name: launch_value(name)
         for name in ("COWORK_TRUST_IDENTITY_HEADERS", "cowork_tenancy_mode", "COWOR\\u212a_PRIVATE_PROJECT_DIRS")
@@ -5461,17 +5475,21 @@ def test_a_start_of_the_installed_server_loads_the_homes_env_only_when_it_is_the
     gates = "COWORK_TRUST_IDENTITY_HEADERS=true\n"
     if launcher == "desktop":
         # Two spellings the settings fold to the names they read, one with
-        # a Kelvin sign for its K.
-        gates += "cowork_tenancy_mode=org\nCOWOR\u212a_PRIVATE_PROJECT_DIRS=false\n"
+        # a Kelvin sign for its K, and the flag the launch set, repeated as
+        # the launch spelled it, which must stay as the launch set it.
+        gates += "cowork_tenancy_mode=org\nCOWOR\u212a_PRIVATE_PROJECT_DIRS=false\nCOWORK_PRIVATE_PROJECT_DIRS=true\n"
     env.write_text(f"ANTON_PROBE_VALUE=from-{owner}\n{gates}", encoding="utf-8")
     env.chmod(0o600)
     launch = {"COWORK_HOME": str(cowork_home), "COWORK_REQUIRE_AUTH": "true"}
     if launcher == "desktop":
         launch["COWORK_PRIVATE_PROJECT_DIRS"] = "true"
+    # The start runs as a file, as the console script does, from a working
+    # folder with a .env of its own, so it must find the home's file by
+    # looking up from its package, as python-dotenv does for a module.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / ".env").write_text("ANTON_PROBE_VALUE=from-the-working-folder\n", encoding="utf-8")
 
-    # The working folder is the package's too, so python-dotenv looks from
-    # there whether it starts at the module or, under a tracer, at the
-    # working folder.
     done = _fresh_python(
         _A_START_OF_THE_INSTALLED_SERVER,
         owner,
@@ -5479,12 +5497,14 @@ def test_a_start_of_the_installed_server_loads_the_homes_env_only_when_it_is_the
         home=home,
         env=launch,
         packages=packages,
-        cwd=packages,
+        cwd=elsewhere,
+        script_file=tmp_path / "start.py",
     )
 
     assert done.returncode == 0, done.stderr
     seen = json.loads(done.stdout.splitlines()[-1])
     assert seen["package"] == str(packages / "cowork" / "__init__.py")
+    assert seen["launch_flag"] == ("true" if launcher == "desktop" else None)
     left_out = "Left ~/.cowork-staging/.env out of the settings: another account owns it"
     if launcher == "managed":
         # A server started any other way loads the file as it did.
