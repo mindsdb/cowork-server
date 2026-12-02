@@ -1225,8 +1225,9 @@ def check_the_users_file(path: Path) -> UsersFile:
     folder, don't apply on Windows, so there such a name is the user's when
     its owner can be read as the user's, and NOT_THE_USERS otherwise. On
     Linux, a file on a FUSE mount another account made, or a link to one,
-    is OTHERS_FUSE, whatever owner it reports, and one whose mount couldn't
-    be checked is MOUNT_UNCHECKED (_on_others_fuse).
+    is OTHERS_FUSE, whatever owner it reports, by the mount table read
+    before and after the check looks at the file, and one whose mount
+    couldn't be checked is MOUNT_UNCHECKED (_judge_the_users_file).
     """
     return _judge_the_users_file(path).found
 
@@ -1289,25 +1290,44 @@ class _JudgedFile(NamedTuple):
 def _judge_the_users_file(path: Path) -> _JudgedFile:
     """check_the_users_file's finding for the existing file at ``path``, with the stat of the file it judged.
 
-    On Linux, while the mount table lists a FUSE mount another account made
-    (_others_fuse_devices), a file on one is OTHERS_FUSE (_on_others_fuse):
-    its folder or its own name, looked at before any owner, and the file
-    the rest of the check judged, which a link may lead onto such a mount.
-    The reader then opens only that judged file (_opened_is_the_judged_file),
-    on the same device, so nothing that account's program serves is read.
+    On Linux, a file on a FUSE mount another account made is OTHERS_FUSE
+    (_others_fuse_finding), by the mount table read twice. The first read
+    comes before the rest of the check looks at the file, so the check asks
+    nothing of a mount the table already lists, whose program would answer
+    the owner probe (_records_no_owner). The second comes after that look,
+    as anton reads its table after its lstat, so a mount another account
+    made in between counts too: the look then found the file, its folder or
+    the link at its name on that mount. A reader then opens only
+    the file the look judged, on the same device (_opened_is_the_judged_file),
+    so a mount made after the second read gives the opened file another
+    device, and the reader checks again.
+    """
+    before = _others_fuse_finding(path)
+    if before is not None:
+        return _JudgedFile(before)
+    own = _the_users_own_file(path)
+    judged = _JudgedFile(UsersFile.THE_USERS, own) if own is not None else _roots_file_in_the_anton_home(path)
+    after = _others_fuse_finding(path, judged=judged.seen)
+    return judged if after is None else _JudgedFile(after)
+
+
+def _others_fuse_finding(path: Path, *, judged: os.stat_result | None = None) -> UsersFile | None:
+    """OTHERS_FUSE when, by Linux's mount table read now, the file at ``path`` is on a FUSE mount another account made; MOUNT_UNCHECKED when that can't be checked; None otherwise.
+
+    The file is on one when its folder or its own name is
+    (_on_others_fuse), or when ``judged``, the stat of the file the check
+    judged, is, as a link can lead onto such a mount. While the table lists
+    no such mount, None at once, with nothing looked up
+    (_others_fuse_devices). An error reading the table, or looking at the
+    folder or the name, gives MOUNT_UNCHECKED.
     """
     try:
         fuse = _others_fuse_devices()
-        if fuse and _on_others_fuse(path, fuse):
-            return _JudgedFile(UsersFile.OTHERS_FUSE)
+        if fuse and (_on_others_fuse(path, fuse) or (judged is not None and judged.st_dev in fuse)):
+            return UsersFile.OTHERS_FUSE
     except OSError:
-        return _JudgedFile(UsersFile.MOUNT_UNCHECKED)
-    own = _the_users_own_file(path)
-    judged = _JudgedFile(UsersFile.THE_USERS, own) if own is not None else _roots_file_in_the_anton_home(path)
-    if judged.seen is not None and judged.seen.st_dev in fuse:
-        # A link that leads onto such a mount.
-        return _JudgedFile(UsersFile.OTHERS_FUSE)
-    return judged
+        return UsersFile.MOUNT_UNCHECKED
+    return None
 
 
 #: Linux's mount table for this process (_read_mount_table).
@@ -1401,7 +1421,8 @@ def _is_fuse_of_another_account(mount: _MountLine) -> bool:
 def _others_fuse_devices() -> frozenset[int]:
     """The devices of the FUSE mounts another account made (_is_fuse_of_another_account), by Linux's mount table read now.
 
-    Read again at each check, so a mount made after the start counts. Empty
+    Read at each check, before and after it looks at the file
+    (_judge_the_users_file), so a mount made after the start counts. Empty
     off Linux and where there is no /proc, and, while the table lists no
     such mount, empty at once, with no account read and nothing looked up.
     Every file on a FUSE mount reports the mount's own device, which the
@@ -1424,7 +1445,7 @@ def _on_others_fuse(path: Path, devices: frozenset[int]) -> bool:
     mount at the name itself. A name with nothing to look at, or one the
     user may not look at, is left to the rest of the check, which reads
     nothing it can't see and compares the file it judged too
-    (_judge_the_users_file). Any other error, such as EIO, raises.
+    (_others_fuse_finding). Any other error, such as EIO, raises.
     """
     try:
         if os.stat(path.parent).st_dev in devices:
@@ -1960,11 +1981,13 @@ def read_checked_file(path: Path) -> CheckedRead:
     one it leaves out. A name in a folder the user can't search doesn't
     count (_anything_at), such as one in a ``~/.anton`` root owns
     (ROOTS_ANTON_HOME), and the user's own link to nothing reads as a
-    missing file (_the_users_link_to_nothing). On Linux the mount table is
-    read again at each read, so a file on a FUSE mount another account made
-    after an earlier check doesn't count either (OTHERS_FUSE), and a mount
-    made between the check and the open gives the opened file another
-    device, so the read checks again. When the open fails at each try, its
+    missing file (_the_users_link_to_nothing). On Linux each read's check
+    reads the mount table before and after it looks at the file
+    (_judge_the_users_file), so a file on a FUSE mount another account made
+    after an earlier check, or while this one looked, doesn't count either
+    (OTHERS_FUSE), and a mount made after the check gives the opened file
+    another device than the file the check judged, so the read checks
+    again. When the open fails at each try, its
     last error raises, and so does an error of the read, as a read by name
     raised them.
     """

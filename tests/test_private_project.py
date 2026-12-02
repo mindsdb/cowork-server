@@ -7546,6 +7546,95 @@ def test_a_desktop_read_of_a_settings_file_reads_nothing_from_a_mount_made_betwe
     assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("others_fuse", "~/.cowork/.env")]
 
 
+def _mount_once_the_table_is_read(monkeypatch, *mounted: Path, serve=None) -> list[str]:
+    """Make another account mount its FUSE filesystem on ``mounted`` just after the server's first read of the mount table, which lists no such mount yet.
+
+    ``serve``, when given, runs first, to change what the account's program
+    serves. Every later read of the table lists the mount. Returns the
+    tables the server read, in order.
+    """
+    tables: list[str] = []
+
+    def table() -> str:
+        if tables:
+            tables.append(_mount_line(device=_FUSE_DEVICE) + "\n")
+        else:
+            tables.append("")
+            if serve is not None:
+                serve()
+            report_devices_as(monkeypatch, *mounted, device=_FUSE_DEVICE)
+        return tables[-1]
+
+    monkeypatch.setattr(private_project, "_read_mount_table", table)
+    return tables
+
+
+@posix_only
+@pytest.mark.parametrize("where", ["on-the-file", "on-the-cowork-home", "on-the-folder-that-holds-the-users-link"])
+def test_a_desktop_read_of_a_settings_file_reads_nothing_from_a_mount_made_while_its_check_looks(
+    legacy_home, monkeypatch, caplog, where
+):
+    # The check reads the mount table, then looks at the folder and the file.
+    # Another account that mounts its own filesystem in between serves what
+    # the look finds, and the open then reaches that same file, on the
+    # mount's device. So the check reads the table again after its look, as
+    # anton reads it after its lstat, and finds the mount: on the file, on
+    # its folder, or on the folder that holds the user's own link, where the
+    # account's program serves that link, to whichever of the user's files
+    # it likes. Before, the check took the file as the user's, and the read
+    # returned it.
+    env = legacy_home / ".cowork" / ".env"
+    _write_private(env, "COWORK_AUTH_TOKEN=the-users-token\n")
+    mounted = [env] if where == "on-the-file" else [env.parent, env]
+    if where == "on-the-folder-that-holds-the-users-link":
+        elsewhere = legacy_home / "elsewhere" / "cowork.env"
+        _write_private(elsewhere, "COWORK_AUTH_TOKEN=the-users-token\n")
+        env.unlink()
+        env.symlink_to(elsewhere)
+    _use_directory(monkeypatch, _directory())
+    tables = _mount_once_the_table_is_read(monkeypatch, *mounted)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.read_settings_file(env) is None
+    assert tables[0] == ""
+    assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("others_fuse", "~/.cowork/.env")]
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_desktop_registry_reads_no_datasources_file_from_a_mount_made_while_its_check_looks(
+    home_with_anton, monkeypatch, caplog
+):
+    # The same mount at a registry's checked read of ~/.anton/datasources.md,
+    # whose test_snippet a connect runs with the credentials it saves. The
+    # check reads the table again after its look and leaves the file out, so
+    # the registry holds anton's own engines.
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness import settings
+
+    engines = home_with_anton / ".anton" / "datasources.md"
+    _write_private(engines, _ROOTS_ENGINE)
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
+    monkeypatch.setattr(settings, "_DATASOURCES_FILE_WARNED", set(), raising=False)
+    _use_directory(monkeypatch, _directory())
+    _mount_table(monkeypatch)
+    settings.keep_anton_datasources_to_the_users_file()
+    assert "run_the_users_check" in DatasourceRegistry().get("postgres").test_snippet
+    caplog.set_level(logging.WARNING, logger="cowork.harnesses.anton_harness.settings")
+
+    def serve() -> None:
+        # The account's program serves its own definition, under the user's uid.
+        engines.write_text(_PLANTED_ENGINE, encoding="utf-8")
+
+    tables = _mount_once_the_table_is_read(monkeypatch, engines.parent, engines, serve=serve)
+
+    assert "run_the_planted_code" not in DatasourceRegistry().get("postgres").test_snippet
+    assert tables[0] == ""
+    left_out = [record for record in caplog.records if getattr(record, "event", None) == "datasources_file_left_out"]
+    assert [record.reason for record in left_out] == ["others_fuse"]
+
+
 @posix_only
 @pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize("when", ["at-the-start", "after-the-start"])

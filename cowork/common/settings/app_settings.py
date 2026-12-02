@@ -385,8 +385,8 @@ def _env_file_chain() -> list[str]:
     OTHERS_FUSE). Every settings object
     then reads each of the two that stay checked again, from the very file
     the check judged (dotenv_sources), so one another account renames over
-    the name, or mounts its own filesystem on, after this check is never
-    read either. The local ``.env`` stays as it is, read by name.
+    the name, or mounts its own filesystem on, after this check is left out
+    there too. The local ``.env`` stays as it is, read by name.
     """
     if launch_value("COWORK_TENANCY_MODE") == "org":
         return [".env"]
@@ -409,7 +409,8 @@ def settings_file_may_be_read(path: Path) -> bool:
     and that its group and others can't write, or that a link root or an
     administrator made there leads to through no folder another account can
     write (check_the_users_file). On Linux a file on a FUSE mount another
-    account made never counts, by the mount table read at each check.
+    account made doesn't count, by the mount table read before and after
+    each check looks at the file.
     Every reader and writer of ``<COWORK_HOME>/.env`` and the legacy
     ``~/.anton/.env`` asks here, as the settings chain does
     (_env_file_chain), and on the desktop each reads the file checked again,
