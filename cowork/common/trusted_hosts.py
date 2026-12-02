@@ -17,11 +17,15 @@ TRUSTED_HOSTS = frozenset({"localhost"})
 
 
 def hostname(value: str) -> str:
-    """The host part of a Host header value, case-folded; "" if unparsable.
+    """The host part of a Host header value, lowercased; "" if unparsable.
 
-    An unbalanced IPv6 literal such as "[::1" names no host.
+    An unbalanced IPv6 literal such as "[::1" names no host. Neither does a
+    non-ASCII value: browsers send IDNA (xn--) names, and Unicode case folding
+    maps some names onto other ASCII domains ("straße" → "strasse").
     """
+    if not value.isascii():
+        return ""
     try:
-        return (urlparse(f"//{value}").hostname or "").casefold()
+        return (urlparse(f"//{value}").hostname or "").lower()
     except ValueError:
         return ""

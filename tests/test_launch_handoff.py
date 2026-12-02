@@ -268,6 +268,12 @@ class TestCreateApp:
             assert from_process.status_code == 401
             authed = client.get("/api/v1/conversations/", headers={"Authorization": f"Bearer {TOKEN}"})
             assert authed.status_code == 200
+            # The token is the boundary, so a DNS alias for this machine gets no Host check.
+            alias = client.get(
+                "/api/v1/conversations/",
+                headers={"Authorization": f"Bearer {TOKEN}", "host": "my-desktop.lan.example:26866"},
+            )
+            assert alias.status_code == 200
         finally:
             client.close()
 

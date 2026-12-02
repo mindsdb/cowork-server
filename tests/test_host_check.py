@@ -112,15 +112,23 @@ def test_foreign_host_never_reaches_the_agent(auth_off):
 
 
 def test_foreign_host_changes_no_setting(auth_off):
+    # The settings list masks keys, so it can't show an overwrite; watch the write itself.
+    from cowork.api.v1.endpoints import settings as settings_endpoints
+
     client = TestClient(auth_off, client=("127.0.0.1", 50000))
-    local = {"host": "127.0.0.1:26866"}
-    before = client.get("/api/v1/settings/", headers=local).json()
+    url = "/api/v1/settings/openai_api_key"
+    with patch.object(
+        settings_endpoints, "unit_setting_service", wraps=settings_endpoints.unit_setting_service
+    ) as service:
+        resp = client.put(url, json={"value": "sk-attacker"}, headers={"host": FOREIGN_HOST})
 
-    resp = client.put("/api/v1/settings/openai_api_key", json={"value": "sk-attacker"}, headers={"host": FOREIGN_HOST})
+        assert resp.status_code == 403
+        assert resp.json() == {"detail": "untrusted host"}
+        assert service.call_count == 0
 
-    assert resp.status_code == 403
-    assert resp.json() == {"detail": "untrusted host"}
-    assert client.get("/api/v1/settings/", headers=local).json() == before
+        # Same write from the desktop reaches the service, so the patch target is live.
+        assert client.put(url, json={"value": "sk-local"}, headers={"host": "127.0.0.1:26866"}).status_code == 200
+        assert service.call_count == 1
 
 
 def test_foreign_host_writes_no_project_file(auth_off):
@@ -221,6 +229,43 @@ def test_public_base_url_host_is_accepted(monkeypatch, tmp_path):
 
     assert client.get("/api/v1/conversations/", headers={"host": "abc.ngrok.app"}).status_code == 200
     assert client.get("/api/v1/conversations/", headers={"host": "ngrok.app"}).status_code == 403
+
+
+def test_ipv6_public_base_url_trusts_no_extra_name(monkeypatch, tmp_path):
+    app = _app(
+        monkeypatch,
+        tmp_path,
+        COWORK_REQUIRE_AUTH="false",
+        COWORK_PUBLIC_BASE_URL="https://[2001:db8::1]:8443",
+    )
+    client = TestClient(app)
+
+    assert client.get("/api/v1/conversations/", headers={"host": "[2001:db8::1]:8443"}).status_code == 200
+    assert client.get("/api/v1/conversations/", headers={"host": "2001"}).status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("COWORK_ALLOWED_HOSTS", "straße.example"),
+        ("COWORK_PUBLIC_BASE_URL", "https://straße.example"),
+    ],
+)
+def test_unicode_configured_host_refuses_to_start(monkeypatch, tmp_path, name, value):
+    # "straße".casefold() is "strasse", a different domain than the xn--strae-oqa a browser sends.
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path))
+    monkeypatch.setenv(name, value)
+    get_app_settings.cache_clear()
+    with pytest.raises(ValueError, match="xn--"):
+        get_app_settings()
+
+
+def test_ascii_spelling_of_a_unicode_host_is_accepted(monkeypatch, tmp_path):
+    app = _app(monkeypatch, tmp_path, COWORK_REQUIRE_AUTH="false", COWORK_ALLOWED_HOSTS="xn--strae-oqa.example")
+    client = TestClient(app)
+
+    assert client.get("/api/v1/conversations/", headers={"host": "xn--strae-oqa.example"}).status_code == 200
+    assert client.get("/api/v1/conversations/", headers={"host": "strasse.example"}).status_code == 403
 
 
 def test_forwarded_host_does_not_override_host(auth_off):

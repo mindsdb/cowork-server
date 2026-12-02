@@ -1193,6 +1193,11 @@ class AppSettings(Settings):
                     f"COWORK_ALLOWED_HOSTS entry {entry!r} must be a bare host name, e.g. "
                     "cowork.example.com or tunnel.example:8443 — no scheme, path or wildcard."
                 )
+            if not entry.isascii():
+                raise ValueError(
+                    f"COWORK_ALLOWED_HOSTS entry {entry!r} must use its ASCII (xn--) spelling, "
+                    "the form browsers send as Host."
+                )
         return v
 
     # Which connector methods this deployment may run as a cloud datasource:
@@ -1784,6 +1789,16 @@ class AppSettings(Settings):
             "Empty when the server is not publicly reachable."
         ),
     )  # COWORK_PUBLIC_BASE_URL
+
+    @field_validator("public_base_url")
+    @classmethod
+    def _validate_public_base_url(cls, v: str) -> str:
+        # Its host is trusted by the Host check, which compares ASCII names only.
+        if not v.isascii():
+            raise ValueError(
+                f"COWORK_PUBLIC_BASE_URL {v!r} must use the ASCII (xn--) spelling of its host."
+            )
+        return v
 
     conversation_link_template: str = Field(
         default="",

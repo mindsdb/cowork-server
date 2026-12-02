@@ -1445,7 +1445,7 @@ def create_app() -> FastAPI:
     # Without a token, a DNS-rebound page could reach every route under its own
     # hostname. Outermost, so it refuses before CORS, auth or any handler. The
     # public base URL's host is the operator's own tunnel or domain.
-    if settings.tenancy_mode == "local" and not settings.require_auth:
+    if settings.tenancy_mode == "local" and not settings.require_auth and handoff is None:
         public_host = urlparse(settings.public_base_url).hostname or ""
         app.add_middleware(
             RebindingHostMiddleware,

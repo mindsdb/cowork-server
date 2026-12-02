@@ -31,8 +31,9 @@ def _is_ip_literal(hostname: str) -> bool:
 class RebindingHostMiddleware:
     """Refuse requests whose Host a rebinding page could have sent.
 
-    Registered in create_app() only in local tenancy with COWORK_REQUIRE_AUTH
-    off; with a token, or behind the org ingress, that auth is the boundary.
+    Registered in create_app() only in local tenancy with no bearer token
+    (COWORK_REQUIRE_AUTH off and no desktop hand-off); with a token, or behind
+    the org ingress, that auth is the boundary.
     """
 
     def __init__(
@@ -42,7 +43,11 @@ class RebindingHostMiddleware:
         exempt_paths: Collection[str] = (),
     ) -> None:
         self.app = app
-        self._allowed_hosts = frozenset(trusted_hosts.hostname(host) for host in allowed_hosts) - {""}
+        # A bare IPv6 address (the public URL's host comes unbracketed) would
+        # parse to its first segment; IP literals pass on their own anyway.
+        self._allowed_hosts = frozenset(
+            trusted_hosts.hostname(host) for host in allowed_hosts if not _is_ip_literal(host)
+        ) - {""}
         # Signed channel webhooks, the same set the bearer layer exempts.
         # create_app keeps filling it while mounting routes, before any request.
         self._exempt_paths = exempt_paths
