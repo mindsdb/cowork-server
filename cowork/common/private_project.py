@@ -1962,9 +1962,11 @@ def read_checked_file(path: Path) -> CheckedRead:
     (ROOTS_ANTON_HOME), and the user's own link to nothing reads as a
     missing file (_the_users_link_to_nothing). On Linux the mount table is
     read again at each read, so a file on a FUSE mount another account made
-    after an earlier check doesn't count either (OTHERS_FUSE). When the open fails at each
-    try, its last error raises, and so does an error of the read, as a read
-    by name raised them.
+    after an earlier check doesn't count either (OTHERS_FUSE), and a mount
+    made between the check and the open gives the opened file another
+    device, so the read checks again. When the open fails at each try, its
+    last error raises, and so does an error of the read, as a read by name
+    raised them.
     """
     failure: OSError | None = None
     for _ in range(_SETTINGS_FILE_READ_TRIES):

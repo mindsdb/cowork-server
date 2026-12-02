@@ -7515,6 +7515,38 @@ def test_a_desktop_settings_object_reads_nothing_from_an_env_once_another_accoun
 
 
 @posix_only
+def test_a_desktop_read_of_a_settings_file_reads_nothing_from_a_mount_made_between_its_check_and_its_open(
+    legacy_home, monkeypatch, caplog
+):
+    # The check reads the mount table and judges the file, and the read then
+    # opens the name. Another account that mounts its own filesystem on the
+    # Cowork home between the two serves the opened file, which reports the
+    # mount's device, so it isn't the file the check judged: the read checks
+    # again, finds the mount in the table and reads nothing.
+    env = legacy_home / ".cowork" / ".env"
+    _write_private(env, "COWORK_AUTH_TOKEN=the-users-token\n")
+    _use_directory(monkeypatch, _directory())
+    _mount_table(monkeypatch)
+    real_open_fd = private_project.open_fd
+    opens: list[Path] = []
+
+    def open_fd(path, *args, **kwargs):
+        if Path(path) == env:
+            opens.append(Path(path))
+            if len(opens) == 1:
+                report_devices_as(monkeypatch, env.parent, env, device=_FUSE_DEVICE)
+                _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+        return real_open_fd(path, *args, **kwargs)
+
+    monkeypatch.setattr(private_project, "open_fd", open_fd)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.read_settings_file(env) is None
+    assert opens == [env]
+    assert [(reason, shown) for reason, shown, _ in _settings_left_out(caplog)] == [("others_fuse", "~/.cowork/.env")]
+
+
+@posix_only
 @pytest.mark.usefixtures("desktop")
 @pytest.mark.parametrize("when", ["at-the-start", "after-the-start"])
 def test_a_desktop_server_reads_no_datasources_file_on_another_accounts_fuse_mount(
