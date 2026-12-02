@@ -47,7 +47,7 @@ from cowork.services.connectors.custom_connectors import (
 )
 from cowork.services.connectors.persist import vault_for_scope
 from cowork.services.connectors.sharepoint import ENGINE as SHAREPOINT
-from cowork.services.connectors.specs._registry import ConnectorSpecRegistry, registry
+from cowork.services.connectors.specs._registry import ConnectorSpecRegistry, registry, served_form
 
 
 if TYPE_CHECKING:
@@ -769,7 +769,7 @@ async def _cowork_lookup_connector(session: Any, tc_input: dict) -> str:
         # have to remember to copy it across. The vault save endpoint
         # uses this to route through POST /v1/connectors/{id}/save
         # (which bypasses anton-core's built-in datasource registry).
-        form_blob = dict(connector.get("form") or {})
+        form_blob = dict(served_form(connector))
         form_blob["_connector_id"] = connector.get("id")
         # Also copy the connector's logo onto the form if the form
         # itself doesn't carry one — the picker already does this for
