@@ -452,6 +452,30 @@ async def test_the_scheduler_posts_a_finished_run_only_for_a_schedule_that_asks(
     assert [run.teams_delivery for run in runs] == [delivery.PENDING if count else None]
 
 
+@pytest.mark.parametrize("turned_on", [True, False])
+async def test_changing_the_setting_during_a_run_decides_whether_it_posts(
+    schedule_id, turns, pushes, posted, monkeypatch, turned_on
+):
+    from cowork import scheduler
+    from tests.test_schedule_run_outcomes import _poll, _run
+
+    _ask_for_teams(schedule_id, not turned_on)
+    evidence = scheduler._turn_evidence
+
+    async def changed_mid_run(conversation_id):
+        _ask_for_teams(schedule_id, turned_on)
+        return await evidence(conversation_id)
+
+    monkeypatch.setattr(scheduler, "_turn_evidence", changed_mid_run)
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+
+    assert len(posted) == (1 if turned_on else 0)
+    with Session(_engine()) as session:
+        runs = session.exec(select(ScheduleRun).where(ScheduleRun.schedule_id == schedule_id)).all()
+    assert [run.teams_delivery for run in runs] == [delivery.PENDING if turned_on else None]
+
+
 async def test_without_a_teams_bot_a_run_posts_nothing_and_records_no_delivery(schedule_id, turns, pushes, posted):
     from cowork import scheduler
     from tests.test_schedule_run_outcomes import _poll, _run

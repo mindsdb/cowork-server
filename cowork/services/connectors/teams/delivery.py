@@ -53,6 +53,18 @@ def _set_delivery(run_id: UUID, state: str) -> None:
         session.close()
 
 
+def owed(run_id: UUID) -> bool:
+    """Whether the run's result is still ``pending`` for Teams, as recorded when it finished."""
+    from cowork.models.schedule import ScheduleRun
+
+    session = _system_session()
+    try:
+        run = session.get(ScheduleRun, run_id)
+        return run is not None and run.teams_delivery == PENDING
+    finally:
+        session.close()
+
+
 def _claim(run_id: UUID) -> bool:
     """Moves the run from ``pending`` to ``sending``; whether it was pending, so only one post starts."""
     import sqlalchemy as sa
