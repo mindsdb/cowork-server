@@ -207,6 +207,8 @@ jobs:
     # No other open may rename a folder the server holds, and a write that
     # stays in it passes the check by handle. The turn's skill snapshot gets the
     # owner-only list while its source keeps the project's sharing permissions.
+    # On Windows a last step has a local standard account make a project's
+    # .anton private and checks the list it gets.
     strategy:
       fail-fast: false
       matrix:
@@ -260,6 +262,14 @@ jobs:
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"
           --junitxml="$TEST_REPORT_DIR/junit.xml"
+
+      # The runner's account is an administrator, so the step above never
+      # shows what the owner-only list on a project's .anton is when a
+      # standard account sets it.
+      - name: Check the access list a standard account's .anton gets on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/check_windows_standard_user_list.ps1
 
       - name: Check and summarize test evidence
         if: always()
