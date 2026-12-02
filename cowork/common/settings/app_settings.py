@@ -440,8 +440,9 @@ def read_settings_text(path: Path) -> str | None:
 
 
 #: The launch variables that decide whether the server keeps its folders
-#: private (_launcher_keeps_folders_private). On the desktop the ``.env``
-#: file the start loads into the environment sets none of them
+#: private (_launcher_keeps_folders_private, which
+#: AppSettings.protect_desktop_project_dirs reads too). On the desktop the
+#: ``.env`` file the start loads into the environment sets none of them
 #: (load_env_file), so the launch alone decides.
 LAUNCH_GATE_VARIABLES = (
     "COWORK_PRIVATE_PROJECT_DIRS",
@@ -511,15 +512,14 @@ def write_settings_file(path: Path, *, text: str) -> None:
 def keeps_desktop_folders_private(
     *, private_project_dirs: bool, tenancy_mode: str, deployment_kind: str | None, trust_identity_headers: bool
 ) -> bool:
-    """Whether a server keeps its folders private to the desktop's user: the one rule both desktop gates read.
+    """Whether a server keeps its folders private to the desktop's user: the one rule every desktop gate reads.
 
     Only the desktop asks for it (COWORK_PRIVATE_PROJECT_DIRS) and gets it:
     org mode, a self-hosted deployment and one that trusts identity headers
     keep the operator's files and modes as they are, whatever the flag says.
-    The settings read it as AppSettings.protect_desktop_project_dirs, and the
-    env-file chain's reader and writer, which run before any settings
-    exist, read it from the launch environment
-    (_launcher_keeps_folders_private).
+    The env-file chain's reader and writer, which run before any settings
+    exist, and the settings, as AppSettings.protect_desktop_project_dirs,
+    read it from the launch environment (_launcher_keeps_folders_private).
     """
     return private_project_dirs and tenancy_mode == "local" and deployment_kind is None and not trust_identity_headers
 
@@ -538,15 +538,17 @@ def _launch_flag(name: str) -> bool | None:
 def _launcher_keeps_folders_private() -> bool:
     """Whether the server keeps its folders private, by the launch environment (keeps_desktop_folders_private).
 
-    It reads the same four values as AppSettings.protect_desktop_project_dirs
-    from the launch environment, where the desktop sets them, since the
-    env-file chain is built before any settings exist: COWORK_PRIVATE_PROJECT_DIRS
-    true, COWORK_TENANCY_MODE local or unset, no COWORK_DEPLOYMENT_KIND and
-    COWORK_TRUST_IDENTITY_HEADERS off. A value that isn't a boolean reads as
-    the operator's case: the flag as unset, the trust of identity headers as
-    on. So an org pod, a self-hosted container or a server that trusts
-    identity headers keeps its operator's files as they are, even with
-    COWORK_PRIVATE_PROJECT_DIRS set.
+    It reads four values from the launch environment, where the desktop
+    sets them, since the env-file chain is built before any settings exist:
+    COWORK_PRIVATE_PROJECT_DIRS true, COWORK_TENANCY_MODE local or unset,
+    no COWORK_DEPLOYMENT_KIND and COWORK_TRUST_IDENTITY_HEADERS off. A value
+    that isn't a boolean reads as the operator's case: the flag as unset,
+    the trust of identity headers as on. So an org pod, a self-hosted
+    container or a server that trusts identity headers keeps its
+    operator's files as they are, even with COWORK_PRIVATE_PROJECT_DIRS
+    set. AppSettings.protect_desktop_project_dirs is this same answer, so a
+    ``.env`` file never decides it: on the desktop the start's load of the
+    ``.env`` above the package adds none of the four (load_env_file).
     """
     return keeps_desktop_folders_private(
         private_project_dirs=_launch_flag("COWORK_PRIVATE_PROJECT_DIRS") is True,
@@ -1333,28 +1335,22 @@ class AppSettings(Settings):
         validation_alias=AliasChoices("COWORK_DEPLOYMENT_KIND"),
         description="Explicit self-hosted agent identity. Unset keeps the desktop and hosted defaults.",
     )
-    private_project_dirs: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("COWORK_PRIVATE_PROJECT_DIRS"),
-        description="The desktop launcher requests owner-only .anton directories in its projects.",
-    )
 
     @property
     def protect_desktop_project_dirs(self) -> bool:
-        """Whether the server makes each project's .anton private to its user (keeps_desktop_folders_private).
+        """Whether the server keeps its folders, each project's .anton included, private to its user (_launcher_keeps_folders_private).
 
         Only the desktop asks for it (COWORK_PRIVATE_PROJECT_DIRS) and gets it:
         org mode, a self-hosted deployment and one that trusts identity
-        headers keep the operator's modes on project folders. The env-file
-        chain's reader and writer read the same rule from the launch
-        environment (_launcher_keeps_folders_private).
+        headers keep the operator's modes on project folders. It is the very
+        answer the env-file chain's reader and writer read, from the launch
+        environment alone, so the two gates never differ. A ``.env`` file
+        doesn't decide it, even where it sets COWORK_TENANCY_MODE,
+        COWORK_DEPLOYMENT_KIND or COWORK_TRUST_IDENTITY_HEADERS for the rest
+        of the settings: agent code can write ``<COWORK_HOME>/.env``, and a
+        line there would otherwise turn the desktop's checks off for the run.
         """
-        return keeps_desktop_folders_private(
-            private_project_dirs=self.private_project_dirs,
-            tenancy_mode=self.tenancy_mode,
-            deployment_kind=self.deployment_kind,
-            trust_identity_headers=self.trust_identity_headers,
-        )
+        return _launcher_keeps_folders_private()
 
     deployment_brand_file: Path | None = Field(
         default=None,

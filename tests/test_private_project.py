@@ -5819,6 +5819,62 @@ def test_a_managed_settings_object_reads_the_homes_env_by_name_whoever_owns_it(t
     assert "out of the settings" not in done.stderr
 
 
+_A_DESKTOP_SETTINGS_OBJECT = """
+import json
+
+from cowork.common.settings import app_settings
+
+settings = app_settings.AppSettings()
+print(json.dumps({
+    "read_checked": [str(path) for path in app_settings._SETTINGS_FILES_READ_CHECKED],
+    "trust_identity_headers": settings.trust_identity_headers,
+    "deployment_kind": settings.deployment_kind,
+    "protect_desktop_project_dirs": settings.protect_desktop_project_dirs,
+    "launcher_keeps_folders_private": app_settings._launcher_keeps_folders_private(),
+}))
+"""
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "line",
+    ["COWORK_TRUST_IDENTITY_HEADERS=true", "COWORK_DEPLOYMENT_KIND=self-hosted"],
+    ids=["trusted-identity-headers", "self-hosted"],
+)
+def test_a_desktop_servers_settings_keep_its_folders_private_whatever_the_homes_env_says(tmp_path, line):
+    # Agent code can write <COWORK_HOME>/.env. Before, a line there that set
+    # one of the switches the launch decides turned the settings' gate off for
+    # the run, while the env-file chain's reader and writer, which read the
+    # launch alone, stayed on: create_app then skipped anton's checks and a
+    # project's .anton stayed open. Now both read the launch, so they agree,
+    # and the line still sets the value for the rest of the settings.
+    home = tmp_path / "home"
+    env = home / ".cowork" / ".env"
+    env.parent.mkdir(parents=True)
+    env.write_text(f"{line}\n", encoding="utf-8")
+    env.chmod(0o600)
+    launch = {"COWORK_PRIVATE_PROJECT_DIRS": "true"}
+    if "self-hosted" in line:
+        # A self-hosted process takes its credentials from the process.
+        launch |= {
+            "COWORK_AUTH_TOKEN": "self-hosted-test-token",
+            "COWORK_PUBLISH_TOKEN": "mdb_self_hosted_test_publish_token",
+            "MINDS_API_KEY": "mdb_self_hosted_test_publish_token",
+        }
+
+    done = _fresh_python(_A_DESKTOP_SETTINGS_OBJECT, home=home, env=launch)
+
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout.splitlines()[-1])
+    assert str(env) in seen["read_checked"]
+    if "self-hosted" in line:
+        assert seen["deployment_kind"] == "self-hosted"
+    else:
+        assert seen["trust_identity_headers"] is True
+    assert seen["launcher_keeps_folders_private"] is True
+    assert seen["protect_desktop_project_dirs"] is True
+
+
 @posix_only
 @pytest.mark.parametrize("reader", ["read_settings_text", "auth_token", "migrations", "raw_settings"])
 def test_a_managed_read_of_the_homes_env_reads_it_whoever_owns_it(legacy_home, monkeypatch, caplog, reader):
