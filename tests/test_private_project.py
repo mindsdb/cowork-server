@@ -6533,6 +6533,75 @@ def test_the_users_own_link_to_nothing_at_the_database_or_its_recovery_file_stop
 
 @posix_only
 @pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("name", ["cowork.db-shm", "cowork.db-wal"])
+@pytest.mark.parametrize("error", [errno.EIO, errno.EACCES], ids=["EIO", "EACCES"])
+def test_any_other_error_following_the_users_own_link_beside_the_database_stops_startup_and_keeps_the_link(
+    desktop_database, monkeypatch, name, error
+):
+    """Only a missing target, a loop or a path through a file makes a link to nothing.
+
+    Any other error while following the user's own link leaves it unread: a
+    -shm link isn't removed, and a -wal link isn't taken for one to nothing.
+    """
+    from cowork.db import session as db_session
+
+    link = desktop_database.with_name(name)
+    target = desktop_database.with_name(f"elsewhere{name.removeprefix('cowork.db')}")
+    target.write_bytes(b"")
+    link.symlink_to(target)
+    real_stat = private_project.dir_stat
+
+    def failing(folder, entry, *, follow_symlinks=True):
+        if entry == name and follow_symlinks:
+            raise OSError(error, os.strerror(error), entry)
+        return real_stat(folder, entry, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(private_project, "dir_stat", failing)
+
+    with pytest.raises(PrivateFolderRefused, match="couldn't verify") as refused:
+        db_session.get_engine(f"sqlite:///{desktop_database}")
+    assert refused.value.reason == "unreadable"
+    assert link.is_symlink()
+    assert db_session._engines == {}
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_link_to_nothing_beside_the_database_that_changes_before_its_removal_stops_startup_and_stays(
+    desktop_database, monkeypatch
+):
+    """The removal acts only on the entry the check found.
+
+    Here a file takes the place of the user's -shm link to nothing between
+    the check and the removal, as another process's SQLite would make one,
+    so the removal stops and the file stays.
+    """
+    from cowork.db import session as db_session
+
+    shm = desktop_database.with_name("cowork.db-shm")
+    shm.symlink_to(desktop_database.with_name("gone-shm"))
+    real_stat = private_project.dir_stat
+
+    def swapped_after_the_check(folder, entry, *, follow_symlinks=True):
+        try:
+            return real_stat(folder, entry, follow_symlinks=follow_symlinks)
+        finally:
+            if entry == shm.name and follow_symlinks and shm.is_symlink():
+                made = desktop_database.with_name("made-shm")
+                made.write_bytes(b"another process's index")
+                os.replace(made, shm)
+
+    monkeypatch.setattr(private_project, "dir_stat", swapped_after_the_check)
+
+    with pytest.raises(PrivateFolderRefused, match="changed during verification") as refused:
+        db_session.get_engine(f"sqlite:///{desktop_database}")
+    assert refused.value.reason == "unreadable"
+    assert shm.read_bytes() == b"another process's index"
+    assert db_session._engines == {}
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
 def test_another_accounts_link_to_nothing_beside_the_database_is_removed_without_following_it(
     desktop_database, monkeypatch, caplog
 ):
