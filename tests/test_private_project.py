@@ -5669,6 +5669,47 @@ def test_a_desktop_read_of_a_settings_file_the_check_keeps_reads_it(legacy_home,
     assert _settings_left_out(caplog) == []
 
 
+@posix_only
+def test_a_desktop_read_of_a_settings_file_whose_open_fails_at_each_try_raises_the_error(
+    legacy_home, monkeypatch, caplog
+):
+    # As the chain's read by name raised it: a disk error is no file that
+    # changed, and no empty settings.
+    env = legacy_home / ".cowork" / ".env"
+    env.parent.mkdir()
+    env.write_text("COWORK_AUTH_TOKEN=the-users-token\n", encoding="utf-8")
+    real_open_fd = private_project.open_fd
+    opens: list[Path] = []
+
+    def open_fd(path, *args, **kwargs):
+        if Path(path) == env:
+            opens.append(Path(path))
+            raise OSError(errno.EIO, "Input/output error", str(path))
+        return real_open_fd(path, *args, **kwargs)
+
+    monkeypatch.setattr(private_project, "open_fd", open_fd)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    with pytest.raises(OSError) as raised:
+        private_project.read_settings_file(env)
+
+    assert raised.value.errno == errno.EIO
+    assert len(opens) == private_project._SETTINGS_FILE_READ_TRIES
+    assert _settings_left_out(caplog) == []
+
+
+@posix_only
+def test_a_desktop_read_of_a_settings_files_text_gives_its_line_ends_as_newlines(legacy_home):
+    # As Path.read_text gives them to a managed server's readers.
+    from cowork.common.settings.app_settings import read_settings_text
+
+    env = legacy_home / ".cowork" / ".env"
+    env.parent.mkdir()
+    env.write_bytes(b"COWORK_AUTH_TOKEN=the-users-token\r\nANTON_PLANNING_MODEL=mine\r\n")
+
+    assert read_settings_text(env) == "COWORK_AUTH_TOKEN=the-users-token\nANTON_PLANNING_MODEL=mine\n"
+
+
 @windows_only
 def test_a_desktop_read_of_a_settings_file_takes_the_owner_from_the_opened_files_handle_on_windows(
     tmp_path, monkeypatch
