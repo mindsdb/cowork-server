@@ -1856,6 +1856,12 @@ _LINKS_FOLLOWED_MAX = 40
 #: four.
 _RESOLUTION_STOPS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.ELOOP})
 
+#: The errors that show a name is missing from a sticky folder another
+#: account can write, where that account may make it, so a link's
+#: resolution refuses the link there (_resolve_link). anton's
+#: ``_follow_link`` refuses the same two.
+_MISSING_IN_A_STICKY_FOLDER = frozenset({errno.ENOENT, errno.ENOTDIR})
+
 
 class LinkVerdict(StrEnum):
     """What a link root or an administrator made leads to, by its resolution (_resolve_link)."""
@@ -1915,8 +1921,10 @@ def _resolve_link(folder: Path, target: str) -> _ResolvedLink:
     user's own, or is root's or an administrator's regular file or folder
     with no group or other write bit that the user can read, by its mode
     bits (_user_may_read) and by the kernel (``os.access``, which asks to
-    search a folder too). It is REFUSED when a folder on the way failed, or
-    another account owns the entry. Anything else is a LinkVerdict that the
+    search a folder too). It is REFUSED when a folder on the way failed,
+    another account owns the entry, or a name is missing from a sticky
+    folder another account can write, where that account may make it
+    (_MISSING_IN_A_STICKY_FOLDER). Anything else is a LinkVerdict that the
     caller passes over alone: root's or an administrator's entry with a
     write bit (WRITABLE), one the user can't read or a folder on the way the
     user may not search (UNREADABLE), one that is neither a file nor a folder
@@ -1954,8 +1962,13 @@ def _resolve_link(folder: Path, target: str) -> _ResolvedLink:
         except OSError as exc:
             # In a sticky folder another account can write, another account
             # may make the missing entry: nothing shows it is root's or the
-            # user's.
-            return _ResolvedLink(LinkVerdict.REFUSED) if exposure is not None else _stopped(exc)
+            # user's. Any other error stops the resolution as it does in any
+            # folder, as anton's does: a look the user may not make, or a
+            # loop, leads to nothing the user can read, and an error such as
+            # EIO raises, for the caller's "try again".
+            if exposure is not None and exc.errno in _MISSING_IN_A_STICKY_FOLDER:
+                return _ResolvedLink(LinkVerdict.REFUSED)
+            return _stopped(exc)
         if exposure is not None and seen.st_uid not in (0, user):
             return _ResolvedLink(LinkVerdict.REFUSED)
         met.add(seen.st_dev)

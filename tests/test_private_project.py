@@ -6144,6 +6144,12 @@ _ROOT_LINK_CASES = {
     "whose-resolution-fails": ("elsewhere", 0o644, 0, "unchecked"),
     "whose-resolution-meets-a-name-too-long": ("elsewhere", 0o644, 0, "unchecked"),
     "whose-resolution-meets-a-loop": ("elsewhere", 0o644, 0, "roots_unreadable"),
+    # Only a missing name refuses the link in a sticky folder another account
+    # can write, as in anton: any other error there stops the resolution as
+    # it does elsewhere.
+    "whose-resolution-fails-in-a-sticky-folder": ("public", 0o644, 0, "unchecked"),
+    "whose-resolution-is-refused-a-look-in-a-sticky-folder": ("public", 0o644, 0, "roots_unreadable"),
+    "whose-resolution-meets-a-loop-in-a-sticky-folder": ("public", 0o644, 0, "roots_unreadable"),
 }
 
 #: The error the lstat of the target raises, by case. Only a missing entry,
@@ -6154,6 +6160,9 @@ _ROOT_LINK_RESOLUTION_ERRORS = {
     "whose-resolution-fails": errno.EIO,
     "whose-resolution-meets-a-name-too-long": errno.ENAMETOOLONG,
     "whose-resolution-meets-a-loop": errno.ELOOP,
+    "whose-resolution-fails-in-a-sticky-folder": errno.EIO,
+    "whose-resolution-is-refused-a-look-in-a-sticky-folder": errno.EACCES,
+    "whose-resolution-meets-a-loop-in-a-sticky-folder": errno.ELOOP,
 }
 
 
