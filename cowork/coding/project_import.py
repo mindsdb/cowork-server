@@ -106,7 +106,12 @@ def _read_project(raw: dict, identifier: str, computer_id: str, local_ids: set[s
         raise ValueError("unsupported project version or mismatched project id")
     if not _IDENTIFIER.fullmatch(identifier):
         raise ValueError("invalid Code Project id")
-    project = CodeProject.model_validate({**raw, "_migration_computer_id": computer_id})
+    fields = {**raw, "_migration_computer_id": computer_id}
+    # The file reader used folders whenever its typed resource list was empty.
+    # Live SQL edits can explicitly clear that list and keep it empty.
+    if raw.get("folders") and not raw.get("resources"):
+        fields.pop("resources", None)
+    project = CodeProject.model_validate(fields)
     resources = []
     for resource in project.resources:
         if resource.computer_id in local_ids:

@@ -616,6 +616,8 @@ All endpoints live under `/api/v1/`. Key resource groups:
 
 A desktop Project is the same record in chats and Code mode. `GET /api/v1/coding/projects` and `GET /api/v1/projects/` list the same project IDs and display names. A chat needs no repository. A project-backed coding task needs at least one. A remote-only project uses its Cowork-managed folder for chats.
 
+Renaming a Project that uses a folder you chose updates its display name in both modes. Its folder and the lookup name used by existing chats stay the same.
+
 A new project accepts up to 24 repositories and local folders. Each is a `RepositoryResource` or `LocalFolderResource` stored in `project_repositories`. `POST /api/v1/projects/` accepts an optional `repositories` list and creates the project and its resources together. An imported project with more than 24 resources keeps all of them. It accepts further additions once it has fewer than 24.
 
 - `GET /api/v1/projects/{project_id}/repositories` lists them in order, and `POST` adds one at the end (201).

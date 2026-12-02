@@ -255,9 +255,11 @@ def _project_response(
             fallback_modified_at=project.modified_at,
         ),
         "capabilities": ProjectCapabilities(
-            # A rename moves the directory, which is only defined inside the
-            # projects root. A folder the user chose is theirs, not ours to move.
-            can_rename=can_change and not directory_is_external,
+            # On a single-user desktop an external Project can change its
+            # display label while its directory and lookup name stay put.
+            can_rename=can_change and (
+                not directory_is_external or (not access.session.scope.partitioned and not tenant_scope_required())
+            ),
             can_delete=can_change,
             can_edit_instructions=not pending and access.can_change(project.created_by),
             directory_is_external=directory_is_external,

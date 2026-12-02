@@ -1035,3 +1035,17 @@ def test_an_update_accepts_an_imported_long_engine_or_model_only_if_unchanged(tm
     assert updated.default_engine_id == updated.default_model == existing
     with pytest.raises(ValueError, match="limited to 255"):
         service.update(project.id, ProjectUpdateRequest(default_model=existing + "-new"))
+
+
+def test_setting_empty_resources_clears_the_live_folder_projection(tmp_path):
+    folder = tmp_path / "checkout"
+    folder.mkdir()
+    service = CodeProjectService(tmp_path)
+    project = service.create(ProjectCreateRequest(
+        name="Clear", folders=[ProjectFolder(id="src", name="Source", path=str(folder))],
+    ))
+    assert len(project.folders) == 1
+    service.update(project.id, ProjectUpdateRequest(resources=[]))
+    cleared = service.get(project.id)
+    assert cleared.resources == cleared.folders == []
+    assert folder.is_dir()

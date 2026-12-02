@@ -272,3 +272,33 @@ def test_later_import_can_claim_another_alias_uuid(home, tmp_path):
         assert alias.collision
         assert identity.resolve_saved_project_id(session, compact, alias.imported_at) == existing_id
         assert identity.resolve_saved_project_id(session, compact, alias.imported_at + timedelta(days=1)) == retained
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("resources", [None, []], ids=["null", "empty"])
+def test_legacy_folder_fallback_survives_empty_resource_fields(home, tmp_path, version, resources):
+    catalogue, engine = home
+    checkout = tmp_path / "source"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    url = "https://github.com/example/legacy"
+    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", url], check=True)
+    legacy_folder = {"id": "src", "name": "Source", "path": str(checkout), "base_branch": "staging"}
+    write(catalogue, {
+        "schema_version": version, "id": "older", "name": "Older",
+        "resources": resources, "folders": [legacy_folder],
+    })
+    before = snapshot(catalogue)
+    assert importer.import_code_projects() == 1
+    with Session(engine) as raw:
+        session = ScopedSession(raw, LOCAL_SCOPE)
+        project = raw.get(Project, identity.resolve_project_id(session, "older"))
+        resource, = ProjectRepositoryService(session).code_project_for(project).resources
+        assert Path(project.path) == Path(resource.local_path) == checkout.resolve()
+        assert (resource.id, resource.default_branch) == ("src", "staging")
+        if version == 1:
+            assert resource.source_url == url
+            assert resource.computer_id is None  # A repository with a remote is portable.
+        else:
+            assert resource.computer_id == "my-mac"
+    assert snapshot(catalogue) == before

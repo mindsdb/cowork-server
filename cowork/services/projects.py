@@ -994,7 +994,7 @@ class ProjectService:
 
     def resolve_update_name(self, project: Project, name: str) -> str:
         """Return the canonical collision-resolved name for an update."""
-        if self.directory_is_external(project):
+        if not self.session.scope.partitioned and not tenant_scope_required() and self.directory_is_external(project):
             # The label can change without moving a user-owned folder or its slug.
             return project.name
         sanitized = self._sanitize_name(name)
