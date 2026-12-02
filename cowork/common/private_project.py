@@ -1403,9 +1403,12 @@ def _others_fuse_devices() -> frozenset[int]:
     such mount, empty at once, with no account read and nothing looked up.
     Every file on a FUSE mount reports the mount's own device, which the
     kernel gives, not the account's program, and so does a bind mount of
-    it. Any other error reading the table raises (_read_mount_table).
+    it. Any other error reading the table raises (_read_mount_table). Only
+    the lines whose filesystem type starts with ``fuse`` are parsed, since a
+    settings object reads its files, and so this table, at each build.
     """
-    return frozenset(mount.device for mount in _parse_mount_table(_read_mount_table()) if _is_fuse_of_another_account(mount))
+    fuse_lines = "\n".join(line for line in _read_mount_table().splitlines() if " - fuse" in line)
+    return frozenset(mount.device for mount in _parse_mount_table(fuse_lines) if _is_fuse_of_another_account(mount))
 
 
 def _on_others_fuse(path: Path, devices: frozenset[int]) -> bool:
