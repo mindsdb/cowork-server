@@ -5634,6 +5634,41 @@ def test_a_desktop_read_of_roots_settings_file_makes_one_owner_probe_file_howeve
     assert _probes_left(legacy.parent) == []
 
 
+@posix_only
+@pytest.mark.parametrize("case", ["roots-file", "roots-link-to-roots-file", "the-users-link-to-the-users-file"])
+def test_a_desktop_read_of_a_settings_file_the_check_keeps_reads_it(legacy_home, monkeypatch, caplog, case):
+    # The read opens the name and reads only the file the check judged, by
+    # its stat: root's file itself, the file root's link leads to, or the file
+    # the user's own link leads to. A check that judged one stat and returned
+    # another would leave each of these out at every settings object.
+    legacy = legacy_home / ".anton" / ".env"
+    text = "COWORK_PROJECTS_DIR=/somewhere/projects\n"
+    if case == "roots-file":
+        legacy.write_text(text, encoding="utf-8")
+        legacy.chmod(0o644)
+        report_identities_as(monkeypatch, legacy, uid=0, gid=OTHER_GID)
+    elif case == "roots-link-to-roots-file":
+        legacy_home.chmod(0o755)
+        folder = legacy_home / "elsewhere"
+        folder.mkdir()
+        folder.chmod(0o755)
+        target = folder / "settings.env"
+        target.write_text(text, encoding="utf-8")
+        target.chmod(0o644)
+        legacy.symlink_to(target)
+        _use_directory(monkeypatch, _directory(members={folder.lstat().st_gid: {"me", "admin-user"}}, admin=True))
+        report_identities_as(monkeypatch, legacy, target, uid=0, gid=OTHER_GID)
+    else:
+        mine = legacy_home / "mine.env"
+        mine.write_text(text, encoding="utf-8")
+        legacy.symlink_to(mine)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.check_the_users_file(legacy) is private_project.UsersFile.THE_USERS
+    assert private_project.read_settings_file(legacy) == text.encode()
+    assert _settings_left_out(caplog) == []
+
+
 @windows_only
 def test_a_desktop_read_of_a_settings_file_takes_the_owner_from_the_opened_files_handle_on_windows(
     tmp_path, monkeypatch
