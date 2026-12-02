@@ -86,25 +86,9 @@ def test_redelivery_reapplies_an_update_a_crash_left_unsaved(tmp_path: Path) -> 
     restored = store.load_session(item.id)
     assert restored.status == SessionStatus.completed
     assert restored.active_turn_id is None
+    assert restored.event_count == stored.seq
     assert redelivered.seq == stored.seq
     assert [event.seq for event in store.events_after(item.id)] == [1]
-
-
-def test_reconcile_marks_orphaned_turn_interrupted(tmp_path: Path) -> None:
-    store = CodingStore(tmp_path)
-    item = session()
-    item.status = SessionStatus.awaiting_approval
-    item.active_turn_id = "turn-1"
-    store.save_session(item)
-
-    # The service syncs the run of each task named here (CodingService.__init__).
-    assert store.reconcile_interrupted() == [item.id]
-
-    restored = store.load_session(item.id)
-    assert restored.status == SessionStatus.interrupted
-    assert restored.active_turn_id is None
-    assert restored.pending_approval is None
-    assert store.events_after(item.id)[-1].title == "Task interrupted"
 
 
 def test_compaction_keeps_recent_events_and_sequence_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -267,8 +267,8 @@ class ControlPlaneService:
             capabilities = computer.capabilities
             if computer.status != ComputerStatus.online:
                 continue
-            active_runs = max(computer.active_run_count, self._active_count(computer.id))
-            if active_runs >= capabilities.max_concurrent_runs:
+            limit = capabilities.max_concurrent_runs
+            if limit is not None and max(computer.active_run_count, self._active_count(computer.id)) >= limit:
                 continue
             if engine_id and engine_id not in capabilities.agent_engines:
                 continue
@@ -548,7 +548,7 @@ class ControlPlaneService:
         return TaskControlSnapshot(
             task=task,
             run=run,
-            computer=self.store.get_computer(computer_id),
+            computer=self.store.get_computer(run.computer_id),
             workspaces=workspaces,
         )
 

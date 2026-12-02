@@ -878,12 +878,13 @@ def answer_question(session_id: str, question_id: str, body: QuestionResponse):
 
 
 @router.post("/sessions/{session_id}/recover", dependencies=[Depends(require(WindowProof))])
-def recover(session_id: str, body: SessionRecoverRequest):
+def recover(session_id: str, body: SessionRecoverRequest, scope: ScopeDep):
     return _call(
         _service().recover,
         session_id,
         body.computer_id,
         allow_recreate=body.allow_recreate,
+        code_skills=CodeSkillService(scope),
     )
 
 
