@@ -88,6 +88,7 @@ from cowork.common.account_directory import Exposure, exposure_of, is_administra
 from cowork.common.paths import (
     O_NOFOLLOW,
     O_NONBLOCK,
+    O_PATH,
     PinnedDir,
     dir_atomic_writer,
     dir_lstat,
@@ -1212,7 +1213,9 @@ class UsersFile(StrEnum):
     #: On Linux, a file whose mount the server couldn't check against the
     #: mount table, for an error another try may not meet, such as EMFILE
     #: reading the table (_others_fuse_devices) or EIO looking at the file's
-    #: folder by path (_on_others_fuse). It is left unread.
+    #: folder by path (_on_others_fuse), or whose own mount, or its opened
+    #: file's, the table doesn't list (_opened_files_mount). It is left
+    #: unread.
     MOUNT_UNCHECKED = "mount_unchecked"
 
 
@@ -1377,24 +1380,38 @@ def _others_fuse_finding(path: Path, listed: frozenset[int], *, met: frozenset[i
     """
     if not listed:
         return None
+    if met & listed:
+        return UsersFile.OTHERS_FUSE
     try:
-        if met & listed or _on_others_fuse(path, listed):
-            return UsersFile.OTHERS_FUSE
+        return _on_others_fuse(path, listed)
     except OSError:
         return UsersFile.MOUNT_UNCHECKED
-    return None
 
 
 #: Linux's mount table for this process (_read_mount_table).
 _MOUNT_TABLE = "/proc/self/mountinfo"
 
-#: The errors that show nothing is at a name to look at, or nothing the
-#: user may look at, when _on_others_fuse looks at it by path: the rest of
-#: the check then finds what is there. A FUSE program can answer a look
-#: with any of them, so they only leave the reason to the rest of the
-#: check: a file it takes as the user's is judged by the devices its own
-#: look met (_JudgedFile.met). Any other error raises.
-_NOTHING_TO_LOOK_AT = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM})
+#: The errors that show nothing is at a name to look at when _on_others_fuse
+#: looks at it by path: the rest of the check then finds what is there. A
+#: FUSE program can answer a look with any of them, so they only leave the
+#: reason to the rest of the check: a file it takes as the user's is judged
+#: by the devices its own look met (_JudgedFile.met). Any other error,
+#: other than _LOOK_REFUSED, raises.
+_NOTHING_TO_LOOK_AT = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+
+#: The errors that say the user may not look at a name by path
+#: (_on_others_fuse): a folder on the way the user may not search, or a
+#: FUSE program that refuses every look at its own top, which it can do
+#: while what it serves there stays readable to a look it answers. The
+#: name's own mount is then found by its mount ID, which the kernel gives
+#: (_names_own_mount).
+_LOOK_REFUSED = frozenset({errno.EACCES, errno.EPERM})
+
+#: The flags that open an entry only to name it: with ``O_PATH`` on Linux,
+#: which reads nothing, needs no read permission and sends no open to the
+#: entry's filesystem, else read-only. Neither follows a link at the name
+#: nor waits on a FIFO.
+_OPEN_TO_NAME = (O_PATH or os.O_RDONLY) | O_NOFOLLOW | O_NONBLOCK
 
 
 class _MountLine(NamedTuple):
@@ -1533,8 +1550,8 @@ def _opened_files_mount(fd: int) -> UsersFile | None:
     return None
 
 
-def _on_others_fuse(path: Path, devices: frozenset[int]) -> bool:
-    """Whether the folder that holds ``path``, through a link when it is one, or the entry at ``path`` itself, is on one of ``devices``.
+def _on_others_fuse(path: Path, devices: frozenset[int]) -> UsersFile | None:
+    """OTHERS_FUSE when the folder that holds ``path``, through a link when it is one, or the entry at ``path`` itself, is on one of ``devices``; None otherwise.
 
     ``devices`` are the FUSE mounts another account made
     (_others_fuse_devices). The folder is looked at first, so a name in a
@@ -1544,19 +1561,46 @@ def _on_others_fuse(path: Path, devices: frozenset[int]) -> bool:
     file the check doesn't take as the user's. A program can refuse them,
     with EACCES for its own folder, while it still serves what is in that
     folder, so a file the check takes as the user's is judged by the
-    devices its own look met (_JudgedFile.met), not by these. A name with
-    nothing to look at, or one the user may not look at, is left to the rest
-    of the check (_NOTHING_TO_LOOK_AT). Any other error, such as EIO,
-    raises.
+    devices its own look met (_JudgedFile.met), not by these. When a look
+    is refused (_LOOK_REFUSED), as a program can refuse every look at a
+    name it is mounted on, the name's own mount decides, by its mount ID
+    (_names_own_mount), which may give MOUNT_UNCHECKED. A name with nothing
+    to look at is left to the rest of the check (_NOTHING_TO_LOOK_AT). Any
+    other error, such as EIO, raises.
     """
     try:
-        if os.stat(path.parent).st_dev in devices:
-            return True
-        return os.lstat(path).st_dev in devices
+        if os.stat(path.parent).st_dev in devices or os.lstat(path).st_dev in devices:
+            return UsersFile.OTHERS_FUSE
     except OSError as exc:
+        if exc.errno in _LOOK_REFUSED:
+            return _names_own_mount(path)
         if exc.errno in _NOTHING_TO_LOOK_AT:
-            return False
+            return None
         raise
+    return None
+
+
+def _names_own_mount(path: Path) -> UsersFile | None:
+    """_opened_files_mount's finding for the mount the entry at ``path`` itself sits on; None when the user may not reach the name, or nothing is there.
+
+    The name is opened only to name it (_OPEN_TO_NAME), so for a name
+    another account's FUSE filesystem is mounted on, the open asks that
+    account's program nothing: the kernel looks the name up in the folder
+    that holds it and crosses into the mount. The kernel gives the opened
+    entry's mount ID, so the finding holds whatever the program answers to
+    a look at its top, an error included. A folder on the way the user may
+    not search gives None, and the rest of the check names that.
+    """
+    try:
+        fd = open_fd(path, _OPEN_TO_NAME)
+    except OSError as exc:
+        if exc.errno in _NOTHING_TO_LOOK_AT or exc.errno in _LOOK_REFUSED:
+            return None
+        raise
+    try:
+        return _opened_files_mount(fd)
+    finally:
+        os.close(fd)
 
 
 #: Why a desktop writer won't write a file in a folder whose own mount
@@ -4064,8 +4108,7 @@ def _mounted_entry(parent_fd: int | None, name: str, parent_mount: str | None) -
     if parent_mount is None:
         return False
     # O_PATH needs no read permission and never opens a device for I/O.
-    flags = getattr(os, "O_PATH", os.O_RDONLY) | O_NOFOLLOW | O_NONBLOCK
-    fd = open_fd(name, flags, dir_fd=parent_fd)
+    fd = open_fd(name, _OPEN_TO_NAME, dir_fd=parent_fd)
     try:
         return _mount_id(fd) != parent_mount
     finally:

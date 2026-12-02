@@ -7767,6 +7767,51 @@ def test_a_desktop_settings_check_names_a_mount_at_the_name_that_reports_another
 
 
 @posix_only
+@pytest.mark.parametrize("anton_home_owner", ["the-user", "root"])
+def test_a_desktop_settings_check_names_a_mount_at_the_name_whose_program_refuses_every_look_at_it_as_another_accounts(
+    legacy_home, monkeypatch, caplog, anton_home_owner
+):
+    # Another account mounts its FUSE filesystem on ~/.anton/.env, a file it
+    # made there and can write, and its program answers EACCES to every look
+    # at its top, by path and by name in the folder the check holds open. So
+    # no look gives the name a device. The check then opens the name only to
+    # name it, which asks the program nothing, and finds its mount by the
+    # kernel's mount ID: the file is left out as on another account's
+    # mount, with the warning to have it unmounted. Before, it was left out
+    # as in a folder the user can't open, which the user can, or, in a
+    # ~/.anton root owns, with the chown command.
+    legacy = legacy_home / ".anton" / ".env"
+    _write_private(legacy, "COWORK_PROJECTS_DIR=/somewhere/projects\n")
+    legacy.parent.chmod(0o755)
+    if anton_home_owner == "root":
+        report_identities_as(monkeypatch, legacy.parent, uid=0)
+    mounted = os.lstat(legacy).st_ino
+    anton_home = os.lstat(legacy.parent)
+    real_stat = os.stat
+    real_fstat = os.fstat
+
+    def refused(path, *, dir_fd=None, follow_symlinks=True):
+        if os.fspath(path) == str(legacy) or (
+            dir_fd is not None and os.fspath(path) == ".env" and real_fstat(dir_fd).st_ino == anton_home.st_ino
+        ):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "stat", refused)
+    monkeypatch.setattr(os, "lstat", lambda path, *, dir_fd=None: refused(path, dir_fd=dir_fd, follow_symlinks=False))
+    monkeypatch.setattr(private_project, "_mount_id", lambda fd: "977" if os.fstat(fd).st_ino == mounted else "30")
+    _use_directory(monkeypatch, _directory())
+    _mount_table(monkeypatch, _root_mount_line(), _mount_line(device=_FUSE_DEVICE))
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    assert private_project.check_the_named_file(legacy) is private_project.UsersFile.OTHERS_FUSE
+    assert private_project.read_settings_file(legacy) is None
+    [(reason, shown, message)] = _settings_left_out(caplog)
+    assert (reason, shown) == ("others_fuse", "~/.anton/.env")
+    assert message.endswith("Ask an administrator to unmount it, and restart Cowork")
+
+
+@posix_only
 def test_a_desktop_settings_check_counts_a_mount_its_first_table_read_listed_once_the_second_no_longer_lists_it(
     legacy_home, monkeypatch
 ):
