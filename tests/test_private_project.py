@@ -6756,7 +6756,9 @@ def test_a_desktop_server_takes_a_datasources_file_root_made_in_the_anton_home_a
     engines.write_text(_ROOTS_ENGINE, encoding="utf-8")
     engines.chmod(mode)
     monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
-    report_entries_as_roots(monkeypatch, "datasources.md", gid=OTHER_GID)
+    # Root's however it is read, by its open descriptor too, since each
+    # registry reads it checked again.
+    report_identities_as(monkeypatch, engines, uid=0, gid=OTHER_GID)
     caplog.set_level(logging.WARNING, logger="cowork.harnesses.anton_harness.settings")
 
     create_app()
@@ -6801,6 +6803,49 @@ def test_a_desktop_server_takes_a_datasources_file_root_made_in_the_anton_home_a
             "instead, and try again."
         )
     assert engines.read_text(encoding="utf-8") == _ROOTS_ENGINE
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_desktop_registry_never_reads_a_datasources_file_another_account_renamed_over_the_checked_one(
+    home_with_anton, monkeypatch, caplog
+):
+    # anton builds a registry several times a turn, and each one read
+    # ~/.anton/datasources.md by name. The server checked it once, at start,
+    # so another account that could still write ~/.anton could rename its own
+    # file over the checked one, and its test_snippet would run with the
+    # credentials a connect saves. Now each registry reads the file checked
+    # again, while a later change of the user's own is still read.
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness import settings
+
+    engines = home_with_anton / ".anton" / "datasources.md"
+    engines.write_text(_ROOTS_ENGINE, encoding="utf-8")
+    engines.chmod(0o600)
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
+    monkeypatch.setattr(settings, "_DATASOURCES_FILE_WARNED", set(), raising=False)
+    caplog.set_level(logging.WARNING, logger="cowork.harnesses.anton_harness.settings")
+
+    settings.keep_anton_datasources_to_the_users_file()
+
+    assert "run_the_users_check" in DatasourceRegistry().get("postgres").test_snippet
+    planted = engines.with_name("datasources.md.planted")
+    planted.write_text(_PLANTED_ENGINE, encoding="utf-8")
+    report_identities_as(monkeypatch, planted, uid=OTHER_UID)
+    os.replace(planted, engines)
+    for _ in range(2):
+        snippet = DatasourceRegistry().get("postgres").test_snippet
+        assert "run_the_planted_code" not in snippet
+        assert "run_the_users_check" not in snippet
+    left_out = [record for record in caplog.records if getattr(record, "event", None) == "datasources_file_left_out"]
+    assert [record.reason for record in left_out] == ["not_the_users"]
+    assert left_out[0].getMessage().startswith("Left anton's datasources.md out of the data sources: another account")
+    mine = engines.with_name("datasources.md.mine")
+    mine.write_text(_ROOTS_ENGINE.replace("run_the_users_check", "run_the_users_change"), encoding="utf-8")
+    os.replace(mine, engines)
+    assert "run_the_users_change" in DatasourceRegistry().get("postgres").test_snippet
+    assert engines.read_text(encoding="utf-8").count("run_the_users_change") == 1
 
 
 def _antons_private_home():

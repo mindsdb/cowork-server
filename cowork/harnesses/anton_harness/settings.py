@@ -1,3 +1,4 @@
+import io
 import logging
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ from cowork.common.private_project import (
     UsersFile,
     check_the_users_file,
     env_file_may_be_read,
+    read_checked_file,
     shown_from_home,
 )
 from cowork.common.settings import Settings
@@ -246,6 +248,63 @@ _DATASOURCES_FILE_LEFT_OUT = {
     ),
 }
 
+#: Why anton's data sources leave out ``~/.anton/datasources.md`` when
+#: another file took its name each time the server read it
+#: (_DatasourcesFileReadChecked).
+_DATASOURCES_FILE_CHANGED = (
+    "Left anton's datasources.md out of the data sources: another file took its place each time Cowork read it, "
+    "as when another account replaces it. Restart Cowork to try again"
+)
+
+#: The reasons _DatasourcesFileReadChecked has warned of, so a file left out
+#: at every registry anton builds is named once per process for each reason.
+_DATASOURCES_FILE_WARNED: set[str] = set()
+
+
+class _DatasourcesFileReadChecked(Path):
+    """``~/.anton/datasources.md`` as anton's registry reads it on the desktop: checked again at every read (read_checked_file).
+
+    anton's registry reads the file by name at every DatasourceRegistry() it
+    builds, several times a turn, following a link there
+    (``_parse_file``, which asks ``is_file`` and then ``read_text``). The
+    server checks the file once at start, so another account that could
+    still write ``~/.anton``, while an older build left it open, could
+    rename its own file over the checked one after that, and its
+    ``test_snippet`` would run with the credentials a connect saves. So each
+    read checks the file again and reads the very file it checked. One that
+    doesn't count, or one another file replaced at each try, reads as empty,
+    so the registry holds anton's own engines alone, with a warning named
+    once per process for each reason. A path made from this one, such as its
+    folder, is a plain path.
+    """
+
+    def with_segments(self, *pathsegments: str | os.PathLike[str]) -> Path:
+        return Path(*pathsegments)
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        # The read below decides; a missing file reads as no engines.
+        return os.path.lexists(self)
+
+    def read_text(self, encoding: str | None = None, errors: str | None = None, newline: str | None = None) -> str:
+        read = read_checked_file(self)
+        if read.found is not None:
+            _warn_datasources_file_left_out_once(read.found.value, _DATASOURCES_FILE_LEFT_OUT[read.found])
+        elif read.changed:
+            _warn_datasources_file_left_out_once("changed", _DATASOURCES_FILE_CHANGED)
+        if read.data is None:
+            return ""
+        with io.TextIOWrapper(io.BytesIO(read.data), encoding=encoding or "utf-8", errors=errors, newline=newline) as text:
+            return text.read()
+
+
+def _warn_datasources_file_left_out_once(reason: str, message: str) -> None:
+    """Log ``message`` with ``reason`` once per process for that reason."""
+    if reason in _DATASOURCES_FILE_WARNED:
+        return
+    _DATASOURCES_FILE_WARNED.add(reason)
+    logger.warning(message, extra={"event": "datasources_file_left_out", "reason": reason})
+
+
 #: Why a connect won't add an engine to ``~/.anton/datasources.md`` (named
 #: first), by what check_the_users_file found; the engine is named second.
 _DATASOURCES_FILE_NOT_REWRITTEN = {
@@ -319,14 +378,23 @@ def keep_anton_datasources_to_the_users_file() -> None:
     one-time pass closes ``~/.anton`` (tightenLegacyHome), on macOS and
     Linux alone: on Windows a ``~/.anton`` outside the profile keeps the
     list its drive gave it, so an account that could write there before can
-    still put a file there after this check. A connect that would make
-    anton rewrite the file is refused
-    (refuse_rewriting_another_accounts_datasources).
+    still put a file there after this check. So a file that counts, or a
+    missing one, is read checked again at every registry anton builds
+    (_DatasourcesFileReadChecked): a file another account renames over the
+    name after this check is never read, and the user's own later change,
+    such as a connect's new engine, still is. A connect that would make
+    anton rewrite a file that doesn't count is refused
+    (refuse_rewriting_another_accounts_datasources). anton's own read before
+    that rewrite (persist_custom_engine) still reads the name, right after
+    the refusal's check.
     """
     from anton.core.datasources.datasource_registry import DatasourceRegistry
 
     found = _datasources_file_check()
     if found is UsersFile.THE_USERS:
+        # Each registry reads the file checked again, so one another account
+        # renames over it after this check is never read.
+        DatasourceRegistry._USER_PATH = _DatasourcesFileReadChecked(_users_datasources_file())
         return
     logger.warning(
         _DATASOURCES_FILE_LEFT_OUT[found], extra={"event": "datasources_file_left_out", "reason": found.value}

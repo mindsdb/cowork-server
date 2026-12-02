@@ -1592,7 +1592,7 @@ _SETTINGS_FILE_CHANGED = (
     "replaces it. Restart Cowork to try again"
 )
 
-#: How many times read_settings_file checks and opens a file again when the
+#: How many times read_checked_file checks and opens a file again when the
 #: file it opened isn't the one its check judged, as when a write renames a
 #: new file over the name between the two.
 _SETTINGS_FILE_READ_TRIES = 3
@@ -1602,35 +1602,44 @@ _SETTINGS_FILE_READ_TRIES = 3
 _SETTINGS_FILES_WARNED: set[tuple[str, str]] = set()
 
 
-def read_settings_file(path: Path) -> bytes | None:
-    """The bytes of the ``.env`` file at ``path`` when it counts as the user's, read from the very file the check judged.
+class CheckedRead(NamedTuple):
+    """What read_checked_file found at a file's name."""
 
-    For a desktop settings chain, which reads each of its files again at
-    every settings object it builds, the server's own settings and anton's
-    AntonSettings alike. Each read checks the file again, as
-    check_the_users_file does, root's ``~/.anton/.env`` that the user can
-    use included. It then opens the name, following a link there as the
-    check does, and reads only when the opened file is the one the check
-    judged (_opened_is_the_judged_file). So a file another account renamed
-    over the name after the start's check is never read, and a change the
-    user or the server makes later still is.
+    #: The bytes of the file the check judged; None for a missing file and for one left out.
+    data: bytes | None = None
+    #: What check_the_users_file found for a file it left out; None otherwise.
+    found: UsersFile | None = None
+    #: True for a file left out because another file took its name at each try.
+    changed: bool = False
 
-    None for a missing file, and for one that doesn't count, which is
-    named once per process with the reason (_SETTINGS_FILE_LEFT_OUT), as
-    env_file_may_be_read names one. When the opened file is another one
-    each of _SETTINGS_FILE_READ_TRIES times, it is left out too, named once
-    with _SETTINGS_FILE_CHANGED. When the open fails at each try, its last
-    error raises, and so does an error of the read, as the chain's read by
-    name raised them.
+
+def read_checked_file(path: Path) -> CheckedRead:
+    """The bytes of the file at ``path`` when it counts as the user's, read from the very file the check judged.
+
+    For a reader that reads a file in a folder from before the upgrade again
+    and again by name, such as a desktop settings chain, which reads each of
+    its files at every settings object it builds, or anton's data sources,
+    which read ``~/.anton/datasources.md`` at every registry they build.
+    Each read checks the file again, as check_the_users_file does, root's
+    file in ``~/.anton`` that the user can use included. It then opens the
+    name, following a link there as the check does, and reads only when the
+    opened file is the one the check judged (_opened_is_the_judged_file). So
+    a file another account renamed over the name after an earlier check is
+    never read, and a change the user or the server makes later still is.
+
+    No data for a missing file, or for one that doesn't count, whose
+    finding it gives (``found``), or when the opened file is another one
+    each of _SETTINGS_FILE_READ_TRIES times (``changed``): the caller names
+    one it leaves out. When the open fails at each try, its last error
+    raises, and so does an error of the read, as a read by name raised them.
     """
     failure: OSError | None = None
     for _ in range(_SETTINGS_FILE_READ_TRIES):
         if not os.path.lexists(path):
-            return None
+            return CheckedRead()
         judged = _judge_the_users_file(path)
         if judged.found is not UsersFile.THE_USERS:
-            _warn_settings_file_left_out_once(path, judged.found.value, _SETTINGS_FILE_LEFT_OUT[judged.found])
-            return None
+            return CheckedRead(found=judged.found)
         try:
             fd = open_fd(path, os.O_RDONLY | O_NONBLOCK)
         except OSError as exc:
@@ -1641,11 +1650,31 @@ def read_settings_file(path: Path) -> bytes | None:
         failure = None
         with os.fdopen(fd, "rb") as stream:
             if _opened_is_the_judged_file(fd, path, judged=judged.seen):
-                return stream.read()
+                return CheckedRead(data=stream.read())
     if failure is not None:
         raise failure
-    _warn_settings_file_left_out_once(path, "changed", _SETTINGS_FILE_CHANGED)
-    return None
+    return CheckedRead(changed=True)
+
+
+def read_settings_file(path: Path) -> bytes | None:
+    """The bytes of the ``.env`` file at ``path`` when it counts as the user's, read from the very file the check judged (read_checked_file).
+
+    For a desktop settings chain, which reads each of its files again at
+    every settings object it builds, the server's own settings and anton's
+    AntonSettings alike. None for a missing file, and for one that doesn't
+    count, which is named once per process with the reason
+    (_SETTINGS_FILE_LEFT_OUT), as env_file_may_be_read names one. When the
+    opened file is another one each of _SETTINGS_FILE_READ_TRIES times, it
+    is left out too, named once with _SETTINGS_FILE_CHANGED. When the open
+    fails at each try, its last error raises, and so does an error of the
+    read, as the chain's read by name raised them.
+    """
+    read = read_checked_file(path)
+    if read.found is not None:
+        _warn_settings_file_left_out_once(path, read.found.value, _SETTINGS_FILE_LEFT_OUT[read.found])
+    elif read.changed:
+        _warn_settings_file_left_out_once(path, "changed", _SETTINGS_FILE_CHANGED)
+    return read.data
 
 
 def _opened_is_the_judged_file(fd: int, path: Path, *, judged: os.stat_result | None) -> bool:
