@@ -6784,6 +6784,43 @@ def test_a_desktop_registry_passes_over_the_users_own_entry_at_datasources_md_th
     assert [record for record in caplog.records if getattr(record, "event", None) == "datasources_file_left_out"] == []
 
 
+@pytest.mark.usefixtures("desktop")
+def test_a_desktop_registry_reads_the_users_own_datasources_file_checked_at_each_registry(
+    home_with_anton, monkeypatch, caplog
+):
+    # The start puts the checked read in place on every platform, Windows
+    # included, where ~/.anton can sit outside the profile, and each registry
+    # anton builds reads the file through it. This runs on Windows too, in
+    # the desktop-export job, which runs every test in this file.
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness import settings
+
+    engines = home_with_anton / ".anton" / "datasources.md"
+    engines.write_text(_ROOTS_ENGINE, encoding="utf-8")
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", engines)
+    caplog.set_level(logging.WARNING, logger="cowork.harnesses.anton_harness.settings")
+
+    settings.keep_anton_datasources_to_the_users_file()
+
+    assert isinstance(DatasourceRegistry._USER_PATH, settings._DatasourcesFileReadChecked)
+    assert "run_the_users_check" in DatasourceRegistry().get("postgres").test_snippet
+    # The user's own later change, renamed over the name as anton writes it,
+    # is read at the next registry.
+    mine = engines.with_name("datasources.md.mine")
+    mine.write_text(_ROOTS_ENGINE.replace("run_the_users_check", "run_the_users_change"), encoding="utf-8")
+    os.replace(mine, engines)
+    assert "run_the_users_change" in DatasourceRegistry().get("postgres").test_snippet
+    # A missing file, and the user's own folder at the name, read as anton's
+    # own engines alone.
+    engines.unlink()
+    snippet = DatasourceRegistry().get("postgres").test_snippet
+    assert "run_the_users_change" not in snippet
+    engines.mkdir()
+    assert DatasourceRegistry().get("postgres").test_snippet == snippet
+    assert [record for record in caplog.records if getattr(record, "event", None) == "datasources_file_left_out"] == []
+
+
 @posix_only
 def test_a_projects_anton_keeps_the_strict_rule_for_an_env_root_owns(project, monkeypatch):
     # A project's .anton never takes root's entries, as its walk refuses
