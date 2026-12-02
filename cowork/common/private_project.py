@@ -1151,8 +1151,10 @@ class UsersFile(StrEnum):
     ROOTS_ANTON_HOME = "roots_anton_home"
     #: On macOS and Linux, a name in a folder the user may not search or
     #: list, other than a ``~/.anton`` root owns (ROOTS_ANTON_HOME), so
-    #: nothing shows whose entry it is. It is left unread. On Windows such a
-    #: name is NOT_THE_USERS, since the check reads no owner there.
+    #: nothing shows whose entry it is. It is left unread. Root's rules,
+    #: which ask whether the user can search the folder, don't apply on
+    #: Windows, so there such a name is NOT_THE_USERS unless its owner can be
+    #: read as the user's.
     UNSEARCHABLE_FOLDER = "unsearchable_folder"
     #: A file or a link root or an administrator owns that has another name,
     #: which another account may have made, as any account can on macOS in a
@@ -1219,11 +1221,12 @@ def check_the_users_file(path: Path) -> UsersFile:
     or ADMINISTRATORS, and every other file is NOT_THE_USERS. A name in a
     folder the user may not search or list is ROOTS_ANTON_HOME in a
     ``~/.anton`` root owns and UNSEARCHABLE_FOLDER anywhere else, on macOS
-    and Linux; on Windows, where root's rules don't apply, it is
-    NOT_THE_USERS, since the check reads no owner there. On Linux,
-    a file on a FUSE mount another account made, or a link to one, is
-    OTHERS_FUSE, whatever owner it reports, and one whose mount couldn't be
-    checked is MOUNT_UNCHECKED (_on_others_fuse).
+    and Linux. Root's rules, which ask whether the user can search the
+    folder, don't apply on Windows, so there such a name is the user's when
+    its owner can be read as the user's, and NOT_THE_USERS otherwise. On
+    Linux, a file on a FUSE mount another account made, or a link to one,
+    is OTHERS_FUSE, whatever owner it reports, and one whose mount couldn't
+    be checked is MOUNT_UNCHECKED (_on_others_fuse).
     """
     return _judge_the_users_file(path).found
 
@@ -1889,11 +1892,13 @@ def env_file_may_be_read(path: Path) -> bool:
     chain raises a PermissionError at it: in a ``~/.anton`` root owns, as
     anton leaves it 0700 after a run with sudo, with that command
     (ROOTS_ANTON_HOME), and elsewhere with a warning that says Cowork can't
-    look in its folder (UNSEARCHABLE_FOLDER). On Linux, a file on a FUSE
-    mount another account made, or a link to one, is left out with a warning
-    that says so and to have it unmounted (OTHERS_FUSE), whatever owner its
-    program reports, and so is one whose mount couldn't be checked, with a
-    warning to try again (MOUNT_UNCHECKED).
+    look in its folder (UNSEARCHABLE_FOLDER). Those two are for macOS and
+    Linux: on Windows such a name is left out as another account's
+    (NOT_THE_USERS) unless its owner can be read as the user's. On Linux,
+    a file on a FUSE mount another account made, or a link to one, is left
+    out with a warning that says so and to have it unmounted (OTHERS_FUSE),
+    whatever owner its program reports, and so is one whose mount couldn't
+    be checked, with a warning to try again (MOUNT_UNCHECKED).
     """
     found = check_the_named_file(path)
     if found is None or found is UsersFile.THE_USERS:
