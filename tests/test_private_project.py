@@ -70,6 +70,7 @@ from tests._private_folders import (
     with_device,
     with_inode,
     with_uid,
+    without_backup_privileges,
 )
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX owners and modes")
@@ -6748,7 +6749,10 @@ def test_a_desktop_settings_check_judges_a_name_in_a_folder_the_user_cant_list_b
     # are for macOS and Linux. Windows lets the user look up a name in a
     # folder it can't list or traverse (bypass traverse checking), so there
     # the name is judged by its owner: the user's when its owner reads as
-    # the user's, and another account's otherwise.
+    # the user's, and another account's otherwise. The runner's elevated
+    # token holds the backup and restore privileges, which a desktop user's
+    # lacks and which let an open with backup semantics past the deny
+    # entry, so the test runs with both disabled.
     folder = tmp_path / "locked"
     folder.mkdir()
     env = folder / ".env"
@@ -6759,11 +6763,12 @@ def test_a_desktop_settings_check_judges_a_name_in_a_folder_the_user_cant_list_b
     icacls(folder, "/deny", f"*{user}:(RD,X)")
     caplog.set_level(logging.WARNING, logger=LOGGER)
     try:
-        with pytest.raises(PermissionError):
-            os.listdir(folder)
-        found = private_project.check_the_named_file(env)
-        kept = private_project.env_file_may_be_read(env)
-        data = private_project.read_settings_file(env)
+        with without_backup_privileges():
+            with pytest.raises(PermissionError):
+                os.listdir(folder)
+            found = private_project.check_the_named_file(env)
+            kept = private_project.env_file_may_be_read(env)
+            data = private_project.read_settings_file(env)
     finally:
         # Give the folder back so pytest can remove it.
         icacls(folder, "/remove:d", f"*{user}")

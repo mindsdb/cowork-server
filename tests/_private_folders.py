@@ -283,6 +283,36 @@ def windows_user_sid() -> str:
         token.Close()
 
 
+@contextmanager
+def without_backup_privileges() -> Iterator[None]:
+    """Disable SeBackupPrivilege and SeRestorePrivilege in this process's token while the block runs, and set each back as it was after.
+
+    A desktop user's token lacks both. An elevated account, such as the CI
+    runner's, holds them, and an open with backup semantics, which every
+    folder open and ``os.listdir`` make on Windows, passes a folder's deny
+    entry while one is enabled. A privilege the token lacks stays as it is.
+    """
+    import win32api
+    import win32con
+    import win32security as security
+
+    token = security.OpenProcessToken(
+        win32api.GetCurrentProcess(), win32con.TOKEN_ADJUST_PRIVILEGES | win32con.TOKEN_QUERY
+    )
+    try:
+        disabled = [
+            (security.LookupPrivilegeValue(None, name), 0) for name in ("SeBackupPrivilege", "SeRestorePrivilege")
+        ]
+        previous = security.AdjustTokenPrivileges(token, False, disabled)
+        try:
+            yield
+        finally:
+            if previous:
+                security.AdjustTokenPrivileges(token, False, previous)
+    finally:
+        token.Close()
+
+
 def windows_grants(path: Path) -> tuple[set[str], bool]:
     """The SIDs the access list at ``path`` names, and whether the list is protected."""
     import win32security as security
