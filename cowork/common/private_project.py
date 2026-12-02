@@ -2045,8 +2045,9 @@ def copy_project_skills(
     folder in name order, its files first, so the limits always cut the
     same entries. A skill left out whole counts toward none of the turn's
     totals. A link to root's program that the user can read and no other
-    account can change, such as a link to the system Python, is followed and
-    copied when it is under those limits (_skill_link_leads_to). Returns one
+    account can change, such as a skill's ``tools/env`` link to
+    ``/usr/bin/env``, is followed and copied when it is under those limits
+    (_skill_link_leads_to). Returns one
     outcome per entry at the top of ``source``.
 
     ``source`` may be a link the user owns to a folder the user owns, such as
