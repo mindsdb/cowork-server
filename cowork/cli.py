@@ -21,8 +21,6 @@ from cowork import app_secret, launch_switches
 from cowork.coding.processes import terminate_descendants
 from cowork.common.launch_environment import scrub_launch_environment
 from cowork.common.settings.app_settings import (
-    EXPORT_PDF_ENGINE_VAR,
-    EXPORT_RENDER_URL_VAR,
     AppSettings,
     get_app_settings,
     get_export_pdf_settings,
@@ -80,7 +78,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             app_secret.read_handoff_from_stdin()
         except app_secret.LaunchHandoffError as error:
             raise SystemExit(f"{app_secret.SERVER_REFUSAL_PREFIX}{error}") from None
-    started_with = {name: os.environ.get(name) for name in (EXPORT_PDF_ENGINE_VAR, EXPORT_RENDER_URL_VAR)}
     # Found once, so the lines checked below come from the file loaded here.
     # No file found is "", which loads nothing.
     dotenv_path = find_dotenv()
@@ -97,13 +94,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     for name in dropped:
         del os.environ[name]
     launch_switches.record_dropped_names(names=dropped)
-    # Whatever reads these variables from here on sees the PDF settings the
-    # server started with, as does the copy the scrub below captures.
-    for name, value in started_with.items():
-        if value is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = value
+    # The server takes these names from the environment it started with alone
+    # (launch_switches.LAUNCH_ONLY_NAMES): the PDF export settings, the
+    # MindsHub auth base, ENV and the namespace, the publish host and its TLS
+    # check, and the proxy and CA settings. Drop each one the file added, in
+    # any spelling. load_dotenv never overwrote a started value, so whatever
+    # reads them from here on, the copy the scrub below captures included,
+    # sees the launch environment's.
+    for name in [
+        name for name in os.environ
+        if name not in spawned and name.lower() in launch_switches.LAUNCH_ONLY_FOLDED_NAMES
+    ]:
+        del os.environ[name]
     settings = get_app_settings()
     # The files settings read, and the one load_dotenv loaded.
     env_files = list(AppSettings.model_config.get("env_file") or ())
@@ -111,6 +113,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         env_files.append(dotenv_path)
     launch_switches.record_ignored_lines(
         lines=launch_switches.find_ignored_lines(environ=spawned, files=env_files)
+    )
+    launch_switches.record_launch_only_lines(
+        lines=launch_switches.find_launch_only_lines(
+            environ=spawned, chain=env_files, startup=dotenv_path
+        )
     )
     # The desktop app always runs local tenancy, so a hand-off start whose
     # settings name org tenancy got that from the .env file, which agent code

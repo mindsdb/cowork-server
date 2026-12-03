@@ -321,6 +321,7 @@ def launch_environment_restored(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["cowork-server"])
     monkeypatch.setattr(launch_environment, "_captured", launch_environment._captured)
     monkeypatch.setattr(launch_switches, "_ignored", launch_switches._ignored)
+    monkeypatch.setattr(launch_switches, "_launch_only", launch_switches._launch_only)
     monkeypatch.setattr(launch_switches, "_dropped", launch_switches._dropped)
     saved = {
         name: value

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -19,17 +20,20 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, EnvSettingsSource, NoDecode, SettingsConfigDict
+from pydantic_settings import BaseSettings, DotEnvSettingsSource, EnvSettingsSource, NoDecode, SettingsConfigDict
 from pydantic_settings.sources.utils import parse_env_vars
 
 from cowork.common.launch_environment import captured_environment, launch_value
 from cowork.common.paths import cowork_home
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
+from cowork.common.urls import url_origin
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
 
 if TYPE_CHECKING:
     from anton.core.llm.identity import DeploymentIdentity
+
+_log = logging.getLogger(__name__)
 
 
 # ── Global model catalog ───────────────────────────────────────────────
@@ -265,10 +269,20 @@ def default_minds_url() -> str:
     return f"{default_minds_api_host()}/v1"
 
 
+# A per-PR namespace: one DNS label, at most 63 characters.
+_PR_NAMESPACE = re.compile(r"pr-[a-z0-9-]{1,60}")
+
+
 def _pr_namespace() -> str:
-    """This pod's per-PR namespace (``pr-...``) from the downward API, else ''."""
+    """This pod's per-PR namespace (``pr-<slug>``) from the downward API, else ''.
+
+    The namespace becomes part of a host name, and the caller's credential
+    goes to that host (``default_minds_auth_host``). So only a single DNS label
+    counts: a ``.``, ``/``, ``@``, ``#`` or ``:`` would move the host out of
+    ``dev.mindshub.ai``.
+    """
     ns = (os.environ.get("POD_NAMESPACE") or os.environ.get("NAMESPACE") or "").strip()
-    return ns if ns.startswith("pr-") else ""
+    return ns if _PR_NAMESPACE.fullmatch(ns) else ""
 
 
 def default_turn_minds_api_host() -> str:
@@ -427,6 +441,49 @@ def _dev_oauth_settings_source() -> dict[str, str]:
     }
 
 
+#: The names that set the MindsHub auth base: ``OAuthSettings.auth_service_base_url``
+#: reads both, and ``TurnQueueSettings.auth_internal_base_url`` reads the second.
+AUTH_BASE_NAMES = ("AUTH_SERVICE_BASE_URL", "COWORK_TURN_AUTH_INTERNAL_BASE_URL")
+_AUTH_BASE_BY_FOLDED_NAME = {name.lower(): name for name in AUTH_BASE_NAMES}
+# The (name, origin) pairs _without_auth_base_lines has logged. Settings read
+# the files on every construction, so each line is logged once per process.
+_logged_auth_base_lines: set[tuple[str, str]] = set()
+
+
+def _without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSettingsSource:
+    """``dotenv_settings`` without its auth-base lines, on local tenancy.
+
+    On a desktop install every MindsHub read sends the account's credential to
+    the auth base (``cowork.services.mindshub_client.mindshub_v1``). Agent code
+    runs as the user and can write every file in the chain, and settings read
+    those files on every construction, so a line there would send the next
+    read to the agent's host. The launch environment still sets the base.
+    Settings fold names with ``str.lower()``, so a lowercase spelling, or one
+    with U+212A KELVIN SIGN for the K, is dropped too.
+
+    Org tenancy keeps the file: the hosted image ships none, and the pod
+    environment outranks it. Each dropped line is logged with its origin
+    alone, since a URL can carry a credential.
+    """
+    if launch_value("COWORK_TENANCY_MODE") == "org":
+        return dotenv_settings
+    kept: dict[str, str | None] = {}
+    for env_name, value in dotenv_settings.env_vars.items():
+        name = _AUTH_BASE_BY_FOLDED_NAME.get(env_name.lower())
+        if name is None:
+            kept[env_name] = value
+            continue
+        line = (name, url_origin(value))
+        if line not in _logged_auth_base_lines:
+            _logged_auth_base_lines.add(line)
+            _log.warning(
+                "A .env line for the MindsHub auth base has no effect on local tenancy",
+                extra={"event": "env_line_ignored", "env_name": name, "env_value": line[1]},
+            )
+    dotenv_settings.env_vars = kept
+    return dotenv_settings
+
+
 class LaunchEnvironmentSource(EnvSettingsSource):
     """The ``COWORK_*`` and ``MINDSHUB_*`` variables a local launch moved out of
     the environment (cowork.common.launch_environment), read as the
@@ -455,7 +512,7 @@ class Settings(BaseSettings):
             init_settings,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            dotenv_settings,
+            _without_auth_base_lines(dotenv_settings),
             file_secret_settings,
         )
 
@@ -642,12 +699,13 @@ class OAuthSettings(Settings):
         # Explicit values, process env (live, then as captured at launch), and
         # the isolated COWORK_HOME dotenv all win. The fixed developer file is
         # a narrow fallback and returns only the validation aliases for the
-        # two coding connectors.
+        # two coding connectors. On local tenancy the dotenv sets no auth base
+        # (_without_auth_base_lines).
         return (
             init_settings,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            dotenv_settings,
+            _without_auth_base_lines(dotenv_settings),
             _dev_oauth_settings_source,
             file_secret_settings,
         )
@@ -719,7 +777,8 @@ class OAuthSettings(Settings):
             "public default_minds_auth_host when this is unset). This is the same "
             "auth service TurnQueueSettings.auth_internal_base_url reaches (just different, "
             "public /v1/... routes instead of /internal/...) — accepts that env var as a "
-            "fallback so a single k8s config value covers both."
+            "fallback so a single k8s config value covers both. On local tenancy only the "
+            "environment sets it, never a .env file (_without_auth_base_lines)."
         ),
     )  # AUTH_SERVICE_BASE_URL
 

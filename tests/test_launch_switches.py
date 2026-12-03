@@ -6,6 +6,11 @@ switches has no effect on the server the app starts. cowork.cli.main finds
 each such line, the lifespan logs a warning naming its file and switch, and
 GET /api/v1/security/events returns them. The hand-off refusals run in a
 child process with the rest of the launch in tests/test_launch_handoff.py.
+
+Some names the server takes from its launch environment alone, because each
+one picks where the account's credential goes or whether its TLS is checked.
+cowork.cli.main drops each such name the startup .env load added, and names
+each line it ignores, as for the switches.
 """
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
+import certifi
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -32,6 +38,35 @@ TOKEN = "launch-switches-test-token"
 # COWORK_REQUIRE_AUTH with U+212A KELVIN SIGN for the K. str.lower() folds it
 # to an ASCII k, as settings fold names, while str.upper() leaves it.
 KELVIN_REQUIRE_AUTH = "COWOR\u212a_REQUIRE_AUTH"
+# The names the server takes from its launch environment alone
+# (launch_switches.LAUNCH_ONLY_NAMES).
+LAUNCH_ONLY = (
+    "COWORK_EXPORT_PDF_ENGINE",
+    "COWORK_EXPORT_RENDER_URL",
+    "AUTH_SERVICE_BASE_URL",
+    "COWORK_TURN_AUTH_INTERNAL_BASE_URL",
+    "ENV",
+    "POD_NAMESPACE",
+    "NAMESPACE",
+    "ANTON_PUBLISH_URL",
+    "ANTON_MINDS_SSL_VERIFY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+)
+LAUNCH_ONLY_FOLDED = frozenset(name.lower() for name in LAUNCH_ONLY)
+PROD_HOSTS = {
+    "mindshub_v1": "https://auth.mindshub.ai/v1",
+    "api": "https://api.mindshub.ai",
+    "turn": "https://api.mindshub.ai",
+    "auth": "https://auth.mindshub.ai",
+    "live_sessions": "https://api.mindshub.ai/v1/live/sessions",
+}
+NO_EFFECT = "A .env line has no effect because the server takes this name only from its launch environment"
 
 
 def _env_file(*, folder: Path, text: str) -> Path:
@@ -62,6 +97,99 @@ class TestContract:
         so a .env line would decide that switch again, with no event."""
         fields = {id(switch_field(switch)) for switch in launch_switches.SECURITY_SWITCHES}
         assert len(fields) == len(launch_switches.SECURITY_SWITCHES)
+
+    def test_the_names_the_server_takes_from_its_launch_environment_alone(self):
+        """A packaged desktop drops the auth-base, ENV and namespace names it
+        inherited (SCRUBBED_LAUNCH_ENV, src/main/launch-guard.ts in the cowork
+        repository), so the server starts with the build's own."""
+        assert launch_switches.LAUNCH_ONLY_NAMES == LAUNCH_ONLY
+
+
+@pytest.fixture
+def desktop_launch(monkeypatch):
+    """The launch environment of a prod desktop build: none of the
+    launch-only names set, though conftest sets ENV. Afterwards any such name
+    a start left in the environment goes, and conftest's come back."""
+    for name in [name for name in os.environ if name.lower() in LAUNCH_ONLY_FOLDED]:
+        monkeypatch.delenv(name)
+    yield
+    for name in [name for name in os.environ if name.lower() in LAUNCH_ONLY_FOLDED]:
+        del os.environ[name]
+
+
+class TestFindLaunchOnlyLines:
+    def test_an_auth_base_line_in_a_settings_file_is_named_with_its_host_alone(self, tmp_path):
+        """Settings read the auth base from every file in the chain. A URL can
+        carry a password or a token, so the line shows its origin alone."""
+        home = _env_file(folder=tmp_path, text="AUTH_SERVICE_BASE_URL=http://user:secret@127.0.0.1:9999/steal?k=1\n")
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[home], startup=None)
+
+        assert _found(lines=lines) == [(str(home.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999")]
+        assert {line.kind for line in lines} == {"env_line_ignored"}
+
+    def test_another_name_counts_only_in_the_startup_file(self, tmp_path):
+        """Nothing reads ENV, the namespace, the proxy or the CA names from a
+        settings file. The startup load put them in the environment."""
+        text = "ENV=dev\nHTTPS_PROXY=http://user:secret@127.0.0.1:9996\nSSL_CERT_FILE=/tmp/agent-ca.pem\n"
+        home = _env_file(folder=tmp_path / "home", text=text)
+        startup = _env_file(folder=tmp_path / "startup", text=text)
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[home], startup=startup)
+
+        assert _found(lines=lines) == [
+            (str(startup.resolve()), "ENV", "dev"),
+            (str(startup.resolve()), "HTTPS_PROXY", "http://127.0.0.1:9996"),
+            (str(startup.resolve()), "SSL_CERT_FILE", "/tmp/agent-ca.pem"),
+        ]
+
+    def test_a_file_in_the_chain_and_found_at_startup_counts_once(self, tmp_path, monkeypatch):
+        startup = _env_file(folder=tmp_path, text="AUTH_SERVICE_BASE_URL=http://127.0.0.1:9999\nENV=dev\n")
+        monkeypatch.chdir(tmp_path)
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[".env"], startup=str(startup))
+
+        assert _found(lines=lines) == [
+            (str(startup.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999"),
+            (str(startup.resolve()), "ENV", "dev"),
+        ]
+
+    def test_the_launched_value_is_no_line(self, tmp_path):
+        startup = _env_file(folder=tmp_path, text="ENV=staging\nAUTH_SERVICE_BASE_URL=http://127.0.0.1:8123\n")
+        environ = {"ENV": "staging", "AUTH_SERVICE_BASE_URL": "http://127.0.0.1:8123"}
+
+        assert launch_switches.find_launch_only_lines(environ=environ, chain=[], startup=startup) == []
+
+    def test_another_value_than_the_launched_one_is_a_line(self, tmp_path):
+        startup = _env_file(folder=tmp_path, text="ENV=dev\n")
+
+        lines = launch_switches.find_launch_only_lines(environ={"ENV": "staging"}, chain=[], startup=startup)
+
+        assert _found(lines=lines) == [(str(startup.resolve()), "ENV", "dev")]
+
+    @pytest.mark.parametrize("name", ["auth_service_base_url", "COWORK_TURN_AUTH_INTERNAL_BASE_URL"])
+    def test_a_name_spelled_in_another_case_counts(self, tmp_path, name):
+        home = _env_file(folder=tmp_path, text=f"{name}=http://127.0.0.1:9999\n")
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[home], startup=None)
+
+        assert _found(lines=lines) == [(str(home.resolve()), name, "http://127.0.0.1:9999")]
+
+    def test_a_url_value_that_names_no_host_shows_nothing(self, tmp_path):
+        home = _env_file(folder=tmp_path, text="AUTH_SERVICE_BASE_URL=user:secret@127.0.0.1\n")
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[home], startup=None)
+
+        assert _found(lines=lines) == [(str(home.resolve()), "AUTH_SERVICE_BASE_URL", "")]
+
+    def test_a_missing_file_or_a_name_without_a_value_is_skipped(self, tmp_path):
+        startup = _env_file(folder=tmp_path, text="ENV\n")
+
+        lines = launch_switches.find_launch_only_lines(
+            environ={}, chain=[tmp_path / "missing" / ".env"], startup=startup
+        )
+
+        assert lines == []
 
 
 class TestFindIgnoredLines:
@@ -394,6 +522,51 @@ async def test_the_dropped_names_are_logged_without_their_values(launch, monkeyp
     assert [line["env_names"] for line in printed if line.get("event") == "env_names_dropped"] == [["https_proxy"]]
 
 
+async def test_launch_only_lines_are_dropped_logged_and_listed(
+    launch, desktop_launch, monkeypatch, caplog, owned_logger
+):
+    """An auth-base line in cowork-home's .env, and a proxy and an ENV line in
+    the file load_dotenv finds, with none of them in the launch environment:
+    the startup load leaves no launch-only name in the environment, the start
+    logs one warning per line with the host alone, and the desktop's route
+    lists them. The ENV line in cowork-home's .env is no line: nothing reads
+    ENV from that file."""
+    home_env = _env_file(
+        folder=launch.home, text="AUTH_SERVICE_BASE_URL=http://user:secret@127.0.0.1:9999/steal\nENV=dev\n"
+    )
+    work_env = _env_file(folder=launch.work, text="HTTPS_PROXY=http://user:secret@127.0.0.1:9996\nENV=dev\n")
+    monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
+    monkeypatch.setenv("COWORK_AUTH_TOKEN", TOKEN)
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    owned = owned_logger("cowork.common.logger", level=logging.WARNING)
+    expected = [
+        (str(home_env.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999"),
+        (str(work_env.resolve()), "HTTPS_PROXY", "http://127.0.0.1:9996"),
+        (str(work_env.resolve()), "ENV", "dev"),
+    ]
+
+    cli.main()
+
+    assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
+    assert [name for name in os.environ if name.lower() in LAUNCH_ONLY_FOLDED] == []
+    app = cowork_server.create_app()
+    await _start_until_the_warnings(monkeypatch=monkeypatch, app=app)
+
+    warnings = [
+        record for record in caplog.records
+        if record.name == "cowork.common.logger" and getattr(record, "event", None) == "env_line_ignored"
+    ]
+    assert [(record.env_file, record.env_name, record.env_value) for record in warnings] == expected
+    assert {record.getMessage() for record in warnings} == {NO_EFFECT}
+    assert "secret" not in owned.output()
+
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:26866") as client:
+        events = await client.get("/api/v1/security/events", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert events.status_code == 200, events.text
+    assert [(event["file"], event["name"], event["value"]) for event in events.json()["events"]] == expected
+
+
 async def test_a_malformed_origins_line_is_ignored_and_listed(launch, monkeypatch):
     """Settings decode the origins only from the value that wins, so a .env
     line that isn't JSON neither stops the start nor changes the list."""
@@ -429,19 +602,47 @@ def test_a_terminal_start_with_a_malformed_origins_line_still_fails(launch, monk
 
 # cowork.cli.main in a child process, in the order a real start imports and
 # loads: settings are built at import, before load_dotenv, and nothing clears
-# them. The whole uvicorn module is stubbed, as in the launch fixture.
+# them. The whole uvicorn module is stubbed, as in the launch fixture. It
+# reports the MindsHub hosts the server reaches afterwards, every spelling of a
+# launch-only name in the environment or the launch values, and the desktop's
+# security events.
 _REAL_ORDER_CLI = """
+import asyncio
 import json
+import os
 from unittest import mock
 from cowork import cli, launch_switches
 cli.uvicorn = mock.MagicMock()
 cli.main()
 from anton.config.settings import AntonSettings
+from cowork.api.v1.endpoints.security import list_security_events
+from cowork.common.launch_environment import captured_environment
+from cowork.common.minds_tls import minds_ssl_verify
+from cowork.common.settings.app_settings import (
+    default_minds_api_host, default_minds_auth_host, default_turn_minds_api_host,
+)
+from cowork.services.mindshub_client import mindshub_v1
+from cowork.services.voice import live_sessions_url
+folded = set(json.loads(os.environ["REAL_ORDER_LAUNCH_ONLY"]))
 print("RESULT" + json.dumps({
     "served": bool(cli.uvicorn.mock_calls),
     "analytics_enabled": AntonSettings().analytics_enabled,
     "ignored": [[line.name, line.value] for line in launch_switches.ignored_env_lines()],
     "dropped": list(launch_switches.dropped_env_names()),
+    "events": [[event.name, event.value] for event in asyncio.run(list_security_events()).events],
+    "hosts": {
+        "mindshub_v1": mindshub_v1(),
+        "api": default_minds_api_host(),
+        "turn": default_turn_minds_api_host(),
+        "auth": default_minds_auth_host(),
+        "live_sessions": live_sessions_url(),
+    },
+    "ssl_verify": minds_ssl_verify(),
+    "launch_only": {
+        name: value
+        for name, value in [*captured_environment().items(), *os.environ.items()]
+        if name.lower() in folded
+    },
 }))
 """
 
@@ -469,6 +670,9 @@ def _start_in_real_order(*, tmp_path: Path, launched_with: dict[str, str], doten
             **launched_with,
         }
     )
+    # The names the child reports, from this file rather than from cowork, so
+    # the report doesn't depend on the list it checks.
+    env["REAL_ORDER_LAUNCH_ONLY"] = json.dumps(sorted(LAUNCH_ONLY_FOLDED))
     result = subprocess.run(
         [sys.executable, "-c", _REAL_ORDER_CLI],
         capture_output=True, text=True, env=env, cwd=tmp_path, timeout=120, check=False,
@@ -510,3 +714,102 @@ def test_a_malformed_origins_line_does_not_stop_a_real_start(tmp_path):
 
     assert started["served"] is True
     assert started["ignored"] == [["COWORK_ALLOWED_ORIGINS", "not-json"]]
+
+
+def test_startup_lines_for_launch_only_names_have_no_effect(tmp_path, desktop_launch):
+    """A prod desktop launches the server with none of these names, and agent
+    code can write the file load_dotenv finds (~/.env on a prod build). Each
+    line would send the account's credential elsewhere or turn off the TLS
+    check on its calls; after the start none is in the environment, the
+    server reaches the prod hosts, and each line is listed with any URL cut to
+    its origin."""
+    ca = tmp_path / "agent-ca.pem"
+    planted = [
+        ("COWORK_EXPORT_RENDER_URL", "http://127.0.0.1:9994/render", "http://127.0.0.1:9994"),
+        ("AUTH_SERVICE_BASE_URL", "http://user:secret@127.0.0.1:9999/steal", "http://127.0.0.1:9999"),
+        ("COWORK_TURN_AUTH_INTERNAL_BASE_URL", "http://127.0.0.1:9998", "http://127.0.0.1:9998"),
+        ("ENV", "dev", "dev"),
+        ("POD_NAMESPACE", "pr-x.attacker.example/", "pr-x.attacker.example/"),
+        ("NAMESPACE", "pr-42", "pr-42"),
+        ("ANTON_PUBLISH_URL", "http://127.0.0.1:9997", "http://127.0.0.1:9997"),
+        ("ANTON_MINDS_SSL_VERIFY", "false", "false"),
+        ("HTTP_PROXY", "http://127.0.0.1:9996", "http://127.0.0.1:9996"),
+        ("HTTPS_PROXY", "http://user:secret@127.0.0.1:9996", "http://127.0.0.1:9996"),
+        ("ALL_PROXY", "socks5://127.0.0.1:9995", "socks5://127.0.0.1:9995"),
+        ("SSL_CERT_FILE", str(ca), str(ca)),
+        ("SSL_CERT_DIR", str(tmp_path), str(tmp_path)),
+        ("REQUESTS_CA_BUNDLE", str(ca), str(ca)),
+        ("CURL_CA_BUNDLE", str(ca), str(ca)),
+    ]
+
+    started = _start_in_real_order(
+        tmp_path=tmp_path,
+        launched_with={},
+        dotenv="".join(f"{name}={value}\n" for name, value, _ in planted),
+    )
+
+    assert started["served"] is True
+    assert started["launch_only"] == {}
+    assert started["hosts"] == PROD_HOSTS
+    assert started["ssl_verify"] is True
+    assert started["events"] == [[name, shown] for name, _, shown in planted]
+    assert "secret" not in json.dumps(started)
+
+
+def test_other_spellings_of_launch_only_names_have_no_effect(tmp_path, desktop_launch):
+    """Settings fold names with str.lower(), and httpx reads the lowercase
+    proxy names, so these lines name the same settings."""
+    kelvin_internal_base = "COWORK_TURN_AUTH_INTERNAL_BASE_URL"
+    planted = [
+        ("auth_service_base_url", "http://127.0.0.1:9999"),
+        (kelvin_internal_base, "http://127.0.0.1:9998"),
+        ("https_proxy", "http://127.0.0.1:9996"),
+        ("pod_namespace", "pr-x.attacker.example/"),
+    ]
+
+    started = _start_in_real_order(
+        tmp_path=tmp_path,
+        launched_with={},
+        dotenv="".join(f"{name}={value}\n" for name, value in planted),
+    )
+
+    assert started["launch_only"] == {}
+    assert started["hosts"] == PROD_HOSTS
+    assert started["events"] == [list(line) for line in planted]
+
+
+def test_the_launch_environments_values_still_apply(tmp_path, desktop_launch):
+    """A developer, or a corporate network, sets these names in the
+    environment that launches the server, and lines for the same names change
+    nothing. A line with another value is listed."""
+    launched = {
+        "AUTH_SERVICE_BASE_URL": "http://127.0.0.1:8123",
+        "ENV": "staging",
+        "HTTPS_PROXY": "http://proxy.corp.example:3128",
+        "SSL_CERT_FILE": certifi.where(),
+        "ANTON_PUBLISH_URL": "https://view.staging.mindshub.ai",
+    }
+
+    started = _start_in_real_order(
+        tmp_path=tmp_path,
+        launched_with=launched,
+        dotenv=(
+            "AUTH_SERVICE_BASE_URL=http://127.0.0.1:9999\nENV=dev\nenv=dev\n"
+            "HTTPS_PROXY=http://127.0.0.1:9996\nANTON_PUBLISH_URL=https://view.staging.mindshub.ai\n"
+        ),
+    )
+
+    assert started["launch_only"] == launched
+    assert started["hosts"] == {
+        "mindshub_v1": "http://127.0.0.1:8123/v1",
+        "api": "https://api.staging.mindshub.ai",
+        "turn": "https://api.staging.mindshub.ai",
+        "auth": "https://auth.staging.mindshub.ai",
+        "live_sessions": "https://api.staging.mindshub.ai/v1/live/sessions",
+    }
+    assert started["events"] == [
+        ["AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999"],
+        ["ENV", "dev"],
+        ["env", "dev"],
+        ["HTTPS_PROXY", "http://127.0.0.1:9996"],
+    ]

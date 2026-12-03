@@ -34,7 +34,7 @@ from cowork.api.v1.router import api_router as v1_router
 from starlette.responses import JSONResponse
 
 from cowork import app_secret
-from cowork.launch_switches import dropped_env_names, ignored_env_lines
+from cowork.launch_switches import dropped_env_names, ignored_env_lines, launch_only_lines
 from cowork.auth_middleware import (
     BearerTokenMiddleware,
     ensure_auth_token,
@@ -660,6 +660,14 @@ async def lifespan(app: FastAPI):
     for line in ignored_env_lines():
         logger.warning(
             "A .env line is ignored because the launch environment sets this security switch",
+            extra={"event": "env_line_ignored", "env_file": line.file, "env_name": line.name, "env_value": line.value},
+        )
+    # A .env line for a name the server takes from its launch environment
+    # alone, such as the MindsHub auth base or a proxy, has no effect either,
+    # and a URL in it shows its origin alone.
+    for line in launch_only_lines():
+        logger.warning(
+            "A .env line has no effect because the server takes this name only from its launch environment",
             extra={"event": "env_line_ignored", "env_file": line.file, "env_name": line.name, "env_value": line.value},
         )
     # Names only: a dropped value can hold a credential, such as a proxy URL's

@@ -1,0 +1,32 @@
+# Which namespaces make a per-PR host (cowork.common.settings.app_settings
+# _pr_namespace). A per-PR pod reads its namespace from the downward API, and
+# the server builds api-<namespace>.dev.mindshub.ai and
+# auth-<namespace>.dev.mindshub.ai from it. Every MindsHub read made for a
+# caller goes to that auth host with the caller's credential
+# (cowork.services.mindshub_client.mindshub_v1).
+#
+# accepted: a single DNS label of the form pr-<slug>, at most 63 characters,
+# with the whitespace a mounted value can carry around it. Each gives its
+# per-PR hosts.
+# refused: anything else that starts with pr-. Each gives no per-PR host, so
+# the hosts follow ENV as on any other deployment. A ".", "/", "@", "#" or ":"
+# would move the host itself out of dev.mindshub.ai.
+accepted:
+  - {namespace: pr-42, slug: pr-42}
+  - {namespace: pr-cowork-server-1118, slug: pr-cowork-server-1118}
+  - {namespace: " pr-7\n", slug: pr-7}
+  # 63 characters, the longest DNS label.
+  - {namespace: pr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, slug: pr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
+refused:
+  - pr-x.attacker.example/
+  - pr-x.attacker.example
+  - pr-x@attacker.example
+  - "pr-x#"
+  - "pr-x:9999"
+  - pr-x/../y
+  - "pr-1\nx"
+  - pr-a b
+  - pr-X
+  - pr-
+  # 64 characters, one past the longest DNS label.
+  - pr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

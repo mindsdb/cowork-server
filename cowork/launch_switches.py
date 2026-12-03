@@ -11,7 +11,18 @@ here for the rest of the process. The lifespan (``cowork.server.lifespan``)
 logs a warning for each, and ``GET /api/v1/security/events``
 (``cowork.api.v1.endpoints.security``) returns them.
 
-Every ``cowork-server`` start runs that check, from the desktop app or a
+The server takes other names from its launch environment alone
+(``LAUNCH_ONLY_NAMES``), because each one picks where the account's MindsHub
+credential goes, or whether the TLS check on its calls runs. Agent code can
+write the ``.env`` file ``cowork.cli.main`` loads at startup, so the start
+drops each such name that file added, and on local tenancy no settings
+``.env`` file sets the auth base
+(``cowork.common.settings.app_settings._without_auth_base_lines``).
+``find_launch_only_lines`` names each line the server ignores for that
+reason, and the lifespan and ``GET /api/v1/security/events`` report them with
+the switch lines.
+
+Every ``cowork-server`` start runs these checks, from the desktop app or a
 terminal alike. A server that ``uvicorn cowork.server:app`` starts holds
 nothing here.
 """
@@ -28,7 +39,13 @@ from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic.fields import FieldInfo
 
-from cowork.common.settings.app_settings import AppSettings
+from cowork.common.settings.app_settings import (
+    AUTH_BASE_NAMES,
+    EXPORT_PDF_ENGINE_VAR,
+    EXPORT_RENDER_URL_VAR,
+    AppSettings,
+)
+from cowork.common.urls import url_origin
 
 # The desktop app sets these four names in the server's launch environment,
 # in serverSecuritySwitches (src/shared/server-launch.ts in the cowork
@@ -40,6 +57,46 @@ SECURITY_SWITCHES = (
     "COWORK_ALLOWED_ORIGINS",
 )
 _SWITCHES_BY_FOLDED_NAME = {switch.lower(): switch for switch in SECURITY_SWITCHES}
+
+# The names the server takes from the environment it was launched with, and
+# never from a .env file. cowork.cli.main drops each one its startup .env load
+# added. The desktop app drops the auth-base, ENV and namespace names a
+# packaged build inherited (SCRUBBED_LAUNCH_ENV, src/main/launch-guard.ts in
+# the cowork repository), so the server gets the build's own.
+LAUNCH_ONLY_NAMES = (
+    # PDF export: the render service gets the artifact's content.
+    EXPORT_PDF_ENGINE_VAR,
+    EXPORT_RENDER_URL_VAR,
+    # The MindsHub auth base, where every MindsHub read made for a caller goes
+    # with the caller's credential (cowork.services.mindshub_client.mindshub_v1).
+    *AUTH_BASE_NAMES,
+    # The environment slug and the per-PR namespace, which pick every MindsHub
+    # host the server builds (cowork.common.settings.app_settings).
+    "ENV",
+    "POD_NAMESPACE",
+    "NAMESPACE",
+    # The publish host, which gets the saved MindsHub key, and the TLS check
+    # on the calls that carry it (cowork.services.publish).
+    "ANTON_PUBLISH_URL",
+    "ANTON_MINDS_SSL_VERIFY",
+    # httpx and requests read these from the environment for every client, so
+    # a proxy and a CA bundle of the agent's would see each credential.
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+)
+LAUNCH_ONLY_FOLDED_NAMES = frozenset(name.lower() for name in LAUNCH_ONLY_NAMES)
+_AUTH_BASE_FOLDED_NAMES = frozenset(name.lower() for name in AUTH_BASE_NAMES)
+# A URL can carry a password or a token, so a line for one of these names
+# shows the URL's origin alone.
+_URL_FOLDED_NAMES = frozenset(
+    name.lower()
+    for name in (EXPORT_RENDER_URL_VAR, *AUTH_BASE_NAMES, "ANTON_PUBLISH_URL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+)
 
 
 def switch_field(switch: str) -> FieldInfo:
@@ -69,17 +126,18 @@ def _same_setting(*, switch: str, launched: str, value: str) -> bool:
         return False
 
 
-def _launched_value(*, environ: Mapping[str, str], switch: str) -> str | None:
-    """The value ``environ`` gives ``switch``. Settings match names with
+def _launched_value(*, environ: Mapping[str, str], name: str) -> str | None:
+    """The value ``environ`` gives ``name``. Settings match names with
     ``str.lower()`` and keep the last spelling, so this does too."""
-    folded = switch.lower()
+    folded = name.lower()
     values = [value for name, value in environ.items() if name.lower() == folded]
     return values[-1] if values else None
 
 
 class EnvLineIgnored(BaseModel):
-    """A ``.env`` line that sets a security switch to another value than the
-    launch environment does, which the server therefore ignores."""
+    """A ``.env`` line the server ignores: one that sets a security switch to
+    another value than the launch environment does, or one for a launch-only
+    name (``LAUNCH_ONLY_NAMES``)."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -88,14 +146,22 @@ class EnvLineIgnored(BaseModel):
     file: str
     #: The name as the line spells it.
     name: str
-    #: The value the line sets.
+    #: The value the line sets. For a URL, its ``scheme://host[:port]`` alone,
+    #: or empty when it names no host.
     value: str
     #: When this start found the line, in UTC.
     at: datetime
 
 
 _ignored: tuple[EnvLineIgnored, ...] = ()
+_launch_only: tuple[EnvLineIgnored, ...] = ()
 _dropped: tuple[str, ...] = ()
+
+
+def _real_path(file: str | Path) -> Path:
+    # os.path.realpath, not Path.resolve: a link loop at a .env path is
+    # skipped, as settings skip it, rather than stopping the start.
+    return Path(os.path.realpath(Path(file).expanduser()))
 
 
 def find_ignored_lines(*, environ: Mapping[str, str], files: Sequence[str | Path]) -> list[EnvLineIgnored]:
@@ -116,9 +182,7 @@ def find_ignored_lines(*, environ: Mapping[str, str], files: Sequence[str | Path
     seen: set[Path] = set()
     lines: list[EnvLineIgnored] = []
     for file in files:
-        # os.path.realpath, not Path.resolve: a link loop at a .env path is
-        # skipped, as settings skip it, rather than stopping the start.
-        path = Path(os.path.realpath(Path(file).expanduser()))
+        path = _real_path(file)
         if path in seen or not path.is_file():
             continue
         seen.add(path)
@@ -126,10 +190,45 @@ def find_ignored_lines(*, environ: Mapping[str, str], files: Sequence[str | Path
             switch = _SWITCHES_BY_FOLDED_NAME.get(name.lower())
             if switch is None or value is None:
                 continue
-            launched = _launched_value(environ=environ, switch=switch)
+            launched = _launched_value(environ=environ, name=switch)
             if launched is None or _same_setting(switch=switch, launched=launched, value=value):
                 continue
             lines.append(EnvLineIgnored(file=str(path), name=name, value=value, at=at))
+    return lines
+
+
+def find_launch_only_lines(
+    *, environ: Mapping[str, str], chain: Sequence[str | Path], startup: str | Path | None
+) -> list[EnvLineIgnored]:
+    """The lines for a launch-only name the server ignores.
+
+    ``chain`` is the settings ``.env`` chain, from which settings would read
+    the auth base, and ``startup`` the file ``cowork.cli.main`` loads into
+    the environment, which could set any launch-only name. A line whose value
+    is the one ``environ`` gives the name changes nothing and is no line. A
+    line for a name ``environ`` leaves unset is one: the server reads that
+    name from no file. Names fold with ``str.lower()``, as settings fold them.
+    A file named twice counts once, and a missing file, or anything else that
+    is not a regular file, is skipped (``find_ignored_lines``).
+    """
+    at = datetime.now(UTC)
+    checked: dict[Path, frozenset[str]] = {}
+    for file in chain:
+        path = _real_path(file)
+        checked[path] = checked.get(path, frozenset()) | _AUTH_BASE_FOLDED_NAMES
+    if startup:
+        path = _real_path(startup)
+        checked[path] = checked.get(path, frozenset()) | LAUNCH_ONLY_FOLDED_NAMES
+    lines: list[EnvLineIgnored] = []
+    for path, names in checked.items():
+        if not path.is_file():
+            continue
+        for name, value in dotenv_values(path, encoding="utf-8").items():
+            folded = name.lower()
+            if folded not in names or value is None or value == _launched_value(environ=environ, name=name):
+                continue
+            shown = url_origin(value) if folded in _URL_FOLDED_NAMES else value
+            lines.append(EnvLineIgnored(file=str(path), name=name, value=shown, at=at))
     return lines
 
 
@@ -144,6 +243,19 @@ def ignored_env_lines() -> tuple[EnvLineIgnored, ...]:
     """The ignored ``.env`` lines this start found, or none outside a
     ``cowork-server`` launch."""
     return _ignored
+
+
+def record_launch_only_lines(*, lines: Sequence[EnvLineIgnored]) -> None:
+    """Hold ``lines`` as this process's ignored launch-only lines
+    (``cowork.cli.main``)."""
+    global _launch_only
+    _launch_only = tuple(lines)
+
+
+def launch_only_lines() -> tuple[EnvLineIgnored, ...]:
+    """The ignored launch-only lines this start found, or none outside a
+    ``cowork-server`` launch."""
+    return _launch_only
 
 
 def record_dropped_names(*, names: Sequence[str]) -> None:
