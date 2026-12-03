@@ -1040,9 +1040,9 @@ async def test_every_remote_unit_runs_in_the_turns_tenant_scope(monkeypatch, tmp
         model="anton", harness_id="anton", buffer=buffer,
     )
 
-    # Staging, the question, the seed read and the skills block open every
-    # turn, and the answer's save ends it.
-    expected = 8 if ending == "completed" else 6
+    # Staging, the question, the seed read, the skills block and the read of
+    # other members' artifacts open every turn, and the answer's save ends it.
+    expected = 9 if ending == "completed" else 7
     assert [scope for _, scope in units] == [org] * expected, units
     assert buffer.frames[-1] == ("CLOSE:completed" if ending == "completed" else "CLOSE:error")
 
@@ -4778,3 +4778,94 @@ async def test_produce_remote_asks_for_preview_checks_only_where_a_viewer_can_an
         model="anton", harness_id="anton", buffer=_RecBuffer(),
     )
     assert captured["preview_checks"] is expected
+
+
+async def _foreign_artifacts_sent(monkeypatch, tmp_path, *, org_mode=True, read=None):
+    """The `foreign_artifacts` a remote turn hands the producer."""
+    # This file imports these two inside each test, not at module level.
+    from cowork.db.scoped import TenantScope
+    from cowork.services import task_objects
+
+    saved = {}
+    handler = _remote_handler(monkeypatch, saved)
+    scope = TenantScope(org_mode=org_mode, org_id="org-123" if org_mode else None, user_id="user-456")
+    monkeypatch.setattr(responses_mod, "scope_from_principal", lambda p: scope)
+    artifacts_base = tmp_path / "proj" / ".anton" / "artifacts"
+    artifacts_base.mkdir(parents=True)
+    _no_workspace_or_memory_units(monkeypatch)
+    monkeypatch.setattr(
+        ResponsesHandler, "_remote_artifacts_context",
+        staticmethod(lambda session, conv_id: _RemoteArtifactsDir(
+            base=artifacts_base, project_id=str(uuid4()), project_name="proj", creator="user-456",
+        )),
+    )
+    monkeypatch.setattr(task_objects, "record_new_artifacts", lambda session, **kwargs: None)
+
+    async def no_publish(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(task_objects, "publish_and_card_turn_artifacts", no_publish)
+    asked = []
+
+    def fake_read(session, **kwargs):
+        asked.append(kwargs)
+        if read is None:
+            raise RuntimeError("database is down")
+        return read
+
+    monkeypatch.setattr(responses_mod, "read_foreign_artifacts", fake_read)
+    captured = {}
+
+    async def fake_replies(**kwargs):
+        captured.update(kwargs)
+        yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+        yield "turn_completed", {}
+
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
+    await handler._produce_remote(
+        conv_id=uuid4(), input_text="hi", original_content="hi",
+        model="anton", harness_id="anton", buffer=_FakeBuffer(),
+    )
+    return captured.get("foreign_artifacts", "absent"), asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_remote_turn_sends_the_other_members_artifacts(monkeypatch, tmp_path):
+    sent, asked = await _foreign_artifacts_sent(monkeypatch, tmp_path, read=["theirs-2"])
+
+    assert sent == ["theirs-2"]
+    assert asked[0]["user_id"] == "user-456"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_the_switch_turns_the_list_off(monkeypatch, tmp_path):
+    monkeypatch.setenv("COWORK_FOREIGN_ARTIFACTS", "false")
+    responses_mod.get_app_settings.cache_clear()
+    try:
+        sent, asked = await _foreign_artifacts_sent(monkeypatch, tmp_path, read=["theirs-2"])
+    finally:
+        monkeypatch.delenv("COWORK_FOREIGN_ARTIFACTS", raising=False)
+        responses_mod.get_app_settings.cache_clear()
+
+    assert sent is None
+    assert asked == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_outside_org_mode_no_list_is_read(monkeypatch, tmp_path):
+    sent, asked = await _foreign_artifacts_sent(monkeypatch, tmp_path, org_mode=False, read=["theirs-2"])
+
+    assert sent is None
+    assert asked == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_failed_owner_read_sends_no_list_and_the_turn_runs(monkeypatch, tmp_path):
+    sent, asked = await _foreign_artifacts_sent(monkeypatch, tmp_path, read=None)
+
+    assert sent is None
+    assert len(asked) == 1
