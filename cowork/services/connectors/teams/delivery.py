@@ -117,15 +117,17 @@ def _locked_contact(session, user_id: str):
 
 def save_contact(*, user_id: str, tenant_id: str, aad_object_id: str, service_url: str, paired_at: datetime) -> bool:
     """Keeps where to reach USER_ID in Teams, replacing what was kept; whether it did. A contact from
-    a pairing made before USER_ID's contact was last forgotten is ignored: the proxy sends one with
-    each message, and one still on its way when they disconnected would bring the contact back. The
-    proxy's ``paired_at`` and this server's clock are the same machine's."""
+    a pairing older than the one kept, or made before USER_ID's contact was last forgotten, is
+    ignored: the proxy sends one with each message, and one still on its way when they reconnected or
+    disconnected would bring the old chat back."""
     from cowork.models.teams_contact import TeamsContact
 
     session = _system_session()
     try:
         contact = _locked_contact(session, user_id)
         if contact.removed_at is not None and paired_at <= _aware(contact.removed_at):
+            return False
+        if contact.paired_at is not None and paired_at < _aware(contact.paired_at):
             return False
         # A Microsoft ID reaches one person: re-pairing it to someone else ends the earlier owner's
         # results there.
@@ -144,15 +146,21 @@ def save_contact(*, user_id: str, tenant_id: str, aad_object_id: str, service_ur
         session.close()
 
 
-def forget_contact(user_id: str) -> None:
-    """Forgets where to reach USER_ID in Teams, so no result goes there. The recording proxy calls it as
-    they disconnect, and its operator script as they're unpaired. The row stays, saying when, so a
-    contact from the pairing that ended can't come back (save_contact)."""
+def forget_contact(user_id: str, owed_since: datetime) -> None:
+    """Forgets where to reach USER_ID in Teams, so no result goes there: the contact of any pairing made
+    by OWED_SINCE, when the proxy recorded the removal. The recording proxy calls it as they disconnect,
+    and its operator script as they're unpaired; either may retry it late, after they paired again, and
+    the newer contact stays. The row stays, saying when, so a contact from the pairing that ended can't
+    come back (save_contact)."""
     session = _system_session()
     try:
         contact = _locked_contact(session, user_id)
+        if contact.paired_at is not None and _aware(contact.paired_at) > owed_since:
+            return
+        if contact.removed_at is not None and _aware(contact.removed_at) >= owed_since:
+            return
         contact.tenant_id = contact.aad_object_id = contact.service_url = None
-        contact.removed_at = contact.updated_at = now()
+        contact.removed_at, contact.updated_at = owed_since, now()
         session.add(contact)
         session.commit()
     finally:

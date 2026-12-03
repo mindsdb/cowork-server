@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
+import urllib.parse
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
@@ -93,6 +94,12 @@ def _put(client, body: bytes):
     return client.put(CONTACTS, content=body, headers=_signed("PUT", CONTACTS, body))
 
 
+def _forget(client, user: str, owed_since: datetime | None = None):
+    query = urllib.parse.urlencode({"user_id": user, "owed_since": (owed_since or datetime.now(timezone.utc)).isoformat()})
+    target = f"{CONTACTS}?{query}"
+    return client.delete(target, headers=_signed("DELETE", target))
+
+
 def _contact(user_id: str) -> TeamsContact | None:
     with Session(_engine()) as session:
         return session.get(TeamsContact, user_id)
@@ -107,8 +114,7 @@ def test_the_proxy_saves_and_forgets_a_persons_teams_contact(client):
 
     assert saved.status_code == 204
     assert _contact(user).aad_object_id == "aad-2"
-    target = f"{CONTACTS}?user_id={user}"
-    assert client.delete(target, headers=_signed("DELETE", target)).status_code == 204
+    assert _forget(client, user).status_code == 204
     assert (_contact(user).service_url, _contact(user).aad_object_id) == (None, None)
 
 
@@ -116,8 +122,7 @@ def test_a_contact_still_on_its_way_when_they_disconnected_doesnt_come_back(clie
     user = str(uuid4())
     paired_at = datetime.now(timezone.utc)
     _put(client, _contact_body(user, paired_at=paired_at))
-    target = f"{CONTACTS}?user_id={user}"
-    client.delete(target, headers=_signed("DELETE", target))
+    _forget(client, user)
 
     # Sent with a message before the Disconnect, arriving after it.
     assert _put(client, _contact_body(user, paired_at=paired_at)).status_code == 204
@@ -131,18 +136,55 @@ def test_a_contact_still_on_its_way_when_they_disconnected_doesnt_come_back(clie
 def test_a_contact_from_a_pairing_older_than_an_unpair_with_no_contact_is_ignored(client):
     user = str(uuid4())
     paired_at = datetime.now(timezone.utc)
-    target = f"{CONTACTS}?user_id={user}"
-    client.delete(target, headers=_signed("DELETE", target))
+    _forget(client, user)
 
     _put(client, _contact_body(user, paired_at=paired_at))
 
     assert _contact(user).service_url is None
 
 
+def test_an_update_from_an_earlier_pairing_doesnt_take_results_back_to_its_chat(client):
+    user = str(uuid4())
+    earlier = datetime.now(timezone.utc)
+    _put(client, _contact_body(user, aad="aad-old", paired_at=earlier))
+    _put(client, _contact_body(user, aad="aad-new", paired_at=earlier + timedelta(minutes=1)))
+
+    # Sent with a message from the earlier pairing, arriving after the new contact was saved.
+    _put(client, _contact_body(user, aad="aad-old", paired_at=earlier))
+
+    assert _contact(user).aad_object_id == "aad-new"
+
+
+def test_a_late_retry_of_a_removal_leaves_the_pairing_made_after_it(client):
+    user = str(uuid4())
+    paired_at = datetime.now(timezone.utc)
+    _put(client, _contact_body(user, paired_at=paired_at))
+    owed_since = paired_at + timedelta(minutes=1)
+    _forget(client, user, owed_since)
+    reconnected = owed_since + timedelta(minutes=1)
+    _put(client, _contact_body(user, aad="aad-new", paired_at=reconnected))
+
+    # A second try at the same removal, delayed past the reconnect.
+    assert _forget(client, user, owed_since).status_code == 204
+
+    assert _contact(user).aad_object_id == "aad-new"
+    _put(client, _contact_body(user, aad="aad-new", paired_at=reconnected, service_url=SERVICE_URL + "x/"))
+    assert _contact(user).service_url == SERVICE_URL + "x/"
+
+
+def test_a_removal_needs_when_it_was_owed(client):
+    user = str(uuid4())
+    _put(client, _contact_body(user))
+    target = f"{CONTACTS}?user_id={user}"
+
+    assert client.delete(target, headers=_signed("DELETE", target)).status_code == 422
+    assert _contact(user).service_url == SERVICE_URL
+
+
 async def test_a_forgotten_contact_gets_no_result(stand_in):
     user = str(uuid4())
     _contact_for(user)
-    delivery.forget_contact(user)
+    delivery.forget_contact(user, datetime.now(timezone.utc))
     run_id, conversation_id = _run_with_answer("Sales rose.")
 
     await delivery.deliver_run_result(run_id=run_id, user_id=user, conversation_id=conversation_id, title="Weekly sales")

@@ -235,8 +235,10 @@ async def put_contact(body: ContactRequest, bot: Annotated[TeamsBot, Depends(_bo
 
 
 @router.delete("/contacts", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(TeamsProxySignature))])
-async def delete_contact(user_id: Annotated[str, Query(min_length=1, max_length=36)]) -> None:
-    await asyncio.to_thread(forget_contact, user_id)
+async def delete_contact(
+    user_id: Annotated[str, Query(min_length=1, max_length=36)], owed_since: Annotated[AwareDatetime, Query()]
+) -> None:
+    await asyncio.to_thread(forget_contact, user_id, owed_since)
 
 
 def install_teams_routes(app: FastAPI, exempt_paths: set[str], settings: TeamsSettings | None = None) -> bool:
