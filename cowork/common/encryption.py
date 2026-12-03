@@ -161,7 +161,11 @@ def _load_or_create_master_key() -> bytes:
         try:
             fd = dir_open(folder, key_path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
         except FileExistsError:
-            # Another start made the key first: use that one.
+            # Another start made the key first: use that one, checked as a
+            # key already there is, since another account that can write the
+            # folder may have put its own key, or a link to one, there after
+            # the check above.
+            _refuse_a_key_that_isnt_the_users(key_path)
             return key_path.read_bytes().strip()
         with os.fdopen(fd, "wb") as stream:
             stream.write(key)

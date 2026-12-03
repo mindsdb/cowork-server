@@ -1629,21 +1629,63 @@ def _master_key_at(key_path: Path, monkeypatch) -> None:
 def test_a_new_desktop_master_key_goes_through_no_link_at_its_name(tmp_path, monkeypatch):
     from cowork.common import encryption
     from cowork.common.encryption import _load_or_create_master_key
+    from cowork.common.private_project import PrivateFolderRefused
 
     key_path = tmp_path / "home" / ".master_key"
     key_path.parent.mkdir(parents=True, exist_ok=True)
     _master_key_at(key_path, monkeypatch)
     planted: list[Path] = []
+    check = encryption._refuse_a_key_that_isnt_the_users
 
-    def a_link_planted_after_the_check(path: Path) -> None:
-        # The check found nothing at the name; a link lands there before the create.
-        planted.append(_plant_link(path, tmp_path))
+    def a_link_planted_after_the_first_check(path: Path) -> None:
+        check(path)
+        if not planted:
+            # The check found nothing at the name; a link lands there before the create.
+            planted.append(_plant_link(path, tmp_path))
 
-    monkeypatch.setattr(encryption, "_refuse_a_key_that_isnt_the_users", a_link_planted_after_the_check)
-    with pytest.raises(FileNotFoundError):
+    monkeypatch.setattr(encryption, "_refuse_a_key_that_isnt_the_users", a_link_planted_after_the_first_check)
+    # The create meets the link, and the key there is checked as a key
+    # already there is: a link to nothing.
+    with pytest.raises(PrivateFolderRefused) as refused:
         _load_or_create_master_key()
 
+    assert refused.value.reason == "link_to_nothing"
     assert planted and not planted[0].exists()
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_desktop_master_key_another_account_made_after_the_check_seals_nothing(tmp_path, monkeypatch):
+    # Another account that can write the master key's folder puts its own
+    # key there between the check and the server's exclusive create. The
+    # create fails, and the key there is checked as a key already there is,
+    # so the server never seals the user's settings with a key that account
+    # knows. Before, the server read that key by name and used it.
+    from cryptography.fernet import Fernet
+
+    from cowork.common import private_project
+    from cowork.common.encryption import _load_or_create_master_key
+    from cowork.common.private_project import PrivateFolderRefused
+
+    key_path = tmp_path / "home" / ".master_key"
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    _master_key_at(key_path, monkeypatch)
+    checked_the_folders_mount = private_project.refuse_writing_on_others_fuse
+    planted: list[bytes] = []
+
+    def a_key_made_just_before_the_create(folder, *, path: Path) -> None:
+        checked_the_folders_mount(folder, path=path)
+        planted.append(Fernet.generate_key())
+        path.write_bytes(planted[0])
+        report_entries_as_another_accounts(monkeypatch, path.name)
+
+    monkeypatch.setattr(private_project, "refuse_writing_on_others_fuse", a_key_made_just_before_the_create)
+
+    with pytest.raises(PrivateFolderRefused) as refused:
+        _load_or_create_master_key()
+
+    assert refused.value.reason == "another_account"
+    assert key_path.read_bytes() == planted[0]
 
 
 @posix_only
