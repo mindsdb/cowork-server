@@ -9786,19 +9786,32 @@ def _refused_by_the_listing(top: Path, folder: Path, *, missing: Path | None = N
     )
 
 
-#: Spellings some filesystems take as another name's entry, each as the name
-#: its folder lists and the other spelling: vfat, exFAT, a CIFS share and a
-#: casefolded ext4 folder ignore case, vfat and exFAT drop the dots at a
-#: name's end, a share a Windows server serves drops the spaces there too,
-#: vfat finds an entry by its 8.3 short name, and some filesystems take a
-#: name's composed and decomposed Unicode forms as one, such as café with
-#: its é as one code point (NFC) and as e and a combining acute accent (NFD).
+class _Spelling(NamedTuple):
+    """A name a folder lists and another spelling of it that some filesystem takes as that name's entry."""
+
+    #: The name the folder lists.
+    listed: str
+    #: The other spelling, which the folder doesn't list.
+    other: str
+    #: Whether the two are one name once NFC-normalized and case-folded, so
+    #: that the start gate takes ``other`` on the way for the listed
+    #: mount's own name, rather than for a name not made yet.
+    folds: bool
+
+
+#: Spellings some filesystems take as another name's entry: vfat, exFAT, a
+#: CIFS share and a casefolded ext4 folder ignore case, vfat and exFAT drop
+#: the dots at a name's end, a share a Windows server serves drops the
+#: spaces there too, vfat finds an entry by its 8.3 short name, and some
+#: filesystems take a name's composed and decomposed Unicode forms as one,
+#: such as café with its é as one code point (NFC) and as e and a combining
+#: acute accent (NFD).
 _SPELLINGS_OF_ONE_ENTRY = {
-    "case": (".anton", ".ANTON"),
-    "trailing-dot": (".anton", ".anton."),
-    "trailing-space": (".anton", ".anton "),
-    "short-name": (".anton", "ANTON~1"),
-    "unicode-form": ("caf\u00e9", "cafe\u0301"),
+    "case": _Spelling(".anton", ".ANTON", folds=True),
+    "trailing-dot": _Spelling(".anton", ".anton.", folds=False),
+    "trailing-space": _Spelling(".anton", ".anton ", folds=False),
+    "short-name": _Spelling(".anton", "ANTON~1", folds=False),
+    "unicode-form": _Spelling("caf\u00e9", "cafe\u0301", folds=True),
 }
 
 
@@ -9820,7 +9833,7 @@ def test_a_spelling_of_another_accounts_fuse_mount_its_folder_doesnt_list_byte_f
     # a data folder's name with a dot or a space at its end, or an 8.3 short
     # name, beside a mount on the entry the folder lists, passed it, and the
     # gate's own readlink of that name reached that account's program.
-    listed, other = spelling
+    listed, other = spelling.listed, spelling.other
     folder = Path(os.path.realpath(tmp_path)) / "shared"
     (folder / listed).mkdir(parents=True)
     top, on_the_way = (
@@ -9835,8 +9848,9 @@ def test_a_spelling_of_another_accounts_fuse_mount_its_folder_doesnt_list_byte_f
     assert refused.value.reason == "others_fuse"
     # A name on the way that the listing doesn't show, and that doesn't fold
     # to the mount's own name, may not be made yet, so the refusal says to
-    # make it.
-    unlisted = spelled_at == "the-name-on-the-way" and not private_project._fold_to_one_name(listed, other)
+    # make it. The table says which spellings fold, so a fold that stopped
+    # taking a case variant for the mount's own name fails here too.
+    unlisted = spelled_at == "the-name-on-the-way" and not spelling.folds
     assert refused.value.code == _refused_by_the_listing(top, data_folder, missing=on_the_way if unlisted else None)
 
 
@@ -10111,8 +10125,8 @@ def test_the_listing_refusal_says_to_make_the_scratch_links_target_a_reboot_remo
 @posix_only
 @pytest.mark.parametrize(
     ("name", "variant"),
-    [(".anton", ".anton."), (".anton", ".anton ")],
-    ids=["trailing-dot", "trailing-space"],
+    [(".anton", ".anton."), (".anton", ".anton "), ("mine", "m\u0131ne")],
+    ids=["trailing-dot", "trailing-space", "dotless-i"],
 )
 def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_from_another_accounts_mount(
     start_gate_desktop, monkeypatch, name, variant
@@ -10123,6 +10137,10 @@ def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_fro
     # or ".anton " lets the user's ~/.anton start. Two listed names that are
     # one name once NFC-normalized and case-folded refuse the start instead
     # (test_a_listed_name_that_folds_to_another_accounts_fuse_mounts_own_name_refuses_the_start).
+    # That fold is Python's str.casefold, which keeps a dotless i (U+0131)
+    # apart from i, as Linux's CIFS nocase table and the NTFS upcase table
+    # do, so another account's mount on mine spelled with a dotless i lets
+    # the user's mine start too, though both names are MINE in upper case.
     folder = start_gate_desktop.anton_home.parent / name
     folder.mkdir(exist_ok=True)
     _listing_of(monkeypatch, folder.parent, sorted({*os.listdir(folder.parent), variant}))
@@ -10137,7 +10155,7 @@ def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_fro
 _NAMES_THAT_FOLD_TO_ONE = {
     "case": ("THEIRMOUNT", "theirmount"),
     "case-of-anton": (".anton", ".Anton"),
-    "unicode-form": ("café", "café"),
+    "unicode-form": ("caf\u00e9", "cafe\u0301"),
 }
 
 
@@ -10449,7 +10467,10 @@ def test_an_early_ended_walk_whose_verdict_needs_a_failed_look_refuses_the_start
     # account's folder by another spelling decides the start, and the
     # listing of <base> can't tell. The gate looks at <base>/someone-else,
     # that look fails, and the start is refused with words that name that
-    # folder and the mount.
+    # folder and the mount. For the mount at .cowork, the look comes while
+    # the walk stands in <base>/user, before it looks .cowork up; for the
+    # one at .cowork/sub, it comes at the walk's early end, which a gate
+    # that passed over a failed look there would let go on.
     base = Path(os.path.realpath(tmp_path))
     monkeypatch.setenv("HOME", str(base / "elsewhere"))
     (base / "user").mkdir()
