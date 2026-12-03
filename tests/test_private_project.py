@@ -9023,6 +9023,79 @@ def test_the_start_gate_refuses_another_accounts_fuse_mount_on_a_file_the_server
     assert f" at {top} sits at, above or inside {private_project.shown_from_home(top.parent)}," in refused.value.code
 
 
+def _found_env_file(home: Path, line: str) -> Path:
+    """The user's own 0600 ``~/.env`` holding ``line``: the ``.env`` file python-dotenv finds above a desktop build installed in the user's home folder, which the start loads (load_env_file)."""
+    found = home / ".env"
+    found.write_text(f"{line}\n", encoding="utf-8")
+    found.chmod(0o600)
+    return found
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "moved", ["cowork-home", "the-moved-homes-scratch-folder", "vault", "oauth-state-folder"]
+)
+def test_the_start_gate_judges_again_each_data_folder_a_env_file_the_start_loads_moves(
+    start_gate_desktop, monkeypatch, moved
+):
+    # The start loads the .env file python-dotenv finds above the package,
+    # such as ~/.env above a desktop build in the user's home folder, after
+    # both gate points ran. A line there moves the Cowork home, the data
+    # vault or the OAuth state file's folder for the rest of the run, since
+    # the server finds the home from the environment and reads the vault
+    # and the OAuth state from a fresh settings object at each use. So the
+    # gate judges them again where they now are. Before, the start went on,
+    # and the next saved connection's credentials went to that account's
+    # program.
+    from unittest import mock
+
+    from cowork.common.settings import app_settings
+
+    elsewhere = start_gate_desktop.cowork_home.parent.parent / "elsewhere"
+    line, folder, top = {
+        "cowork-home": ("COWORK_HOME", elsewhere, elsewhere),
+        "the-moved-homes-scratch-folder": ("COWORK_HOME", elsewhere, elsewhere / "tmp"),
+        "vault": ("COWORK_VAULT_DIR", elsewhere, elsewhere),
+        "oauth-state-folder": ("STATE_PATH", elsewhere / "oauth_state.json", elsewhere),
+    }[moved]
+    monkeypatch.delenv(line, raising=False)
+    found = _found_env_file(start_gate_desktop.cowork_home.parent, f"{line}={folder}")
+    _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(top))
+
+    with mock.patch.dict(os.environ), pytest.raises(private_project.StartRefused) as refused:
+        app_settings.load_env_file(found)
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code.startswith(
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {top} sits at, above or inside "
+    )
+    assert not elsewhere.exists()
+
+
+@posix_only
+@pytest.mark.parametrize("maker", ["the-user", "root", "an-administrator"])
+def test_the_start_goes_on_when_a_env_file_it_loads_moves_the_vault_onto_a_fuse_mount_of_no_other_account(
+    start_gate_desktop, monkeypatch, maker
+):
+    from unittest import mock
+
+    from cowork.common.settings import app_settings
+    from cowork.services.connectors import persist
+
+    vault = start_gate_desktop.cowork_home.parent.parent / "vault-elsewhere"
+    uid = {"the-user": os.geteuid(), "root": 0, "an-administrator": ADMIN_UID}[maker]
+    monkeypatch.delenv("COWORK_VAULT_DIR")
+    found = _found_env_file(start_gate_desktop.cowork_home.parent, f"COWORK_VAULT_DIR={vault}")
+    _start_with_the_mount_table(
+        monkeypatch, _root_mount_line(), _fuse_mount_at(vault, maker=uid), _fuse_mount_at(vault.parent / "other")
+    )
+
+    with mock.patch.dict(os.environ):
+        app_settings.load_env_file(found)
+
+        assert persist.own_vault_root(None) == vault
+
+
 @posix_only
 def test_the_start_gate_refuses_with_the_desktop_apps_words():
     # The desktop app's own start gate refuses with the same words, so the

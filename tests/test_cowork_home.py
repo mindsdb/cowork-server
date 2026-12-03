@@ -442,10 +442,10 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
         # Cowork's data, whichever organization's stores sit under it.
         ("cowork/services/conversation_folders.py", "_store_roots.raw", "cowork_home()"),
         # Not stores either: the desktop's start gate judges the whole home,
-        # whichever organization's stores sit under it, and the connection
-        # test's credential folder in it, before anything reads them.
+        # whichever organization's stores sit under it, before anything reads
+        # it, and again where a .env file the start loads moved it.
         (_APP_SETTINGS_PATH, "_start_gate", "cowork_home()"),
-        (_APP_SETTINGS_PATH, "_settings_data_folders.folders", "cowork_home() / 'tmp'"),
+        (_APP_SETTINGS_PATH, "_data_folders_read_afresh", "cowork_home()"),
         # Also not a store: a project outside the whole home, whichever
         # organization's stores sit under it, gets its skills/ checked, since
         # the desktop's one-time pass covers only what is inside it.

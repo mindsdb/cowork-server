@@ -482,6 +482,16 @@ def load_env_file(path: Path) -> None:
     LAUNCH_GATE_VARIABLES, in any spelling the settings fold to one, since
     agent code can write that file: only the launch decides that the
     server keeps its folders private.
+
+    The file may be one outside the settings chain, such as ``~/.env``
+    above a desktop build installed in the user's home folder, and a line
+    there such as ``COWORK_HOME=`` or ``COWORK_VAULT_DIR=`` moves a data
+    folder for the rest of the run, after the start gate judged it. So on
+    the Linux desktop the gate then judges again, by the same reading of
+    the mount table, the data folders the environment and a fresh settings
+    object now name (_data_folders_read_afresh), and refuses the start
+    (StartRefused) when another account's FUSE mount sits at, above or
+    inside one of them.
     """
     if not _launcher_keeps_folders_private():
         load_dotenv(path, override=False)
@@ -498,6 +508,8 @@ def load_env_file(path: Path) -> None:
     load_dotenv(stream=io.StringIO(text), override=False)
     for name in left_out:
         os.environ.pop(name, None)
+    if _START_GATE is not None:
+        _START_GATE.refuse(_data_folders_read_afresh())
 
 
 def write_settings_file(path: Path, *, text: str) -> None:
@@ -704,7 +716,9 @@ def _start_gate() -> StartGate | None:
     object reads and anton reads in this process, or when the table can't
     be read. The data folders the settings name, which they may move out of
     the home, are judged by the same reading once the settings are built
-    and before they are returned (get_app_settings, _settings_data_folders).
+    and before they are returned (get_app_settings, _settings_data_folders),
+    and those a line of the ``.env`` file the start loads can move are
+    judged again after that load (load_env_file).
     Off Linux it is a no-op.
     """
     if not _launcher_keeps_folders_private():
@@ -2212,28 +2226,42 @@ def sqlite_database_file(*, db_uri: str) -> Path | None:
 
 
 def _settings_data_folders(settings: AppSettings) -> list[Path]:
-    """The data folders ``settings`` name, which the start gate judges (get_app_settings).
+    """The data folders the start gate judges once ``settings`` are built (get_app_settings).
 
-    They are the database's folder, for a SQLite file; the master key's
-    folder; the data vault, which holds saved connections' credentials; the
-    OAuth state file's folder, which holds connectors' client secrets; and
-    the connection test's credential folder, ``<COWORK_HOME>/tmp``. By
+    They are the database's folder, for a SQLite file, and the master key's
+    folder, which the server reads from these cached settings alone, and
+    the folders a read made now names (_data_folders_read_afresh). By
     default each is the Cowork home or a folder in it, which the gate judged
     before the settings read (_start_gate); a ``.env`` file or the launch
-    can move the first four elsewhere. A database URI that doesn't parse
+    can move every one of them elsewhere. A database URI that doesn't parse
     names no folder: creating the engine reports it, as it always has.
     """
-    folders = [
-        Path(settings.master_key_path).parent,
-        Path(settings.connector.vault_dir),
-        Path(OAuthSettings().state_path).parent,
-        cowork_home() / "tmp",
-    ]
+    folders = [Path(settings.master_key_path).parent, *_data_folders_read_afresh()]
     try:
         database = sqlite_database_file(db_uri=settings.database.uri)
     except ArgumentError:
         database = None
     return folders if database is None else [database.parent, *folders]
+
+
+def _data_folders_read_afresh() -> list[Path]:
+    """The data folders the environment and a settings object built now name, which the start gate judges (get_app_settings, load_env_file).
+
+    They are the Cowork home, with every folder in it, such as the scratch
+    folder ``<COWORK_HOME>/tmp``, and ``~/.anton``, which the server finds
+    from the environment at each use; the data vault, which holds saved
+    connections' credentials; and the OAuth state file's folder, which holds
+    connectors' client secrets. The server reads the last two from a fresh
+    settings object at each use (ConnectorSettings, OAuthSettings), so a
+    line the start's load of a ``.env`` file adds to the environment moves
+    them for the rest of the run, as it can move the Cowork home.
+    """
+    return [
+        cowork_home(),
+        Path.home() / ".anton",
+        Path(ConnectorSettings().vault_dir),
+        Path(OAuthSettings().state_path).parent,
+    ]
 
 
 EXPORT_PDF_ENGINE_VAR = "COWORK_EXPORT_PDF_ENGINE"
