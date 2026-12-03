@@ -454,6 +454,8 @@ class _GatedCards(NamedTuple):
     keys: dict[int, tuple[str, ...]]
     gated: bool
     settled: dict[int, bool] = {}
+    # Each card's stable ``artifact/<uuid>`` key: the only rule comments go by.
+    stable: dict[int, str] = {}
 
 
 def _gated_cards(session, *, sources, cards: list[_FoundCard]) -> _GatedCards:
@@ -471,9 +473,12 @@ def _gated_cards(session, *, sources, cards: list[_FoundCard]) -> _GatedCards:
     choices = owner_choices(session, [identity.key for identity in found.values()])
     keys: dict[int, tuple[str, ...]] = {}
     settled: dict[int, bool] = {}
+    stable: dict[int, str] = {}
     for index, card in others:
         owner = (card.capabilities or {}).get("ownerUserId")
         identity = found.get(card.id)
+        if identity is not None:
+            stable[index] = identity.key
         choice = choices.get(identity.key) if identity else None
         legacy = legacy_rule_key(card.report_id, owner) if choice is None else ""
         decision = decide(identity=identity, choice=choice, owner=owner, legacy_key=legacy)
@@ -481,7 +486,7 @@ def _gated_cards(session, *, sources, cards: list[_FoundCard]) -> _GatedCards:
             settled[index] = decision.settled
         else:
             keys[index] = decision.keys
-    return _GatedCards(plain, keys, True, settled)
+    return _GatedCards(plain, keys, True, settled, stable)
 
 
 def _owns_card(card: ArtifactCard) -> bool:
@@ -499,11 +504,14 @@ async def _visible_cards(scope: TenantScope, gated: _GatedCards) -> list[Artifac
 
     wanted = [key for keys in gated.keys.values() for key in keys]
     allowed = await sharing_allows_many(wanted, scope) if wanted else set()
-    shown = [
-        card for index, card in enumerate(gated.cards)
-        if _owns_card(card) or gated.settled.get(index)
-        or any(key in allowed for key in gated.keys.get(index, ()))
-    ]
+    shown = []
+    for index, card in enumerate(gated.cards):
+        if _owns_card(card):
+            shown.append(card)
+        elif gated.settled.get(index) or any(key in allowed for key in gated.keys.get(index, ())):
+            # As the review says: only the stable rule lets a non-owner comment.
+            card.capabilities = {**(card.capabilities or {}), "canComment": gated.stable.get(index) in allowed}
+            shown.append(card)
     # Nobody owns an unknown-owner card, so only a rule could show it; the
     # rest stay hidden (fail closed), counted once per list to size the gap.
     hidden = sum(1 for card in gated.cards if (card.capabilities or {}).get("ownerUnknown")) - sum(

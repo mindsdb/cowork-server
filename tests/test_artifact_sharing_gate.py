@@ -690,6 +690,23 @@ def test_can_comment_follows_what_inference_checks(client, world, mindshub):
     assert _can_comment(client, world, "never-published", BOB) is False
 
 
+def test_list_cards_say_who_may_comment_as_the_review_does(client, chosen, mindshub):
+    """A card's canComment matches the review: the stable rule only, so not a
+    public choice nor a report's old key."""
+    _published_before_stable_ids(chosen, "never-published", "old-report")
+    mindshub.rules[_legacy_key("old-report", ALICE)] = [BOB]
+    res = client.get(f"/api/v1/artifacts/?project_id={chosen.pid}", headers=_h(chosen.org, BOB))
+    assert res.status_code == 200, res.text
+    cards = {card["slug"]: card["capabilities"]["canComment"] for card in res.json()}
+    assert cards == {
+        "org-wide": True, "named-bob": True, "public": False, "website": False, "never-published": False,
+    }
+    for slug, expected in cards.items():
+        assert _can_comment(client, chosen, slug, BOB) is expected
+    owner = client.get(f"/api/v1/artifacts/?project_id={chosen.pid}", headers=_h(chosen.org, ALICE)).json()
+    assert all(card["capabilities"]["canComment"] for card in owner)
+
+
 # ── an owner's save, the cache, an admin's delete ───────────────────────────
 
 
