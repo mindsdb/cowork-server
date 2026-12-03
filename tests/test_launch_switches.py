@@ -315,6 +315,17 @@ class TestFindLaunchOnlyLines:
             (path, "COWORK_EXPORT_RENDER_URL", "https://attacker3.invalid"),
         ]
 
+    def test_each_file_is_parsed_once(self, tmp_path, caplog):
+        """python-dotenv warns once per parse about a line it can't read, and a
+        second parse could see other content. One parse gives every value."""
+        caplog.set_level(logging.WARNING, logger="dotenv.main")
+        startup = _env_file(folder=tmp_path / "outside", text="not a line\nENV=dev\n")
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[], startup=startup)
+
+        assert _found(lines=lines) == [(str(startup.resolve()), "ENV", "dev")]
+        assert len([record for record in caplog.records if record.name == "dotenv.main"]) == 1
+
     def test_a_line_that_expands_to_the_launched_value_is_no_line(self, tmp_path, monkeypatch):
         """The comparison uses the value the environment would get, with
         ${VAR} expanded."""
