@@ -9320,17 +9320,19 @@ def test_on_linux_the_start_gate_reads_the_real_mount_table():
 
 
 #: A start of the desktop server, run in a child process (test_a_desktop_start_reads_nothing_at_another_accounts_fuse_mount_before_the_gate_refuses_it):
-#: cowork.cli.main as the desktop runs it, with the .env file python-dotenv
-#: finds above the package at argv[3] (none for an empty argument) and
-#: uvicorn's run left out. The mount table is the one argv[2] holds, as on
-#: Linux, and every look at a path at or below argv[1], or inside a folder
-#: argv[4:] names, is recorded from before the first import of the server's
-#: code until the start ends: the table and the account directory are put in
-#: as their modules finish loading, so a look one of them, or a module they
-#: import, makes while it loads is recorded too.
+#: cowork.cli.main as the desktop runs it, with no arguments, the .env file
+#: python-dotenv finds above the package at argv[3] (none for an empty
+#: argument) and uvicorn's serving left out. The mount table is the one
+#: argv[2] holds, as on Linux, and every look at a path at or below argv[1],
+#: or inside a folder argv[4:] names, is recorded from before the first
+#: import of the server's code until the start ends: the table and the
+#: account directory are put in as their modules finish loading, so a look
+#: one of them, or a module they import, makes while it loads is recorded
+#: too.
 _GATE_START_CHILD = """
 import builtins, importlib.abc, importlib.util, json, os, sys
 top, table, found, folders = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+del sys.argv[1:]
 looked = []
 def watched(path):
     named = os.fsdecode(os.fspath(path)) + "/"
@@ -9379,6 +9381,7 @@ try:
     import cowork.cli
     cowork.cli.find_dotenv = lambda: found
     cowork.cli.uvicorn.run = lambda *args, **kwargs: None
+    cowork.cli.uvicorn.Server.run = lambda *args, **kwargs: None
     cowork.cli.main()
     outcome["started"] = True
 except SystemExit as refusal:
@@ -9458,6 +9461,7 @@ def test_a_desktop_start_reads_nothing_at_another_accounts_fuse_mount_before_the
         ],
         cwd=Path(__file__).resolve().parents[1],
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=120,
