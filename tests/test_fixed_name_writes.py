@@ -1774,7 +1774,10 @@ def test_a_desktop_master_key_another_start_made_and_removed_before_the_read_mak
     # exclusive create, so the create fails, and the key is gone again by
     # the time the server reads the one that start made. The server then
     # stops with nothing at the name, rather than use no key or make a
-    # second one beside the start that made the first.
+    # second one beside the start that made the first. The other start
+    # makes its key once and it is removed once, so a retry of the whole
+    # load would find nothing at the name and make a key of its own, which
+    # this test then catches.
     from cryptography.fernet import Fernet
 
     from cowork.common import encryption, private_project
@@ -1786,15 +1789,18 @@ def test_a_desktop_master_key_another_start_made_and_removed_before_the_read_mak
     checked_the_folders_mount = private_project.refuse_writing_on_others_fuse
     check = encryption._refuse_a_key_that_isnt_the_users
     made: list[bytes] = []
+    removed: list[Path] = []
 
     def another_start_makes_the_key(folder, *, path: Path) -> None:
         checked_the_folders_mount(folder, path=path)
-        made.append(Fernet.generate_key())
-        path.write_bytes(made[0])
+        if not made:
+            made.append(Fernet.generate_key())
+            path.write_bytes(made[0])
 
     def the_key_is_gone_again_when_it_is_read(path: Path):
-        if made:
+        if made and not removed:
             path.unlink()
+            removed.append(path)
         return check(path)
 
     monkeypatch.setattr(private_project, "refuse_writing_on_others_fuse", another_start_makes_the_key)
