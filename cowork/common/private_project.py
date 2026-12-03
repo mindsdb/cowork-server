@@ -1903,11 +1903,11 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
     short name, counts as at the name (_top_another_spelling_may_reach).
     Every lookup it makes is in a folder whose whole path it has followed
     and found no top at or above, so it goes to a filesystem no other
-    account's program serves. An end
-    every lookup of the user's meets there too (_GATE_WALK_ENDS), such as a
-    name with nothing at it or a folder the user may not search, ends the
-    walk there, with the rest of the path joined on by name, unless a
-    ``..`` is among the rest: then the error that ended the walk is raised.
+    account's program serves. An end every lookup of the user's meets there
+    too (_GATE_WALK_ENDS), such as a name with nothing at it or a folder the
+    user may not search, ends the walk there, with the rest of the path
+    joined on by name, unless a ``..`` is among the rest: then the error
+    that ended the walk is raised.
     ``os.path.realpath``, which the server runs on the Cowork home
     (cowork.services.skill_links.checks_project_skills), takes a name it
     can't look up for no link and walks on, so past that ``..`` it looks
