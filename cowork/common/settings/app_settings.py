@@ -447,6 +447,7 @@ AUTH_BASE_NAMES = ("AUTH_SERVICE_BASE_URL", "COWORK_TURN_AUTH_INTERNAL_BASE_URL"
 _AUTH_BASE_BY_FOLDED_NAME = {name.lower(): name for name in AUTH_BASE_NAMES}
 # The (name, origin) pairs _without_auth_base_lines has logged. Settings read
 # the files on every construction, so each line is logged once per process.
+# The pairs stay in memory: the log names the line's name alone.
 _logged_auth_base_lines: set[tuple[str, str]] = set()
 
 
@@ -475,8 +476,11 @@ def _without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSet
 
     Org tenancy keeps the file when the environment names it
     (``dotenv_sets_auth_base``): the hosted image ships none, and the pod
-    environment outranks it. Each dropped line is logged with its origin
-    alone, since a URL can carry a credential.
+    environment outranks it. Each dropped line is logged once per process
+    with its name alone. Settings expand ``${VAR}`` from the environment, so
+    the value can hold a credential the server was started with.
+    ``GET /api/v1/security/events`` lists the line with its file and a value
+    that leaves the environment out (``cowork.launch_switches``).
     """
     if dotenv_sets_auth_base():
         return dotenv_settings
@@ -491,7 +495,7 @@ def _without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSet
             _logged_auth_base_lines.add(line)
             _log.warning(
                 "A .env line for the MindsHub auth base has no effect on local tenancy",
-                extra={"event": "env_line_ignored", "env_name": name, "env_value": line[1]},
+                extra={"event": "env_line_ignored", "env_name": name},
             )
     dotenv_settings.env_vars = kept
     return dotenv_settings

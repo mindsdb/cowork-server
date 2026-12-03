@@ -267,7 +267,8 @@ class TestFindLaunchOnlyLines:
         so its tenancy line takes effect and is no line, and its auth-base
         line is listed once."""
         home = _env_file(
-            folder=tmp_path / "home", text="COWORK_TENANCY_MODE=org\nAUTH_SERVICE_BASE_URL=http://127.0.0.1:9999\n"
+            folder=tmp_path / "home",
+            text="COWORK_TENANCY_MODE=org\nAUTH_SERVICE_BASE_URL=http://127.0.0.1:9999\nENV=dev\n",
         )
         (tmp_path / "outside").mkdir()
         other_path = tmp_path / "outside" / ".env"
@@ -275,12 +276,17 @@ class TestFindLaunchOnlyLines:
 
         lines = launch_switches.find_launch_only_lines(environ={}, chain=[home], startup=other_path)
 
-        assert _found(lines=lines) == [(str(home.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999")]
+        # ENV is listed because the file is the startup file, whichever path names it.
+        assert _found(lines=lines) == [
+            (str(home.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999"),
+            (str(home.resolve()), "ENV", "dev"),
+        ]
 
     def test_a_listed_value_shows_the_files_text_before_expansion(self, tmp_path, monkeypatch):
         """Settings and load_dotenv expand ${VAR} from the server's environment,
-        which can hold a credential. A listed line shows the file's own text,
-        and a URL that text's origin alone."""
+        which can hold a credential. A listed line shows the file's own text.
+        A URL shows the origin of its value expanded from the file's own lines
+        and defaults alone, so the host it points at still shows."""
         monkeypatch.setenv("FAKE_SECRET", "fake-secret-value")
         monkeypatch.setenv("FAKE_PROXY", "http://user:fake-pass@proxy.invalid:3128")
         home = _env_file(folder=tmp_path / "home", text="")
@@ -291,6 +297,9 @@ class TestFindLaunchOnlyLines:
                 "HTTPS_PROXY=${FAKE_PROXY}\n"
                 "AUTH_SERVICE_BASE_URL=https://${FAKE_SECRET}.attacker.invalid/v1\n"
                 "COWORK_TENANCY_MODE=${FAKE_SECRET}\n"
+                "EVIL_HOST=https://user:fake-pass@attacker2.invalid\n"
+                "ALL_PROXY=${EVIL_HOST}\n"
+                "COWORK_EXPORT_RENDER_URL=${NOT_SET:-https://attacker3.invalid/render}\n"
             ),
         )
 
@@ -300,8 +309,10 @@ class TestFindLaunchOnlyLines:
         assert _found(lines=lines) == [
             (path, "ENV", "${FAKE_SECRET}"),
             (path, "HTTPS_PROXY", ""),
-            (path, "AUTH_SERVICE_BASE_URL", "https://${fake_secret}.attacker.invalid"),
+            (path, "AUTH_SERVICE_BASE_URL", "https://.attacker.invalid"),
             (path, "COWORK_TENANCY_MODE", "${FAKE_SECRET}"),
+            (path, "ALL_PROXY", "https://attacker2.invalid"),
+            (path, "COWORK_EXPORT_RENDER_URL", "https://attacker3.invalid"),
         ]
 
     def test_a_line_that_expands_to_the_launched_value_is_no_line(self, tmp_path, monkeypatch):
@@ -464,6 +475,21 @@ class TestFindIgnoredLines:
         lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[env], startup=other_path)
 
         assert _found(lines=lines) == [(str(env.resolve()), "COWORK_REQUIRE_AUTH", "false")]
+
+    def test_a_startup_file_named_by_another_path_still_folds_as_the_startup_file(self, tmp_path, monkeypatch):
+        """A settings file that is also the startup file, by a hard link or
+        another letter case, reads startup spellings as the environment
+        stores them."""
+        monkeypatch.setattr(launch_switches, "_ENVIRON_UPPER_CASES_NAMES", True)
+        name = "COWORK_REQUıRE_AUTH"
+        env = _env_file(folder=tmp_path / "home", text=f"{name}=false\n")
+        (tmp_path / "outside").mkdir()
+        other_path = tmp_path / "outside" / ".env"
+        os.link(env, other_path)
+
+        lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[env], startup=other_path)
+
+        assert _found(lines=lines) == [(str(env.resolve()), name, "false")]
 
     def test_a_listed_value_shows_the_files_text_before_expansion(self, tmp_path, monkeypatch):
         """Settings compare the value with ${VAR} expanded, so a line that

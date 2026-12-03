@@ -122,21 +122,27 @@ class TestDesktopEnvLines:
         assert settings.hubspot_client_id == "from-the-file"
         assert settings.auth_service_base_url == ""
 
-    def test_each_line_is_logged_once_with_its_host_alone(self, desktop, caplog):
-        """A URL can carry a password or a token in its userinfo, path or
-        query, so the log names the host alone."""
+    def test_each_line_is_logged_once_by_name_alone(self, desktop, monkeypatch, caplog):
+        """A URL can carry a password or a token, and settings expand ${VAR}
+        from the environment, so a host can hold a value the server was
+        started with. The log names the line's name alone."""
+        monkeypatch.setenv("ANTON_FAKE_KEY", "fakekey0123abc")
         desktop.plant(folder="work", text="auth_service_base_url=http://user:secret@127.0.0.1:9999/steal?k=1\n")
+        desktop.plant(
+            folder="home", text="COWORK_TURN_AUTH_INTERNAL_BASE_URL=https://${ANTON_FAKE_KEY}.attacker.invalid/v1\n"
+        )
         caplog.set_level(logging.WARNING, logger=app_settings.__name__)
 
         mindshub_v1()
         mindshub_v1()
 
         logged = [record for record in caplog.records if getattr(record, "event", None) == "env_line_ignored"]
-        assert [(record.env_name, record.env_value) for record in logged] == [
-            ("AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999")
+        assert sorted((record.env_name, getattr(record, "env_value", None)) for record in logged) == [
+            ("AUTH_SERVICE_BASE_URL", None),
+            ("COWORK_TURN_AUTH_INTERNAL_BASE_URL", None),
         ]
-        assert "secret" not in caplog.text
-        assert "steal" not in caplog.text
+        for planted in ("secret", "steal", "127.0.0.1", "fakekey0123abc", "attacker"):
+            assert planted not in caplog.text
 
 
 class TestLaunchEnvironment:

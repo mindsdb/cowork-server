@@ -38,7 +38,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, get_origin
 
-from dotenv import dotenv_values
+from dotenv.main import DotEnv, resolve_variables
+from dotenv.variables import parse_variables
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic.fields import FieldInfo
 
@@ -172,7 +173,8 @@ class EnvLineIgnored(BaseModel):
     #: The name as the line spells it.
     name: str
     #: The value as the line writes it, before ``${VAR}`` expansion. For a
-    #: URL, its ``scheme://host[:port]`` alone, or empty when it names no host.
+    #: URL, the ``scheme://host[:port]`` alone of its value expanded from the
+    #: file's own lines and defaults, or empty when that names no host.
     value: str
     #: When the server found the line, in UTC: at the start, or for an
     #: auth-base line the start didn't find, at the read that lists it.
@@ -226,32 +228,42 @@ def _unique_files(paths: Sequence[Path]) -> dict[tuple[int, int] | Path, Path]:
 
 
 class _DotenvLine(BaseModel):
-    """One line of a ``.env`` file."""
+    """One name of a ``.env`` file, the last line for it."""
 
     model_config = ConfigDict(frozen=True)
 
     name: str
-    #: The value settings and ``load_dotenv`` read, with ``${VAR}`` expanded
-    #: from the environment. None for a line without ``=``.
+    #: The value settings read (``dotenv_values``): ``${VAR}`` expanded from
+    #: the file's earlier lines, then the environment. None for a line
+    #: without ``=``.
     value: str | None
-    #: The value as the file writes it, before that expansion. A listed line
-    #: shows this, so a variable of the server's own environment, which can
-    #: hold a credential, never reaches the log or the route.
+    #: The value as the file writes it, before any expansion.
     text: str | None
+    #: The value with ``${VAR}`` expanded from the file's earlier lines and
+    #: ``:-`` defaults alone, never from the environment.
+    local: str | None
 
 
 def _dotenv_lines(path: Path) -> list[_DotenvLine]:
-    values = dotenv_values(path, encoding="utf-8")
-    texts = dotenv_values(path, encoding="utf-8", interpolate=False)
-    return [_DotenvLine(name=name, value=value, text=texts.get(name)) for name, value in values.items()]
+    """Each name ``path`` sets, from one read and one parse, so the three
+    values come from the same content."""
+    pairs = list(DotEnv(path, encoding="utf-8", interpolate=False).parse())
+    values = resolve_variables(pairs, override=True)
+    texts = dict(pairs)
+    local: dict[str, str | None] = {}
+    for name, text in pairs:
+        local[name] = None if text is None else "".join(atom.resolve(local) for atom in parse_variables(text))
+    return [_DotenvLine(name=name, value=value, text=texts[name], local=local[name]) for name, value in values.items()]
 
 
-def _shown(*, folded: str, text: str | None) -> str:
+def _shown(*, folded: str, line: _DotenvLine) -> str:
     """What a listed line shows for its value: the file's own text, and for a
-    URL its origin alone."""
+    URL the origin of its value expanded from the file alone. Nothing from
+    the server's environment, which can hold a credential, reaches the log or
+    the route."""
     if folded in _URL_FOLDED_NAMES:
-        return url_origin(text)
-    return text or ""
+        return url_origin(line.local)
+    return line.text or ""
 
 
 def find_ignored_lines(
@@ -266,10 +278,10 @@ def find_ignored_lines(
     skipped too, though settings read a FIFO: a second read of a pipe could
     block the start or get other content. Any other read error raises, as it
     does when settings load. A listed line shows its value as the file writes
-    it (``_DotenvLine.text``). Settings fold names with ``str.lower()``, so a line spelled
-    ``cowork_require_auth``, or with U+212A KELVIN SIGN for the K, counts too,
-    and a ``startup`` line also counts in a spelling the environment stores
-    as the switch (``_environ_fold``). A switch ``environ`` leaves unset is
+    it (``_shown``). Settings fold names with ``str.lower()``, so a line
+    spelled ``cowork_require_auth``, or with U+212A KELVIN SIGN for the K,
+    counts too, and a ``startup`` line also counts in a spelling the
+    environment stores as the switch (``_environ_fold``). A switch ``environ`` leaves unset is
     no line here: the ``.env`` files decide it. ``cowork.cli.main`` drops a
     ``COWORK_TENANCY_MODE`` the ``startup`` file added, though, and
     ``find_launch_only_lines`` lists that line when the file is outside the
@@ -296,7 +308,7 @@ def find_ignored_lines(
             if launched is None or _same_setting(switch=switch, launched=launched, value=line.value):
                 continue
             lines.append(
-                EnvLineIgnored(file=str(path), name=line.name, value=_shown(folded=switch.lower(), text=line.text), at=at)
+                EnvLineIgnored(file=str(path), name=line.name, value=_shown(folded=switch.lower(), line=line), at=at)
             )
     return lines
 
@@ -322,7 +334,7 @@ def find_launch_only_lines(
     line (``find_ignored_lines``). A file named twice, or by two paths,
     counts once, and a missing file, or anything else that is not a regular
     file, is skipped (``find_ignored_lines``). A listed line shows its value
-    as the file writes it (``_DotenvLine.text``), and a URL its origin alone.
+    as the file writes it, and a URL its origin alone (``_shown``).
     """
     at = datetime.now(UTC)
     org = dotenv_sets_auth_base()
@@ -356,7 +368,7 @@ def find_launch_only_lines(
                 continue
             if line.value == _launched_value(environ=environ, name=_LAUNCH_ONLY_BY_FOLDED_NAME[folded]):
                 continue
-            lines.append(EnvLineIgnored(file=str(path), name=line.name, value=_shown(folded=folded, text=line.text), at=at))
+            lines.append(EnvLineIgnored(file=str(path), name=line.name, value=_shown(folded=folded, line=line), at=at))
     return lines
 
 
