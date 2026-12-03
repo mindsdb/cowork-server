@@ -9,9 +9,11 @@ from typing import Any
 
 from cowork.coding.contracts import PermissionMode, TerminalShellPreference
 from cowork.coding.engines.base import EngineInputReference, EngineSessionConfig
-from cowork.coding.private_state import denied_paths, private_roots
+from cowork.coding.private_state import deny_other_children, private_filesystem, private_roots
 from cowork.coding.shells import resolve_shell, shell_environment
 from cowork.common.launch_environment import launch_value
+from cowork.common.private_stores import private_stores
+from cowork.common.settings.app_settings import get_app_settings
 
 #: The variable the Codex app-server reads its inference credential from
 #: (``model_providers.mindshub.env_key``). On the desktop it holds the
@@ -179,9 +181,10 @@ def permissions_profile(
     permission_mode: PermissionMode,
     additional_dirs: tuple[str, ...] = (),
     network_access: bool = False,
-    denied: tuple[Path, ...] = (),
+    private_rules: dict[str, str] | None = None,
+    managed_writes: tuple[str, ...] = (),
 ) -> list[str]:
-    """Config overrides for a profile with the built-in policy's reach, less ``denied``.
+    """Config overrides for the effective workspace and private-storage permissions.
 
     A more specific path wins, so a denied entry holds inside a writable
     folder and a writable folder holds inside a denied one.
@@ -190,7 +193,9 @@ def permissions_profile(
     if permission_mode != PermissionMode.read_only:
         filesystem.update({":workspace_roots": "write", ":slash_tmp": "write", ":tmpdir": "write"})
         filesystem.update({path: "write" for path in additional_dirs})
-    filesystem.update({str(path): "none" for path in denied})
+    filesystem.update(private_rules or {})
+    if permission_mode != PermissionMode.read_only:
+        filesystem.update({path: "write" for path in managed_writes})
     table = ",".join(f"{toml_string(path)}={toml_string(access)}" for path, access in filesystem.items())
     return [
         f"default_permissions={toml_string(PERMISSIONS_PROFILE)}",
@@ -199,23 +204,58 @@ def permissions_profile(
     ]
 
 
-def readable_private_folders(config: EngineSessionConfig, workspace: Path) -> list[Path]:
-    """What a task reads inside Cowork's own folders.
-
-    Its workspaces and the checkouts they share Git objects with, its skills,
-    and Codex's shell snapshot, which every command sources. The snapshots
-    folder still holds other tasks' snapshots; narrowing it needs Codex to
-    say which file is this thread's.
-    """
-    folders = [workspace, *(Path(item) for item in config.additional_dirs)]
-    folders += [Path(item) for item in config.skill_roots or ()]
+def task_private_rules(config: EngineSessionConfig, workspace: Path) -> tuple[dict[str, str], tuple[str, ...]]:
+    roots = {*private_roots(), Path(get_app_settings().coding.root_dir).expanduser().resolve()}
+    protected = {path.expanduser().resolve() for path in private_stores()}
+    if config.worker_storage_root:
+        roots.add(Path(config.worker_storage_root).resolve())
+    granted: set[Path] = set()
+    managed: set[Path] = set()
+    cache_rules: dict[str, str] = {}
     if config.cowork_root:
-        root = Path(config.cowork_root)
+        root = Path(config.cowork_root).resolve()
+        roots.add(root)
+        # Current and legacy layouts put the task ID directly under the store.
+        task_id = config.session_id
+        if task_id and (task_id in {".", ".."} or Path(task_id).name != task_id):
+            raise ValueError("Invalid task storage ID")
+        task_dirs = {root / store / task_id for store in ("workspaces", "worktrees", "copies")} if task_id else set()
+        for path in config.managed_workspaces:
+            checkout = Path(path).resolve()
+            if checkout in task_dirs:
+                granted.add(checkout)
+            elif checkout.parent in task_dirs:
+                # Project preparation owns the per-task parent. Only recorded
+                # resource directories get write access under that parent.
+                granted.add(checkout.parent)
+            else:
+                continue
+            managed.add(checkout)
+        repositories = root / "repositories"
+        for path in config.backing_repositories:
+            repo = Path(path).resolve()
+            if repo.parent == repositories and repo.name == Path(path).name:
+                granted.add(repo)
+        # The same rule works for all cache checkouts. Git only needs their
+        # metadata, and the private-tree rules deny unrelated caches entirely.
+        cache_rules = deny_other_children(repositories / "*", {".git"})
         home = persistent_home(root)
-        folders += [root / "workspaces", root / "worktrees", root / "repositories", home / "shell_snapshots", home / "skills"]
-        # Sessions made before task-scoped skills read Code's shared skills.
-        folders.append(root.parent / "code-skills")
-    return folders
+        granted.update((home / "shell_snapshots", home / "skills"))
+        snapshot = root / "skill-library" / "snapshots" / config.session_id
+        if task_id and any(Path(path).resolve() == snapshot for path in config.skill_roots or ()):
+            granted.add(snapshot)
+        if config.skill_roots is None:
+            granted.add(Path(get_app_settings().skill.root_dir).expanduser().resolve().parent / "code-skills")
+
+    for path in (workspace, *map(Path, config.additional_dirs)):
+        selected = path.resolve()
+        if any(selected.is_relative_to(store) for store in protected) or (
+            selected not in managed and any(selected.is_relative_to(root) for root in roots)
+        ):
+            raise ValueError("Choose a workspace outside Cowork's private storage")
+    rules = private_filesystem(roots, granted, protected)
+    rules.update(cache_rules)
+    return rules, tuple(map(str, sorted(managed)))
 
 
 def interactive_shell(
@@ -336,8 +376,8 @@ def prepare_launch(
     )
     profile: list[str] = []
     if uses_permissions_profile(permission, platform):
-        denied = denied_paths(private_roots(), readable_private_folders(config, workspace))
-        profile = permissions_profile(permission, config.additional_dirs, config.network_access, tuple(denied))
+        private_rules, managed_writes = task_private_rules(config, workspace)
+        profile = permissions_profile(permission, config.additional_dirs, config.network_access, private_rules, managed_writes)
         resolved_policy = None
     overrides = [
         'model_provider="mindshub"',

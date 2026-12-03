@@ -458,6 +458,7 @@ def test_code_only_runtime_prepares_a_portable_repo_and_runs_the_agent(tmp_path:
     assert runtime.run_once()
 
     assert engine.prompts == ["Implement the change"]
+    assert engine.configs[0].worker_storage_root == str(runtime.root)
     assert client.workspace_readmes == ["base\n"]
     assert client.acknowledged == [command.id, "command-release"]
     assert client.calls.index("ack:command-release") < client.calls.index("event:status:completed")

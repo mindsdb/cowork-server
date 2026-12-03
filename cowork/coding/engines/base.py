@@ -47,6 +47,9 @@ class EngineSessionConfig:
     network_access: bool = False
     web_search: bool = False
     additional_dirs: tuple[str, ...] = ()
+    # Server-owned paths recorded when the task workspaces were prepared.
+    managed_workspaces: tuple[str, ...] = ()
+    backing_repositories: tuple[str, ...] = ()
     # False holds a sandboxed task to read-only while it has no starting commit.
     writes_allowed: bool = True
     developer_instructions: str = ""
@@ -61,6 +64,8 @@ class EngineSessionConfig:
     inference_base_url: str = ""
     inference_api_key: str = ""
     mcp_servers: tuple[EngineMcpServer, ...] = ()
+    # The connected worker keeps its identity and run credentials beside its coding tree.
+    worker_storage_root: str | None = None
 
 
 @dataclass(frozen=True)

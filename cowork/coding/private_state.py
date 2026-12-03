@@ -4,8 +4,7 @@ A task's sandbox reads the whole disk, like Codex's own. Cowork's data homes
 and Electron profiles hold the master key, the database, refresh tokens and
 OAuth client secrets, so they are taken out of that read access. A task's
 workspace often sits inside a data home, and so do its skills and Codex's
-shell snapshots, so a home that holds a granted folder is denied entry by
-entry around it.
+shell snapshots. Only those task paths are excepted inside a private home.
 """
 
 from __future__ import annotations
@@ -26,12 +25,6 @@ _ELECTRON_PROFILES = (
 )
 # Where a pkg installed with nobody signed in stages server credentials for every account.
 _SYSTEM_PROVISION = Path("/Library/Application Support/MindsHub Cowork/.provision")
-# Files a home gains while a task runs. Entries are listed when the task's
-# runtime starts, so a file created later is denied only if it is named here.
-_LATE_FILES = (
-    ".env", ".master_key", "refresh-token.dat", "active-account.json",
-    "cowork.db", "cowork.db-wal", "cowork.db-shm", "cowork.db-journal",
-)
 
 
 def private_roots() -> list[Path]:
@@ -52,47 +45,92 @@ def private_roots() -> list[Path]:
     return list(dict.fromkeys(_real(root) for root in roots))
 
 
-def denied_paths(roots: Iterable[Path], granted: Iterable[Path]) -> list[Path]:
-    """The paths to deny so that nothing under ``roots`` is read except ``granted``.
+def private_filesystem(roots: Iterable[Path], granted: Iterable[Path], protected: Iterable[Path]) -> dict[str, str]:
+    """Keep private trees read-only at traversal points and deny every ungranted child.
 
-    A root that holds no granted folder is denied whole. Denying a folder
-    also hides the metadata of everything below it, and tools fail to resolve
-    a path under a hidden parent, so a root that holds a granted folder stays
-    listable and each entry beside the way to the grant is denied instead.
+    Codex 0.147 denies metadata as well as contents. Tools need metadata for
+    ancestors of their workspace, so denying an ancestor itself breaks Git and uv.
+    Compile exceptions from trusted task paths, independently of what exists on disk.
     """
-    grants = [_real(path) for path in granted]
-    denied: list[Path] = []
-    for root in dict.fromkeys(_real(root) for root in roots):
-        # A granted folder that holds the root, such as a task in the user's home
-        # folder, does not open it: the more specific denial still holds inside.
-        if any(_within(grant, root) for grant in grants):
-            _deny_around(root, grants, denied, late=_LATE_FILES)
+    grants = set(granted)
+    if any(path != _real(path) for path in grants):
+        raise ValueError("A private task directory no longer points to its recorded location")
+    private = {_real(path) for path in protected}
+    roots = sorted({_real(path) for path in roots})
+    for path in (*roots, *private, *grants):
+        # Codex parses these characters as patterns even in absolute path keys.
+        if any(char in str(path) for char in '*?[]"\\'):
+            raise ValueError("Codex cannot safely represent this private storage path")
+    rules = {}
+    for root in roots:
+        if any(root.is_relative_to(store) for store in private):
+            continue
+        children: dict[Path, set[str]] = {}
+        for grant in grants:
+            if root not in grant.parents:
+                continue
+            for child in (grant, *grant.parents):
+                if child == root:
+                    break
+                children.setdefault(child.parent, set()).add(child.name)
+        if not children:
+            rules[str(root)] = "none"
+            continue
+        rules[str(root)] = "read"
+        for folder, names in children.items():
+            rules.update(deny_other_children(folder, names))
+    rules.update({str(path): "none" for path in private})
+    return rules
+
+
+def deny_other_children(folder: Path, names: set[str]) -> dict[str, str]:
+    return {str(folder / pattern): "none" for pattern in _other_child_patterns(names)}
+
+
+def _class_chars(chars: set[str]) -> str:
+    # A leading hyphen is literal in the Seatbelt regex character class.
+    return ("-" if "-" in chars else "") + "".join(sorted(chars - {"-"}))
+
+
+def _other_child_patterns(names: set[str]) -> Iterable[str]:
+    """Compile 'all children except these names' to Codex's macOS deny globs.
+
+    A sibling name is either a proper prefix of an allowed name or differs
+    at some character. The trailing double star also covers its descendants.
+    At a complete allowed name the separator must remain traversable.
+    """
+    if any(not all(char.isprintable() and char not in '*?[]!"^\\' for char in name) for name in names):
+        raise ValueError("Codex cannot safely represent this private workspace path")
+    prefixes: dict[str, set[str]] = {}
+    for name in sorted(names):
+        for index, char in enumerate(name):
+            prefixes.setdefault(name[:index], set()).add(char)
+        prefixes.setdefault(name, set())
+    lengths = {len(name) for name in names}
+    for length in range(1, max(lengths)):
+        shorter = [
+            prefix for prefix in prefixes
+            if len(prefix) == length and prefix not in names and prefix not in {".", ".."}
+        ]
+        if length in lengths or len(shorter) < 2:
+            yield from shorter
         else:
-            denied.append(root)
-    return denied
-
-
-def _deny_around(folder: Path, grants: list[Path], denied: list[Path], late: tuple[str, ...] = ()) -> None:
-    if any(_within(folder, grant) for grant in grants):
-        return
-    try:
-        entries = sorted(entry.name for entry in os.scandir(folder))
-    except OSError:
-        # Unlistable or gone: nothing inside can be granted around, so deny it all.
-        denied.append(folder)
-        return
-    for name in dict.fromkeys([*entries, *late]):
-        entry = folder / name
-        if any(_within(grant, entry) and grant != entry for grant in grants):
-            _deny_around(entry, grants, denied)
-        elif not any(_within(entry, grant) for grant in grants):
-            denied.append(entry)
-
-
-def _within(path: Path, parent: Path) -> bool:
-    return path == parent or parent in path.parents
+            # No grant has this length, so one pattern can cover all its prefixes.
+            pattern = ""
+            for column in zip(*shorter):
+                chars = set(column)
+                if len(chars) == 1:
+                    pattern += column[0]
+                else:
+                    pattern += f"[{_class_chars(chars)}]"
+            yield pattern
+    for prefix, next_chars in prefixes.items():
+        if not next_chars:
+            yield prefix + "?**"
+        else:
+            excluded = _class_chars(next_chars) + ("/" if prefix in names else "")
+            yield f"{prefix}[!{excluded}]**"
 
 
 def _real(path: Path) -> Path:
-    # The sandbox matches resolved paths, and /var and /tmp are links on macOS.
     return Path(os.path.realpath(path.expanduser()))

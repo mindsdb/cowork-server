@@ -32,7 +32,7 @@ from cowork.coding.runtime_operations import RuntimeWorkspaceOperations
 from cowork.coding.runtime_client import (
     RemoteRuntimeClient,
     RuntimeClientError,
-    RuntimeIdentity,
+    RuntimeIdentity as RuntimeIdentity,
     load_runtime_identity,
     run_runtime_forever,
     save_runtime_identity,
@@ -188,6 +188,9 @@ class CodeOnlyRuntime:
                 network_access=lease.execution.network_access,
                 web_search=lease.execution.web_search,
                 additional_dirs=tuple(item.workspace_path for item in prepared.workspaces[1:]),
+                worker_storage_root=str(self.root),
+                managed_workspaces=tuple(item.workspace_path for item in prepared.workspaces),
+                backing_repositories=tuple(item.repository_root for item in prepared.workspaces if item.repository_root),
                 developer_instructions="\n\n".join(
                     item for item in (lease.execution.developer_instructions, setup_note) if item
                 ),
