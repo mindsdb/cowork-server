@@ -22,9 +22,13 @@ never from the ``.env`` directly.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
 
 from cowork.common.settings.app_settings import default_minds_api_host, get_app_settings
 
@@ -33,7 +37,7 @@ from sqlmodel import Session, select
 from pydantic import ValidationError
 
 from anton.core.tools.skill_format import normalize_name, DESC_MAX
-from cowork.app_secret import held_handoff
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.common.paths import cowork_home
 from cowork.common.settings import invalidate_user_settings_cache
 from cowork.common.settings.user_settings import (
@@ -84,21 +88,40 @@ def _parse_env_file() -> dict[str, str]:
     return result
 
 
-def _normalize_provider_value(val: str, dotenv: dict[str, str]) -> str:
-    """Translate .env provider strings to DB enum values.
+def _endpoint_host_port(value: str) -> tuple[str, int | None] | None:
+    """The host and non-default port of a desktop provider address, including bare hosts."""
+    if not value:
+        return None
+    try:
+        url = httpx.URL(value if "://" in value else f"http://{value}")
+    except httpx.InvalidURL:
+        return None
+    return (url.host, url.port) if url.host else None
 
-    Thin adapter over the canonical ``normalize_provider_value`` in
-    user_settings — kept so the .env-shaped call sites here don't each repeat
-    the "does this dotenv carry a Minds key" check.
-    """
+
+def _normalize_provider_value(val: str, dotenv: dict[str, str], *, desktop: bool = False) -> str:
+    """Preserve a desktop user's independent OpenAI-compatible endpoint on import."""
+    minds_endpoint = True
+    if desktop:
+        from cowork.services.providers import is_minds_host
+
+        # Mirrors mindsServesOpenAiCompatible in the desktop's shared/minds-endpoint.ts.
+        base_url = dotenv.get("ANTON_OPENAI_BASE_URL", "").strip()
+        if base_url:
+            endpoint = _endpoint_host_port(base_url)
+            minds_endpoint = endpoint is not None and (
+                is_minds_host(base_url) or endpoint == _endpoint_host_port(dotenv.get("ANTON_MINDS_URL", "").strip())
+            )
+        else:
+            minds_endpoint = not dotenv.get("ANTON_OPENAI_API_KEY")
     return normalize_provider_value(
-        val, minds_key_present=bool(dotenv.get("ANTON_MINDS_API_KEY"))
+        val, minds_key_present=bool(dotenv.get("ANTON_MINDS_API_KEY")), minds_endpoint=minds_endpoint
     )
 
 
 def _env_settings(*, dotenv: dict[str, str]) -> Iterator[tuple[str, str]]:
     """Settings eligible for both the first-boot seed and subsequent raw imports."""
-    desktop = held_handoff() is not None
+    desktop = desktop_minds_api_origin() is not None
     for env_key, setting_key in _ENV_TO_SETTING.items():
         val = dotenv.get(env_key)
         if not val:
@@ -110,7 +133,7 @@ def _env_settings(*, dotenv: dict[str, str]) -> Iterator[tuple[str, str]]:
             )
             continue
         if setting_key.endswith("_provider"):
-            val = _normalize_provider_value(val, dotenv)
+            val = _normalize_provider_value(val, dotenv, desktop=desktop)
         yield setting_key, val
 
 
@@ -172,7 +195,38 @@ def migrate_env_to_db(session: Session) -> bool:
 # now 404s, so any user who configured MindsHub before that flip is stuck
 # with a failing provider ("Endpoint not found — check the base URL") and no
 # UI field to correct it. This backfill closes that gap.
-_LEGACY_MINDS_HOSTS = ("https://mdb.ai", "http://mdb.ai")
+def _replace_legacy_minds_url(*, value: str, origin: str) -> str:
+    try:
+        url = urlsplit(value)
+        if url.scheme not in {"http", "https"} or (url.hostname or "").rstrip(".") != "mdb.ai":
+            return value
+        default_port = 443 if url.scheme == "https" else 80
+        if url.username is not None or url.password is not None or url.port not in (None, default_port):
+            return value
+    except ValueError:
+        return value
+    target = urlsplit(origin)
+    return url._replace(scheme=target.scheme, netloc=target.netloc).geturl()
+
+
+def _backfill_provider_cards(*, value: str, origin: str) -> str:
+    try:
+        cards = json.loads(value)
+    except ValueError:
+        return value
+    if not isinstance(cards, list):
+        return value
+    changed = False
+    for card in cards:
+        if not isinstance(card, dict) or card.get("type") not in ("minds-cloud", "minds_cloud"):
+            continue
+        url = card.get("mindsUrl")
+        if isinstance(url, str):
+            replacement = _replace_legacy_minds_url(value=url, origin=origin)
+            if replacement != url:
+                card["mindsUrl"] = replacement
+                changed = True
+    return json.dumps(cards) if changed else value
 
 
 def normalize_retired_harness_rows(session: Session) -> bool:
@@ -261,8 +315,6 @@ def backfill_minds_url(session: Session) -> bool:
 
     Returns True if any row was rewritten.
     """
-    from cowork.app_secret import desktop_minds_api_origin
-
     desktop_origin = desktop_minds_api_origin()
     canonical = desktop_origin or default_minds_api_host()
     svc = SettingService(session)
@@ -270,11 +322,12 @@ def backfill_minds_url(session: Session) -> bool:
     keys = ("providers_json",) if desktop_origin is not None else ("providers_json", "minds_url")
     for key in keys:
         row = svc._fetch_row(key)
-        if row is None or "mdb.ai" not in row.value:
+        if row is None:
             continue
-        new_val = row.value
-        for legacy in _LEGACY_MINDS_HOSTS:
-            new_val = new_val.replace(legacy, canonical)
+        if key == "providers_json":
+            new_val = _backfill_provider_cards(value=row.value, origin=canonical)
+        else:
+            new_val = _replace_legacy_minds_url(value=row.value, origin=canonical)
         if new_val != row.value:
             row.value = new_val
             session.add(row)

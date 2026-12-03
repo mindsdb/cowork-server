@@ -628,8 +628,16 @@ async def test_providers(
 
     pingable: list[ProviderProbeCard] = []
     refused: dict[str, str] = {}
+    origin = desktop_minds_api_origin()
     for card in providers:
-        if card.api_key in ("***", ""):
+        use_stored_key = card.api_key in ("***", "")
+        if origin is not None and card.type.replace("_", "-") == "minds-cloud":
+            if card.minds_url and not matches_desktop_origin(url=card.minds_url, origin=origin):
+                refused[card.type] = "The MindsHub URL does not match the active desktop deployment."
+                continue
+            # New and stored keys use the same launch origin. The probe appends its own path.
+            card = card.model_copy(update={"minds_url": origin})
+        elif use_stored_key:
             field = _foreign_ping_url_field(s, card)
             if field is not None:
                 # Refusing the request outright would blank every other
@@ -641,12 +649,8 @@ async def test_providers(
                     f"cannot test a stored key against a {field} this deployment has not saved"
                 )
                 continue
-            updates = {"api_key": resolve_stored_key(s, card.type)}
-            if card.type.replace("_", "-") == "minds-cloud" and (origin := desktop_minds_api_origin()) is not None:
-                # Use the effective destination even for an omitted URL or a
-                # matching host with a different path. ping_provider adds the chat path.
-                updates["minds_url"] = origin
-            card = card.model_copy(update=updates)
+        if use_stored_key:
+            card = card.model_copy(update={"api_key": resolve_stored_key(s, card.type)})
         pingable.append(card)
 
     # ping_provider still reads the card's wire keys from a plain dict.
@@ -683,10 +687,6 @@ def _foreign_ping_url_field(settings: UserSettings, provider: ProviderProbeCard)
     no host is refused, since there is nothing to compare.
     """
     ptype = provider.type.replace("_", "-")
-    if ptype == "minds-cloud" and (origin := desktop_minds_api_origin()) is not None:
-        if provider.minds_url and not matches_desktop_origin(url=provider.minds_url, origin=origin):
-            return "mindsUrl"
-        return None
     field = _BODY_SUPPLIED_URL_FIELD.get(ptype)
     if field is None:
         return None

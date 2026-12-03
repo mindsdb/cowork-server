@@ -210,20 +210,22 @@ def test_a_caller_supplied_key_may_go_anywhere(stored, pinged):
     ("https://private.example:8443", "https://PRIVATE.EXAMPLE:8443/v1"),
     ("https://private.example", "https://PRIVATE.EXAMPLE:443/v1"),
 ])
-def test_desktop_tests_its_account_only_at_its_launch_origin(monkeypatch, pinged, origin, equivalent):
+@pytest.mark.parametrize("api_key", ["***", "new-test-key"])
+def test_desktop_tests_its_account_only_at_its_launch_origin(monkeypatch, pinged, origin, equivalent, api_key):
     handoff = app_secret.LaunchHandoff(**GOOD, minds_api_origin=origin)
     monkeypatch.setattr(app_secret, "_handoff", handoff)
     _deployment(monkeypatch, minds_url=origin, providers_json='[{"type":"minds-cloud","mindsUrl":"https://old.example"}]')
 
     for refused in ("https://old.example", origin.replace("://", "://user@"), "https://private.example:invalid"):
-        result = _test_providers([{"type": "minds-cloud", "apiKey": "***", "mindsUrl": refused}])
+        result = _test_providers([{"type": "minds-cloud", "apiKey": api_key, "mindsUrl": refused}])
         assert result["providerStatus"] == {"minds-cloud": "fail"}
+        assert "active desktop deployment" in result["providerStatusDetails"]["minds-cloud"]
         assert pinged == []
 
     for supplied_url in (None, origin, equivalent, f"{origin}/old-path"):
-        _test_providers([{"type": "minds-cloud", "apiKey": "***", "mindsUrl": supplied_url}])
+        _test_providers([{"type": "minds-cloud", "apiKey": api_key, "mindsUrl": supplied_url}])
         assert pinged[-1]["mindsUrl"] == origin
-        assert pinged[-1]["apiKey"] == STORED_KEY
+        assert pinged[-1]["apiKey"] == (STORED_KEY if api_key == "***" else api_key)
 
     _test_providers([{"type": "openai-compatible", "apiKey": "user-test-key", "baseUrl": "https://byok.example"}])
     assert (pinged[-1]["baseUrl"], pinged[-1]["apiKey"]) == ("https://byok.example", "user-test-key")

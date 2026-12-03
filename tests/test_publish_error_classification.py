@@ -232,14 +232,17 @@ def test_a_401_keeps_the_credentials_advice_instead_of_the_server_text(tmp_path,
 @pytest.mark.parametrize(("status", "body", "expected_type", "message"), [
     (404, {"error": "Not Found"}, publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
     (404, {"detail": "Not Found"}, publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
+    (404, b"404 page not found\n", publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
     (405, {}, publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
     (404, {"error": "Report does not exist"}, publish.PublishRejected, "Report does not exist"),
     (404, {"detail": "Report does not exist"}, publish.PublishRejected, "Report does not exist"),
+    (404, b"Report does not exist\n", publish.PublishRejected, "Report does not exist"),
+    (404, {"message": "Report does not exist"}, publish.PublishRejected, "Report does not exist"),
     (401, {}, publish.PublishRejected, "invalid or expired credentials"),
     (500, {}, publish.PublishRejected, "500"),
 ])
 def test_private_publisher_reports_its_own_upload_result(
-    tmp_path, monkeypatch, private_inference_launch, status, body, expected_type, message,
+    tmp_path, monkeypatch, private_inference_launch, offline_publisher_transport, status, body, expected_type, message,
 ):
     page = tmp_path / "report.html"
     page.write_text("<html></html>")
@@ -248,7 +251,7 @@ def test_private_publisher_reports_its_own_upload_result(
 
     def private_upload(_source, *, api_key, publish_url, **kwargs):
         attempted.append((publish_url, api_key))
-        response = io.BytesIO(json.dumps(body).encode())
+        response = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode())
         raise urllib.error.HTTPError(f"{publish_url}/upload", status, "Rejected", {}, response)
 
     monkeypatch.setattr("anton.publisher.publish", private_upload)

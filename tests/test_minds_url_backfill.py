@@ -8,6 +8,7 @@ and no UI field to fix it. backfill_minds_url heals those rows on boot.
 
 import json
 
+import pytest
 from sqlmodel import Session, create_engine
 
 from cowork import migrations
@@ -118,3 +119,44 @@ def test_standalone_imports_keep_operator_hosts(nothing_held):
         })
         assert _value(session, "minds_url") == "https://operator-api.example.test"
         assert _value(session, "publish_url") == "https://operator-publish.example.test"
+
+
+def test_legacy_backfill_edits_only_the_minds_card_once(monkeypatch):
+    target = "https://mdb.ai.example.test:8443"
+    monkeypatch.setattr(migrations, "desktop_minds_api_origin", lambda: target)
+    legacy = {"type": "minds-cloud", "mindsUrl": "https://MDB.AI/v1", "name": "https://mdb.ai"}
+    private = {"type": "minds-cloud", "mindsUrl": target}
+    other = {"type": "openai-compatible", "baseUrl": "https://mdb.ai.example.test/v1"}
+    engine = create_engine("sqlite://")
+    Setting.__table__.create(engine)
+    with Session(engine) as session:
+        _seed(session, "providers_json", json.dumps([legacy, private, other]))
+        assert backfill_minds_url(session)
+        assert json.loads(_value(session, "providers_json")) == [{**legacy, "mindsUrl": target + "/v1"}, private, other]
+        assert not backfill_minds_url(session)
+
+
+@pytest.mark.parametrize(("base_url", "openai_key", "provider"), [
+    ("http://gateway.example:8111/v1", "", "openai_compatible"),
+    ("http://gateway.example:8443/v1", "", "minds_cloud"),
+    ("https://api.staging.mindshub.ai/v1", "", "minds_cloud"),
+    ("", "test-openai-key", "openai_compatible"),
+    ("", "", "minds_cloud"),
+])
+def test_desktop_imports_select_the_provider_for_its_endpoint(
+    private_inference_launch, monkeypatch, base_url, openai_key, provider,
+):
+    imported = {
+        "ANTON_MINDS_API_KEY": "test-minds-key", "ANTON_OPENAI_API_KEY": openai_key,
+        "ANTON_MINDS_URL": "http://gateway.example:8443", "ANTON_OPENAI_BASE_URL": base_url,
+        "ANTON_CODING_PROVIDER": "openai-compatible",
+    }
+    monkeypatch.setattr(migrations, "_parse_env_file", lambda: imported)
+    engine = create_engine("sqlite://")
+    Setting.__table__.create(engine)
+    with Session(engine) as session:
+        assert migrations.migrate_env_to_db(session)
+        assert _value(session, "coding_provider") == provider
+        SettingService(session).upsert_setting("coding_provider", "anthropic")
+        migrations.sync_env_vars_to_db(session, imported)
+        assert _value(session, "coding_provider") == provider

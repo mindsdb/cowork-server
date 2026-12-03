@@ -186,7 +186,7 @@ def test_a_republish_asks_whether_the_doc_is_still_shared_under_the_pages_publis
     assert events == ["shared?", "lock", "shared?", "upload", "unlock"]
 
 
-def test_desktop_publish_lifecycle_uses_the_launch_origin(folder, private_inference_launch, monkeypatch):
+def test_desktop_publish_lifecycle_uses_the_launch_origin(folder, private_inference_launch, offline_publisher_transport, monkeypatch):
     from cowork.api.v1.endpoints import publish as routes
     from cowork.harnesses.anton_harness import tools
     from cowork.services import artifacts, publish
@@ -202,6 +202,8 @@ def test_desktop_publish_lifecycle_uses_the_launch_origin(folder, private_infere
 
     def transport(url, key, *, method, **kwargs):
         requests.append((method, url, key))
+        if method == "DELETE":
+            return json.dumps({"deleted": True, "report_id": "rep-7"}).encode()
         return json.dumps({"report_id": "rep-7", "md5": "v2", "view_url": f"{private_inference_launch}/view/rep-7",
                            "current_md5": "v2", "versions": []}).encode()
 
@@ -218,6 +220,60 @@ def test_desktop_publish_lifecycle_uses_the_launch_origin(folder, private_infere
         ("POST", "/upload"), ("POST", "/upload"), ("POST", "/upload"), ("GET", "/versions/rep-7"),
         ("POST", "/activate/rep-7"), ("DELETE", "/delete/rep-7"),
     )]
+
+
+def test_old_publisher_keeps_desktop_shares_readable_and_rejects_network_operations(folder, private_inference_launch, monkeypatch):
+    import asyncio
+
+    from anton import minds_client
+    from fastapi import HTTPException
+    from sqlmodel import Session, create_engine
+
+    from cowork.api.v1.endpoints import artifacts as artifact_routes, publish as routes
+    from cowork.common.settings import runtime_credential
+    from cowork.models.setting import Setting
+    from cowork.services import artifacts, publish
+    from cowork.services.settings import SettingService
+
+    monkeypatch.delattr(minds_client, "open_same_origin_request", raising=False)
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("The old publisher must never issue a network request for the desktop")
+
+    fake_minds_requests(monkeypatch, unexpected_request)
+    monkeypatch.setattr(minds_client, "minds_request", unexpected_request)
+    monkeypatch.setattr(runtime_credential, "_minds_credential", None)
+    engine = create_engine("sqlite://")
+    Setting.__table__.create(engine)
+    with Session(engine) as session:
+        service = SettingService(session)
+        service.upsert_setting("minds_api_key", "test-key")
+        settings = service.load()
+    monkeypatch.setattr(publish, "get_user_settings", lambda: settings)
+    monkeypatch.setattr(artifacts, "_scan_artifact_dirs", lambda *, scope: [folder.parent])
+    monkeypatch.setattr(publish, "_scan_artifact_dirs", lambda *, scope: [folder.parent])
+    page = str(folder / DOC_HTML)
+    request = Request({"type": "http", "headers": []})
+    for operation in (
+        lambda: routes.publish_artifact(routes._PublishBody(path=page), request, LOCAL_SCOPE),
+        lambda: routes.update_artifact(routes._UpdateBody(path=page), request, LOCAL_SCOPE),
+        lambda: asyncio.run(routes.list_versions_endpoint(LOCAL_SCOPE, path=page)),
+        lambda: routes.activate_version_endpoint(routes._ActivateBody(path=page, md5="test"), LOCAL_SCOPE),
+        lambda: routes.artifact_stats_endpoint(LOCAL_SCOPE, path=page),
+        lambda: routes.unpublish_artifact(LOCAL_SCOPE, path=page),
+        lambda: artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, path=page),
+    ):
+        with pytest.raises(HTTPException) as error:
+            operation()
+        assert error.value.status_code == 503
+        assert "updated Anton publisher" in error.value.detail
+    # Legacy records require a list request to verify before deleting. A newer
+    # record can identify its publisher locally and would proceed directly to delete.
+    _publish_record(folder, publisher_origin=private_inference_launch)
+    with pytest.raises(HTTPException) as error:
+        routes.unpublish_artifact(LOCAL_SCOPE, path=page)
+    assert error.value.status_code == 503
+    assert publish.published_state(page, scope=LOCAL_SCOPE)["url"] == PAGE_URL
 
 
 def test_two_runs_of_one_key_never_overlap():
