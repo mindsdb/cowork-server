@@ -1177,11 +1177,15 @@ def test_project_delete_and_general_matrix(org_engine):
         body=ProjectCreateRequest(name="admin-delete"),
         principal=_principal(ALICE),
     )
-    projects._delete_project(
-        admin,
-        project_id=admin_target["id"],
-        principal=_principal(ADMIN, admin=True),
-    )
+    # MindsHub mode (ENG-4943): a project is its owner's; an admin gets no
+    # extra rights over one someone owns.
+    with pytest.raises(HTTPException) as admin_denied:
+        projects._delete_project(
+            admin,
+            project_id=admin_target["id"],
+            principal=_principal(ADMIN, admin=True),
+        )
+    assert admin_denied.value.status_code == 403
 
     foreign = ScopedSession(
         Session(org_engine),
@@ -1221,7 +1225,8 @@ def test_project_delete_and_general_matrix(org_engine):
     assert selected_general["name"] == GENERAL_PROJECT
 
     events = alice.exec(alice.select(SharedResourceMutation)).all()
-    assert [event.action for event in events].count("delete") == 2
+    # The creator's delete; the admin's was refused.
+    assert [event.action for event in events].count("delete") == 1
 
 
 @pytest.mark.asyncio
@@ -3269,7 +3274,8 @@ def test_project_delete_cleans_a_legacy_memory_identity_cleared_before_lock(
         clear_after_identity,
     )
     admin = _scoped(org_engine, ADMIN)
-    projects._delete_project(admin, project_id=project_id, principal=_principal(ADMIN, admin=True))
+    # The project's owner deletes it (ENG-4943: an admin may not).
+    projects._delete_project(_scoped(org_engine, ALICE), project_id=project_id, principal=_principal(ALICE))
 
     assert (
         SharedResourceAccess(admin, _principal(ADMIN, admin=True))._find(

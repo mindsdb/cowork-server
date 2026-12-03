@@ -213,14 +213,18 @@ def test_shared_resource_authorization_and_contract_through_http(client):
     assert selected.status_code == 200, selected.text
     assert selected.json()["name"] == project_name
 
-    renamed_name = f"{project_name}-admin"
-    renamed = client.patch(
+    # MindsHub mode (ENG-4943): an admin gets no extra rights over a project
+    # someone owns; its owner renames it.
+    admin_rename = client.patch(
         f"/api/v1/projects/{project_id}",
-        json={"name": renamed_name},
+        json={"name": f"{project_name}-admin"},
         headers=A_OTHER_ADMIN,
     )
+    assert admin_rename.status_code == 403, admin_rename.text
+    renamed_name = f"{project_name}-owner"
+    renamed = client.patch(f"/api/v1/projects/{project_id}", json={"name": renamed_name}, headers=A)
     assert renamed.status_code == 200, renamed.text
-    assert renamed.json()["attribution"]["lastModifiedBy"]["userId"] == USER_A_ADMIN
+    assert renamed.json()["attribution"]["lastModifiedBy"]["userId"] == USER_A
 
     skill_label = f"http skill {uuid4().hex[:8]}"
     skill_created = client.post(

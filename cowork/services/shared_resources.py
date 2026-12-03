@@ -372,16 +372,25 @@ class SharedResourceAccess:
             creator_id and self.actor_id and creator_id == self.actor_id
         )
 
-    def can_change_project(self, project, *, creator_id: str | None = None) -> bool:
+    def can_change_project(self, project, *, creator_id: str | None = None, audience=None) -> bool:
         """Whether the caller may rename, delete or reconfigure ``project``.
         In MindsHub mode its owner alone (ENG-4943): a project is private
-        until shared, and an admin gets no extra access to one. Elsewhere its
-        creator or an org admin, as can_change, with ``creator_id`` (the
-        attribution's) before the row's."""
-        from cowork.services.project_access import owns_project, visibility_applies
+        until shared, and an admin gets no extra access to one. A project
+        nobody owns (one from before creators were recorded) stays an org
+        admin's to change, as before, so it never becomes stuck. ``audience``
+        is the project's, when the caller already read it (a listing reads
+        every project's in one query). Elsewhere its creator or an org admin,
+        as can_change, with ``creator_id`` (the attribution's) before the
+        row's."""
+        from cowork.services.project_access import current_viewer, project_audience, visibility_applies
 
         if visibility_applies(self.session.scope):
-            return self._principal_matches_scope() and owns_project(self.session, project)
+            if not self._principal_matches_scope():
+                return False
+            audience = audience or project_audience(self.session, project)
+            if audience.owner_user_id is None:
+                return self.is_admin
+            return current_viewer(self.session.scope).owns(audience)
         return self.can_change(creator_id or project.created_by)
 
     def require_change_project(self, project, *, detail: str, creator_id: str | None = None) -> None:

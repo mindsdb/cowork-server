@@ -758,7 +758,7 @@ def test_org_mode_refuses_a_body_naming_this_machine_even_over_loopback(org_api,
 
 
 @pytest.mark.usefixtures("projects_shared_with_the_org")
-def test_org_mode_lets_only_the_creator_or_an_admin_change_the_rows(org_api):
+def test_org_mode_lets_only_the_owner_change_the_rows(org_api):
     delta = _create_project(org_api, f"delta-{uuid4().hex[:6]}", headers=A)
     url = f"/api/v1/projects/{delta['id']}/repositories"
     assert org_api.post(url, json=_remote(), headers=A).status_code == 201
@@ -770,9 +770,11 @@ def test_org_mode_lets_only_the_creator_or_an_admin_change_the_rows(org_api):
     assert org_api.delete(f"{url}/remote", headers=A_PEER).status_code == 403
     assert _repositories(org_api, delta["id"], headers=A_PEER) == _repositories(org_api, delta["id"], headers=A)
 
+    # MindsHub mode (ENG-4943): an admin gets no extra rights over a project
+    # someone owns.
     admin_add = org_api.post(url, json=_remote("admin", "https://github.com/example/admin"), headers=A_ADMIN)
-    assert admin_add.status_code == 201, admin_add.text
-    assert [item["id"] for item in _repositories(org_api, delta["id"], headers=A)] == ["remote", "admin"]
+    assert admin_add.status_code == 403, admin_add.text
+    assert [item["id"] for item in _repositories(org_api, delta["id"], headers=A)] == ["remote"]
 
 
 def test_org_mode_never_gives_one_organization_anothers_rows(org_api):

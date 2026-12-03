@@ -291,7 +291,8 @@ def _project_response(
     audience = viewing.audiences.get(project.id) if viewing.per_person else None
     # The org's General, or (MindsHub mode) a person's own: immutable.
     is_general = ProjectService(access.session).is_immutable_default(project)
-    can_change = not pending and not is_general and access.can_change_project(project, creator_id=creator_id)
+    can_change_project = access.can_change_project(project, creator_id=creator_id, audience=audience)
+    can_change = not pending and not is_general and can_change_project
     directory_is_external = ProjectService(access.session).directory_is_external(project)
     payload = {
         **project.model_dump(),
@@ -305,7 +306,7 @@ def _project_response(
             # projects root. A folder the user chose is theirs, not ours to move.
             can_rename=can_change and not directory_is_external,
             can_delete=can_change,
-            can_edit_instructions=not pending and access.can_change_project(project),
+            can_edit_instructions=not pending and can_change_project,
             directory_is_external=directory_is_external,
             can_share=bool(
                 audience is not None and not pending and project_sharing.can_share(project, audience, viewing.user_id)
