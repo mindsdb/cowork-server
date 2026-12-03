@@ -465,7 +465,7 @@ class TeamsClient:
             members=[Account(id=aad_object_id)], tenant_id=tenant_id, channel_data={"tenant": {"id": tenant_id}},
         ))
         sent = []
-        for part in split_text(without_images(text)):
+        for part in split_text(teams_markdown(text)):
             activity = MessageActivityInput(text=part).with_text_format(TEXT_FORMAT)
             try:
                 sent.append((await conversations.create_activity(chat.id, activity)).id)

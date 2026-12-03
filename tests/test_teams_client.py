@@ -543,7 +543,7 @@ async def test_a_long_markup_heavy_result_is_split_by_its_size_once_tags_are_esc
     assert len(texts) == len(sent) == 2
     assert all(len(part.encode("utf-16-le")) // 2 <= sdk.MAX_PART_UNITS for part in texts)
     assert all(len(req.content.decode().encode("utf-16-le")) < 100_000 for req in posted)
-    assert "\n".join(texts) == sdk.without_images(text)
+    assert "\n".join(texts) == sdk.teams_markdown(text)
     await client.aclose()
 
 
