@@ -1,9 +1,5 @@
 # Staging runs the ingress restriction, as dev, prod and every PR environment
-# do. `newdev-gha-runner` gets `create networkpolicies` in this namespace from
-# its `<env>-gha-runner-deploy` role. Without it the release fails and --atomic
-# rolls the whole deploy back, so confirm it before merging a change here:
-#   kubectl --context newdev -n staging auth can-i create networkpolicies \
-#     --as=system:serviceaccount:infrastructure:newdev-gha-runner
+# do. Argo CD applies it with the rest of the chart.
 #
 # Watch both replicas stay Ready through the rollout, then run the forged-header
 # curl from a pod in another namespace. A port-forward cannot see this policy:

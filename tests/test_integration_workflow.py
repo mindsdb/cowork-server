@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.integration import test_post_deploy
 
@@ -20,11 +21,45 @@ def _canonical_prod_cowork_target(monkeypatch) -> None:
     monkeypatch.setenv("COWORK_BASE_URL", test_post_deploy.PROD_COWORK_BASE_URL)
 
 
-def test_integration_uses_callers_target_cluster_runner() -> None:
-    """Both reusable-workflow calls pass through the deployment runner."""
-    assert INTEGRATION.count("runs-on: ${{ inputs.runner }}") == 1
-    assert BUILD_DEPLOY.count("runner: ${{ inputs.build-runner }}") == 2
-    assert "build-runner: mdb-prod" in PUBLISH
+def test_every_job_runs_on_a_github_hosted_runner() -> None:
+    """No workflow names a runner inside a cluster, or lets a caller pick one."""
+    workflows = ROOT / ".github/workflows"
+    for path in sorted(workflows.glob("*.y*ml")):
+        jobs = yaml.safe_load(path.read_text(encoding="utf-8")).get("jobs", {})
+        for job_id, job in jobs.items():
+            if "runs-on" not in job:
+                continue
+            runs_on = str(job["runs-on"])
+            assert runs_on == "${{ matrix.os }}" or runs_on.endswith("-latest"), (
+                f"{path.name}:{job_id} runs on {runs_on}"
+            )
+    assert not (ROOT / ".github/actionlint.yaml").exists()
+
+
+def test_the_cross_replica_test_skips_where_no_pod_is_reachable(monkeypatch) -> None:
+    """CI cannot reach a pod, so the test skips even where skips are failures."""
+    monkeypatch.setenv("COWORK_REQUIRE_INTEGRATION", "true")
+    monkeypatch.delenv("COWORK_BASE_URL_A", raising=False)
+    monkeypatch.delenv("COWORK_BASE_URL_B", raising=False)
+
+    with pytest.raises(pytest.skip.Exception, match="two reachable pods"):
+        test_post_deploy.test_reconnect_works_on_the_other_replica("conversation", {})
+
+
+def test_provisioning_sends_the_access_service_token_as_a_pair(monkeypatch) -> None:
+    monkeypatch.delenv("TEST_USER_CF_ACCESS_CLIENT_ID", raising=False)
+    monkeypatch.delenv("TEST_USER_CF_ACCESS_CLIENT_SECRET", raising=False)
+    assert test_post_deploy._access_headers() == {}
+
+    monkeypatch.setenv("TEST_USER_CF_ACCESS_CLIENT_ID", "caller-id")
+    with pytest.raises(pytest.fail.Exception, match="are a pair"):
+        test_post_deploy._access_headers()
+
+    monkeypatch.setenv("TEST_USER_CF_ACCESS_CLIENT_SECRET", "caller-secret")
+    assert test_post_deploy._access_headers() == {
+        "CF-Access-Client-Id": "caller-id",
+        "CF-Access-Client-Secret": "caller-secret",
+    }
 
 
 def test_prod_build_deploy_refuses_a_non_main_dispatch() -> None:
