@@ -483,6 +483,20 @@ def test_a_refresh_asks_past_a_fresh_cache_and_caches_the_new_answer(calls):
     assert len(calls.asked) == 6
 
 
+def test_a_refresh_mindshub_cannot_answer_keeps_the_fresh_view(calls):
+    calls.answers[svc.ENTITLEMENTS_PATH] = ENTITLEMENTS
+    calls.answers[svc.WALLET_PATH] = WALLET
+    _fetch()
+    calls.answers.clear()
+
+    view = asyncio.run(
+        svc.fetch_mindshub_usage(bearer_token="jwt-abc", org_id="org-a", user_id="user-a", refresh=True)
+    )
+
+    assert view.reachable is True and view.balance.usd == 8.42
+    assert _fetch().reachable is True, "the failed refresh replaced the good view"
+
+
 def test_credit_spend_comes_from_the_usage_summary(calls):
     calls.answers[svc.WALLET_PATH] = WALLET
     calls.answers[svc.USAGE_SUMMARY_PATH] = SUMMARY
