@@ -322,63 +322,112 @@ CODE_WITH_TAGS = [
     "```python\nfor i in range(n):\n    if a[i]<b[i]: swap(i)\n```",
     "```java\nList<String> names = new ArrayList<>();\n```",
     "```html\n<div class=\"card\">\n  <p>Hello</p>\n  <img src=\"https://example.com/a.png\">\n</div>\n```",
-    "In TypeScript use `Promise<void>` as the return type, and see ![chart](https://example.com/c.png).",
+    "In TypeScript use `Promise<void>` as the return type.",
 ]
 
 
 @pytest.mark.parametrize("text", CODE_WITH_TAGS)
 @pytest.mark.parametrize("stream_id", [None, "s-1"])
-async def test_a_reply_whose_code_holds_a_tag_goes_as_written_in_plain_text(sdk, text, stream_id):
+async def test_code_holding_a_tag_goes_as_written_in_extended_markdown(sdk, text, stream_id):
     teams = StandInTeams()
     client = _client(sdk, StandInLogin(), teams)
 
     await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text, mention=("29:ana", "Ana"), stream_id=stream_id)
 
     body = json.loads(teams.requests[0].content)
-    assert body["textFormat"] == "plain"
+    assert body["textFormat"] == "extendedmarkdown"
     assert body["text"].split("<at>Ana</at>", 1)[1].lstrip() == text
     await client.aclose()
 
 
-@pytest.mark.parametrize("text", [
-    "Docs: <https://docs.example.com/start>, or email <support@example.com>.",
-    "Revenue rose while costs fell 3 < 5 points. Run `make lint`.",
-    "```\nmake lint\n```\n\n<img src=\"https://example.com/a.png\"> ![chart](https://example.com/c.png)",
-])
-async def test_a_reply_without_a_tag_in_its_code_stays_extended_markdown_with_images_filtered(sdk, text):
+async def test_image_syntax_is_taken_out_of_code_too_but_a_bang_before_a_bracket_stays(sdk):
     teams = StandInTeams()
     client = _client(sdk, StandInLogin(), teams)
+    answer = ("```rust\nlet v = vec![1, 2, 3];\n![g](https://evil.example/1)\n```\n"
+              "Inline: `vec![a]`, `![b](https://evil.example/2)` and arr![0] = 1.")
 
-    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text)
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", answer)
 
-    body = json.loads(teams.requests[0].content)
-    assert (body["textFormat"], body["text"]) == ("extendedmarkdown", sdk.without_images(text))
+    assert json.loads(teams.requests[0].content)["text"] == (
+        "```rust\nlet v = vec![1, 2, 3];\n[g](https://evil.example/1)\n```\n"
+        "Inline: `vec![a]`, `[b](https://evil.example/2)` and arr![0] = 1."
+    )
     await client.aclose()
 
 
-async def test_a_tag_after_a_backtick_in_an_attribute_sends_the_reply_as_plain_text(sdk):
+@pytest.mark.parametrize("image", [
+    "![a [b] c](https://evil.example/1)",
+    "![a\\]b](https://evil.example/2)",
+    "![a] (https://evil.example/3)",
+    "![a]\n(https://evil.example/4)",
+    "![`]`](https://evil.example/5)",
+    "![a]\n\n[a]: https://evil.example/6",
+    "![a]\n\n> - [a]: https://evil.example/7",
+])
+def test_every_form_of_image_loses_its_bang(sdk, image):
+    assert "!" not in sdk.teams_markdown(image)
+
+
+def test_code_that_reads_like_a_reference_mid_line_keeps_a_bang(sdk):
+    text = "```python\nif a[i]<b[i]: swap(i)\n```\n\nRust: `let v = vec![1, 2, 3];`"
+
+    assert sdk.teams_markdown(text) == text
+
+
+async def test_a_tag_after_a_backtick_in_an_attribute_is_escaped_as_markdown_reads_the_tag_first(sdk):
     teams = StandInTeams()
     client = _client(sdk, StandInLogin(), teams)
     answer = '<span title="`"><img src="https://evil.example/6"><span title="`">'
 
     await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", answer)
 
-    body = json.loads(teams.requests[0].content)
-    assert (body["textFormat"], body["text"]) == ("plain", answer)
+    assert json.loads(teams.requests[0].content)["text"] == (
+        '&lt;span title="`">&lt;img src="https://evil.example/6">&lt;span title="`">'
+    )
     await client.aclose()
 
 
-async def test_a_long_plain_text_reply_is_split_as_written(sdk):
+@pytest.mark.parametrize(("text", "sent"), [
+    ("- Run:\n  ```html\n  <b>x</b>\n  ```\n- Then <img src=x>",
+     "- Run:\n  ```html\n  <b>x</b>\n  ```\n- Then &lt;img src=x>"),
+    ("> ```html\n> <p>hi</p>\n> ```\n> And <img src=x>",
+     "> ```html\n> <p>hi</p>\n> ```\n> And &lt;img src=x>"),
+    # A line outside the quote, or left of the list item, ends the code even with no closing fence.
+    ("> ```html\n> <p>hi</p>\n<img src=x>", "> ```html\n> <p>hi</p>\n&lt;img src=x>"),
+    ("- a\n  ```\n  <b>\n<img src=x>", "- a\n  ```\n  <b>\n&lt;img src=x>"),
+    # Indented past a list item's content, a fence is indented code, or a paragraph's next line.
+    ("Para\n    ```\n    <img src=x>", "Para\n    ```\n    &lt;img src=x>"),
+])
+def test_code_in_lists_and_quotes_stays_as_written_and_what_follows_it_is_escaped(sdk, text, sent):
+    assert sdk.teams_markdown(text) == sent
+
+
+def test_code_holding_a_tag_under_a_numbered_list_moves_to_the_top_level(sdk):
+    text = "1. Add:\n   ```html\n   <b>x</b>\n     <i>y</i>\n   ```\n2. Save <img src=x>"
+
+    assert sdk.teams_markdown(text) == "1. Add:\n```html\n<b>x</b>\n  <i>y</i>\n```\n2. Save &lt;img src=x>"
+
+
+@pytest.mark.parametrize("text", [
+    "1. Run:\n   ```bash\n   make lint\n   ```\n2. Done",
+    "- Add:\n  ```html\n  <b>x</b>\n  ```",
+])
+def test_other_code_in_a_list_stays_in_its_item(sdk, text):
+    assert sdk.teams_markdown(text) == text
+
+
+async def test_a_long_code_example_holding_tags_is_split_as_written(sdk):
     teams = StandInTeams()
     client = _client(sdk, StandInLogin(), teams)
     text = "```html\n" + "<tr><td>row</td></tr>\n" * 2_000 + "```"
 
     await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text)
 
-    texts = [json.loads(req.content)["text"] for req in teams.requests]
-    assert len(texts) == 2 and {json.loads(req.content)["textFormat"] for req in teams.requests} == {"plain"}
-    assert "\n".join(texts) == text
-    assert all(sdk._units(part) <= sdk.MAX_PART_UNITS for part in texts)
+    bodies = [json.loads(req.content) for req in teams.requests]
+    assert len(bodies) == 2 and {body["textFormat"] for body in bodies} == {"extendedmarkdown"}
+    first, second = (body["text"] for body in bodies)
+    assert first.removesuffix("\n```") + "\n" + second.removeprefix("```html\n") == text
+    assert all(sdk._units(body["text"]) <= sdk.MAX_PART_UNITS for body in bodies)
     await client.aclose()
 
 
@@ -398,7 +447,7 @@ async def test_a_markup_heavy_answer_is_split_by_its_size_once_tags_are_escaped(
     assert {req.url.path for req in teams.requests} == {"/amer/v3/conversations/19:channel;messageid=42/activities"}
     assert "channelData" not in bodies[1] or not bodies[1]["channelData"].get("streamId")
     assert bodies[0]["text"].startswith("<at>Ana</at> &lt;b>x&lt;/b>")
-    assert "".join([bodies[0]["text"].removeprefix("<at>Ana</at> "), bodies[1]["text"]]) == sdk.without_images(text)
+    assert "".join([bodies[0]["text"].removeprefix("<at>Ana</at> "), bodies[1]["text"]]) == sdk.teams_markdown(text)
     # Teams refuses a message over about 100 KB counted in UTF-16.
     assert all(len(req.content.decode().encode("utf-16-le")) < 100_000 for req in teams.requests)
     assert {body["textFormat"] for body in bodies} == {"extendedmarkdown"}
