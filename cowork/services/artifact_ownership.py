@@ -317,6 +317,29 @@ def resolve_artifact_owner(session, source, slug: str) -> OwnerResolution:
     return resolve_artifact_owners(session, source, [slug])[slug]
 
 
+def read_foreign_artifacts(
+    session, *, project_id, artifacts_base, slugs: Iterable[str], user_id: str | None
+) -> list[str]:
+    """Slugs under the project's root whose recorded owner is another member, sorted.
+
+    Only an owner an attribution row records counts. An artifact with no
+    recorded owner is left out: nobody can edit it in the UI, so the agent
+    stays the only way to change it. Read-only; one query.
+    """
+    wanted = tuple(slugs)
+    if not wanted or not project_id:
+        return []
+    source = artifact_root_for_base(session, project_id, artifacts_base)
+    if source is None:
+        return []
+    mine = str(user_id) if user_id else None
+    return sorted(
+        slug
+        for slug, resolution in resolve_artifact_owners(session, source, wanted).items()
+        if resolution.state == "recorded" and str(resolution.owner_user_id) != mine
+    )
+
+
 def record_artifact_owner(
     session, project_id, slug: str, owner_user_id: str | None, *, action: str
 ) -> str | None:

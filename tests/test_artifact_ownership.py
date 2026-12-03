@@ -376,3 +376,20 @@ def test_turn_artifact_changes_attribute_by_provenance_with_one_listing(
     assert changes.created == expected
     assert changes.touched == set(expected)
     assert len(listings) == 1
+
+
+def test_read_foreign_artifacts_lists_only_slugs_recorded_for_another_member(tmp_path, org_id, users):
+    mine, theirs = users
+    project = make_project(tmp_path, org_id)
+    root = project_root(project)
+    with scoped(org_id, mine) as session:
+        ownership.record_artifact_owner(session, project.id, "mine-1", mine, action="create")
+        ownership.record_artifact_owner(session, project.id, "theirs-2", theirs, action="create")
+
+    with scoped(org_id, mine) as session:
+        foreign = ownership.read_foreign_artifacts(
+            session, project_id=project.id, artifacts_base=root.base,
+            slugs=("mine-1", "theirs-2", "nobody-3"), user_id=mine,
+        )
+
+    assert foreign == ["theirs-2"]
