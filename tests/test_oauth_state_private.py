@@ -678,6 +678,59 @@ def test_a_cancel_of_an_older_sign_in_keeps_the_newer_one_in_progress(tmp_path):
     assert store.get_outcome("newer-state") == {"status": "pending"}
 
 
+@pytest.mark.parametrize("held_open", ["the-start", "the-error-callback"])
+def test_a_sign_in_start_racing_an_error_callback_for_an_older_sign_in_keeps_both_changes(
+    tmp_path, monkeypatch, held_open
+):
+    # The provider's error callback for an older Google Drive sign-in
+    # arrives while a newer one starts, and the first of the two holds its
+    # save open. fail_sign_in records the older sign-in's error, and clears
+    # the sign-in in progress only when it is the older one, in one locked
+    # change, and the start saves under the same lock, so either order ends
+    # with the newer sign-in in progress and the older one's error recorded.
+    # Without fail_sign_in's lock or the start's, the second change reads
+    # and saves meanwhile: a held start's save then puts the older outcome
+    # back as pending, and a held callback's save clears the newer sign-in.
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_a_drive_sign_in(store, "older-state")
+    saving = threading.Event()
+    release = threading.Event()
+    real_save = OAuthStateStore._save
+    gated = [True]
+
+    def gated_save(self, *args, **kwargs):
+        if gated[0]:
+            gated[0] = False
+            saving.set()
+            release.wait(timeout=10)
+        real_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(OAuthStateStore, "_save", gated_save)
+    start = threading.Thread(target=_start_a_drive_sign_in, args=(store, "newer-state"))
+    callback = threading.Thread(target=_send_an_error_callback, args=(path,), kwargs={"state": "older-state"})
+    first, second = (start, callback) if held_open == "the-start" else (callback, start)
+
+    first.start()
+    try:
+        assert saving.wait(timeout=10)
+        second.start()
+        # Without either lock the second change reads and saves before this
+        # wait ends, ahead of the first change's save.
+        second.join(timeout=0.5)
+    finally:
+        release.set()
+        first.join(timeout=10)
+    second.join(timeout=10)
+
+    assert store.get_pending("google-drive")["state"] == "newer-state"
+    assert store.get_outcome("older-state") == {
+        "status": "error",
+        "error": "Google Drive sign-in returned: access_denied",
+    }
+    assert store.get_outcome("newer-state") == {"status": "pending"}
+
+
 def test_an_error_callback_replayed_after_the_sign_in_finished_changes_nothing(tmp_path):
     path = tmp_path / "oauth_state.json"
     store = OAuthStateStore(str(path))
