@@ -59,11 +59,39 @@ class TestContract:
         desktop launch with "has no <key>", or, for stdin_held_open, leaves
         the server running after the desktop is gone."""
         assert set(app_secret.LaunchHandoff.model_fields) == {
-            "app_secret", "auth_token", "window_proof", "stdin_held_open",
+            "app_secret", "auth_token", "window_proof", "stdin_held_open", "minds_api_origin",
         }
 
 
 class TestRead:
+    @pytest.mark.parametrize(("supplied", "expected"), [
+        ("https://API.Example:443/", "https://api.example"),
+        ("http://[::1]:8047", "http://[::1]:8047"),
+        ("https://api-pr-42.dev.mindshub.ai", "https://api-pr-42.dev.mindshub.ai"),
+    ])
+    def test_launch_holds_the_normalized_minds_origin(self, nothing_held, supplied, expected):
+        line = _line({**GOOD, "minds_api_origin": supplied})
+        app_secret.read_handoff_from_stdin(stream=io.StringIO(line))
+        assert app_secret.desktop_minds_api_origin() == expected
+
+    @pytest.mark.parametrize("value", [
+        None, "", "api.example", "ftp://api.example", "https://me@api.example",
+        "https://api.example/v1", "https://api.example?", "https://api.example/#",
+        "https://api.example:65536", "https://api.example\\bad", "https://[::",
+    ])
+    def test_malformed_supplied_origin_refuses_the_handoff(self, nothing_held, value):
+        line = _line({**GOOD, "minds_api_origin": value})
+        with pytest.raises(app_secret.LaunchHandoffError, match="has an invalid minds_api_origin$"):
+            app_secret.read_handoff_from_stdin(stream=io.StringIO(line))
+        assert app_secret.held_handoff() is None
+
+    def test_old_handoff_remembers_the_channel_at_launch(self, nothing_held, monkeypatch):
+        assert app_secret.desktop_minds_api_origin() is None
+        monkeypatch.setenv("ENV", "staging")
+        app_secret.read_handoff_from_stdin(stream=io.StringIO(_line(GOOD)))
+        monkeypatch.setenv("ENV", "dev")
+        assert app_secret.desktop_minds_api_origin() == "https://api.staging.mindshub.ai"
+
     def test_a_good_line_is_held(self, nothing_held):
         handoff = app_secret.read_handoff_from_stdin(stream=io.StringIO(_line(GOOD)))
 
@@ -381,6 +409,12 @@ class TestCreateApp:
             assert from_process.status_code == 401
             authed = client.get("/api/v1/conversations/", headers={"Authorization": f"Bearer {TOKEN}"})
             assert authed.status_code == 200
+            # The token is the boundary, so a DNS alias for this machine gets no Host check.
+            alias = client.get(
+                "/api/v1/conversations/",
+                headers={"Authorization": f"Bearer {TOKEN}", "host": "my-desktop.lan.example:26866"},
+            )
+            assert alias.status_code == 200
         finally:
             client.close()
 

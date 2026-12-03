@@ -2127,12 +2127,14 @@ def test_one_persons_comparisons_are_not_anothers(
     """A comparison is one person's task, its title their first prompt: the
     person who made it lists, reads, judges and deletes it, and nobody else
     sees or changes it, even where the sandbox projects are shared."""
-    from sqlalchemy import delete
+    from sqlalchemy import delete, or_
+    from sqlmodel import select
 
     from cowork.common.settings.app_settings import get_app_settings
     from cowork.models.comparison import Comparison, ComparisonVerdict
     from cowork.server import create_app
     from tests._live_apps import A, B, BEARER_TOKEN, PARTITION_A, PARTITION_B
+    from tests.support.db_rows import delete_conversations, delete_projects
 
     monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path / "shared"))
     monkeypatch.setenv("COWORK_HOME", str(tmp_path / "home"))
@@ -2169,10 +2171,16 @@ def test_one_persons_comparisons_are_not_anothers(
     finally:
         partitions = [PARTITION_A, PARTITION_B]
         with get_open_session() as db:
-            for model in (ComparisonVerdict, ComparisonSide, Comparison, Conversation, Project):
+            for model in (ComparisonVerdict, ComparisonSide, Comparison):
                 db.exec(delete(model).where(model.org_id.in_(partitions)))
+            delete_conversations(
+                db, conversation_ids=db.exec(select(Conversation.id).where(Conversation.org_id.in_(partitions))).all()
+            )
             # Shared sandbox projects carry no partition.
-            db.exec(delete(Project).where(Project.name.startswith(COMPARISON_SANDBOX_PREFIX)))
+            doomed = select(Project.id).where(
+                or_(Project.org_id.in_(partitions), Project.name.startswith(COMPARISON_SANDBOX_PREFIX))
+            )
+            delete_projects(db, project_ids=db.exec(doomed).all())
             db.commit()
         get_app_settings.cache_clear()
 

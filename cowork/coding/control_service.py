@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Literal
 from cowork.coding.connector_delegation import ConnectorDelegationService
 from cowork.coding.repository_setup_models import TaskRepositorySetup
 from cowork.coding.contracts import CodingSession, SessionStatus, TaskCapability, utc_now
-from cowork.coding.control_errors import RuntimeAuthenticationError, StaleRuntimeEvent, StateConflict
+from cowork.coding.control_errors import RuntimeAuthenticationError, StaleRuntimeEvent, StateConflict, WaitStopped
 from cowork.coding.control_models import (
     RUNTIME_PROTOCOL_VERSION,
     TERMINAL_RUN_STATUSES,
@@ -762,8 +762,18 @@ class ControlPlaneService:
                 self.store.save_command(command)
             return command, first_ack
 
-    def wait_for_command(self, run_id: str, command_id: str, timeout: float = 20.0) -> RuntimeCommand:
-        """Wait for one fenced runtime reply without hiding persistence behind memory."""
+    def wait_for_command(
+        self,
+        run_id: str,
+        command_id: str,
+        timeout: float = 20.0,
+        *,
+        stop: threading.Event | None = None,
+    ) -> RuntimeCommand:
+        """Wait for one fenced runtime reply without hiding persistence behind memory.
+
+        Raises ``WaitStopped`` at the first poll after ``stop`` is set.
+        """
 
         deadline = time.monotonic() + timeout
         while True:
@@ -778,6 +788,8 @@ class ControlPlaneService:
                 raise StaleRuntimeEvent("Runtime command belongs to a superseded execution")
             if command.acked_at is not None:
                 return command
+            if stop is not None and stop.is_set():
+                raise WaitStopped("The wait for the runtime reply was stopped")
             if time.monotonic() >= deadline:
                 raise RuntimeError("The selected computer did not answer in time")
             time.sleep(0.05)

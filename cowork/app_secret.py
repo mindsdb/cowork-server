@@ -57,7 +57,7 @@ import threading
 from collections.abc import Callable
 from typing import Annotated, TextIO
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError
 
 from cowork.common.paths import open_fd
 
@@ -65,8 +65,8 @@ from cowork.common.paths import open_fd
 # under the same names: STDIN_FLAG, HANDOFF_PROTOCOL, WINDOW_PROOF_HEADER and
 # SERVER_REFUSAL_PREFIX in src/shared/server-launch.ts, and HEADER and
 # CHALLENGE_HEADER in src/main/app-secret.ts. It also builds the hand-off line
-# with LaunchHandoff's keys (app_secret, auth_token, window_proof and
-# stdin_held_open), in launchStdinLine (src/shared/server-launch.ts) and in
+# with LaunchHandoff's keys (app_secret, auth_token, window_proof,
+# stdin_held_open and minds_api_origin), in launchStdinLine (src/shared/server-launch.ts) and in
 # scripts/start-server.mjs.
 # Its installer builds (.github/workflows/build-macos-pkg.yml,
 # build-linux-deb.yml and build-windows-installer.yml) read the
@@ -116,6 +116,21 @@ def _secret_shape(value: str) -> str:
 _HandoffSecret = Annotated[str, AfterValidator(_secret_shape), Field(repr=False)]
 
 
+def _minds_api_origin(value: str) -> str:
+    """A bare HTTP(S) origin, including a private deployment's optional port."""
+    if not re.fullmatch(r"https?://(?:[\w.-]+|\[[0-9a-f:.]+\])(?::[0-9]+)?/?", value, re.IGNORECASE | re.ASCII):
+        raise ValueError("expected an HTTP(S) origin")
+    return str(AnyHttpUrl(value)).removesuffix("/")
+
+
+def _legacy_minds_api_origin() -> str:
+    # cli.main reads the hand-off before load_dotenv. Capture an older app's
+    # channel now so later environment changes cannot change this server's pin.
+    from cowork.common.settings.app_settings import default_minds_api_host
+
+    return default_minds_api_host()
+
+
 class LaunchHandoff(BaseModel):
     """The launch hand-off's line. Keys this server does not know are
     ignored, so a newer app can add keys for a newer server."""
@@ -129,6 +144,7 @@ class LaunchHandoff(BaseModel):
     #: means the app stopped this server, quit or crashed (watch_pipe).
     #: Opt-in: an app that writes the line and then closes stdin leaves it out.
     stdin_held_open: bool = False
+    minds_api_origin: Annotated[str, AfterValidator(_minds_api_origin)] = Field(default_factory=_legacy_minds_api_origin)
 
 
 class LaunchHandoffError(Exception):
@@ -146,6 +162,11 @@ def get_app_secret() -> str | None:
 def held_handoff() -> LaunchHandoff | None:
     """The launch hand-off this server holds, or None outside a value-2 launch."""
     return _handoff
+
+
+def desktop_minds_api_origin() -> str | None:
+    """The immutable API origin from desktop launch, or None for a standalone server."""
+    return _handoff.minds_api_origin if _handoff is not None else None
 
 
 def held_protocol() -> int | None:

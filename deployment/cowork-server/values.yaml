@@ -36,16 +36,8 @@ sharedStorage:
 # THIS CHART. The first and third fail loudly. The second does not fail at all
 # until users notice.
 #
-#   1. Whatever deploys the release can create the kind. dev, staging and prod
-#      deploy with `helm upgrade` in-cluster as
-#      `system:serviceaccount:infrastructure:<env>-gha-runner`, which holds
-#      `create networkpolicies` only in the namespaces its deploy role lists;
-#      dev, staging and prod are among them. PR environments deploy through
-#      Argo CD, whose PR-environment project allows the kind. Where the
-#      deployer lacks it, the release fails and `--atomic` rolls the whole
-#      deploy back.
-#        kubectl --context <ctx> -n <ns> auth can-i create networkpolicies \
-#          --as=system:serviceaccount:infrastructure:<env>-gha-runner
+#   1. Whatever deploys the release can create the kind. Every environment
+#      deploys through Argo CD, whose projects allow it.
 #   2. That cluster's ingress controller actually matches the selectors below,
 #      and its namespace carries the label they select on. This one fails
 #      SILENTLY: the release succeeds, both replicas stay Ready because the

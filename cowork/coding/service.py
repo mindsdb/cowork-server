@@ -563,10 +563,13 @@ class CodingService(
         items = self.store.events_after(session_id, max(0, after))
         return EventPage(items=items, next_seq=items[-1].seq if items else max(0, after))
 
-    def wait_for_events(self, session_id: str, after: int, timeout: float = 15.0) -> EventPage:
-        self.get_session(session_id)
-        items = self.store.wait_for_events(session_id, max(0, after), timeout)
-        return EventPage(items=items, next_seq=items[-1].seq if items else max(0, after))
+    def watch_events(self, *, session_id: str, callback: Callable[[], None]) -> Callable[[], None]:
+        """Call ``callback`` after each event appended to the task and when it is deleted.
+
+        The callback runs on the writing thread and must return quickly.
+        Returns a function that stops the calls.
+        """
+        return self.store.watch(session_id=session_id, callback=callback)
 
     def recovery_plan(self, session_id: str):
         return self.remote.recovery_plan(session_id)

@@ -284,6 +284,12 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/settings/{key}", ("DELETE",)): "delete a setting, which puts a limit the person set back to its default",
     ("/api/v1/settings/logout", ("POST",)): "delete every stored credential, signing the person out",
     ("/api/v1/runtime-credential/minds", ("PUT",)): "replace or clear the MindsHub credential the agent's turns spend",
+    ("/api/v1/runtime-credential/minds/inference-key", ("GET",)): (
+        "read the turn key the desktop's LLM calls bill with, so the agent spends it outside a turn"
+    ),
+    ("/api/v1/runtime-credential/minds/prepare-shutdown", ("POST",)): (
+        "clear the MindsHub credential and revoke the turn keys, which ends every running turn's inference"
+    ),
     ("/api/v1/runtime-credential/browser", ("PUT",)): (
         "point the agent's browser at a loopback address and key the caller chose, or clear it"
     ),

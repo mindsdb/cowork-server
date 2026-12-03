@@ -812,11 +812,10 @@ class ConversationService:
         # Three more tables point at this conversation, and unlike the rows above
         # they are not the conversation's own data: a schedule and its runs record
         # the conversation a run produced, and a channel binding records the one
-        # its external chat is pinned to. No foreign key in this schema declares
-        # an `ondelete`, so Postgres refuses the delete below while any of them
-        # still points here, and SQLite (desktop, and the whole test suite) runs
-        # with foreign keys off and orphans them instead. Each owning service
-        # releases its own link and keeps its rows, staged into this transaction.
+        # its external chat is pinned to. None of their foreign keys declares
+        # an `ondelete`, so the database refuses the delete below while any of
+        # them still points here. Each owning service releases its own link and
+        # keeps its rows, staged into this transaction.
         ScheduleService(self.session).release_conversation(conversation_id)
         ChannelBindingService(self.session).release_conversation(conversation_id)
         # anton snapshots the scratchpad namespace to

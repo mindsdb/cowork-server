@@ -47,6 +47,7 @@ from cowork.api.v1.artifact_scope import (
 )
 from cowork.db.units import FilesystemBusy, run_db, run_efs, run_on_unit_threads
 from cowork.common.logger import log_context
+from cowork.common.minds_tls import PublisherUnavailable
 from cowork.common.paths import dir_scandir, dir_stat, open_pinned_child
 from cowork.api.v1.endpoints.live_apps import LiveAppRoute
 from cowork.schemas.artifact_access import ArtifactStatusView
@@ -1203,6 +1204,8 @@ async def delete_artifact_for_request(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except (HTTPException, FilesystemBusy):
         raise
+    except PublisherUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail="Could not delete artifact") from e
 
@@ -1552,6 +1555,8 @@ def delete_artifact_endpoint(scope: ScopeDep, path: str = Query(...)):
     except HTTPException:
         # An owner refusal (409) or unavailable ownership (503) keeps its status.
         raise
+    except PublisherUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail="Could not delete artifact") from e
 

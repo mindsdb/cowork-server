@@ -33,6 +33,7 @@ from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus, RunTrig
 from cowork.services.schedules import (
     AbandonedTurn,
     ScheduleBusy,
+    ScheduleGone,
     ScheduleRunService,
     ScheduleService,
     OrgRunsAtLimit,
@@ -916,6 +917,14 @@ async def _execute_schedule(
         logger.info(
             "Organization at its scheduled-run limit; the slot waits for a later poll",
             extra=log_context(schedule_id=schedule_id),
+        )
+        return
+    except ScheduleGone:
+        # Deleted between the poll that found it due and this insert. Nothing
+        # was written, and there is nothing left to run.
+        logger.warning(
+            "Schedule was deleted before its run started; no run is recorded",
+            extra={"event": "schedule_run_dropped", **log_context(schedule_id=schedule_id)},
         )
         return
 

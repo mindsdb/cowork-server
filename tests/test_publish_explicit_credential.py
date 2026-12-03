@@ -7,7 +7,9 @@ can be discovered inside these functions.
 from __future__ import annotations
 
 import inspect
+import io
 import json
+from urllib.error import HTTPError
 
 import pytest
 
@@ -226,6 +228,108 @@ def test_unpublish_404_is_treated_as_already_gone_and_logs_orphan(artifact, monk
     # line is the only trace left once the local record is cleared.
     assert "orphaned_publish" in caplog.text
     assert "rid-1" in caplog.text
+
+
+def test_desktop_remembers_the_original_publisher_after_restart(
+    artifact, private_inference_launch, offline_publisher_transport, monkeypatch,
+):
+    folder, base = artifact
+    viewer = "https://viewer.example/report/one"
+    monkeypatch.setattr("anton.publisher.publish", lambda *a, **kw: {"view_url": viewer, "report_id": "one"})
+    p.publish_artifact(folder, artifacts_base=base, api_key="k", publish_url=private_inference_launch)
+    record = folder / ".published.json"
+    previous = record.read_text()
+    assert json.loads(previous)["report.html"]["publisher_origin"] == private_inference_launch
+
+    other = "https://other.example"
+    monkeypatch.setattr(p, "desktop_publish_url", lambda: other)
+    monkeypatch.setattr("anton.publisher.unpublish", lambda *a, **kw: pytest.fail("contacted a different publisher"))
+    with pytest.raises(ValueError, match="current publisher"):
+        p.unpublish_artifact(folder, artifacts_base=base, api_key="k", publish_url=other)
+    assert record.read_text() == previous
+
+
+@pytest.mark.parametrize(("listed_link", "can_confirm_absence"), [
+    ("https://viewer.example/report/one", True), ("https://different-viewer.example/report/one", False),
+])
+def test_legacy_take_down_confirms_the_link_with_the_current_account(
+    artifact, private_inference_launch, offline_publisher_transport, monkeypatch, listed_link, can_confirm_absence,
+):
+    folder, base = artifact
+    entry = {"url": "https://viewer.example/report/one", "report_id": "one", "published": True}
+    record = folder / ".published.json"
+    record.write_text(json.dumps({"report.html": entry}))
+    calls = []
+
+    def list_pages(*, api_key, publish_url, ssl_verify):
+        calls.append(("list", publish_url))
+        return [{"report_id": "one", "view_url": listed_link}]
+
+    def removed_before_delete(identifier, *, api_key, publish_url, ssl_verify):
+        calls.append(("delete", publish_url))
+        raise HTTPError(f"{publish_url}/delete/{identifier}", 404, "Not Found", {}, io.BytesIO(b"Report not found"))
+
+    monkeypatch.setattr("anton.publisher.list_published", list_pages)
+    monkeypatch.setattr("anton.publisher.unpublish", removed_before_delete)
+    args = dict(artifacts_base=base, api_key="key", publish_url=private_inference_launch)
+    if can_confirm_absence:
+        assert p.unpublish_artifact(folder, **args)["takenDown"]
+        assert p.unpublish_artifact(folder, **args)["takenDown"]
+        assert calls == [("list", private_inference_launch), ("delete", private_inference_launch)]
+    else:
+        with pytest.raises(ValueError, match="link may still be live"):
+            p.unpublish_artifact(folder, **args)
+        assert calls == [("list", private_inference_launch)]
+    assert json.loads(record.read_text())["report.html"] == {**entry, "published": not can_confirm_absence}
+
+
+@pytest.mark.parametrize(("answer", "error"), [
+    (b'{"detail":"Not Found"}', p.PublisherUnavailable),
+    (b'{"error":"Report not found"}', RuntimeError),
+    (b"unrecognized response", RuntimeError),
+])
+def test_unconfirmed_desktop_take_down_keeps_the_share_and_its_folder(
+    artifact, private_inference_launch, offline_publisher_transport, monkeypatch, answer, error,
+):
+    from cowork.services.artifacts import delete_artifact
+
+    folder, base = artifact
+    entry = {"url": f"{private_inference_launch}/view/one", "report_id": "one",
+             "published": True, "publisher_origin": private_inference_launch}
+    record = folder / ".published.json"
+    record.write_text(json.dumps({"report.html": entry}))
+
+    def refused(identifier, *, api_key, publish_url, ssl_verify):
+        assert publish_url == private_inference_launch
+        raise HTTPError(f"{publish_url}/delete/{identifier}", 404, "Not Found", {}, io.BytesIO(answer))
+
+    monkeypatch.setattr("anton.publisher.unpublish", refused)
+    args = dict(artifacts_base=base, api_key="key", publish_url=private_inference_launch)
+    with pytest.raises(error):
+        p.unpublish_artifact(folder, **args)
+    # Removing a folder whose primary has gone takes the recorded-id path.
+    (folder / "report.html").unlink()
+    with pytest.raises(error):
+        delete_artifact(folder, **args)
+    assert json.loads(record.read_text()) == {"report.html": entry}
+
+
+@pytest.mark.parametrize("answer", [
+    {}, {"deleted": False}, {"deleted": True}, {"deleted": True, "md5": "unrelated-version"},
+    {"deleted": True, "report_id": "some-other-report"},
+])
+def test_desktop_requires_confirmation_of_the_requested_deletion(
+    artifact, private_inference_launch, offline_publisher_transport, monkeypatch, answer,
+):
+    folder, base = artifact
+    entry = {"url": "https://viewer.example/link", "report_id": "one", "published": True,
+             "publisher_origin": private_inference_launch}
+    record = folder / ".published.json"
+    record.write_text(json.dumps({"report.html": entry}))
+    monkeypatch.setattr("anton.publisher.unpublish", lambda *a, **kw: answer)
+    with pytest.raises(RuntimeError, match="Could not confirm removal"):
+        p.unpublish_artifact(folder, artifacts_base=base, api_key="key", publish_url=private_inference_launch)
+    assert json.loads(record.read_text()) == {"report.html": entry}
 
 
 def test_unpublish_other_error_propagates(artifact, monkeypatch):
