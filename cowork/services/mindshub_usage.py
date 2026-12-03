@@ -326,7 +326,8 @@ async def fetch_mindshub_usage(
     ``refresh`` asks MindsHub even while the cached view is fresh, and caches
     what it answers: a turn that just ended spent allowance the cached view
     predates. Polls leave it off, so they stay free. A refresh MindsHub can't
-    answer keeps the fresh view it would have replaced.
+    answer keeps the fresh view it would have replaced, including one a
+    concurrent read cached while this one waited.
     """
     if not bearer_token:
         return MindsHubUsageView()
@@ -346,8 +347,12 @@ async def fetch_mindshub_usage(
     )
     entitlements, wallet, summary = (None if isinstance(r, BaseException) else r for r in results)
     view = parse_usage(entitlements, wallet, summary)
-    if not view.reachable and cached is not None:
-        return cached
+    if not view.reachable:
+        # Re-read after the await: a concurrent read may have cached a good
+        # view while this one waited, and a failure must not replace it.
+        current = _cache.fresh(key)
+        if current is not None:
+            return current
     _cache.put(key, view)
     return view
 

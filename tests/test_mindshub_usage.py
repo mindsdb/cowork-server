@@ -497,6 +497,45 @@ def test_a_refresh_mindshub_cannot_answer_keeps_the_fresh_view(calls):
     assert _fetch().reachable is True, "the failed refresh replaced the good view"
 
 
+def test_a_failed_read_that_finishes_after_a_good_one_keeps_the_good_one(monkeypatch):
+    """Two refreshes start on an empty cache; the good one finishes first."""
+    bodies = {svc.ENTITLEMENTS_PATH: ENTITLEMENTS, svc.WALLET_PATH: WALLET}
+    mode = {"now": "slow_fail"}
+    waiting: list[str] = []
+    release: dict[str, asyncio.Event] = {}
+
+    async def _fake(path: str, bearer_token: str):
+        if mode["now"] == "slow_fail":
+            waiting.append(path)
+            await release["slow"].wait()
+            return None
+        if mode["now"] == "down":
+            return None
+        return bodies.get(path)
+
+    monkeypatch.setattr(svc, "get_mindshub_json", _fake)
+
+    def _refresh():
+        return svc.fetch_mindshub_usage(bearer_token="jwt-abc", org_id="org-a", user_id="user-a", refresh=True)
+
+    async def _race():
+        release["slow"] = asyncio.Event()
+        slow = asyncio.create_task(_refresh())
+        while len(waiting) < 3:
+            await asyncio.sleep(0)
+        mode["now"] = "ok"
+        good = await _refresh()
+        release["slow"].set()
+        return good, await slow
+
+    good, failed_caller = asyncio.run(_race())
+
+    assert good.reachable is True and good.balance.usd == 8.42
+    assert failed_caller.reachable is True and failed_caller.balance.usd == 8.42
+    mode["now"] = "down"
+    assert _fetch().reachable is True, "the late failure replaced the good view in the cache"
+
+
 def test_credit_spend_comes_from_the_usage_summary(calls):
     calls.answers[svc.WALLET_PATH] = WALLET
     calls.answers[svc.USAGE_SUMMARY_PATH] = SUMMARY
