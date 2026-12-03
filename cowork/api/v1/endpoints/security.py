@@ -5,10 +5,11 @@ the server ignores (``cowork.launch_switches``): first each line that sets a
 security switch the desktop app set in the launch environment, then each line
 for a name the server doesn't read from that file: a name it takes from its
 launch environment alone, such as the MindsHub auth base, or a tenancy in a
-startup file outside the settings chain. A value shows as the file writes it,
-and a URL its origin alone. The list covers the lines
-this start found, and each auth-base line a settings ``.env`` file holds at
-the read that the start didn't find. It is empty for a server that
+startup file outside the settings chain. A literal value equal to the
+launched one is no event. A value shows as the file writes it, before
+``${VAR}`` expansion, and a URL its origin alone, or nothing when it names a
+``${VAR}``. The list covers the lines this start found, and each auth-base
+line a settings ``.env`` file holds at the read that the start didn't find. It is empty for a server that
 ``uvicorn cowork.server:app`` starts.
 """
 

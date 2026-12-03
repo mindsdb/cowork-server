@@ -231,10 +231,12 @@ class _DotenvLine(BaseModel):
 
     Settings and ``load_dotenv`` expand a ``${VAR}`` in the value from the
     environment, and they do it in different orders. Nothing here expands
-    one. Whether a line is listed and what it shows rest on the file's text
-    alone, so the log and the route tell nothing about the server's
-    environment, which can hold a credential, and a line shows the same value
-    before and after the start's scrub (``launch_only_lines``).
+    one. What a line shows rests on the file's text alone. Whether it is
+    listed rests on that text and, for a literal line, on whether it equals
+    the launched value of its own name. So the log and the route tell nothing
+    else about the server's environment, which can hold a credential, and a
+    line shows the same value before and after the start's scrub
+    (``launch_only_lines``).
     """
 
     model_config = ConfigDict(frozen=True)

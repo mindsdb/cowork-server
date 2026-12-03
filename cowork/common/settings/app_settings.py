@@ -480,7 +480,8 @@ def _without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSet
     settings expand ``${VAR}`` from the
     environment, so the value can hold a credential the server was started
     with. On a ``cowork-server`` start, ``GET /api/v1/security/events`` lists
-    each line with its file and a value that leaves the environment out
+    each line with its file and a value that leaves the environment out,
+    except a literal line equal to the launched value, which changes nothing
     (``cowork.launch_switches``). A server that ``uvicorn cowork.server:app``
     starts lists none, so this log is its only trace.
     """
