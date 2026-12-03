@@ -9531,6 +9531,89 @@ def test_an_end_no_lookup_of_the_users_can_pass_ends_the_start_gates_walk(start_
     assert f" at {top} sits at, above or inside ~/.cowork," in refused.value.code
 
 
+def _link_on_past_a_walks_end(base: Path, end: str) -> str:
+    """The text of a link in ``base/shared`` whose way ends at ``end`` for the kernel and then climbs back past it with ``..`` to ``shared/evil``, another account's link onto its mount at ``base/theirs``.
+
+    ``end`` is the error that ends the kernel's lookup there: ENOENT for a
+    name that isn't there, ENOTDIR for a name below a file, and EACCES for
+    a name in a folder the user may not search, which the caller locks.
+    """
+    shared = base / "shared"
+    shared.mkdir(exist_ok=True)
+    (base / "theirs").mkdir(exist_ok=True)
+    (shared / "evil").symlink_to(base / "theirs")
+    if end == "ENOENT":
+        return f"{shared}/nope/../evil"
+    if end == "ENOTDIR":
+        (shared / "file").write_text("")
+        return f"{shared}/file/x/../../evil"
+    (base / "locked" / "x").mkdir(parents=True)
+    return f"{base}/locked/x/../../shared/evil"
+
+
+@posix_only
+@pytest.mark.skipif(os.name != "nt" and os.geteuid() == 0, reason="root searches every folder")
+@pytest.mark.parametrize("end", ["ENOENT", "ENOTDIR", "EACCES"])
+@pytest.mark.parametrize(("folder", "shown"), [("cowork_home", "~/.cowork"), ("anton_home", "~/.anton")])
+def test_a_dotdot_past_a_name_that_ends_the_start_gates_walk_refuses_the_start(
+    start_gate_desktop, monkeypatch, end, folder, shown
+):
+    # The Cowork home or ~/.anton is the user's link to shared/l1, and l1
+    # leads to shared/nope/../evil, where evil is another account's link
+    # onto its own FUSE mount. The kernel's lookup ends at nope with ENOENT,
+    # so the gate ended its walk there and judged the rest of the path by
+    # its names, which drops nope/.., and the start went on. But
+    # os.path.realpath, which the server runs on the Cowork home, takes a
+    # name it can't look up for no link and walks on: it drops nope at the
+    # .., follows evil onto the mount, and a program there that never
+    # answers holds the server. The gate now refuses such a path as one it
+    # can't follow, whatever ended the walk: a missing name, a name below a
+    # file, or a name in a folder the user may not search, as anton's gate
+    # does.
+    data_folder = getattr(start_gate_desktop, folder)
+    base = data_folder.parent.parent
+    for entry in sorted(data_folder.rglob("*"), reverse=True):
+        entry.rmdir()
+    data_folder.rmdir()
+    link = _link_on_past_a_walks_end(base, end)
+    (base / "shared" / "l1").symlink_to(link)
+    data_folder.symlink_to(base / "shared" / "l1")
+    assert os.path.realpath(data_folder) == str(base / "theirs")
+    if end == "EACCES":
+        (base / "locked").chmod(0)
+    try:
+        with pytest.raises(private_project.StartRefused) as refused:
+            _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(base / "theirs"))
+    finally:
+        if end == "EACCES":
+            (base / "locked").chmod(0o700)
+
+    assert refused.value.reason == "mount_unchecked"
+    assert refused.value.code == (
+        f"cowork-server: Cowork won't start, because it could not follow the path of {shown} to check that no "
+        "other account's FUSE mount sits at, above or inside it. Start Cowork again"
+    )
+    assert refused.value.__cause__.errno == getattr(errno, end)
+
+
+@posix_only
+def test_a_dotdot_the_start_gates_walk_meets_before_its_end_follows_the_kernels_lookup(start_gate_desktop, monkeypatch):
+    # Only a .. left past a walk's end refuses the start: one met on the way
+    # is one folder up, as the kernel reads it, and a missing name after it
+    # still ends the walk, so a ~/.anton that is the user's link to a folder
+    # not made yet starts.
+    anton_home = start_gate_desktop.anton_home
+    base = anton_home.parent.parent
+    (anton_home.parent / "sub").mkdir()
+    (base / "theirs").mkdir()
+    anton_home.rmdir()
+    anton_home.symlink_to(anton_home.parent / "sub" / ".." / "not-yet")
+
+    _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(base / "theirs"))
+
+    assert get_app_settings().protect_desktop_project_dirs
+
+
 @posix_only
 @pytest.mark.parametrize("top_at", ["elsewhere", "inside-the-loop"])
 def test_a_loop_of_links_on_the_way_refuses_the_start_after_as_many_links_as_linux_follows(

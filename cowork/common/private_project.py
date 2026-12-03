@@ -1868,9 +1868,11 @@ def read_the_start_gate() -> StartGate | None:
 #: the gate judges another account's mount by the table before it looks its
 #: name up, or lists it nowhere, as one made after the table was read. No
 #: lookup of the user's can pass that point, and the rest of the path is
-#: judged by its names (_resolve_beside_others_fuse). Any other error is no
-#: such end, and refuses the start: one the next lookup may not meet, such
-#: as EIO, or ESTALE on a network share, and ELOOP, which
+#: judged by its names (_resolve_beside_others_fuse), unless a ``..`` is
+#: among them, which refuses the start: ``os.path.realpath`` takes a name
+#: it can't look up for no link and walks on past that ``..``. Any other
+#: error is no such end, and refuses the start: one the next lookup may not
+#: meet, such as EIO, or ESTALE on a network share, and ELOOP, which
 #: ``os.path.realpath`` passes, since it follows one link at a time
 #: (_resolve_beside_others_fuse). anton's ``_GATE_WALK_ENDS`` and cowork's
 #: ``GATE_WALK_ENDS`` hold the same errors.
@@ -1903,15 +1905,18 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
     so it goes to a filesystem no other account's program serves. An end
     every lookup of the user's meets there too (_GATE_WALK_ENDS), such as a
     name with nothing at it or a folder the user may not search, ends the
-    walk there, with the rest of the path joined on by name: the server
-    can't follow it further either. A link past _LINKS_FOLLOWED_MAX raises
-    ELOOP, and so does any other error, such as EIO: the kernel's lookup
-    ends with ELOOP there, but ``os.path.realpath``, which the server runs
-    on the Cowork home (cowork.services.skill_links.checks_project_skills),
-    follows one link at a time with no such limit, so it would follow the
-    41st link onto whatever mount it leads to. anton's
-    ``_others_fuse_top_for`` and cowork's ``resolveBesideOthersFuse`` walk a
-    path the same way.
+    walk there, with the rest of the path joined on by name, unless a
+    ``..`` is among the rest: then the error that ended the walk is raised.
+    ``os.path.realpath``, which the server runs on the Cowork home
+    (cowork.services.skill_links.checks_project_skills), takes a name it
+    can't look up for no link and walks on, so past that ``..`` it looks
+    names up again and follows links there that the kernel's lookup never
+    reaches. A link past _LINKS_FOLLOWED_MAX raises ELOOP, and any other
+    error, such as EIO, is raised: the kernel's lookup ends with ELOOP
+    there, but ``os.path.realpath`` follows one link at a time with no such
+    limit, so it would follow the 41st link onto whatever mount it leads
+    to. anton's ``_others_fuse_top_for`` refuses a ``..`` past a walk's end
+    the same way.
     """
     at = "/"
     names = list((path if path.is_absolute() else Path.cwd() / path).parts[1:])
@@ -1931,7 +1936,10 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
                 # Not a link.
                 at = step
                 continue
-            if exc.errno in _GATE_WALK_ENDS:
+            # A ".." still to walk past a walk's end leaves the question
+            # open: the kernel's lookup ends here, but os.path.realpath
+            # takes the name for no link and walks on past that "..".
+            if exc.errno in _GATE_WALK_ENDS and ".." not in names:
                 return _GateReach(real=os.path.normpath(os.path.join(step, *names)), top=None)
             raise
         followed += 1
