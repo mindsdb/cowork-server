@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -51,6 +53,15 @@ def _artifact_owner(folder: Path) -> str | None:
     from cowork.services.artifacts import origin_conversation_id
 
     return origin_conversation_id(data) or None
+
+
+class ArtifactOwnerNotMoved(OSError):
+    """An artifact's owner record couldn't move, so its folder didn't either."""
+
+
+class ArtifactOwnerLost(RuntimeError):
+    """An artifact's folder couldn't move and its owner record couldn't be
+    moved back: callers must stop (a project delete must not go on)."""
 
 
 class TaskObjectService:
@@ -200,12 +211,9 @@ class TaskObjectService:
         rows = self.reconcile_conversation(conversation, source)
         if not rows:
             return 0
-        src_base = _artifacts_base(source)
-        dest_base = _artifacts_base(dest)
-        dest_base.mkdir(parents=True, exist_ok=True)
+        _artifacts_base(dest).mkdir(parents=True, exist_ok=True)
         org_mode = self._org_mode
         creator = str(conversation.created_by) if conversation.created_by else None
-        src_root = None
         resolutions: dict = {}
         if org_mode:
             # Lazy: artifact_ownership imports this module back (lazily too).
@@ -214,20 +222,41 @@ class TaskObjectService:
                 resolve_artifact_owners,
             )
 
-            src_root = project_root_source(source)
             # One query for every row, before the loop.
             resolutions = resolve_artifact_owners(
-                self.session, src_root, [row.ref for row in rows]
+                self.session, project_root_source(source), [row.ref for row in rows]
             )
         rekeys: list[tuple[str, str]] = []
         moved_folders: list[tuple[Path, Path]] = []
+        try:
+            return self._move_owned_rows(
+                rows, source, dest, conversation, creator=creator, resolutions=resolutions,
+                rekeys=rekeys, moved_folders=moved_folders,
+            )
+        finally:
+            # Also when an ArtifactOwnerLost stops the loop: what moved so far is followed.
+            self._follow_moved_folders(
+                source, dest, rekeys=rekeys, moved_folders=moved_folders, conversation_id=conversation.id,
+            )
+
+    def _move_owned_rows(
+        self, rows, source: Project, dest: Project, conversation: Conversation, *, creator: str | None,
+        resolutions: dict, rekeys: list[tuple[str, str]], moved_folders: list[tuple[Path, Path]],
+    ) -> int:
+        """_relocate_artifacts' loop: move each row's folder its creator owns,
+        appending what moved to ``rekeys`` and ``moved_folders``."""
+        org_mode = self._org_mode
+        src_base = _artifacts_base(source)
+        dest_base = _artifacts_base(dest)
         moved = 0
         for row in rows:
             src_folder = src_base / row.ref
             if not src_folder.is_dir():
-                # Folder gone (deleted/already moved) — just retarget the row.
+                # Folder gone (deleted/already moved) — just retarget the row,
+                # committed before the next owner move can roll back.
                 row.project_id = dest.id
                 self.session.add(row)
+                self.session.commit()
                 continue
             if org_mode:
                 # D8: a task carries only what its creator owns. Anything else
@@ -251,17 +280,10 @@ class TaskObjectService:
             row.project_id = dest.id
             row.ref = dest_slug
             self.session.add(row)
+            # Each row's retarget commits with its folder, so a later owner
+            # move's rollback can't undo it.
+            self.session.commit()
             moved += 1
-        self.session.commit()
-        self._follow_moved_folders(
-            source,
-            dest,
-            src_root=src_root,
-            rekeys=rekeys,
-            moved_folders=moved_folders,
-            actor=str(self.session.scope.user_id or creator),
-            conversation_id=conversation.id,
-        )
         return moved
 
     def give_back_artifact(self, source: Project, dest: Project, slug: str) -> str | None:
@@ -289,18 +311,11 @@ class TaskObjectService:
             row.ref = dest_slug
             self.session.add(row)
         self.session.commit()
-        src_root = None
-        if self._org_mode:
-            from cowork.services.artifact_ownership import project_root_source
-
-            src_root = project_root_source(source)
         self._follow_moved_folders(
             source,
             dest,
-            src_root=src_root,
             rekeys=[(slug, dest_slug)] if self._org_mode else [],
             moved_folders=[(src_folder, dest_base / dest_slug)],
-            actor=str(self.session.scope.user_id),
             conversation_id=None,
         )
         return dest_slug
@@ -311,8 +326,21 @@ class TaskObjectService:
         shares, received mark and launches name its folder by project and
         slug, so they follow it. Raises OSError when the folder can't move."""
         dest_base = _artifacts_base(dest)
-        dest_slug = self._unique_slug(dest_base, slug, suffix_id)
-        shutil.move(str(_artifacts_base(source) / slug), str(dest_base / dest_slug))
+        dest_slug = self._unique_slug(dest, dest_base, slug, suffix_id)
+        # The owner record moves first: ownership gates reads, so the folder
+        # never sits at an address with no owner, or under a stale one (ENG-4337).
+        owner_moved = self._move_owner(source, slug, dest, dest_slug)
+        target = dest_base / dest_slug
+        try:
+            # Into an existing folder shutil.move would nest it: refused.
+            if os.path.lexists(target):
+                raise FileExistsError(f"{target} already exists")
+            shutil.move(str(_artifacts_base(source) / slug), str(target))
+        except OSError as exc:
+            if owner_moved and not self._move_owner(dest, dest_slug, source, slug, undo=True):
+                self._log_owner_lost(source, slug, dest, dest_slug)
+                raise ArtifactOwnerLost(f"{source.id}/{slug}") from exc
+            raise
         from cowork.code_sandbox import live_apps_on
 
         if live_apps_on():
@@ -328,25 +356,70 @@ class TaskObjectService:
             )
         return dest_slug
 
+    def _log_owner_lost(self, source: Project, slug: str, dest: Project, dest_slug: str) -> None:
+        """The ERROR a by-hand repair starts from: the folder stayed at
+        ``source``/``slug`` while its owner record sits at ``dest``/``dest_slug``."""
+        owner = None
+        try:
+            from cowork.services.artifact_ownership import project_root_source, resolve_artifact_owner
+
+            owner = resolve_artifact_owner(self.session, project_root_source(dest), dest_slug).owner_user_id
+        except Exception:
+            self.session.rollback()
+        logger.error(
+            "artifact_owner_lost: folder %s/%s kept, its owner record (owner %s) sits at %s/%s",
+            source.id, slug, owner, dest.id, dest_slug,
+            extra={
+                "event": "artifact_owner_lost", "source_project_id": str(source.id), "source_slug": slug,
+                "dest_project_id": str(dest.id), "dest_slug": dest_slug, "owner_user_id": owner,
+                "record_at": f"{dest.id}/{dest_slug}",
+            },
+        )
+
+    def _move_owner(self, source: Project, slug: str, dest: Project, dest_slug: str, *, undo: bool = False) -> bool:
+        """Move ``slug``'s owner record to ``dest_slug`` in ``dest`` (org mode),
+        retried once. True when a record moved. Raises OSError when it can't,
+        so the folder stays put; an undo that fails is logged with its ids."""
+        if not self._org_mode:
+            return False
+        from cowork.services.artifact_ownership import SERVER_ACTOR, project_root_source, rekey_artifact_owner
+
+        actor = str(self.session.scope.user_id or SERVER_ACTOR)
+        source_id, dest_id = source.id, dest.id
+        src_root = project_root_source(source)
+        for attempt in (1, 2):
+            try:
+                return rekey_artifact_owner(self.session, src_root, slug, dest_id, dest_slug, actor_id=actor)
+            except Exception:
+                self.session.rollback()
+                if attempt == 2:
+                    logger.error(
+                        "Could not move an artifact's owner record (undo=%s) from %s/%s to %s/%s",
+                        undo, source_id, slug, dest_id, dest_slug, exc_info=True,
+                    )
+                    if undo:
+                        return False
+                    raise ArtifactOwnerNotMoved(f"{source_id}/{slug}") from None
+        return False
+
     def _follow_moved_folders(
         self,
         source: Project,
         dest: Project,
         *,
-        src_root,
         rekeys: list[tuple[str, str]],
         moved_folders: list[tuple[Path, Path]],
-        actor: str,
         conversation_id: UUID | None,
     ) -> None:
         """What follows artifact folders moved from ``source`` to ``dest``:
-        their location and sort-time rows, the destination's held root, their
-        published pages' links and their owner records. Each step on its own,
-        logged and left to the location checks when it fails."""
+        their location and sort-time rows, the destination's held root and
+        their published pages' links; their owner records moved before the
+        folders (_move_owner). Each step on its own, logged and left to the
+        location checks when it fails."""
         src_base = _artifacts_base(source)
         dest_base = _artifacts_base(dest)
         # Each moved folder's location row follows it (org mode). Plain values
-        # for the log line, as the owner rekeys below keep.
+        # for the log line: a failed write's rollback expires loaded rows.
         if rekeys:
             from cowork.services.artifact_locations import move_locations
 
@@ -399,54 +472,38 @@ class TaskObjectService:
                 )
                 request_project_location_check(artifacts_base=dest_base, scope=scope, project_id=str(dest_id))
         # A published page keeps its link: .published.json moved with the
-        # folder, and its owner record follows. A failed rekey is logged; the
-        # owner's next publish then gets a new link, as a copy would.
+        # folder, and the page's path record follows. A failed rekey is logged;
+        # the owner's next publish then gets a new link, as a copy would.
         from cowork.services.published_page_ownership import rekey_published_page_paths
 
         for old_folder, new_folder in moved_folders:
             rekey_published_page_paths(old_folder, new_folder)
-        # After the index commit: each rekey commits on its own, and must not
-        # commit a half-applied batch of index rows along with it.
-        if rekeys:
-            from cowork.services.artifact_ownership import rekey_artifact_owner
 
-            # Plain values: a failed rekey commit expires every loaded row,
-            # and reading one back needs the session the failure broke.
-            dest_id, dest_name = dest.id, dest.name
-            for old_slug, new_slug in rekeys:
-                try:
-                    rekey_artifact_owner(
-                        self.session, src_root, old_slug, dest_id, new_slug, actor_id=actor
-                    )
-                except Exception:
-                    # The record names the folder at its new address: a name
-                    # collision gives it a new slug in the destination.
-                    logger.warning(
-                        "Could not move the owner of artifact %r to project %r",
-                        old_slug,
-                        dest_name,
-                        exc_info=True,
-                        extra=log_context(
-                            project_id=dest_id, conversation_id=conversation_id, artifact_slug=new_slug,
-                        ),
-                    )
-                    # The next rekey and the caller's own writes need a
-                    # usable session.
-                    self.session.rollback()
-
-    @staticmethod
-    def _unique_slug(dest_base: Path, slug: str, conversation_id: UUID) -> str:
+    def _unique_slug(self, dest: Project, dest_base: Path, slug: str, conversation_id: UUID) -> str:
         """Avoid clobbering an artifact already in the destination by
-        prefixing with a short task id, then a numeric suffix if needed."""
-        if not (dest_base / slug).exists():
+        prefixing with a short task id, then a numeric suffix if needed. A
+        name is taken by any entry, a dangling link included, or (org mode)
+        an owner record, such as a claim whose folder isn't made yet."""
+        def free(name: str) -> bool:
+            return not os.path.lexists(dest_base / name) and name not in self._owned_slugs(dest, name)
+
+        if free(slug):
             return slug
         prefixed = f"{str(conversation_id)[:8]}-{slug}"[:255]
-        if not (dest_base / prefixed).exists():
+        if free(prefixed):
             return prefixed
         i = 2
-        while (dest_base / f"{prefixed}-{i}").exists():
+        while not free(f"{prefixed}-{i}"):
             i += 1
         return f"{prefixed}-{i}"[:255]
+
+    def _owned_slugs(self, dest: Project, name: str) -> set[str]:
+        """``{name}`` when an owner record sits at that address of ``dest``."""
+        if not self._org_mode:
+            return set()
+        from cowork.services.artifact_ownership import project_root_source, resolve_artifact_owner
+
+        return {name} if resolve_artifact_owner(self.session, project_root_source(dest), name).owner_user_id else set()
 
 
 # ── run-boundary attribution ──────────────────────────────────────────────
@@ -515,9 +572,12 @@ def record_new_artifacts(
     listed_ids: ListedIds | None = None,
     sort_times: Mapping[str, float] | None = None,
     untimed: Collection[str] = (),
+    turn_started_at: datetime | None = None,
 ) -> None:
     """Attribute freshly appeared artifacts to this conversation, in the
-    caller's session. Best-effort.
+    caller's session. Best-effort. ``turn_started_at`` (artifact_ownership.
+    turn_clock, read with the before-snapshot) lets another person's row older
+    than the turn be replaced: each slug was absent from that snapshot.
 
     `listed_ids` is what reading the id of every folder of the project
     found, when the diff listed them all (ArtifactChanges.listed_ids); in
@@ -615,11 +675,17 @@ def record_new_artifacts(
                 extra=log_context(project_id=project_id, conversation_id=conversation_id, artifact_slug=slug),
             )
     if org_mode and creator and project_id:
-        from cowork.services.artifact_ownership import record_artifact_owner
+        from cowork.services.artifact_ownership import record_artifact_owner, replace_stale_artifact_owner
 
         for slug in slugs:
             try:
-                record_artifact_owner(session, project_id, slug, creator, action="create")
+                # First writer wins, except over a row provably older than the turn.
+                if turn_started_at is not None:
+                    replace_stale_artifact_owner(
+                        session, project_id, slug, creator, turn_started_at=turn_started_at, action="create"
+                    )
+                else:
+                    record_artifact_owner(session, project_id, slug, creator, action="create")
             except Exception:
                 session.rollback()
                 logger.error(

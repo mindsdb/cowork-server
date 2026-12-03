@@ -98,8 +98,11 @@ def test_org_mode_reconcile_does_not_index_from_rewritten_provenance(tmp_path):
     assert _rows(conversation_id) == {}
 
 
-def test_stale_owner_row_at_the_destination_is_replaced(tmp_path):
-    org_id, owner, stale = str(uuid4()), str(uuid4()), str(uuid4())
+def test_an_owner_row_at_the_destination_name_is_left_alone(tmp_path):
+    """A row at the destination name may be a claim whose folder isn't made
+    yet, never provably stale (ENG-4337): it stays, and the moved folder
+    takes another name with its own owner."""
+    org_id, owner, other = str(uuid4()), str(uuid4()), str(uuid4())
     source, dest = make_project(tmp_path, org_id), make_project(tmp_path, org_id)
     conversation_id = make_conversation(source, owner)
     root = project_root(source)
@@ -108,13 +111,12 @@ def test_stale_owner_row_at_the_destination_is_replaced(tmp_path):
     with Session(_engine()) as raw:
         session = ScopedSession(raw, TenantScope(org_mode=True, org_id=org_id))
         ownership.record_artifact_owner(session, source.id, "mine", owner, action="create")
-        # Left behind by a delete whose attribution cleanup failed.
-        ownership.record_artifact_owner(session, dest.id, "mine", stale, action="create")
+        ownership.record_artifact_owner(session, dest.id, "mine", other, action="create")
 
     assert _relocate(org_id, owner, conversation_id, source.id, dest.id) == 1
 
+    moved_slug = f"{str(conversation_id)[:8]}-mine"
     with Session(_engine()) as raw:
         session = ScopedSession(raw, TenantScope(org_mode=True, org_id=org_id, user_id=owner))
-        assert ownership.resolve_artifact_owner(
-            session, project_root(dest), "mine"
-        ).owner_user_id == owner
+        assert ownership.resolve_artifact_owner(session, project_root(dest), moved_slug).owner_user_id == owner
+        assert ownership.resolve_artifact_owner(session, project_root(dest), "mine").owner_user_id == other

@@ -585,6 +585,8 @@ class ComparisonService:
             )
 
     def _remove_sandbox(self, sandbox: Project) -> None:
+        if _keeps_ownerless_artifacts(self.session, sandbox):
+            return
         _release_project_runtime(sandbox.path)
         try:
             ProjectService(self.session).delete_project(sandbox.id)
@@ -604,9 +606,18 @@ class ComparisonService:
             if side.continued_at is None and _side_running(side, running_elsewhere):
                 raise ComparisonConflictError("Stop both sides before deleting the comparison")
         project_ids = [side.project_id for side in comparison.sides if side.continued_at is None]
+        projects = ProjectService(self.session)
+        # A sandbox holding an artifact no owner record names is kept, and so is
+        # the comparison, so the sandbox stays reachable for a repair (ENG-4337).
+        for project_id in project_ids:
+            try:
+                project = projects.get_project(project_id)
+            except ProjectNotFoundError:
+                continue
+            if is_comparison_sandbox(project.name) and _keeps_ownerless_artifacts(self.session, project):
+                raise ComparisonConflictError(SANDBOX_KEPT_OWNERLESS)
         self.session.delete(comparison)
         self.session.commit()
-        projects = ProjectService(self.session)
         for project_id in project_ids:
             try:
                 project = projects.get_project(project_id)
@@ -621,6 +632,31 @@ class ComparisonService:
                 # The comparison is gone either way; a leftover sandbox is
                 # hidden from every list and is only disk.
                 logger.exception("Could not remove comparison sandbox %s", project_id)
+
+
+def _keeps_ownerless_artifacts(session, sandbox: Project) -> bool:
+    """Whether ``sandbox`` holds an artifact folder no owner record names (a
+    lost record, ENG-4337): then it stays, logged, rather than taking it along."""
+    if not session.scope.org_mode:
+        return False
+    from cowork.services.project_give_back import ownerless_artifacts
+
+    try:
+        kept = ownerless_artifacts(session, sandbox)
+    except Exception:
+        logger.exception("Could not check a comparison sandbox %s for ownerless artifacts; keeping it", sandbox.id)
+        return True
+    if kept:
+        logger.warning(
+            "A comparison sandbox is kept: artifacts in it have no recorded owner",
+            extra={"event": "comparison_sandbox_kept_ownerless", "project_id": str(sandbox.id), "slugs": kept},
+        )
+    return bool(kept)
+
+
+SANDBOX_KEPT_OWNERLESS = (
+    "This comparison is kept because a side holds artifacts with no recorded owner; an administrator must repair them first."
+)
 
 
 _FOLDER_UNSAFE = re.compile(r'[\x00-\x1f/\\:*?"<>|]+')

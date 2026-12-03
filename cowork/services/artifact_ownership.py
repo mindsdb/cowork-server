@@ -24,6 +24,7 @@ import os
 import stat
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -342,16 +343,82 @@ def record_artifact_owner(
     return winner
 
 
+#: The actor the server records when it moves an owner record with no
+#: person behind the request. Records are removed only by explicit server
+#: deletions; a folder removed outside the server keeps its record.
+SERVER_ACTOR = "cowork-server"
+
+
+def turn_clock(session) -> datetime:
+    """When a turn starts, for replace_stale_artifact_owner: the earlier of the
+    database clock (an owner row's created_at) and this server's (rekey's
+    modified_at), so skew only ever makes the check stricter."""
+    import sqlalchemy as sa
+
+    from cowork.db.scoped import ScopedSelect
+
+    # No table, so nothing for the scope to filter: just the database's clock.
+    db_now = session.exec(ScopedSelect(sa.select(sa.func.now(type_=sa.DateTime(timezone=True))))).one()
+    db_now = db_now if isinstance(db_now, (datetime, str)) else db_now[0]
+    if isinstance(db_now, str):
+        db_now = datetime.fromisoformat(db_now)
+    return min(_aware(db_now), datetime.now(timezone.utc))
+
+
+def _aware(when: datetime | None) -> datetime | None:
+    if when is None:
+        return None
+    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+
+
+def replace_stale_artifact_owner(
+    session, project_id, slug: str, owner_user_id: str | None, *, turn_started_at: datetime, action: str
+) -> str | None:
+    """record_artifact_owner at a turn end, for a folder absent from the turn's
+    before-snapshot: another person's row whose created_at and modified_at
+    (rekey moves it) both precede the turn's start named a folder since gone,
+    and is replaced. Never decided from metadata.json."""
+    if _org_scope(session) is None or not owner_user_id or not project_id:
+        return None
+    access = SharedResourceAccess(session)
+    key = artifact_resource_key(project_id, slug)
+    row = access._find(ARTIFACT, key)
+    if row is not None and row.created_by_id != str(owner_user_id) and not row.pending_claim_token:
+        stamps = [stamp for stamp in (_aware(row.created_at), _aware(row.modified_at)) if stamp is not None]
+        if stamps and max(stamps) < turn_started_at:
+            logger.warning(
+                "artifact_owner_replaced_stale project=%s slug=%s kept=%s new=%s",
+                project_id, slug, row.created_by_id, owner_user_id,
+                extra={
+                    "event": "artifact_owner_replaced_stale", "project_id": str(project_id), "artifact_slug": slug,
+                    "previous_owner": row.created_by_id, "owner_user_id": str(owner_user_id),
+                },
+            )
+            access.delete_as(ARTIFACT, key, actor_id=str(owner_user_id))
+    return record_artifact_owner(session, project_id, slug, owner_user_id, action=action)
+
+
+class ArtifactOwnerKeyTaken(RuntimeError):
+    """The destination address already has an owner record (a claim whose
+    folder isn't made yet, say), so the record doesn't move over it."""
+
+
 def rekey_artifact_owner(
     session, source, old_slug: str, new_project_id, new_slug: str, *, actor_id: str
 ) -> bool:
-    """Carry ownership along when a task moves an artifact to another project."""
+    """Carry ownership along when a task moves an artifact to another project.
+    Refuses (ArtifactOwnerKeyTaken) when a record already sits at the new
+    address, which rekey_as would drop as stale (ENG-4337)."""
     if _org_scope(session) is None or not is_project_root(source) or not source.project_id:
         return False
-    row = SharedResourceAccess(session).rekey_as(
+    access = SharedResourceAccess(session)
+    new_key = artifact_resource_key(new_project_id, new_slug)
+    if access._find(ARTIFACT, new_key) is not None:
+        raise ArtifactOwnerKeyTaken(new_key)
+    row = access.rekey_as(
         ARTIFACT,
         artifact_resource_key(source.project_id, old_slug),
-        artifact_resource_key(new_project_id, new_slug),
+        new_key,
         actor_id=actor_id,
     )
     return row is not None

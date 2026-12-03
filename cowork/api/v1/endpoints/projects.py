@@ -752,7 +752,16 @@ async def delete_project(
     scope: TenantScopeDep,
     principal: Principal | None = Depends(get_principal),
     others_work: OthersWorkAction = Query("return"),
+    force: bool = Query(False),
 ):
+    """Delete a project. In MindsHub mode a project whose shared root holds an
+    artifact folder with no recorded owner answers 409, unless an org admin
+    passes ``force=true`` to delete those folders with it (ENG-4337)."""
+    # An artifact folder nobody owns may be someone's whose owner record was
+    # lost: only an org admin's explicit force deletes it with the project.
+    await run_efs_unit(
+        partial(_refuse_ownerless_artifacts, project_id=project_id, principal=principal, force=force), scope=scope
+    )
     # Other people's work is given back before anything is taken down
     # (ENG-4943), so their published pages stay up with their artifacts,
     # unless the owner chose to delete it with the project.
@@ -762,6 +771,34 @@ async def delete_project(
         )
     await _take_down_published_pages(scope, project_id=project_id, principal=principal)
     return await run_efs_unit(partial(_delete_project, project_id=project_id, principal=principal), scope=scope)
+
+
+OWNERLESS_ARTIFACTS_REFUSAL = (
+    "Some artifacts in this project have no recorded owner. An organization admin must delete or repair them first."
+)
+
+
+def _refuse_ownerless_artifacts(
+    session: ScopedSession, *, project_id: UUID, principal: Principal | None, force: bool
+) -> None:
+    """409 when the project's shared root holds an artifact folder with no
+    recorded owner (MindsHub mode), unless an org admin forces the delete."""
+    if not visibility_applies(session.scope):
+        return
+    from cowork.principal import can_manage_org
+    from cowork.services.project_give_back import ownerless_artifacts
+
+    project = _deletable_project(session, project_id=project_id, principal=principal)
+    if not ownerless_artifacts(session, project):
+        return
+    admin = (
+        isinstance(principal, Principal)
+        and principal.user_id == session.scope.user_id
+        and principal.org_id == session.scope.org_id
+        and can_manage_org(principal)
+    )
+    if not (force and admin):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=OWNERLESS_ARTIFACTS_REFUSAL)
 
 
 def _deletable_project(session: ScopedSession, *, project_id: UUID, principal: Principal | None) -> Project:
@@ -799,8 +836,18 @@ def _give_back_before_delete(
         return
     from cowork.services.project_give_back import give_back_for_delete
 
+    from cowork.services.task_objects import ArtifactOwnerLost, ArtifactOwnerNotMoved
+
     project = _deletable_project(session, project_id=project_id, principal=principal)
-    give_back_for_delete(ProjectService(session), project, _project_owner_id(session, project))
+    try:
+        give_back_for_delete(ProjectService(session), project, _project_owner_id(session, project))
+    except (ArtifactOwnerNotMoved, ArtifactOwnerLost, OSError) as e:
+        # A member's artifact that couldn't be given back must not go with the
+        # project; after a lost owner record the next try refuses (409).
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Couldn't give everyone's work back before the delete",
+        ) from e
 
 
 @router.get("/{project_id}/delete-impact", response_model=ProjectDeleteImpact)
@@ -1414,7 +1461,19 @@ def _save_project_sharing(
         raise
     # Whoever the save took out gets their conversations back now, so none
     # of them keeps working in a project no longer shared with them.
-    give_back_unshared(ProjectService(session), project, owner_id)
+    from cowork.services.task_objects import ArtifactOwnerLost
+
+    try:
+        give_back_unshared(ProjectService(session), project, owner_id)
+    except ArtifactOwnerLost as e:
+        # The share is saved and everyone else's work moved, so the people it
+        # added are still told; one artifact needs repair.
+        if notify:
+            _notify_shared(session, project, notify)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The sharing is saved, but some work couldn't be given back and needs an administrator's repair",
+        ) from e
     if notify:
         _notify_shared(session, project, notify)
     return _sharing_view(session, project)
@@ -1506,7 +1565,7 @@ async def remove_project_artifact(
     ref = _artifact_delete_ref(slug)
     await run_db(partial(_require_project_owner, project_id=project_id), scope=scope)
     source, folder = await resolve_artifact_for_request(
-        scope, ref, project_id=project_id, hide_owner_only=False
+        scope, ref, project_id=project_id, enforce_sharing=False
     )
     folder_name = folder.name
     owner_id = await run_db(
@@ -1555,8 +1614,22 @@ def _return_artifact(session: ScopedSession, *, project_id: UUID, folder_name: s
     _require_project_owner(session, project_id=project_id)
     service = ProjectService(session)
     project = service.get_project(project_id)
+    from cowork.services.task_objects import ArtifactOwnerLost, ArtifactOwnerNotMoved
+
     try:
         dest = give_back_artifact(service, project, folder_name, owner_id)
     except FileNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found") from e
+    except ArtifactOwnerLost as e:
+        # The folder stayed but its owner record didn't come back (logged as
+        # artifact_owner_lost): it needs repair by hand, not a retry.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Couldn't give the artifact back, and it needs an administrator's repair",
+        ) from e
+    except (ArtifactOwnerNotMoved, OSError) as e:
+        # Nothing moved: the remove can be tried again.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Couldn't give the artifact back; try again"
+        ) from e
     return dest.id

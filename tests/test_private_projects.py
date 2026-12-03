@@ -395,6 +395,103 @@ def test_giving_one_artifact_back_keeps_its_owner_record(db):
         give_back_artifact(alice, project, "bobs-chart", BOB)
 
 
+def test_a_lost_owner_record_keeps_its_conversation_and_the_rest_still_move(db, monkeypatch, caplog):
+    """ENG-4337: a conversation whose artifact's owner record was lost stays
+    put for this listing, logged; the person's other conversations move."""
+    import logging
+
+    from cowork.services import project_give_back
+    from cowork.services.conversations import ConversationService
+    from cowork.services.task_objects import ArtifactOwnerLost
+
+    project = _svc(db, ALICE).create_project("team-work")
+    _share(db, project, users=[BOB])
+    make = ConversationService(ScopedSession(Session(db), _scope(BOB))).create_conversation
+    first = make(topic="first", project_id=project.id)
+    stuck = make(topic="stuck", project_id=project.id)
+    free = make(topic="free", project_id=project.id)
+    with Session(db) as raw:
+        raw.add(Schedule(
+            title="Bob's", prompt="hi", cadence="daily", next_run_at=datetime.now(timezone.utc),
+            project_id=project.id, model="m", org_id=ORG, created_by=BOB,
+        ))
+        raw.commit()
+    _share(db, project)
+    real = project_give_back.give_back_conversation
+
+    def lost_for_stuck(service, conversation, source, dest):
+        if conversation.id == stuck.id:
+            raise ArtifactOwnerLost("lost")
+        return real(service, conversation, source, dest)
+
+    monkeypatch.setattr(project_give_back, "give_back_conversation", lost_for_stuck)
+    with caplog.at_level(logging.ERROR, logger=project_give_back.logger.name):
+        assert project_give_back.give_back_stranded(_svc(db, BOB), {project.id}) == 2
+
+    # Neither the conversation before the lost one nor those after it, nor his
+    # schedule, is taken back by its rollback.
+    with Session(db) as raw:
+        assert raw.get(Conversation, stuck.id).project_id == project.id
+        assert raw.get(Conversation, first.id).project_id != project.id
+        assert raw.get(Conversation, free.id).project_id != project.id
+        [schedule] = raw.exec(select(Schedule).where(Schedule.created_by == BOB)).all()
+        assert schedule.project_id == raw.get(Conversation, free.id).project_id
+    assert [r for r in caplog.records if getattr(r, "event", None) == "give_back_skipped_owner_lost"]
+
+
+def test_a_lost_undo_on_a_second_artifact_through_the_real_move(db, monkeypatch):
+    """ENG-4337, the real task move: Bob's `chart` moves with its row and
+    owner; `table`'s folder won't move and its owner record won't come back,
+    so it stays in the source with no owner and the conversation stays. The
+    next listing moves the conversation without that folder."""
+    from cowork.models.task_object import TaskObject
+    from cowork.services import artifact_ownership, project_give_back, task_objects
+    from cowork.services.conversations import ConversationService
+
+    project = _svc(db, ALICE).create_project("team-work")
+    _share(db, project, users=[BOB])
+    conversation = ConversationService(ScopedSession(Session(db), _scope(BOB))).create_conversation(
+        topic="bob", project_id=project.id
+    )
+    for slug in ("chart", "table"):
+        _owned_artifact(db, project, BOB, slug, conversation_id=conversation.id)
+    _share(db, project)
+    real_rekey, real_move = artifact_ownership.rekey_artifact_owner, task_objects.shutil.move
+
+    def rekey(session, src, old_slug, *args, **kwargs):
+        if old_slug == "table" and src.project_id != str(project.id):
+            raise RuntimeError("database gone")  # the undo
+        return real_rekey(session, src, old_slug, *args, **kwargs)
+
+    def move(src, dst):
+        if src.endswith("table"):
+            raise PermissionError("read-only store")
+        return real_move(src, dst)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(artifact_ownership, "rekey_artifact_owner", rekey)
+        broken.setattr(task_objects.shutil, "move", move)
+        assert project_give_back.give_back_stranded(_svc(db, BOB), {project.id}) == 0
+
+    with Session(db) as raw:
+        assert raw.get(Conversation, conversation.id).project_id == project.id
+        rows = {r.ref: r.project_id for r in raw.exec(select(TaskObject).where(TaskObject.conversation_id == conversation.id))}
+    [dest_id] = {pid for ref, pid in rows.items() if ref == "chart"}
+    assert dest_id != project.id and rows["table"] == project.id
+    with Session(db) as raw:
+        dest = raw.get(Project, dest_id)
+    assert (Path(dest.path) / ".anton" / "artifacts" / "chart").is_dir()
+    assert _owner_of(db, dest_id, "chart") == BOB
+    assert (Path(project.path) / ".anton" / "artifacts" / "table").is_dir()
+    assert _owner_of(db, project.id, "table") is None
+
+    # The next listing: the conversation goes home; the ownerless folder stays.
+    assert project_give_back.give_back_stranded(_svc(db, BOB), {project.id}) == 1
+    with Session(db) as raw:
+        assert raw.get(Conversation, conversation.id).project_id == dest_id
+    assert (Path(project.path) / ".anton" / "artifacts" / "table").is_dir()
+
+
 def test_unsharing_strands_conversations_that_the_next_listing_gives_back(db):
     from cowork.services.conversations import ConversationService
     from cowork.services.project_give_back import give_back_stranded, stranded_project_ids
@@ -618,9 +715,8 @@ def test_the_migration_backfills_every_org_projects_audience(tmp_path, monkeypat
         migration.downgrade()
         assert "project_access" not in sa.inspect(connection).get_table_names()
         assert "project_selections" not in sa.inspect(connection).get_table_names()
-        assert "owner_only" not in {c["name"] for c in sa.inspect(connection).get_columns("artifact_owner_choices")}
         migration.upgrade()
-        assert "owner_only" in {c["name"] for c in sa.inspect(connection).get_columns("artifact_owner_choices")}
+        assert "project_access" in sa.inspect(connection).get_table_names()
     engine.dispose()
 
 
@@ -1059,9 +1155,13 @@ def test_the_project_owner_gives_someone_elses_artifact_back(client, org):
     assert not (Path(created["path"]) / ".anton" / "artifacts" / "bobs-chart").exists()
 
 
-def test_owner_only_artifacts_are_hidden_from_other_members(client, org, granted_product_permissions):
+def test_other_members_see_an_artifact_only_when_its_sharing_rule_allows(
+    client, org, granted_product_permissions, monkeypatch
+):
+    """ENG-4337: MindsHub's sharing rule, not the project, decides who else
+    lists an artifact in the project's shared base."""
     from cowork.models.artifact_identity import ArtifactIdentity
-    from cowork.models.artifact_owner_choice import ArtifactOwnerChoice
+    from cowork.services import artifact_visibility
 
     created = _create(client, org, ALICE)
     pid = created["id"]
@@ -1085,11 +1185,14 @@ def test_owner_only_artifacts_are_hidden_from_other_members(client, org, granted
             org_id=org, local_artifact_id=artifact_id.hex, owner_keycloak_id=ALICE,
             canonical_artifact_id=f"artifact/{artifact_id}",
         ))
-        raw.add(ArtifactOwnerChoice(
-            org_id=UUID(org), artifact_key=f"artifact/{artifact_id}", access_mode="restricted",
-            published=True, owner_user_id=UUID(ALICE), owner_only=True,
-        ))
         raw.commit()
+    allowed: set[str] = set()
+
+    async def check(keys, scope, **_kw):
+        assert scope.user_id != ALICE, "the owner is never checked"
+        return set(keys) & allowed
+
+    monkeypatch.setattr(artifact_visibility, "sharing_allows_many", check)
 
     def listed(user):
         res = client.get(f"/api/v1/artifacts/?project_id={pid}", headers=_h(org, user))
@@ -1098,6 +1201,8 @@ def test_owner_only_artifacts_are_hidden_from_other_members(client, org, granted
 
     assert "secret" in listed(ALICE)
     assert "secret" not in listed(BOB)
+    allowed.add(f"artifact/{artifact_id}")
+    assert "secret" in listed(BOB)
 
 
 def test_the_project_owner_deletes_someone_elses_artifact(client, org, monkeypatch, granted_product_permissions):
@@ -1116,7 +1221,8 @@ def test_the_project_owner_deletes_someone_elses_artifact(client, org, monkeypat
 
     # Bob's own delete still works the usual way; Alice's goes through remove.
     plain = client.delete(f"/api/v1/artifacts/bobs-chart?project_id={pid}", headers=_h(org, ALICE))
-    assert plain.status_code == 403, plain.text
+    # By name it confirms nothing to a non-owner (ENG-4337).
+    assert plain.status_code == 404, plain.text
     res = client.post(f"/api/v1/projects/{pid}/artifacts/bobs-chart/remove", json={"action": "delete"}, headers=_h(org, ALICE))
     assert res.status_code == 200, res.text
     assert res.json() == {"action": "delete", "moved_to_project_id": None}

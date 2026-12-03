@@ -708,6 +708,11 @@ async def test_a_folder_whose_turn_end_record_was_lost_shows_after_the_sweep(
     with Session(_engine()) as raw:
         project = raw.get(Project, project_id)
         raw.expunge(project)
+    # The turn's owner claim landed; only its held-root row was lost.
+    from cowork.services import artifact_ownership
+
+    with scoped(org, ALICE) as session:
+        artifact_ownership.record_artifact_owner(session, project_id, "report", ALICE, action="create")
     _talked_in(project)
     assert not _held(project_id)
     assert "report" not in _listed_slugs(client, org)

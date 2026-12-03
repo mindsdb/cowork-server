@@ -210,7 +210,16 @@ def _move_conversation(
 
     source = conversation.project
     if body.move_objects and source is not None and dest.id != source.id:
-        TaskObjectService(scoped).relocate_to_project(conversation, source, dest)
+        from cowork.services.task_objects import ArtifactOwnerLost
+
+        try:
+            TaskObjectService(scoped).relocate_to_project(conversation, source, dest)
+        except ArtifactOwnerLost as e:
+            # Logged as artifact_owner_lost; the conversation stays where it was.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Couldn't move this task's artifacts, and one needs an administrator's repair",
+            ) from e
 
     conversation = svc.update_conversation(conversation_id, project_id=dest.id)
     return _serialize_conversation(

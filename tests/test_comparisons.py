@@ -2320,3 +2320,40 @@ def test_an_org_members_comparison_works_on_the_file_store_off_the_default_threa
     deleted = client.delete(f"/api/v1/comparisons/{comparison['id']}", headers=_ORG_MEMBER)
     assert deleted.status_code == 204, deleted.text
     assert client.get(f"/api/v1/comparisons/{comparison['id']}", headers=_ORG_MEMBER).status_code == 404
+
+
+def test_the_continue_route_maps_a_lost_owner_record_to_503(canonical_client, monkeypatch):
+    """ENG-4337: the side's folder couldn't move and its owner record didn't
+    come back; the continue says so instead of a bare 500."""
+    from cowork.services import task_objects
+
+    def lost(*_a, **_kw):
+        raise task_objects.ArtifactOwnerLost("lost")
+
+    body = _create(canonical_client).json()
+    project = _real_project(canonical_client, "continue-lost")
+    monkeypatch.setattr(task_objects.TaskObjectService, "relocate_to_project", lost)
+    r = canonical_client.post(f"/api/v1/comparisons/{body['id']}/sides/a/continue", json={"projectId": project["id"]})
+    assert r.status_code == 503, r.text
+
+
+def test_a_hosted_comparison_holding_an_ownerless_artifact_is_kept(hosted, tmp_path, caplog):
+    """Deleting the comparison never takes an artifact folder no owner record
+    names along with a sandbox (ENG-4337): the delete is refused and the
+    comparison stays, so its sandbox is still reachable for a repair."""
+    import logging
+
+    from cowork.services import comparisons
+    from cowork.services.comparisons import ComparisonConflictError, ComparisonService, SideSpec
+
+    service = ComparisonService(hosted.session)
+    comparison = service.create_comparison(title="t", sides=[SideSpec("kimi"), SideSpec("qwen")])
+    kept = comparison.sides[0].project_id
+    _make_artifact(Path(hosted.session.get(Project, kept).path), "report", str(comparison.sides[0].conversation_id))
+
+    with caplog.at_level(logging.WARNING, logger=comparisons.logger.name), pytest.raises(ComparisonConflictError):
+        service.delete_comparison(comparison.id)
+
+    assert service.get_comparison(comparison.id) is not None
+    assert all(hosted.session.get(Project, side.project_id) is not None for side in comparison.sides)
+    assert [r for r in caplog.records if getattr(r, "event", None) == "comparison_sandbox_kept_ownerless"]

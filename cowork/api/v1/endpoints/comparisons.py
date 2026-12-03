@@ -27,6 +27,7 @@ from cowork.services.comparisons import (
 )
 from cowork.services.comparison_usage import comparison_usage
 from cowork.services.projects import ProjectNameLockBusyError, ProjectNotFoundError
+from cowork.services.task_objects import ArtifactOwnerLost
 
 # AuthenticatedInOrgMode, declared explicitly: ScopedSessionDep already fails
 # closed on its own (MissingTenantScopeError -> 401, cowork/db/scoped.py)
@@ -298,6 +299,12 @@ async def continue_side(
         )
     except (ComparisonNotFoundError, ProjectNotFoundError) as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ArtifactOwnerLost as e:
+        # Logged as artifact_owner_lost: the side's sandbox keeps the folder.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Couldn't carry this side's artifacts, and one needs an administrator's repair",
+        ) from e
     except ComparisonConflictError as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:

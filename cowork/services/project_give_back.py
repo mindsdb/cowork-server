@@ -179,6 +179,20 @@ def _others_conversations(service: ProjectService, project: Project, actor_id: s
     ]
 
 
+def ownerless_artifacts(session, project: Project) -> list[str]:
+    """The artifact folders of ``project``'s shared root no owner record names:
+    never claimed, or one whose record a failed give-back lost."""
+    from cowork.services.artifact_identity import artifact_folders_below
+    from cowork.services.artifact_ownership import project_root_source, resolve_artifact_owners
+
+    source = project_root_source(project)
+    slugs = sorted(artifact_folders_below(base=source.base).found)
+    if not slugs:
+        return []
+    owners = resolve_artifact_owners(session, source, slugs)
+    return [slug for slug, resolution in owners.items() if resolution.unknown]
+
+
 def _others_artifacts(service: ProjectService, project: Project, actor_id: str) -> dict[str, str]:
     """slug -> owner of each artifact of the project's shared root that a
     recorded owner other than ``actor_id`` owns."""
@@ -294,15 +308,32 @@ def give_back_unshared(service: ProjectService, project: Project, owner_id: str 
             destinations[user_id] = personal_project_for(service, user_id, project)
         return destinations[user_id]
 
+    from cowork.services.task_objects import ArtifactOwnerLost
+
+    lost: list[UUID] = []
     for conversation in _others_conversations(service, project, owner_id or ""):
         if conversation.created_by.lower() in keep:
             continue
-        give_back_conversation(service, conversation, project, dest_for(conversation.created_by))
+        conversation_id = conversation.id
+        try:
+            # Commits on success, so a later Lost can't take this one back.
+            give_back_conversation(service, conversation, project, dest_for(conversation.created_by))
+        except ArtifactOwnerLost:
+            # Logged as artifact_owner_lost; the next listing moves it (give_back_stranded).
+            service.session.rollback()
+            logger.error(
+                "A removed member's conversation stays in the project: an artifact's owner record was lost",
+                extra={"event": "give_back_skipped_owner_lost", **log_context(project_id=project.id, conversation_id=conversation_id)},
+            )
+            lost.append(conversation_id)
+            continue
         moved += 1
     for user_id in {s.created_by for s in _others_schedules(service, project, owner_id or "")}:
         if user_id.lower() not in keep:
             give_back_schedules(service, project, user_id, dest_for(user_id))
     service.session.commit()
+    if lost:
+        raise ArtifactOwnerLost(f"{len(lost)} conversations of {project.id} kept")
     return moved
 
 
@@ -357,10 +388,25 @@ def give_back_stranded(service: ProjectService, project_ids: set[UUID]) -> int:
         source = service.session.get(Project, project_id)
         if source is None:
             continue
+        from cowork.services.task_objects import ArtifactOwnerLost
+
         try:
             dest = personal_project_for(service, user_id, source)
             for conversation in by_project.get(project_id, []):
-                give_back_conversation(service, conversation, source, dest)
+                conversation_id = conversation.id
+                try:
+                    # Commits on success, so a later Lost can't take this one back.
+                    give_back_conversation(service, conversation, source, dest)
+                except ArtifactOwnerLost:
+                    # Logged as artifact_owner_lost. Only this conversation's
+                    # uncommitted bits go; the next listing moves it without the
+                    # ownerless folder, which the project delete's 409 protects.
+                    service.session.rollback()
+                    logger.error(
+                        "A conversation stays in a project its person no longer sees: an artifact's owner record was lost",
+                        extra={"event": "give_back_skipped_owner_lost", **log_context(project_id=project_id, conversation_id=conversation_id)},
+                    )
+                    continue
                 moved += 1
             give_back_schedules(service, source, user_id, dest)
             service.session.commit()
