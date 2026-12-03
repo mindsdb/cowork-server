@@ -48,7 +48,8 @@ _STARTS_A_BLOCK = re.compile(r"( {4}|\t)|\s*([-*+][ \t]|\d+[.)][ \t]|#|\||```|~~
 _TAG_START = re.compile(r"<(?=[A-Za-z/!?])")
 # A line that opens or closes a fenced code block: its fence and what follows it.
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
-# Room kept in each part for closing a code block the split cuts through and reopening it in the next.
+# Room first kept in each part for closing a code block the split cuts through and reopening it in the
+# next; more is kept when the fences carried need it.
 _FENCE_ROOM = 80
 
 
@@ -74,7 +75,14 @@ def split_text(text: str, limit: int = MAX_PART_UNITS) -> list[str]:
     each Teams message is rendered on its own."""
     if _units(text) <= limit:
         return [text]
-    return _carry_fences(_split(text, limit - _FENCE_ROOM))
+    room = _FENCE_ROOM
+    while room < limit:
+        parts = _carry_fences(_split(text, limit - room))
+        over = max(_units(part) for part in parts) - limit
+        if over <= 0:
+            return parts
+        room += over
+    return _split(text, limit)
 
 
 def _split(text: str, limit: int) -> list[str]:
