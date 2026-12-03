@@ -9898,9 +9898,11 @@ def test_a_folder_the_user_may_search_but_not_list_lets_the_start_go_on_where_an
     # A /home of mode 0711, which the user may search but not list, with
     # another account's sshfs mount in that account's own home folder. /home
     # holds no other account's mount as an entry of its own, so the gate
-    # walks through it by name and lists nothing, and the start goes on.
-    # Before, the gate listed every folder on the way where such a mount sat
-    # below another name, and refused this start on every launch.
+    # walks through it by name, and the start goes on. Its listing fails, so
+    # the gate looks once at the other account's home folder to tell that
+    # the user's walk doesn't stand in it. Before 1cebe0481, the gate listed
+    # every folder on the way where such a mount sat below another name,
+    # and refused this start on every launch.
     homes = start_gate_desktop.cowork_home.parent.parent
     top = homes / "someone-else" / "remote"
     top.mkdir(parents=True)
@@ -9998,6 +10000,173 @@ def test_a_top_inside_another_accounts_top_is_passed_over_and_the_outer_top_refu
 
     assert refused.value.code.startswith(
         f"cowork-server: Cowork won't start, because another account's FUSE mount at {outer} sits at, above or inside "
+    )
+
+
+@posix_only
+def test_the_start_gate_compares_its_walk_with_no_top_inside_another_top_and_none_at_the_root_folder():
+    # The outer top refuses the start before the walk reaches a top inside
+    # it, and a top at / holds every path, so the walk compares its folders
+    # with neither, and never looks at a folder on another account's mount.
+    tops = frozenset({"/", "/a", "/a/b", "/a/b/c", "/a-b/c", "/x/y", "/x/y/z"})
+
+    placed = private_project.StartGate(tops=tops).placed
+
+    assert [top.top for top in placed] == ["/a", "/a-b/c", "/x/y"]
+    assert placed[1].names == ("/", "a-b", "c")
+
+
+def _lstat_failing_at(monkeypatch, path: Path, error: int) -> None:
+    """Make every lstat of ``path``, by text or by bytes, fail with ``error``."""
+    real_lstat = os.lstat
+
+    def lstat(name, *args, **kwargs):
+        if os.fsdecode(os.fspath(name)) == str(path):
+            raise OSError(error, os.strerror(error), str(path))
+        return real_lstat(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+def _looks_at_or_below(monkeypatch, path: Path) -> list[str]:
+    """The list of every look by path, by text or by bytes, at or below ``path`` from now on, each of which goes on: an lstat, a stat, a readlink, a listing or an open."""
+    looked: list[str] = []
+    for name in ("lstat", "stat", "readlink", "listdir", "scandir", "open"):
+        real = getattr(os, name)
+
+        def look(target=".", *args, _real=real, **kwargs):
+            if isinstance(target, (str, bytes, os.PathLike)):
+                text = os.fsdecode(os.fspath(target))
+                if text == str(path) or text.startswith(f"{path}/"):
+                    looked.append(text)
+            return _real(target, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, look)
+    return looked
+
+
+def _beside_another_accounts_home(tmp_path) -> tuple[Path, Path, Path]:
+    """The user's Cowork home at ``<base>/user/.cowork``, made, and another account's home folder at ``<base>/someone-else`` with that account's mount top at ``remote`` in it, made, as ``(base, Cowork home, top)``."""
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "user" / ".cowork"
+    home.mkdir(parents=True)
+    top = base / "someone-else" / "remote"
+    top.mkdir(parents=True)
+    return base, home, top
+
+
+@posix_only
+def test_the_start_gate_looks_at_nothing_of_another_accounts_where_the_folder_on_the_way_lists_both_names(
+    tmp_path, monkeypatch
+):
+    # Another account keeps its sshfs mount at <base>/someone-else/remote,
+    # in its own home folder beside the user's, and can mount its own
+    # filesystem on that home folder at any time. The folder that holds
+    # both home folders lists both names byte for byte, so they are two
+    # entries and the user's walk never stands in the other account's
+    # folder, and the gate looks at nothing there. So a program that
+    # account mounts there after the gate read the table, and never
+    # answers, can't hold the start. Before, the gate looked at every
+    # folder above each such mount, wherever it was.
+    base, home, top = _beside_another_accounts_home(tmp_path)
+    _no_look_at_or_below(monkeypatch, base / "someone-else")
+
+    private_project.StartGate(tops=frozenset({str(top)})).refuse([home, base / "user" / ".anton"])
+
+
+@posix_only
+def test_the_start_gate_looks_at_another_accounts_folder_once_per_start_and_at_nothing_below_it(tmp_path, monkeypatch):
+    # Where the folder on the user's way can't be listed, such as a /home
+    # the user may search but not list, the gate looks at the other
+    # account's home folder there, to tell by its device and inode whether
+    # the user's walk stands in it by another spelling. It looks once per
+    # start, though a start judges its folders in up to three calls, and at
+    # nothing below that folder, however deep that account's mounts sit.
+    # Before, each call looked at every folder above each such mount, by
+    # its whole path, so a few hundred deep mounts slowed every start.
+    base, home, top = _beside_another_accounts_home(tmp_path)
+    theirs = top.parent
+    deep = theirs.joinpath(*["d"] * 200, "remote")
+    deep.mkdir(parents=True)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    looked = _looks_at_or_below(monkeypatch, theirs)
+    gate = private_project.StartGate(tops=frozenset({str(top), str(deep)}))
+
+    for _ in range(3):
+        gate.refuse([home, base / "user" / ".anton"])
+
+    assert looked == [str(theirs)]
+
+
+@posix_only
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["eio", "estale"])
+def test_a_failed_look_at_a_folder_that_holds_another_accounts_fuse_mount_refuses_the_start_naming_that_folder(
+    tmp_path, monkeypatch, error
+):
+    # Where the gate must look at another account's folder to tell whether
+    # the user's walk stands in it, and that look fails with an error that
+    # ends no lookup of the user's, such as EIO from a disk or ESTALE from a
+    # network share, the gate can't tell, so the start is refused, and the
+    # refusal names that folder and the mount it holds. Before, the refusal
+    # said that Cowork could not follow the path of the data folder, which
+    # names neither the folder that failed nor the mount.
+    base, home, top = _beside_another_accounts_home(tmp_path)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, top.parent, error)
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(top)})).refuse([home])
+
+    assert refused.value.reason == "mount_unchecked"
+    assert refused.value.code == (
+        f"cowork-server: Cowork won't start, because it could not look at {top.parent}, which holds another "
+        f"account's FUSE mount at {top}, to tell whether the way to {private_project.shown_from_home(home)} passes "
+        "through that folder. Start Cowork again"
+    )
+    assert refused.value.__cause__.errno == error
+
+
+@posix_only
+@pytest.mark.parametrize("error", [errno.ENOENT, errno.EACCES, errno.ENOTCONN], ids=["enoent", "eacces", "enotconn"])
+def test_a_look_at_a_folder_that_holds_another_accounts_fuse_mount_that_ends_as_a_lookup_ends_lets_the_start_go_on(
+    tmp_path, monkeypatch, error
+):
+    # A look at that folder that ends as every lookup of the user's ends
+    # there, such as at a folder removed after the gate read the table, one
+    # the user may not search, or a FUSE mount whose program is gone, shows
+    # that no walk of the user's stands in it, and the start goes on.
+    base, home, top = _beside_another_accounts_home(tmp_path)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, top.parent, error)
+
+    private_project.StartGate(tops=frozenset({str(top)})).refuse([home])
+
+
+@posix_only
+def test_another_accounts_fuse_mount_at_the_root_folder_refuses_the_start_with_no_lookup(tmp_path, monkeypatch):
+    # A FUSE mount another account made at / holds every path, so the gate
+    # refuses the start at once, naming it, and looks nothing up, since
+    # every lookup would ask that account's program.
+    home = Path(os.path.realpath(tmp_path)) / "user" / ".cowork"
+    home.mkdir(parents=True)
+    looked: list[str] = []
+    for name in ("lstat", "stat", "readlink", "listdir", "scandir", "open"):
+        real = getattr(os, name)
+
+        def look(*args, _real=real, **kwargs):
+            looked.append(repr(args[:1]))
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(os, name, look)
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({"/"})).refuse([home])
+    monkeypatch.undo()
+
+    assert looked == []
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code.startswith(
+        "cowork-server: Cowork won't start, because another account's FUSE mount at / sits at, above or inside "
     )
 
 
