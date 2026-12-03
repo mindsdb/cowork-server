@@ -37,9 +37,6 @@ BOT_SCOPE = "https://api.botframework.com/.default"
 # its default markdown shows only bold, italic and links. The Teams SDK marks it public preview, so
 # "markdown" is the fallback if Microsoft changes it.
 TEXT_FORMAT = "extendedmarkdown"
-# Extended markdown hides code holding a "<", as PROTECTED_n, and shows it escaped as "&lt;". A reply
-# with such code goes as plain text, which Teams shows as written and renders nothing in.
-PLAIN_FORMAT = "plain"
 
 # Teams takes a bot message up to about 100 KB counted in UTF-16, and Microsoft advises 80 KB. A reply
 # is split by its size after formatting: escaping tags can make a part four times longer.
@@ -49,40 +46,175 @@ MAX_PART_UNITS = 38_000
 _STARTS_A_BLOCK = re.compile(r"( {4}|\t)|\s*([-*+][ \t]|\d+[.)][ \t]|#|\||```|~~~|>)")
 # A "<" that could open an HTML tag or comment: <img, <svg, </p>, <!--, <?xml.
 _TAG_START = re.compile(r"<(?=[A-Za-z/!?])")
-# A "<" that could open a tag, after a backtick on the same line with none between: inline code.
-_INLINE_CODE_TAG = re.compile(r"`[^`\n]*<[A-Za-z/!?]")
 # A line that opens or closes a fenced code block: its fence and what follows it.
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 # Room first kept in each part for closing a code block the split cuts through and reopening it in the
 # next; more is kept when the fences carried need it.
 _FENCE_ROOM = 80
 
+# The "!"s before a "[": they make it an image when its text closes and a "(" or "[" follows.
+_IMAGE_MARK = re.compile(r"!+(?=\[)")
+_AFTER_IMAGE_TEXT = re.compile(r"[ \t]*\n?[ \t]*[(\[]")
+# "[label]: address" at the start of a line, in a quote or list item too, defines a reference, which
+# makes a lone "![label]" an image too.
+_REFERENCE_DEFINITION = re.compile(r"^(?:[ \t]*(?:>|[-*+]|\d{1,9}[.)]))*[ \t]*\[[^\]\n]+\]:", re.M)
+_BLANK_LINE = re.compile(r"\n[ \t]*\n")
+_QUOTE = re.compile(r" {0,3}> ?")
+# A list item's marker: its indent, the marker (a number for a numbered list) and the space after it.
+_ITEM = re.compile(r"( *)(?:[-*+]|(\d{1,9})[.)])(?: {1,4}(?! )|$)")
+_FENCE_LINE = re.compile(r"( *)(`{3,}|~{3,})(.*)")
+# An HTML tag, quoted attributes included, or a code span. A tag comes first, as in Markdown, so a
+# backtick inside its attribute doesn't open code.
+_TAG_OR_CODE = re.compile(
+    r"""<[A-Za-z/!?][^>"']*(?:(?:"[^"]*"|'[^']*')[^>"']*)*>?"""
+    r"|(?<![`\\])(?P<ticks>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=ticks)(?!`)",
+    re.S,
+)
 
-def without_images(text: str) -> str:
-    """TEXT with each markdown image turned into a plain link, and each HTML tag shown as text.
+
+def teams_markdown(text: str) -> str:
+    """TEXT as Teams' extended markdown shows it as written, with nothing a reader's Teams would fetch.
 
     An agent's answer can carry text a document planted, and an image would make every reader's
-    Teams fetch its address, carrying whatever the answer put in it, without a click. That covers
-    <img>, <svg><image>, <video poster>, <picture>, <input type=image> and style="url(...)", so no
-    tag is let through. Code is filtered too: telling code apart the way Markdown does is easy to
-    get wrong (an unclosed ```, escaped backticks, a backtick inside an attribute), so in code an
-    image shows as a link and a tag starts with &lt;."""
-    return _TAG_START.sub("&lt;", re.sub(r"!+(?=\[)", "", text))
+    Teams fetch its address, carrying whatever the answer put in it, without a click. So image
+    syntax is taken out everywhere, code included, which doesn't depend on finding the code. Outside
+    code, a "<" that could open a tag is escaped, covering <img>, <svg><image>, <video poster> and the
+    rest; code is left as written. Where it's unclear what is code, text counts as outside it, so a
+    miss shows a "&lt;" rather than letting a tag through.
+
+    Teams hides code holding a "<" under a numbered list (as PROTECTED_n), so such a block is moved
+    to the top level."""
+    out: list[str] = []
+    prose: list[str] = []
+    lines = _without_image_marks(text).split("\n")
+    item_indent, numbered, after_blank = 0, False, True
+    at = 0
+    while at < len(lines):
+        line = lines[at]
+        if line.strip() and not _QUOTE.match(line):
+            item = _ITEM.match(line)
+            if item:
+                item_indent = item.end()
+                numbered = bool(item[2]) or (numbered and bool(item[1]))
+            elif after_blank and not line[:1].isspace():
+                item_indent, numbered = 0, False
+        after_blank = not line.strip()
+        opened = _fence_opening(line, item_indent)
+        if opened is None:
+            prose.append(line)
+            at += 1
+            continue
+        if prose:
+            out.append(_escape_outside_code("\n".join(prose)))
+            prose = []
+        quotes, indent, fence, movable = opened
+        block = [line]
+        at += 1
+        while at < len(lines) and not _leaves_block(lines[at], quotes, min(indent, item_indent) if indent else 0):
+            block.append(lines[at])
+            at += 1
+            if _closes(block[-1], quotes, fence):
+                break
+        if movable and numbered and any("<" in code for code in block):
+            block = [code[min(indent, len(code) - len(code.lstrip(" "))):] for code in block]
+        out.extend(block)
+        if indent == 0 and not quotes:
+            item_indent, numbered = 0, False
+    if prose:
+        out.append(_escape_outside_code("\n".join(prose)))
+    return "\n".join(out)
 
 
-def has_code_with_tags(text: str) -> bool:
-    """Whether TEXT has code, fenced or inline, with a "<" that could open a tag. A miss either way is
-    safe: the reply goes out filtered, or as plain text."""
-    fence = None
-    for line in text.split("\n"):
-        match = _FENCE.fullmatch(line)
-        if fence is None and match and not (match[1][0] == "`" and "`" in match[2]):
-            fence = match[1]
-        elif fence and match and match[1][0] == fence[0] and len(match[1]) >= len(fence) and not match[2].strip():
-            fence = None
-        elif _TAG_START.search(line) if fence else _INLINE_CODE_TAG.search(line):
-            return True
-    return False
+def _without_image_marks(text: str) -> str:
+    referenced = _REFERENCE_DEFINITION.search(text) is not None
+    ends = _bracket_ends(text)
+
+    def unmarked(mark: re.Match[str]) -> str:
+        end = ends.get(mark.end())
+        if referenced or end == -1:
+            return ""
+        if end is None or not _AFTER_IMAGE_TEXT.match(text, end + 1):
+            return mark[0]
+        return ""
+
+    return _IMAGE_MARK.sub(unmarked, text)
+
+
+def _bracket_ends(text: str) -> dict[int, int]:
+    """Where each "[" in TEXT closes: -1 when a backtick or "<" comes first, since Markdown might
+    close it elsewhere, and not listed when it stays open to the end of its paragraph."""
+    ends: dict[int, int] = {}
+    opened: list[int] = []
+    at = 0
+    while at < len(text):
+        char = text[at]
+        if char == "\\":
+            at += 2
+            continue
+        if char == "[":
+            opened.append(at)
+        elif char == "]" and opened:
+            ends[opened.pop()] = at
+        elif char in "`<":
+            ends.update(dict.fromkeys(opened, -1))
+            opened.clear()
+        elif char == "\n" and _BLANK_LINE.match(text, at):
+            opened.clear()
+        at += 1
+    return ends
+
+
+def _quoted(line: str) -> tuple[int, str]:
+    quotes = 0
+    while quote := _QUOTE.match(line):
+        quotes += 1
+        line = line[quote.end():]
+    return quotes, line
+
+
+def _fence_opening(line: str, item_indent: int) -> tuple[int, int, str, bool] | None:
+    """For a LINE that opens a code block: its quote depth, the fence's indent, the fence, and whether
+    the block may move to the top level. A fence indented past where a list item's content may start
+    is indented code, and isn't recognised."""
+    quotes, rest = _quoted(line)
+    item = _ITEM.match(rest)
+    on_marker = item is not None and item.end() < len(rest)
+    if on_marker:
+        rest = " " * item.end() + rest[item.end():]
+    fence = _FENCE_LINE.fullmatch(rest)
+    if fence is None or (fence[2][0] == "`" and "`" in fence[3]):
+        return None
+    indent = len(fence[1])
+    if not on_marker and indent > 3 and (quotes or indent > item_indent + 3):
+        return None
+    return quotes, indent, fence[2], not quotes and not on_marker and indent > 0
+
+
+def _leaves_block(line: str, quotes: int, indent: int) -> bool:
+    """Whether LINE is past the end of a code block: outside its quote, or left of its list item."""
+    depth, rest = _quoted(line)
+    if depth < quotes:
+        return True
+    return bool(rest.strip()) and len(rest) - len(rest.lstrip(" ")) < indent
+
+
+def _closes(line: str, quotes: int, fence: str) -> bool:
+    rest = _quoted(line)[1].strip()
+    return len(rest) >= len(fence) and set(rest) == {fence[0]}
+
+
+def _escape_outside_code(text: str) -> str:
+    def escaped(match: re.Match[str]) -> str:
+        return match[0] if match["ticks"] else _TAG_START.sub("&lt;", match[0])
+
+    parts: list[str] = []
+    at = 0
+    for match in _TAG_OR_CODE.finditer(text):
+        parts.append(_TAG_START.sub("&lt;", text[at:match.start()]))
+        parts.append(escaped(match))
+        at = match.end()
+    parts.append(_TAG_START.sub("&lt;", text[at:]))
+    return "".join(parts)
 
 
 def _units(text: str) -> int:
@@ -287,14 +419,11 @@ class TeamsClient:
 
         ``mention``, a member's (id, name), @mentions them ahead of the text, so Teams notifies them.
         ``stream_id``, from ``status``, posts it as that stream's final message instead. The text is
-        sent in Teams' extended markdown (TEXT_FORMAT), or as written in plain text when its code holds
-        a tag (PLAIN_FORMAT). A text too long once formatted goes out as that message and then further
-        replies in the thread; one of those failing raises TeamsPartlySent, since the first is out.
+        sent in Teams' extended markdown (TEXT_FORMAT), as ``teams_markdown`` formats it. A text too long
+        once formatted goes out as that message and then further replies in the thread; one of those
+        failing raises TeamsPartlySent, since the first is out.
         """
-        plain = has_code_with_tags(text)
-        text_format = PLAIN_FORMAT if plain else TEXT_FORMAT
-        # Plain text shows a fence as written, so one carried into the next part would be shown too.
-        first, *rest = _split(text, MAX_PART_UNITS) if plain else split_text(without_images(text))
+        first, *rest = split_text(teams_markdown(text))
         activity = MessageActivityInput(text=first)
         if mention:
             member_id, name = mention
@@ -305,7 +434,7 @@ class TeamsClient:
             activity = MessageActivityInput(text=f"{tag}{gap}{first}").add_mention(
                 Account(id=member_id, name=name), text=html.escape(name, quote=False), add_text=False
             )
-        activity = activity.with_text_format(text_format)
+        activity = activity.with_text_format(TEXT_FORMAT)
         conversations = self._conversations(service_url)
         if stream_id:
             activity.reply_to_id = activity_id
@@ -319,7 +448,7 @@ class TeamsClient:
         for posted, part in enumerate(rest, start=1):
             try:
                 await conversations.reply_to_activity(
-                    conversation_id, activity_id, MessageActivityInput(text=part).with_text_format(text_format)
+                    conversation_id, activity_id, MessageActivityInput(text=part).with_text_format(TEXT_FORMAT)
                 )
             except Exception as error:
                 raise TeamsPartlySent(posted) from error
