@@ -8968,6 +8968,43 @@ def test_the_start_gate_refuses_another_accounts_fuse_mount_at_above_or_inside_e
 
 
 @posix_only
+@pytest.mark.parametrize(
+    ("folder", "name"),
+    [
+        ("database", "cowork.db"),
+        ("database", "cowork.db-journal"),
+        ("database", "cowork.db-wal"),
+        ("master_key", ".master_key"),
+        ("cowork_home", ".env"),
+        ("anton_home", ".env"),
+        ("oauth_state", "oauth_state.json"),
+    ],
+)
+def test_the_start_gate_refuses_another_accounts_fuse_mount_on_a_file_the_server_reads_or_writes(
+    start_gate_desktop, monkeypatch, folder, name
+):
+    # fusermount mounts on a regular file too. Another account that can
+    # write a data folder can make its own file at the database's name, at
+    # one of its recovery files, at the master key's or a .env file's, and
+    # mount its filesystem there, so its program gets the pages SQLite
+    # writes, serves the key, or serves the settings. Such a mount sits
+    # inside the folder, so the gate refuses the start before anything
+    # opens the file. Before, the database check judged only the folder's
+    # mount, and an existing key was read by its reported owner.
+    top = getattr(start_gate_desktop, folder) / name
+    top.write_bytes(b"")
+    top.chmod(0o600)
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(top))
+
+    assert refused.value.reason == "others_fuse"
+    assert f" at {private_project.shown_from_home(top)}, inside {private_project.shown_from_home(top.parent)}," in (
+        refused.value.code
+    )
+
+
+@posix_only
 def test_the_start_gate_names_where_the_mount_sits():
     home = Path.home()
     gate = private_project.StartGate(tops=frozenset({str(home / ".cowork" / "data-vault")}))
