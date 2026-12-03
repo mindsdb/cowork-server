@@ -10137,10 +10137,10 @@ def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_fro
     # or ".anton " lets the user's ~/.anton start. Two listed names that are
     # one name once NFC-normalized and case-folded refuse the start instead
     # (test_a_listed_name_that_folds_to_another_accounts_fuse_mounts_own_name_refuses_the_start).
-    # That fold is Python's str.casefold, which keeps a dotless i (U+0131)
-    # apart from i, as Linux's CIFS nocase table and the NTFS upcase table
-    # do, so another account's mount on mine spelled with a dotless i lets
-    # the user's mine start too, though both names are MINE in upper case.
+    # That fold is NFC, then Python's str.casefold, which keeps a dotless i
+    # (U+0131) apart from i, so another account's mount on mine spelled with
+    # a dotless i lets the user's mine start too, though both names are MINE
+    # in upper case.
     folder = start_gate_desktop.anton_home.parent / name
     folder.mkdir(exist_ok=True)
     _listing_of(monkeypatch, folder.parent, sorted({*os.listdir(folder.parent), variant}))
