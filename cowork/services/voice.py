@@ -14,8 +14,7 @@ The session is fixed here: GPT-Live's prompt (``VOICE_PROMPT``) and client
 delegation. GPT-Live's client delegation carries no task text, so the web app
 takes the request from the person's transcript.
 
-Which inference: this deployment's own (``default_turn_minds_api_host``), the
-one its turns use, so a PR environment calls its own and not dev's.
+Voice uses the API origin passed by the desktop or the hosted deployment's own inference.
 """
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 from pydantic import Field
 
-from cowork.common.settings.app_settings import default_turn_minds_api_host
+from cowork.common.settings.app_settings import caller_inference_origin
 from cowork.schemas.base import CamelResponse
 from cowork.services.providers import minds_chat_base_url
 
@@ -143,7 +142,7 @@ class VoiceError(Exception):
 
 
 def live_sessions_url() -> str:
-    return f"{minds_chat_base_url(default_turn_minds_api_host())}/live/sessions"
+    return f"{minds_chat_base_url(caller_inference_origin())}/live/sessions"
 
 
 def _client() -> httpx.AsyncClient:

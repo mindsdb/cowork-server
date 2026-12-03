@@ -268,6 +268,10 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
     _RawRead("cowork/cli.py", "main", "COWORK_EXPORT_RENDER_URL"): (
         "runs before the scrub, to keep the PDF setting the server started with"
     ),
+    _RawRead("cowork/cli.py", "main", _WHOLE_ENVIRONMENT): (
+        "runs before the scrub: a copy of the environment the server started with, and a pass that drops "
+        "each name load_dotenv added under another spelling of a started name"
+    ),
     _RawRead("cowork/common/settings/app_settings.py", "AppSettings", "COWORK_SERVER_OWNER"): (
         "a field default, evaluated at import, before the scrub"
     ),
@@ -548,7 +552,7 @@ def test_no_new_raw_read_of_a_scrubbed_variable():
 _LAUNCH = """
 import json, os, subprocess, sys
 import uvicorn
-uvicorn.run = lambda *a, **k: None
+uvicorn.Server.run = lambda self, *a, **k: setattr(self, "started", True)
 import cowork
 from cowork import cli
 cli.main()

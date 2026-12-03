@@ -27,11 +27,13 @@ from cowork.db.scoped import (
 from cowork.db.units import FilesystemBusy, run_db
 from cowork.handlers.turn_errors import MODEL_UNAVAILABLE_CODES
 from cowork.models.schedule import Schedule, ScheduleRun
+from cowork.schedule_lifecycle import ScheduleEvent, apply
 from cowork.schedule_timing import missed_slots, next_future_occurrence
 from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus, RunTrigger, resolve_schedule_model
 from cowork.services.schedules import (
     AbandonedTurn,
     ScheduleBusy,
+    ScheduleGone,
     ScheduleRunService,
     ScheduleService,
     OrgRunsAtLimit,
@@ -138,7 +140,7 @@ _MISSED_RUN_LOOKBACK = timedelta(days=7)
 
 def _advance_next_run_at(schedule: Schedule, session) -> None:
     if schedule.cadence == Cadence.once:
-        schedule.enabled = False
+        apply(schedule, ScheduleEvent.one_off_ran)
         session.add(schedule)
         return
 
@@ -264,6 +266,7 @@ class _ScheduledTurn:
     model: str | None
     project_id: UUID | None
     disabled_connections: list[dict] | None = None
+    timezone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -391,8 +394,9 @@ class _TurnEvidence:
     # What the turn handed the browser to a person for (its hand-over's
     # reason), when it did. A scheduled run has nobody to take it.
     handed_over: str | None = None
-    # Whether a change the agent asked approval for went unapproved.
-    writes_refused: bool = False
+    # One entry per change the agent asked approval for that went unapproved:
+    # the change in a line, or "" where the card gave none.
+    refused_writes: tuple[str, ...] = ()
     blocked_connector: str | None = None
 
 
@@ -449,6 +453,24 @@ _WRITES_REFUSED_ERROR = (
     "Run stopped short: a change needed approval, and nobody approved it while the run waited, "
     "so it wasn't made. Open the run to see the change, then run the task now and approve it there."
 )
+# Each change is already capped by anton to its first few paths; this bounds
+# a run that refused several.
+_REFUSED_WRITES_MAX_CHARS = 400
+
+
+def _writes_refused_error(refused: tuple[str, ...]) -> str:
+    """The refused-write error, naming each change whose card said what it was."""
+    named = [change for change in refused if change]
+    if not named:
+        return _WRITES_REFUSED_ERROR
+    changes = "; ".join(named)
+    if len(changes) > _REFUSED_WRITES_MAX_CHARS:
+        changes = changes[: _REFUSED_WRITES_MAX_CHARS - 1].rstrip() + "…"
+    made = "it wasn't made" if len(refused) == 1 else "they weren't made"
+    return (
+        f"Run stopped short: it needed approval to {changes}, and nobody approved it while the run waited, "
+        f"so {made}. Open the run to see the change, then run the task now and approve it there."
+    )
 
 
 def _classify(evidence: _TurnEvidence) -> _AttemptEnd:
@@ -461,9 +483,11 @@ def _classify(evidence: _TurnEvidence) -> _AttemptEnd:
             # The agent ends its turn once nobody takes the browser, so the
             # turn reads as finished though its work stopped at that step.
             return _AttemptEnd(outcome=AttemptOutcome.failed_during_execution, error=_hand_over_error(evidence.handed_over))
-        if evidence.writes_refused:
+        if evidence.refused_writes:
             # Ranked above a limit: a lost write is the bigger surprise.
-            return _AttemptEnd(outcome=AttemptOutcome.writes_refused, error=_WRITES_REFUSED_ERROR)
+            return _AttemptEnd(
+                outcome=AttemptOutcome.writes_refused, error=_writes_refused_error(evidence.refused_writes),
+            )
         if evidence.blocked_connector is not None:
             return _AttemptEnd(
                 outcome=AttemptOutcome.connector_blocked,
@@ -519,9 +543,7 @@ def claim_manual_run(session: ScopedSession, schedule_id: UUID, *, trial: bool =
 
 def abandon_manual_run(session: ScopedSession, run_id: UUID, error: str) -> None:
     """Finish a claimed Run now whose request failed before handing it off."""
-    ScheduleRunService(session).finish_run(
-        run_id, status=RunStatus.failed, error=error, outcome=AttemptOutcome.failed_before_execution,
-    )
+    ScheduleRunService(session).finish_run(run_id, error=error, outcome=AttemptOutcome.failed_before_execution)
 
 
 def org_runs_full(session: ScopedSession, schedule: Schedule) -> bool:
@@ -587,6 +609,7 @@ def _read_schedule(session: ScopedSession, *, schedule_id: UUID) -> _ScheduledTu
         model=schedule.model,
         project_id=schedule.project_id,
         disabled_connections=schedule.disabled_connections or None,
+        timezone=schedule.timezone,
     )
 
 
@@ -697,7 +720,8 @@ def _record_turn_outcome(
 
     def settle(schedule: Schedule) -> None:
         # Always consume the cron slot: the schedule stays due otherwise and
-        # the loop would immediately restart the run the user killed.
+        # the loop would immediately restart the run the user killed. A
+        # one-off's cron run uses up its time.
         if not is_manual:
             _advance_next_run_at(schedule, session)
             if (
@@ -713,19 +737,18 @@ def _record_turn_outcome(
         if outcome.status is None:
             # A success of either kind ends the failure streak.
             count_settled_slot(session, schedule_id, failed=False)
-        if schedule.cadence == Cadence.once and (
-            not is_manual or (schedule.missed_at is not None and end.outcome == AttemptOutcome.completed)
+        if (
+            is_manual and schedule.cadence == Cadence.once
+            and schedule.missed_at is not None and end.outcome == AttemptOutcome.completed
         ):
-            # A successful Run now resolves an already-missed one-off. Active
-            # and paused one-offs keep their scheduled occurrence.
-            schedule.enabled = False
-            schedule.missed_at = None
-            schedule.paused_at = None
+            # Older rows can have both missed_at and paused_at. A successful
+            # Run now consumes their missed occurrence too.
+            apply(schedule, ScheduleEvent.one_off_ran)
             session.add(schedule)
 
     settle(schedule)
     run_service.finish_run(
-        run_id, conversation_id=conversation_id, error=outcome.error, status=outcome.status,
+        run_id, conversation_id=conversation_id, error=outcome.error,
         outcome=end.outcome, unavailable_model=unavailable_model, commit=False,
     )
     try:
@@ -767,19 +790,17 @@ def _record_schedule_error(
         if counts_toward_streak:
             count_settled_slot(session, schedule_id, failed=True)
     service.finish_run(
-        run_id, error=error, status=RunStatus.failed, outcome=outcome,
-        release_slot=not consumed, unavailable_model=unavailable_model, commit=False,
+        run_id, error=error, outcome=outcome, release_slot=not consumed, unavailable_model=unavailable_model, commit=False,
     )
     return consumed
 
 
 def _finish_run(
     session: ScopedSession, *, run_id: UUID, conversation_id: UUID | None, error: str | None,
-    status: RunStatus | None, release_slot: bool = False,
-    outcome: AttemptOutcome | None = None, unavailable_model: str | None = None,
+    release_slot: bool = False, outcome: AttemptOutcome | None = None, unavailable_model: str | None = None,
 ) -> None:
     ScheduleRunService(session).finish_run(
-        run_id, conversation_id=conversation_id, error=error, status=status, release_slot=release_slot,
+        run_id, conversation_id=conversation_id, error=error, release_slot=release_slot,
         outcome=outcome, unavailable_model=unavailable_model,
     )
 
@@ -895,6 +916,14 @@ async def _execute_schedule(
             extra=log_context(schedule_id=schedule_id),
         )
         return
+    except ScheduleGone:
+        # Deleted between the poll that found it due and this insert. Nothing
+        # was written, and there is nothing left to run.
+        logger.warning(
+            "Schedule was deleted before its run started; no run is recorded",
+            extra={"event": "schedule_run_dropped", **log_context(schedule_id=schedule_id)},
+        )
+        return
 
     with _active_run_lock:
         _active_run_ids.add(run_id)
@@ -902,7 +931,6 @@ async def _execute_schedule(
     lease = asyncio.create_task(_renew_lease(run_id, schedule_id=schedule_id, lost=lease_lost))
     slot_consumed = False
     error: str | None = None
-    final_status: RunStatus | None = None
     outcome: AttemptOutcome | None = None
     # The task's pinned model, when it could not be served and the run used
     # the account default instead.
@@ -954,6 +982,7 @@ async def _execute_schedule(
             # request in flight. The handler opens its own short sessions.
             stream = await ResponsesHandler(
                 principal=scheduled.principal, interactive=False, schedule_id=str(schedule_id),
+                schedule_timezone=scheduled.timezone,
             ).handle(turn_request)
             # handle() returns once it has started the turn's producer, which
             # saves the question first. A refusal before that, such as the
@@ -1080,7 +1109,7 @@ async def _execute_schedule(
             ),
             schedule_id=schedule_id,
         )
-        final_status, error = recorded.status, recorded.error
+        error = recorded.error
         slot_consumed = not is_manual
         if end.outcome == AttemptOutcome.completed:
             push_succeeded = True
@@ -1198,7 +1227,7 @@ async def _execute_schedule(
                 await _until_it_lands(
                     partial(
                         _finish_run, run_id=run_id, conversation_id=conversation_id,
-                        error=error, status=final_status,
+                        error=error,
                         release_slot=slot_at is not None and not slot_consumed,
                         outcome=outcome, unavailable_model=unavailable_model,
                     ),
@@ -1539,7 +1568,7 @@ async def _turn_evidence(conversation_id: str) -> _TurnEvidence:
         shutdown_interrupted=shutdown_interrupted,
         stopped_by=await _turn_stopped_by(conversation_id) if reason == "completed" else None,
         handed_over=await _turn_handed_over(conversation_id) if reason == "completed" else None,
-        writes_refused=reason == "completed" and await _turn_refused_writes(conversation_id),
+        refused_writes=await _turn_refused_writes(conversation_id) if reason == "completed" else (),
     )
 
 
@@ -1695,17 +1724,18 @@ async def _turn_handed_over(conversation_id: str) -> str | None:
 _WRITE_APPROVAL_PREFIX = "write:"
 
 
-async def _turn_refused_writes(conversation_id: str) -> bool:
-    """Whether a write-approval card the turn asked went without Approve:
-    declined, timed out, or never answered. After one goes unanswered, anton
-    refuses the turn's later writes without a card, so one is enough. False
-    when the frames can't be read.
+async def _turn_refused_writes(conversation_id: str) -> tuple[str, ...]:
+    """The write-approval cards the turn asked that went without Approve:
+    declined, timed out, or never answered. Each is the change in a line, as
+    the card's `summary` gives it, or "" where it gave none. After one goes
+    unanswered, anton refuses the turn's later writes without a card, so one
+    is enough. Empty when the frames can't be read.
 
     Only call after the turn's stream has been fully drained."""
     handle = registry.get(conversation_id)
     if handle is None:
-        return False
-    asked: set[str] = set()
+        return ()
+    asked: dict[str, str] = {}
     approved: set[str] = set()
     try:
         async with asyncio.timeout(_EVIDENCE_READ_TIMEOUT_SECONDS):
@@ -1717,7 +1747,8 @@ async def _turn_refused_writes(conversation_id: str) -> bool:
                     if not isinstance(question, str) or not question.startswith(_WRITE_APPROVAL_PREFIX):
                         continue
                     if event == "response.ask_user":
-                        asked.add(question)
+                        summary = data.get("summary")
+                        asked[question] = summary if isinstance(summary, str) else ""
                     elif (
                         event == "response.ask_user_answered"
                         and data.get("status") == "answered"
@@ -1729,8 +1760,8 @@ async def _turn_refused_writes(conversation_id: str) -> bool:
             "Could not read whether the turn's writes were approved",
             extra=log_context(conversation_id=conversation_id)
         )
-        return False
-    return bool(asked - approved)
+        return ()
+    return tuple(summary for question, summary in asked.items() if question not in approved)
 
 
 async def _turn_activity(conversation_id: str) -> tuple[bool, _TurnFailure | None]:

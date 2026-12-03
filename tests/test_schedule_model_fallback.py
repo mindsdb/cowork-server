@@ -89,7 +89,7 @@ def turns(monkeypatch):
     dropped: list = []
 
     class RecordingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):

@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import SecretStr
 
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.build_info import supported_kwargs, surface
 from cowork.coding.inference_trace import SURFACE_TAG_PREFIX
 from cowork.common.settings import runtime_credential
@@ -77,7 +78,8 @@ def minds_chat_base_url(minds_url: str) -> str:
     base = minds_url.rstrip("/")
     if base.endswith("/v1"):
         return base
-    return f"{base}/api/v1" if "mdb.ai" in base else f"{base}/v1"
+    host = (_url_host(base if "://" in base else f"//{base}") or "").rstrip(".")
+    return f"{base}/api/v1" if host == "mdb.ai" or host.endswith(".mdb.ai") else f"{base}/v1"
 
 
 def is_minds_host(url: str | None) -> bool:
@@ -124,11 +126,64 @@ def is_minds_host(url: str | None) -> bool:
     return host in ("mindshub.ai", "mdb.ai") or host.endswith((".mindshub.ai", ".mdb.ai"))
 
 
+def _url_host(url: str) -> str | None:
+    """The URL's hostname, or None when it has none or cannot be parsed.
+
+    `.hostname` raises ValueError on an unbalanced `[` or `]`, the same case
+    `is_minds_host` guards, and a stored provider URL is free text nothing
+    validates.
+    """
+    try:
+        return urlparse(url).hostname
+    except ValueError:
+        return None
+
+
 # Prod publish host. The view host serves the publishing API (/upload, /list,
 # /delete/{id}, /versions, /activate); prod's api host (api.mindshub.ai) does
 # not. So prod, plus anything we can't map to a non-prod MindsHub env, falls
 # back here.
 PUBLISH_FAILSAFE_URL = "https://view.mindshub.ai"
+
+
+def publish_url_for_desktop_origin(*, origin: str) -> str:
+    if origin == "https://api.mindshub.ai":
+        return PUBLISH_FAILSAFE_URL
+    # Dev, staging and per-PR APIs serve the publish routes themselves.
+    # A private deployment owns its publisher on this exact origin too.
+    return origin
+
+
+def desktop_publish_url() -> str | None:
+    """The publisher for the desktop's launched API, or None on other servers."""
+    origin = desktop_minds_api_origin()
+    return publish_url_for_desktop_origin(origin=origin) if origin is not None else None
+
+
+def matches_desktop_origin(*, url: str | None, origin: str) -> bool:
+    """Whether a provider URL names the launched origin without embedded credentials."""
+    launched = httpx.URL(origin)
+    try:
+        provider = httpx.URL(url or "")
+    except httpx.InvalidURL:
+        return False
+    # HTTPX normalizes hosts and default ports. Callers append their own paths.
+    return not provider.userinfo and (provider.scheme, provider.netloc) == (launched.scheme, launched.netloc)
+
+
+def desktop_minds_credentials(*, settings: UserSettings) -> tuple[str, str] | None:
+    """The launch origin and its credential for desktop comments and publishing."""
+    from cowork.common.settings.user_settings import Provider, provider_api_key
+
+    origin = desktop_minds_api_origin()
+    if origin is None:
+        return None
+
+    key = settings.minds_api_key
+    if matches_desktop_origin(url=settings.openai_base_url, origin=origin):
+        key = provider_api_key(settings, Provider.OPENAI_COMPATIBLE) or key
+    return origin, key.get_secret_value() if isinstance(key, SecretStr) else key or ""
+
 
 # The former prod publish host. It serves the same API but is being retired
 # for publishing, while saved settings may still name it.
@@ -372,7 +427,7 @@ _IMAGE_KIND = "image"
 # The listing's ``disabled_reason`` for a model an admin's model rule restricts
 # for the caller. Unlike the billing reasons, it is true for the caller alone
 # (see ``persist_org_model_availability``).
-_MODEL_RESTRICTED_REASON = "model_restricted"
+MODEL_RESTRICTED_REASON = "model_restricted"
 
 
 class _ListingCacheKey(NamedTuple):
@@ -554,7 +609,8 @@ async def fetch_minds_models(
     """Fetch supported models from MindsHub's OpenAI-compatible `/v1/models`.
 
     Returns a :class:`MindsModelListing`. ``ids`` is the model-id list (or None
-    on any failure so the caller falls back to the static list), ``efforts`` maps
+    on any failure, where ``recommended_models`` lists the stored availability
+    maps instead), ``efforts`` maps
     a model id to ``{"efforts": [...], "default": "..."}`` for every model that
     advertises ``reasoning_efforts``, ``enabled`` maps a model id to its
     ``enabled`` flag, ``labels`` maps a model id to MindsHub's human-readable
@@ -585,6 +641,9 @@ async def fetch_minds_models(
     Never raises and never runs longer than ``_MINDS_MODELS_TIMEOUT_S`` — a
     slow/degraded gateway (hang, redirect loop, trickled body) returns an empty
     listing that is negatively cached, so callers on the boot path can't hang.
+    Each fetch that fails logs one ``model_listing_fetch_failed`` line, at
+    WARNING for MindsHub; a read of the cached failure logs nothing. For
+    MindsHub, a readable answer that lists no chat model counts as a failure.
     """
     if not minds_url or not api_key:
         return _empty_listing()
@@ -643,16 +702,55 @@ async def fetch_minds_models(
         # extension fields `reasoning_efforts` (list), `default_reasoning_effort`
         # (str), `enabled` (bool), and `label` / `provider` / `family` (str) —
         # OpenAI clients ignore unknown keys; we surface them for the picker.
-        if r.status_code >= 400:
-            logger.debug("minds /models fetch returned HTTP %s", r.status_code)
+        # A body that is not JSON is an unexpected body, not a request error.
+        # json.JSONDecodeError and UnicodeDecodeError are both ValueErrors.
+        try:
+            data = r.json()
+        except ValueError:
             return None
-        data = r.json()
         rows = data.get("data") if isinstance(data, dict) else data
         return rows if isinstance(rows, list) else None
+
+    def _failed(
+        *,
+        reason: str,
+        status_code: int | None = None,
+        error_type: str | None = None,
+        listing: MindsModelListing | None = None,
+    ) -> MindsModelListing:
+        """Log a fetch that listed no chat model, then cache it as a failure.
+
+        Only a fetch that went out reaches here; a cached failure returns above
+        without one. WARNING for MindsHub, whose failure sends a signed-in
+        user's picker to the stored catalog (``recommended_models``), or to an
+        empty list when nothing is stored. DEBUG for a custom endpoint, where a
+        server that lists no models is expected and the picker takes a typed
+        model id instead. The host alone: ``minds_url`` can carry credentials,
+        and the token is never logged.
+
+        ``listing`` is what a readable answer with no chat model still carries,
+        such as its image models and role defaults, and this caller gets it
+        back. Every other failure answers the empty listing.
+        """
+        logger.log(
+            logging.WARNING if mindshub else logging.DEBUG,
+            "Model listing fetch failed",
+            extra={
+                "event": "model_listing_fetch_failed",
+                "operation": "fetch_minds_models",
+                "reason": reason,
+                "status_code": status_code,
+                "error_type": error_type,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                "host": _url_host(base),
+            },
+        )
+        return _remember(listing if listing is not None else _empty_listing())
 
     # MindsHub lists image models only when asked for with `?kind=image`, so a
     # chat picker that predates `kind` never offers one. One listing: either half failing fails it.
     fetches = [_fetch()] + ([_fetch(f"?kind={_IMAGE_KIND}")] if mindshub else [])
+    started = time.monotonic()
     try:
         # Hard TOTAL budget: httpx.Timeout is per-operation, so it alone does
         # not bound a redirect chain or a trickled response. asyncio.wait_for
@@ -663,12 +761,16 @@ async def fetch_minds_models(
         for response in responses:
             if isinstance(response, BaseException):
                 raise response
-        parsed = [_rows(r) for r in responses]
+        # An error status is checked before any body is read, so its log names
+        # the status rather than the unreadable body of a non-JSON error page.
+        rejected = next((r.status_code for r in responses if r.status_code >= 400), None)
+        parsed = [] if rejected is not None else [_rows(r) for r in responses]
     except Exception as exc:
-        logger.debug("minds /models fetch failed: %s", exc)
-        return _remember(_empty_listing())
+        return _failed(reason="request_error", error_type=type(exc).__name__)
+    if rejected is not None:
+        return _failed(reason="http_error", status_code=rejected)
     if any(part is None for part in parsed):
-        return _remember(_empty_listing())
+        return _failed(reason="unexpected_body")
     rows = parsed[0]
     if mindshub:
         # Only the image rows: a gateway that ignores `kind` answers with its whole listing.
@@ -786,12 +888,16 @@ async def fetch_minds_models(
         for role in row.get("default_for") or ():
             if isinstance(role, str) and role in CATALOG_ROLE_NAMES and (role == IMAGE_ROLE) == is_image:
                 role_defaults.setdefault(role, model_id)
-    return _remember(
-        MindsModelListing(
-            (ids or None), efforts, enabled, labels, providers, families, role_defaults,
-            disabled_reasons, image_models, covered_by_tier,
-        )
+    listing = MindsModelListing(
+        (ids or None), efforts, enabled, labels, providers, families, role_defaults,
+        disabled_reasons, image_models, covered_by_tier,
     )
+    if mindshub and not ids:
+        # A readable MindsHub answer with no chat model (`{"data": []}`, or only
+        # embedding rows) is cached as a failure like the ones above, and the
+        # picker falls back the same way, so it is logged as one.
+        return _failed(reason="no_chat_models", listing=listing)
+    return _remember(listing)
 
 
 def _org_catalog_url() -> str:
@@ -1135,19 +1241,14 @@ def persist_org_model_availability(
     is written the same way, and the one restriction list covers both.
 
     ``scope`` must name the caller: ``minds_model_restricted`` is a personal
-    setting. ``prior`` is the caller's loaded settings. The restriction list
-    follows the map's evidence rule: a listing that publishes no ``enabled``
-    flags says nothing about locks, so it leaves the stored list alone. One that
-    does is the whole answer, and an empty restriction set clears the list.
-    Stored sorted and written only on a change, like ``persist_role_defaults_map``.
+    setting. ``prior`` is the caller's loaded settings. The restriction list is
+    written by ``persist_member_restrictions``, here because the map writes
+    above leave the caller's restricted ids out and rely on that list to lock
+    them for the caller.
 
     Returns True iff any row was updated.
     """
-    from cowork.services.settings import SettingService
-
-    restricted = sorted(
-        mid for mid, reason in listing.disabled_reasons.items() if reason == _MODEL_RESTRICTED_REASON
-    )
+    restricted = _restricted_ids(listing)
     changed = persist_enabled_model_map(
         session, scope, prior.minds_model_enabled, listing.enabled, listing.ids,
         member_restricted=restricted,
@@ -1155,10 +1256,38 @@ def persist_org_model_availability(
     changed = persist_image_model_map(
         session, scope, prior.minds_image_model_enabled, listing, member_restricted=restricted,
     ) or changed
+    return persist_member_restrictions(session, scope, prior=prior, listing=listing) or changed
+
+
+def _restricted_ids(listing: MindsModelListing) -> list[str]:
+    """The ids the listing marks ``model_restricted`` for its caller, sorted."""
+    return sorted(mid for mid, reason in listing.disabled_reasons.items() if reason == MODEL_RESTRICTED_REASON)
+
+
+def persist_member_restrictions(session, scope, *, prior: UserSettings, listing: MindsModelListing) -> bool:
+    """Store the ids the listing marks ``model_restricted`` in ``minds_model_restricted``.
+
+    Org mode reads it to lock those ids for this member alone (see
+    ``persist_org_model_availability``). The desktop keeps them as ``False``
+    in its own map as well. In both modes a failed listing
+    (``recommended_models``) reads this list to keep their ``model_restricted``
+    reason, since credits cannot lift an admin's rule.
+
+    The list follows the map's evidence rule: a listing that publishes no
+    ``enabled`` flags says nothing about locks, so it leaves the stored list
+    alone. One that does is the whole answer, and an empty restriction set
+    clears the list. Stored sorted and written only on a change, like
+    ``persist_role_defaults_map``.
+
+    Returns True iff the list was updated.
+    """
+    from cowork.services.settings import SettingService
+
     if not listing.enabled:
-        return changed
+        return False
+    restricted = _restricted_ids(listing)
     if restricted == sorted(prior._minds_restricted_ids()):
-        return changed
+        return False
     SettingService(session, scope).upsert_setting("minds_model_restricted", json.dumps(restricted))
     return True
 
@@ -1260,8 +1389,11 @@ async def warm_enabled_model_map(session, scope=None) -> bool:
     so a degraded gateway can't stall the caller, and ``persist_enabled_model_map``
     never writes an empty map — so an unreachable MindsHub leaves the stored map
     untouched and is never worse than today. The image models' map is warmed
-    alongside, under the same rules, for a stored image pin. Returns True iff
-    either map was updated.
+    alongside, under the same rules, for a stored image pin, and so is the
+    restriction list (``persist_member_restrictions``), which
+    ``UserSettings._minds_enabled_map`` lays over both maps: a rule lifted since
+    the last listing must not stay locked by the old list. Returns True iff any
+    of them was updated.
     """
     from cowork.db.scoped import LOCAL_SCOPE
     from cowork.services.settings import SettingService
@@ -1276,7 +1408,8 @@ async def warm_enabled_model_map(session, scope=None) -> bool:
     changed = persist_enabled_model_map(
         session, scope, s.minds_model_enabled, listing.enabled, listing.ids
     )
-    return persist_image_model_map(session, scope, s.minds_image_model_enabled, listing) or changed
+    changed = persist_image_model_map(session, scope, s.minds_image_model_enabled, listing) or changed
+    return persist_member_restrictions(session, scope, prior=s, listing=listing) or changed
 
 
 # ── Config readiness ─────────────────────────────────────────────────

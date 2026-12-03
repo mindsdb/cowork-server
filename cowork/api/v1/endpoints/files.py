@@ -3,6 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
 
+from cowork.api.body_limits import UploadFormRoute
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
 from cowork.api.v1.efs_file_response import EfsFileResponse
 from cowork.db.scoped import ScopedSessionDep, TenantScopeDep
@@ -16,7 +17,7 @@ from cowork.services.files import FileService, file_response, save_upload
 # whenever org mode has no org in scope. Declaring it too makes the
 # requirement visible to a route walker instead of something only
 # discoverable by reading scoped.py.
-router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
+router = APIRouter(route_class=UploadFormRoute, dependencies=[Depends(require(AuthenticatedInOrgMode))])
 
 
 @router.post("/", status_code=status.HTTP_201_CREATED, response_model=FileResponse)
