@@ -7456,12 +7456,17 @@ def test_a_desktop_registry_never_reads_a_datasources_file_another_account_renam
 _FUSE_DEVICE = os.makedev(0, 999_983) if hasattr(os, "makedev") else -1
 
 
-def _mount_line(*, device: int, fs_type: str = "fuse.sshfs", maker: int | str = OTHER_UID) -> str:
-    """One line of Linux's mount table: a mount of ``fs_type`` on ``device`` that the account ``maker`` made."""
+def _mount_line(*, device: int, fs_type: str = "fuse.sshfs", maker: int | str | None = OTHER_UID) -> str:
+    """One line of Linux's mount table: a mount of ``fs_type`` on ``device`` that the account ``maker`` made, or one whose line names no maker for None."""
     return (
         f"977 30 {os.major(device)}:{os.minor(device)} / /home/me/mnt\\040x rw,nosuid,nodev,relatime shared:500 - "
-        f"{fs_type} b@example.test:/x rw,user_id={maker},group_id={OTHER_GID},allow_other"
+        f"{fs_type} b@example.test:/x rw,{_maker_option(maker)}group_id={OTHER_GID},allow_other"
     )
+
+
+def _maker_option(maker: int | str | None) -> str:
+    """The ``user_id=`` option, with its comma, that names ``maker`` in a mount's superblock options; nothing for None."""
+    return "" if maker is None else f"user_id={maker},"
 
 
 def _mount_table(monkeypatch, *lines: str) -> None:
@@ -8325,18 +8330,24 @@ def test_a_desktop_read_of_a_settings_file_takes_the_verdict_of_its_own_mount_id
 
 
 @posix_only
-@pytest.mark.parametrize("failure", ["the-table", "the-mount-id"])
+@pytest.mark.parametrize("failure", ["the-table", "the-mount-id", "the-mount-line"])
 def test_a_desktop_read_of_a_settings_file_reads_nothing_when_it_cant_check_the_opened_files_mount(
     legacy_home, monkeypatch, caplog, failure
 ):
     # An error reading the table after the open, or the opened file's mount
     # ID, such as EMFILE, leaves the file out with a warning to try again,
-    # rather than read it unchecked.
+    # rather than read it unchecked, and so does a line for the opened
+    # file's mount that doesn't read as a line of the table, which shows
+    # nothing about that mount. Before, such a line read as no other
+    # account's mount, and the file was read.
     env = legacy_home / ".cowork" / ".env"
     _write_private(env, "COWORK_AUTH_TOKEN=the-users-token\n")
     emfile = OSError(errno.EMFILE, os.strerror(errno.EMFILE))
     if failure == "the-table":
         _mount_table_after_the_check(monkeypatch, emfile)
+    elif failure == "the-mount-line":
+        _mount_table_after_the_check(monkeypatch, "30 1 8:1 / / rw,relatime shared:1\n")
+        monkeypatch.setattr(private_project, "_mount_id", lambda fd: "30")
     else:
         _mount_table_after_the_check(monkeypatch, _root_mount_line() + "\n")
 
@@ -8411,6 +8422,7 @@ def test_a_desktop_server_reads_no_datasources_file_on_another_accounts_fuse_mou
         ("fuse", OTHER_UID, True),
         ("fuseblk", OTHER_UID, True),
         ("fuse.sshfs", "not-a-number", True),
+        ("fuse.sshfs", None, True),
         ("fuse.sshfs", "the-user", False),
         ("fuse.sshfs", 0, False),
         ("fuse.sshfs", ADMIN_UID, False),
@@ -8421,7 +8433,10 @@ def test_a_desktop_server_reads_no_datasources_file_on_another_accounts_fuse_mou
 def test_the_mount_table_names_only_the_fuse_mounts_another_account_made(monkeypatch, fs_type, maker, others):
     # Root's mount, an administrator's, who can act as root already, and the
     # user's own are no other account's, as anton and cowork take them. A
-    # line the table can't hold is passed over.
+    # line the table can't hold is passed over. The kernel writes a
+    # user_id for every FUSE mount, so a FUSE line that names none is one
+    # the reading lost, and it counts as another account's; before, it read
+    # as no other account's, so any gap in the reading let such a mount by.
     _use_directory(monkeypatch, _directory(admin=True))
     _mount_table(
         monkeypatch,
@@ -8898,16 +8913,16 @@ def _escaped_as_the_table_writes_it(text: str) -> str:
 def _fuse_mount_at(
     top: Path,
     *,
-    maker: int | str = OTHER_UID,
+    maker: int | str | None = OTHER_UID,
     mount_id: int = 977,
     fs_type: str = "fuse.sshfs",
     source: str = "b@example.test:/x",
 ) -> str:
-    """One line of Linux's mount table: a FUSE mount of ``fs_type`` from ``source`` the account ``maker`` made at ``top``, written as the table writes them (_escaped_as_the_table_writes_it)."""
+    """One line of Linux's mount table: a FUSE mount of ``fs_type`` from ``source`` the account ``maker`` made at ``top``, written as the table writes them (_escaped_as_the_table_writes_it), whose line names no maker for None."""
     return (
         f"{mount_id} 30 0:{mount_id} / {_escaped_as_the_table_writes_it(str(top))} rw,nosuid,nodev,relatime "
         f"shared:500 - {_escaped_as_the_table_writes_it(fs_type)} {_escaped_as_the_table_writes_it(source)} "
-        f"rw,user_id={maker},group_id={OTHER_GID},allow_other"
+        f"rw,{_maker_option(maker)}group_id={OTHER_GID},allow_other"
     )
 
 
@@ -9303,6 +9318,21 @@ def test_the_start_gate_refuses_another_accounts_fuse_mount_whose_source_or_type
         f"cowork-server: Cowork won't start, because another account's FUSE mount at {home} sits at, above or "
         "inside ~/.cowork,"
     )
+
+
+@posix_only
+def test_the_start_gate_refuses_a_fuse_mount_at_a_data_folder_whose_line_names_no_maker(start_gate_desktop, monkeypatch):
+    # The kernel takes no FUSE mount without a user_id and writes one for
+    # every FUSE mount, so a line that names none is one the gate's reading
+    # lost, as a carriage return in its source once lost it. Such a mount
+    # counts as another account's. Before, it read as no other account's,
+    # and the start went on over its program.
+    home = start_gate_desktop.cowork_home
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(home, maker=None))
+
+    assert refused.value.reason == "others_fuse"
 
 
 @posix_only

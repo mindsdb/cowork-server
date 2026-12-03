@@ -1552,14 +1552,20 @@ def _is_fuse_of_another_account(mount: _MountLine) -> bool:
     Root's mount, an administrator's, who can act as root already
     (is_administrator), and the user's own are no other account's; a
     ``user_id`` that is no number is. The account directory is read only
-    for a ``user_id`` that is neither the user's nor root's. anton's
-    ``_is_fuse_of_another_account`` and cowork's ``isFuseMountOfAnotherAccount``
-    take the same rule.
+    for a ``user_id`` that is neither the user's nor root's. The kernel
+    takes no FUSE mount without a ``user_id`` and writes it for every one,
+    so a FUSE line that names none is one the table's reading lost, and it
+    counts as another account's: a gap in the reading never reads as the
+    user's own mount. anton's ``_is_fuse_of_another_account`` and cowork's
+    ``isFuseMountOfAnotherAccount`` take the same rule for a line that names
+    its maker.
     """
     if not (mount.fs_type in ("fuse", "fuseblk") or mount.fs_type.startswith("fuse.")):
         return False
     maker = next((option.removeprefix("user_id=") for option in mount.super_options if option.startswith("user_id=")), None)
-    if maker is None or maker in (str(os.geteuid()), "0"):
+    if maker is None:
+        return True
+    if maker in (str(os.geteuid()), "0"):
         return False
     return not (maker.isascii() and maker.isdigit()) or not is_administrator(int(maker))
 
@@ -1593,7 +1599,7 @@ def _others_fuse_mounts_in(table: str) -> list[_MountLine]:
 
 
 def _opened_files_mount(fd: int) -> UsersFile | None:
-    """OTHERS_FUSE when Linux's mount table, read now, lists the mount of the file open as ``fd`` as a FUSE mount another account made; MOUNT_UNCHECKED when it lists no mount with that file's mount ID, or can't be read; None otherwise.
+    """OTHERS_FUSE when Linux's mount table, read now, lists the mount of the file open as ``fd`` as a FUSE mount another account made; MOUNT_UNCHECKED when it lists no mount with that file's mount ID, holds that mount's line in a form it can't read, or can't be read; None otherwise.
 
     A checked read asks this after its open (read_checked_file). Another
     account can remove its mount after the check and make it again before
@@ -1605,8 +1611,10 @@ def _opened_files_mount(fd: int) -> UsersFile | None:
     the table, so an ID the table doesn't list doesn't count, and the
     kernel gives no other mount that ID while the file holds it. Where
     Linux gives no mount ID, the opened file's device is compared with the
-    FUSE mounts another account made (_others_fuse_devices_in). None off
-    Linux and where there is no /proc, at once.
+    FUSE mounts another account made (_others_fuse_devices_in). A line for
+    that ID that doesn't read as a line of the table, without a device or a
+    ``-``, shows nothing about its mount either, so it counts as one that
+    can't be checked. None off Linux and where there is no /proc, at once.
     """
     try:
         table = _read_mount_table()
@@ -1619,7 +1627,9 @@ def _opened_files_mount(fd: int) -> UsersFile | None:
         if line is None:
             return UsersFile.MOUNT_UNCHECKED
         mounts = _parse_mount_table(line)
-        if mounts and _is_fuse_of_another_account(mounts[0]):
+        if not mounts:
+            return UsersFile.MOUNT_UNCHECKED
+        if _is_fuse_of_another_account(mounts[0]):
             return UsersFile.OTHERS_FUSE
     except OSError:
         return UsersFile.MOUNT_UNCHECKED
