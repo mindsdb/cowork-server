@@ -2781,7 +2781,7 @@ def _resolve_report_id(raw_path: str, *, scope: TenantScope | None) -> ResolvedR
     return ResolvedReport(published_json, published_key, report_id)
 
 
-def _publisher_http_detail(exc: Exception, *, publish_url: str, route: str) -> str:
+def _publisher_http_detail(exc: Exception, *, publish_url: str | None = None, route: str = "") -> str:
     """Best-effort human message from an upstream HTTPError JSON body."""
     body, _code, error = _read_http_error_body(exc, publish_url=publish_url, route=route)
     return error or body or str(exc)
