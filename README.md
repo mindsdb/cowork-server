@@ -587,6 +587,10 @@ All endpoints live under `/api/v1/`. Key resource groups:
 | `/hub/usage` | The organization's allowance as a proportion (Free's windows on Free, the plan's on Plus and Pro), subscription plan, balance, auto top up and credit spend, for the desktop's usage warnings. An organization with no free grant reads `freeTokens.limit` 0 and `freeTokens.resetsAt` null, since nothing refills. `plan` is `{tier, status, renewsAt, cancelAtPeriodEnd, windows: [{window, percentUsed, resetsAt}]}` from entitlements/me's `plan` block (ENG-4186), or null when auth sends none or one that does not parse |
 | `/hub/deletion-request` | The caller's request to delete their MindsHub account: `GET` answers the open request or 404, `POST` opens one (202). MindsHub's support deletes the account. 404 outside MindsHub mode |
 
+### Request size limits
+
+Hosted Cowork limits the entire HTTP request, including multipart headers and boundaries. File, project file, and conversation attachment requests can use up to 500 MiB. Skill uploads can use 208 MiB, comment images can use 5 MiB plus 64 KiB of framing, and other requests can use 32 MiB. The server returns HTTP 413 when a request exceeds its limit. Desktop uploads use the same chunked storage copy and skill validation. Only hosted Cowork applies the request caps. See [request size limits](deployment/cowork-server/README.md#request-size-limits).
+
 ### A project's repositories
 
 A project holds up to 24 repositories and local folders. Each one is a `RepositoryResource` or `LocalFolderResource` (`cowork/coding/project_models.py`), the shapes Code mode's projects use, stored as a row of `project_repositories`.
