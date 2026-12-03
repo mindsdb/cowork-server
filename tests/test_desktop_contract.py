@@ -116,10 +116,12 @@ def _spawn_like_desktop(
     log_path = tmp_path / "server.log"
     # A working folder of its own: cowork.cli.main loads the .env file
     # find_dotenv finds walking up from it, and settings read its .env, so a
-    # file in the checkout would otherwise join the test. PYTHONPATH keeps the
-    # import on this checkout's cowork.
+    # file in the checkout, or in a folder above the test's, would otherwise
+    # join the test. PYTHONPATH keeps the import on this checkout's cowork.
+    # The empty .env stops find_dotenv's walk up at the working folder.
     work = tmp_path / "work"
     work.mkdir(exist_ok=True)
+    (work / ".env").touch(exist_ok=True)
     env["PYTHONPATH"] = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(log_path, "wb") as log_file:
         proc = subprocess.Popen(

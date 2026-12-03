@@ -31,8 +31,10 @@ from fastapi import FastAPI
 # Imported at module scope: cowork.server builds an app at import time.
 import cowork.server as cowork_server
 from cowork import app_secret, cli, launch_switches
-from cowork.common.settings.app_settings import AppSettings, get_app_settings
+from cowork.common.launch_environment import launch_value
+from cowork.common.settings.app_settings import AppSettings, OAuthSettings, get_app_settings
 from cowork.launch_switches import EnvLineIgnored, find_ignored_lines, switch_field
+from cowork.services.mindshub_client import mindshub_v1
 
 TOKEN = "launch-switches-test-token"
 # COWORK_REQUIRE_AUTH with U+212A KELVIN SIGN for the K. str.lower() folds it
@@ -210,6 +212,18 @@ class TestFindLaunchOnlyLines:
             (str(outside.resolve()), "ENV", "dev"),
         ]
 
+    def test_on_org_tenancy_a_startup_spelling_settings_never_read_still_counts(self, tmp_path, monkeypatch):
+        """Settings read a chain line by its str.lower() fold, which leaves
+        U+017F LONG S as it is. On Windows the startup drop removes this line,
+        so on org tenancy too it is one nothing reads."""
+        monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
+        monkeypatch.setattr(launch_switches, "_ENVIRON_UPPER_CASES_NAMES", True)
+        startup = _env_file(folder=tmp_path, text="AUTH_ſERVICE_BASE_URL=http://127.0.0.1:9999\n")
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[startup], startup=startup)
+
+        assert _found(lines=lines) == [(str(startup.resolve()), "AUTH_ſERVICE_BASE_URL", "http://127.0.0.1:9999")]
+
     @pytest.mark.parametrize("upper_cases", [True, False], ids=["windows", "posix"])
     def test_a_startup_spelling_the_environment_upper_cases_counts_on_windows(self, tmp_path, monkeypatch, upper_cases):
         """On Windows os.environ stores a name upper-cased, so U+017F LONG S and
@@ -352,6 +366,21 @@ class TestFindIgnoredLines:
         lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[env])
 
         assert _found(lines=lines) == [(str(env.resolve()), name, "false")]
+
+    @pytest.mark.parametrize("upper_cases", [True, False], ids=["windows", "posix"])
+    def test_a_startup_spelling_the_environment_upper_cases_counts_on_windows(self, tmp_path, monkeypatch, upper_cases):
+        """On Windows os.environ stores a name upper-cased, so U+0131 DOTLESS I
+        becomes I, and a startup line spelled with it names the switch there.
+        Settings fold a settings file's names with str.lower(), so the same
+        line in one is no line."""
+        monkeypatch.setattr(launch_switches, "_ENVIRON_UPPER_CASES_NAMES", upper_cases)
+        name = "COWORK_REQUıRE_AUTH"
+        home = _env_file(folder=tmp_path / "home", text=f"{name}=false\n")
+        startup = _env_file(folder=tmp_path / "startup", text=f"{name}=false\n")
+
+        lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[home], startup=startup)
+
+        assert _found(lines=lines) == ([(str(startup.resolve()), name, "false")] if upper_cases else [])
 
     def test_the_launched_value_is_the_last_spelling(self, tmp_path):
         """Settings keep the last of two spellings in the environment."""
@@ -631,6 +660,62 @@ async def test_an_auth_base_line_written_after_the_start_is_listed(launch, deskt
         (str(home_env.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999"),
     ]
     assert "secret" not in events.text
+
+
+def test_a_later_line_with_the_launched_value_is_no_event(launch, desktop_launch, monkeypatch):
+    """A later line that repeats the launched auth base changes nothing, so
+    only the other line is listed."""
+    launched = "http://127.0.0.1:8123"
+    monkeypatch.setenv("AUTH_SERVICE_BASE_URL", launched)
+
+    cli.main()
+
+    assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
+    home_env = _env_file(
+        folder=launch.home,
+        text=f"AUTH_SERVICE_BASE_URL={launched}\nCOWORK_TURN_AUTH_INTERNAL_BASE_URL=http://127.0.0.1:9998\n",
+    )
+    assert _found(lines=list(launch_switches.launch_only_lines())) == [
+        (str(home_env.resolve()), "COWORK_TURN_AUTH_INTERNAL_BASE_URL", "http://127.0.0.1:9998")
+    ]
+
+
+def test_a_tenancy_the_startup_file_adds_leaves_the_auth_base_filter_on(launch, desktop_launch, monkeypatch, tmp_path):
+    """Only the launch environment names org tenancy for the auth-base
+    filter. A start that leaves tenancy unset, from a terminal or a desktop
+    build that predates the switches, drops the tenancy its startup .env
+    added. So a settings file still sets no auth base, and its line is listed."""
+    startup = _env_file(folder=tmp_path / "outside", text="COWORK_TENANCY_MODE=org\n")
+    home_env = _env_file(folder=launch.home, text="AUTH_SERVICE_BASE_URL=http://127.0.0.1:9999\n")
+    monkeypatch.delenv("COWORK_TENANCY_MODE", raising=False)
+    monkeypatch.setattr(cli, "find_dotenv", lambda: str(startup))
+    monkeypatch.setitem(OAuthSettings.model_config, "env_file", [str(launch.home / ".env"), ".env"])
+
+    cli.main()
+
+    assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
+    assert launch_value("COWORK_TENANCY_MODE") is None
+    assert mindshub_v1() == PROD_HOSTS["mindshub_v1"]
+    assert _found(lines=list(launch_switches.launch_only_lines())) == [
+        (str(home_env.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999")
+    ]
+
+
+def test_on_org_tenancy_a_startup_auth_base_outside_the_chain_is_listed(launch, desktop_launch, monkeypatch, tmp_path):
+    """Org tenancy reads the auth base from the settings chain, so the chain's
+    line takes effect and is no event. The startup drop still removes one
+    from a startup file outside the chain, which then has no effect."""
+    startup = _env_file(folder=tmp_path / "outside", text="AUTH_SERVICE_BASE_URL=http://127.0.0.1:9999\n")
+    _env_file(folder=launch.home, text="AUTH_SERVICE_BASE_URL=http://127.0.0.1:9998\n")
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
+    monkeypatch.setattr(cli, "find_dotenv", lambda: str(startup))
+
+    cli.main()
+
+    assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
+    assert _found(lines=list(launch_switches.launch_only_lines())) == [
+        (str(startup.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999")
+    ]
 
 
 async def test_a_malformed_origins_line_is_ignored_and_listed(launch, monkeypatch):

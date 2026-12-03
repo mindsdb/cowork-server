@@ -106,12 +106,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         if name not in spawned and name.lower() in launch_switches.LAUNCH_ONLY_FOLDED_NAMES
     ]:
         del os.environ[name]
+    # Only the launch environment names org tenancy for the auth-base filter
+    # (app_settings.dotenv_sets_auth_base), which reads the environment from
+    # here on: an org tenancy the file added would let every settings .env
+    # file set the auth base again. Drop it in any spelling. Settings still
+    # read a tenancy from the files in their chain.
+    for name in [name for name in os.environ if name not in spawned and name.lower() == "cowork_tenancy_mode"]:
+        del os.environ[name]
     settings = get_app_settings()
-    # The files settings read, and those with the one load_dotenv loaded.
+    # The files settings read. The one load_dotenv loaded is checked as well.
     settings_files = list(AppSettings.model_config.get("env_file") or ())
-    env_files = [*settings_files, dotenv_path] if dotenv_path else settings_files
     launch_switches.record_ignored_lines(
-        lines=launch_switches.find_ignored_lines(environ=spawned, files=env_files)
+        lines=launch_switches.find_ignored_lines(environ=spawned, files=settings_files, startup=dotenv_path)
     )
     launch_switches.record_launch_only_lines(
         lines=launch_switches.find_launch_only_lines(

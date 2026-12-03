@@ -20,7 +20,8 @@ base (``cowork.common.settings.app_settings._without_auth_base_lines``).
 ``find_launch_only_lines`` names each line the server ignores for that
 reason. The lifespan logs the lines the start found, and
 ``GET /api/v1/security/events`` lists them with the switch lines, along with
-each auth-base line a settings file gained after the start.
+each auth-base line a settings file holds when it answers that the start
+didn't find.
 
 Every ``cowork-server`` start runs these checks, from the desktop app or a
 terminal alike. A server that ``uvicorn cowork.server:app`` starts holds
@@ -167,7 +168,7 @@ class EnvLineIgnored(BaseModel):
     #: or empty when it names no host.
     value: str
     #: When the server found the line, in UTC: at the start, or for an
-    #: auth-base line a settings file gained later, at the read that lists it.
+    #: auth-base line the start didn't find, at the read that lists it.
     at: datetime
 
 
@@ -196,30 +197,37 @@ def _real_path(file: str | Path) -> Path:
     return Path(os.path.realpath(Path(file).expanduser()))
 
 
-def find_ignored_lines(*, environ: Mapping[str, str], files: Sequence[str | Path]) -> list[EnvLineIgnored]:
-    """The lines in ``files`` that set a security switch ``environ`` sets,
-    to another value.
+def find_ignored_lines(
+    *, environ: Mapping[str, str], files: Sequence[str | Path], startup: str | Path | None = None
+) -> list[EnvLineIgnored]:
+    """The lines in ``files``, and in ``startup``, the file
+    ``cowork.cli.main`` loads into the environment, that set a security
+    switch ``environ`` sets, to another value.
 
-    A file read twice in ``files`` counts once, and a missing file is
-    skipped, as settings skip it. Anything else that is not a regular file is
-    skipped too, though settings read a FIFO: a second read of a pipe could
-    block the start or get other content. Any other read error raises, as it
-    does when settings load. Settings fold names with ``str.lower()``, so a
-    line spelled ``cowork_require_auth``, or with U+212A KELVIN SIGN for the
-    K, counts too. A switch ``environ`` leaves unset is never ignored: the
-    ``.env`` file decides it. A value that settings read as the launched one,
-    such as ``True`` for ``true``, is no line.
+    A file read twice counts once, and a missing file is skipped, as settings
+    skip it. Anything else that is not a regular file is skipped too, though
+    settings read a FIFO: a second read of a pipe could block the start or
+    get other content. Any other read error raises, as it does when settings
+    load. Settings fold names with ``str.lower()``, so a line spelled
+    ``cowork_require_auth``, or with U+212A KELVIN SIGN for the K, counts too,
+    and a ``startup`` line also counts in a spelling the environment stores
+    as the switch (``_environ_fold``). A switch ``environ`` leaves unset is
+    never ignored: the ``.env`` file decides it. A value that settings read
+    as the launched one, such as ``True`` for ``true``, is no line.
     """
     at = datetime.now(UTC)
-    seen: set[Path] = set()
+    startup_path = _real_path(startup) if startup else None
+    paths = [_real_path(file) for file in files]
+    if startup_path is not None:
+        paths.append(startup_path)
     lines: list[EnvLineIgnored] = []
-    for file in files:
-        path = _real_path(file)
-        if path in seen or not path.is_file():
+    for path in dict.fromkeys(paths):
+        if not path.is_file():
             continue
-        seen.add(path)
         for name, value in dotenv_values(path, encoding="utf-8").items():
             switch = _SWITCHES_BY_FOLDED_NAME.get(name.lower())
+            if switch is None and path == startup_path:
+                switch = _SWITCHES_BY_FOLDED_NAME.get(_environ_fold(name))
             if switch is None or value is None:
                 continue
             launched = _launched_value(environ=environ, name=switch)
@@ -238,7 +246,7 @@ def find_launch_only_lines(
     the auth base, and ``startup`` the file ``cowork.cli.main`` loads into
     the environment, which could set any launch-only name. On org tenancy
     settings do read the auth base from the chain (``dotenv_sets_auth_base``),
-    so no chain line for it counts. A line whose value is the one ``environ``
+    so no line settings read for it counts. A line whose value is the one ``environ``
     gives the name changes nothing and is no line. A line for a name
     ``environ`` leaves unset is one: the server reads that name from no file.
     A chain line's name folds with ``str.lower()``, as settings fold it, and a
@@ -249,22 +257,18 @@ def find_launch_only_lines(
     at = datetime.now(UTC)
     org = dotenv_sets_auth_base()
     chain_paths = [_real_path(file) for file in chain]
-    # Per file, the folded names settings would read from it, and the folded
-    # names the startup load put in the environment from it.
-    settings_names: dict[Path, frozenset[str]] = {} if org else dict.fromkeys(chain_paths, _AUTH_BASE_FOLDED_NAMES)
-    environ_names: dict[Path, frozenset[str]] = {}
-    if startup:
-        path = _real_path(startup)
-        kept_by_settings = _AUTH_BASE_FOLDED_NAMES if org and path in chain_paths else frozenset()
-        environ_names[path] = LAUNCH_ONLY_FOLDED_NAMES - kept_by_settings
+    startup_path = _real_path(startup) if startup else None
     lines: list[EnvLineIgnored] = []
-    for path in dict.fromkeys([*settings_names, *environ_names]):
+    for path in dict.fromkeys([*chain_paths, *([startup_path] if startup_path else [])]):
         if not path.is_file():
             continue
         for name, value in dotenv_values(path, encoding="utf-8").items():
-            if name.lower() in settings_names.get(path, ()):
+            if path in chain_paths and name.lower() in _AUTH_BASE_FOLDED_NAMES:
+                # A line settings read: on org tenancy it takes effect.
+                if org:
+                    continue
                 folded = name.lower()
-            elif _environ_fold(name) in environ_names.get(path, ()):
+            elif path == startup_path and _environ_fold(name) in LAUNCH_ONLY_FOLDED_NAMES:
                 folded = _environ_fold(name)
             else:
                 continue
