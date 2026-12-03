@@ -545,8 +545,20 @@ class TestFindIgnoredLines:
         "I=${NOT_SET:-default}\nJ=${A${FAKE_ON}}\n",
         "\ufeffK=bom\r\nL=crlf\r\n",
         "M='unterminated\nN=after\n",
+        "FAKE_ON=from-the-file\nO=${FAKE_ON}\n",
     ],
-    ids=["self-reference", "export", "quotes", "escape", "no-equals", "unparseable", "defaults", "bom-crlf", "unterminated"],
+    ids=[
+        "self-reference",
+        "export",
+        "quotes",
+        "escape",
+        "no-equals",
+        "unparseable",
+        "defaults",
+        "bom-crlf",
+        "unterminated",
+        "file-above-environment",
+    ],
 )
 def test_one_parse_reads_what_settings_read(tmp_path, monkeypatch, text):
     """Settings read dotenv_values. _dotenv_lines parses once with
