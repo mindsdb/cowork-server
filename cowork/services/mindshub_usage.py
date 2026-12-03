@@ -315,17 +315,23 @@ def parse_usage(entitlements: Any, wallet: Any, summary: Any = None) -> MindsHub
     )
 
 
-async def fetch_mindshub_usage(*, bearer_token: str, org_id: str, user_id: str) -> MindsHubUsageView:
+async def fetch_mindshub_usage(
+    *, bearer_token: str, org_id: str, user_id: str, refresh: bool = False
+) -> MindsHubUsageView:
     """The caller's free allowance and their organization's wallet.
 
     Unreachable returns ``reachable=False`` rather than raising: the surfaces
     render nothing and keep whatever they last had.
+
+    ``refresh`` asks MindsHub even while the cached view is fresh, and caches
+    what it answers: a turn that just ended spent allowance the cached view
+    predates. Polls leave it off, so they stay free.
     """
     if not bearer_token:
         return MindsHubUsageView()
 
     key = CallerCacheKey.for_caller(org_id=org_id, user_id=user_id, bearer_token=bearer_token)
-    cached = _cache.fresh(key)
+    cached = None if refresh else _cache.fresh(key)
     if cached is not None:
         return cached
 
