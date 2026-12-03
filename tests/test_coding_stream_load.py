@@ -291,15 +291,9 @@ async def test_closed_streams_free_their_threads_within_a_second(server: _Server
     assert took < THREAD_FREED_SECONDS, f"the default executor ran other work only {took:.2f}s after the streams closed"
 
 
-async def test_listing_500_sessions_does_not_delay_event_writes(tmp_path: Path) -> None:
-    """The Sessions list reads 500 tasks over and over while one task appends
-    events. No append waits more than 100 ms on the list."""
-    service = service_with(tmp_path, FakeEngine())
+async def _append_while_listing(service: CodingService, writer_id: str) -> tuple[list[float], int]:
+    """Times 60 appends while another thread lists every session over and over."""
     store = service.store
-    for index in range(500):
-        store.save_session(_session(session_id=f"listed-{index}"))
-    writer_id = "listed-0"
-
     listing = threading.Event()
     listing.set()
     lists_done = 0
@@ -323,9 +317,31 @@ async def test_listing_500_sessions_does_not_delay_event_writes(tmp_path: Path) 
     finally:
         listing.clear()
         await asyncio.to_thread(lister.join)
+    return durations, lists_done
 
-    assert lists_done > 1, "the list never ran beside the writes"
-    assert max(durations) < WRITE_DELAY_SECONDS, (
-        f"an append took {max(durations) * 1000:.0f} ms while the list ran "
-        f"(median {statistics.median(durations) * 1000:.0f} ms over {len(durations)} appends, {lists_done} lists)"
-    )
+
+async def test_listing_500_sessions_does_not_delay_event_writes(tmp_path: Path) -> None:
+    """The Sessions list reads 500 tasks over and over while one task appends
+    events. No append waits more than 100 ms on the list.
+
+    A busy machine, such as a suite on six workers, can stall one append on its
+    own, so a run with a slow append gets one more run. A list that holds the
+    store's lock slows appends in both: on base, at least 5 of each run's 60
+    appends took 100 ms or more."""
+    service = service_with(tmp_path, FakeEngine())
+    for index in range(500):
+        service.store.save_session(_session(session_id=f"listed-{index}"))
+
+    runs: list[str] = []
+    for _ in range(2):
+        durations, lists_done = await _append_while_listing(service, "listed-0")
+        assert lists_done > 1, "the list never ran beside the writes"
+        slow = sum(duration >= WRITE_DELAY_SECONDS for duration in durations)
+        runs.append(
+            f"{slow} of {len(durations)} appends took 100 ms or more, the slowest "
+            f"{max(durations) * 1000:.0f} ms, median {statistics.median(durations) * 1000:.0f} ms, "
+            f"{lists_done} lists"
+        )
+        if not slow:
+            return
+    pytest.fail("appends waited on the list in both runs: " + "; ".join(runs))
