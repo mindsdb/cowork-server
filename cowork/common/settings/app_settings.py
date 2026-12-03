@@ -853,6 +853,15 @@ class TurnQueueSettings(Settings):
         default="",
         description="Shared secret sent as X-Internal-Auth when minting per-turn MindsHub keys.",
     )  # COWORK_TURN_AUTH_INTERNAL_SECRET
+    artifact_visibility_batch_timeout_seconds: float = Field(
+        default=15.0,
+        gt=0,
+        description=(
+            "Timeout of one MindsHub check-batch call (up to 200 artifacts) behind the "
+            "artifacts list's sharing gate. A single check keeps 5s. Past it the chunk "
+            "counts as none allowed."
+        ),
+    )  # COWORK_TURN_ARTIFACT_VISIBILITY_BATCH_TIMEOUT_SECONDS
     turn_key_ttl_seconds: int = Field(
         default=1200,
         description=(

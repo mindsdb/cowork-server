@@ -30,8 +30,6 @@ linked_journal_files:
     name: manifest.json
   - id: comments
     name: comments.json
-  - id: draft-review-grant
-    name: draft-review.json
   - id: repair
     name: "repairs/{repair}.json"
   - id: pending-source-write
@@ -40,7 +38,6 @@ linked_journal_files:
 # Writers that take no lock of their own, or take it after their first write,
 # each run first on a `.revisions` that is a link.
 first_writers_on_a_linked_journal:
-  - draft_review_grant
   - comment
   - agent_repair
   - save

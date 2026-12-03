@@ -1,5 +1,5 @@
-"""MindsHub's artifact access rules: the one that lets an organization review
-a private draft, and the sharing rule of a published artifact."""
+"""MindsHub's artifact access rules: the owner's draft comments rule, and the
+sharing rule of a published artifact."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -191,12 +191,9 @@ def _post_internal(
 
 
 def draft_review_access_key(artifact_id: str) -> str:
-    """Internal auth rule for draft collaborators, separate from sharing.
-
-    Comments remain keyed by ``artifact/<uuid>``. This second key exists only
-    inside the access service so enabling same-org draft review can never
-    broaden an email-only or owner-only published link.
-    """
+    """Internal auth rule for the owner's draft comments, separate from
+    sharing. Comments stay keyed by ``artifact/<uuid>``; inference falls back
+    to this key only when the sharing rule refuses the viewer."""
     return f"artifact-draft/{UUID(artifact_id)}"
 
 
@@ -208,7 +205,10 @@ async def provision_draft_review_access(
     settings: TurnQueueSettings | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> str:
-    """Upsert owner + same-org review access for an already-issued global id.
+    """Upsert the owner-only draft comments rule for an already-issued
+    global id. ``org_allowed`` is false (ENG-4337): who else may comment is
+    the artifact's sharing rule, never this one. Rewriting it on every open
+    also narrows a rule an older build left org-wide.
 
     The caller resolves agent metadata through the trusted SQL identity alias
     before entering this helper; auth requires a matching durable binding.
@@ -237,7 +237,7 @@ async def provision_draft_review_access(
                 "owner_keycloak_id": str(owner_user_id),
                 "organization_id": str(scope.org_id),
                 "allowed_emails": [],
-                "org_allowed": True,
+                "org_allowed": False,
                 "access_version": 1,
             },
             headers={"X-Internal-Auth": settings.auth_internal_secret},
@@ -427,6 +427,9 @@ def sync_artifact_team_access(
         raise ArtifactAudienceRejected(rejected)
     if not response.is_success:
         raise ArtifactAccessUnavailable(failure)
+    from cowork.services.artifact_visibility import forget_answers
+
+    forget_answers(artifact_id)
     try:
         return ArtifactAudience.model_validate(response.json())
     except (ValueError, ValidationError) as exc:

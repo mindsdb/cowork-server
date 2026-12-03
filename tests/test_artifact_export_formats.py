@@ -387,6 +387,18 @@ async def test_the_workspace_response_offers_nothing_once_artifact_manage_is_gon
 
 async def test_a_reviewer_never_reaches_the_workspace_response(org_world, monkeypatch):
     _role_permissions(monkeypatch, artifact_manage=True)
+
+    async def shared(_key, scope, **_kw):
+        return scope.user_id == org_world.member
+
+    # The sharing rule lets the member in, so the refusal is the owner check's (ENG-4337).
+    from cowork.services import artifact_visibility
+
+    monkeypatch.setattr(artifact_visibility, "sharing_allows", shared)
+    monkeypatch.setattr(
+        artifact_visibility, "identities",
+        lambda _s, ids: {i: artifact_visibility.Identity(f"artifact/{i}", org_world.creator) for i in ids},
+    )
     with _scoped(org_world.org_id, org_world.member) as session:
         with pytest.raises(HTTPException) as refused:
             await workspace_ep.artifact_source(

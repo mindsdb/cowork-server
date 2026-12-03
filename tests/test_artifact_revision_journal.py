@@ -31,7 +31,6 @@ from pydantic import ValidationError
 
 from cowork.api.v1.endpoints.artifact_workspace import _not_found_detail
 from cowork.services import artifact_journal, artifact_revisions, local_artifact_comments
-from cowork.services.artifact_draft_review import draft_review_grant, enable_draft_review
 from cowork.services.artifact_identity import ensure_full_id
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services.artifact_journal import (
@@ -267,7 +266,6 @@ def _victim(tmp_path: Path) -> Path:
     head = current_source(folder, metadata, artifact_id)["revision"]
     _plant_ready_repair(folder, base_revision_id=head["id"], revision_id=head["id"], path=head["path"])
     write_journal_file(folder, "comments.json", content=b'[{"id": "t1", "status": "open"}]')
-    enable_draft_review(folder, org_id="org-1", enabled_by="bob")
     return folder
 
 
@@ -425,7 +423,6 @@ def test_a_linked_journal_reads_as_no_journal(layout, tmp_path):
     layout.journal.symlink_to(victim / ".revisions", target_is_directory=True)
 
     assert read_journal_file(layout.folder, "comments.json") is None
-    assert draft_review_grant(layout.folder) is None
     assert active_agent_repair(layout.folder) is None
     # Read before any lock: the lock replaces the link with a real folder.
     assert artifact_revisions._read_manifest(layout.folder).revisions == []
@@ -463,7 +460,6 @@ def test_writes_replace_a_linked_journal_folder_not_its_target(layout, tmp_path,
         conversation_id=str(uuid4()),
     )
     write_journal_file(layout.folder, "comments.json", content=b"[]")
-    enable_draft_review(layout.folder, org_id="org-2", enabled_by="alice")
 
     assert _files_below(victim / ".revisions") == before
     assert link.is_dir() and not link.is_symlink()
@@ -736,8 +732,6 @@ def test_a_journal_file_that_is_a_link_is_refused_and_replaced(layout, tmp_path,
         with pytest.raises(HTTPException) as refused:
             _comments(layout, monkeypatch).list_payload("all")
         assert refused.value.status_code == 500
-    elif case["id"] == "draft-review-grant":
-        assert draft_review_grant(layout.folder) is None
     elif case["id"] == "repair":
         assert active_agent_repair(layout.folder) is None
     elif case["id"] == "pending-source-write":
@@ -765,9 +759,7 @@ def test_the_first_writer_on_a_linked_journal_replaces_the_link(layout, tmp_path
     layout.journal.symlink_to(victim / ".revisions", target_is_directory=True)
     before = _files_below(victim / ".revisions")
 
-    if writer == "draft_review_grant":
-        enable_draft_review(layout.folder, org_id="org-2", enabled_by="alice")
-    elif writer == "comment":
+    if writer == "comment":
         _comments(layout, monkeypatch).create({"text": "Alice's note"})
     elif writer == "agent_repair":
         with pytest.raises(RevisionConflict):
@@ -804,7 +796,6 @@ def test_an_artifact_folder_that_is_a_link_has_no_journal(layout, tmp_path):
     linked.symlink_to(victim, target_is_directory=True)
 
     assert read_journal_file(linked, "comments.json") is None
-    assert draft_review_grant(linked) is None
     assert active_agent_repair(linked) is None
     with pytest.raises(OSError):
         write_journal_file(linked, "comments.json", content=b"[]")

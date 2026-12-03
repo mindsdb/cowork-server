@@ -22,7 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import quote
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import anyio
 import docx
@@ -944,6 +944,24 @@ def org_world(tmp_path, org_deployment):
     )
 
 
+def _shared_with_member(monkeypatch, world, *slugs: str) -> None:
+    """MindsHub's sharing rules of ``slugs`` let the member in (ENG-4337)."""
+    from cowork.services import artifact_visibility
+
+    allowed = {f"artifact/{world.artifacts[slug].id}" for slug in slugs}
+
+    async def check(key, scope, **_kw):
+        return scope.user_id == world.member and key in allowed
+
+    owners = {"mine": world.creator, "page": world.creator, "theirs": world.member, "private": world.creator}
+    by_id = {
+        UUID(item.id).hex: artifact_visibility.Identity(f"artifact/{item.id}", owners.get(slug, ""))
+        for slug, item in world.artifacts.items()
+    }
+    monkeypatch.setattr(artifact_visibility, "identities", lambda _s, ids: {i: by_id[UUID(i).hex] for i in ids if UUID(i).hex in by_id})
+    monkeypatch.setattr(artifact_visibility, "sharing_allows", check)
+
+
 @pytest.fixture
 def role(monkeypatch):
     """Answer the live ``artifact.manage`` check as each test says."""
@@ -1000,7 +1018,8 @@ async def test_the_owner_with_artifact_manage_exports_and_gets_no_serve_url(
         ("member", "mine", "docx", 403),
         # Permission comes before format: the page offers no HTML export.
         ("member", "page", "html", 403),
-        ("creator", "orphan", "docx", 403),
+        # Nobody owns it and no sharing rule opens it (ENG-4337).
+        ("creator", "orphan", "docx", 404),
         ("member", "private", "docx", 404),
         ("stranger", "mine", "docx", 404),
     ],
@@ -1012,6 +1031,7 @@ async def test_only_the_owner_may_export(
 ):
     """Each refusal comes before the org export switch, so it holds either way."""
     monkeypatch.setattr(artifact_export, "ORG_EXPORT_ENABLED", org_export)
+    _shared_with_member(monkeypatch, org_world, "mine", "page")
     folder = org_world.artifacts[slug].folder
     before = _snapshot(folder)
     user_id = {"member": org_world.member, "creator": org_world.creator, "stranger": str(uuid4())}[who]

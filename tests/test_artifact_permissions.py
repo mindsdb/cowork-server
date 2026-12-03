@@ -176,7 +176,8 @@ async def test_creator_can_open_the_workspace_of_a_project_root_artifact(
     with scoped(org_id, member) as session:
         with pytest.raises(HTTPException) as refused:
             await artifact_workspace.artifact_source(str(project.id), local_id, session.scope, path=None)
-        assert refused.value.status_code == 403
+        # Never published, so no sharing rule lets a co-member see it (ENG-4337).
+        assert refused.value.status_code == 404
 
 
 from cowork.services import artifact_access
@@ -247,7 +248,8 @@ async def test_admin_may_delete_an_ownerless_artifact_but_not_an_owned_one(
             await artifacts_ep.delete_artifact_for_request(
                 session.scope, owned_id, project_id=project.id, principal=principal
             )
-        assert refused.value.status_code == 403
+        # Someone's own artifact stays hidden from an admin, as from any non-owner (ENG-4337).
+        assert refused.value.status_code == 404
     assert not orphan.exists()
     assert owned.exists()
 
@@ -261,7 +263,8 @@ async def test_without_a_principal_there_is_no_admin_exception(
     with scoped(org_id, str(uuid4())) as session:
         with pytest.raises(HTTPException) as refused:
             await artifacts_ep.delete_artifact_for_request(session.scope, orphan_id, project_id=project.id)
-        assert refused.value.detail == "Artifact owner is unknown"
+        # Without the admin exception the sharing gate hides it (ENG-4337).
+        assert refused.value.status_code == 404
     assert orphan.exists()
 
 
@@ -287,4 +290,5 @@ async def test_delete_resolves_the_owner_once(
             principal=_principal(org_id, creator, admin=True),
         )
     assert not folder.exists()
-    assert calls == ["mine"]
+    # The sharing gate reads the owner once before the delete's own read (ENG-4337).
+    assert calls == ["mine", "mine"]

@@ -543,10 +543,10 @@ class _RepairReleaseBody(BaseModel):
 async def _owner_workspace(scope: TenantScope, project_ref: str, artifact_id: str):
     """Resolve one scoped artifact and enforce its source-mutation boundary.
 
-    Resolution goes through the review path so a reviewer the owner granted
-    access to is refused with 403 rather than 404: they are looking at the
-    draft, and "not found" would read as deleted. Anything without a grant is
-    still invisible — `review_artifact_for_request` raises 404 there.
+    Resolution goes through the review path so a reviewer the sharing rule
+    lets in is refused with 403 rather than 404: they are looking at the
+    draft, and "not found" would read as deleted. Anyone else still gets the
+    404 `review_artifact_for_request` raises.
     """
     source, folder, metadata, _is_own = await review_artifact_for_request(
         scope, project_ref, artifact_id
@@ -1031,6 +1031,23 @@ def _current_revision(folder: Path, metadata: ArtifactMetadata, artifact_id: str
         return None
 
 
+def _stable_rule_key(unit, artifact_id: str) -> str | None:
+    from cowork.services.artifact_visibility import sharing_applies, sharing_keys
+
+    return sharing_keys(unit, [artifact_id]).get(artifact_id) if sharing_applies(unit.scope) else None
+
+
+async def _with_comment_access(scope: TenantScope, capabilities: dict, stable_key: str | None) -> dict:
+    """``canComment`` false for a reviewer inference won't let comment: it
+    checks the owner and the stable ``artifact/<uuid>`` rule only, never a
+    public choice or a report's key from before stable ids (ENG-4337)."""
+    from cowork.services.artifact_visibility import comment_allowed, sharing_applies
+
+    if not sharing_applies(scope) or capabilities.get("role") == "owner":
+        return capabilities
+    return {**capabilities, "canComment": await comment_allowed(scope, is_owner=False, stable_key=stable_key)}
+
+
 @router.get("/workspace/{project_ref}/{artifact_id}/review")
 async def artifact_review_entry(
     project_ref: str,
@@ -1057,14 +1074,16 @@ async def artifact_review_entry(
         artifact_id,
         read=lambda found: _current_revision(found.folder, found.metadata, artifact_id),
     )
+    found, stable_key = await run_db(
+        lambda unit: (
+            artifact_capabilities(unit, artifact.source, artifact.folder.name, display=artifact.metadata.display),
+            _stable_rule_key(unit, artifact_id),
+        ),
+        scope=scope,
+    )
     capabilities = await _current_capabilities(
         scope,
-        await run_db(
-            lambda unit: artifact_capabilities(
-                unit, artifact.source, artifact.folder.name, display=artifact.metadata.display
-            ),
-            scope=scope,
-        ),
+        await _with_comment_access(scope, found, stable_key),
         source_path=(current_revision or {}).get("path"),
     )
     return {
@@ -1775,8 +1794,9 @@ class CommentsAccessResponse(CamelResponse):
 
     enabled: Literal[True] = True
     artifact_key: str
-    # "organization": same-org reviewers may comment; "owner": only the owner.
-    scope: Literal["organization", "owner"]
+    # Always "owner": the draft rule names only the owner. Colleagues the
+    # sharing rule lets in comment through that rule (ENG-4337).
+    scope: Literal["owner"] = "owner"
     capabilities: dict[str, Any]
     current_revision: dict[str, Any] | None
 
@@ -1932,25 +1952,6 @@ async def delete_artifact_stats(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-def _open_comments(
-    folder: Path,
-    metadata: ArtifactMetadata,
-    artifact_id: str,
-    *,
-    review_scope: TenantScope | None,
-) -> dict | None:
-    """The comments-access file store work, in one hop: when ``review_scope``
-    is set, the marker that opens the draft to that scope's organization for
-    review, granted by its user; then the revision comments anchor to."""
-    from cowork.services.artifact_draft_review import enable_draft_review
-
-    if review_scope is not None:
-        enable_draft_review(
-            folder, org_id=str(review_scope.org_id), enabled_by=str(review_scope.user_id)
-        )
-    return _current_revision(folder, metadata, artifact_id)
-
-
 @router.post("/workspace/{project_ref}/{artifact_id}/comments-access")
 async def enable_artifact_comments(
     project_ref: str,
@@ -1959,10 +1960,11 @@ async def enable_artifact_comments(
 ) -> CommentsAccessResponse:
     """Turn on draft comments for the artifact's owner.
 
-    Owner-only. In org mode this provisions same-org draft review without
-    broadening source-edit access: it mints an auth rule and reopens a private
-    conversation workspace to the organization, which is the owner's call to
-    make. A reviewer's client calls the `review` GET above instead.
+    Owner-only. In org mode this provisions the owner-only draft rule
+    (provision_draft_review_access); colleagues the artifact's sharing rule
+    lets in comment through that rule, which inference checks first
+    (ENG-4337). It opens nothing to anyone else. A reviewer's client calls the
+    `review` GET above instead.
 
     Local tenancy provisions nothing. Its comment routes keep the threads in the
     artifact's own folder (`LocalArtifactComments`), which finds the artifact
@@ -1981,15 +1983,13 @@ async def enable_artifact_comments(
     source, folder, metadata, capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
-    # In org mode this opens the draft to the organization, and nothing leaves
-    # a model comparison until the user continues with a side.
+    # Nothing leaves a model comparison until the user continues with a side.
     if path_in_comparison_sandbox(folder):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Sharing is off while models are being compared. Continue with this side to share it.",
         )
     capabilities = await _current_capabilities(scope, capabilities)
-    review_scope = None
     if scope.org_mode:
         # `_owner_workspace` already refused anyone but the owner, so the owner is
         # the caller; resolving it again would only repeat that query.
@@ -2011,23 +2011,14 @@ async def enable_artifact_comments(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=str(exc),
             ) from exc
-        # The review marker is written below, after the auth rule, never before:
-        # the marker is what reopens the folder to co-members on this server, and
-        # a rule-less grant would show a draft the comments service then refuses
-        # to talk about.
-        review_scope = scope
-        comments_scope = "organization"
-    else:
-        comments_scope = "owner"
     current_revision = await run_efs(
-        partial(_open_comments, folder, metadata, artifact_id, review_scope=review_scope),
+        partial(_current_revision, folder, metadata, artifact_id),
         scope=scope,
     )
     return CommentsAccessResponse(
         # Workspace routes/cards keep the local id. The authenticated comments
         # proxy translates it through the same durable alias used to publish.
         artifact_key=artifact_key(artifact_id),
-        scope=comments_scope,
         capabilities=capabilities,
         current_revision=current_revision,
     )
@@ -2356,8 +2347,8 @@ async def create_draft_link(
 ):
     """A 30-minute signed link to this draft on the draft host.
 
-    The same access check as ``serve_private_draft``: the owner, or a same-org
-    reviewer the owner granted. The link carries the caller's identity and
+    The same access check as ``serve_private_draft``: the owner, or a
+    colleague the artifact's MindsHub sharing rule lets in. The link carries the caller's identity and
     points at the primary file; its relative assets reuse the token. The web
     app asks for a new link on every open, reload and "open in a browser tab",
     so nothing caches or reuses one.
@@ -2416,13 +2407,13 @@ async def serve_private_draft(
 
     Open to a reviewer as well as the owner, but only through the review
     lookup (`review_artifact_and_read`): a co-member's draft is reachable here
-    solely because its owner granted same-org review on that one artifact.
+    only when the artifact's MindsHub sharing rule lets them in.
 
     ``?download=1`` returns the same bytes as an attachment (ENG-2044). On an
     org deployment this is the ONLY way to obtain a non-HTML artifact: the
     stateless ``/serve`` route is desktop-only there, and autopublish skips
-    anything that is not HTML/Markdown. Authorization is unchanged — a review
-    grant already lets its holder read every byte through the preview, so the
+    anything that is not HTML/Markdown. Authorization is unchanged — a reviewer
+    already reads every byte through the preview, so the
     header changes how the response is labelled, not who may read it.
     ``Annotated[..., Query()] = False`` rather than ``= Query(False)`` so a
     direct call (the tests') gets a real ``False``, not the ``Query`` object.

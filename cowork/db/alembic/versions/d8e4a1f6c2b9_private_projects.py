@@ -1,8 +1,7 @@
 """Private projects, shared like artifacts (ENG-4943)
 
-Adds who each project is shared with (``project_access``), the project each
-person selected (``project_selections``), and whether an artifact's owner
-chose to keep it to themselves (``artifact_owner_choices.owner_only``).
+Adds who each project is shared with (``project_access``) and the project each
+person selected (``project_selections``).
 
 Every existing project of an org gets its audience, so nothing teams already
 work on together disappears:
@@ -47,10 +46,6 @@ def _has_table(name: str) -> bool:
 
 def _has_index(table: str, name: str) -> bool:
     return name in {index["name"] for index in sa.inspect(op.get_bind()).get_indexes(table)}
-
-
-def _columns(table: str) -> set[str]:
-    return {column["name"] for column in sa.inspect(op.get_bind()).get_columns(table)}
 
 
 def _timestamps() -> list[sa.Column]:
@@ -277,19 +272,11 @@ def upgrade() -> None:
         )
     if not _has_index("project_selections", "ix_project_selections_org_id"):
         op.create_index("ix_project_selections_org_id", "project_selections", ["org_id"])
-    # Plain add_column, never batch_alter_table (see 520cc442e726).
-    if _has_table("artifact_owner_choices") and "owner_only" not in _columns("artifact_owner_choices"):
-        op.add_column(
-            "artifact_owner_choices",
-            sa.Column("owner_only", sa.Boolean(), nullable=False, server_default=sa.false()),
-        )
     backfill(op.get_bind())
     seed_selections(op.get_bind())
 
 
 def downgrade() -> None:
-    if _has_table("artifact_owner_choices") and "owner_only" in _columns("artifact_owner_choices"):
-        op.drop_column("artifact_owner_choices", "owner_only")
     if _has_table("project_selections"):
         op.drop_table("project_selections")
     if _has_table("project_access"):

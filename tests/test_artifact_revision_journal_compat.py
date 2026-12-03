@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from cowork.services.artifact_draft_review import draft_review_grant
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services.artifact_revisions import (
     active_agent_repair,
@@ -70,7 +69,6 @@ def test_the_journal_answers_as_the_build_that_wrote_it(folder):
     } == EXPECTED["contents"]
     assert active_agent_repair(folder, "brief.md") == EXPECTED["active_repair"]
     assert agent_repair_detail(folder, READY) == EXPECTED["repair_detail"]
-    assert draft_review_grant(folder) == EXPECTED["grant"]
 
 
 def test_a_restore_and_a_decision_keep_every_record_they_do_not_change(folder):
@@ -103,7 +101,6 @@ def test_a_restore_and_a_decision_keep_every_record_they_do_not_change(folder):
     accepted = json.loads(_journal(folder, f"repairs/{READY}.json"))
     assert list(accepted) == list(ready)
     assert {**accepted, "updatedAt": ready["updatedAt"]} == {**ready, "status": "accepted"}
-    assert draft_review_grant(folder) == EXPECTED["grant"]
 
 
 @pytest.mark.parametrize(

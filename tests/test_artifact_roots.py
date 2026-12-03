@@ -8,6 +8,7 @@ whichever project happens to sort first.
 from __future__ import annotations
 
 import json
+import httpx
 import logging
 import uuid
 from pathlib import Path
@@ -22,7 +23,6 @@ from cowork.db.session import get_engine
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
 from cowork.services import artifact_identity
-from cowork.services.artifact_draft_review import disable_draft_review, enable_draft_review
 from cowork.services.artifact_roots import (
     artifacts_sources_for_project,
     artifacts_sources_for_scope,
@@ -460,8 +460,8 @@ def test_sources_for_scope_scans_when_projects_are_shared(session, monkeypatch):
 # ─── the review resolver ───────────────────────────────────────────────────
 #
 # `artifact_scope.review_artifact_for_request` is the one lookup that searches
-# a co-member's legacy conversation root, and only the owner's draft-review
-# grant makes a hit there visible. The route tests stub it, so these drive it
+# a co-member's legacy conversation root, and only the artifact's MindsHub
+# sharing rule makes a hit there visible (ENG-4337). The route tests stub it, so these drive it
 # for real: org tenancy, database rows, and folders on disk.
 
 REVIEWED = "0f9e8d7c6b5a49388271605f4e3d2c1b"
@@ -478,9 +478,31 @@ def owners_legacy_artifact(session, tmp_path, org_deployment, cleanup_tmp_projec
         json.dumps({"id": REVIEWED, "type": "html-app", "primary": "index.html"})
     )
     (folder / "index.html").write_text("<p>brief</p>")
+    published_identity(ORG_A, REVIEWED, USER_A)
     artifact_identity._clear_identity_indexes()
     yield row, folder
     artifact_identity._clear_identity_indexes()
+
+
+def published_identity(org_id: str, local_id: str, owner: str) -> str:
+    """The identity alias a publish leaves, so MindsHub may hold a rule for
+    the artifact (ENG-4337). Returns its rule key."""
+    from sqlmodel import Session, select
+
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.db.session import get_engine
+    from cowork.models.artifact_identity import ArtifactIdentity
+
+    key = f"artifact/{uuid.UUID(local_id)}"
+    with Session(get_engine(get_app_settings().database.uri)) as raw:
+        found = raw.exec(select(ArtifactIdentity).where(
+            ArtifactIdentity.org_id == org_id, ArtifactIdentity.local_artifact_id == uuid.UUID(local_id).hex
+        )).first()
+        if found is None:
+            raw.add(ArtifactIdentity(org_id=org_id, local_artifact_id=uuid.UUID(local_id).hex,
+                                     owner_keycloak_id=owner, canonical_artifact_id=key))
+            raw.commit()
+    return key
 
 
 async def _review(project, *, org_id: str, user_id: str, artifact_id: str = REVIEWED):
@@ -491,25 +513,39 @@ async def _review(project, *, org_id: str, user_id: str, artifact_id: str = REVI
     )
 
 
+def _shared_with(monkeypatch, *viewers: str) -> list:
+    """MindsHub's check letting ``viewers`` in. Returns who was asked about."""
+    asked = []
+
+    async def check(_key, scope, **_kw):
+        asked.append(scope.user_id)
+        return scope.user_id in viewers
+
+    monkeypatch.setattr("cowork.services.artifact_visibility.sharing_allows", check)
+    return asked
+
+
 async def _refusal(project, **who) -> tuple[int, str]:
     with pytest.raises(HTTPException) as refused:
         await _review(project, **who)
     return refused.value.status_code, refused.value.detail
 
 
-async def test_the_owner_reviews_their_legacy_artifact_as_their_own(owners_legacy_artifact):
+async def test_the_owner_reviews_their_legacy_artifact_as_their_own(owners_legacy_artifact, monkeypatch):
     row, folder = owners_legacy_artifact
+    asked = _shared_with(monkeypatch)
 
     resolved = await _review(row, org_id=ORG_A, user_id=USER_A)
 
     assert resolved.is_own is True
+    assert asked == []
     assert resolved.folder.name == folder.name
     assert resolved.source.base == folder.parent
 
 
-async def test_a_co_member_with_the_owners_grant_reviews_it_as_a_reviewer(owners_legacy_artifact):
+async def test_a_co_member_the_sharing_rule_lets_in_reviews_it_as_a_reviewer(owners_legacy_artifact, monkeypatch):
     row, folder = owners_legacy_artifact
-    enable_draft_review(folder, org_id=ORG_A, enabled_by=USER_A)
+    _shared_with(monkeypatch, USER_A2)
 
     resolved = await _review(row, org_id=ORG_A, user_id=USER_A2)
 
@@ -517,7 +553,7 @@ async def test_a_co_member_with_the_owners_grant_reviews_it_as_a_reviewer(owners
     assert resolved.folder.name == folder.name
 
 
-async def test_a_co_member_without_a_grant_gets_the_same_404_as_a_missing_artifact(
+async def test_a_co_member_the_rule_leaves_out_gets_the_same_404_as_a_missing_artifact(
     owners_legacy_artifact,
 ):
     row, _folder = owners_legacy_artifact
@@ -528,17 +564,49 @@ async def test_a_co_member_without_a_grant_gets_the_same_404_as_a_missing_artifa
     assert hidden == missing == (404, "Artifact not found")
 
 
-async def test_a_grant_never_reaches_another_organization(owners_legacy_artifact):
-    row, folder = owners_legacy_artifact
-    enable_draft_review(folder, org_id=ORG_A, enabled_by=USER_A)
+async def test_a_sharing_rule_never_reaches_another_organization(owners_legacy_artifact, monkeypatch):
+    row, _folder = owners_legacy_artifact
+    _shared_with(monkeypatch, USER_B)
 
     status_code, _detail = await _refusal(row, org_id=ORG_B, user_id=USER_B)
 
     assert status_code == 404
-    # A grant that names another organization, as one left behind when the
-    # project row moved, opens nothing to the members of this one.
-    disable_draft_review(folder)
-    enable_draft_review(folder, org_id=ORG_B, enabled_by=USER_A)
+
+
+async def test_an_unreachable_sharing_check_hides_it_from_co_members_only(owners_legacy_artifact, monkeypatch):
+    """Fail closed: with MindsHub unconfigured or down, a co-member gets 404
+    and the owner is unaffected."""
+    from cowork.common.settings.app_settings import TurnQueueSettings
+    from cowork.services import artifact_visibility
+
+    row, _folder = owners_legacy_artifact
+    monkeypatch.setattr(
+        artifact_visibility, "TurnQueueSettings",
+        lambda: TurnQueueSettings(auth_internal_base_url="http://auth.invalid", auth_internal_secret="s"),
+    )
+    monkeypatch.setattr(artifact_visibility, "sharing_keys", lambda _session, ids: {i: "artifact/x" for i in ids})
+
+    def down(_request):
+        raise httpx.ConnectError("auth is down")
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(down), **kw))
+
+    assert await _refusal(row, org_id=ORG_A, user_id=USER_A2) == (404, "Artifact not found")
+    assert (await _review(row, org_id=ORG_A, user_id=USER_A)).is_own is True
+
+
+async def test_the_unchecked_lookup_finds_a_co_members_legacy_artifact(owners_legacy_artifact, monkeypatch):
+    """With the sharing gate off (a project owner's removal, an admin's
+    ownerless delete) the caller's own check decides, so the folder is found."""
+    from cowork.api.v1.artifact_scope import review_artifact_for_request
+
+    row, folder = owners_legacy_artifact
+    _shared_with(monkeypatch)
+    resolved = await review_artifact_for_request(
+        TenantScope(org_mode=True, org_id=ORG_A, user_id=USER_A2), row.id.hex, REVIEWED, enforce_sharing=False
+    )
+    assert (resolved.folder, resolved.is_own) == (folder, False)
     assert await _refusal(row, org_id=ORG_A, user_id=USER_A2) == (404, "Artifact not found")
 
 
@@ -580,7 +648,7 @@ async def test_a_review_lookup_waits_for_the_database_once_and_the_file_store_on
     from cowork.db.units import DatabaseBusy
 
     row, folder = owners_legacy_artifact
-    enable_draft_review(folder, org_id=ORG_A, enabled_by=USER_A)
+    _shared_with(monkeypatch, USER_A2)
     hops = _count_hops(monkeypatch, artifact_scope)
     counted_run_db = artifact_scope.run_db
 
@@ -603,8 +671,9 @@ async def test_a_review_lookup_waits_for_the_database_once_and_the_file_store_on
     for user_id, is_own, waits in (
         # No row yet: the scan, then the unit that records its folder.
         (USER_A, True, ["run_db", "run_efs", "record"]),
-        # The row that lookup recorded: its folder alone.
-        (USER_A2, False, ["run_db", "run_efs"]),
+        # The row that lookup recorded: MindsHub's check, its folder, then its
+        # owner read before the read (ENG-4337).
+        (USER_A2, False, ["run_db", "run_efs", "run_db", "run_efs"]),
     ):
         hops.clear()
         assert (await _review(row, org_id=ORG_A, user_id=user_id)).is_own is is_own
@@ -612,9 +681,9 @@ async def test_a_review_lookup_waits_for_the_database_once_and_the_file_store_on
 
 
 async def test_a_lookup_whose_scan_changes_no_row_records_nothing(owners_legacy_artifact, monkeypatch):
-    """A miss finds no folder and no row to drop, and a co-member without a
-    grant finds only the folder the owner's row names: neither lookup waits
-    for the database again."""
+    """A miss finds no folder and no row to drop, and a co-member the sharing
+    rule leaves out finds only the folder the owner's row names: neither
+    lookup records anything."""
     from cowork.api.v1 import artifact_scope
 
     row, _folder = owners_legacy_artifact

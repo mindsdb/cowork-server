@@ -163,6 +163,17 @@ def app_settings_rebuilt_after_a_test_replaced_them():
 
 
 @pytest.fixture(autouse=True)
+def fresh_artifact_sharing_answers():
+    """Each test asks MindsHub's sharing check afresh (artifact_visibility's
+    short answer cache)."""
+    from cowork.services.artifact_visibility import clear_answers
+
+    clear_answers()
+    yield
+    clear_answers()
+
+
+@pytest.fixture(autouse=True)
 def close_coding_services():
     yield
     from tests.support.coding.service_fakes import close_services
