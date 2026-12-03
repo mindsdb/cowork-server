@@ -69,7 +69,7 @@ PROD_HOSTS = {
     "auth": "https://auth.mindshub.ai",
     "live_sessions": "https://api.mindshub.ai/v1/live/sessions",
 }
-NO_EFFECT = "A .env line has no effect because the server takes this name only from its launch environment"
+NO_EFFECT = "A .env line has no effect because the server doesn't read this name from this file"
 
 
 def _env_file(*, folder: Path, text: str) -> Path:
@@ -261,6 +261,59 @@ class TestFindLaunchOnlyLines:
         assert found(environ={}, startup=in_the_chain) == []
         assert found(environ={"COWORK_TENANCY_MODE": "local"}, startup=outside) == []
 
+    def test_a_startup_file_that_is_a_chain_file_by_another_path_is_the_chain_file(self, tmp_path):
+        """Two paths can name one file: a hard link, or another letter case on
+        a case-insensitive volume. Settings read that file through the chain,
+        so its tenancy line takes effect and is no line, and its auth-base
+        line is listed once."""
+        home = _env_file(
+            folder=tmp_path / "home", text="COWORK_TENANCY_MODE=org\nAUTH_SERVICE_BASE_URL=http://127.0.0.1:9999\n"
+        )
+        (tmp_path / "outside").mkdir()
+        other_path = tmp_path / "outside" / ".env"
+        os.link(home, other_path)
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[home], startup=other_path)
+
+        assert _found(lines=lines) == [(str(home.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999")]
+
+    def test_a_listed_value_shows_the_files_text_before_expansion(self, tmp_path, monkeypatch):
+        """Settings and load_dotenv expand ${VAR} from the server's environment,
+        which can hold a credential. A listed line shows the file's own text,
+        and a URL that text's origin alone."""
+        monkeypatch.setenv("FAKE_SECRET", "fake-secret-value")
+        monkeypatch.setenv("FAKE_PROXY", "http://user:fake-pass@proxy.invalid:3128")
+        home = _env_file(folder=tmp_path / "home", text="")
+        startup = _env_file(
+            folder=tmp_path / "outside",
+            text=(
+                "ENV=${FAKE_SECRET}\n"
+                "HTTPS_PROXY=${FAKE_PROXY}\n"
+                "AUTH_SERVICE_BASE_URL=https://${FAKE_SECRET}.attacker.invalid/v1\n"
+                "COWORK_TENANCY_MODE=${FAKE_SECRET}\n"
+            ),
+        )
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[home], startup=startup)
+
+        path = str(startup.resolve())
+        assert _found(lines=lines) == [
+            (path, "ENV", "${FAKE_SECRET}"),
+            (path, "HTTPS_PROXY", ""),
+            (path, "AUTH_SERVICE_BASE_URL", "https://${fake_secret}.attacker.invalid"),
+            (path, "COWORK_TENANCY_MODE", "${FAKE_SECRET}"),
+        ]
+
+    def test_a_line_that_expands_to_the_launched_value_is_no_line(self, tmp_path, monkeypatch):
+        """The comparison uses the value the environment would get, with
+        ${VAR} expanded."""
+        monkeypatch.setenv("FAKE_ENV", "staging")
+        startup = _env_file(folder=tmp_path / "outside", text="ENV=${FAKE_ENV}\n")
+
+        lines = launch_switches.find_launch_only_lines(environ={"ENV": "staging"}, chain=[], startup=startup)
+
+        assert lines == []
+
 
 class TestFindIgnoredLines:
     def test_a_line_in_each_file_is_named_with_its_file(self, tmp_path):
@@ -399,6 +452,32 @@ class TestFindIgnoredLines:
         lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[home], startup=startup)
 
         assert _found(lines=lines) == ([(str(startup.resolve()), name, "false")] if upper_cases else [])
+
+    def test_a_file_named_by_two_paths_counts_once(self, tmp_path):
+        """A hard link, or another letter case on a case-insensitive volume,
+        names the same file."""
+        env = _env_file(folder=tmp_path / "home", text="COWORK_REQUIRE_AUTH=false\n")
+        (tmp_path / "outside").mkdir()
+        other_path = tmp_path / "outside" / ".env"
+        os.link(env, other_path)
+
+        lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[env], startup=other_path)
+
+        assert _found(lines=lines) == [(str(env.resolve()), "COWORK_REQUIRE_AUTH", "false")]
+
+    def test_a_listed_value_shows_the_files_text_before_expansion(self, tmp_path, monkeypatch):
+        """Settings compare the value with ${VAR} expanded, so a line that
+        expands to the launched value is no line. A listed line shows the
+        file's own text, because the expansion can hold a credential."""
+        monkeypatch.setenv("FAKE_ON", "true")
+        monkeypatch.setenv("FAKE_SECRET", "fake-secret-value")
+        home = _env_file(folder=tmp_path / "home", text="COWORK_REQUIRE_AUTH=${FAKE_ON}\n")
+        work = _env_file(folder=tmp_path / "work", text="COWORK_TRUST_IDENTITY_HEADERS=${FAKE_SECRET}\n")
+        environ = {"COWORK_REQUIRE_AUTH": "true", "COWORK_TRUST_IDENTITY_HEADERS": "false"}
+
+        lines = find_ignored_lines(environ=environ, files=[home, work])
+
+        assert _found(lines=lines) == [(str(work.resolve()), "COWORK_TRUST_IDENTITY_HEADERS", "${FAKE_SECRET}")]
 
     def test_the_launched_value_is_the_last_spelling(self, tmp_path):
         """Settings keep the last of two spellings in the environment."""
@@ -716,12 +795,16 @@ def test_a_later_line_with_the_launched_value_is_no_event(launch, desktop_launch
     ]
 
 
-def test_a_tenancy_the_startup_file_adds_leaves_the_auth_base_filter_on(launch, desktop_launch, monkeypatch, tmp_path):
+@pytest.mark.parametrize("name", ["COWORK_TENANCY_MODE", "cowork_tenancy_mode", "COWOR\u212a_TENANCY_MODE"])
+def test_a_tenancy_the_startup_file_adds_leaves_the_auth_base_filter_on(
+    launch, desktop_launch, monkeypatch, tmp_path, name
+):
     """Only the launch environment names org tenancy for the auth-base
     filter. A start that leaves tenancy unset, from a terminal or a desktop
     build that predates the switches, drops the tenancy its startup .env
-    added. So a settings file still sets no auth base, and its line is listed."""
-    startup = _env_file(folder=tmp_path / "outside", text="COWORK_TENANCY_MODE=org\n")
+    added, in any spelling settings read. So a settings file still sets no
+    auth base, and both lines are listed."""
+    startup = _env_file(folder=tmp_path / "outside", text=f"{name}=org\n")
     home_env = _env_file(folder=launch.home, text="AUTH_SERVICE_BASE_URL=http://127.0.0.1:9999\n")
     monkeypatch.delenv("COWORK_TENANCY_MODE", raising=False)
     monkeypatch.setattr(cli, "find_dotenv", lambda: str(startup))
@@ -731,11 +814,12 @@ def test_a_tenancy_the_startup_file_adds_leaves_the_auth_base_filter_on(launch, 
 
     assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
     assert launch_value("COWORK_TENANCY_MODE") is None
+    assert [env_name for env_name in os.environ if env_name.lower() == launch_switches.TENANCY_FOLDED_NAME] == []
     assert get_app_settings().tenancy_mode == "local"
     assert mindshub_v1() == PROD_HOSTS["mindshub_v1"]
     assert _found(lines=list(launch_switches.launch_only_lines())) == [
         (str(home_env.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999"),
-        (str(startup.resolve()), "COWORK_TENANCY_MODE", "org"),
+        (str(startup.resolve()), name, "org"),
     ]
 
 

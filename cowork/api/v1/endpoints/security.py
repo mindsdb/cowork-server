@@ -3,8 +3,10 @@
 ``GET /events`` returns one ``env_line_ignored`` event for each ``.env`` line
 the server ignores (``cowork.launch_switches``): first each line that sets a
 security switch the desktop app set in the launch environment, then each line
-for a name the server takes from its launch environment alone, such as the
-MindsHub auth base, with a URL cut to its origin. The list covers the lines
+for a name the server doesn't read from that file: a name it takes from its
+launch environment alone, such as the MindsHub auth base, or a tenancy in a
+startup file outside the settings chain. A value shows as the file writes it,
+and a URL its origin alone. The list covers the lines
 this start found, and each auth-base line a settings ``.env`` file holds at
 the read that the start didn't find. It is empty for a server that
 ``uvicorn cowork.server:app`` starts.

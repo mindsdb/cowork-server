@@ -662,12 +662,13 @@ async def lifespan(app: FastAPI):
             "A .env line is ignored because the launch environment sets this security switch",
             extra={"event": "env_line_ignored", "env_file": line.file, "env_name": line.name, "env_value": line.value},
         )
-    # A .env line for a name the server takes from its launch environment
-    # alone, such as the MindsHub auth base or a proxy, has no effect either,
-    # and a URL in it shows its origin alone.
+    # A .env line for a name the server doesn't read from that file has no
+    # effect either: a name it takes from its launch environment alone, such
+    # as the MindsHub auth base or a proxy, or a tenancy in a startup file
+    # outside the settings chain. A URL in it shows its origin alone.
     for line in launch_only_lines():
         logger.warning(
-            "A .env line has no effect because the server takes this name only from its launch environment",
+            "A .env line has no effect because the server doesn't read this name from this file",
             extra={"event": "env_line_ignored", "env_file": line.file, "env_name": line.name, "env_value": line.value},
         )
     # Names only: a dropped value can hold a credential, such as a proxy URL's

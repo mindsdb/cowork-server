@@ -160,8 +160,9 @@ def _launched_value(*, environ: Mapping[str, str], name: str) -> str | None:
 
 class EnvLineIgnored(BaseModel):
     """A ``.env`` line the server ignores: one that sets a security switch to
-    another value than the launch environment does, or one for a launch-only
-    name (``LAUNCH_ONLY_NAMES``)."""
+    another value than the launch environment does, one for a launch-only
+    name (``LAUNCH_ONLY_NAMES``), or a tenancy the start drops from a startup
+    file outside the settings chain."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -170,8 +171,8 @@ class EnvLineIgnored(BaseModel):
     file: str
     #: The name as the line spells it.
     name: str
-    #: The value the line sets. For a URL, its ``scheme://host[:port]`` alone,
-    #: or empty when it names no host.
+    #: The value as the line writes it, before ``${VAR}`` expansion. For a
+    #: URL, its ``scheme://host[:port]`` alone, or empty when it names no host.
     value: str
     #: When the server found the line, in UTC: at the start, or for an
     #: auth-base line the start didn't find, at the read that lists it.
@@ -203,6 +204,56 @@ def _real_path(file: str | Path) -> Path:
     return Path(os.path.realpath(Path(file).expanduser()))
 
 
+def _file_key(path: Path) -> tuple[int, int] | Path:
+    """A key two paths to one file share: its device and inode. Two spellings
+    of one path on a case-insensitive volume, or two hard links, are two
+    strings even after ``_real_path``. A path with nothing there keys by
+    itself, and is skipped anyway."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return path
+    return (stat.st_dev, stat.st_ino)
+
+
+def _unique_files(paths: Sequence[Path]) -> dict[tuple[int, int] | Path, Path]:
+    """``paths`` keyed by the file each names (``_file_key``), with the first
+    path for each file."""
+    unique: dict[tuple[int, int] | Path, Path] = {}
+    for path in paths:
+        unique.setdefault(_file_key(path), path)
+    return unique
+
+
+class _DotenvLine(BaseModel):
+    """One line of a ``.env`` file."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    #: The value settings and ``load_dotenv`` read, with ``${VAR}`` expanded
+    #: from the environment. None for a line without ``=``.
+    value: str | None
+    #: The value as the file writes it, before that expansion. A listed line
+    #: shows this, so a variable of the server's own environment, which can
+    #: hold a credential, never reaches the log or the route.
+    text: str | None
+
+
+def _dotenv_lines(path: Path) -> list[_DotenvLine]:
+    values = dotenv_values(path, encoding="utf-8")
+    texts = dotenv_values(path, encoding="utf-8", interpolate=False)
+    return [_DotenvLine(name=name, value=value, text=texts.get(name)) for name, value in values.items()]
+
+
+def _shown(*, folded: str, text: str | None) -> str:
+    """What a listed line shows for its value: the file's own text, and for a
+    URL its origin alone."""
+    if folded in _URL_FOLDED_NAMES:
+        return url_origin(text)
+    return text or ""
+
+
 def find_ignored_lines(
     *, environ: Mapping[str, str], files: Sequence[str | Path], startup: str | Path | None = None
 ) -> list[EnvLineIgnored]:
@@ -210,11 +261,12 @@ def find_ignored_lines(
     ``cowork.cli.main`` loads into the environment, that set a security
     switch ``environ`` sets, to another value.
 
-    A file read twice counts once, and a missing file is skipped, as settings
-    skip it. Anything else that is not a regular file is skipped too, though
-    settings read a FIFO: a second read of a pipe could block the start or
-    get other content. Any other read error raises, as it does when settings
-    load. Settings fold names with ``str.lower()``, so a line spelled
+    A file named twice, or by two paths, counts once, and a missing file is
+    skipped, as settings skip it. Anything else that is not a regular file is
+    skipped too, though settings read a FIFO: a second read of a pipe could
+    block the start or get other content. Any other read error raises, as it
+    does when settings load. A listed line shows its value as the file writes
+    it (``_DotenvLine.text``). Settings fold names with ``str.lower()``, so a line spelled
     ``cowork_require_auth``, or with U+212A KELVIN SIGN for the K, counts too,
     and a ``startup`` line also counts in a spelling the environment stores
     as the switch (``_environ_fold``). A switch ``environ`` leaves unset is
@@ -226,23 +278,26 @@ def find_ignored_lines(
     """
     at = datetime.now(UTC)
     startup_path = _real_path(startup) if startup else None
+    startup_key = _file_key(startup_path) if startup_path is not None else None
     paths = [_real_path(file) for file in files]
     if startup_path is not None:
         paths.append(startup_path)
     lines: list[EnvLineIgnored] = []
-    for path in dict.fromkeys(paths):
+    for key, path in _unique_files(paths).items():
         if not path.is_file():
             continue
-        for name, value in dotenv_values(path, encoding="utf-8").items():
-            switch = _SWITCHES_BY_FOLDED_NAME.get(name.lower())
-            if switch is None and path == startup_path:
-                switch = _SWITCHES_BY_FOLDED_NAME.get(_environ_fold(name))
-            if switch is None or value is None:
+        for line in _dotenv_lines(path):
+            switch = _SWITCHES_BY_FOLDED_NAME.get(line.name.lower())
+            if switch is None and key == startup_key:
+                switch = _SWITCHES_BY_FOLDED_NAME.get(_environ_fold(line.name))
+            if switch is None or line.value is None:
                 continue
             launched = _launched_value(environ=environ, name=switch)
-            if launched is None or _same_setting(switch=switch, launched=launched, value=value):
+            if launched is None or _same_setting(switch=switch, launched=launched, value=line.value):
                 continue
-            lines.append(EnvLineIgnored(file=str(path), name=name, value=value, at=at))
+            lines.append(
+                EnvLineIgnored(file=str(path), name=line.name, value=_shown(folded=switch.lower(), text=line.text), at=at)
+            )
     return lines
 
 
@@ -264,41 +319,44 @@ def find_launch_only_lines(
     leaves tenancy unset and the file is outside the chain: ``cowork.cli.main``
     drops the tenancy that file added, and settings don't read the file, so
     the line sets nothing. With tenancy in ``environ`` the line is a switch
-    line (``find_ignored_lines``). A file named twice counts once, and a
-    missing file, or anything else that is not a regular file, is skipped
-    (``find_ignored_lines``).
+    line (``find_ignored_lines``). A file named twice, or by two paths,
+    counts once, and a missing file, or anything else that is not a regular
+    file, is skipped (``find_ignored_lines``). A listed line shows its value
+    as the file writes it (``_DotenvLine.text``), and a URL its origin alone.
     """
     at = datetime.now(UTC)
     org = dotenv_sets_auth_base()
     chain_paths = [_real_path(file) for file in chain]
     startup_path = _real_path(startup) if startup else None
+    chain_keys = {_file_key(path) for path in chain_paths}
+    startup_key = _file_key(startup_path) if startup_path is not None else None
     lines: list[EnvLineIgnored] = []
-    for path in dict.fromkeys([*chain_paths, *([startup_path] if startup_path else [])]):
+    for key, path in _unique_files([*chain_paths, *([startup_path] if startup_path else [])]).items():
         if not path.is_file():
             continue
-        for name, value in dotenv_values(path, encoding="utf-8").items():
-            if path in chain_paths and name.lower() in _AUTH_BASE_FOLDED_NAMES:
+        for line in _dotenv_lines(path):
+            if line.value is None:
+                continue
+            if key in chain_keys and line.name.lower() in _AUTH_BASE_FOLDED_NAMES:
                 # A line settings read: on org tenancy it takes effect.
                 if org:
                     continue
-                folded = name.lower()
-            elif path == startup_path and _environ_fold(name) in LAUNCH_ONLY_FOLDED_NAMES:
-                folded = _environ_fold(name)
+                folded = line.name.lower()
+            elif key == startup_key and _environ_fold(line.name) in LAUNCH_ONLY_FOLDED_NAMES:
+                folded = _environ_fold(line.name)
             elif (
-                path == startup_path
-                and path not in chain_paths
-                and _environ_fold(name) == TENANCY_FOLDED_NAME
+                key == startup_key
+                and key not in chain_keys
+                and _environ_fold(line.name) == TENANCY_FOLDED_NAME
                 and _launched_value(environ=environ, name=TENANCY_FOLDED_NAME) is None
             ):
-                if value is not None:
-                    lines.append(EnvLineIgnored(file=str(path), name=name, value=value, at=at))
+                lines.append(EnvLineIgnored(file=str(path), name=line.name, value=line.text or "", at=at))
                 continue
             else:
                 continue
-            if value is None or value == _launched_value(environ=environ, name=_LAUNCH_ONLY_BY_FOLDED_NAME[folded]):
+            if line.value == _launched_value(environ=environ, name=_LAUNCH_ONLY_BY_FOLDED_NAME[folded]):
                 continue
-            shown = url_origin(value) if folded in _URL_FOLDED_NAMES else value
-            lines.append(EnvLineIgnored(file=str(path), name=name, value=shown, at=at))
+            lines.append(EnvLineIgnored(file=str(path), name=line.name, value=_shown(folded=folded, text=line.text), at=at))
     return lines
 
 
