@@ -8663,13 +8663,28 @@ _SECRET_WRITES = {
 }
 
 
+#: The writers that refuse by raising PrivateFolderRefused. The token's
+#: mirror and its removal, which the server calls without a try at each
+#: start, log a warning and return instead, and a raw settings save answers
+#: 409.
+_WRITERS_THAT_RAISE = frozenset({"master-key", "database", "oauth-state"})
+
+
 def _write_a_secret(writer: str, home: Path, monkeypatch, caplog) -> _SecretWrite:
-    """Have the server write a secret in the folder ``home``, as ``writer`` does, with nothing at the name but the .env the token's removal starts from."""
+    """Have the server write a secret in the folder ``home``, as ``writer`` does, with nothing at the name but the .env the token's removal starts from.
+
+    A refusal that escapes a writer that never raises one fails the test.
+    """
     try:
         refusal = _SECRET_WRITES[writer](home, monkeypatch, caplog)
-    except OSError as refused:
-        # PrivateFolderRefused, or an error opening the folder.
+    except private_project.PrivateFolderRefused as refused:
+        if writer not in _WRITERS_THAT_RAISE:
+            raise
         refusal = str(refused)
+    except OSError as failed:
+        # An error opening the folder, which only the database check turns
+        # into a refusal of its own.
+        refusal = str(failed)
     return _SecretWrite(home / _SECRET_FILES[writer], refusal)
 
 
