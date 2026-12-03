@@ -1896,8 +1896,9 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
     link included, up to _LINKS_FOLLOWED_MAX links. Before a name is looked
     up, the path it stands for is compared with ``tops``, and the walk stops
     at a top, so no lookup reaches that account's program. A name that
-    differs from such a top's only in case is taken as that top unless the
-    folder lists both (_name_the_folder_keeps). Every lookup it makes is in
+    differs from such a top's only in case, or in the dots and spaces at its
+    end, is taken as that top unless the folder lists both
+    (_name_the_folder_keeps). Every lookup it makes is in
     a folder whose whole path it has followed and found no top at or above,
     so it goes to a filesystem no other account's program serves. An end
     every lookup of the user's meets there too (_GATE_WALK_ENDS), such as a
@@ -1948,16 +1949,18 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
 
 
 def _name_the_folder_keeps(folder: str, name: str, tops: frozenset[str]) -> str:
-    """The name of the entry a lookup of ``name`` in ``folder`` finds, where one of ``tops`` sits at or below an entry there whose name differs from it only in case: ``name`` itself, or that other name.
+    """The name of the entry a lookup of ``name`` in ``folder`` finds, where one of ``tops`` sits at or below an entry there whose name differs from it only in case, or in the dots and spaces at its end: ``name`` itself, or that other name.
 
     On a filesystem that ignores case, such as vfat, exFAT or an ext4 or
     tmpfs folder with casefolding, a lookup of ``.anton`` finds ``.Anton``,
-    so another account that can write such a folder could make ``.Anton``,
-    mount its filesystem there, and pass a comparison of names, and the
-    gate's own lookup would then reach its program. So where one of
-    ``tops`` sits at or below an entry of ``folder`` whose name folds to
-    the same text as ``name`` (_folded), the folder is listed, which reads
-    its names and asks nothing of a mount on one of them.
+    and on vfat, exFAT or a share a Windows server serves it finds
+    ``.anton.`` too, so another account that can write such a folder could
+    make ``.Anton`` or ``.anton.``, mount its filesystem there, and pass a
+    comparison of names, and the gate's own lookup would then reach its
+    program. So where one of ``tops`` sits at or below an entry of
+    ``folder`` whose name folds to the same text as ``name`` (_folded), the
+    folder is listed, which reads its names and asks nothing of a mount on
+    one of them.
 
     Only a folder that lists ``name`` and each such other name keeps them
     apart, since only a filesystem that keeps case can hold both, so
@@ -1985,8 +1988,17 @@ def _name_the_folder_keeps(folder: str, name: str, tops: frozenset[str]) -> str:
 
 
 def _folded(name: str) -> str:
-    """``name`` as a filesystem that ignores case compares it: case folded, in Unicode's decomposed form, as ext4's casefolding and APFS compare names."""
-    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+    """``name`` as a filesystem that ignores case compares it: without the dots and spaces at its end, case folded, in Unicode's decomposed form.
+
+    ext4's casefolding and APFS compare names folded and decomposed. vfat
+    and exFAT also drop the dots at a name's end when they compare or make
+    one, and a share a Windows server serves drops the dots and spaces
+    there, so on such a disk a lookup of ``.cowork`` finds the entry
+    another account made as ``.cowork.``, which the mount table names with
+    its dot. A name made of dots alone keeps them, as these filesystems
+    keep ``.`` and ``..`` apart.
+    """
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name.rstrip(". ") or name).casefold())
 
 
 def _top_at_above_or_inside(real: str, tops: frozenset[str]) -> str | None:

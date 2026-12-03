@@ -9696,6 +9696,42 @@ def test_a_folder_that_lists_one_spelling_for_a_case_variant_another_account_mou
 
 
 @posix_only
+@pytest.mark.parametrize("variant", [".cowork.", ".cowork..", ".cowork ", ".COWORK. "])
+def test_the_start_gate_refuses_another_accounts_fuse_mount_at_a_data_folders_name_with_dots_or_spaces_at_its_end(
+    start_gate_desktop, monkeypatch, variant
+):
+    # vfat and exFAT drop the dots at a name's end, and a share a Windows
+    # server serves drops the dots and spaces there, so on such a disk
+    # another account's mkdir of .cowork. makes the entry a lookup of
+    # .cowork finds, and its mount there is named .cowork. in the table. The
+    # folder lists the one entry by the name it keeps, .cowork. The gate now
+    # takes the table's name, as it takes a case variant, and refuses the
+    # start. Before, the names differed, the gate looked .cowork up, which
+    # reached that account's program, and the start went on over it.
+    home = start_gate_desktop.cowork_home
+    top = str(home.parent / variant)
+    real_lstat, real_readlink = os.lstat, os.readlink
+
+    def guarded(real):
+        def look(path, *args, **kwargs):
+            looked = os.fspath(path)
+            if looked in (str(home), top) or looked.startswith((f"{home}/", f"{top}/")):
+                raise AssertionError(f"the gate looked up {path}, which this folder's lookups take to the mount at {top}")
+            return real(path, *args, **kwargs)
+
+        return look
+
+    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
+    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({top})).refuse([home])
+
+    assert refused.value.reason == "others_fuse"
+    assert f" at {top} sits at, above or inside ~/.cowork," in refused.value.code
+
+
+@posix_only
 def test_of_two_case_variants_the_one_that_is_another_accounts_mount_top_refuses_the_start_first(
     start_gate_desktop, monkeypatch
 ):
@@ -9729,20 +9765,25 @@ def test_of_two_case_variants_the_one_that_is_another_accounts_mount_top_refuses
 
 
 @posix_only
-def test_a_folder_that_lists_both_spellings_keeps_a_name_apart_from_a_case_variant(start_gate_desktop, monkeypatch):
-    # A folder that lists both .anton and .Anton keeps case, so another
-    # account's mount on its own .Anton lets the user's ~/.anton start.
+@pytest.mark.parametrize("variant", [".Anton", ".anton.", ".anton "])
+def test_a_folder_that_lists_both_spellings_keeps_a_name_apart_from_a_case_variant(
+    start_gate_desktop, monkeypatch, variant
+):
+    # A folder that lists both .anton and .Anton keeps case, and one that
+    # lists both .anton and .anton. keeps the dots at a name's end, so
+    # another account's mount on its own .Anton or .anton. lets the user's
+    # ~/.anton start.
     anton_home = start_gate_desktop.anton_home
     home = str(anton_home.parent)
     real_listdir = os.listdir
 
     def listed(path="."):
         names = real_listdir(path)
-        return sorted({*names, ".Anton"}) if os.fspath(path) == home else names
+        return sorted({*names, variant}) if os.fspath(path) == home else names
 
     monkeypatch.setattr(os, "listdir", listed)
 
-    private_project.StartGate(tops=frozenset({str(anton_home.parent / ".Anton")})).refuse([anton_home])
+    private_project.StartGate(tops=frozenset({str(anton_home.parent / variant)})).refuse([anton_home])
 
 
 @posix_only
