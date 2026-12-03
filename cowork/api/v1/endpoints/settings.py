@@ -22,6 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlmodel import Session
 
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.api.v1.endpoints.guards import require_local_in_desktop_mode
 from cowork.api.v1.permissions import (
     AuthenticatedInOrgMode,
@@ -52,6 +53,7 @@ from cowork.services.providers import (
     check_config_status,
     fetch_minds_models,
     fetch_org_model_catalog,
+    matches_desktop_origin,
     model_value_rejection,
     persist_enabled_model_map,
     persist_image_model_map,
@@ -639,7 +641,12 @@ async def test_providers(
                     f"cannot test a stored key against a {field} this deployment has not saved"
                 )
                 continue
-            card = card.model_copy(update={"api_key": resolve_stored_key(s, card.type)})
+            updates = {"api_key": resolve_stored_key(s, card.type)}
+            if card.type.replace("_", "-") == "minds-cloud" and (origin := desktop_minds_api_origin()) is not None:
+                # Use the effective destination even for an omitted URL or a
+                # matching host with a different path. ping_provider adds the chat path.
+                updates["minds_url"] = origin
+            card = card.model_copy(update=updates)
         pingable.append(card)
 
     # ping_provider still reads the card's wire keys from a plain dict.
@@ -676,6 +683,10 @@ def _foreign_ping_url_field(settings: UserSettings, provider: ProviderProbeCard)
     no host is refused, since there is nothing to compare.
     """
     ptype = provider.type.replace("_", "-")
+    if ptype == "minds-cloud" and (origin := desktop_minds_api_origin()) is not None:
+        if provider.minds_url and not matches_desktop_origin(url=provider.minds_url, origin=origin):
+            return "mindsUrl"
+        return None
     field = _BODY_SUPPLIED_URL_FIELD.get(ptype)
     if field is None:
         return None

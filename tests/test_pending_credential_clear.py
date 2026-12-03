@@ -79,6 +79,19 @@ def test_org_tenancy_ignores_the_marker(store):
     assert marker.exists()
 
 
+def test_desktop_keeps_its_launch_host_after_a_pending_clear(store, private_inference_launch, monkeypatch):
+    database_uri, marker = store
+    monkeypatch.setenv("MINDS_URL", "https://previous.example")
+    with Session(get_engine(database_uri)) as session:
+        session.add(Setting(key="minds_url", value="https://saved.example"))
+        session.commit()
+    marker.touch()
+    assert consume_pending_credential_clear(database_uri, "local")
+    assert "minds_url" not in _keys(database_uri)
+    with Session(get_engine(database_uri)) as session:
+        assert SettingService(session).load().minds_url == private_inference_launch
+
+
 def test_failed_clear_keeps_the_marker_and_the_next_start_finishes_it(store, monkeypatch):
     database_uri, marker = store
     marker.touch()

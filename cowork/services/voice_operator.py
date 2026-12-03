@@ -26,7 +26,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from cowork.common.settings.app_settings import default_turn_minds_api_host, get_app_settings
+from cowork.common.settings.app_settings import caller_inference_origin, get_app_settings
 from cowork.services.providers import minds_chat_base_url
 from cowork.services.voice import local_now, said_by_inference
 
@@ -274,7 +274,7 @@ _REFUSALS = {
 
 
 def chat_url() -> str:
-    return f"{minds_chat_base_url(default_turn_minds_api_host())}/chat/completions"
+    return f"{minds_chat_base_url(caller_inference_origin())}/chat/completions"
 
 
 def _client() -> httpx.AsyncClient:

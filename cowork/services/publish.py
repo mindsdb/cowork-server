@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 from fastapi import HTTPException
 from pydantic import SecretStr
 
+from cowork import app_secret
 from cowork.code_sandbox import refuse_planted_links
 from cowork.common.launch_environment import launch_value
 from cowork.common.logger import log_context
@@ -79,8 +80,11 @@ from cowork.services.sharing_contract import (
     mindshub_artifact_id,
 )
 from cowork.services.providers import (
+    desktop_minds_credentials,
+    desktop_publish_url,
     is_mindshub_publish_url,
     normalize_publish_url,
+    publish_url_for_desktop_origin,
     publish_url_for_endpoint,
 )
 from cowork.common.settings.user_settings import Provider, get_user_settings, provider_api_key
@@ -154,13 +158,7 @@ def is_widget_folder(folder: Path) -> bool:
 
 
 class PublisherUnavailable(RuntimeError):
-    """A local publish dependency (anton.publisher, markdown) failed to import.
-
-    Distinct from RuntimeError so the endpoint layer can map it to 503
-    without parsing message text — see the "unavailable" substring sentinel
-    this replaced, which broke once upstream error text could itself contain
-    that word (e.g. an HTTP 503 reason phrase or a timeout advice string).
-    """
+    """The publisher cannot run locally or the deployment lacks the upload route."""
 
 
 class _CodedRefusal(HTTPException):
@@ -500,6 +498,8 @@ def _read_http_error_body(exc: Exception) -> tuple[str, str | None, str | None]:
         return body, None, None
     code = payload.get("code")
     error = payload.get("error")
+    if not isinstance(error, str) or not error.strip():
+        error = payload.get("detail")
     if not isinstance(error, str) and getattr(exc, "code", None) == 429:
         # API Gateway's throttling text. Its other `message` answers, such as
         # "Missing Authentication Token" for a wrong URL, would mislead.
@@ -511,7 +511,7 @@ def _read_http_error_body(exc: Exception) -> tuple[str, str | None, str | None]:
     )
 
 
-def classify_upload_error(exc: Exception) -> UploadError | None:
+def classify_upload_error(exc: Exception, *, publish_url: str | None = None) -> UploadError | None:
     """Raise the typed error for an upload-service refusal, or return it for wording.
 
     413 is too large. A 503 is an auth outage only when the service says so
@@ -519,8 +519,9 @@ def classify_upload_error(exc: Exception) -> UploadError | None:
     a denial with `permission_denied`, and MindsHub's refusal of a share with
     everyone with SHARE_ORG_REQUIRED_CODE (ShareOrgRequired, its reason,
     clipped, as the text). A 400 with one of html_upload's website codes is
-    WebsiteRefused. Every other HTTP answer comes back as an
-    UploadError; a failure that got no HTTP answer returns None.
+    WebsiteRefused. A desktop deployment without an upload route raises
+    PublisherUnavailable. Other HTTP answers come back as an UploadError;
+    a failure that got no HTTP answer returns None.
 
     A failed asynchronous job (`PublishJobFailed`) carries the status /upload
     would have answered, and the answer's code when the job recorded one. A
@@ -548,6 +549,18 @@ def classify_upload_error(exc: Exception) -> UploadError | None:
     elif isinstance(exc, urllib.error.HTTPError):
         status = exc.code
         body, code, error = _read_http_error_body(exc)
+        # Only the initial upload route establishes whether a desktop
+        # deployment offers publishing. A missing report or job is a different
+        # failure, and a credential refusal still gets its own advice.
+        if (
+            status in {404, 405, 501}
+            and code in {None, "route_not_found", "method_not_allowed", "not_implemented"}
+            and (not error or error.lower() in {"not found", "route not found", "method not allowed", "not implemented"})
+            and publish_url is not None
+            and exc.geturl() == f"{publish_url}/upload"
+            and publish_url == desktop_publish_url()
+        ):
+            raise PublisherUnavailable("Publishing is unavailable on this MindsHub deployment.") from exc
     else:
         return None
     if status == 400 and code in WEBSITE_REFUSALS:
@@ -932,6 +945,10 @@ def _resolve_publish_target(
 
 
 def _shared_publish_token() -> str:
+    # This token belongs to the operator-configured publisher of a standalone
+    # server. A desktop hand-off selects the account's deployment instead.
+    if app_secret.held_handoff() is not None:
+        return ""
     return _secret_str(get_app_settings().publish_token).strip()
 
 
@@ -944,9 +961,9 @@ def uses_shared_publish_token(scope: TenantScope | None) -> bool:
 
 
 def _resolve_publish_endpoint(settings) -> tuple[str, str]:
-    """Resolve the (publish base URL, api key) for the active provider's env.
+    """Resolve the desktop's launch-pinned publisher, or the standalone publisher.
 
-    Publishing follows the env the provider points at: a custom OpenAI-compatible
+    In standalone mode publishing follows the env the provider points at: a custom OpenAI-compatible
     MindsHub endpoint (dev/staging) wins over the default minds_url (prod) and
     authenticates with that provider's own key — so pointing the provider at
     dev/staging publishes there too. api key is "" when the chosen provider has none.
@@ -968,6 +985,11 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
     A result on the retired 4nton.ai host becomes the prod publish host
     (`normalize_publish_url`): a saved setting may still name it.
     """
+    desktop = desktop_minds_credentials(settings=settings)
+    if desktop is not None:
+        origin, key = desktop
+        return publish_url_for_desktop_origin(origin=origin), key
+
     oai_host = (urlparse(settings.openai_base_url or "").hostname or "").lower()
     if oai_host.startswith("api") and oai_host.endswith(".mindshub.ai"):
         endpoint = settings.openai_base_url
@@ -2315,7 +2337,7 @@ def publish_artifact(
                     owner_side=owner_side,
                 )
             try:
-                upload_error = classify_upload_error(exc)
+                upload_error = classify_upload_error(exc, publish_url=publish_url)
             except WebsiteRefused as refused:
                 if refused.code == WEBSITE_REQUIRES_OWNER_CODE:
                     _remember_website_refusal(published_dir, previous)

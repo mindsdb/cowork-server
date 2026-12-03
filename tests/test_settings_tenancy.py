@@ -47,6 +47,46 @@ def _org(org: str, user: str | None = None) -> TenantScope:
     return TenantScope(org_mode=True, org_id=org, user_id=user)
 
 
+@pytest.mark.parametrize("config_source", ["environment", "file"])
+def test_desktop_launch_resolves_saved_pending_and_missing_destinations(
+    engine, private_inference_launch, monkeypatch, tmp_path, config_source,
+):
+    configured = {"MINDS_URL": "https://config.example", "PUBLISH_URL": "https://publish-config.example"}
+    if config_source == "environment":
+        for name, value in configured.items():
+            monkeypatch.setenv(name, value)
+    else:
+        config_file = tmp_path / "settings-input"
+        config_file.write_text("".join(f"{name}={value}\n" for name, value in configured.items()), encoding="utf-8")
+        monkeypatch.setitem(UserSettings.model_config, "env_file", config_file)
+        for name in configured:
+            monkeypatch.delenv(name, raising=False)
+    # Confirm that the ordinary settings source really supplied both values.
+    unpinned = UserSettings()
+    assert (unpinned.minds_url, unpinned.publish_url) == tuple(configured.values())
+    with Session(engine) as session:
+        service = SettingService(session)
+        session.add(Setting(key="minds_url", value="https://previous.example"))
+        session.add(Setting(key="publish_url", value="https://previous-publisher.example"))
+        session.commit()
+        saved = service.load()
+        pending = service.load_pending({"minds_url": "https://edited.example", "publish_url": "https://edited.example"})
+        service.delete_setting("minds_url")
+        service.delete_setting("publish_url")
+        missing = service.load()
+
+    for settings in (saved, pending, missing):
+        assert (settings.minds_url, settings.publish_url) == (private_inference_launch, private_inference_launch)
+
+
+def test_standalone_server_keeps_its_saved_and_pending_destinations(engine, nothing_held):
+    with Session(engine) as session:
+        service = SettingService(session)
+        service.upsert_setting("minds_url", "http://standalone.example:9001")
+        assert service.load().minds_url == "http://standalone.example:9001"
+        assert service.load_pending({"minds_url": "http://next.example:9002"}).minds_url == "http://next.example:9002"
+
+
 # classification
 
 def test_all_credentials_are_org_scoped_structurally():

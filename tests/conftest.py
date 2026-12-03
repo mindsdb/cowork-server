@@ -377,6 +377,18 @@ def handoff_held(monkeypatch):
 
 
 @pytest.fixture
+def private_inference_launch(monkeypatch):
+    """A desktop launch against a private MindsHub gateway on a non-default port."""
+    from cowork import app_secret
+    from tests._launch_handoff import GOOD
+
+    origin = "https://inference.example.test:8443"
+    handoff = app_secret.LaunchHandoff.model_validate({**GOOD, "minds_api_origin": origin})
+    monkeypatch.setattr(app_secret, "_handoff", handoff)
+    return origin
+
+
+@pytest.fixture
 def landlock_kernel(monkeypatch):
     """stub_landlock_kernel for one test: a kernel at Landlock ABI 6 whose
     self-test passes."""

@@ -7,6 +7,7 @@ from cryptography.fernet import InvalidToken
 from pydantic import SecretStr, ValidationError
 from sqlmodel import Session, select
 
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.common.encryption import UnopenableSettingError, decrypt, encrypt, sealing_keys
 from cowork.common.event_clock import approvals_off_ms
 from cowork.common.settings.runtime_credential import get_minds_credential
@@ -243,13 +244,28 @@ class SettingService:
         return data
 
     @staticmethod
+    def _effective_settings(data: dict[str, Any]) -> UserSettings:
+        """Use the desktop's launch destinations for saved and pending settings."""
+        origin = desktop_minds_api_origin()
+        if origin is not None:
+            from cowork.services.providers import desktop_publish_url
+
+            # Each service appends its own path. Legacy chat uses /api/v1,
+            # whereas comments use /v1 even on that deployment.
+            for name, value in (("minds_url", origin), ("publish_url", desktop_publish_url())):
+                if name in data and data[name] != value:
+                    logger.debug("Ignoring %s in settings because the desktop supplied the MindsHub host", name)
+                data[name] = value
+        return UserSettings(**data)
+
+    @staticmethod
     def _load(rows: list[Setting]) -> UserSettings:
         data = SettingService._raw_data(rows, include_runtime=False)
         stored_minds_key = data.get("minds_api_key")
         runtime_minds_key = get_minds_credential()
         if runtime_minds_key:
             data["minds_api_key"] = runtime_minds_key
-        settings = UserSettings(**data)
+        settings = SettingService._effective_settings(data)
         if runtime_minds_key:
             settings._stored_minds_api_key = SecretStr(stored_minds_key) if stored_minds_key else None
             settings._runtime_minds_credential = True
@@ -316,7 +332,7 @@ class SettingService:
                 data.pop(key, None)  # clearing a key = unset, not empty-string
                 continue
             data[key] = value
-        return UserSettings(**data)
+        return self._effective_settings(data)
 
     def list_settings(self) -> list[SettingResponse]:
         rows = self._fetch_all_rows()

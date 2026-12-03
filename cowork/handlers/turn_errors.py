@@ -51,6 +51,7 @@ except ImportError:  # TODO(ENG-1585): import it above once uv.lock pins an anto
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.coding.context import BUDGET_MODEL_PATTERN, BUDGET_PERIOD_ADJECTIVES, BUDGET_SCOPE_PATTERN
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.common.settings.app_settings import default_minds_url
 from cowork.db.units import busy_retry_seconds
 from cowork.schemas.mindshub_usage import PAID_PLAN_TIERS, PLAN_WINDOWS, is_one_of
@@ -999,8 +1000,8 @@ def _configured_minds_host() -> str | None:
     """Hostname of the MindsHub API URL this install is configured to call.
 
     Read from user settings (``minds_url``); when settings can't be loaded
-    (e.g. no DB in a bare context) falls back to the environment-aware default
-    URL, which is what the settings field itself defaults to.
+    (e.g. no DB in a bare context), use the desktop launch origin or the
+    standalone server's environment-aware default.
     """
     url: str | None
     try:
@@ -1010,7 +1011,7 @@ def _configured_minds_host() -> str | None:
     except Exception:
         url = None
     if not url:
-        url = default_minds_url()
+        url = desktop_minds_api_origin() or default_minds_url()
     if "://" not in url:
         url = f"https://{url}"
     try:

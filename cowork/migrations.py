@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 
 from cowork.common.settings.app_settings import default_minds_api_host, get_app_settings
@@ -32,6 +33,7 @@ from sqlmodel import Session, select
 from pydantic import ValidationError
 
 from anton.core.tools.skill_format import normalize_name, DESC_MAX
+from cowork.app_secret import held_handoff
 from cowork.common.paths import cowork_home
 from cowork.common.settings import invalidate_user_settings_cache
 from cowork.common.settings.user_settings import (
@@ -94,22 +96,28 @@ def _normalize_provider_value(val: str, dotenv: dict[str, str]) -> str:
     )
 
 
-def sync_env_vars_to_db(session: Session, dotenv: dict[str, str]) -> list[str]:
-    """Upsert a dict of ANTON_* env vars into the settings DB.
-
-    Returns the list of DB setting keys that were written.  Skips env
-    keys that have no mapping in ``_ENV_TO_SETTING``.
-    """
-    svc = SettingService(session)
-    updates: dict[str, str] = {}
+def _env_settings(*, dotenv: dict[str, str]) -> Iterator[tuple[str, str]]:
+    """Settings eligible for both the first-boot seed and subsequent raw imports."""
+    desktop = held_handoff() is not None
     for env_key, setting_key in _ENV_TO_SETTING.items():
         val = dotenv.get(env_key)
         if not val:
             continue
+        if desktop and setting_key in {"minds_url", "publish_url"}:
+            logger.warning(
+                "Ignoring imported %s because the desktop supplied the MindsHub origin at launch", env_key,
+                extra={"event": "desktop_host_import_ignored", "env_name": env_key},
+            )
+            continue
         if setting_key.endswith("_provider"):
             val = _normalize_provider_value(val, dotenv)
-        updates[setting_key] = val
+        yield setting_key, val
 
+
+def sync_env_vars_to_db(session: Session, dotenv: dict[str, str]) -> list[str]:
+    """Upsert mapped settings and return the keys written."""
+    svc = SettingService(session)
+    updates = dict(_env_settings(dotenv=dotenv))
     for key, value in updates.items():
         svc._validate_key(key)
         try:
@@ -137,17 +145,12 @@ def migrate_env_to_db(session: Session) -> bool:
 
     if dotenv:
         migrated_keys: list[str] = []
-        for env_key, setting_key in _ENV_TO_SETTING.items():
-            val = dotenv.get(env_key)
-            if not val:
-                continue
-            if setting_key.endswith("_provider"):
-                val = _normalize_provider_value(val, dotenv)
+        for setting_key, val in _env_settings(dotenv=dotenv):
             try:
                 svc.upsert_setting(setting_key, val)
                 migrated_keys.append(setting_key)
             except Exception as e:
-                logger.debug("Skipping env migration for %s: %s", env_key, e)
+                logger.debug("Skipping env migration for %s: %s", setting_key, e)
 
         if migrated_keys:
             logger.info(
@@ -258,10 +261,14 @@ def backfill_minds_url(session: Session) -> bool:
 
     Returns True if any row was rewritten.
     """
-    canonical = default_minds_api_host()
+    from cowork.app_secret import desktop_minds_api_origin
+
+    desktop_origin = desktop_minds_api_origin()
+    canonical = desktop_origin or default_minds_api_host()
     svc = SettingService(session)
     changed: list[str] = []
-    for key in ("providers_json", "minds_url"):
+    keys = ("providers_json",) if desktop_origin is not None else ("providers_json", "minds_url")
+    for key in keys:
         row = svc._fetch_row(key)
         if row is None or "mdb.ai" not in row.value:
             continue
