@@ -27,7 +27,7 @@ INFERENCE_KEY_ENV = "MINDSHUB_CODEX_API_KEY"
 #: variables) plus the server's ``env`` table, so each one it needs is passed
 #: there. Paths only: the app-server's arguments are visible to every local
 #: process.
-INTEGRATION_MCP_ENVIRONMENT = ("COWORK_HOME", "COWORK_VAULT_DIR", "COWORK_MANAGED_DIR")
+INTEGRATION_MCP_ENVIRONMENT = ("COWORK_HOME", "COWORK_VAULT_DIR", "CONNECTOR_VAULT_DIR", "COWORK_MANAGED_DIR")
 
 # Codex's local estimate can substantially under-count context forwarded
 # through the MindsHub Responses proxy (notably cached input and large tool
@@ -429,6 +429,11 @@ def prepare_launch(
                 config.cowork_root,
                 config.session_id,
             )),
+            # An optional server still starting when a turn begins is left out
+            # of that turn, and this one connects to each provider before it
+            # lists tools, so make Codex wait for it.
+            "mcp_servers.mindshub_code.required=true",
+            "mcp_servers.mindshub_code.startup_timeout_sec=30",
         ])
         for name in INTEGRATION_MCP_ENVIRONMENT:
             value = launch_value(name)
