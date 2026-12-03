@@ -69,7 +69,11 @@ class TestInferenceCredential:
     def test_settings_loaded_before_a_sign_out_never_bill_the_login_token(self, stored, expected):
         from pydantic import SecretStr
 
-        from cowork.common.settings.user_settings import Provider, UserSettings, inference_api_key_str
+        from cowork.common.settings.user_settings import (
+            Provider,
+            UserSettings,
+            inference_api_key_str,
+        )
 
         # Loaded while signed in, so the login token was copied over any stored key.
         settings = UserSettings(minds_api_key=SecretStr("jwt"))
@@ -82,7 +86,11 @@ class TestInferenceCredential:
     def test_a_stored_key_with_no_desktop_login_still_bills(self):
         from pydantic import SecretStr
 
-        from cowork.common.settings.user_settings import Provider, UserSettings, inference_api_key_str
+        from cowork.common.settings.user_settings import (
+            Provider,
+            UserSettings,
+            inference_api_key_str,
+        )
 
         settings = UserSettings(minds_api_key=SecretStr("mdb_stored"))
 
@@ -384,11 +392,16 @@ class TestRoute:
 
     def test_a_manual_key_round_trip_mints_a_fresh_turn_key(self, http, client):
         # A turn key with well over 45 minutes left, which a plain refresh would keep.
-        runtime_credential.set_inference_key(_key(minutes_left=55, value="mdb_turn_old"))
+        old = _key(minutes_left=55, value="mdb_turn_old")
+        inference_key._installed[old.instance_id] = old
+        runtime_credential.set_inference_key(old)
 
         client.put("/api/v1/runtime-credential/minds", json={"value": "mdb_manual"})
-        # The swap revoked it, so nothing may still hold it.
+        # The swap revoked it with the outgoing login token, and nothing still holds it.
+        assert http.delete.call_args.args[0].endswith(f"/v1/turn-keys/{old.instance_id}/")
+        assert http.delete.call_args.kwargs["headers"] == {"Authorization": "Bearer jwt"}
         assert runtime_credential.get_inference_key() is None
+        assert runtime_credential.get_minds_credential() == "mdb_manual"
         http.post.assert_not_called()
 
         response = client.put("/api/v1/runtime-credential/minds", json={"value": "jwt", "organization_id": ORG_A})
@@ -408,11 +421,40 @@ class TestRoute:
         assert response.json() == {"value": "mdb_turn"}
         assert response.headers["cache-control"] == "no-store"
 
-    def test_the_terminal_gets_nothing_while_the_turn_key_is_missing(self, client):
+    def test_the_terminal_is_told_why_while_the_turn_key_is_missing(self, client):
         runtime_credential.set_minds_credential("jwt")
         runtime_credential.set_organization(ORG_A)
 
-        assert client.get("/api/v1/runtime-credential/minds/inference-key").json() == {"value": ""}
+        response = client.get("/api/v1/runtime-credential/minds/inference-key")
+
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "turn_key_unavailable"
+        assert "jwt" not in response.text
+
+    def test_signed_out_the_terminal_gets_an_empty_value_as_before(self, client):
+        response = client.get("/api/v1/runtime-credential/minds/inference-key")
+
+        assert response.status_code == 200
+        assert response.json() == {"value": ""}
+
+    def test_a_mint_in_flight_during_a_manual_key_swap_is_not_kept(self, http):
+        from cowork.api.v1.endpoints.runtime_credential import (
+            MindsCredentialBody,
+            put_minds_credential,
+        )
+
+        class SwapOnInstall(dict):
+            # The swap lands after the pre-install check passed and before the key is held,
+            # so only the post-install check can catch it.
+            def __setitem__(self, instance_id, key):
+                super().__setitem__(instance_id, key)
+                put_minds_credential(MindsCredentialBody(value="mdb_manual"))
+
+        with patch.object(inference_key, "_installed", SwapOnInstall()):
+            inference_key.refresh_inference_key("jwt", ORG_A)
+
+        # Unpinned by the swap, so the late key isn't held for the next sign-in.
+        assert runtime_credential.get_inference_key() is None
 
     def test_the_organization_read_answers_the_pinned_org(self, client):
         runtime_credential.set_minds_credential("jwt")
@@ -548,7 +590,7 @@ class TestTimeBudget:
     def test_a_slow_response_is_cut_off_at_the_budget(self, http, monkeypatch):
         monkeypatch.setattr(inference_key, "_MINT_BUDGET_S", 0.2)
         released = threading.Event()
-        http.post.side_effect = lambda *a, **k: released.wait(2) and MagicMock(is_success=False)
+        http.post.side_effect = lambda *a, **k: released.wait(2) and MagicMock(is_success=False, is_server_error=False)
 
         started = time.monotonic()
         inference_key.refresh_inference_key("jwt", ORG_A)
@@ -700,6 +742,14 @@ class TestConcurrentMints:
 
         held = runtime_credential.get_inference_key()
         assert (held.workspace_id, held.value) == ("ws-2", "mdb_ws-2")
+
+
+class TestManualKey:
+    def test_a_refresh_with_a_hand_entered_key_never_mints(self, http):
+        inference_key.refresh_inference_key("mdb_manual", ORG_A)
+
+        http.post.assert_not_called()
+        http.schedule_retry.assert_not_called()
 
 
 class TestRetry:

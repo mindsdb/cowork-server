@@ -72,6 +72,9 @@ def refresh_inference_key(token: str, organization_id: str) -> None:
     workspace, and retries in a minute. The old key is never revoked here: the
     scratchpad and coding sessions keep using it until it expires.
     """
+    if token.startswith("mdb_"):
+        # A hand-entered key took over mid-refresh (a retry or workspace switch); auth won't mint with it.
+        return
     deadline = time.monotonic() + _MINT_BUDGET_S
     if not _mint_lock.acquire(timeout=_MINT_BUDGET_S):
         # Another mint is running past the budget; don't hold up the hand-over for it.
@@ -169,9 +172,12 @@ def _refresh(token: str, organization_id: str, deadline: float) -> None:
         return
     _installed[minted.instance_id] = minted
     runtime_credential.set_inference_key(minted)
-    # Sign-out doesn't take this lock either: one that cleared the hand-over meanwhile
-    # may have missed this key, so revoke it here.
-    if not runtime_credential.get_minds_credential():
+    # Sign-out and a manual-key swap don't take this lock either: one that cleared or
+    # unpinned the hand-over meanwhile may have missed this key, so revoke it here.
+    if (
+        not runtime_credential.get_minds_credential()
+        or runtime_credential.get_organization() != organization_id
+    ):
         runtime_credential.set_inference_key(None)
         revoke_inference_key(token, minted)
         return

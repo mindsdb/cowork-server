@@ -12,7 +12,7 @@ credential acts in, never the credential.
 import re
 from typing import Annotated, Self
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
 from sqlmodel import Session
 
@@ -26,6 +26,7 @@ from cowork.common.settings.runtime_credential import (
     clear_browser_host,
     clear_minds_credential,
     get_minds_credential,
+    missing_minds_key_message,
     set_browser_host,
     set_minds_credential,
 )
@@ -73,10 +74,13 @@ def put_minds_credential(body: MindsCredentialBody) -> dict[str, bool]:
 
     outgoing = get_minds_credential()
     if body.value.startswith("mdb_") and outgoing and not outgoing.startswith("mdb_"):
-        # Revoke takes a session token, so revoke with the outgoing one before the key replaces it.
-        # Cleared first, so returning to the same organization mints rather than reusing a revoked key.
-        clear_minds_credential()
+        # The key takes over unpinned first, so turns never see no credential and returning
+        # to the organization mints afresh; then revoke with the outgoing session token.
+        set_minds_credential(body.value)
+        runtime_credential.set_organization(None)
+        runtime_credential.set_inference_key(None)
         revoke_all_inference_keys(outgoing)
+    # Repeated after a swap on purpose: one path for every hand-over.
     set_minds_credential(body.value)
     # A hand-entered mdb_ key already names its organization, and auth won't mint with one.
     # A token with no organization keeps the pin; only sign-out or an mdb_ key clears it.
@@ -107,7 +111,13 @@ def get_minds_inference_key(
 ) -> dict[str, str]:
     """The key the desktop's Claude Code terminal bills with: the turn key pinned to its organization.
     ``reveal-key/minds`` answers the login token, which bills whatever organization the Web has active."""
-    return {"value": inference_api_key_str(SettingService(session, scope).load(), Provider.MINDS_CLOUD)}
+    value = inference_api_key_str(SettingService(session, scope).load(), Provider.MINDS_CLOUD)
+    if not value and runtime_credential.get_organization() and get_minds_credential():
+        # Signed in but no turn key yet; signed out stays an empty value, as before.
+        raise HTTPException(
+            status_code=409, detail={"code": "turn_key_unavailable", "message": missing_minds_key_message()}
+        )
+    return {"value": value}
 
 
 class MindsCredentialOrganization(CamelResponse):
