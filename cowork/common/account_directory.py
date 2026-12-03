@@ -113,12 +113,16 @@ class AccountDirectory:
 
 
 class _Account(NamedTuple):
+    """An account the directory lists: its name, its uid and its primary group's gid."""
+
     name: str
     uid: int
     gid: int
 
 
 class _Group(NamedTuple):
+    """A group the directory lists: its name, its gid and the members it lists by name."""
+
     name: str
     gid: int
     #: The members it lists by name, or None when they can't all be named.

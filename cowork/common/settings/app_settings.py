@@ -672,18 +672,22 @@ class SettingsFilesReadChecked(DotEnvSettingsSource):
     """
 
     def _read_env_files(self) -> Mapping[str, str | None]:
-        # pydantic-settings' own first asks each name whether it is a file,
-        # by name and through a link there, which raises PermissionError for
-        # a name in a folder the user can't search, such as a ~/.anton root
-        # owns, or for a link another account renamed over the name that
-        # leads into one. The checked read decides instead, and reads a
-        # missing file as no values (read_settings_file).
+        """The values of each of the source's ``.env`` files, in order, each read checked (_read_env_file), a later file's value winning.
+
+        pydantic-settings' own first asks each name whether it is a file, by
+        name and through a link there, which raises PermissionError for a
+        name in a folder the user can't search, such as a ``~/.anton`` root
+        owns, or for a link another account renamed over the name that
+        leads into one. The checked read decides instead, and reads a
+        missing file as no values (read_settings_file).
+        """
         values: dict[str, str | None] = {}
         for name in self.env_file or ():
             values.update(self._read_env_file(Path(name)))
         return values
 
     def _read_env_file(self, file_path: Path) -> Mapping[str, str | None]:
+        """The values of the ``.env`` file at ``file_path``, read checked (read_settings_file) and parsed as pydantic-settings parses one; none for a file that is missing or doesn't count."""
         data = read_settings_file(file_path)
         if data is None:
             return {}

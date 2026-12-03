@@ -1746,6 +1746,7 @@ class StartRefused(SystemExit):
     """
 
     def __init__(self, message: str, *, reason: str) -> None:
+        """The refusal ``message``, with SERVER_REFUSAL_PREFIX before it as the process's exit message, and its ``reason``."""
         super().__init__(f"{SERVER_REFUSAL_PREFIX}{message}")
         self.reason = reason
 
@@ -3063,6 +3064,7 @@ class _OwnersOnTheProjectsDisk:
     """
 
     def __init__(self, project: Path) -> None:
+        """Keep ``project``, whose .anton is asked about its disk at the first entry that reports a foreign owner (recorded); nothing is asked yet."""
         self._project = project
         # The .anton's disk, and whether it records owners; None until asked.
         self._answer: tuple[int | None, bool] | None = None
@@ -3111,6 +3113,7 @@ class _SkillCopy:
     """One skill's copy: its total and the turn's, the owners on the project's disk, the entries it left out alone, and the one among them that leaves out the whole skill."""
 
     def __init__(self, *, turn: _CopyBudget, owners: _OwnersOnTheProjectsDisk) -> None:
+        """Start one skill's copy inside the turn's budget ``turn``, with a skill's own limits, judging a foreign owner by ``owners``, and nothing left out yet."""
         self.turn = turn
         self.owners = owners
         self.budget = _CopyBudget(bytes_left=SKILL_COPY_SKILL_MAX_BYTES, entries_left=SKILL_COPY_SKILL_MAX_ENTRIES)
@@ -4634,6 +4637,7 @@ def _scratchpad_exposure(folder: PinnedDir, name: str, *, relative: str, device:
     unread: list[str] = []
 
     def not_listed(exc: OSError) -> None:
+        """os.fwalk's ``onerror``: name a folder this account may not list in ``unread``, and keep any other error for the refusal below."""
         if isinstance(exc, PermissionError):
             unread.append(os.fsdecode(exc.filename) if exc.filename is not None else name)
         else:

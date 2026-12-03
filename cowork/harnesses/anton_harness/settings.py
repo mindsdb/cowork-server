@@ -306,16 +306,18 @@ class _DatasourcesFileReadChecked(Path):
     """
 
     def with_segments(self, *pathsegments: str | os.PathLike[str]) -> Path:
+        """A plain path for a path made from this one, such as its folder, so only ``datasources.md`` itself reads checked."""
         return Path(*pathsegments)
 
     def is_file(self, *, follow_symlinks: bool = True) -> bool:
-        # The read below decides whether what is there counts.
+        """Whether anton reads the file, as ``Path.is_file`` answers, and True where that raises PermissionError, since the checked read decides whether what is there counts."""
         try:
             return super().is_file()
         except PermissionError:
             return True
 
     def read_text(self, encoding: str | None = None, errors: str | None = None, newline: str | None = None) -> str:
+        """The file's text, read checked (read_checked_file); empty, with a warning named once per process for its reason, when the file doesn't count or another file replaced it at each try."""
         read = read_checked_file(self)
         if read.found is not None:
             _warn_datasources_file_left_out_once(read.found.value, _DATASOURCES_FILE_LEFT_OUT[read.found])
