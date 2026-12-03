@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import set_attribute
 
 from cowork.common.logger import get_logger, log_context
+from cowork.db.foreign_keys import refused_by_foreign_key
 from cowork.db.scoped import ScopedSession, unsafe_unscoped_session
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
@@ -251,8 +252,7 @@ class ScheduleService:
         # Runs are removed by the Schedule.runs delete-orphan cascade. Deleting
         # them by hand here left the parent DELETE to be emitted first (no
         # relationship told the unit of work otherwise), which trips the
-        # schedule_runs foreign key on Postgres — a raw 500 the desktop's
-        # unenforced SQLite FKs hid.
+        # schedule_runs foreign key: a raw 500.
         self.session.delete(schedule)
         self.session.commit()
         return True
@@ -417,6 +417,11 @@ class OrgRunsAtLimit(Exception):
     across every replica, as it may."""
 
 
+class ScheduleGone(Exception):
+    """The schedule was deleted before its run was inserted: the run's
+    foreign key to it refused the row."""
+
+
 def _utc(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
@@ -487,8 +492,10 @@ class ScheduleRunService:
         the unique index on (schedule_id, slot_at) refuses a second run for it,
         and that refusal raises SlotAlreadyClaimed. A schedule holds one
         `running` run at a time (uq_schedule_runs_one_running), so an insert
-        while another run is going raises ScheduleBusy. With ``lease_seconds``, the
-        run counts as alive until then unless renew_lease extends it."""
+        while another run is going raises ScheduleBusy. A schedule deleted
+        before the insert raises ScheduleGone, and no run is written. With
+        ``lease_seconds``, the run counts as alive until then unless
+        renew_lease extends it."""
         now = datetime.now(timezone.utc)
         if org_limit is not None:
             schedule = self.session.get(Schedule, schedule_id)
@@ -509,8 +516,10 @@ class ScheduleRunService:
         self.session.add(run)
         try:
             self.session.commit()
-        except IntegrityError:
+        except IntegrityError as exc:
             self.session.rollback()
+            if refused_by_foreign_key(exc):
+                raise ScheduleGone(f"schedule {schedule_id} was deleted before its run was inserted") from exc
             if slot_at is not None and self._slot_holder(schedule_id, slot_at) is not None:
                 raise SlotAlreadyClaimed(f"schedule {schedule_id} slot {slot_at.isoformat()} already has a run")
             if self._running_run(schedule_id) is not None:

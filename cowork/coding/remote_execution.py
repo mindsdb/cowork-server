@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import uuid
 from collections.abc import Callable
 from functools import partial
@@ -320,7 +321,12 @@ class RemoteExecutionCoordinator:
         payload: dict[str, object] | None = None,
         *,
         timeout: float = 20.0,
+        stop: threading.Event | None = None,
     ) -> dict[str, object]:
+        """Run one operation on the task's computer and return its result.
+
+        Raises ``WaitStopped`` when ``stop`` is set before the reply arrives.
+        """
         if not session.run_id:
             raise RuntimeError("Remote task is missing its Task Run")
         run = self.control.store.get_run(session.run_id)
@@ -332,7 +338,7 @@ class RemoteExecutionCoordinator:
             {"operation": operation, **(payload or {})},
             f"operation-{operation}-{uuid.uuid4().hex}",
         )
-        completed = self.control.wait_for_command(session.run_id, command.id, timeout)
+        completed = self.control.wait_for_command(session.run_id, command.id, timeout, stop=stop)
         if completed.error:
             raise RuntimeError(redact_text(completed.error)[:4_000])
         return completed.result or {}
