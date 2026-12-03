@@ -27,6 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.datastructures import MutableHeaders
 
+from cowork.api.body_limits import BodyLimitMiddleware
 from cowork.api.v1.route_walker import contradictory_routes, route_key, undeclared_routes
 from cowork.api.v1.router import api_router as v1_router
 from starlette.responses import JSONResponse
@@ -1308,6 +1309,11 @@ def create_app() -> FastAPI:
         ask_user_enabled=settings.ask_user_enabled,
         remote_turns=TurnQueueSettings().is_remote,
     )
+
+    # Validate hosted request bodies inside the identity and CORS middleware.
+    # This lets both layers process refusals and keeps desktop uploads uncapped.
+    if settings.tenancy_mode == "org":
+        app.add_middleware(BodyLimitMiddleware)
 
     # Org mode, or local tenancy that trusts identity headers: build a
     # per-request Principal from the identity headers. Added first so it sits

@@ -12,13 +12,12 @@ secret; PR envs POST to /dev/mint-test-user/, which is mounted only where
 because auth refuses to provision in production. Every source
 provides the user_id and organization_id these tests send as headers.
 
-The provisioning call uses auth's Service so it works both before and after
-Cloudflare Access protects /v1/internal* on the public host. CI uses cluster
-DNS from a runner in the target cluster; by hand, forward the port first with
-`kubectl port-forward -n staging svc/auth 8080:80`.
+The provisioning call goes to auth's public host. Where Cloudflare Access
+protects /v1/internal* there, set TEST_USER_CF_ACCESS_CLIENT_ID and
+TEST_USER_CF_ACCESS_CLIENT_SECRET to the caller's Access service token.
 
     COWORK_BASE_URL=https://cowork.staging.example.com \\
-    TEST_USER_PROVISION_URL=http://localhost:8080/v1/internal/test-users/ \\
+    TEST_USER_PROVISION_URL=https://auth.staging.example.com/v1/internal/test-users/ \\
     TEST_USER_PROVISION_SECRET=... \\
     uv run pytest tests/integration/test_post_deploy.py -v
 
@@ -34,6 +33,7 @@ would achieve nothing: the ingress overwrites them from its auth subrequest.
 The cross-replica test is the exception. The ingress pins a client to one pod
 (cookie affinity), so it talks to two pods directly, which means no ingress and
 therefore no injected identity: those two clients send the headers themselves.
+CI has no path to a pod, so the test skips there and runs by hand:
 
     kubectl port-forward pod/cowork-server-aaa 8081:9010
     kubectl port-forward pod/cowork-server-bbb 8082:9010
@@ -212,6 +212,27 @@ def _verified_prod_standing_identity() -> _Identity:
     )
 
 
+def _access_headers() -> dict[str, str]:
+    """The caller's Cloudflare Access service token, when one is configured.
+
+    The token is a pair. One half alone fails rather than sending a call
+    Access would refuse with no hint why.
+    """
+    client_id = os.environ.get("TEST_USER_CF_ACCESS_CLIENT_ID")
+    client_secret = os.environ.get("TEST_USER_CF_ACCESS_CLIENT_SECRET")
+    if client_id and client_secret:
+        return {
+            "CF-Access-Client-Id": client_id,
+            "CF-Access-Client-Secret": client_secret,
+        }
+    if client_id or client_secret:
+        pytest.fail(
+            "TEST_USER_CF_ACCESS_CLIENT_ID and TEST_USER_CF_ACCESS_CLIENT_SECRET "
+            "are a pair, and only one is set"
+        )
+    return {}
+
+
 def _provision_identity() -> _Identity:
     """A user_id, organization_id and email for a throwaway tenant.
 
@@ -274,7 +295,11 @@ def _provision_identity() -> _Identity:
         resp = httpx.post(
             provision_url,
             json={"suite": "cowork"},
-            headers={"X-Internal-Auth": secret, "User-Agent": BROWSER_UA},
+            headers={
+                "X-Internal-Auth": secret,
+                "User-Agent": BROWSER_UA,
+                **_access_headers(),
+            },
             timeout=60.0,
             follow_redirects=False,
         )
@@ -585,9 +610,9 @@ def test_reconnect_works_on_the_other_replica(conversation_id, identity):
     url_a = os.environ.get("COWORK_BASE_URL_A")
     url_b = os.environ.get("COWORK_BASE_URL_B")
     if not (url_a and url_b):
-        missing_prerequisite(
-            "COWORK_BASE_URL_A and _B not set; needs two reachable pods"
-        )
+        # A skip even where every prerequisite is required: no CI job can
+        # reach a pod directly, so this runs only by hand.
+        pytest.skip("COWORK_BASE_URL_A and _B not set; needs two reachable pods")
 
     headers = _direct_headers(identity)
     with _replica_client(url_a, headers) as replica_a:

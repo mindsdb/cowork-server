@@ -171,13 +171,9 @@ sets it back to `"false"`; a member can still remove a stored server through
 ## Required cluster permissions
 
 In `dev`, `staging` and `prod` this chart renders a NetworkPolicy (`networkPolicy.enabled`
-is true in those values files), so whoever runs the upgrade needs
-`create networkpolicies` in the target namespace. Without it the release fails and
-`--atomic` rolls the whole deploy back. CI runs as
-`system:serviceaccount:infrastructure:<env>-gha-runner`, which holds the verb only
-in the namespaces its deploy role lists. A PR environment renders the base values,
-where the policy is off; its deploy turns the policy on with a parameter of its
-own, and Argo CD creates it there. See the `networkPolicy` block in `values.yaml`
+is true in those values files). Argo CD deploys every environment and creates it. A PR
+environment renders the base values, where the policy is off; its deploy turns the policy
+on with a parameter of its own. See the `networkPolicy` block in `values.yaml`
 for the two selector checks to run alongside it, since getting either one wrong
 drops every real request without failing the release.
 
@@ -204,6 +200,23 @@ These seven routes hand out or write secrets, and only the desktop app calls the
 Other desktop-only routes that hand out or write secrets declare it too, such as `GET` and `POST /api/v1/settings/raw` and the `/api/v1/runtime-credential` routes. A caller that is not on loopback gets 403 `local requests only`. A caller that is, from inside the pod or through a port-forward, gets 403 `not available in org deployments`.
 
 To prove the policy after a rollout, run the forged-header curl from a pod in another namespace and expect a timeout. A port-forward can't observe the policy, for the reason in the `networkPolicy` block of `values.yaml`.
+
+## Request size limits
+
+In MindsHub mode, the cap applies to the entire request body, including all files, form fields, and multipart framing. If `Content-Length` exceeds the cap, the server returns HTTP 413 before reading the body. For a request without a length, the server counts bytes as they arrive. Its 413 response includes a JSON `detail` that names the limit. An upstream proxy can return its own response first.
+
+| Requests | Cap | Name in `cowork/api/body_limits.py` |
+| -- | -- | -- |
+| `POST /api/v1/files/`, `POST /api/v1/projects/{project}/files/upload`, `POST /api/v1/attachments/{project}/{session}/upload` | 500 MiB | `UPLOAD_MAX_BYTES` |
+| `POST /api/v1/skills/upload` | 208 MiB: the skill zip's 200 MB expansion bound plus room for its headers | `SKILL_UPLOAD_MAX_BYTES` |
+| `POST /api/v1/artifacts/workspace/{project}/{artifact}/comment-images` | 5 MiB plus 64 KiB of form framing | `COMMENT_IMAGE_UPLOAD_MAX_BYTES` |
+| Every other request | 32 MiB | `DEFAULT_BODY_MAX_BYTES` |
+
+The ingress annotation `nginx.ingress.kubernetes.io/proxy-body-size: 500m` in `values.yaml` is the largest cap, `UPLOAD_MAX_BYTES`, and the two change together. `tests/test_chart_values.py` pins the annotation in every environment to that cap. A smaller ingress limit would refuse an upload the server takes, with nginx's own page in place of the server's sentence.
+
+File and attachment uploads copy to storage in 1 MiB chunks. In hosted multipart uploads, files larger than 4 KiB spool to disk. The parser accepts up to 1,000 files and limits their form fields and part headers to 1 MiB combined. FastAPI can still read an accepted JSON body into memory up to its request cap. The desktop server omits the hosted request caps.
+
+In every mode, importing a skill returns HTTP 413 if the ZIP central directory exceeds 4 MiB or its `SKILL.md` exceeds 2 MiB. The server checks those limits before opening the directory with the ZIP parser or parsing the Markdown. Stored, Deflate, BZIP2, and LZMA members are supported. An LZMA member returns 413 when both its declared dictionary and its expanded size exceed 16 MiB. Repack that archive with a smaller dictionary or Deflate.
 
 ## Probes
 

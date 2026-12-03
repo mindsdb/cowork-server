@@ -88,22 +88,39 @@ On every pull request and every push to `staging`, `.github/workflows/tests-serv
 
 A run that requires every prerequisite (`COWORK_REQUIRE_INTEGRATION=true` or `COWORK_REQUIRE_SERVICES=true`) fails when a test skips, or is left out with `--deselect`, unless `tests/skip_allowlist.yaml` names it with a reason (`tests/skip_guard.py`). Any run that sets either flag lists what it left out at the end of its report and in the GitHub job summary. The allowlist names two tests: the remote-worker disconnect check, an operator-run proof described under [Streaming & scheduling](#streaming--scheduling), and the post-deploy cancel check, which skips when the model ends its turn before the turn can be seen running, so there is nothing to cancel.
 
-Post-deploy integration runs use the target cluster's self-hosted runner. Dev and staging obtain the fixed `cowork` test suite through MindsHub's cluster-only service URL. Production must not mutate that shared `@emailsink.dev` identity while the fixed password remains committed. The production test path therefore accepts a dedicated `COWORK_TEST_API_KEY` secret, a reviewed `COWORK_TEST_USER_EMAIL` variable on the non-staff `@mindshub.ai` domain, and the immutable dedicated organization id in `COWORK_TEST_ORG_ID`. The suite resolves and matches that principal and organization through production MindsHub, and refuses an employee-classified or MindsHub-admin identity before testing. A missing or mismatched identity fails the required prod run instead of falling back to provisioning or reporting skipped tests. Standing-identity mode also requires the test target to be exactly `https://cowork.mindshub.ai` before the first network call, so a changed environment file or workflow cannot send the production key to another origin.
+Post-deploy integration runs use a GitHub-hosted runner. PR environments mint a fresh throwaway tenant on every run through auth's `/dev/mint-test-user/`. Dev and staging obtain the fixed `cowork` test suite from auth's provisioning endpoint on its public host, which mints a fresh key on every run. Auth refuses that provisioner in production: it answers 403 outside dev and staging, and it only provisions `@emailsink.dev` addresses, a domain whose password-reset mailbox MindsDB does not control. Production therefore runs as a dedicated standing identity until auth can provision a controlled-domain suite there.
 
-Do not store or use `COWORK_TEST_API_KEY` yet, or configure its paired email and
-organization id for a production run. The live `prod` GitHub Environment has no
-protection rules or deployment-branch policy. Although `publish.yml` refuses to
-enter its production build/deploy job from a non-main ref, a manually selected
-branch runs that branch's workflow text and can remove the check. Workflow code
-is therefore defense in depth, not the authority that protects an Environment
-secret.
+The production test path reads three inputs from the `prod` GitHub Environment: the `COWORK_TEST_API_KEY` secret and the `COWORK_TEST_USER_EMAIL` and `COWORK_TEST_ORG_ID` variables. The suite resolves the key through production auth and refuses to test unless auth returns that email and organization, a user API key, no Hub admin entitlement, and a `free` or `paid` billing segment. A missing or mismatched identity fails the required prod run instead of falling back to provisioning or reporting skipped tests. Standing-identity mode also requires the test target to be exactly `https://cowork.mindshub.ai` before the first network call, so a changed environment file or workflow cannot send the production key to another origin.
 
-Before `COWORK_TEST_API_KEY` is stored or used, or any production evidence run
-starts, the `prod` Environment must have a nonempty required-reviewer rule with
-`prevent_self_review: true`, `can_admins_bypass: false`, and a selected-branches
-deployment policy whose only entry is the `main` branch, created as an exact
-Branch rule (no tag, wildcard, or second branch rule). Verify the live settings
-without reading any secret value:
+The identity is a dedicated account, never a person's:
+
+- **A MindsDB-controlled `@mindshub.ai` mailbox with 2FA**, not a `+` alias of someone's inbox, so verification and password-reset mail stay with MindsDB. Every prod run prints the email and organization id in the public job log; only the key is masked. `mindshub.ai` is a staff domain in auth, but auth grants the `staff` role only to staff-roster entries, and the roster accepts only `mindsdb.com`. Never add the address to the staff roster, and never grant it the `staff` or `mindsdb-admin` realm role: either one fails the Hub admin or billing-segment check.
+- **Its own personal organization**, created by its first login. `COWORK_TEST_ORG_ID` is that organization's UUID as `/v1/authenticate/` returns it in `organization_id`, not its name.
+- **A user API key** minted on the console's API-keys page while that organization is active.
+
+Check the key before storing it. The output must show `valid: true`, `key_type: "user"`, the dedicated email, a UUID `organization_id`, `hub_admin: false`, and an `x-billing-segment` of `free` or `paid`. Auth sits behind Cloudflare bot rules that refuse a default client User-Agent, so the call sends a browser one:
+
+```sh
+read -rs COWORK_KEY
+curl -sS -D - -o auth.json https://auth.mindshub.ai/v1/authenticate/ \
+  -H @<(printf 'Authorization: Bearer %s' "$COWORK_KEY") \
+  -H 'X-MindsDB-Product: hub' \
+  -H 'User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' \
+  | grep -i '^x-billing-segment'
+jq '{valid, key_type, email, organization_id, hub_admin: .entitlements.permissions.admin.hub}' auth.json
+rm auth.json
+unset COWORK_KEY
+```
+
+Then store the three inputs. Each command prompts for its value:
+
+```sh
+gh secret set COWORK_TEST_API_KEY --repo mindsdb/cowork-server --env prod
+gh variable set COWORK_TEST_USER_EMAIL --repo mindsdb/cowork-server --env prod
+gh variable set COWORK_TEST_ORG_ID --repo mindsdb/cowork-server --env prod
+```
+
+The `prod` Environment disables administrator bypass and allows deployments from one exact `main` Branch rule. `mindsdb/terraform` declares both in `github_environment_protections` (`newprod/us-east-1/mindsdb/terraform.tfvars`), so a change made in the GitHub UI is reverted by the next apply. It has no required-reviewer rule, deliberately. Although `publish.yml` refuses to enter its production build/deploy job from a non-main ref, a manually selected branch runs that branch's workflow text and can remove the check. Workflow code is therefore defense in depth, not the authority that protects an Environment secret. Verify the live policy without reading any secret value:
 
 ```sh
 gh api repos/mindsdb/cowork-server/environments/prod \
@@ -116,7 +133,7 @@ The first command must show `can_admins_bypass: false`, `protected_branches: fal
 
 #### Nightly production read-only smoke
 
-The production nightly reads production on `mdb-prod` at `43 7 * * *` once its
+The production nightly reads production at `43 7 * * *` once its
 schedule is live. It is held today; the Environment prerequisites below say what
 turns it on. It uses the same guarded standing identity, but selects only
 `tests/integration/test_production_read_only.py`. That selection is GET-only:
@@ -248,7 +265,7 @@ filename and does not support reusable workflows.
 The cowork-server maintainers own the deployed integration signal and its
 staging prerequisites. [`nightly-staging-integration.yml`](.github/workflows/nightly-staging-integration.yml)
 runs every day at 06:41 UTC and can also be dispatched by hand. It calls the
-same `tests-integration.yml` reusable workflow as a deployment on `mdb-dev`,
+same `tests-integration.yml` reusable workflow as a deployment,
 then reports a failure or the first recovery through the shared
 engineering-channel notifier. It is a standalone monitor and never gates a
 publish, release, or deployment.
@@ -262,8 +279,9 @@ publish, release, or deployment.
 The suite may create and delete test conversations, schedules, files, and agent
 turns in staging. The fixed test tenant is reserved for the `cowork` suite, and
 the workflow sets `COWORK_REQUIRE_INTEGRATION=true` for staging so a missing
-target, identity source, replica, or port-forward fails instead of becoming a
-green skip.
+target or identity source fails instead of becoming a green skip. The
+cross-replica test is the exception: it needs two pods reached directly, so it
+skips in CI and runs only by hand.
 
 In the packaged Electron app, a background updater checks PyPI on every launch and upgrades automatically (with rollback on failure). See [`server-updater.ts`](https://github.com/mindsdb/cowork/blob/main/src/main/server-updater.ts) in the frontend repo.
 
@@ -590,6 +608,10 @@ All endpoints live under `/api/v1/`. Key resource groups:
 | `/hub/workspaces` | Which MindsHub workspace this person is working in |
 | `/hub/usage` | The organization's allowance as a proportion (Free's windows on Free, the plan's on Plus and Pro), subscription plan, balance, auto top up and credit spend, for the desktop's usage warnings. An organization with no free grant reads `freeTokens.limit` 0 and `freeTokens.resetsAt` null, since nothing refills. `plan` is `{tier, status, renewsAt, cancelAtPeriodEnd, windows: [{window, percentUsed, resetsAt}]}` from entitlements/me's `plan` block (ENG-4186), or null when auth sends none or one that does not parse |
 | `/hub/deletion-request` | The caller's request to delete their MindsHub account: `GET` answers the open request or 404, `POST` opens one (202). MindsHub's support deletes the account. 404 outside MindsHub mode |
+
+### Request size limits
+
+Hosted Cowork limits the entire HTTP request, including multipart headers and boundaries. File, project file, and conversation attachment requests can use up to 500 MiB. Skill uploads can use 208 MiB, comment images can use 5 MiB plus 64 KiB of framing, and other requests can use 32 MiB. The server returns HTTP 413 when a request exceeds its limit. Desktop uploads use the same chunked storage copy and skill validation. Only hosted Cowork applies the request caps. See [request size limits](deployment/cowork-server/README.md#request-size-limits).
 
 ### A project's repositories
 
