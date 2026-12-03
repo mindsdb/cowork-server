@@ -88,22 +88,39 @@ On every pull request and every push to `staging`, `.github/workflows/tests-serv
 
 A run that requires every prerequisite (`COWORK_REQUIRE_INTEGRATION=true` or `COWORK_REQUIRE_SERVICES=true`) fails when a test skips, or is left out with `--deselect`, unless `tests/skip_allowlist.yaml` names it with a reason (`tests/skip_guard.py`). Any run that sets either flag lists what it left out at the end of its report and in the GitHub job summary. The allowlist names two tests: the remote-worker disconnect check, an operator-run proof described under [Streaming & scheduling](#streaming--scheduling), and the post-deploy cancel check, which skips when the model ends its turn before the turn can be seen running, so there is nothing to cancel.
 
-Post-deploy integration runs use the target cluster's self-hosted runner. Dev and staging obtain the fixed `cowork` test suite through MindsHub's cluster-only service URL. Production must not mutate that shared `@emailsink.dev` identity while the fixed password remains committed. The production test path therefore accepts a dedicated `COWORK_TEST_API_KEY` secret, a reviewed `COWORK_TEST_USER_EMAIL` variable on the non-staff `@mindshub.ai` domain, and the immutable dedicated organization id in `COWORK_TEST_ORG_ID`. The suite resolves and matches that principal and organization through production MindsHub, and refuses an employee-classified or MindsHub-admin identity before testing. A missing or mismatched identity fails the required prod run instead of falling back to provisioning or reporting skipped tests. Standing-identity mode also requires the test target to be exactly `https://cowork.mindshub.ai` before the first network call, so a changed environment file or workflow cannot send the production key to another origin.
+Post-deploy integration runs use the target cluster's self-hosted runner. PR environments mint a fresh throwaway tenant on every run through MindsHub's `/dev/mint-test-user/`. Dev and staging obtain the fixed `cowork` test suite through MindsHub's cluster-only service URL, which mints a fresh key on every run. MindsHub refuses that provisioner in production: it answers 403 outside dev and staging, and it only provisions `@emailsink.dev` addresses, a domain whose password-reset mailbox MindsDB does not control. Production therefore runs as a dedicated standing identity until MindsHub can provision a controlled-domain suite there.
 
-Do not store or use `COWORK_TEST_API_KEY` yet, or configure its paired email and
-organization id for a production run. The live `prod` GitHub Environment has no
-protection rules or deployment-branch policy. Although `publish.yml` refuses to
-enter its production build/deploy job from a non-main ref, a manually selected
-branch runs that branch's workflow text and can remove the check. Workflow code
-is therefore defense in depth, not the authority that protects an Environment
-secret.
+The production test path reads three inputs from the `prod` GitHub Environment: the `COWORK_TEST_API_KEY` secret and the `COWORK_TEST_USER_EMAIL` and `COWORK_TEST_ORG_ID` variables. The suite resolves the key through production MindsHub and refuses to test unless MindsHub returns that email and organization, a user API key, no MindsHub admin entitlement, and a `free` or `paid` billing segment. A missing or mismatched identity fails the required prod run instead of falling back to provisioning or reporting skipped tests. Standing-identity mode also requires the test target to be exactly `https://cowork.mindshub.ai` before the first network call, so a changed environment file or workflow cannot send the production key to another origin.
 
-Before `COWORK_TEST_API_KEY` is stored or used, or any production evidence run
-starts, the `prod` Environment must have a nonempty required-reviewer rule with
-`prevent_self_review: true`, `can_admins_bypass: false`, and a selected-branches
-deployment policy whose only entry is the `main` branch, created as an exact
-Branch rule (no tag, wildcard, or second branch rule). Verify the live settings
-without reading any secret value:
+The identity is a dedicated account, never a person's:
+
+- **A MindsDB-controlled `@mindshub.ai` mailbox with 2FA**, not a `+` alias of someone's inbox, so verification and password-reset mail stay with MindsDB. Every prod run prints the email and organization id in the public job log; only the key is masked. `mindshub.ai` is a staff domain in MindsHub, but MindsHub grants the `staff` role only to staff-roster entries, and the roster accepts only `mindsdb.com`. Never add the address to the staff roster, and never grant it the `staff` or `mindsdb-admin` realm role: either one fails the MindsHub admin or billing-segment check.
+- **Its own personal organization**, created by its first login. `COWORK_TEST_ORG_ID` is that organization's UUID as `/v1/authenticate/` returns it in `organization_id`, not its name.
+- **A user API key** minted on the console's API-keys page while that organization is active.
+
+Check the key before storing it. The output must show `valid: true`, `key_type: "user"`, the dedicated email, a UUID `organization_id`, `hub_admin: false`, and an `x-billing-segment` of `free` or `paid`. MindsHub's authentication endpoint sits behind Cloudflare bot rules that refuse a default client User-Agent, so the call sends a browser one:
+
+```sh
+read -rs COWORK_KEY
+curl -sS -D - -o auth.json https://auth.mindshub.ai/v1/authenticate/ \
+  -H @<(printf 'Authorization: Bearer %s' "$COWORK_KEY") \
+  -H 'X-MindsDB-Product: hub' \
+  -H 'User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' \
+  | grep -i '^x-billing-segment'
+jq '{valid, key_type, email, organization_id, hub_admin: .entitlements.permissions.admin.hub}' auth.json
+rm auth.json
+unset COWORK_KEY
+```
+
+Then store the three inputs. Run one command at a time: each prompts for its value, and a pasted second line would become the first one's value.
+
+```sh
+gh secret set COWORK_TEST_API_KEY --repo mindsdb/cowork-server --env prod
+gh variable set COWORK_TEST_USER_EMAIL --repo mindsdb/cowork-server --env prod
+gh variable set COWORK_TEST_ORG_ID --repo mindsdb/cowork-server --env prod
+```
+
+The `prod` Environment disables administrator bypass and allows deployments from one exact `main` Branch rule. Infrastructure code declares both, so a change made in the GitHub UI is reverted by the next apply. It has no required-reviewer rule, deliberately. Although `publish.yml` refuses to enter its production build/deploy job from a non-main ref, a manually selected branch runs that branch's workflow text and can remove the check. Workflow code is therefore defense in depth, not the authority that protects an Environment secret. Verify the live policy without reading any secret value:
 
 ```sh
 gh api repos/mindsdb/cowork-server/environments/prod \
