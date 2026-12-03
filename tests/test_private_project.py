@@ -9204,18 +9204,45 @@ def test_the_start_gate_refuses_the_start_when_it_cant_read_the_mount_table(star
 
 
 @posix_only
-def test_the_start_gate_refuses_the_start_when_it_cant_follow_a_data_folders_path(start_gate_desktop, monkeypatch):
+def test_on_linux_without_proc_the_start_gate_refuses_the_start(tmp_path, monkeypatch):
+    # Where /proc isn't there, as in a sandbox that hides it, the gate reads
+    # no table at all, which shows nothing about the mounts at the data
+    # folders, so the start is refused, as for any table it can't read. The
+    # checks behind the gate read a missing /proc as no table
+    # (_read_mount_table); the gate must not.
+    monkeypatch.setattr(private_project, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(private_project, "_MOUNT_TABLE", str(tmp_path / "no-proc" / "self" / "mountinfo"))
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.read_the_start_gate()
+
+    assert refused.value.reason == "mount_unchecked"
+    assert isinstance(refused.value.__cause__, FileNotFoundError)
+
+
+@posix_only
+@pytest.mark.parametrize("error", ["eio", "a-loop-of-links"])
+def test_the_start_gate_refuses_the_start_when_it_cant_follow_a_data_folders_path(
+    start_gate_desktop, monkeypatch, error
+):
     # A lookup on the way to a data folder that fails for an error another
-    # try may not meet, such as EIO, leaves the folder's mounts unknown.
-    home = str(start_gate_desktop.cowork_home)
-    real_readlink = os.readlink
+    # try may not meet, such as EIO, or a path with more links than the
+    # kernel follows, leaves the folder's mounts unknown.
+    home = start_gate_desktop.cowork_home
+    if error == "eio":
+        real_readlink = os.readlink
 
-    def readlink(path, *args, **kwargs):
-        if os.fspath(path) == home:
-            raise OSError(errno.EIO, os.strerror(errno.EIO), home)
-        return real_readlink(path, *args, **kwargs)
+        def readlink(path, *args, **kwargs):
+            if os.fspath(path) == str(home):
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(home))
+            return real_readlink(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "readlink", readlink)
+        monkeypatch.setattr(os, "readlink", readlink)
+    else:
+        for entry in sorted(home.rglob("*"), reverse=True):
+            entry.rmdir()
+        home.rmdir()
+        home.symlink_to(home)
 
     with pytest.raises(private_project.StartRefused) as refused:
         _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(Path("/elsewhere")))
@@ -9225,7 +9252,7 @@ def test_the_start_gate_refuses_the_start_when_it_cant_follow_a_data_folders_pat
         "cowork-server: Cowork won't start, because it could not follow the path of ~/.cowork to check that no other "
         "account's FUSE mount sits at, above or inside it. Start Cowork again"
     )
-    assert refused.value.__cause__.errno == errno.EIO
+    assert refused.value.__cause__.errno == (errno.EIO if error == "eio" else errno.ELOOP)
 
 
 @posix_only
