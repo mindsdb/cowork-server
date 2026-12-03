@@ -9557,8 +9557,9 @@ def _link_on_past_a_walks_end(base: Path, end: str) -> str:
     """The text of a link in ``base/shared`` whose way ends at ``end`` for the kernel and then climbs back past it with ``..`` to ``shared/evil``, another account's link onto its mount at ``base/theirs``.
 
     ``end`` is the error that ends the kernel's lookup there: ENOENT for a
-    name that isn't there, ENOTDIR for a name below a file, and EACCES for
-    a name in a folder the user may not search, which the caller locks.
+    name that isn't there, with the ``..`` right after it or one name
+    later, ENOTDIR for a name below a file, and EACCES for a name in a
+    folder the user may not search, which the caller locks.
     """
     shared = base / "shared"
     shared.mkdir(exist_ok=True)
@@ -9566,6 +9567,8 @@ def _link_on_past_a_walks_end(base: Path, end: str) -> str:
     (shared / "evil").symlink_to(base / "theirs")
     if end == "ENOENT":
         return f"{shared}/nope/../evil"
+    if end == "ENOENT-a-name-later":
+        return f"{shared}/nope/a/../../evil"
     if end == "ENOTDIR":
         (shared / "file").write_text("")
         return f"{shared}/file/x/../../evil"
@@ -9575,7 +9578,7 @@ def _link_on_past_a_walks_end(base: Path, end: str) -> str:
 
 @posix_only
 @pytest.mark.skipif(os.name != "nt" and os.geteuid() == 0, reason="root searches every folder")
-@pytest.mark.parametrize("end", ["ENOENT", "ENOTDIR", "EACCES"])
+@pytest.mark.parametrize("end", ["ENOENT", "ENOENT-a-name-later", "ENOTDIR", "EACCES"])
 @pytest.mark.parametrize(("folder", "shown"), [("cowork_home", "~/.cowork"), ("anton_home", "~/.anton")])
 def test_a_dotdot_past_a_name_that_ends_the_start_gates_walk_refuses_the_start(
     start_gate_desktop, monkeypatch, end, folder, shown
@@ -9591,7 +9594,8 @@ def test_a_dotdot_past_a_name_that_ends_the_start_gates_walk_refuses_the_start(
     # answers holds the server. The gate now refuses such a path as one it
     # can't follow, whatever ended the walk: a missing name, a name below a
     # file, or a name in a folder the user may not search, as anton's gate
-    # does.
+    # does. A ".." one name later, as in shared/nope/a/../../evil, counts
+    # as one right after the end.
     data_folder = getattr(start_gate_desktop, folder)
     base = data_folder.parent.parent
     for entry in sorted(data_folder.rglob("*"), reverse=True):
@@ -9615,7 +9619,7 @@ def test_a_dotdot_past_a_name_that_ends_the_start_gates_walk_refuses_the_start(
         f"cowork-server: Cowork won't start, because it could not follow the path of {shown} to check that no "
         "other account's FUSE mount sits at, above or inside it. Start Cowork again"
     )
-    assert refused.value.__cause__.errno == getattr(errno, end)
+    assert refused.value.__cause__.errno == getattr(errno, end.split("-")[0])
 
 
 @posix_only
