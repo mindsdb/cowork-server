@@ -129,8 +129,13 @@ def inference_api_key_str(settings: "UserSettings", provider: "Provider") -> str
     """
     from cowork.common.settings import runtime_credential
 
-    if provider == Provider.MINDS_CLOUD and runtime_credential.get_minds_credential() is not None:
-        return runtime_credential.get_inference_credential() or ""
+    if provider == Provider.MINDS_CLOUD:
+        if runtime_credential.get_minds_credential() is not None:
+            return runtime_credential.get_inference_credential() or ""
+        if getattr(settings, "_runtime_minds_credential", False):
+            # Signed out since these settings loaded: never the login token they copied, only a stored key.
+            stored = getattr(settings, "_stored_minds_api_key", None)
+            return stored.get_secret_value() if stored else ""
     return provider_api_key_str(settings, provider)
 
 

@@ -1436,6 +1436,7 @@ def create_app() -> FastAPI:
             "/api/v1/settings",
             "/api/v1/connectors/oauth",
             "/api/v1/capabilities",
+            "/api/v1/runtime-credential/minds/inference-key",
         ),
     )
 

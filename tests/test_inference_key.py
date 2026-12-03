@@ -65,6 +65,29 @@ class TestInferenceCredential:
 
         assert runtime_credential.get_inference_credential() is None
 
+    @pytest.mark.parametrize("stored, expected", [(None, ""), ("mdb_stored", "mdb_stored")])
+    def test_settings_loaded_before_a_sign_out_never_bill_the_login_token(self, stored, expected):
+        from pydantic import SecretStr
+
+        from cowork.common.settings.user_settings import Provider, UserSettings, inference_api_key_str
+
+        # Loaded while signed in, so the login token was copied over any stored key.
+        settings = UserSettings(minds_api_key=SecretStr("jwt"))
+        settings._runtime_minds_credential = True
+        settings._stored_minds_api_key = SecretStr(stored) if stored else None
+
+        assert runtime_credential.get_minds_credential() is None
+        assert inference_api_key_str(settings, Provider.MINDS_CLOUD) == expected
+
+    def test_a_stored_key_with_no_desktop_login_still_bills(self):
+        from pydantic import SecretStr
+
+        from cowork.common.settings.user_settings import Provider, UserSettings, inference_api_key_str
+
+        settings = UserSettings(minds_api_key=SecretStr("mdb_stored"))
+
+        assert inference_api_key_str(settings, Provider.MINDS_CLOUD) == "mdb_stored"
+
     def test_clearing_drops_the_org_and_key(self):
         runtime_credential.set_organization(ORG_A)
         runtime_credential.set_inference_key(_key())
@@ -359,6 +382,38 @@ class TestRoute:
         refresh.assert_called_once_with("jwt-2", ORG_A)
         assert runtime_credential.get_organization() == ORG_A
 
+    def test_a_manual_key_round_trip_mints_a_fresh_turn_key(self, http, client):
+        # A turn key with well over 45 minutes left, which a plain refresh would keep.
+        runtime_credential.set_inference_key(_key(minutes_left=55, value="mdb_turn_old"))
+
+        client.put("/api/v1/runtime-credential/minds", json={"value": "mdb_manual"})
+        # The swap revoked it, so nothing may still hold it.
+        assert runtime_credential.get_inference_key() is None
+        http.post.assert_not_called()
+
+        response = client.put("/api/v1/runtime-credential/minds", json={"value": "jwt", "organization_id": ORG_A})
+
+        assert response.status_code == 200
+        http.post.assert_called_once()
+        assert runtime_credential.get_inference_credential() == "mdb_new"
+
+    def test_the_terminal_reads_the_pinned_turn_key_not_the_login_token(self, client):
+        runtime_credential.set_minds_credential("jwt")
+        runtime_credential.set_organization(ORG_A)
+        runtime_credential.set_inference_key(_key())
+
+        response = client.get("/api/v1/runtime-credential/minds/inference-key")
+
+        assert response.status_code == 200
+        assert response.json() == {"value": "mdb_turn"}
+        assert response.headers["cache-control"] == "no-store"
+
+    def test_the_terminal_gets_nothing_while_the_turn_key_is_missing(self, client):
+        runtime_credential.set_minds_credential("jwt")
+        runtime_credential.set_organization(ORG_A)
+
+        assert client.get("/api/v1/runtime-credential/minds/inference-key").json() == {"value": ""}
+
     def test_the_organization_read_answers_the_pinned_org(self, client):
         runtime_credential.set_minds_credential("jwt")
         runtime_credential.set_organization(ORG_A)
@@ -516,6 +571,29 @@ class TestTimeBudget:
 
         assert http.delete.call_args.args[0].endswith(f"/v1/turn-keys/{instance_id}/")
         assert runtime_credential.get_inference_key() is None
+
+    @pytest.mark.parametrize("status, revoked", [(502, True), (403, False)])
+    def test_a_failure_that_lands_after_the_budget_is_revoked_only_if_it_may_have_committed(
+        self, http, monkeypatch, status, revoked
+    ):
+        monkeypatch.setattr(inference_key, "_MINT_BUDGET_S", 0.1)
+        landed = MagicMock(is_success=False, is_server_error=status >= 500, status_code=status)
+        posted = threading.Event()
+        http.post.side_effect = lambda *a, **k: time.sleep(0.3) or posted.set() or landed
+
+        inference_key.refresh_inference_key("jwt", ORG_A)
+        instance_id = http.post.call_args.kwargs["json"]["instance_id"]
+        assert posted.wait(2)
+        deadline = time.monotonic() + (2 if revoked else 0.3)
+        while not http.delete.called and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        if revoked:
+            assert http.delete.call_args.args[0].endswith(f"/v1/turn-keys/{instance_id}/")
+            # With the token the mint used, since the caller may have signed out by then.
+            assert http.delete.call_args.kwargs["headers"] == {"Authorization": "Bearer jwt"}
+        else:
+            http.delete.assert_not_called()
 
     def test_a_mint_that_answers_as_the_budget_ends_is_kept_not_orphaned(self, http, monkeypatch):
         class AnsweredButNotExited:

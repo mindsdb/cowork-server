@@ -226,7 +226,8 @@ def _post(body: dict, token: str, deadline: float) -> httpx.Response:
             return
         with handoff:
             orphaned = state["abandoned"] and not state["taken"]
-        if orphaned and result["response"].is_success:
+        # A late 5xx may follow a commit too.
+        if orphaned and (result["response"].is_success or result["response"].is_server_error):
             _revoke_instance(token, body["instance_id"])
 
     thread = threading.Thread(target=call, daemon=True)
