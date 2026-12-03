@@ -1778,6 +1778,21 @@ _START_REFUSED_BESIDE_OTHERS_FUSE = (
     "lead onto it. Unmount it (sudo umount {umount_top}), or ask an administrator to, then start Cowork again"
 )
 
+#: What the refusal above adds where the folder's listing worked, showed
+#: each such top's own name byte for byte, and showed neither the way's next
+#: name nor a top's own name that folds to it (_LeftOpen.name_unlisted):
+#: that name may not be there yet, as a folder a reboot removed from /tmp,
+#: and once it is made, the listing shows it and the walk goes on by it.
+#: ``missing`` is its full path (_GateReach.missing), shown in one line
+#: (_shown_in_one_line), and ``mkdir_missing`` is that shown path as one word
+#: for a POSIX shell, as ``shlex.quote`` writes it. ``missing`` is never
+#: shown from the home folder, since ``shlex.quote`` writes a ``~`` as a
+#: name, and ``mkdir`` would then make a folder named ``~``. anton's and
+#: cowork's start gates add the same words.
+_START_REFUSED_MAKE_IT_INSTEAD = (
+    ". If {missing} isn't there yet, make it (mkdir {mkdir_missing}) and start Cowork again instead"
+)
+
 #: The start gate's refusal when it can't read the mount table (read_the_start_gate).
 _START_REFUSED_TABLE_UNREAD = (
     "Cowork won't start, because it could not read the mount table (/proc/self/mountinfo) to check that no other "
@@ -1890,7 +1905,11 @@ class StartGate:
         refusal shows each path in one line (_shown_in_one_line), and quotes
         the top in the command it gives as ``shlex.quote`` does, so a name
         such as ``x$(curl -s example.test|sh)`` is one word to the shell and
-        never runs when the user pastes the command.
+        never runs when the user pastes the command. Where the folder's
+        listing showed the way's next name nowhere, as a folder in /tmp
+        that a reboot removed (_GateReach.missing), the refusal also says to
+        make it, quoted the same way in the ``mkdir`` command it gives
+        (_START_REFUSED_MAKE_IT_INSTEAD).
         """
         for folder in folders:
             shown_folder = _shown_in_one_line(shown_from_home(folder))
@@ -1914,10 +1933,13 @@ class StartGate:
             if top is not None:
                 shown_top = _shown_in_one_line(top)
                 words = _START_REFUSED_BESIDE_OTHERS_FUSE if reach.by_listing else _START_REFUSED_ON_OTHERS_FUSE
-                raise StartRefused(
-                    words.format(top=shown_top, umount_top=shlex.quote(shown_top), folder=shown_folder),
-                    reason=UsersFile.OTHERS_FUSE.value,
-                )
+                message = words.format(top=shown_top, umount_top=shlex.quote(shown_top), folder=shown_folder)
+                if reach.missing is not None:
+                    shown_missing = _shown_in_one_line(reach.missing)
+                    message += _START_REFUSED_MAKE_IT_INSTEAD.format(
+                        missing=shown_missing, mkdir_missing=shlex.quote(shown_missing)
+                    )
+                raise StartRefused(message, reason=UsersFile.OTHERS_FUSE.value)
 
     def tops_held(self, at: str, listings: _Listings, *, entries_only: bool = False) -> list[str]:
         """The tops that the folder the walk stands in at the path ``at`` holds (holds), in order: those at its own entries with ``entries_only``, and those at any depth below it otherwise.
@@ -2091,7 +2113,19 @@ def _listed(folder: str, listings: _Listings) -> frozenset[bytes] | None:
     return listings[folder]
 
 
-def _top_the_listing_leaves_open(folder: str, name: str, entries: list[str], listings: _Listings) -> str | None:
+class _LeftOpen(NamedTuple):
+    """The top a lookup of a name may reach, by its folder's listing (_top_the_listing_leaves_open)."""
+
+    #: The top of the FUSE mount another account made at an entry of the folder.
+    top: str
+    #: Whether the listing worked, showed each such top's own name byte for
+    #: byte, and showed neither the name nor a top's own name that folds to
+    #: it (_fold_to_one_name), so the name may not be there yet, and the
+    #: listing shows it once it is made.
+    name_unlisted: bool = False
+
+
+def _top_the_listing_leaves_open(folder: str, name: str, entries: list[str], listings: _Listings) -> _LeftOpen | None:
     """The top among ``entries`` that a lookup of ``name`` in ``folder`` may reach, by the folder's own listing; None when ``entries`` is empty, or when the listing shows ``name`` and each top's own name byte for byte, and no top's own name is ``name`` once both are folded (_fold_to_one_name).
 
     ``entries`` are the tops of the FUSE mounts another account made at
@@ -2119,21 +2153,22 @@ def _top_the_listing_leaves_open(folder: str, name: str, entries: list[str], lis
     ``THEIRMOUNT`` and ``theirmount`` and may find the entry a mount sits
     on by either, so such a name gives that top too. The first top whose
     own name isn't listed comes first, then the first whose own name folds
-    to ``name``, else the first of ``entries``. The walk lists each folder
+    to ``name``, else the first of ``entries``, where the listing shows no
+    ``name`` at all (_LeftOpen.name_unlisted). The walk lists each folder
     once (_listed).
     """
     if not entries:
         return None
     listed = _listed(folder, listings)
     if listed is None:
-        return entries[0]
+        return _LeftOpen(top=entries[0])
     unlisted = [top for top in entries if os.fsencode(os.path.basename(top)) not in listed]
     if unlisted:
-        return unlisted[0]
+        return _LeftOpen(top=unlisted[0])
     folded = [top for top in entries if _fold_to_one_name(name, os.path.basename(top))]
     if folded:
-        return folded[0]
-    return None if os.fsencode(name) in listed else entries[0]
+        return _LeftOpen(top=folded[0])
+    return None if os.fsencode(name) in listed else _LeftOpen(top=entries[0], name_unlisted=True)
 
 
 class _GateReach(NamedTuple):
@@ -2150,6 +2185,10 @@ class _GateReach(NamedTuple):
     #: whether the way's next name finds it (_top_the_listing_leaves_open),
     #: rather than at, above or inside the path.
     by_listing: bool = False
+    #: The full path the walk was about to look up where that folder's
+    #: listing showed no such name at all (_LeftOpen.name_unlisted), such
+    #: as a folder in /tmp that a reboot removed; None otherwise.
+    missing: str | None = None
 
 
 def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
@@ -2207,7 +2246,12 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
             return _GateReach(real=os.path.normpath(os.path.join(step, *names)), top=top)
         left_open = _top_the_listing_leaves_open(at, name, entries, listings)
         if left_open is not None:
-            return _GateReach(real=os.path.normpath(os.path.join(step, *names)), top=left_open, by_listing=True)
+            return _GateReach(
+                real=os.path.normpath(os.path.join(step, *names)),
+                top=left_open.top,
+                by_listing=True,
+                missing=step if left_open.name_unlisted else None,
+            )
         try:
             target = os.readlink(step)
         except OSError as exc:

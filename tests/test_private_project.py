@@ -9769,14 +9769,20 @@ def _listing_of(monkeypatch, folder: Path, listed: list[str] | Exception) -> Non
     monkeypatch.setattr(os, "listdir", listdir)
 
 
-def _refused_by_the_listing(top: Path, folder: Path) -> str:
-    """The start gate's refusal, as the desktop shows it, where another account's mount at ``top`` sits in a folder on the way to the data folder ``folder`` whose listing leaves the way open."""
+def _refused_by_the_listing(top: Path, folder: Path, *, missing: Path | None = None) -> str:
+    """The start gate's refusal, as the desktop shows it, where another account's mount at ``top`` sits in a folder on the way to the data folder ``folder`` whose listing leaves the way open, which also says to make ``missing``, the path the walk was about to look up, where given."""
     shown = private_project.shown_from_home(folder)
-    return (
+    words = (
         f"cowork-server: Cowork won't start, because another account's FUSE mount at {top} sits in a folder on the "
         f"way to {shown}, which Cowork keeps private to you, and Cowork could not tell from that folder's listing "
         f"that the way doesn't lead onto it. Unmount it (sudo umount {shlex.quote(str(top))}), or ask an "
         "administrator to, then start Cowork again"
+    )
+    if missing is None:
+        return words
+    return (
+        f"{words}. If {missing} isn't there yet, make it (mkdir {shlex.quote(str(missing))}) and start Cowork again "
+        "instead"
     )
 
 
@@ -9827,7 +9833,11 @@ def test_a_spelling_of_another_accounts_fuse_mount_its_folder_doesnt_list_byte_f
         private_project.StartGate(tops=frozenset({str(top)})).refuse([data_folder])
 
     assert refused.value.reason == "others_fuse"
-    assert refused.value.code == _refused_by_the_listing(top, data_folder)
+    # A name on the way that the listing doesn't show, and that doesn't fold
+    # to the mount's own name, may not be made yet, so the refusal says to
+    # make it.
+    unlisted = spelled_at == "the-name-on-the-way" and not private_project._fold_to_one_name(listed, other)
+    assert refused.value.code == _refused_by_the_listing(top, data_folder, missing=on_the_way if unlisted else None)
 
 
 #: Folders a filesystem finds by another spelling of their name, each as the
@@ -9959,8 +9969,9 @@ def test_another_accounts_fuse_mount_on_another_entry_the_folder_lists_lets_the_
 def test_a_data_folder_not_made_yet_beside_another_accounts_fuse_mount_refuses_the_start(start_gate_desktop):
     # A name the folder doesn't list, such as ~/.anton before anton made it,
     # may be another spelling of the entry another account's mount sits on,
-    # so the start is refused, naming the mount. Before, the gate looked the
-    # name up, since it was no case variant of the mount's own name.
+    # so the start is refused, naming the mount. The refusal also says to
+    # make that folder, by its full path, never by ~, which the quoted
+    # command would make a folder of.
     anton_home = start_gate_desktop.anton_home
     anton_home.rmdir()
     top = anton_home.parent / "shared"
@@ -9969,7 +9980,43 @@ def test_a_data_folder_not_made_yet_beside_another_accounts_fuse_mount_refuses_t
     with pytest.raises(private_project.StartRefused) as refused:
         private_project.StartGate(tops=frozenset({str(top)})).refuse([anton_home])
 
-    assert refused.value.code == _refused_by_the_listing(top, anton_home)
+    assert refused.value.code == _refused_by_the_listing(top, anton_home, missing=anton_home)
+
+
+@posix_only
+def test_the_listing_refusal_says_to_make_the_scratch_links_target_a_reboot_removed_and_the_start_then_goes_on(
+    start_gate_desktop, monkeypatch
+):
+    # <COWORK_HOME>/tmp is the user's own link into /tmp, whose target a
+    # reboot removed, while another account runs an AppImage, whose FUSE
+    # mount sits at /tmp/.mount_x. The listing of /tmp shows the mount's own
+    # name and no name of the link's target, so the start is refused. The
+    # refusal said only to unmount that account's mount with sudo, or to
+    # ask an administrator to, which a standard user can do neither of,
+    # though making the link's target lets the start go on, since the
+    # listing then shows it. It now also says to make it, with the command
+    # that does, and the start goes on once it is made.
+    shared = start_gate_desktop.cowork_home.parent.parent / "tmp"
+    top = shared / ".mount_x"
+    top.mkdir(parents=True)
+    scratch = start_gate_desktop.credentials
+    target = shared / "cowork-tmp"
+    scratch.rmdir()
+    scratch.symlink_to(target)
+    lines = (_root_mount_line(), _fuse_mount_at(top, fs_type="fuse.app.AppImage", source="app.AppImage"))
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        _start_with_the_mount_table(monkeypatch, *lines)
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code == _refused_by_the_listing(top, scratch, missing=target)
+    command = refused.value.code.rsplit("(", 1)[1].split(")", 1)[0]
+    assert shlex.split(command) == ["mkdir", str(target)]
+    subprocess.run(shlex.split(command), check=True)
+
+    _start_with_the_mount_table(monkeypatch, *lines)
+
+    assert get_app_settings().protect_desktop_project_dirs
 
 
 @posix_only
