@@ -4529,7 +4529,7 @@ class _ScratchpadExposure(NamedTuple):
 def _scratchpad_exposure(folder: PinnedDir, name: str, *, relative: str, device: int) -> _ScratchpadExposure:
     """Whether another account could write the folder ``name`` in the open POSIX ``folder``, or an entry below it.
 
-    An entry is exposed by decision 3's rule (account_directory.exposure_of):
+    An entry is exposed by the proven-exposure rule (account_directory.exposure_of):
     another account owns it, or it has the other-write bit, or it has the
     group-write bit and its group has a member other than the user and the
     administrators, or members nobody can name. The account directory is

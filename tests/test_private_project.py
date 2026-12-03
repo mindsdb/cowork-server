@@ -4483,7 +4483,7 @@ async def test_a_desktop_turn_preserves_a_kept_skills_permissions_beside_one_it_
 async def test_another_account_can_neither_add_nor_swap_a_skill_once_a_desktop_turn_has_checked_an_adopted_project(
     monkeypatch, tmp_path
 ):
-    # The verifier's two-account scene: the check passes, then another
+    # Two accounts: the check passes, then another
     # account renames the user's link away, puts its own folder at that
     # name and adds one of its own, all before anton lists or loads a skill.
     import tempfile
