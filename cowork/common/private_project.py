@@ -1844,17 +1844,18 @@ def read_the_start_gate() -> StartGate | None:
 #: The errors that end the start gate's walk of a path where it stands, as
 #: they end every lookup of the user's there, the server's own included:
 #: nothing at the name (ENOENT, ENOTDIR), a folder on the way the user may
-#: not search (EACCES, EPERM), more links on the way than the kernel
-#: follows (ELOOP, _LINKS_FOLLOWED_MAX), or a FUSE mount there whose
-#: program is gone (ENOTCONN). The table lists such a mount as no other
-#: account's, since the gate judges another account's mount by the table
-#: before it looks its name up, or lists it nowhere, as one made after the
-#: table was read. No lookup of the user's can pass that point, and the
-#: rest of the path is judged by its names (_resolve_beside_others_fuse).
-#: An error the next lookup may not meet, such as EIO, or ESTALE on a
-#: network share, is no such end, and refuses the start. cowork's
-#: ``GATE_WALK_ENDS`` and anton's ``_GATE_WALK_ENDS`` hold the same errors.
-_GATE_WALK_ENDS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTCONN})
+#: not search (EACCES, EPERM), or a FUSE mount there whose program is gone
+#: (ENOTCONN). The table lists such a mount as no other account's, since
+#: the gate judges another account's mount by the table before it looks its
+#: name up, or lists it nowhere, as one made after the table was read. No
+#: lookup of the user's can pass that point, and the rest of the path is
+#: judged by its names (_resolve_beside_others_fuse). Any other error is no
+#: such end, and refuses the start: one the next lookup may not meet, such
+#: as EIO, or ESTALE on a network share, and ELOOP, which
+#: ``os.path.realpath`` passes, since it follows one link at a time
+#: (_resolve_beside_others_fuse). anton's ``_GATE_WALK_ENDS`` holds the
+#: same errors.
+_GATE_WALK_ENDS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.ENOTCONN})
 
 
 class _GateReach(NamedTuple):
@@ -1876,17 +1877,22 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
     link included, up to _LINKS_FOLLOWED_MAX links. Before a name is looked
     up, the path it stands for is compared with ``tops``, and the walk stops
     at a top, so no lookup reaches that account's program. A name that
-    differs from such a top's only in case is taken as that top where the
-    folder holds no entry by the name itself (_name_the_folder_keeps).
-    Every lookup it makes is in a folder whose whole path it has followed
-    and found no top at or above, so it goes to a filesystem no other
-    account's program serves. An end every lookup of the user's meets there
-    too (_GATE_WALK_ENDS), such as a name with nothing at it, a folder the
-    user may not search, or a link past _LINKS_FOLLOWED_MAX, ends the walk
-    there, with the rest of the path joined on by name: the server can't
-    follow it further either. Any other error, such as EIO, raises. cowork's
-    ``resolveBesideOthersFuse`` and anton's ``_others_fuse_top_for`` walk a
-    path the same way; cowork's compares no name's case.
+    differs from such a top's only in case is taken as that top unless the
+    folder lists both (_name_the_folder_keeps). Every lookup it makes is in
+    a folder whose whole path it has followed and found no top at or above,
+    so it goes to a filesystem no other account's program serves. An end
+    every lookup of the user's meets there too (_GATE_WALK_ENDS), such as a
+    name with nothing at it or a folder the user may not search, ends the
+    walk there, with the rest of the path joined on by name: the server
+    can't follow it further either. A link past _LINKS_FOLLOWED_MAX raises
+    ELOOP, and so does any other error, such as EIO: the kernel's lookup
+    ends with ELOOP there, but ``os.path.realpath``, which the server runs
+    on the Cowork home (cowork.services.skill_links.checks_project_skills),
+    follows one link at a time with no such limit, so it would follow the
+    41st link onto whatever mount it leads to. anton's
+    ``_others_fuse_top_for`` walks a path the same way, and cowork's
+    ``resolveBesideOthersFuse`` too, except that cowork's ends its walk at
+    ELOOP.
     """
     at = "/"
     names = list((path if path.is_absolute() else Path.cwd() / path).parts[1:])
@@ -1911,8 +1917,9 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
             raise
         followed += 1
         if followed > _LINKS_FOLLOWED_MAX:
-            # The kernel's own lookup ends here too, with ELOOP.
-            return _GateReach(real=os.path.normpath(os.path.join(step, *names)), top=None)
+            # The kernel's lookup ends here with ELOOP, but os.path.realpath
+            # follows on, so the question stays open.
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
         link = Path(target)
         if link.is_absolute():
             at = "/"
@@ -1932,14 +1939,20 @@ def _name_the_folder_keeps(folder: str, name: str, tops: frozenset[str]) -> str:
     gate's own lookup would then reach its program. So where one of
     ``tops`` sits at or below an entry of ``folder`` whose name folds to
     the same text as ``name`` (_folded), the folder is listed, which reads
-    its names and asks nothing of a mount on one of them. A folder that
-    holds ``name`` itself keeps the two apart, as a filesystem that keeps
-    case does. Otherwise a lookup of ``name`` finds that other entry, or
-    nothing where the filesystem keeps case, so the gate takes that entry's
-    name, and refuses the start when it is such a top or holds one. A
-    listing that fails, as for a folder the user may search but not list,
-    raises: it leaves the question open. anton's gate takes a case variant
-    the same way.
+    its names and asks nothing of a mount on one of them.
+
+    Only a folder that lists ``name`` and each such other name keeps them
+    apart, since only a filesystem that keeps case can hold both, so
+    another account's mount on its own ``/tmp/PROJ`` changes nothing for
+    the user's ``/tmp/proj``. Otherwise the gate takes that other name, a
+    top itself first, so the comparison refuses before any lookup, and
+    refuses the start when it is such a top or holds one. A folder that
+    ignores case lists one spelling for one entry, the name it was made
+    with, while the mount table may name a mount there by the spelling a
+    lookup of it used, so a listing that holds ``name`` alone may name that
+    mount, and one that holds neither name may too. A listing that fails,
+    as for a folder the user may search but not list, raises: it leaves the
+    question open. anton's gate takes a case variant the same way.
     """
     prefix = folder.rstrip("/") + "/"
     folded = _folded(name)
@@ -1948,9 +1961,9 @@ def _name_the_folder_keeps(folder: str, name: str, tops: frozenset[str]) -> str:
     if not variants:
         return name
     held = set(os.listdir(folder))
-    if name in held:
+    if name in held and all(variant in held for variant in variants):
         return name
-    return next((variant for variant in variants if variant in held), name)
+    return next((variant for variant in variants if prefix + variant in tops), variants[0])
 
 
 def _folded(name: str) -> str:
