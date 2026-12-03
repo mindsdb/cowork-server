@@ -32,6 +32,7 @@ from cowork.common.settings.user_settings import (
     use_settings_scope,
     use_turn_settings,
 )
+from cowork.db.foreign_keys import refused_by_foreign_key
 from cowork.db.units import (
     FilesystemBusy,
     TurnEndRecord,
@@ -789,15 +790,26 @@ def _save_remote_question(
     so a refresh mid-turn shows it while replayed history
     (get_ordered_messages) leaves it out. None when the turn was deleted
     while this unit waited for a connection: its row would land in the
-    history the delete cut. A turn handed over by a direct answer reuses the
-    question that producer already saved."""
+    history the delete cut. None too when the whole conversation was deleted
+    by then, which the messages table's foreign key refuses: the question has
+    nowhere to go. A turn handed over by a direct answer reuses the question
+    that producer already saved."""
     if lifecycle.discarded:
         return None
     if lifecycle.question_id is not None:
         return lifecycle.question_id
-    lifecycle.question_id = ConversationService(session).save_user_message(
-        conversation_id, content, pending=True,
-    ).id
+    try:
+        saved = ConversationService(session).save_user_message(conversation_id, content, pending=True)
+    except IntegrityError as exc:
+        if not refused_by_foreign_key(exc):
+            raise
+        session.rollback()
+        logger.warning(
+            "[responses] the conversation was deleted before the question was saved; the question is dropped",
+            extra={"event": "turn_row_dropped", "step": "save_question", **log_context(conversation_id=conversation_id)},
+        )
+        return None
+    lifecycle.question_id = saved.id
     return lifecycle.question_id
 
 

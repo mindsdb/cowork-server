@@ -47,6 +47,9 @@ from cowork.coding.contracts import (
     SessionUpdateRequest,
     SourceContext,
     TaskCapabilities,
+    TerminalPage,
+    TerminalStatus,
+    TerminalTab,
     WorkspaceKind,
     utc_now,
     WorkspaceMode,
@@ -54,7 +57,7 @@ from cowork.coding.contracts import (
 from cowork.api.v1.endpoints import coding
 from cowork.api.v1.endpoints.guards import require_local
 from cowork.coding.context import is_context_exhaustion_error
-from cowork.coding.control_errors import StateConflict
+from cowork.coding.control_errors import StateConflict, WaitStopped
 from cowork.coding.control_models import (
     CodeTask,
     Computer,
@@ -995,6 +998,40 @@ def test_release_workspace_timeout_reports_the_offline_computer(
 
     assert service.control.store.get_run(run.id).status == RunStatus.ready
     assert {command.kind for command in service.control.store.list_commands(run.id)} == {"start", "release"}
+
+
+def test_a_remote_terminal_wait_raises_wait_stopped_soon_after_stop(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created, _remote = remote_task(tmp_path, service)
+    service.store.update_session(
+        created.id,
+        lambda current: current.terminal_tabs.append(TerminalTab(id="terminal-1", label="Terminal 1")),
+        touch_updated_at=False,
+    )
+    stop = threading.Event()
+    stopped: list[float] = []
+
+    def wait(read) -> None:
+        try:
+            read()
+        except WaitStopped:
+            stopped.append(time.monotonic())
+
+    for read in (
+        lambda: service.wait_for_terminal_tab(created.id, "terminal-1", 0, 15.0, stop=stop),
+        lambda: service.wait_for_terminal(created.id, 0, 15.0, stop=stop),
+    ):
+        stop.clear()
+        stopped.clear()
+        waiter = threading.Thread(target=wait, args=(read,))
+        waiter.start()
+        time.sleep(0.2)
+        stopped_at = time.monotonic()
+        stop.set()
+        waiter.join(timeout=2)
+
+        assert stopped, "the remote terminal wait did not stop"
+        assert stopped[0] - stopped_at < 0.2
 
 
 def spy_on_control_store_writes(store, monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -1976,6 +2013,42 @@ def test_task_terminals_run_independently_and_keep_their_names(tmp_path: Path) -
     assert service.terminals(created.id).items == []
     assert second_process in engine.terminal_stops
     assert service.get_session(created.id).updated_at == task_updated_at
+
+
+def test_a_local_terminal_wait_returns_soon_after_stop(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    tab = service.create_terminal_tab(created.id)
+    service.start_terminal_tab(created.id, tab.id, CREDS, 100, 30)
+    stop = threading.Event()
+    returned: list[float] = []
+    pages: list[TerminalPage] = []
+
+    def wait(read) -> None:
+        pages.append(read())
+        returned.append(time.monotonic())
+
+    for read in (
+        lambda: service.wait_for_terminal_tab(created.id, tab.id, 0, 15.0, stop=stop),
+        lambda: service.wait_for_terminal(created.id, 0, 15.0, stop=stop),
+    ):
+        stop.clear()
+        returned.clear()
+        pages.clear()
+        waiter = threading.Thread(target=wait, args=(read,))
+        waiter.start()
+        time.sleep(0.2)
+        stopped_at = time.monotonic()
+        stop.set()
+        waiter.join(timeout=2)
+
+        assert returned, "the local terminal wait did not return after stop"
+        assert returned[0] - stopped_at < 0.5
+        assert (pages[0].status, pages[0].items) == (TerminalStatus.running, [])
 
 
 def test_terminal_start_reads_config_after_acquiring_runtime_lock(tmp_path: Path) -> None:

@@ -225,8 +225,9 @@ def child_runs_this_checkout():
 @pytest.fixture
 def cleanup_tmp_projects(tmp_path):
     """Delete Project rows created under this test's `tmp_path`, plus their
-    dependent TaskObject, ArtifactLocation, Conversation, and
-    SharedResourceAttribution rows.
+    dependent rows: their conversations with everything that points at one,
+    their task objects, and their SharedResourceAttribution rows. The rows
+    whose key cascades follow the project (tests/support/db_rows.py).
 
     Several artifact-ownership test modules create real Project rows against
     the session-scoped test DB; a leaked row (especially one with a real
@@ -239,13 +240,10 @@ def cleanup_tmp_projects(tmp_path):
 
     from cowork.common.settings.app_settings import get_app_settings
     from cowork.db.session import get_engine
-    from cowork.models.artifact_location import ArtifactLocation
-    from cowork.models.conversation import Conversation
     from cowork.models.project import Project
-    from cowork.models.project_repository import ProjectRepository
     from cowork.models.shared_resource import SharedResourceAttribution
-    from cowork.models.task_object import TaskObject
     from cowork.services.projects import GENERAL_PROJECT_ID
+    from tests.support.db_rows import delete_projects
 
     yield
 
@@ -265,10 +263,6 @@ def cleanup_tmp_projects(tmp_path):
         )
         if not leaked_ids:
             return
-        session.exec(delete(TaskObject).where(TaskObject.project_id.in_(leaked_ids)))
-        session.exec(delete(ArtifactLocation).where(ArtifactLocation.project_id.in_(leaked_ids)))
-        session.exec(delete(Conversation).where(Conversation.project_id.in_(leaked_ids)))
-        session.exec(delete(ProjectRepository).where(ProjectRepository.project_id.in_(leaked_ids)))
         # `artifact_resource_key` always starts with "<project_id>/".
         session.exec(
             delete(SharedResourceAttribution).where(
@@ -280,7 +274,7 @@ def cleanup_tmp_projects(tmp_path):
                 )
             )
         )
-        session.exec(delete(Project).where(Project.id.in_(leaked_ids)))
+        delete_projects(session, project_ids=leaked_ids)
         session.commit()
 
 

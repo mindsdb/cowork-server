@@ -15,6 +15,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import StaticPool
 
+from cowork.db.connection_rules import MIGRATION_RULES, apply_connection_rules, foreign_keys_off
 from cowork.db.migration_backup import (
     back_up_before_migrating,
     failure_reason,
@@ -214,21 +215,38 @@ def run_schema_migrations(engine: Engine, db_uri: str) -> None:
     timeouts (cowork.db.session.postgres_session_options). The migration turns
     both off for its own transaction: it waits on the migration lock for as
     long as another process migrates, and runs as one long transaction.
+
+    On SQLite the app's engine turns foreign keys on for each connection
+    (cowork.db.connection_rules.APP_RULES). The migration turns them off on
+    its connection before its transaction starts, as the file migration does,
+    and sets them back once the transaction ends: an in-memory engine hands
+    that same connection to the app afterwards.
     """
     config = _alembic_config(db_uri)
     database_file = _migrated_sqlite_file(db_uri=db_uri)
     if database_file is not None:
         _migrate_sqlite_file(config=config, database_file=database_file)
         return
+    if make_url(db_uri).get_backend_name() == "sqlite":
+        with engine.connect() as connection:
+            with foreign_keys_off(connection.connection.driver_connection), connection.begin():
+                _upgrade_on(config=config, connection=connection)
+        return
     with engine.begin() as connection:
         if connection.dialect.name == "postgresql":
             connection.exec_driver_sql("SET LOCAL statement_timeout = 0")
             connection.exec_driver_sql("SET LOCAL idle_in_transaction_session_timeout = 0")
-        config.attributes["connection"] = connection
-        _stamp_existing_schema(config, connection)
-        _assert_db_not_ahead(config, connection)
-        command.upgrade(config, "head")
-        _rekey_stray_legacy_attachment_rows(connection)
+        _upgrade_on(config=config, connection=connection)
+
+
+def _upgrade_on(*, config: Config, connection: sa.Connection) -> None:
+    """Stamp, guard, upgrade and rekey on *connection*, in the transaction
+    its caller holds."""
+    config.attributes["connection"] = connection
+    _stamp_existing_schema(config, connection)
+    _assert_db_not_ahead(config, connection)
+    command.upgrade(config, "head")
+    _rekey_stray_legacy_attachment_rows(connection)
 
 
 def _migrated_sqlite_file(*, db_uri: str) -> Path | None:
@@ -252,10 +270,11 @@ def _migrate_sqlite_file(*, config: Config, database_file: Path) -> None:
 
     In order, on that one connection: the ahead guard, before any write, so a
     database from a newer build never replaces a good backup; the backup, when
-    the file has tables and a revision to apply; foreign keys off, so a
-    rebuilt parent table doesn't cascade-delete its children; then the stamp,
-    the upgrade and the rekey in one transaction. A start with nothing to
-    migrate removes a backup an earlier process left (remove_leftover_backup).
+    the file has tables and a revision to apply; the migration's connection
+    rules (MIGRATION_RULES), whose foreign keys are off, so a rebuilt parent
+    table doesn't cascade-delete its children; then the stamp, the upgrade and
+    the rekey in one transaction. A start with nothing to migrate removes a
+    backup an earlier process left (remove_leftover_backup).
     """
     connection = sqlite3.connect(database_file, autocommit=True)
     try:
@@ -276,9 +295,9 @@ def _migrate_sqlite_file(*, config: Config, database_file: Path) -> None:
                     "backup_bytes": backup.size_bytes,
                 },
             )
-        # Inside a transaction this PRAGMA is a silent no-op, so it runs while
-        # autocommit is still on.
-        connection.execute("PRAGMA foreign_keys=OFF")
+        # Inside a transaction PRAGMA foreign_keys is a silent no-op, so the
+        # rules go on while autocommit is still on.
+        apply_connection_rules(connection, rules=MIGRATION_RULES)
         connection.autocommit = False
         _upgrade_in_one_transaction(config=config, connection=connection)
     finally:

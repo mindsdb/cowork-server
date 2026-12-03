@@ -716,6 +716,9 @@ def test_a_moved_conversation_takes_its_apps_shares_and_launches_along(people, t
                 id=conversation_id, topic="task", project_id=people["a_project"], org_id=PARTITION_A, created_by=SUB_A
             )
         )
+        # No relationship orders the task object's insert after its
+        # conversation's, and its foreign key refuses it first.
+        raw.flush()
         raw.add(TaskObject(conversation_id=conversation_id, project_id=people["a_project"], kind=KIND_ARTIFACT, ref=SLUG))
         # A's app was itself a copy someone shared with A.
         raw.add(LiveAppCopy(partition_id=PARTITION_A, project_id=people["a_project"], slug=SLUG, owner_email="c@example.com", share_id=uuid4()))
