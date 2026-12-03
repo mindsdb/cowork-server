@@ -171,13 +171,9 @@ sets it back to `"false"`; a member can still remove a stored server through
 ## Required cluster permissions
 
 In `dev`, `staging` and `prod` this chart renders a NetworkPolicy (`networkPolicy.enabled`
-is true in those values files), so whoever runs the upgrade needs
-`create networkpolicies` in the target namespace. Without it the release fails and
-`--atomic` rolls the whole deploy back. CI runs as
-`system:serviceaccount:infrastructure:<env>-gha-runner`, which holds the verb only
-in the namespaces its deploy role lists. A PR environment renders the base values,
-where the policy is off; its deploy turns the policy on with a parameter of its
-own, and Argo CD creates it there. See the `networkPolicy` block in `values.yaml`
+is true in those values files). Argo CD deploys every environment and creates it. A PR
+environment renders the base values, where the policy is off; its deploy turns the policy
+on with a parameter of its own. See the `networkPolicy` block in `values.yaml`
 for the two selector checks to run alongside it, since getting either one wrong
 drops every real request without failing the release.
 
