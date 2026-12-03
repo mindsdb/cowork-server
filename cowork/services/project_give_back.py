@@ -143,9 +143,13 @@ def give_back_conversation(
     service: ProjectService, conversation: Conversation, source: Project, dest: Project
 ) -> int:
     """Move ``conversation`` from ``source`` into ``dest`` with the artifacts
-    its creator owns. Returns how many artifacts moved."""
+    its creator owns. Returns how many artifacts moved. A turn still running
+    in it is stopped first, as a conversation delete stops one: it can't
+    follow its folders mid-run."""
+    from cowork.services.conversations import _discard_conversation_streams
     from cowork.services.task_objects import TaskObjectService
 
+    _discard_conversation_streams(conversation.id)
     moved = TaskObjectService(service.session).relocate_to_project(conversation, source, dest)
     _move_legacy_workspace(source, dest, conversation.id)
     conversation.project_id = dest.id
@@ -206,6 +210,24 @@ def _others_schedules(service: ProjectService, project: Project, actor_id: str) 
     ]
 
 
+def give_back_schedules(service: ProjectService, source: Project, user_id: str, dest: Project) -> int:
+    """Move ``user_id``'s schedules in ``source`` into ``dest``, so they run
+    there from now on and never again in a project that isn't theirs. The
+    caller commits. Returns how many moved."""
+    from cowork.models.schedule import Schedule
+
+    moved = 0
+    for schedule in service.session.exec(
+        service.session.select(Schedule).where(
+            Schedule.project_id == source.id, Schedule.created_by == user_id
+        )
+    ).all():
+        schedule.project_id = dest.id
+        service.session.add(schedule)
+        moved += 1
+    return moved
+
+
 def delete_impact(service: ProjectService, project: Project, actor_id: str) -> GiveBack:
     """What deleting ``project`` would give back, without moving anything."""
     impact = GiveBack()
@@ -245,17 +267,15 @@ def give_back_for_delete(service: ProjectService, project: Project, actor_id: st
             returned.of(owner).artifacts += 1
     # Their schedules too: the project's delete would otherwise take them
     # with it (Project.schedules cascades).
-    for schedule in _others_schedules(service, project, actor_id):
-        schedule.project_id = dest_for(schedule.created_by).id
-        service.session.add(schedule)
-        returned.of(schedule.created_by).schedules += 1
+    for user_id in {s.created_by for s in _others_schedules(service, project, actor_id)}:
+        returned.of(user_id).schedules += give_back_schedules(service, project, user_id, dest_for(user_id))
     service.session.commit()
     return returned
 
 
 def give_back_unshared(service: ProjectService, project: Project, owner_id: str | None) -> int:
-    """Give back the conversations of everyone a sharing save just took out
-    of ``project``: anyone but its owner who isn't named in its audience now,
+    """Give back the conversations and schedules of everyone a sharing save
+    just took out of ``project``: anyone but its owner who isn't named in its audience now,
     while it isn't shared with everyone. Someone it is still shared with
     through a team may be in that team, which only MindsHub can say for them:
     their conversations stay until their own listing (give_back_stranded).
@@ -268,20 +288,27 @@ def give_back_unshared(service: ProjectService, project: Project, owner_id: str 
     keep = {u.lower() for u in audience.allowed_user_ids}
     moved = 0
     destinations: dict[str, Project] = {}
-    for conversation in _others_conversations(service, project, owner_id or ""):
-        user_id = conversation.created_by
-        if user_id.lower() in keep:
-            continue
+
+    def dest_for(user_id: str) -> Project:
         if user_id not in destinations:
             destinations[user_id] = personal_project_for(service, user_id, project)
-        give_back_conversation(service, conversation, project, destinations[user_id])
+        return destinations[user_id]
+
+    for conversation in _others_conversations(service, project, owner_id or ""):
+        if conversation.created_by.lower() in keep:
+            continue
+        give_back_conversation(service, conversation, project, dest_for(conversation.created_by))
         moved += 1
+    for user_id in {s.created_by for s in _others_schedules(service, project, owner_id or "")}:
+        if user_id.lower() not in keep:
+            give_back_schedules(service, project, user_id, dest_for(user_id))
+    service.session.commit()
     return moved
 
 
 def stranded_project_ids(service: ProjectService, visible_ids: set[UUID]) -> set[UUID]:
-    """Projects holding the person's conversations that they can no longer
-    see. One query over their conversations' project ids. A project shared
+    """Projects holding the person's conversations or schedules that they can
+    no longer see. One query over each's project ids. A project shared
     with teams is left out while the person's teams are unknown (MindsHub
     couldn't be asked): it may well be theirs to see, and an outage must
     never move anyone's work."""
@@ -291,13 +318,17 @@ def stranded_project_ids(service: ProjectService, visible_ids: set[UUID]) -> set
     user_id = session.scope.user_id
     if not user_id:
         return set()
-    stmt = (
-        session.select(Conversation)
-        .where(Conversation.created_by == user_id)
-        .with_only_columns(Conversation.project_id)
-        .distinct()
-    )
-    candidates = {pid for pid in session.exec(stmt).all() if pid is not None and pid not in visible_ids}
+    from cowork.models.schedule import Schedule
+
+    candidates: set[UUID] = set()
+    for model in (Conversation, Schedule):
+        stmt = (
+            session.select(model)
+            .where(model.created_by == user_id)
+            .with_only_columns(model.project_id)
+            .distinct()
+        )
+        candidates |= {pid for pid in session.exec(stmt).all() if pid is not None and pid not in visible_ids}
     if not candidates:
         return set()
     projects = [p for pid in candidates if (p := session.get(Project, pid)) is not None]
@@ -307,10 +338,11 @@ def stranded_project_ids(service: ProjectService, visible_ids: set[UUID]) -> set
 
 
 def give_back_stranded(service: ProjectService, project_ids: set[UUID]) -> int:
-    """Give the person's conversations in ``project_ids`` (projects they can
-    no longer see) back to their own ``personal-<project>``. Returns how many
-    conversations moved. A failure on one project is logged and the rest
-    still move; the next listing tries it again."""
+    """Give the person's conversations and schedules in ``project_ids``
+    (projects they can no longer see) back to their own
+    ``personal-<project>``. Returns how many conversations moved. A failure
+    on one project is logged and the rest still move; the next listing tries
+    it again."""
     user_id = service.session.scope.user_id
     moved = 0
     by_project: dict[UUID, list[Conversation]] = defaultdict(list)
@@ -321,19 +353,21 @@ def give_back_stranded(service: ProjectService, project_ids: set[UUID]) -> int:
         )
     ).all():
         by_project[conversation.project_id].append(conversation)
-    for project_id, conversations in by_project.items():
+    for project_id in project_ids:
         source = service.session.get(Project, project_id)
         if source is None:
             continue
         try:
             dest = personal_project_for(service, user_id, source)
-            for conversation in conversations:
+            for conversation in by_project.get(project_id, []):
                 give_back_conversation(service, conversation, source, dest)
                 moved += 1
+            give_back_schedules(service, source, user_id, dest)
+            service.session.commit()
         except Exception:
             service.session.rollback()
             logger.warning(
-                "Could not give conversations back out of a project the person no longer sees",
+                "Could not give work back out of a project the person no longer sees",
                 exc_info=True,
                 extra=log_context(project_id=project_id),
             )

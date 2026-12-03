@@ -419,6 +419,42 @@ def test_unsharing_strands_conversations_that_the_next_listing_gives_back(db):
     assert stranded_project_ids(bob, {p.id for p in bob.list_projects()}) == set()
 
 
+def test_leaving_a_project_gives_back_schedules_too_and_stops_running_turns(db, monkeypatch):
+    from cowork.models.schedule import Schedule
+    from cowork.services import conversations as conversations_module
+    from cowork.services.conversations import ConversationService
+    from cowork.services.project_give_back import give_back_stranded, stranded_project_ids
+
+    project = _svc(db, ALICE).create_project("team-work")
+    project_id = project.id
+    _share(db, project, users=[BOB, CAROL])
+    conversation = ConversationService(ScopedSession(Session(db), _scope(BOB))).create_conversation(
+        topic="bob", project_id=project_id
+    )
+    with Session(db) as raw:
+        for user in (BOB, CAROL):
+            raw.add(Schedule(
+                title=user, prompt="hi", cadence="daily", next_run_at=datetime.now(timezone.utc),
+                project_id=project_id, model="m", org_id=ORG, created_by=user,
+            ))
+        raw.commit()
+    stopped: list = []
+    monkeypatch.setattr(conversations_module, "_discard_conversation_streams", stopped.append)
+
+    _share(db, project)
+    # Carol has only a schedule there: her listing still finds it.
+    for user in (BOB, CAROL):
+        svc = _svc(db, user)
+        give_back_stranded(svc, stranded_project_ids(svc, {p.id for p in svc.list_projects()}))
+
+    assert stopped == [conversation.id]
+    with Session(db) as raw:
+        for schedule in raw.exec(select(Schedule)).all():
+            moved_to = raw.get(Project, schedule.project_id)
+            assert moved_to.display_name == "personal-team-work"
+            assert moved_to.created_by == schedule.created_by
+
+
 def test_an_outage_never_gives_back_work_in_a_team_project(db):
     from cowork.services.conversations import ConversationService
     from cowork.services.project_give_back import stranded_project_ids
