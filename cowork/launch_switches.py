@@ -18,7 +18,9 @@ file ``cowork.cli.main`` loads at startup, so the start drops each such name
 that file added, and on local tenancy no settings ``.env`` file sets the auth
 base (``cowork.common.settings.app_settings._without_auth_base_lines``).
 ``find_launch_only_lines`` names each line the server ignores for that
-reason. The lifespan logs the lines the start found, and
+reason. That includes a startup line outside the settings chain that names a
+tenancy the launch environment leaves unset, which the start drops for the
+same filter. The lifespan logs the lines the start found, and
 ``GET /api/v1/security/events`` lists them with the switch lines, along with
 each auth-base line a settings file holds when it answers that the start
 didn't find.
@@ -97,6 +99,10 @@ LAUNCH_ONLY_NAMES = (
 LAUNCH_ONLY_FOLDED_NAMES = frozenset(name.lower() for name in LAUNCH_ONLY_NAMES)
 _LAUNCH_ONLY_BY_FOLDED_NAME = {name.lower(): name for name in LAUNCH_ONLY_NAMES}
 _AUTH_BASE_FOLDED_NAMES = frozenset(name.lower() for name in AUTH_BASE_NAMES)
+# Only the launch environment names org tenancy for the auth-base filter
+# (cowork.common.settings.app_settings.dotenv_sets_auth_base), so
+# cowork.cli.main drops a tenancy its startup .env load added, in any spelling.
+TENANCY_FOLDED_NAME = "cowork_tenancy_mode"
 # On Windows, os.environ upper-cases each name it stores (os._createenviron),
 # so a startup line spelled with U+017F LATIN SMALL LETTER LONG S or U+0131
 # LATIN SMALL LETTER DOTLESS I reaches the environment with a plain S or I.
@@ -212,8 +218,11 @@ def find_ignored_lines(
     ``cowork_require_auth``, or with U+212A KELVIN SIGN for the K, counts too,
     and a ``startup`` line also counts in a spelling the environment stores
     as the switch (``_environ_fold``). A switch ``environ`` leaves unset is
-    never ignored: the ``.env`` file decides it. A value that settings read
-    as the launched one, such as ``True`` for ``true``, is no line.
+    no line here: the ``.env`` files decide it. ``cowork.cli.main`` drops a
+    ``COWORK_TENANCY_MODE`` the ``startup`` file added, though, and
+    ``find_launch_only_lines`` lists that line when the file is outside the
+    chain. A value that settings read as the launched one, such as ``True``
+    for ``true``, is no line.
     """
     at = datetime.now(UTC)
     startup_path = _real_path(startup) if startup else None
@@ -251,8 +260,13 @@ def find_launch_only_lines(
     ``environ`` leaves unset is one: the server reads that name from no file.
     A chain line's name folds with ``str.lower()``, as settings fold it, and a
     startup line's name folds as the startup drop sees it (``_environ_fold``).
-    A file named twice counts once, and a missing file, or anything else that
-    is not a regular file, is skipped (``find_ignored_lines``).
+    A ``startup`` line for ``COWORK_TENANCY_MODE`` counts too when ``environ``
+    leaves tenancy unset and the file is outside the chain: ``cowork.cli.main``
+    drops the tenancy that file added, and settings don't read the file, so
+    the line sets nothing. With tenancy in ``environ`` the line is a switch
+    line (``find_ignored_lines``). A file named twice counts once, and a
+    missing file, or anything else that is not a regular file, is skipped
+    (``find_ignored_lines``).
     """
     at = datetime.now(UTC)
     org = dotenv_sets_auth_base()
@@ -270,6 +284,15 @@ def find_launch_only_lines(
                 folded = name.lower()
             elif path == startup_path and _environ_fold(name) in LAUNCH_ONLY_FOLDED_NAMES:
                 folded = _environ_fold(name)
+            elif (
+                path == startup_path
+                and path not in chain_paths
+                and _environ_fold(name) == TENANCY_FOLDED_NAME
+                and _launched_value(environ=environ, name=TENANCY_FOLDED_NAME) is None
+            ):
+                if value is not None:
+                    lines.append(EnvLineIgnored(file=str(path), name=name, value=value, at=at))
+                continue
             else:
                 continue
             if value is None or value == _launched_value(environ=environ, name=_LAUNCH_ONLY_BY_FOLDED_NAME[folded]):

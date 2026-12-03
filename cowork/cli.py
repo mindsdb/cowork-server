@@ -110,8 +110,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     # (app_settings.dotenv_sets_auth_base), which reads the environment from
     # here on: an org tenancy the file added would let every settings .env
     # file set the auth base again. Drop it in any spelling. Settings still
-    # read a tenancy from the files in their chain.
-    for name in [name for name in os.environ if name not in spawned and name.lower() == "cowork_tenancy_mode"]:
+    # read a tenancy from the files in their chain, and the start lists the
+    # line when the file is outside it (launch_switches.find_launch_only_lines).
+    for name in [
+        name for name in os.environ
+        if name not in spawned and name.lower() == launch_switches.TENANCY_FOLDED_NAME
+    ]:
         del os.environ[name]
     settings = get_app_settings()
     # The files settings read. The one load_dotenv loaded is checked as well.

@@ -243,6 +243,24 @@ class TestFindLaunchOnlyLines:
         expected = [(str(startup.resolve()), name, value) for name, value in planted]
         assert _found(lines=lines) == (expected if upper_cases else [])
 
+    @pytest.mark.parametrize("name", ["COWORK_TENANCY_MODE", "cowork_tenancy_mode"])
+    def test_a_startup_tenancy_outside_the_chain_is_named_when_none_is_launched(self, tmp_path, name):
+        """cli.main drops a tenancy the startup load added when the launch
+        environment leaves tenancy unset. Outside the chain nothing else reads
+        the line. A chain file's line still sets the tenancy, and one the
+        environment overrides is a switch line (find_ignored_lines)."""
+        home = _env_file(folder=tmp_path / "home", text="")
+        outside = _env_file(folder=tmp_path / "outside", text=f"{name}=org\n")
+        in_the_chain = _env_file(folder=tmp_path / "work", text=f"{name}=org\n")
+
+        def found(*, environ: dict[str, str], startup: Path) -> list[tuple[str, str, str]]:
+            lines = launch_switches.find_launch_only_lines(environ=environ, chain=[home, in_the_chain], startup=startup)
+            return _found(lines=lines)
+
+        assert found(environ={}, startup=outside) == [(str(outside.resolve()), name, "org")]
+        assert found(environ={}, startup=in_the_chain) == []
+        assert found(environ={"COWORK_TENANCY_MODE": "local"}, startup=outside) == []
+
 
 class TestFindIgnoredLines:
     def test_a_line_in_each_file_is_named_with_its_file(self, tmp_path):
@@ -506,6 +524,24 @@ async def test_env_lines_for_a_launch_switch_are_ignored_logged_and_listed(
     assert all(set(event) == {"kind", "file", "name", "value", "at"} for event in body["events"])
 
 
+@pytest.mark.parametrize("upper_cases", [True, False], ids=["windows", "posix"])
+def test_the_start_checks_its_startup_file_in_the_spelling_the_environment_stores(launch, monkeypatch, upper_cases):
+    """cli.main passes the file it loads as the startup file, so a line
+    spelled with U+0131 DOTLESS I, which os.environ on Windows stores as the
+    switch, counts there. Settings fold the same line with str.lower(), so in
+    a settings file alone it is no line."""
+    monkeypatch.setattr(launch_switches, "_ENVIRON_UPPER_CASES_NAMES", upper_cases)
+    name = "COWORK_REQUıRE_AUTH"
+    work_env = _env_file(folder=launch.work, text=f"{name}=false\n")
+    monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
+
+    cli.main()
+
+    assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
+    expected = [(str(work_env.resolve()), name, "false")] if upper_cases else []
+    assert _found(lines=list(launch_switches.ignored_env_lines())) == expected
+
+
 @pytest.mark.parametrize("name", ["cowork_require_auth", KELVIN_REQUIRE_AUTH])
 def test_another_spelling_of_a_launch_name_is_dropped(launch, monkeypatch, name):
     """Settings fold names with str.lower() and keep the last spelling, which
@@ -695,10 +731,27 @@ def test_a_tenancy_the_startup_file_adds_leaves_the_auth_base_filter_on(launch, 
 
     assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
     assert launch_value("COWORK_TENANCY_MODE") is None
+    assert get_app_settings().tenancy_mode == "local"
     assert mindshub_v1() == PROD_HOSTS["mindshub_v1"]
     assert _found(lines=list(launch_switches.launch_only_lines())) == [
-        (str(home_env.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999")
+        (str(home_env.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999"),
+        (str(startup.resolve()), "COWORK_TENANCY_MODE", "org"),
     ]
+
+
+def test_a_tenancy_the_startup_file_in_the_chain_adds_still_sets_settings(launch, desktop_launch, monkeypatch):
+    """Settings read the working folder's .env, so its tenancy line takes
+    effect there and is no event. The auth-base filter still follows the
+    launch environment alone."""
+    _env_file(folder=launch.work, text="COWORK_TENANCY_MODE=org\n")
+    monkeypatch.delenv("COWORK_TENANCY_MODE", raising=False)
+
+    cli.main()
+
+    assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
+    assert launch_value("COWORK_TENANCY_MODE") is None
+    assert get_app_settings().tenancy_mode == "org"
+    assert launch_switches.launch_only_lines() == ()
 
 
 def test_on_org_tenancy_a_startup_auth_base_outside_the_chain_is_listed(launch, desktop_launch, monkeypatch, tmp_path):
