@@ -9885,6 +9885,47 @@ def test_another_spelling_of_the_folder_that_holds_another_accounts_fuse_mount_r
 
 
 @posix_only
+@pytest.mark.parametrize("top_at", ["inside-the-rest", "beside-the-rest"])
+def test_a_walk_that_ends_early_in_a_folder_spelled_another_way_counts_the_tops_that_folder_holds_below_it(
+    tmp_path, monkeypatch, top_at
+):
+    # The Cowork home is <base>/SHARE/locked/home, where the disk finds
+    # share's folder by SHARE and the user may not search locked, and the
+    # table names another account's mount at <base>/share/locked/home/sub,
+    # inside the home. The walk ends early at home, as every lookup of the
+    # user's ends there, and judges the rest of the path by its names. It
+    # now counts each top that <base>/SHARE/locked, the last folder it
+    # stood in, holds, by the names of the top's path below that folder
+    # joined to the walk's own spelling, <base>/SHARE/locked/home/sub, which
+    # sits inside the home, so the start is refused, naming the mount. A
+    # mount at <base>/share/locked/other/sub sits beside the home, and the
+    # start goes on. Before, the walk matched the rest by the table's path
+    # alone, took <base>/SHARE/locked/home for no folder that holds
+    # <base>/share/..., and let the start go on with the mount inside the
+    # home.
+    base = Path(os.path.realpath(tmp_path))
+    top = base / "share" / "locked" / ("home" if top_at == "inside-the-rest" else "other") / "sub"
+    top.mkdir(parents=True)
+    home = base / "SHARE" / "locked" / "home"
+    _no_look_at_or_below(monkeypatch, top)
+    _lookups_find(monkeypatch, base / "SHARE", base / "share")
+    _readlink_failing_at(monkeypatch, home, errno.EACCES)
+    gate = private_project.StartGate(tops=frozenset({str(top)}))
+
+    if top_at == "beside-the-rest":
+        gate.refuse([home])
+        return
+    with pytest.raises(private_project.StartRefused) as refused:
+        gate.refuse([home])
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code.startswith(
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {top} sits at, above or inside "
+        f"{private_project.shown_from_home(home)}, which Cowork keeps private to you."
+    )
+
+
+@posix_only
 def test_a_listing_that_fails_in_the_folder_that_holds_another_accounts_fuse_mount_refuses_the_start_naming_it(
     start_gate_desktop, monkeypatch
 ):

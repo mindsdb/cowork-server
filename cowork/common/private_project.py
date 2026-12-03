@@ -2179,7 +2179,9 @@ class _GateReach(NamedTuple):
     real: str
     #: The top of another account's FUSE mount the walk stopped at, at the
     #: path or a folder above it, before it looked the name up, or one the
-    #: folder at the walk's end holds; None when it met none.
+    #: folder at the walk's end holds, or, where the walk ended early, one
+    #: the last folder it stood in holds at, above or inside the path
+    #: (_top_held_at_above_or_inside); None when it met none.
     top: str | None
     #: Whether ``top`` sits in a folder on the way whose listing leaves open
     #: whether the way's next name finds it (_top_the_listing_leaves_open),
@@ -2213,8 +2215,11 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
     counts too. An end every lookup of the user's meets there
     (_GATE_WALK_ENDS), such as a name with nothing at it or a folder the
     user may not search, ends the walk there, with the rest of the path
-    joined on by name, unless a ``..`` is among the rest: then the error
-    that ended the walk is raised.
+    joined on by name, and gives a top that the last folder the walk stood
+    in holds, where the top's path below that folder, joined to the walk's
+    spelling of it, is at, above or inside that path
+    (_top_held_at_above_or_inside), unless a ``..`` is among the rest: then
+    the error that ended the walk is raised.
     ``os.path.realpath``, which the server runs on the Cowork home
     (cowork.services.skill_links.checks_project_skills), takes a name it
     can't look up for no link and walks on, so past that ``..`` it looks
@@ -2263,7 +2268,8 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
             # open: the kernel's lookup ends here, but os.path.realpath
             # takes the name for no link and walks on past that "..".
             if exc.errno in _GATE_WALK_ENDS and ".." not in names:
-                return _GateReach(real=os.path.normpath(os.path.join(step, *names)), top=None)
+                real = os.path.normpath(os.path.join(step, *names))
+                return _GateReach(real=real, top=_top_held_at_above_or_inside(at, real, gate.tops_held(at, listings)))
             raise
         followed += 1
         if followed > _LINKS_FOLLOWED_MAX:
@@ -2280,13 +2286,30 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
     return _GateReach(real=at, top=held[0] if held else None)
 
 
+def _at_above_or_inside(top: str, real: str) -> bool:
+    """Whether the path ``top`` is the path ``real``, a folder above it or an entry inside it."""
+    return top == real or real.startswith(top.rstrip("/") + "/") or top.startswith(real.rstrip("/") + "/")
+
+
 def _top_at_above_or_inside(real: str, tops: frozenset[str]) -> str | None:
     """The first of ``tops``, in order, that is the path ``real``, a folder above it or an entry inside it; None when none is."""
-    inside = real.rstrip("/") + "/"
-    return next(
-        (top for top in sorted(tops) if top == real or real.startswith(top.rstrip("/") + "/") or top.startswith(inside)),
-        None,
-    )
+    return next((top for top in sorted(tops) if _at_above_or_inside(top, real)), None)
+
+
+def _top_held_at_above_or_inside(at: str, real: str, held: list[str]) -> str | None:
+    """The first of ``held``, the tops that the folder at the path ``at`` holds (StartGate.tops_held), whose path below that folder, joined to ``at``, is the path ``real``, a folder above it or an entry inside it; None when none is.
+
+    The start gate's walk ended early, in the folder at ``at``, at the path
+    ``real``, with the rest of the path joined on by name
+    (_resolve_beside_others_fuse). ``at`` may spell a folder of a top's path
+    another way than the table does, as ``SHARE`` for ``share`` on a disk
+    that finds both as one folder, so a top inside ``real`` counts by its
+    path as the walk spelled it, rather than by the table's. anton's
+    ``_top_held_at_above_or_inside`` and cowork's start gate count such a
+    top the same way.
+    """
+    depth = len(Path(at).parts)
+    return next((top for top in held if _at_above_or_inside(os.path.join(at, *Path(top).parts[depth:]), real)), None)
 
 
 def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
