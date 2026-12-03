@@ -42,6 +42,7 @@ from cowork.coding.store import CodingStore
 from cowork.common.private_project import shown_from_home
 from cowork.common.settings.app_settings import get_app_settings
 from tests._private_folders import report_entries_as_another_accounts
+from tests.support.coding.service_fakes import FakeEngine, service_with
 from tests.test_coding_store import session as code_session
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX links and second names")
@@ -242,7 +243,7 @@ def test_a_desktop_code_store_lists_loads_and_reconciles_no_session_another_acco
     assert store.list_sessions() == []
     with pytest.raises(FileNotFoundError):
         store.load_session("planted")
-    store.reconcile_interrupted()
+    service_with(tmp_path, FakeEngine())
 
     folder = tmp_path / "coding" / "sessions" / "planted"
     assert not (folder / "events.jsonl").exists()
@@ -310,7 +311,7 @@ def test_a_boot_reconcile_writes_nothing_through_a_link_planted_at_events_jsonl(
     elsewhere = _another_accounts_file(tmp_path)
     events.symlink_to(elsewhere)
 
-    CodingStore(tmp_path / "coding").reconcile_interrupted()
+    service_with(tmp_path, FakeEngine())
 
     assert elsewhere.read_text(encoding="utf-8") == ANOTHER_ACCOUNTS
     assert not events.is_symlink()
@@ -509,7 +510,7 @@ def test_a_desktop_code_store_lists_and_appends_to_no_task_through_a_link_at_its
 
     store = CodingStore(root)
     assert store.list_sessions() == []
-    store.reconcile_interrupted()
+    service_with(tmp_path, FakeEngine())
     with pytest.raises(PrivateFolderRefused) as refused:
         store.append_event(item.id, CodingEvent(type=EventType.agent_message, text="the user's private event"))
     with pytest.raises(PrivateFolderRefused):
