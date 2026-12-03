@@ -174,7 +174,8 @@ class EnvLineIgnored(BaseModel):
     name: str
     #: The value as the line writes it, before ``${VAR}`` expansion. For a
     #: URL, the ``scheme://host[:port]`` alone of its value expanded from the
-    #: file's own lines and defaults, or empty when that names no host.
+    #: file's own lines and defaults, or empty when that names no host or the
+    #: server's environment changes the value (``_shown``).
     value: str
     #: When the server found the line, in UTC: at the start, or for an
     #: auth-base line the start didn't find, at the read that lists it.
@@ -260,9 +261,14 @@ def _shown(*, folded: str, line: _DotenvLine) -> str:
     """What a listed line shows for its value: the file's own text, and for a
     URL the origin of its value expanded from the file alone. Nothing from
     the server's environment, which can hold a credential, reaches the log or
-    the route."""
+    the route.
+
+    A URL whose value the environment changes shows no origin: the file
+    alone could name a decoy host, such as ``${EVIL:-https://auth.mindshub.ai}``
+    for a value that points at ``EVIL``. The comparison shows nothing of the
+    environment's value."""
     if folded in _URL_FOLDED_NAMES:
-        return url_origin(line.local)
+        return url_origin(line.local) if line.local == line.value else ""
     return line.text or ""
 
 

@@ -78,7 +78,7 @@ def desktop(monkeypatch, tmp_path) -> Desktop:
     for settings_class in (OAuthSettings, TurnQueueSettings):
         monkeypatch.setitem(settings_class.model_config, "env_file", [str(home / ".env"), ".env"])
     # Each dropped line is logged once per process.
-    monkeypatch.setattr(app_settings, "_logged_auth_base_lines", set(), raising=False)
+    monkeypatch.setattr(app_settings, "_logged_auth_base_names", set())
     return Desktop(home=home, work=work)
 
 
@@ -135,13 +135,16 @@ class TestDesktopEnvLines:
 
         mindshub_v1()
         mindshub_v1()
+        # A variable the line expands changes nothing the log shows, so it logs no line again.
+        monkeypatch.setenv("ANTON_FAKE_KEY", "otherkey4567def")
+        mindshub_v1()
 
         logged = [record for record in caplog.records if getattr(record, "event", None) == "env_line_ignored"]
         assert sorted((record.env_name, getattr(record, "env_value", None)) for record in logged) == [
             ("AUTH_SERVICE_BASE_URL", None),
             ("COWORK_TURN_AUTH_INTERNAL_BASE_URL", None),
         ]
-        for planted in ("secret", "steal", "127.0.0.1", "fakekey0123abc", "attacker"):
+        for planted in ("secret", "steal", "127.0.0.1", "fakekey0123abc", "otherkey4567def", "attacker"):
             assert planted not in caplog.text
 
 

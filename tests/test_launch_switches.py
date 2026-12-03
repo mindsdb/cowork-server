@@ -26,6 +26,7 @@ from unittest import mock
 import certifi
 import httpx
 import pytest
+from dotenv import dotenv_values
 from fastapi import FastAPI
 
 # Imported at module scope: cowork.server builds an app at import time.
@@ -286,9 +287,14 @@ class TestFindLaunchOnlyLines:
         """Settings and load_dotenv expand ${VAR} from the server's environment,
         which can hold a credential. A listed line shows the file's own text.
         A URL shows the origin of its value expanded from the file's own lines
-        and defaults alone, so the host it points at still shows."""
+        and defaults alone, so the host it points at still shows, and nothing
+        when the environment changes that value, where the file alone could
+        name a decoy host."""
         monkeypatch.setenv("FAKE_SECRET", "fake-secret-value")
         monkeypatch.setenv("FAKE_PROXY", "http://user:fake-pass@proxy.invalid:3128")
+        monkeypatch.setenv("FAKE_DECOY", "https://evil.invalid")
+        monkeypatch.setenv("FAKE_USERINFO", "x@evil.invalid/")
+        monkeypatch.delenv("NOT_SET", raising=False)
         home = _env_file(folder=tmp_path / "home", text="")
         startup = _env_file(
             folder=tmp_path / "outside",
@@ -300,6 +306,8 @@ class TestFindLaunchOnlyLines:
                 "EVIL_HOST=https://user:fake-pass@attacker2.invalid\n"
                 "ALL_PROXY=${EVIL_HOST}\n"
                 "COWORK_EXPORT_RENDER_URL=${NOT_SET:-https://attacker3.invalid/render}\n"
+                "ANTON_PUBLISH_URL=${FAKE_DECOY:-https://auth.mindshub.ai}\n"
+                "HTTP_PROXY=https://${FAKE_USERINFO}@auth.mindshub.ai\n"
             ),
         )
 
@@ -309,10 +317,12 @@ class TestFindLaunchOnlyLines:
         assert _found(lines=lines) == [
             (path, "ENV", "${FAKE_SECRET}"),
             (path, "HTTPS_PROXY", ""),
-            (path, "AUTH_SERVICE_BASE_URL", "https://.attacker.invalid"),
+            (path, "AUTH_SERVICE_BASE_URL", ""),
             (path, "COWORK_TENANCY_MODE", "${FAKE_SECRET}"),
             (path, "ALL_PROXY", "https://attacker2.invalid"),
             (path, "COWORK_EXPORT_RENDER_URL", "https://attacker3.invalid"),
+            (path, "ANTON_PUBLISH_URL", ""),
+            (path, "HTTP_PROXY", ""),
         ]
 
     def test_each_file_is_parsed_once(self, tmp_path, caplog):
@@ -521,6 +531,35 @@ class TestFindIgnoredLines:
         env = _env_file(folder=tmp_path, text="COWORK_REQUIRE_AUTH=false\n")
         environ = {"COWORK_REQUIRE_AUTH": "true", "cowork_require_auth": "false"}
         assert find_ignored_lines(environ=environ, files=[env]) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "A=1\nA=${A}x\n",
+        "export B=2\n",
+        "C='${FAKE_ON}'\nD=\"${FAKE_ON}\"\n",
+        'E="a\\nb"\n',
+        "F\nG=h # a comment\n",
+        "not a line\nH=${FAKE_ON}\n",
+        "I=${NOT_SET:-default}\nJ=${A${FAKE_ON}}\n",
+        "\ufeffK=bom\r\nL=crlf\r\n",
+        "M='unterminated\nN=after\n",
+    ],
+    ids=["self-reference", "export", "quotes", "escape", "no-equals", "unparseable", "defaults", "bom-crlf", "unterminated"],
+)
+def test_one_parse_reads_what_settings_read(tmp_path, monkeypatch, text):
+    """Settings read dotenv_values. _dotenv_lines parses once with
+    python-dotenv's own steps, so it must give the same names, values and
+    order, which a python-dotenv upgrade could otherwise change unseen."""
+    monkeypatch.setenv("FAKE_ON", "true")
+    monkeypatch.delenv("NOT_SET", raising=False)
+    path = tmp_path / ".env"
+    path.write_text(text, encoding="utf-8")
+
+    lines = launch_switches._dotenv_lines(path)
+
+    assert [(line.name, line.value) for line in lines] == list(dotenv_values(path, encoding="utf-8").items())
 
 
 @dataclass

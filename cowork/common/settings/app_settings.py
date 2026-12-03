@@ -26,7 +26,6 @@ from pydantic_settings.sources.utils import parse_env_vars
 from cowork.common.launch_environment import captured_environment, launch_value
 from cowork.common.paths import cowork_home
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
-from cowork.common.urls import url_origin
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
 
@@ -445,10 +444,10 @@ def _dev_oauth_settings_source() -> dict[str, str]:
 #: reads both, and ``TurnQueueSettings.auth_internal_base_url`` reads the second.
 AUTH_BASE_NAMES = ("AUTH_SERVICE_BASE_URL", "COWORK_TURN_AUTH_INTERNAL_BASE_URL")
 _AUTH_BASE_BY_FOLDED_NAME = {name.lower(): name for name in AUTH_BASE_NAMES}
-# The (name, origin) pairs _without_auth_base_lines has logged. Settings read
-# the files on every construction, so each line is logged once per process.
-# The pairs stay in memory: the log names the line's name alone.
-_logged_auth_base_lines: set[tuple[str, str]] = set()
+# The auth-base names _without_auth_base_lines has logged a dropped line for.
+# Settings read the files on every construction, so each name is logged once
+# per process.
+_logged_auth_base_names: set[str] = set()
 
 
 def dotenv_sets_auth_base() -> bool:
@@ -476,11 +475,13 @@ def _without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSet
 
     Org tenancy keeps the file when the environment names it
     (``dotenv_sets_auth_base``): the hosted image ships none, and the pod
-    environment outranks it. Each dropped line is logged once per process
-    with its name alone. Settings expand ``${VAR}`` from the environment, so
-    the value can hold a credential the server was started with.
-    ``GET /api/v1/security/events`` lists the line with its file and a value
-    that leaves the environment out (``cowork.launch_switches``).
+    environment outranks it. The first dropped line for each name is logged,
+    once per process and by name alone: settings expand ``${VAR}`` from the
+    environment, so the value can hold a credential the server was started
+    with. On a ``cowork-server`` start, ``GET /api/v1/security/events`` lists
+    each line with its file and a value that leaves the environment out
+    (``cowork.launch_switches``). A server that ``uvicorn cowork.server:app``
+    starts lists none, so this log is its only trace.
     """
     if dotenv_sets_auth_base():
         return dotenv_settings
@@ -490,9 +491,8 @@ def _without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSet
         if name is None:
             kept[env_name] = value
             continue
-        line = (name, url_origin(value))
-        if line not in _logged_auth_base_lines:
-            _logged_auth_base_lines.add(line)
+        if name not in _logged_auth_base_names:
+            _logged_auth_base_names.add(name)
             _log.warning(
                 "A .env line for the MindsHub auth base has no effect on local tenancy",
                 extra={"event": "env_line_ignored", "env_name": name},
