@@ -6,13 +6,13 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel
 
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, LoopbackDesktopOnly, OpenByDesign, WindowProof, require
 from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings, get_app_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import run_efs
-from cowork.schemas.connectors import OAuthStartRequest, OAuthStartResponse, PickerTokenResponse
+from cowork.schemas.connectors import OAuthFinishRequest, OAuthStartRequest, OAuthStartResponse, PickerTokenResponse
 from cowork.services.connectors.notion_pages import is_token_rejection
 from cowork.services.connectors.oauth import auth_proxy
 from cowork.services.connectors.oauth.config import OAUTH_SERVICES
@@ -313,14 +313,6 @@ async def oauth_status(request: Request, scope: ScopeDep, state: str = Query(...
     if outcome.get("status") in {"success", "error"}:
         oauth_service.clear_outcome(state, settings)
     return outcome
-
-
-class OAuthFinishRequest(BaseModel):
-    """The one-time completion id auth put in the finish page's address fragment."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    completion: str = Field(min_length=1, max_length=64)
 
 
 # AuthenticatedInOrgMode: forwards to auth_proxy.proxy_finish, which binds the

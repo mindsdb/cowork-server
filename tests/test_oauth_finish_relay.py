@@ -88,4 +88,16 @@ def test_outside_org_mode_nothing_is_relayed(auth):
     response = _client(LOCAL_SCOPE).post("/connectors/oauth/finish", json={"completion": COMPLETION})
 
     assert response.status_code == 404
+    assert response.json() == {"detail": "not available outside org deployments"}
     assert auth["sent"] == []
+
+
+@pytest.mark.parametrize("completion", ["", "A" * 42, "A" * 64])
+def test_a_malformed_id_is_left_for_auth_to_answer_expired(auth, completion):
+    auth["answers"][("POST", "/v1/oauth/finish")] = (410, {"error": "expired", "detail": "Expired."})
+
+    response = _client().post("/connectors/oauth/finish", json={"completion": completion})
+
+    assert response.status_code == 410
+    assert response.json() == {"detail": {"code": "expired", "message": "Expired."}}
+    assert [json.loads(sent.content) for sent in auth["sent"]] == [{"completion": completion}]
