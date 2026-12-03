@@ -8961,10 +8961,13 @@ def test_the_start_gate_refuses_another_accounts_fuse_mount_at_above_or_inside_e
     with pytest.raises(private_project.StartRefused) as refused:
         _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(top))
 
+    # The refusal names the first data folder the mount sits at, above or
+    # inside, so a mount above the Cowork home names the home.
     assert refused.value.reason == "others_fuse"
-    assert refused.value.code.startswith("cowork-server: Cowork won't start: another account mounted its own filesystem at ")
-    assert f" at {private_project.shown_from_home(top)}," in refused.value.code
-    assert refused.value.code.endswith("Unmount it (sudo umount), or ask an administrator to, then start Cowork again.")
+    assert refused.value.code.startswith(
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {top} sits at, above or inside "
+    )
+    assert refused.value.code.endswith(f"Unmount it (sudo umount {top}), or ask an administrator to, then start Cowork again")
 
 
 @posix_only
@@ -8999,23 +9002,24 @@ def test_the_start_gate_refuses_another_accounts_fuse_mount_on_a_file_the_server
         _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(top))
 
     assert refused.value.reason == "others_fuse"
-    assert f" at {private_project.shown_from_home(top)}, inside {private_project.shown_from_home(top.parent)}," in (
-        refused.value.code
-    )
+    assert f" at {top} sits at, above or inside {private_project.shown_from_home(top.parent)}," in refused.value.code
 
 
 @posix_only
-def test_the_start_gate_names_where_the_mount_sits():
+def test_the_start_gate_refuses_with_the_desktop_apps_words():
+    # The desktop app's own start gate refuses with the same words, so the
+    # user reads one refusal whichever gate meets the mount first.
     home = Path.home()
-    gate = private_project.StartGate(tops=frozenset({str(home / ".cowork" / "data-vault")}))
+    top = home / ".cowork" / "data-vault"
+    gate = private_project.StartGate(tops=frozenset({str(top)}))
 
     with pytest.raises(private_project.StartRefused) as refused:
         gate.refuse([home / ".cowork"])
 
     assert refused.value.code == (
-        "cowork-server: Cowork won't start: another account mounted its own filesystem at ~/.cowork/data-vault, "
-        "inside ~/.cowork, a folder that holds Cowork's private data, so that account's program would get what "
-        "Cowork reads and writes there. Unmount it (sudo umount), or ask an administrator to, then start Cowork again."
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {top} sits at, above or inside "
+        f"~/.cowork, which Cowork keeps private to you. Unmount it (sudo umount {top}), or ask an administrator to, "
+        "then start Cowork again"
     )
 
 
@@ -9039,7 +9043,7 @@ def test_the_start_gate_follows_the_users_link_at_a_data_folder_to_another_accou
         _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(mount))
 
     assert refused.value.reason == "others_fuse"
-    assert f" at {mount}, above ~/.cowork," in refused.value.code
+    assert f" at {mount} sits at, above or inside ~/.cowork," in refused.value.code
 
 
 @posix_only
@@ -9077,10 +9081,11 @@ def test_the_start_gate_refuses_the_start_when_it_cant_read_the_mount_table(star
 
     assert refused.value.reason == "mount_unchecked"
     assert refused.value.code == (
-        "cowork-server: Cowork won't start: it couldn't check whether another account mounted its own filesystem "
-        f"at, above or inside a folder that holds Cowork's private data ({os.strerror(error)}). Restart Cowork to "
-        "try again."
+        "cowork-server: Cowork won't start, because it could not read the mount table (/proc/self/mountinfo) to "
+        "check that no other account's FUSE mount sits at, above or inside the folders Cowork keeps private to you. "
+        "Start Cowork again"
     )
+    assert refused.value.__cause__.errno == error
 
 
 @posix_only
@@ -9101,7 +9106,11 @@ def test_the_start_gate_refuses_the_start_when_it_cant_follow_a_data_folders_pat
         _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(Path("/elsewhere")))
 
     assert refused.value.reason == "mount_unchecked"
-    assert "inside ~/.cowork (Input/output error)" in refused.value.code
+    assert refused.value.code == (
+        "cowork-server: Cowork won't start, because it could not follow the path of ~/.cowork to check that no other "
+        "account's FUSE mount sits at, above or inside it. Start Cowork again"
+    )
+    assert refused.value.__cause__.errno == errno.EIO
 
 
 @posix_only
@@ -9259,9 +9268,7 @@ def test_a_desktop_start_reads_nothing_at_another_accounts_fuse_mount_before_the
     [line] = [line for line in child.stdout.splitlines() if line.startswith("OUTCOME ")]
     outcome = json.loads(line.removeprefix("OUTCOME "))
     assert outcome["started"] is False, child.stderr
-    assert outcome["refusal"].startswith("cowork-server: Cowork won't start: another account mounted its own filesystem at ")
-    shown = "~" if top == user else f"~/{top.relative_to(user).as_posix()}" if top.is_relative_to(user) else str(top)
-    assert f" at {shown}," in outcome["refusal"]
+    assert outcome["refusal"].startswith(f"cowork-server: Cowork won't start, because another account's FUSE mount at {top} sits at, ")
     if case != "database-a-env-moves-elsewhere":
         assert outcome["looked"] == []
     else:

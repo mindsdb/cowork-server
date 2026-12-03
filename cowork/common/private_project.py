@@ -1695,24 +1695,27 @@ class StartRefused(SystemExit):
         self.reason = reason
 
 
-#: The start gate's refusal when another account's FUSE mount sits at,
-#: above or inside a data folder (StartGate.refuse), naming the mount's top
-#: as ``top`` and, as ``where``, the folder it sits above or inside.
+#: The start gate's refusal when another account's FUSE mount, whose top is
+#: ``top``, sits at, above or inside the data folder ``folder``
+#: (StartGate.refuse). The desktop app's start gate refuses with the same
+#: words (cowork's ``startGateMessage``).
 _START_REFUSED_ON_OTHERS_FUSE = (
-    "Cowork won't start: another account mounted its own filesystem at {top}{where}, a folder that holds "
-    "Cowork's private data, so that account's program would get what Cowork reads and writes there. Unmount it "
-    "(sudo umount), or ask an administrator to, then start Cowork again."
+    "Cowork won't start, because another account's FUSE mount at {top} sits at, above or inside {folder}, which "
+    "Cowork keeps private to you. Unmount it (sudo umount {top}), or ask an administrator to, then start Cowork again"
 )
 
-#: The start gate's refusal when it can't check the mounts at ``what``, for
-#: the error ``error`` (read_the_start_gate, StartGate.refuse).
-_START_REFUSED_UNCHECKED = (
-    "Cowork won't start: it couldn't check whether another account mounted its own filesystem at, above or "
-    "inside {what} ({error}). Restart Cowork to try again."
+#: The start gate's refusal when it can't read the mount table (read_the_start_gate).
+_START_REFUSED_TABLE_UNREAD = (
+    "Cowork won't start, because it could not read the mount table (/proc/self/mountinfo) to check that no other "
+    "account's FUSE mount sits at, above or inside the folders Cowork keeps private to you. Start Cowork again"
 )
 
-#: What _START_REFUSED_UNCHECKED names when the mount table can't be read.
-_THE_DATA_FOLDERS = "a folder that holds Cowork's private data"
+#: The start gate's refusal when it can't follow the path of the data folder
+#: ``folder`` far enough to tell (StartGate.refuse).
+_START_REFUSED_FOLDER_UNRESOLVED = (
+    "Cowork won't start, because it could not follow the path of {folder} to check that no other account's FUSE "
+    "mount sits at, above or inside it. Start Cowork again"
+)
 
 
 class StartGate(NamedTuple):
@@ -1744,22 +1747,15 @@ class StartGate(NamedTuple):
                 reach = _resolve_beside_others_fuse(folder, self.tops)
             except OSError as exc:
                 raise StartRefused(
-                    _START_REFUSED_UNCHECKED.format(what=shown_from_home(folder), error=exc.strerror or exc),
+                    _START_REFUSED_FOLDER_UNRESOLVED.format(folder=shown_from_home(folder)),
                     reason=UsersFile.MOUNT_UNCHECKED.value,
                 ) from exc
             top = reach.top or _top_at_above_or_inside(reach.real, self.tops)
-            if top is None:
-                continue
-            if top == reach.real:
-                where = ""
-            elif reach.real.startswith(top.rstrip("/") + "/"):
-                where = f", above {shown_from_home(folder)}"
-            else:
-                where = f", inside {shown_from_home(folder)}"
-            raise StartRefused(
-                _START_REFUSED_ON_OTHERS_FUSE.format(top=shown_from_home(Path(top)), where=where),
-                reason=UsersFile.OTHERS_FUSE.value,
-            )
+            if top is not None:
+                raise StartRefused(
+                    _START_REFUSED_ON_OTHERS_FUSE.format(top=top, folder=shown_from_home(folder)),
+                    reason=UsersFile.OTHERS_FUSE.value,
+                )
 
 
 def read_the_start_gate() -> StartGate | None:
@@ -1772,10 +1768,7 @@ def read_the_start_gate() -> StartGate | None:
     try:
         table = _mount_table_text()
     except OSError as exc:
-        raise StartRefused(
-            _START_REFUSED_UNCHECKED.format(what=_THE_DATA_FOLDERS, error=exc.strerror or exc),
-            reason=UsersFile.MOUNT_UNCHECKED.value,
-        ) from exc
+        raise StartRefused(_START_REFUSED_TABLE_UNREAD, reason=UsersFile.MOUNT_UNCHECKED.value) from exc
     if table is None:
         return None
     tops = frozenset(mount.mount_point for mount in _others_fuse_mounts_in(table))
