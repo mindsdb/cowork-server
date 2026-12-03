@@ -9102,8 +9102,12 @@ def test_the_start_goes_on_when_a_env_file_it_loads_moves_the_vault_onto_a_fuse_
     uid = {"the-user": os.geteuid(), "root": 0, "an-administrator": ADMIN_UID}[maker]
     monkeypatch.delenv("COWORK_VAULT_DIR")
     found = _found_env_file(start_gate_desktop.cowork_home.parent, f"COWORK_VAULT_DIR={vault}")
+    # Each mount has its own ID and device, as Linux gives them.
     _start_with_the_mount_table(
-        monkeypatch, _root_mount_line(), _fuse_mount_at(vault, maker=uid), _fuse_mount_at(vault.parent / "other")
+        monkeypatch,
+        _root_mount_line(),
+        _fuse_mount_at(vault, maker=uid),
+        _fuse_mount_at(vault.parent / "other", mount_id=978),
     )
 
     with mock.patch.dict(os.environ):
@@ -9186,11 +9190,14 @@ def test_the_start_gate_lets_the_users_roots_or_an_administrators_fuse_mount_at_
     # root or an administrator made, is no other account's, so the start
     # goes on, while the table lists another account's FUSE mount elsewhere.
     uid = {"the-user": os.geteuid(), "root": 0, "an-administrator": ADMIN_UID}[maker]
-    mounts = [_fuse_mount_at(getattr(start_gate_desktop, folder), maker=uid) for folder in _DataFolders._fields]
+    # Each mount has its own ID and device, as Linux gives them.
+    mounts = [
+        _fuse_mount_at(getattr(start_gate_desktop, folder), maker=uid, mount_id=977 + index)
+        for index, folder in enumerate(_DataFolders._fields)
+    ]
+    elsewhere = _fuse_mount_at(start_gate_desktop.cowork_home.parent.parent / "elsewhere", mount_id=977 + len(mounts))
 
-    _start_with_the_mount_table(
-        monkeypatch, _root_mount_line(), *mounts, _fuse_mount_at(start_gate_desktop.cowork_home.parent.parent / "elsewhere")
-    )
+    _start_with_the_mount_table(monkeypatch, _root_mount_line(), *mounts, elsewhere)
 
     assert get_app_settings().protect_desktop_project_dirs
 
