@@ -8949,7 +8949,10 @@ def _start_with_the_mount_table(monkeypatch, *lines: str) -> None:
     get_app_settings()
 
 
+@posix_only
 def test_the_mount_table_gives_each_mounts_point_with_its_escapes_undone():
+    # Linux's table, which Windows has no os.makedev to read and no POSIX
+    # path to write it with.
     [mount] = private_project._parse_mount_table(_fuse_mount_at(Path("/home/me/my mounts\\x")))
     assert mount.mount_point == "/home/me/my mounts\\x"
 
