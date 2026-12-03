@@ -164,10 +164,18 @@ class RuntimeManager:
             terminal = self._terminals.get((session_id, terminal_id))
         return terminal.page(after) if terminal is not None else TerminalPage()
 
-    def wait_for_terminal(self, session_id: str, terminal_id: str, after: int, timeout: float) -> TerminalPage:
+    def wait_for_terminal(
+        self,
+        session_id: str,
+        terminal_id: str,
+        after: int,
+        timeout: float,
+        *,
+        stop: threading.Event | None = None,
+    ) -> TerminalPage:
         with self._lock:
             terminal = self._terminals.get((session_id, terminal_id))
-        return terminal.wait(after, timeout) if terminal is not None else TerminalPage()
+        return terminal.wait(after, timeout, stop=stop) if terminal is not None else TerminalPage()
 
     def terminal_is_running(self, session_id: str, terminal_id: str | None = None) -> bool:
         with self._lock:
