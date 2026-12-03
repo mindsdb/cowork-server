@@ -1897,12 +1897,13 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
     The path is followed one name at a time, as the kernel follows it, a
     link included, up to _LINKS_FOLLOWED_MAX links. Before a name is looked
     up, the path it stands for is compared with ``tops``, and the walk stops
-    at a top, so no lookup reaches that account's program. A name that
-    differs from such a top's only in case, or in the dots and spaces at its
-    end, is taken as that top unless the folder lists both
-    (_name_the_folder_keeps). Every lookup it makes is in
-    a folder whose whole path it has followed and found no top at or above,
-    so it goes to a filesystem no other account's program serves. An end
+    at a top, so no lookup reaches that account's program. A top at another
+    spelling of the name that the folder's listing can't tell apart from
+    it, such as a case variant, a name with a dot at its end or an 8.3
+    short name, counts as at the name (_top_another_spelling_may_reach).
+    Every lookup it makes is in a folder whose whole path it has followed
+    and found no top at or above, so it goes to a filesystem no other
+    account's program serves. An end
     every lookup of the user's meets there too (_GATE_WALK_ENDS), such as a
     name with nothing at it or a folder the user may not search, ends the
     walk there, with the rest of the path joined on by name, unless a
@@ -1915,8 +1916,7 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
     error, such as EIO, is raised: the kernel's lookup ends with ELOOP
     there, but ``os.path.realpath`` follows one link at a time with no such
     limit, so it would follow the 41st link onto whatever mount it leads
-    to. anton's ``_others_fuse_top_for`` refuses a ``..`` past a walk's end
-    the same way.
+    to. anton's ``_others_fuse_top_for`` walks a path the same way.
     """
     at = "/"
     names = list((path if path.is_absolute() else Path.cwd() / path).parts[1:])
@@ -1926,9 +1926,10 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
         if name == "..":
             at = os.path.dirname(at)
             continue
-        step = os.path.join(at, _name_the_folder_keeps(at, name, tops))
-        if step in tops:
-            return _GateReach(real=os.path.normpath(os.path.join(step, *names)), top=step)
+        step = os.path.join(at, name)
+        top = step if step in tops else _top_another_spelling_may_reach(at, name, tops)
+        if top is not None:
+            return _GateReach(real=os.path.normpath(os.path.join(step, *names)), top=top)
         try:
             target = os.readlink(step)
         except OSError as exc:
@@ -1956,57 +1957,53 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
     return _GateReach(real=at, top=None)
 
 
-def _name_the_folder_keeps(folder: str, name: str, tops: frozenset[str]) -> str:
-    """The name of the entry a lookup of ``name`` in ``folder`` finds, where one of ``tops`` sits at or below an entry there whose name differs from it only in case, or in the dots and spaces at its end: ``name`` itself, or that other name.
+def _top_another_spelling_may_reach(folder: str, name: str, tops: frozenset[str]) -> str | None:
+    """The one of ``tops`` that a lookup of ``name`` in ``folder`` may reach by another spelling of its entry, or None when the folder keeps every such spelling apart from ``name``.
 
-    On a filesystem that ignores case, such as vfat, exFAT or an ext4 or
-    tmpfs folder with casefolding, a lookup of ``.anton`` finds ``.Anton``,
-    and on vfat, exFAT or a share a Windows server serves it finds
-    ``.anton.`` too, so another account that can write such a folder could
-    make ``.Anton`` or ``.anton.``, mount its filesystem there, and pass a
-    comparison of names, and the gate's own lookup would then reach its
-    program. So where one of ``tops`` sits at or below an entry of
-    ``folder`` whose name folds to the same text as ``name`` (_folded), the
-    folder is listed, which reads its names and asks nothing of a mount on
-    one of them.
+    Some filesystems find one entry by more than one name. One that ignores
+    case, such as vfat, exFAT, a CIFS share or an ext4 or tmpfs folder with
+    casefolding, finds ``.Anton`` at a lookup of ``.anton``. vfat, exFAT and
+    a share a Windows server serves also drop the dots at a name's end, and
+    vfat, and such a share where the server keeps short names, find an
+    entry by its 8.3 short name too, such as ``ANTON~1`` for ``.anton``.
+    Another account that can write such a folder could mount its filesystem
+    on the entry by one of those spellings, which the mount table then
+    holds, and pass a comparison of names, and the gate's own lookup of
+    ``name`` would reach its program. So where one of ``tops`` sits at or
+    below an entry of ``folder`` by another name, the folder is listed,
+    which reads its names and asks nothing of a mount on one of them.
 
-    Only a folder that lists ``name`` and each such other name keeps them
-    apart, since only a filesystem that keeps case can hold both, so
+    A folder lists each entry once, by the name it was made with, so a name
+    the listing doesn't hold may be another spelling of any entry there,
+    ``name``'s included, such as ``.anton.`` or ``ANTON~1`` on vfat, which
+    lists ``.anton`` alone. A name that differs from ``name`` only in case
+    or Unicode form (_folded) is another spelling of it unless the listing
+    holds both, since only a filesystem that keeps case can hold both, so
     another account's mount on its own ``/tmp/PROJ`` changes nothing for
-    the user's ``/tmp/proj``. Otherwise the gate takes that other name, a
-    top itself first, so the comparison refuses before any lookup, and
-    refuses the start when it is such a top or holds one. A folder that
-    ignores case lists one spelling for one entry, the name it was made
-    with, while the mount table may name a mount there by the spelling a
-    lookup of it used, so a listing that holds ``name`` alone may name that
-    mount, and one that holds neither name may too. A listing that fails,
-    as for a folder the user may search but not list, raises: it leaves the
-    question open. anton's gate takes a case variant the same way.
+    the user's ``/tmp/proj``. Any other name the listing holds is another
+    entry. Where the gate can't tell, it returns the top at such a spelling,
+    or the first one below it, as at ``name``, so the start is refused
+    before any lookup can reach that mount; a top at the spelling itself
+    comes first. A listing that fails, as for a folder the user may search
+    but not list, raises: it leaves the question open too. anton's
+    ``_top_another_spelling_may_reach`` takes a spelling the same way.
     """
     prefix = folder.rstrip("/") + "/"
-    folded = _folded(name)
     others = sorted({top[len(prefix) :].split("/", 1)[0] for top in tops if top.startswith(prefix)} - {name})
-    variants = [other for other in others if _folded(other) == folded]
-    if not variants:
-        return name
+    if not others:
+        return None
     held = set(os.listdir(folder))
-    if name in held and all(variant in held for variant in variants):
-        return name
-    return next((variant for variant in variants if prefix + variant in tops), variants[0])
+    folded = _folded(name)
+    spellings = [other for other in others if other not in held or (name not in held and _folded(other) == folded)]
+    if not spellings:
+        return None
+    other = next((other for other in spellings if prefix + other in tops), spellings[0])
+    return next(top for top in sorted(tops) if top == prefix + other or top.startswith(prefix + other + "/"))
 
 
 def _folded(name: str) -> str:
-    """``name`` as a filesystem that ignores case compares it: without the dots and spaces at its end, case folded, in Unicode's decomposed form.
-
-    ext4's casefolding and APFS compare names folded and decomposed. vfat
-    and exFAT also drop the dots at a name's end when they compare or make
-    one, and a share a Windows server serves drops the dots and spaces
-    there, so on such a disk a lookup of ``.cowork`` finds the entry
-    another account made as ``.cowork.``, which the mount table names with
-    its dot. A name made of dots alone keeps them, as these filesystems
-    keep ``.`` and ``..`` apart.
-    """
-    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name.rstrip(". ") or name).casefold())
+    """``name`` as a filesystem that ignores case compares it: case folded, in Unicode's decomposed form, as ext4's casefolding and APFS compare names."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
 
 
 def _top_at_above_or_inside(real: str, tops: frozenset[str]) -> str | None:

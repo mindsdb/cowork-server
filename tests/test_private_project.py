@@ -9803,10 +9803,11 @@ def test_the_start_gate_refuses_another_accounts_fuse_mount_at_a_data_folders_na
     # server serves drops the dots and spaces there, so on such a disk
     # another account's mkdir of .cowork. makes the entry a lookup of
     # .cowork finds, and its mount there is named .cowork. in the table. The
-    # folder lists the one entry by the name it keeps, .cowork. The gate now
-    # takes the table's name, as it takes a case variant, and refuses the
-    # start. Before, the names differed, the gate looked .cowork up, which
-    # reached that account's program, and the start went on over it.
+    # folder lists the one entry by the name it keeps, .cowork, and not the
+    # table's name, so the gate takes the table's name as another spelling
+    # of .cowork and refuses the start. Before, the names differed, the gate
+    # looked .cowork up, which reached that account's program, and the start
+    # went on over it.
     home = start_gate_desktop.cowork_home
     top = str(home.parent / variant)
     real_lstat, real_readlink = os.lstat, os.readlink
@@ -9886,10 +9887,77 @@ def test_a_folder_that_lists_both_spellings_keeps_a_name_apart_from_a_case_varia
 
 
 @posix_only
-def test_a_folder_the_start_gate_cant_list_beside_a_case_variant_refuses_the_start(start_gate_desktop, monkeypatch):
-    # Where a case variant of a name on the way is another account's mount
-    # and the folder can't be listed, the gate can't tell which entry a
-    # lookup finds, so the start is refused.
+@pytest.mark.parametrize("where", ["at", "inside"])
+@pytest.mark.parametrize(
+    "spelling", [".anton.", ".anton ", "ANTON~1"], ids=["trailing-dot", "trailing-space", "short-name"]
+)
+def test_another_accounts_fuse_mount_at_a_spelling_the_folder_doesnt_list_refuses_the_start(
+    start_gate_desktop, monkeypatch, spelling, where
+):
+    # vfat finds an entry by its name with the dots at its end dropped, and
+    # by its 8.3 short name, and lists it by neither, and a share a Windows
+    # server serves also drops the spaces there. So such a folder lists
+    # .anton alone, while the mount table names another account's mount on
+    # that entry by the spelling its mount's lookup used, such as .anton. or
+    # ANTON~1. The gate kept .anton where the other name was no case
+    # variant of it, such as ANTON~1, and its own lookup of ~/.anton reached
+    # that account's program. A name that such a mount sits at or below and
+    # that the folder doesn't list may be another spelling of any entry
+    # there, so the start is now refused, naming that top, before any
+    # lookup, as anton's gate does.
+    anton_home = start_gate_desktop.anton_home
+    top = str(anton_home.parent / spelling) + ("/memory" if where == "inside" else "")
+    real_lstat, real_readlink = os.lstat, os.readlink
+
+    def guarded(real):
+        def look(path, *args, **kwargs):
+            looked = os.fspath(path)
+            if looked == str(anton_home) or looked.startswith((f"{anton_home}/", str(anton_home.parent / spelling))):
+                raise AssertionError(f"the gate looked up {path}, which such a folder's lookups take to the mount at {top}")
+            return real(path, *args, **kwargs)
+
+        return look
+
+    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
+    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({top})).refuse([anton_home])
+
+    assert refused.value.reason == "others_fuse"
+    assert f" at {top} sits at, above or inside ~/.anton," in refused.value.code
+
+
+@posix_only
+@pytest.mark.parametrize("anton_home", ["made", "not-yet"])
+def test_another_accounts_fuse_mount_on_another_entry_the_folder_lists_lets_the_start_go_on(
+    start_gate_desktop, monkeypatch, anton_home
+):
+    # A name the folder lists, and that is no case variant of the name on
+    # the way, is another entry. So another account's mount on its own
+    # folder beside ~/.anton, such as ~/shared, lets the start go on, whether
+    # ~/.anton is there or not made yet.
+    (start_gate_desktop.anton_home.parent / "shared").mkdir()
+    if anton_home == "not-yet":
+        start_gate_desktop.anton_home.rmdir()
+
+    _start_with_the_mount_table(
+        monkeypatch, _root_mount_line(), _fuse_mount_at(start_gate_desktop.anton_home.parent / "shared")
+    )
+
+    assert get_app_settings().protect_desktop_project_dirs
+
+
+@posix_only
+@pytest.mark.parametrize("other", [".Anton", "theirs"], ids=["case-variant", "another-name"])
+def test_a_folder_the_start_gate_cant_list_beside_another_accounts_mount_on_the_way_refuses_the_start(
+    start_gate_desktop, monkeypatch, other
+):
+    # Where another account's mount sits at another name in a folder on the
+    # way and the folder can't be listed, the gate can't tell which entry a
+    # lookup finds, so the start is refused. That other name may be a case
+    # variant of the name on the way, or a name the folder would list as
+    # another entry or not at all, such as an 8.3 short name on vfat.
     anton_home = start_gate_desktop.anton_home
 
     def unlisted(path="."):
@@ -9898,7 +9966,7 @@ def test_a_folder_the_start_gate_cant_list_beside_a_case_variant_refuses_the_sta
     monkeypatch.setattr(os, "listdir", unlisted)
 
     with pytest.raises(private_project.StartRefused) as refused:
-        private_project.StartGate(tops=frozenset({str(anton_home.parent / ".Anton")})).refuse([anton_home])
+        private_project.StartGate(tops=frozenset({str(anton_home.parent / other)})).refuse([anton_home])
 
     assert refused.value.reason == "mount_unchecked"
     assert refused.value.code == (
