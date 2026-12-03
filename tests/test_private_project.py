@@ -9269,17 +9269,17 @@ def test_on_linux_the_start_gate_reads_the_real_mount_table():
 
 
 #: A start of the desktop server, run in a child process (test_a_desktop_start_reads_nothing_at_another_accounts_fuse_mount_before_the_gate_refuses_it):
-#: the mount table is the one argv[2] holds, as on Linux, and every look at a
-#: path at or below argv[1], or inside a folder argv[3:] names, is recorded
-#: until the start ends.
+#: cowork.cli.main as the desktop runs it, with the .env file python-dotenv
+#: finds above the package at argv[3] (none for an empty argument) and
+#: uvicorn's run left out. The mount table is the one argv[2] holds, as on
+#: Linux, and every look at a path at or below argv[1], or inside a folder
+#: argv[4:] names, is recorded from before the first import of the server's
+#: code until the start ends: the table and the account directory are put in
+#: as their modules finish loading, so a look one of them, or a module they
+#: import, makes while it loads is recorded too.
 _GATE_START_CHILD = """
-import builtins, json, os, sys
-top, table, folders = sys.argv[1], sys.argv[2], sys.argv[3:]
-from cowork.common import account_directory, private_project
-private_project._mount_table_text = lambda: table
-account_directory.process_account_directory = lambda: account_directory.AccountDirectory(
-    user="me", members={}, administrators=frozenset({"root"}), administrator_uids=frozenset({0})
-)
+import builtins, importlib.abc, importlib.util, json, os, sys
+top, table, found, folders = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 looked = []
 def watched(path):
     named = os.fsdecode(os.fspath(path)) + "/"
@@ -9295,9 +9295,40 @@ for name in ("stat", "lstat", "readlink", "open", "scandir", "listdir", "access"
              "replace", "unlink", "rmdir"):
     recorder(os, name)
 recorder(builtins, "open")
+AUDITED = {"open", "os.listdir", "os.scandir", "os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.chmod",
+           "os.chown", "os.symlink", "os.link", "os.truncate", "os.utime", "sqlite3.connect"}
+def audit(event, args):
+    if event in AUDITED and args and isinstance(args[0], (str, bytes, os.PathLike)) and watched(args[0]):
+        looked.append(["audit:" + event, os.fsdecode(os.fspath(args[0]))])
+sys.addaudithook(audit)
+def directory(module):
+    return module.AccountDirectory(user="me", members={}, administrators=frozenset({"root"}), administrator_uids=frozenset({0}))
+PUT_IN = {
+    "cowork.common.private_project": lambda module: setattr(module, "_mount_table_text", lambda: table),
+    "cowork.common.account_directory": lambda module: setattr(module, "process_account_directory", lambda: directory(module)),
+}
+class PutInAsLoaded(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname not in PUT_IN:
+            return None
+        sys.meta_path.remove(self)
+        try:
+            spec = importlib.util.find_spec(fullname)
+        finally:
+            sys.meta_path.insert(0, self)
+        load = spec.loader.exec_module
+        def exec_module(module):
+            load(module)
+            PUT_IN[fullname](module)
+        spec.loader.exec_module = exec_module
+        return spec
+sys.meta_path.insert(0, PutInAsLoaded())
 outcome = {"started": False, "refusal": None}
 try:
     import cowork.cli
+    cowork.cli.find_dotenv = lambda: found
+    cowork.cli.uvicorn.run = lambda *args, **kwargs: None
+    cowork.cli.main()
     outcome["started"] = True
 except SystemExit as refusal:
     outcome["refusal"] = str(refusal.code)
@@ -9308,20 +9339,33 @@ print("OUTCOME " + json.dumps(outcome))
 
 @posix_only
 @pytest.mark.parametrize(
-    "case", ["cowork-home", "anton-home", "above-the-home", "inside-the-home", "database-a-env-moves-elsewhere"]
+    "case",
+    [
+        "cowork-home",
+        "anton-home",
+        "above-the-home",
+        "inside-the-home",
+        "database-a-env-moves-elsewhere",
+        "home-a-found-env-moves-elsewhere",
+        "vault-a-found-env-moves-elsewhere",
+    ],
 )
 def test_a_desktop_start_reads_nothing_at_another_accounts_fuse_mount_before_the_gate_refuses_it(tmp_path, case):
-    # The desktop runs the server as cowork.cli imports it. The gate runs at
-    # the first import of the settings, before the .env chain looks at
+    # The desktop runs the server as cowork.cli.main. The gate runs at the
+    # first import of the settings, before the .env chain looks at
     # ~/.anton/.env or <COWORK_HOME>/.env, and before anything reads, writes
     # or looks anything up in a data folder, so the start stops with the one
     # line the desktop shows, and nothing at or below the mount was looked
     # at. A database folder the user's own <COWORK_HOME>/.env moves out of
     # the home is judged once the settings are read, before anything opens
-    # it. Before, the start read the .env files and went on.
+    # it. The Cowork home or the data vault the .env file the start loads
+    # moves, such as ~/.env above a desktop build in the user's home folder,
+    # is judged again after that load, before anything uses it. Before, the
+    # start read the .env files and went on, and before the judging after
+    # that load, a moved home or vault went unjudged.
     user = Path(os.path.realpath(tmp_path)) / "user"
     cowork_home, anton_home = user / ".cowork", user / ".anton"
-    elsewhere = user.parent / "database"
+    elsewhere = user.parent / "elsewhere"
     for folder in (cowork_home / "data-vault", anton_home, elsewhere):
         folder.mkdir(parents=True, mode=0o700)
     for env in (cowork_home / ".env", anton_home / ".env"):
@@ -9329,13 +9373,16 @@ def test_a_desktop_start_reads_nothing_at_another_accounts_fuse_mount_before_the
         env.chmod(0o600)
     if case == "database-a-env-moves-elsewhere":
         (cowork_home / ".env").write_text(f"DATABASE_URI=sqlite:///{elsewhere / 'cowork.db'}\n", encoding="utf-8")
+    found = {
+        "home-a-found-env-moves-elsewhere": f"COWORK_HOME={elsewhere}",
+        "vault-a-found-env-moves-elsewhere": f"COWORK_VAULT_DIR={elsewhere}",
+    }.get(case)
     top = {
         "cowork-home": cowork_home,
         "anton-home": anton_home,
         "above-the-home": user,
         "inside-the-home": cowork_home / "data-vault",
-        "database-a-env-moves-elsewhere": elsewhere,
-    }[case]
+    }.get(case, elsewhere)
     table = f"{_root_mount_line()}\n{_fuse_mount_at(top)}\n"
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -9348,7 +9395,16 @@ def test_a_desktop_start_reads_nothing_at_another_accounts_fuse_mount_before_the
     }
 
     child = subprocess.run(
-        [sys.executable, "-c", _GATE_START_CHILD, str(top), table, str(cowork_home), str(anton_home)],
+        [
+            sys.executable,
+            "-c",
+            _GATE_START_CHILD,
+            str(top),
+            table,
+            "" if found is None else str(_found_env_file(user, found)),
+            str(cowork_home),
+            str(anton_home),
+        ],
         cwd=Path(__file__).resolve().parents[1],
         env=env,
         capture_output=True,
@@ -9360,9 +9416,12 @@ def test_a_desktop_start_reads_nothing_at_another_accounts_fuse_mount_before_the
     outcome = json.loads(line.removeprefix("OUTCOME "))
     assert outcome["started"] is False, child.stderr
     assert outcome["refusal"].startswith(f"cowork-server: Cowork won't start, because another account's FUSE mount at {top} sits at, ")
-    if case != "database-a-env-moves-elsewhere":
+    if top != elsewhere:
         assert outcome["looked"] == []
     else:
+        # The settings read the user's own .env files in the Cowork home and
+        # ~/.anton before the gate judges a folder they or the found file
+        # moved out of the home.
         assert [path for _, path in outcome["looked"] if (path + "/").startswith(f"{top}/")] == []
 
 
