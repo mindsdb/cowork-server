@@ -564,10 +564,12 @@ def test_delete_project_cascades_all_members_conversations(db):
     stage_audience(alice.session, proj, owner_user_id="alice", org_allowed=True, team_ids=(), user_ids=())
     alice.session.commit()
 
-    a_conv = ConversationService(ScopedSession(Session(db), _scope(ORG_A, "alice"))).create_conversation(
-        topic="alice", project_id=proj.id)
-    b_conv = ConversationService(ScopedSession(Session(db), _scope(ORG_A, "bob"))).create_conversation(
-        topic="bob", project_id=proj.id)
+    # Close each session: every session shares one StaticPool connection, so a
+    # leaked one that the GC collects mid-delete rolls back Alice's delete.
+    for user in ("alice", "bob"):
+        with Session(db) as raw:
+            ConversationService(ScopedSession(raw, _scope(ORG_A, user))).create_conversation(
+                topic=user, project_id=proj.id)
 
     # Bob's conversation lives in Alice's project; deleting the project (as any
     # org member) must remove BOTH, leaving no orphaned conversation rows.
