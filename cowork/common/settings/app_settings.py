@@ -716,7 +716,7 @@ def _start_gate() -> StartGate | None:
     object reads and anton reads in this process, or when the table can't
     be read. The data folders the settings name, which they may move out of
     the home, are judged by the same reading once the settings are built
-    and before they are returned (get_app_settings, _settings_data_folders),
+    and before they are returned (get_app_settings, _settings_data_paths),
     and those a line of the ``.env`` file the start loads can move are
     judged again after that load (load_env_file).
     Off Linux it is a no-op.
@@ -2203,14 +2203,22 @@ def get_app_settings() -> AppSettings:
     """Get cached application settings.
 
     On the Linux desktop the start gate judges the data folders the settings
-    name before they are returned (_settings_data_folders), so before
-    anything reads or writes there: the start is refused (StartRefused) when
-    another account's FUSE mount sits at, above or inside one of them.
+    name, and the files at fixed names in them that the server opens
+    through a link, before they are returned (_settings_data_paths), so
+    before anything reads or writes there: the start is refused
+    (StartRefused) when another account's FUSE mount sits at, above or
+    inside one of them.
     """
     settings = AppSettings()
     if _START_GATE is not None:
-        _START_GATE.refuse(_settings_data_folders(settings))
+        _START_GATE.refuse(_settings_data_paths(settings))
     return settings
+
+
+#: The files SQLite keeps beside a database: its rollback journal, and in WAL
+#: mode its log and the log's shared-memory index. Opening the database plays a
+#: leftover journal or log back into it.
+SQLITE_COMPANIONS = ("-journal", "-wal", "-shm")
 
 
 def sqlite_database_file(*, db_uri: str) -> Path | None:
@@ -2226,23 +2234,32 @@ def sqlite_database_file(*, db_uri: str) -> Path | None:
     return None
 
 
-def _settings_data_folders(settings: AppSettings) -> list[Path]:
-    """The data folders the start gate judges once ``settings`` are built (get_app_settings).
+def _settings_data_paths(settings: AppSettings) -> list[Path]:
+    """The data folders, and the files at fixed names in them, that the start gate judges once ``settings`` are built (get_app_settings).
 
     They are the database's folder, for a SQLite file, and the master key's
     folder, which the server reads from these cached settings alone, and
     the folders a read made now names (_data_folders_read_afresh). By
     default each is the Cowork home or a folder in it, which the gate judged
     before the settings read (_start_gate); a ``.env`` file or the launch
-    can move every one of them elsewhere. A database URI that doesn't parse
-    names no folder: creating the engine reports it, as it always has.
+    can move every one of them elsewhere. Each folder comes before its
+    files. The files are the database, its journal and its log
+    (SQLITE_COMPANIONS), and the master key: the server opens each through
+    the user's own link at its name, which can lead out of its folder, and
+    the gate follows a link at a path's last name as the kernel does. A
+    database URI that doesn't parse names no folder: creating the engine
+    reports it, as it always has.
     """
-    folders = [Path(settings.master_key_path).parent, *_data_folders_read_afresh()]
+    key = Path(settings.master_key_path)
+    paths = [key.parent, key, *_data_folders_read_afresh()]
     try:
         database = sqlite_database_file(db_uri=settings.database.uri)
     except ArgumentError:
         database = None
-    return folders if database is None else [database.parent, *folders]
+    if database is None:
+        return paths
+    companions = [database.with_name(database.name + suffix) for suffix in SQLITE_COMPANIONS]
+    return [database.parent, database, *companions, *paths]
 
 
 def _data_folders_read_afresh() -> list[Path]:

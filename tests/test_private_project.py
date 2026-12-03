@@ -9191,6 +9191,49 @@ def test_the_start_gate_follows_the_users_link_at_a_data_folder_to_another_accou
 
 
 @posix_only
+@pytest.mark.parametrize(
+    ("folder", "name"),
+    [
+        ("database", "cowork.db"),
+        ("database", "cowork.db-journal"),
+        ("database", "cowork.db-wal"),
+        ("database", "cowork.db-shm"),
+        ("master_key", ".master_key"),
+    ],
+)
+@pytest.mark.parametrize("mount_at", ["the-files-folder", "elsewhere"])
+def test_the_start_gate_follows_the_users_link_at_the_database_or_the_master_key_to_another_accounts_fuse_mount(
+    start_gate_desktop, monkeypatch, folder, name, mount_at
+):
+    # The server opens the database, its journal, its log and the master key
+    # through the user's own link at the name, such as a database kept on a
+    # shared disk, and SQLite then writes every row there, while an existing
+    # key is read there. Another account that can write the folder the link
+    # leads to can mount its own filesystem on it before the start. The gate
+    # follows a link at a file's own name as the kernel does, and refuses
+    # the start when it leads onto such a mount, and lets the start go on
+    # when the mount is elsewhere. Before, it judged only the folders, and
+    # the checks behind it take the user's own link to a file its program
+    # reports as the user's.
+    shared = start_gate_desktop.cowork_home.parent.parent / "shared"
+    shared.mkdir()
+    (shared / name).write_bytes(b"")
+    (shared / name).chmod(0o600)
+    file = getattr(start_gate_desktop, folder) / name
+    file.symlink_to(shared / name)
+    top = shared if mount_at == "the-files-folder" else shared.parent / "elsewhere"
+
+    if mount_at == "elsewhere":
+        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(top))
+        return
+    with pytest.raises(private_project.StartRefused) as refused:
+        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(top))
+
+    assert refused.value.reason == "others_fuse"
+    assert f" at {shared} sits at, above or inside {private_project.shown_from_home(file)}," in refused.value.code
+
+
+@posix_only
 @pytest.mark.parametrize("maker", ["the-user", "root", "an-administrator"])
 def test_the_start_gate_lets_the_users_roots_or_an_administrators_fuse_mount_at_a_data_folder_start(
     start_gate_desktop, monkeypatch, maker

@@ -14,7 +14,12 @@ from sqlmodel import Session as SQLModelSession
 from starlette.exceptions import HTTPException
 
 from cowork.common.logger import get_logger, setup_logging
-from cowork.common.settings.app_settings import DatabaseSettings, get_app_settings, sqlite_database_file
+from cowork.common.settings.app_settings import (
+    SQLITE_COMPANIONS,
+    DatabaseSettings,
+    get_app_settings,
+    sqlite_database_file,
+)
 
 logger = setup_logging()
 statement_logger = get_logger("cowork.db.statements")
@@ -126,12 +131,6 @@ def log_http_error(exc: HTTPException) -> None:
     )
 
 
-#: The files SQLite keeps beside a database: its rollback journal, and in WAL
-#: mode its log and the log's shared-memory index. Opening the database plays a
-#: leftover journal or log back into it.
-_SQLITE_COMPANIONS = ("-journal", "-wal", "-shm")
-
-
 def keep_the_database_to_the_users_files(db_uri: str) -> None:
     """On the desktop, refuse a SQLite database file that isn't the user's, and remove a journal or log beside it that isn't.
 
@@ -208,7 +207,7 @@ def keep_the_database_to_the_users_files(db_uri: str) -> None:
             "restart Cowork.",
             reason="link_to_nothing",
         )
-    for suffix in _SQLITE_COMPANIONS:
+    for suffix in SQLITE_COMPANIONS:
         companion = database.with_name(database.name + suffix)
         checked = check_sqlite_file(companion, remove_foreign=True, remove_link_to_nothing=suffix == "-shm")
         if checked is SqliteFileCheck.LINK_TO_NOTHING:
