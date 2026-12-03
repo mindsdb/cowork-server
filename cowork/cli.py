@@ -97,27 +97,28 @@ def main(argv: Sequence[str] | None = None) -> None:
     # The server takes these names from the environment it started with alone
     # (launch_switches.LAUNCH_ONLY_NAMES): the PDF export settings, the
     # MindsHub auth base, ENV and the namespace, the publish host and its TLS
-    # check, and the proxy and CA settings. Drop each one the file added, in
-    # any spelling. load_dotenv never overwrote a started value, so whatever
-    # reads them from here on, the copy the scrub below captures included,
-    # sees the launch environment's.
+    # check, the proxy and CA settings, and the TLS key log. Drop each one the
+    # file added, in any spelling. load_dotenv never overwrote a started
+    # value, so whatever reads them from here on, the copy the scrub below
+    # captures included, sees the launch environment's.
     for name in [
         name for name in os.environ
         if name not in spawned and name.lower() in launch_switches.LAUNCH_ONLY_FOLDED_NAMES
     ]:
         del os.environ[name]
     settings = get_app_settings()
-    # The files settings read, and the one load_dotenv loaded.
-    env_files = list(AppSettings.model_config.get("env_file") or ())
-    if dotenv_path:
-        env_files.append(dotenv_path)
+    # The files settings read, and those with the one load_dotenv loaded.
+    settings_files = list(AppSettings.model_config.get("env_file") or ())
+    env_files = [*settings_files, dotenv_path] if dotenv_path else settings_files
     launch_switches.record_ignored_lines(
         lines=launch_switches.find_ignored_lines(environ=spawned, files=env_files)
     )
     launch_switches.record_launch_only_lines(
         lines=launch_switches.find_launch_only_lines(
-            environ=spawned, chain=env_files, startup=dotenv_path
-        )
+            environ=spawned, chain=settings_files, startup=dotenv_path
+        ),
+        chain=settings_files,
+        environ=spawned,
     )
     # The desktop app always runs local tenancy, so a hand-off start whose
     # settings name org tenancy got that from the .env file, which agent code

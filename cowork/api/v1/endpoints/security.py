@@ -4,9 +4,9 @@
 the server ignores (``cowork.launch_switches``): first each line that sets a
 security switch the desktop app set in the launch environment, then each line
 for a name the server takes from its launch environment alone, such as the
-MindsHub auth base, with a URL cut to its origin. The list covers this start
-only, and it is empty for a server that ``uvicorn cowork.server:app``
-starts.
+MindsHub auth base, with a URL cut to its origin. The list covers the lines
+this start found, and each auth-base line a settings ``.env`` file gained
+since. It is empty for a server that ``uvicorn cowork.server:app`` starts.
 """
 
 from fastapi import APIRouter, Depends

@@ -114,10 +114,18 @@ def _spawn_like_desktop(
     # we poll /health, so chatty startup logging could fill the pipe buffer
     # and block the child. The file doubles as failure diagnostics.
     log_path = tmp_path / "server.log"
+    # A working folder of its own: cowork.cli.main loads the .env file
+    # find_dotenv finds walking up from it, and settings read its .env, so a
+    # file in the checkout would otherwise join the test. PYTHONPATH keeps the
+    # import on this checkout's cowork.
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    env["PYTHONPATH"] = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(log_path, "wb") as log_file:
         proc = subprocess.Popen(
             [sys.executable, "-c", "from cowork.cli import main; main()"],
             env=env,
+            cwd=work,
             # Without a hand-off, stdin is the null device, as for a server
             # started by a supervisor.
             stdin=subprocess.PIPE if handoff_line is not None else subprocess.DEVNULL,

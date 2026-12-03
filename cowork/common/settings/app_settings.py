@@ -450,6 +450,18 @@ _AUTH_BASE_BY_FOLDED_NAME = {name.lower(): name for name in AUTH_BASE_NAMES}
 _logged_auth_base_lines: set[tuple[str, str]] = set()
 
 
+def dotenv_sets_auth_base() -> bool:
+    """Whether a settings ``.env`` file may set the auth base: on org tenancy
+    alone (``_without_auth_base_lines``).
+
+    Only the environment names org tenancy here, as it does for the chain
+    (``_env_file_chain``). Settings read the ``.env`` files on every
+    construction, so agent code could otherwise write a line naming org
+    tenancy and turn the filter off.
+    """
+    return launch_value("COWORK_TENANCY_MODE") == "org"
+
+
 def _without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSettingsSource:
     """``dotenv_settings`` without its auth-base lines, on local tenancy.
 
@@ -461,11 +473,12 @@ def _without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSet
     Settings fold names with ``str.lower()``, so a lowercase spelling, or one
     with U+212A KELVIN SIGN for the K, is dropped too.
 
-    Org tenancy keeps the file: the hosted image ships none, and the pod
+    Org tenancy keeps the file when the environment names it
+    (``dotenv_sets_auth_base``): the hosted image ships none, and the pod
     environment outranks it. Each dropped line is logged with its origin
     alone, since a URL can carry a credential.
     """
-    if launch_value("COWORK_TENANCY_MODE") == "org":
+    if dotenv_sets_auth_base():
         return dotenv_settings
     kept: dict[str, str | None] = {}
     for env_name, value in dotenv_settings.env_vars.items():

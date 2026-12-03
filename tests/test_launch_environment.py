@@ -262,15 +262,10 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
     _RawRead("cowork/cli.py", "main", "COWORK_APP_SECRET_STDIN"): (
         "runs before the scrub, and before .env joins the environment"
     ),
-    _RawRead("cowork/cli.py", "main", "COWORK_EXPORT_PDF_ENGINE"): (
-        "runs before the scrub, to keep the PDF setting the server started with"
-    ),
-    _RawRead("cowork/cli.py", "main", "COWORK_EXPORT_RENDER_URL"): (
-        "runs before the scrub, to keep the PDF setting the server started with"
-    ),
     _RawRead("cowork/cli.py", "main", _WHOLE_ENVIRONMENT): (
-        "runs before the scrub: a copy of the environment the server started with, and a pass that drops "
-        "each name load_dotenv added under another spelling of a started name"
+        "runs before the scrub: a copy of the environment the server started with, a pass that drops "
+        "each name load_dotenv added under another spelling of a started name, and a pass that drops "
+        "each launch-only name load_dotenv added"
     ),
     _RawRead("cowork/common/settings/app_settings.py", "AppSettings", "COWORK_SERVER_OWNER"): (
         "a field default, evaluated at import, before the scrub"

@@ -99,6 +99,15 @@ class TestDesktopEnvLines:
 
         assert mindshub_v1() == PUBLIC_V1
 
+    def test_a_line_naming_org_tenancy_leaves_the_public_host(self, desktop, monkeypatch):
+        """Only the environment names org tenancy for the filter. Settings read
+        the files on every construction, so a line naming org would otherwise
+        turn the filter off for a terminal start that leaves tenancy unset."""
+        monkeypatch.delenv("COWORK_TENANCY_MODE")
+        desktop.plant(folder="home", text=f"COWORK_TENANCY_MODE=org\nAUTH_SERVICE_BASE_URL={PLANTED}\n")
+
+        assert mindshub_v1() == PUBLIC_V1
+
     def test_the_turn_key_mint_base_is_not_read_from_a_line(self, desktop):
         desktop.plant(folder="work", text=f"COWORK_TURN_AUTH_INTERNAL_BASE_URL={PLANTED}\n")
 

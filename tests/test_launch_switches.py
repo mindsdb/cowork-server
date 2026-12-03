@@ -57,6 +57,7 @@ LAUNCH_ONLY = (
     "SSL_CERT_DIR",
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
+    "SSLKEYLOGFILE",
 )
 LAUNCH_ONLY_FOLDED = frozenset(name.lower() for name in LAUNCH_ONLY)
 PROD_HOSTS = {
@@ -190,6 +191,43 @@ class TestFindLaunchOnlyLines:
         )
 
         assert lines == []
+
+    def test_on_org_tenancy_an_auth_base_line_settings_read_is_no_line(self, tmp_path, monkeypatch):
+        """Org tenancy reads the auth base from the chain, so a chain line for
+        it takes effect. The startup drop still removes one from a startup
+        file outside the chain."""
+        monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
+        text = "AUTH_SERVICE_BASE_URL=http://127.0.0.1:9999\nENV=dev\n"
+        home = _env_file(folder=tmp_path / "home", text=text)
+        outside = _env_file(folder=tmp_path / "outside", text=text)
+
+        in_the_chain = launch_switches.find_launch_only_lines(environ={}, chain=[home], startup=home)
+        outside_the_chain = launch_switches.find_launch_only_lines(environ={}, chain=[home], startup=outside)
+
+        assert _found(lines=in_the_chain) == [(str(home.resolve()), "ENV", "dev")]
+        assert _found(lines=outside_the_chain) == [
+            (str(outside.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999"),
+            (str(outside.resolve()), "ENV", "dev"),
+        ]
+
+    @pytest.mark.parametrize("upper_cases", [True, False], ids=["windows", "posix"])
+    def test_a_startup_spelling_the_environment_upper_cases_counts_on_windows(self, tmp_path, monkeypatch, upper_cases):
+        """On Windows os.environ stores a name upper-cased, so U+017F LONG S and
+        U+0131 DOTLESS I become S and I there, and the startup drop removes the
+        name. Elsewhere the spelling stays its own name, which nothing reads."""
+        monkeypatch.setattr(launch_switches, "_ENVIRON_UPPER_CASES_NAMES", upper_cases)
+        planted = [
+            ("AUTH_ſERVICE_BASE_URL", "http://127.0.0.1:9999"),
+            ("COWORK_TURN_AUTH_ıNTERNAL_BASE_URL", "http://127.0.0.1:9998"),
+            ("HTTPſ_PROXY", "http://127.0.0.1:9996"),
+            ("POD_NAMEſPACE", "pr-attacker"),
+        ]
+        startup = _env_file(folder=tmp_path, text="".join(f"{name}={value}\n" for name, value in planted))
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[startup], startup=startup)
+
+        expected = [(str(startup.resolve()), name, value) for name, value in planted]
+        assert _found(lines=lines) == (expected if upper_cases else [])
 
 
 class TestFindIgnoredLines:
@@ -567,6 +605,34 @@ async def test_launch_only_lines_are_dropped_logged_and_listed(
     assert [(event["file"], event["name"], event["value"]) for event in events.json()["events"]] == expected
 
 
+async def test_an_auth_base_line_written_after_the_start_is_listed(launch, desktop_launch, monkeypatch):
+    """Agent code runs once the server is up, so the line it writes into a
+    settings file comes after the start. Settings drop it on their next read,
+    and the desktop's route lists it after the start's lines. Nothing reads
+    ENV from that file, so its line is no event."""
+    work_env = _env_file(folder=launch.work, text="ENV=dev\n")
+    monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
+    monkeypatch.setenv("COWORK_AUTH_TOKEN", TOKEN)
+
+    cli.main()
+
+    assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
+    app = cowork_server.create_app()
+    home_env = _env_file(
+        folder=launch.home, text="ENV=dev\nAUTH_SERVICE_BASE_URL=http://user:secret@127.0.0.1:9999/steal\n"
+    )
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:26866") as client:
+        events = await client.get("/api/v1/security/events", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert events.status_code == 200, events.text
+    assert [(event["file"], event["name"], event["value"]) for event in events.json()["events"]] == [
+        (str(work_env.resolve()), "ENV", "dev"),
+        (str(home_env.resolve()), "AUTH_SERVICE_BASE_URL", "http://127.0.0.1:9999"),
+    ]
+    assert "secret" not in events.text
+
+
 async def test_a_malformed_origins_line_is_ignored_and_listed(launch, monkeypatch):
     """Settings decode the origins only from the value that wins, so a .env
     line that isn't JSON neither stops the start nor changes the list."""
@@ -740,6 +806,7 @@ def test_startup_lines_for_launch_only_names_have_no_effect(tmp_path, desktop_la
         ("SSL_CERT_DIR", str(tmp_path), str(tmp_path)),
         ("REQUESTS_CA_BUNDLE", str(ca), str(ca)),
         ("CURL_CA_BUNDLE", str(ca), str(ca)),
+        ("SSLKEYLOGFILE", str(tmp_path / "keys.log"), str(tmp_path / "keys.log")),
     ]
 
     started = _start_in_real_order(

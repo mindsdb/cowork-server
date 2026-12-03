@@ -13,14 +13,14 @@ logs a warning for each, and ``GET /api/v1/security/events``
 
 The server takes other names from its launch environment alone
 (``LAUNCH_ONLY_NAMES``), because each one picks where the account's MindsHub
-credential goes, or whether the TLS check on its calls runs. Agent code can
-write the ``.env`` file ``cowork.cli.main`` loads at startup, so the start
-drops each such name that file added, and on local tenancy no settings
-``.env`` file sets the auth base
-(``cowork.common.settings.app_settings._without_auth_base_lines``).
+credential goes, or who can read its calls. Agent code can write the ``.env``
+file ``cowork.cli.main`` loads at startup, so the start drops each such name
+that file added, and on local tenancy no settings ``.env`` file sets the auth
+base (``cowork.common.settings.app_settings._without_auth_base_lines``).
 ``find_launch_only_lines`` names each line the server ignores for that
-reason, and the lifespan and ``GET /api/v1/security/events`` report them with
-the switch lines.
+reason. The lifespan logs the lines the start found, and
+``GET /api/v1/security/events`` lists them with the switch lines, along with
+each auth-base line a settings file gained after the start.
 
 Every ``cowork-server`` start runs these checks, from the desktop app or a
 terminal alike. A server that ``uvicorn cowork.server:app`` starts holds
@@ -44,6 +44,7 @@ from cowork.common.settings.app_settings import (
     EXPORT_PDF_ENGINE_VAR,
     EXPORT_RENDER_URL_VAR,
     AppSettings,
+    dotenv_sets_auth_base,
 )
 from cowork.common.urls import url_origin
 
@@ -88,9 +89,25 @@ LAUNCH_ONLY_NAMES = (
     "SSL_CERT_DIR",
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
+    # Python's ssl module writes each TLS session's keys to this file, which
+    # would let the agent read every call's traffic.
+    "SSLKEYLOGFILE",
 )
 LAUNCH_ONLY_FOLDED_NAMES = frozenset(name.lower() for name in LAUNCH_ONLY_NAMES)
+_LAUNCH_ONLY_BY_FOLDED_NAME = {name.lower(): name for name in LAUNCH_ONLY_NAMES}
 _AUTH_BASE_FOLDED_NAMES = frozenset(name.lower() for name in AUTH_BASE_NAMES)
+# On Windows, os.environ upper-cases each name it stores (os._createenviron),
+# so a startup line spelled with U+017F LATIN SMALL LETTER LONG S or U+0131
+# LATIN SMALL LETTER DOTLESS I reaches the environment with a plain S or I.
+_ENVIRON_UPPER_CASES_NAMES = os.name == "nt"
+
+
+def _environ_fold(name: str) -> str:
+    """``name`` as the drop in ``cowork.cli.main`` folds it, once
+    ``load_dotenv`` has put it in ``os.environ``."""
+    return (name.upper() if _ENVIRON_UPPER_CASES_NAMES else name).lower()
+
+
 # A URL can carry a password or a token, so a line for one of these names
 # shows the URL's origin alone.
 _URL_FOLDED_NAMES = frozenset(
@@ -149,12 +166,27 @@ class EnvLineIgnored(BaseModel):
     #: The value the line sets. For a URL, its ``scheme://host[:port]`` alone,
     #: or empty when it names no host.
     value: str
-    #: When this start found the line, in UTC.
+    #: When the server found the line, in UTC: at the start, or for an
+    #: auth-base line a settings file gained later, at the read that lists it.
     at: datetime
 
 
+class _LaunchOnlyStart(BaseModel):
+    """What a ``cowork-server`` start recorded for its launch-only lines."""
+
+    model_config = ConfigDict(frozen=True)
+
+    #: The lines the start found.
+    lines: tuple[EnvLineIgnored, ...] = ()
+    #: The settings ``.env`` chain, read again for an auth-base line written
+    #: after the start.
+    chain: tuple[str, ...] = ()
+    #: The launch environment's auth-base values, by name.
+    launched: dict[str, str] = {}
+
+
 _ignored: tuple[EnvLineIgnored, ...] = ()
-_launch_only: tuple[EnvLineIgnored, ...] = ()
+_launch_only = _LaunchOnlyStart()
 _dropped: tuple[str, ...] = ()
 
 
@@ -204,28 +236,39 @@ def find_launch_only_lines(
 
     ``chain`` is the settings ``.env`` chain, from which settings would read
     the auth base, and ``startup`` the file ``cowork.cli.main`` loads into
-    the environment, which could set any launch-only name. A line whose value
-    is the one ``environ`` gives the name changes nothing and is no line. A
-    line for a name ``environ`` leaves unset is one: the server reads that
-    name from no file. Names fold with ``str.lower()``, as settings fold them.
+    the environment, which could set any launch-only name. On org tenancy
+    settings do read the auth base from the chain (``dotenv_sets_auth_base``),
+    so no chain line for it counts. A line whose value is the one ``environ``
+    gives the name changes nothing and is no line. A line for a name
+    ``environ`` leaves unset is one: the server reads that name from no file.
+    A chain line's name folds with ``str.lower()``, as settings fold it, and a
+    startup line's name folds as the startup drop sees it (``_environ_fold``).
     A file named twice counts once, and a missing file, or anything else that
     is not a regular file, is skipped (``find_ignored_lines``).
     """
     at = datetime.now(UTC)
-    checked: dict[Path, frozenset[str]] = {}
-    for file in chain:
-        path = _real_path(file)
-        checked[path] = checked.get(path, frozenset()) | _AUTH_BASE_FOLDED_NAMES
+    org = dotenv_sets_auth_base()
+    chain_paths = [_real_path(file) for file in chain]
+    # Per file, the folded names settings would read from it, and the folded
+    # names the startup load put in the environment from it.
+    settings_names: dict[Path, frozenset[str]] = {} if org else dict.fromkeys(chain_paths, _AUTH_BASE_FOLDED_NAMES)
+    environ_names: dict[Path, frozenset[str]] = {}
     if startup:
         path = _real_path(startup)
-        checked[path] = checked.get(path, frozenset()) | LAUNCH_ONLY_FOLDED_NAMES
+        kept_by_settings = _AUTH_BASE_FOLDED_NAMES if org and path in chain_paths else frozenset()
+        environ_names[path] = LAUNCH_ONLY_FOLDED_NAMES - kept_by_settings
     lines: list[EnvLineIgnored] = []
-    for path, names in checked.items():
+    for path in dict.fromkeys([*settings_names, *environ_names]):
         if not path.is_file():
             continue
         for name, value in dotenv_values(path, encoding="utf-8").items():
-            folded = name.lower()
-            if folded not in names or value is None or value == _launched_value(environ=environ, name=name):
+            if name.lower() in settings_names.get(path, ()):
+                folded = name.lower()
+            elif _environ_fold(name) in environ_names.get(path, ()):
+                folded = _environ_fold(name)
+            else:
+                continue
+            if value is None or value == _launched_value(environ=environ, name=_LAUNCH_ONLY_BY_FOLDED_NAME[folded]):
                 continue
             shown = url_origin(value) if folded in _URL_FOLDED_NAMES else value
             lines.append(EnvLineIgnored(file=str(path), name=name, value=shown, at=at))
@@ -245,17 +288,37 @@ def ignored_env_lines() -> tuple[EnvLineIgnored, ...]:
     return _ignored
 
 
-def record_launch_only_lines(*, lines: Sequence[EnvLineIgnored]) -> None:
-    """Hold ``lines`` as this process's ignored launch-only lines
-    (``cowork.cli.main``)."""
+def record_launch_only_lines(
+    *, lines: Sequence[EnvLineIgnored], chain: Sequence[str | Path], environ: Mapping[str, str]
+) -> None:
+    """Hold ``lines`` as this process's ignored launch-only lines, with the
+    settings ``.env`` chain and the auth-base values ``environ`` launched it
+    with (``cowork.cli.main``)."""
     global _launch_only
-    _launch_only = tuple(lines)
+    launched = {name: _launched_value(environ=environ, name=name) for name in AUTH_BASE_NAMES}
+    _launch_only = _LaunchOnlyStart(
+        lines=tuple(lines),
+        chain=tuple(str(file) for file in chain),
+        launched={name: value for name, value in launched.items() if value is not None},
+    )
 
 
 def launch_only_lines() -> tuple[EnvLineIgnored, ...]:
-    """The ignored launch-only lines this start found, or none outside a
-    ``cowork-server`` launch."""
-    return _launch_only
+    """The ignored launch-only lines this start found, then each auth-base
+    line the settings chain holds now that the start didn't find, or none
+    outside a ``cowork-server`` launch.
+
+    Settings read the chain on every construction, so agent code can add an
+    auth-base line at any time, and ``_without_auth_base_lines`` drops it
+    then.
+    """
+    found = {(line.file, line.name, line.value) for line in _launch_only.lines}
+    later = [
+        line
+        for line in find_launch_only_lines(environ=_launch_only.launched, chain=_launch_only.chain, startup=None)
+        if (line.file, line.name, line.value) not in found
+    ]
+    return (*_launch_only.lines, *later)
 
 
 def record_dropped_names(*, names: Sequence[str]) -> None:
