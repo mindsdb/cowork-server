@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import timedelta
 from typing import Annotated
 from urllib.parse import quote
@@ -52,7 +55,12 @@ from cowork.coding.contracts import (
     WorkspaceUsagePage,
     WorkspaceCleanupStatus,
 )
-from cowork.coding.control_errors import ModelDiscoveryAuthenticationError, ModelDiscoveryUnavailableError, StateConflict
+from cowork.coding.control_errors import (
+    ModelDiscoveryAuthenticationError,
+    ModelDiscoveryUnavailableError,
+    StateConflict,
+    WaitStopped,
+)
 from cowork.coding.contracts import ModeTurnRequest
 from cowork.coding.questions import QuestionResponse
 from cowork.coding.control_models import TaskResourceScope
@@ -140,6 +148,17 @@ router = APIRouter(
     dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(refuse_code_mode_in_sandbox)]
 )
 logger = logging.getLogger(__name__)
+
+# The longest a stream waits for new output before it sends a keep-alive.
+STREAM_WAIT_SECONDS = 15.0
+# Terminal stream waits block a thread each. They run on this pool, never on
+# asyncio's default executor, which the chat handler and the Anton harness
+# share; a stream past this many waits until one ends.
+TERMINAL_WAIT_THREADS = 32
+_terminal_waits = ThreadPoolExecutor(
+    max_workers=TERMINAL_WAIT_THREADS,
+    thread_name_prefix="coding-terminal-wait",
+)
 
 
 @router.get("/terminal-shells", response_model=TerminalShellInventory)
@@ -802,16 +821,38 @@ async def stream_events(request: Request, session_id: str, after: int = Query(de
 
     async def generate():
         cursor = after
-        yield "retry: 1000\n\n"
-        while not await request.is_disconnected():
-            page = await asyncio.to_thread(service.wait_for_events, session_id, cursor, 15.0)
-            if not page.items:
-                yield ": keep-alive\n\n"
-                continue
-            for event in page.items:
-                cursor = event.seq
-                payload = event.model_dump(mode="json")
-                yield f"id: {event.seq}\nevent: coding-event\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        loop = asyncio.get_running_loop()
+        changed = asyncio.Event()
+
+        def wake() -> None:
+            # An append after the event loop closed has no stream left to wake.
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(changed.set)
+
+        # Watch before the first read, so an event appended after that read
+        # still wakes the wait below. No thread is held while waiting.
+        unwatch = service.watch_events(session_id=session_id, callback=wake)
+        try:
+            yield "retry: 1000\n\n"
+            while not await request.is_disconnected():
+                changed.clear()
+                try:
+                    page = await asyncio.to_thread(service.events, session_id, cursor)
+                except KeyError:
+                    # The task was deleted; the stream ends without an error.
+                    return
+                if not page.items:
+                    try:
+                        await asyncio.wait_for(changed.wait(), timeout=STREAM_WAIT_SECONDS)
+                    except TimeoutError:
+                        yield ": keep-alive\n\n"
+                    continue
+                for event in page.items:
+                    cursor = event.seq
+                    payload = event.model_dump(mode="json")
+                    yield f"id: {event.seq}\nevent: coding-event\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        finally:
+            unwatch()
 
     return StreamingResponse(generate(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
@@ -878,12 +919,13 @@ def answer_question(session_id: str, question_id: str, body: QuestionResponse):
 
 
 @router.post("/sessions/{session_id}/recover", dependencies=[Depends(require(WindowProof))])
-def recover(session_id: str, body: SessionRecoverRequest):
+def recover(session_id: str, body: SessionRecoverRequest, scope: ScopeDep):
     return _call(
         _service().recover,
         session_id,
         body.computer_id,
         allow_recreate=body.allow_recreate,
+        code_skills=CodeSkillService(scope),
     )
 
 
@@ -1006,13 +1048,14 @@ async def stream_terminal_tab(
     service = _service()
     _call(service.terminal_tab, session_id, terminal_id)
     return _terminal_stream_response(
-        request,
-        after,
-        lambda cursor, timeout: service.wait_for_terminal_tab(
+        request=request,
+        after=after,
+        wait_for_page=lambda cursor, timeout, stop: service.wait_for_terminal_tab(
             session_id,
             terminal_id,
             cursor,
             timeout,
+            stop=stop,
         ),
     )
 
@@ -1059,36 +1102,49 @@ async def stream_terminal(request: Request, session_id: str, after: int = Query(
     service = _service()
     _call(service.get_session, session_id)
     return _terminal_stream_response(
-        request,
-        after,
-        lambda cursor, timeout: service.wait_for_terminal(session_id, cursor, timeout),
+        request=request,
+        after=after,
+        wait_for_page=lambda cursor, timeout, stop: service.wait_for_terminal(session_id, cursor, timeout, stop=stop),
     )
 
 
 def _terminal_stream_response(
+    *,
     request: Request,
     after: int,
-    wait_for_page: Callable[[int, float], TerminalPage],
+    wait_for_page: Callable[[int, float, threading.Event], TerminalPage],
 ) -> StreamingResponse:
+    """Stream a terminal's output; ``wait_for_page`` returns early once its event is set."""
 
     async def generate():
         cursor = after
-        yield "retry: 1000\n\n"
-        while not await request.is_disconnected():
-            page = await asyncio.to_thread(wait_for_page, cursor, 15.0)
-            for chunk in page.items:
-                cursor = chunk.seq
-                payload = chunk.model_dump(mode="json")
-                yield f"id: {chunk.seq}\nevent: terminal-output\ndata: {json.dumps(payload)}\n\n"
-            if page.status != TerminalStatus.running:
-                payload = page.model_dump(mode="json", exclude={"items"})
-                # Keep terminal-state frames compatible with the TerminalPage
-                # contract without replaying the buffered output a second time.
-                payload["items"] = []
-                yield f"event: terminal-state\ndata: {json.dumps(payload)}\n\n"
-                return
-            if not page.items:
-                yield ": keep-alive\n\n"
+        loop = asyncio.get_running_loop()
+        stop = threading.Event()
+        try:
+            yield "retry: 1000\n\n"
+            while not await request.is_disconnected():
+                try:
+                    page = await loop.run_in_executor(
+                        _terminal_waits, wait_for_page, cursor, STREAM_WAIT_SECONDS, stop,
+                    )
+                except WaitStopped:
+                    return
+                for chunk in page.items:
+                    cursor = chunk.seq
+                    payload = chunk.model_dump(mode="json")
+                    yield f"id: {chunk.seq}\nevent: terminal-output\ndata: {json.dumps(payload)}\n\n"
+                if page.status != TerminalStatus.running:
+                    payload = page.model_dump(mode="json", exclude={"items"})
+                    # Keep terminal-state frames compatible with the TerminalPage
+                    # contract without replaying the buffered output a second time.
+                    payload["items"] = []
+                    yield f"event: terminal-state\ndata: {json.dumps(payload)}\n\n"
+                    return
+                if not page.items:
+                    yield ": keep-alive\n\n"
+        finally:
+            # A client that leaves mid-wait frees the waiting thread.
+            stop.set()
 
     return StreamingResponse(
         generate(),

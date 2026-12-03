@@ -54,6 +54,9 @@ The NetworkPolicy decides who may reach the pod. dev, staging and prod each
 turn it on and set nothing else in it, the base keeps it off, and every
 rendering admits only the labeled ingress controller pods in
 ``infrastructure``.
+
+The ingress's body limit is the server's largest body cap, so the ingress
+never refuses a body the server would take.
 """
 
 from __future__ import annotations
@@ -88,6 +91,7 @@ CUSTOM_API_FLAG = "COWORK_TURN_CUSTOM_API_ENABLED"
 # Environments where auth, the inference gateway and the pod's anton serve custom
 # API connections; the change that turns one on adds it here and to its values file.
 CUSTOM_API_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "prod"})
+CUSTOM_MCP_FLAG = "COWORK_TURN_CUSTOM_MCP_ENABLED"
 # The exact methods each enabled environment offers.
 OFFERED_METHODS: dict[str, frozenset[str]] = {
     "staging": frozenset({"mysql:host-password", "postgres:host-port"}),
@@ -234,6 +238,21 @@ def test_custom_api_turns_are_off_in_the_code_and_the_base_and_on_only_where_lis
         assert _deployment(env_values).get("customApiTurnsEnabled") == expected, f"{env_values.name} flips custom API turns"
         assert not [e for e in _env(env_values) if e.name == CUSTOM_API_FLAG], (
             f"{env_values.name} declares {CUSTOM_API_FLAG}; set deployment.customApiTurnsEnabled instead"
+        )
+
+
+def test_custom_mcp_turns_are_off_in_the_code_the_base_and_every_environment(base, monkeypatch):
+    """Merging turns nothing on: each environment's own change, after auth's and the gateway's, sets it."""
+    monkeypatch.delenv(CUSTOM_MCP_FLAG, raising=False)
+    assert TurnQueueSettings().custom_mcp_enabled is False
+    assert _deployment(BASE)["customMcpTurnsEnabled"] == "false"
+    assert _entry(base, CUSTOM_MCP_FLAG).value == "{{ $.Values.customMcpTurnsEnabled }}"
+    for env_values in ENVIRONMENTS:
+        assert _deployment(env_values).get("customMcpTurnsEnabled") in (None, "false"), (
+            f"{env_values.name} turns custom MCP turns on"
+        )
+        assert not [e for e in _env(env_values) if e.name == CUSTOM_MCP_FLAG], (
+            f"{env_values.name} declares {CUSTOM_MCP_FLAG}; set deployment.customMcpTurnsEnabled instead"
         )
 
 
@@ -612,3 +631,19 @@ def test_every_named_environment_admits_only_the_ingress_controllers():
         assert policy["nodeCidrs"] == [], path.name
         assert (policy["port"], policy["podSelectorLabels"]) == ("", {}), path.name
         assert policy["extraIngress"] == [], path.name
+
+
+def test_the_ingress_body_limit_is_the_servers_largest_body_cap():
+    """The ingress and the server cap request bodies together (README.md,
+    "Request size limits"). A smaller ingress limit refuses an upload the
+    server accepts, with nginx's own page in place of the server's sentence,
+    and every rendering keeps the base's annotation."""
+    from cowork.api import body_limits
+
+    largest = max(body_limits.DEFAULT_BODY_MAX_BYTES, *(route.max_bytes for route in body_limits.UPLOAD_ROUTES))
+    assert largest == body_limits.UPLOAD_MAX_BYTES
+    for path in RENDERED:
+        size = _rendered(path)["ingress"]["annotations"]["nginx.ingress.kubernetes.io/proxy-body-size"]
+        match = re.fullmatch(r"(\d+)m", size)
+        assert match, (path.name, size)
+        assert int(match.group(1)) * 1024 * 1024 == largest, path.name

@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import set_attribute
 
 from cowork.common.logger import get_logger, log_context
+from cowork.db.foreign_keys import refused_by_foreign_key
 from cowork.db.scoped import ScopedSession, unsafe_unscoped_session
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
@@ -251,8 +252,7 @@ class ScheduleService:
         # Runs are removed by the Schedule.runs delete-orphan cascade. Deleting
         # them by hand here left the parent DELETE to be emitted first (no
         # relationship told the unit of work otherwise), which trips the
-        # schedule_runs foreign key on Postgres — a raw 500 the desktop's
-        # unenforced SQLite FKs hid.
+        # schedule_runs foreign key: a raw 500.
         self.session.delete(schedule)
         self.session.commit()
         return True
@@ -417,17 +417,48 @@ class OrgRunsAtLimit(Exception):
     across every replica, as it may."""
 
 
+class ScheduleGone(Exception):
+    """The schedule was deleted before its run was inserted: the run's
+    foreign key to it refused the row."""
+
+
 def _utc(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _record_lost_run(run: ScheduleRun) -> None:
-    """Record what is known of a run whose process died. One that never
-    claimed execution never started its turn; one that did may have acted.
-    The claim survives deletion of the conversation."""
-    run.outcome = (
-        AttemptOutcome.failed_before_execution if run.execution_claimed_at is None else AttemptOutcome.interrupted
+def run_status(outcome: AttemptOutcome | None, error: str | None = None) -> RunStatus:
+    """A finished run's status, which follows from its outcome. Only a caller
+    with no attempt to classify passes None; then an error alone means failed."""
+    if outcome is None:
+        return RunStatus.failed if error else RunStatus.success
+    return {AttemptOutcome.completed: RunStatus.success, AttemptOutcome.cancelled: RunStatus.cancelled}.get(
+        outcome, RunStatus.failed,
     )
+
+
+def settle_run(
+    run: ScheduleRun, outcome: AttemptOutcome | None, *, error: str | None = None, release_slot: bool,
+    now: datetime | None = None, unavailable_model: str | None = None,
+) -> None:
+    """Finish `run`, staged on the row: the one place a run's ending is
+    written. `release_slot` gives its cron slot back so the next poll claims
+    it again; otherwise the run keeps the slot, which its schedule has used
+    up or will (the caller moves `next_run_at`)."""
+    now = now or datetime.now(timezone.utc)
+    run.finished_at = now
+    run.duration_ms = int((now - _utc(run.started_at)).total_seconds() * 1000)
+    run.outcome, run.status, run.error = outcome, run_status(outcome, error), error
+    run.lease_expires_at = None
+    run.unavailable_model = unavailable_model
+    if release_slot:
+        run.slot_at = None
+
+
+def _lost_outcome(run: ScheduleRun) -> AttemptOutcome:
+    """What is known of a run whose process died. One that never claimed
+    execution never started its turn; one that did may have acted. The claim
+    survives deletion of the conversation."""
+    return AttemptOutcome.failed_before_execution if run.execution_claimed_at is None else AttemptOutcome.interrupted
 
 
 class AbandonedTurn(NamedTuple):
@@ -461,8 +492,10 @@ class ScheduleRunService:
         the unique index on (schedule_id, slot_at) refuses a second run for it,
         and that refusal raises SlotAlreadyClaimed. A schedule holds one
         `running` run at a time (uq_schedule_runs_one_running), so an insert
-        while another run is going raises ScheduleBusy. With ``lease_seconds``, the
-        run counts as alive until then unless renew_lease extends it."""
+        while another run is going raises ScheduleBusy. A schedule deleted
+        before the insert raises ScheduleGone, and no run is written. With
+        ``lease_seconds``, the run counts as alive until then unless
+        renew_lease extends it."""
         now = datetime.now(timezone.utc)
         if org_limit is not None:
             schedule = self.session.get(Schedule, schedule_id)
@@ -483,8 +516,10 @@ class ScheduleRunService:
         self.session.add(run)
         try:
             self.session.commit()
-        except IntegrityError:
+        except IntegrityError as exc:
             self.session.rollback()
+            if refused_by_foreign_key(exc):
+                raise ScheduleGone(f"schedule {schedule_id} was deleted before its run was inserted") from exc
             if slot_at is not None and self._slot_holder(schedule_id, slot_at) is not None:
                 raise SlotAlreadyClaimed(f"schedule {schedule_id} slot {slot_at.isoformat()} already has a run")
             if self._running_run(schedule_id) is not None:
@@ -539,24 +574,9 @@ class ScheduleRunService:
         status = raw.execute(sa.select(ScheduleRun.status).where(ScheduleRun.id == run_id)).scalar()
         return status == RunStatus.running
 
-    def has_running_run(self, schedule_id: UUID) -> bool:
-        """
-        Check if the schedule has a running non-manual (cron) run.
-        The scheduler's due-check gates on has_active_run instead, so a
-        manual run in flight also defers the slot (PR #181 review).
-        """
-        run = self.session.exec(
-            self.session.select(ScheduleRun)
-            .where(ScheduleRun.schedule_id == schedule_id)
-            .where(ScheduleRun.status == RunStatus.running)
-            .where(ScheduleRun.is_manual == False)
-            .limit(1)
-        ).first()
-        return run is not None
-
     def has_active_run(self, schedule_id: UUID) -> bool:
-        """Any in-flight run, manual or cron. Drives the UI "running" state
-        (unlike has_running_run, which only guards cron overlap)."""
+        """Any in-flight run, manual or cron. Drives the UI "running" state,
+        and the due-check, so a manual run in flight defers a cron slot."""
         # Anchor: ScheduleRun has no org column, so gate on the parent
         # schedule being visible in scope (request-reachable via _serialize).
         _stmt = self.session.select(Schedule).where(Schedule.id == schedule_id)
@@ -646,29 +666,17 @@ class ScheduleRunService:
         run_id: UUID,
         conversation_id: UUID | None = None,
         error: str | None = None,
-        status: RunStatus | None = None,
         release_slot: bool = False,
         outcome: AttemptOutcome | None = None,
         commit: bool = True,
         unavailable_model: str | None = None,
     ) -> ScheduleRun | None:
-        """Record how the run ended. ``release_slot`` gives its cron slot back,
-        for a run that left the slot due: the next poll can then claim it."""
+        """Record how a run still `running` ended (settle_run); None once it
+        has finished or been reaped."""
         run = self.lock_running_run(run_id)
         if run is None:
             return None
-        now = datetime.now(timezone.utc)
-        run.finished_at = now
-        started_at = run.started_at if run.started_at.tzinfo else run.started_at.replace(tzinfo=timezone.utc)
-        run.duration_ms = int((now - started_at).total_seconds() * 1000)
-        run.status = status or (RunStatus.failed if error else RunStatus.success)
-        run.error = error
-        run.lease_expires_at = None
-        if outcome is not None:
-            run.outcome = outcome
-        run.unavailable_model = unavailable_model
-        if release_slot:
-            run.slot_at = None
+        settle_run(run, outcome, error=error, release_slot=release_slot, unavailable_model=unavailable_model)
         if conversation_id is not None:
             run.conversation_id = self.still_exists(conversation_id)
         self.session.add(run)
@@ -683,7 +691,7 @@ class ScheduleRunService:
             # `running`, which would wedge the schedule until a restart.
             self.session.rollback()
             return self.finish_run(
-                run_id, error=error, status=status, release_slot=release_slot, outcome=outcome,
+                run_id, error=error, release_slot=release_slot, outcome=outcome,
                 unavailable_model=unavailable_model,
             )
         self.session.refresh(run)
@@ -719,18 +727,7 @@ class ScheduleRunService:
         runs = self.session.exec(query).all()
         now = datetime.now(timezone.utc)
         for run in runs:
-            started_at = (
-                run.started_at
-                if run.started_at.tzinfo
-                else run.started_at.replace(tzinfo=timezone.utc)
-            )
-            run.finished_at = now
-            run.duration_ms = int((now - started_at).total_seconds() * 1000)
-            run.status = RunStatus.failed
-            run.error = error
-            run.slot_at = None
-            run.lease_expires_at = None
-            _record_lost_run(run)
+            settle_run(run, _lost_outcome(run), error=error, release_slot=True, now=now)
             self.session.add(run)
             if executed is not None and run.execution_claimed_at is not None and not run.trial:
                 executed.append(run)
@@ -829,22 +826,14 @@ class ScheduleRunService:
         ).all()
         kept: list[ScheduleRun] = []
         for run in runs:
-            run.finished_at = now
-            run.duration_ms = int((now - _utc(run.started_at)).total_seconds() * 1000)
-            run.status = RunStatus.failed
-            run.error = error
-            lease_expired_at = _utc(run.lease_expires_at)
-            run.lease_expires_at = None
-            _record_lost_run(run)
             if run.conversation_id is not None and abandoned is not None:
                 abandoned.append(AbandonedTurn(
                     conversation_id=str(run.conversation_id),
                     run_started_at=_utc(run.started_at),
-                    lease_expired_at=lease_expired_at,
+                    lease_expired_at=_utc(run.lease_expires_at),
                 ))
-            if run.execution_claimed_at is None:
-                run.slot_at = None
-            else:
+            settle_run(run, _lost_outcome(run), error=error, release_slot=run.execution_claimed_at is None, now=now)
+            if run.execution_claimed_at is not None:
                 if executed is not None:
                     executed.append(run)
                 if run.slot_at is not None:

@@ -1,9 +1,5 @@
 # Staging runs the ingress restriction, as dev, prod and every PR environment
-# do. `newdev-gha-runner` gets `create networkpolicies` in this namespace from
-# its `<env>-gha-runner-deploy` role. Without it the release fails and --atomic
-# rolls the whole deploy back, so confirm it before merging a change here:
-#   kubectl --context newdev -n staging auth can-i create networkpolicies \
-#     --as=system:serviceaccount:infrastructure:newdev-gha-runner
+# do. Argo CD applies it with the rest of the chart.
 #
 # Watch both replicas stay Ready through the rollout, then run the forged-header
 # curl from a pod in another namespace. A port-forward cannot see this policy:
@@ -87,10 +83,16 @@ deployment:
     - name: COWORK_ARTIFACT_WEBSITES
       value: "on"
 
-    # Offers Slack's In-Browser Connect. Unset (prod), Slack shows only the
-    # bot-token method: the Slack app is internal to one workspace for now.
-    - name: SLACK_CONNECTOR_ENABLED
+    # Gives web turns the doc tools, so people can create and edit docs here.
+    # Needs the anton image and scratchpad-controller that relay host tools;
+    # see README.md.
+    - name: COWORK_REMOTE_DOCS
       value: "true"
+
+    # SLACK_CONNECTOR_ENABLED (Slack's In-Browser Connect through its MCP
+    # server) stays unset everywhere while our Slack app is distributed
+    # outside the Marketplace: Slack's MCP refuses such an app, so In-Browser
+    # Connect signs in for Slack's REST API instead.
 
     # The agent's browser on the web: the browser router, served on this host
     # under /browser. Unset, the web app offers no browser; see README.md.

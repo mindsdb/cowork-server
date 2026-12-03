@@ -36,16 +36,8 @@ sharedStorage:
 # THIS CHART. The first and third fail loudly. The second does not fail at all
 # until users notice.
 #
-#   1. Whatever deploys the release can create the kind. dev, staging and prod
-#      deploy with `helm upgrade` in-cluster as
-#      `system:serviceaccount:infrastructure:<env>-gha-runner`, which holds
-#      `create networkpolicies` only in the namespaces its deploy role lists;
-#      dev, staging and prod are among them. PR environments deploy through
-#      Argo CD, whose PR-environment project allows the kind. Where the
-#      deployer lacks it, the release fails and `--atomic` rolls the whole
-#      deploy back.
-#        kubectl --context <ctx> -n <ns> auth can-i create networkpolicies \
-#          --as=system:serviceaccount:infrastructure:<env>-gha-runner
+#   1. Whatever deploys the release can create the kind. Every environment
+#      deploys through Argo CD, whose projects allow it.
 #   2. That cluster's ingress controller actually matches the selectors below,
 #      and its namespace carries the label they select on. This one fails
 #      SILENTLY: the release succeeds, both replicas stay Ready because the
@@ -155,6 +147,11 @@ deployment:
   # in its own values file once auth, the inference gateway and the pod's anton
   # there serve those connections. tests/test_chart_values.py pins which are on.
   customApiTurnsEnabled: "false"
+  # Gives a member's org-mode turns the switched-on tools of the custom MCP
+  # servers they added, and opens the web routes that add them
+  # (COWORK_TURN_CUSTOM_MCP_ENABLED). Off in the base and in every environment;
+  # it is the last of the three custom MCP switches, after auth's and the gateway's.
+  customMcpTurnsEnabled: "false"
 
   # The draft-preview host name and the one page allowed to frame a draft. The
   # draft Ingress and the COWORK_DRAFT_* variables below are templated from
@@ -309,6 +306,9 @@ deployment:
       nginx.ingress.kubernetes.io/proxy-connect-timeout: "1200"
       nginx.ingress.kubernetes.io/proxy-read-timeout: "1200"
       nginx.ingress.kubernetes.io/proxy-send-timeout: "1200"
+      # The server's largest body cap, UPLOAD_MAX_BYTES in
+      # cowork/api/body_limits.py, which the server applies per route; the two
+      # change together (README.md, "Request size limits").
       nginx.ingress.kubernetes.io/proxy-body-size: 500m
       nginx.ingress.kubernetes.io/enable-cors: "true"
       nginx.ingress.kubernetes.io/cors-allow-credentials: "true"
@@ -529,6 +529,8 @@ deployment:
       value: '{{ $.Values.connectorDraftsEnabled }}'
     - name: COWORK_TURN_CUSTOM_API_ENABLED
       value: '{{ $.Values.customApiTurnsEnabled }}'
+    - name: COWORK_TURN_CUSTOM_MCP_ENABLED
+      value: '{{ $.Values.customMcpTurnsEnabled }}'
     - name: COWORK_TURN_DATASOURCE_PRODUCER_KEY_ID
       valueFrom:
         secretKeyRef:
