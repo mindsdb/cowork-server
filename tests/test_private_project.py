@@ -5464,12 +5464,19 @@ import pytest
 
 from tests._private_folders import report_identities_as
 
-if sys.argv[1] == "another-accounts":
-    report_identities_as(pytest.MonkeyPatch(), Path(os.environ["COWORK_HOME"]) / ".env", uid=int(sys.argv[2]))
+# The start gets no arguments, as the desktop starts it.
+owner, uid = sys.argv[1], int(sys.argv[2])
+del sys.argv[1:]
+
+if owner == "another-accounts":
+    report_identities_as(pytest.MonkeyPatch(), Path(os.environ["COWORK_HOME"]) / ".env", uid=uid)
 
 import uvicorn
 
+# Nothing is served: either way of serving is left out, and the server
+# reads as started.
 uvicorn.run = lambda *args, **kwargs: None
+uvicorn.Server.run = lambda server, *args, **kwargs: setattr(server, "started", True)
 
 import cowork
 from cowork import cli
@@ -9381,7 +9388,7 @@ try:
     import cowork.cli
     cowork.cli.find_dotenv = lambda: found
     cowork.cli.uvicorn.run = lambda *args, **kwargs: None
-    cowork.cli.uvicorn.Server.run = lambda *args, **kwargs: None
+    cowork.cli.uvicorn.Server.run = lambda server, *args, **kwargs: setattr(server, "started", True)
     cowork.cli.main()
     outcome["started"] = True
 except SystemExit as refusal:
