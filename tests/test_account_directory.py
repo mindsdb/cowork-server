@@ -32,9 +32,11 @@ from tests._private_folders import with_gid, with_uid
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX owners and modes")
 
 #: dscl's answers on a Mac with one other person's account, ``guest-user``,
-#: an administrator, ``admin-user``, and the user, ``me``.
+#: an administrator, ``admin-user``, and the user, ``me``. It answers the
+#: search path of the policy in effect (SearchPath) and nothing for the
+#: custom path, which a Mac on the automatic policy doesn't search.
 _DSCL = {
-    ("/Search", "-read", "/", "CSPSearchPath"): "CSPSearchPath: /Local/Default\n",
+    ("/Search", "-read", "/", "SearchPath"): "SearchPath: /Local/Default\n",
     (".", "-list", "/Groups", "PrimaryGroupID"): (
         "admin  80\neveryone  12\nstaff  20\nwheel  0\nproject  701\nteam  702\nsolo  703\n"
     ),
@@ -54,10 +56,14 @@ def _dscl(answers: dict[tuple[str, ...], str | None]):
     return run_dscl
 
 
-def _macos(*, search: str | None = None, memberships_unread: bool = False) -> AccountDirectory | None:
+def _macos(
+    *, search: str | None = None, custom: str | None = None, memberships_unread: bool = False
+) -> AccountDirectory | None:
     answers: dict[tuple[str, ...], str | None] = dict(_DSCL)
     if search is not None:
-        answers[("/Search", "-read", "/", "CSPSearchPath")] = search
+        answers[("/Search", "-read", "/", "SearchPath")] = search
+    if custom is not None:
+        answers[("/Search", "-read", "/", "CSPSearchPath")] = custom
     if memberships_unread:
         answers[(".", "-list", "/Groups", "GroupMembership")] = None
     return read_account_directory(platform="darwin", user="me", run_dscl=_dscl(answers))
@@ -90,8 +96,34 @@ def test_a_macs_computed_or_nested_group_has_members_nobody_can_name():
 
 
 def test_a_mac_that_searches_another_directory_has_no_directory_to_read():
-    assert _macos(search="CSPSearchPath:\n /Local/Default\n /Active Directory/EXAMPLE/All Domains\n") is None
-    assert _macos(search="CSPSearchPath: /Local/Default /BSD/local\n") is not None
+    assert _macos(search="SearchPath:\n /Local/Default\n /Active Directory/EXAMPLE/All Domains\n") is None
+    assert _macos(search="SearchPath: /Local/Default /BSD/local\n") is not None
+
+
+def test_a_mac_on_the_automatic_policy_whose_search_path_takes_an_ldap_node_from_dhcp_has_no_directory_to_read():
+    # A Mac on the automatic search policy (SearchPolicy: NSPSearchPath)
+    # searches the node DHCP names, such as an LDAP server's, while its
+    # custom path (CSPSearchPath) still names only the local node, since the
+    # Mac keeps that path but doesn't search it. That node's accounts may be
+    # in a local group, so the reader asks for the search path in effect
+    # (SearchPath) and reads no directory. Before, it asked for the custom
+    # path, read the local node as whole, and missed those accounts, which
+    # failed open.
+    directory = _macos(
+        search="SearchPath: /Local/Default /LDAPv3/dhcp.example.test\n", custom="CSPSearchPath: /Local/Default\n"
+    )
+
+    assert directory is None
+
+
+def test_a_mac_whose_search_path_answer_names_no_node_has_no_directory_to_read():
+    # dscl answers a key it doesn't hold with "No such key: <key>" and exit
+    # status 0. That answer names no node, so the reader can't tell which
+    # directory the Mac searches, and reads none. Before, an answer with no
+    # node read as a Mac that searches only its local node.
+    directory = _macos(search="No such key: SearchPath\n", custom="No such key: CSPSearchPath\n")
+
+    assert directory is None
 
 
 def test_a_directory_a_tool_cant_read_is_unknown():

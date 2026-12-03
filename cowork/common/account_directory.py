@@ -15,7 +15,8 @@ Linux it is read through the system's name services (Python's grp and pwd,
 which read what ``getent`` reads), and on macOS from the local directory by
 ``dscl``. It can't be read on a Linux host whose name services read accounts
 from a service that may not list them whole, such as sssd joined to Active
-Directory, on a Mac that searches another directory, or when a tool fails.
+Directory, on a Mac whose search path in effect names another directory or
+no node, or when a tool fails.
 Only uid 0 then counts as an administrator, and every group-writable entry
 counts as exposed. cowork's ``readAccountDirectory`` and ``otherMembers``
 (src/main/private-files.ts) read the same sources with the same unknown
@@ -69,6 +70,14 @@ NSSWITCH_CONF = Path("/etc/nsswitch.conf")
 
 #: How long one directory tool may run, in seconds.
 _TOOL_TIMEOUT = 10
+
+#: dscl's read of the search path the Mac uses now (_search_path_nodes).
+#: ``SearchPath`` is the path of the policy in effect, the custom one or the
+#: automatic one, while ``CSPSearchPath`` holds the custom path even where
+#: the Mac runs the automatic policy (``SearchPolicy: NSPSearchPath``), which
+#: adds a node DHCP names, such as an LDAP server's. anton's
+#: ``_DSCL_SEARCH_PATH`` and cowork's ``DSCL_SEARCH_PATH`` ask the same key.
+_DSCL_SEARCH_PATH = ("/Search", "-read", "/", "SearchPath")
 
 #: ``dscl``'s standard output for its arguments, or None when it fails to run
 #: or exits with an error.
@@ -141,10 +150,12 @@ def read_account_directory(
     On Linux it reads them through the system's name services (grp and pwd),
     unless /etc/nsswitch.conf names a service that may not list them whole
     (names_accounts_the_system_may_not_list). On macOS it reads the local
-    directory with ``dscl`` (``run_dscl``), unless the search path names
-    another directory, as on a Mac bound to Active Directory or LDAP, and a
-    computed or nested group's members are unknown. ``user`` is the user's
-    account name, by default the effective uid's. Elsewhere it reads nothing.
+    directory with ``dscl`` (``run_dscl``), unless the search path in effect
+    names another directory, as on a Mac bound to Active Directory or LDAP
+    or one whose automatic policy took an LDAP node from DHCP, or names no
+    node (_search_path_nodes), and a computed or nested group's members are
+    unknown. ``user`` is the user's account name, by default the effective
+    uid's. Elsewhere it reads nothing.
     """
     if platform != "darwin" and not platform.startswith("linux"):
         return None
@@ -307,16 +318,42 @@ def _dscl_list(run_dscl: DsclRunner, record_path: str, key: str) -> list[list[st
     return [fields for fields in (line.split() for line in output.splitlines()) if fields]
 
 
-def _searches_another_directory(search_path: str) -> bool:
-    """Whether ``dscl /Search -read / CSPSearchPath`` names a directory node beyond the local ones, whose accounts the local node doesn't list."""
-    return any(
-        node.startswith("/") and not node.startswith(("/Local/", "/BSD/")) for node in search_path.split()
-    )
+def _search_path_nodes(output: str) -> tuple[str, ...]:
+    """The directory nodes that ``dscl /Search -read / SearchPath`` (_DSCL_SEARCH_PATH) names in its output ``output``, in order; none where the output holds no ``SearchPath`` key.
+
+    dscl writes a key's values on the key's line, after the key, or, where a
+    value holds a space, such as ``/Active Directory/CORP/All Domains``, one
+    value to a line below it, each such line starting with a space. Only the
+    values of the ``SearchPath`` key count. dscl answers a key it doesn't
+    hold with ``No such key: SearchPath`` and exit status 0, which names no
+    node, so the caller can't tell which directory the Mac searches.
+    """
+    nodes: list[str] = []
+    in_the_key = False
+    for line in output.splitlines():
+        if line.startswith(" "):
+            if in_the_key and line.strip():
+                nodes.append(line.strip())
+            continue
+        key, colon, values = line.partition(":")
+        in_the_key = bool(colon) and key == "SearchPath"
+        if in_the_key:
+            nodes.extend(values.split())
+    return tuple(nodes)
+
+
+def _searches_another_directory(nodes: Iterable[str]) -> bool:
+    """Whether the search path's ``nodes`` (_search_path_nodes) hold a directory node beyond the local ones, ``/Local/...`` and ``/BSD/...``, whose accounts the local node doesn't list.
+
+    A Mac bound to Active Directory or LDAP, or one whose automatic policy
+    takes an LDAP node from DHCP, searches such a node.
+    """
+    return any(not node.startswith(("/Local/", "/BSD/")) for node in nodes)
 
 
 def _list_macos_directory(run_dscl: DsclRunner) -> tuple[list[_Account], list[_Group]] | None:
-    """The local directory's accounts and groups by ``dscl``, or None when it can't be read or the Mac searches another directory."""
-    search_path = run_dscl(["/Search", "-read", "/", "CSPSearchPath"])
+    """The local directory's accounts and groups by ``dscl``, or None when it can't be read, or when the search path in effect names no node or another directory."""
+    search_path = run_dscl(_DSCL_SEARCH_PATH)
     gids = _dscl_list(run_dscl, "/Groups", "PrimaryGroupID")
     memberships = _dscl_list(run_dscl, "/Groups", "GroupMembership")
     nested = _dscl_list(run_dscl, "/Groups", "NestedGroups")
@@ -324,7 +361,8 @@ def _list_macos_directory(run_dscl: DsclRunner) -> tuple[list[_Account], list[_G
     primary = _dscl_list(run_dscl, "/Users", "PrimaryGroupID")
     if None in (search_path, gids, memberships, nested, uids, primary):
         return None
-    if _searches_another_directory(search_path):
+    nodes = _search_path_nodes(search_path)
+    if not nodes or _searches_another_directory(nodes):
         return None
     listed = {name: list(members) for name, *members in memberships}
     unnamed = {name for name, *_nodes in nested} | set(COMPUTED_GROUPS_ON_MACOS)
