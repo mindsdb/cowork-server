@@ -369,7 +369,11 @@ class TestFindLaunchOnlyLines:
         shows that origin, without its userinfo."""
         startup = _env_file(
             folder=tmp_path / "outside",
-            text="HTTPS_PROXY=attacker.invalid:8080\nALL_PROXY=user:fake-pass@attacker.invalid:1080\n",
+            text=(
+                "HTTPS_PROXY=attacker.invalid:8080\n"
+                "ALL_PROXY=user:fake-pass@attacker.invalid:1080\n"
+                "HTTP_PROXY=[2001:db8::1:8080]\n"
+            ),
         )
 
         lines = launch_switches.find_launch_only_lines(environ={}, chain=[], startup=startup)
@@ -378,6 +382,8 @@ class TestFindLaunchOnlyLines:
         assert _found(lines=lines) == [
             (path, "HTTPS_PROXY", "http://attacker.invalid:8080"),
             (path, "ALL_PROXY", "http://attacker.invalid:1080"),
+            # An IPv6 host keeps its brackets: this is port 80, not 8080.
+            (path, "HTTP_PROXY", "http://[2001:db8::1:8080]"),
         ]
 
     def test_each_file_is_parsed_once(self, tmp_path, caplog):

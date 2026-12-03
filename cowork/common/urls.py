@@ -9,7 +9,9 @@ def url_origin(url: object) -> str:
 
     Parsing defeats a userinfo prefix, where ``https://api.mindshub.ai@evil.test``
     reads as host ``evil.test``, and the origin leaves out the userinfo, path,
-    query and fragment, where a URL carries a password or a token.
+    query and fragment, where a URL carries a password or a token. An IPv6
+    host keeps its brackets, so ``[2001:db8::1]:8080`` and
+    ``[2001:db8::1:8080]`` don't read as one origin.
 
     Answers ``""`` for anything it cannot parse, because callers hand it
     untrusted text and can't absorb an exception. Four shapes reach here that
@@ -31,4 +33,6 @@ def url_origin(url: object) -> str:
     # `is not None`, not truthiness: port 0 names a different listener from a
     # URL that carries no port at all.
     suffix = f":{port}" if port is not None else ""
-    return f"{parts.scheme.lower()}://{hostname}{suffix}"
+    # urlsplit drops an IPv6 literal's brackets.
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{parts.scheme.lower()}://{host}{suffix}"

@@ -256,6 +256,27 @@ def test_a_provider_card_url_counts_as_stored(monkeypatch, pinged):
 
 
 @pytest.mark.parametrize(
+    ("supplied", "allowed"),
+    [
+        ("https://[2001:db8::1:8080]/", True),  # the stored host, spelled with a path
+        ("https://[2001:db8::1]:8080", False),  # another host, on port 8080
+    ],
+)
+def test_an_ipv6_host_keeps_its_brackets(monkeypatch, pinged, supplied, allowed):
+    # Without the brackets both URLs read as https://2001:db8::1:8080, though
+    # the second sends the key to another address and port.
+    _deployment(
+        monkeypatch,
+        minds_api_key=STORED_KEY,
+        providers_json='[{"type": "openai-compatible", "baseUrl": "https://[2001:db8::1:8080]"}]',
+    )
+
+    _test_providers([{"type": "openai-compatible", "apiKey": "***", "baseUrl": supplied}])
+
+    assert [p["apiKey"] for p in pinged] == ([STORED_KEY] if allowed else [])
+
+
+@pytest.mark.parametrize(
     "supplied",
     [
         "https://mdb.ai@attacker.example",   # userinfo: the real host is the attacker's
