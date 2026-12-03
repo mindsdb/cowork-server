@@ -9785,13 +9785,14 @@ def _refused_by_the_listing(top: Path, folder: Path) -> str:
 #: casefolded ext4 folder ignore case, vfat and exFAT drop the dots at a
 #: name's end, a share a Windows server serves drops the spaces there too,
 #: vfat finds an entry by its 8.3 short name, and some filesystems take a
-#: name's composed and decomposed Unicode forms as one.
+#: name's composed and decomposed Unicode forms as one, such as café with
+#: its é as one code point (NFC) and as e and a combining acute accent (NFD).
 _SPELLINGS_OF_ONE_ENTRY = {
     "case": (".anton", ".ANTON"),
     "trailing-dot": (".anton", ".anton."),
     "trailing-space": (".anton", ".anton "),
     "short-name": (".anton", "ANTON~1"),
-    "unicode-form": ("café", "café"),
+    "unicode-form": ("caf\u00e9", "cafe\u0301"),
 }
 
 
@@ -9836,7 +9837,7 @@ _SPELLINGS_OF_A_FOLDER = {"case": ("SHARE", "share"), "short-name": ("SharedFold
 
 
 @posix_only
-@pytest.mark.parametrize("where", ["at", "inside"])
+@pytest.mark.parametrize("where", ["at", "inside", "at-further-down", "further-inside"])
 @pytest.mark.parametrize("spelling", _SPELLINGS_OF_A_FOLDER.values(), ids=_SPELLINGS_OF_A_FOLDER.keys())
 def test_another_spelling_of_the_folder_that_holds_another_accounts_fuse_mount_refuses_the_start(
     tmp_path, monkeypatch, spelling, where
@@ -9848,15 +9849,18 @@ def test_another_spelling_of_the_folder_that_holds_another_accounts_fuse_mount_r
     # knows the folder that holds the mount by its device and inode, not by
     # the spelling of its path, so a data folder at /X/share/x, or one at
     # /X/share with the mount inside it, refuses the start, naming the mount,
-    # with no lookup at or below it. Before, the gate compared spellings, an
+    # with no lookup at or below it. So does a mount further down, at
+    # /X/SHARE/sub/x, with the data folder at /X/share/sub/x or at /X/share,
+    # two levels above the mount. Before, the gate compared spellings, an
     # 8.3 short name was no spelling of SharedFolder to it, and it looked x
     # up, which reached that account's program, or passed a data folder with
     # that mount inside it.
     own, other = spelling
     base = Path(os.path.realpath(tmp_path))
-    top = base / own / "x"
+    below = ["sub"] if where.endswith(("further-down", "further-inside")) else []
+    top = base.joinpath(own, *below, "x")
     top.mkdir(parents=True)
-    data_folder = base / other / "x" / "vault" if where == "at" else base / other
+    data_folder = base.joinpath(other, *below, "x", "vault") if where.startswith("at") else base / other
     _no_look_at_or_below(monkeypatch, top)
     _lookups_find(monkeypatch, base / other, base / own)
 
@@ -9969,18 +9973,25 @@ def test_a_data_folder_not_made_yet_beside_another_accounts_fuse_mount_refuses_t
 
 
 @posix_only
-@pytest.mark.parametrize("variant", [".Anton", ".anton.", ".anton ", ".antón"])
+@pytest.mark.parametrize(
+    ("name", "variant"),
+    [(".anton", ".Anton"), (".anton", ".anton."), (".anton", ".anton "), ("caf\u00e9", "cafe\u0301")],
+    ids=["case", "trailing-dot", "trailing-space", "unicode-form"],
+)
 def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_from_another_accounts_mount(
-    start_gate_desktop, monkeypatch, variant
+    start_gate_desktop, monkeypatch, name, variant
 ):
     # A folder that lists both .anton and .Anton byte for byte keeps case,
-    # and one that lists .anton and .anton. keeps the dots at a name's end,
-    # so another account's mount on its own .Anton or .anton. lets the
-    # user's ~/.anton start.
-    anton_home = start_gate_desktop.anton_home
-    _listing_of(monkeypatch, anton_home.parent, sorted({*os.listdir(anton_home.parent), variant}))
+    # one that lists .anton and .anton. keeps the dots at a name's end, and
+    # one that lists café with its é as one code point (NFC) and as e and a
+    # combining acute accent (NFD) keeps the two Unicode forms apart, so
+    # another account's mount on its own .Anton, .anton. or NFD café lets
+    # the user's ~/.anton or NFC café start.
+    folder = start_gate_desktop.anton_home.parent / name
+    folder.mkdir(exist_ok=True)
+    _listing_of(monkeypatch, folder.parent, sorted({*os.listdir(folder.parent), variant}))
 
-    private_project.StartGate(tops=frozenset({str(anton_home.parent / variant)})).refuse([anton_home])
+    private_project.StartGate(tops=frozenset({str(folder.parent / variant)})).refuse([folder])
 
 
 @posix_only
