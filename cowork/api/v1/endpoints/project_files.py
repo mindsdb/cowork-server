@@ -768,7 +768,7 @@ def _require_artifact_folder_reader(
 
 
 def _require_artifact_folder_writer(
-    scoped: ScopedSession, project_name: str, rel_parts: tuple[str, ...], principal: Principal | None = None
+    scoped: ScopedSession, project_name: str, rel_parts: tuple[str, ...], principal: Principal | None
 ) -> str | None:
     """404 when a write or delete reaches a shared-root artifact folder the
     caller doesn't own: someone else's, or an existing ownerless one (an org
