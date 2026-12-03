@@ -37,6 +37,9 @@ BOT_SCOPE = "https://api.botframework.com/.default"
 # its default markdown shows only bold, italic and links. The Teams SDK marks it public preview, so
 # "markdown" is the fallback if Microsoft changes it.
 TEXT_FORMAT = "extendedmarkdown"
+# Extended markdown hides code holding a "<", as PROTECTED_n, and shows it escaped as "&lt;". A reply
+# with such code goes as plain text, which Teams shows as written and renders nothing in.
+PLAIN_FORMAT = "plain"
 
 # Teams takes a bot message up to about 100 KB counted in UTF-16, and Microsoft advises 80 KB. A reply
 # is split by its size after formatting: escaping tags can make a part four times longer.
@@ -46,6 +49,8 @@ MAX_PART_UNITS = 38_000
 _STARTS_A_BLOCK = re.compile(r"( {4}|\t)|\s*([-*+][ \t]|\d+[.)][ \t]|#|\||```|~~~|>)")
 # A "<" that could open an HTML tag or comment: <img, <svg, </p>, <!--, <?xml.
 _TAG_START = re.compile(r"<(?=[A-Za-z/!?])")
+# A "<" that could open a tag, after a backtick on the same line with none between: inline code.
+_INLINE_CODE_TAG = re.compile(r"`[^`\n]*<[A-Za-z/!?]")
 # A line that opens or closes a fenced code block: its fence and what follows it.
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 # Room first kept in each part for closing a code block the split cuts through and reopening it in the
@@ -63,6 +68,21 @@ def without_images(text: str) -> str:
     get wrong (an unclosed ```, escaped backticks, a backtick inside an attribute), so in code an
     image shows as a link and a tag starts with &lt;."""
     return _TAG_START.sub("&lt;", re.sub(r"!+(?=\[)", "", text))
+
+
+def has_code_with_tags(text: str) -> bool:
+    """Whether TEXT has code, fenced or inline, with a "<" that could open a tag. A miss either way is
+    safe: the reply goes out filtered, or as plain text."""
+    fence = None
+    for line in text.split("\n"):
+        match = _FENCE.fullmatch(line)
+        if fence is None and match and not (match[1][0] == "`" and "`" in match[2]):
+            fence = match[1]
+        elif fence and match and match[1][0] == fence[0] and len(match[1]) >= len(fence) and not match[2].strip():
+            fence = None
+        elif _TAG_START.search(line) if fence else _INLINE_CODE_TAG.search(line):
+            return True
+    return False
 
 
 def _units(text: str) -> int:
@@ -267,11 +287,14 @@ class TeamsClient:
 
         ``mention``, a member's (id, name), @mentions them ahead of the text, so Teams notifies them.
         ``stream_id``, from ``status``, posts it as that stream's final message instead. The text is
-        sent in Teams' extended markdown (TEXT_FORMAT). A text too long once formatted goes out as
-        that message and then further replies in the thread; one of those failing raises
-        TeamsPartlySent, since the first is out.
+        sent in Teams' extended markdown (TEXT_FORMAT), or as written in plain text when its code holds
+        a tag (PLAIN_FORMAT). A text too long once formatted goes out as that message and then further
+        replies in the thread; one of those failing raises TeamsPartlySent, since the first is out.
         """
-        first, *rest = split_text(without_images(text))
+        plain = has_code_with_tags(text)
+        text_format = PLAIN_FORMAT if plain else TEXT_FORMAT
+        # Plain text shows a fence as written, so one carried into the next part would be shown too.
+        first, *rest = _split(text, MAX_PART_UNITS) if plain else split_text(without_images(text))
         activity = MessageActivityInput(text=first)
         if mention:
             member_id, name = mention
@@ -282,7 +305,7 @@ class TeamsClient:
             activity = MessageActivityInput(text=f"{tag}{gap}{first}").add_mention(
                 Account(id=member_id, name=name), text=html.escape(name, quote=False), add_text=False
             )
-        activity = activity.with_text_format(TEXT_FORMAT)
+        activity = activity.with_text_format(text_format)
         conversations = self._conversations(service_url)
         if stream_id:
             activity.reply_to_id = activity_id
@@ -296,7 +319,7 @@ class TeamsClient:
         for posted, part in enumerate(rest, start=1):
             try:
                 await conversations.reply_to_activity(
-                    conversation_id, activity_id, MessageActivityInput(text=part).with_text_format(TEXT_FORMAT)
+                    conversation_id, activity_id, MessageActivityInput(text=part).with_text_format(text_format)
                 )
             except Exception as error:
                 raise TeamsPartlySent(posted) from error
