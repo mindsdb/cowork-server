@@ -74,6 +74,7 @@ import shutil
 import stat
 import sys
 import threading
+import unicodedata
 from collections.abc import Collection, Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -1963,26 +1964,35 @@ class StartGate:
         name, which the walk stood in. Its listing (_listed) reads its names
         as bytes and asks nothing of a mount on one of them, and a name it
         shows byte for byte is that entry, so where it shows both names byte
-        for byte they find two entries, and nothing more is looked at.
-        Otherwise, as where the walk's path spells the name another way, or
-        the user may search the folder but not list it, the entry ``theirs``
-        names is looked at by an lstat of its path as the table spells it, at
-        most once per start (seen), and compared with the walk's own entry
-        there by device and inode, which name a folder whatever spelling of
-        its path a look took. That look is the gate's only one off the walk's
-        way. The table's paths are the kernel's own, and the walk compares no
-        top inside another (_placed_tops), so no name on that path sat at or
-        below another account's mount when the gate read the table. A mount
-        that account makes on that entry after the gate read the table, such
-        as on its own home folder, gets the look, and a program there that
-        never answers holds the start. A look that ends as every lookup of
-        the user's ends there (_GATE_WALK_ENDS), such as at a folder removed
-        since the gate read the table, finds no entry the walk can stand in,
-        and any other error, such as EIO, raises _HolderUnseen, which names
-        that folder.
+        for byte they find two entries, and nothing more is looked at. That
+        holds but for two names that are one name once NFC-normalized and
+        case-folded (_fold_to_one_name): a CIFS share mounted with nocase
+        over a server that keeps case, or an ntfs3 disk mounted with nocase,
+        can list both SHARE and share and find SHARE's entry by either.
+        Otherwise, as for those names, where the walk's path spells the name
+        another way, or where the user may search the folder but not list
+        it, the entry ``theirs`` names is looked at by an lstat of its path
+        as the table spells it, at most once per start (seen), and compared
+        with the walk's own entry there by device and inode, which name a
+        folder whatever spelling of its path a look took. That look is the
+        gate's only one off the walk's way. The table's paths are the
+        kernel's own, and the walk compares no top inside another
+        (_placed_tops), so no name on that path sat at or below another
+        account's mount when the gate read the table. A mount that account
+        makes on that entry after the gate read the table, such as on its own
+        home folder, gets the look, and a program there that never answers
+        holds the start. A look that ends as every lookup of the user's ends
+        there (_GATE_WALK_ENDS), such as at a folder removed since the gate
+        read the table, finds no entry the walk can stand in, and any other
+        error, such as EIO, raises _HolderUnseen, which names that folder.
         """
         listed = _listed(os.path.join(*mine[:-1]), listings)
-        if listed is not None and os.fsencode(mine[-1]) in listed and os.fsencode(theirs[-1]) in listed:
+        if (
+            listed is not None
+            and os.fsencode(mine[-1]) in listed
+            and os.fsencode(theirs[-1]) in listed
+            and not _fold_to_one_name(mine[-1], theirs[-1])
+        ):
             return False
         holder = os.path.join(*theirs)
         if holder not in self.seen:
@@ -1998,6 +2008,15 @@ class StartGate:
             return False
         own = os.lstat(os.path.join(*mine))
         return self.seen[holder] == (own.st_dev, own.st_ino)
+
+
+def _fold_to_one_name(one: str, other: str) -> bool:
+    """Whether the names ``one`` and ``other`` are one name once NFC-normalized and case-folded, as a disk that ignores case and Unicode's form compares names; a name that isn't valid UTF-8 is compared byte for byte only."""
+    try:
+        folded = [unicodedata.normalize("NFC", os.fsencode(name).decode("utf-8")).casefold() for name in (one, other)]
+    except UnicodeDecodeError:
+        return one == other
+    return folded[0] == folded[1]
 
 
 def _shown_in_one_line(path: str) -> str:

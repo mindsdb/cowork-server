@@ -10086,6 +10086,42 @@ def test_the_start_gate_looks_at_nothing_of_another_accounts_where_the_folder_on
 
 
 @posix_only
+@pytest.mark.parametrize("spelling", [("SHARE", "share"), ("cafe\u0301", "caf\u00e9")], ids=["case", "unicode-form"])
+def test_a_folder_on_the_way_that_lists_two_names_that_fold_to_one_name_leaves_them_to_the_start_gates_look(
+    tmp_path, monkeypatch, spelling
+):
+    # A CIFS share mounted with nocase over a server that keeps case, or an
+    # ntfs3 disk mounted with nocase, can list both SHARE and share and
+    # still find SHARE's folder by a lookup of share. So two names that are
+    # one name once NFC-normalized and case-folded, such as SHARE and share,
+    # or café with its é as e and a combining acute accent (NFD) and as one
+    # code point (NFC), may find one folder though the folder above lists
+    # both, and the gate compares the two folders by device and inode. With
+    # another account's mount at /X/SHARE/x, the folder /X listing both
+    # names and a lookup of /X/share finding SHARE's folder, a data folder
+    # at /X/share/x/vault refuses the start, naming the mount, with no
+    # lookup at or below it. Before, the gate took the two listed names for
+    # two folders and looked x up, which reached that account's program.
+    own, other = spelling
+    base = Path(os.path.realpath(tmp_path))
+    top = base / own / "x"
+    top.mkdir(parents=True)
+    data_folder = base / other / "x" / "vault"
+    _listing_of(monkeypatch, base, [own, other])
+    _no_look_at_or_below(monkeypatch, top)
+    _lookups_find(monkeypatch, base / other, base / own)
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(top)})).refuse([data_folder])
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code.startswith(
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {top} sits at, above or inside "
+        f"{private_project.shown_from_home(data_folder)}, which Cowork keeps private to you."
+    )
+
+
+@posix_only
 def test_the_start_gate_looks_at_another_accounts_folder_once_per_start_and_at_nothing_below_it(tmp_path, monkeypatch):
     # Where the folder on the user's way can't be listed, such as a /home
     # the user may search but not list, the gate looks at the other
