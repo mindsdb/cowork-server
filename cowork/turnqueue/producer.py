@@ -1418,6 +1418,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                                 connector_drafts: bool = False,
                                 preview_checks: bool = False,
                                 host_tools: list[dict] | None = None,
+                                foreign_artifacts: list[str] | None = None,
                                 ui_locale: str | None = None,
                                 reasoning_effort: str | None = None,
                                 memory_off: bool = False):
@@ -1447,6 +1448,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     this server whatever the pod mounts, but without artifact.manage the
     caller may not change artifacts, and the turn end records nothing for a
     workspace that is not persistent. Channel turns never send them.
+    `foreign_artifacts` are the slugs of the project's artifacts that belong
+    to other members. The pod's agent refuses to change them. Sent only to a
+    turn with a writable workspace: no other turn changes artifacts.
     `ui_locale` is the app's language (cowork.common.ui_locale), which the
     pod's anton replies in when the user's message does not say; None for a
     turn with no request behind it.
@@ -1676,6 +1680,10 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               **({"preview_checks": True} if preview_checks and interactive else {}),
               # Tools this server runs for the pod; their answers come back on stdin.
               **({"host_tools": host_tools} if offered_host_tools else {}),
+              # Other members' artifacts, which the pod's agent refuses to change.
+              # An older controller or pod drops the key and nothing is refused.
+              **({"foreign_artifacts": foreign_artifacts}
+                 if foreign_artifacts and workspace_mode == "persistent" else {}),
               # False when the organization opted out of Jev: the pod's
               # completion check then never asks it. A controller that
               # predates the field drops it, and the pod keeps Jev on.
