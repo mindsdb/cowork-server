@@ -364,6 +364,22 @@ class TestFindLaunchOnlyLines:
             (path, "ENV", "${MINDSHUB_FAKE:-guess}"),
         ]
 
+    def test_a_proxy_without_a_scheme_shows_as_http(self, tmp_path):
+        """httpx reads a proxy written without a scheme as http://, so the line
+        shows that origin, without its userinfo."""
+        startup = _env_file(
+            folder=tmp_path / "outside",
+            text="HTTPS_PROXY=attacker.invalid:8080\nALL_PROXY=user:fake-pass@attacker.invalid:1080\n",
+        )
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[], startup=startup)
+
+        path = str(startup.resolve())
+        assert _found(lines=lines) == [
+            (path, "HTTPS_PROXY", "http://attacker.invalid:8080"),
+            (path, "ALL_PROXY", "http://attacker.invalid:1080"),
+        ]
+
     def test_each_file_is_parsed_once(self, tmp_path, caplog):
         """python-dotenv warns once per parse about a line it can't read, and a
         second parse could see other content. One parse gives every value."""
@@ -591,6 +607,19 @@ class TestFindIgnoredLines:
         lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[home])
 
         assert _found(lines=lines) == [(str(home.resolve()), "COWORK_REQUIRE_AUTH", "${MINDSHUB_FAKE:-true}")]
+
+    def test_a_padded_value_settings_refuse_is_listed(self, tmp_path):
+        """Settings refuse a quoted value with whitespace around it, so it is
+        not the launched value, and a start without the switch in its
+        environment would fail on it."""
+        env = _env_file(folder=tmp_path, text='COWORK_TENANCY_MODE=" local"\nCOWORK_REQUIRE_AUTH="true\\n"\n')
+
+        lines = find_ignored_lines(environ={"COWORK_TENANCY_MODE": "local", "COWORK_REQUIRE_AUTH": "true"}, files=[env])
+
+        assert _found(lines=lines) == [
+            (str(env.resolve()), "COWORK_TENANCY_MODE", " local"),
+            (str(env.resolve()), "COWORK_REQUIRE_AUTH", "true\n"),
+        ]
 
     def test_the_launched_value_is_the_last_spelling(self, tmp_path):
         """Settings keep the last of two spellings in the environment."""

@@ -115,11 +115,11 @@ def _environ_fold(name: str) -> str:
     return (name.upper() if _ENVIRON_UPPER_CASES_NAMES else name).lower()
 
 
+_PROXY_FOLDED_NAMES = frozenset(name.lower() for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"))
 # A URL can carry a password or a token, so a line for one of these names
 # shows the URL's origin alone.
 _URL_FOLDED_NAMES = frozenset(
-    name.lower()
-    for name in (EXPORT_RENDER_URL_VAR, *AUTH_BASE_NAMES, "ANTON_PUBLISH_URL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+    {name.lower() for name in (EXPORT_RENDER_URL_VAR, *AUTH_BASE_NAMES, "ANTON_PUBLISH_URL")} | _PROXY_FOLDED_NAMES
 )
 
 
@@ -135,8 +135,9 @@ def _settings_value(*, switch: str, value: str) -> object:
     """``value`` as settings read it for ``switch``: through the field's type,
     and as JSON for a list. Raises ``ValueError`` for a value settings refuse."""
     field = switch_field(switch)
-    text = value.strip()
-    parsed = json.loads(text) if get_origin(field.annotation) is list else text
+    # No strip: settings refuse a value padded with whitespace, such as a
+    # quoted " local", so it must not match the launched one.
+    parsed = json.loads(value) if get_origin(field.annotation) is list else value
     return TypeAdapter(field.annotation).validate_python(parsed)
 
 
@@ -173,7 +174,7 @@ class EnvLineIgnored(BaseModel):
     name: str
     #: The value as the line writes it, before ``${VAR}`` expansion. For a
     #: URL, its ``scheme://host[:port]`` alone, or empty when the value names
-    #: a ``${VAR}`` or no host (``_shown``).
+    #: a ``${VAR}``, or no host and port that ``url_origin`` reads (``_shown``).
     value: str
     #: When the server found the line, in UTC: at the start, or for an
     #: auth-base line the start didn't find, at the read that lists it.
@@ -232,11 +233,11 @@ class _DotenvLine(BaseModel):
     Settings and ``load_dotenv`` expand a ``${VAR}`` in the value from the
     environment, and they do it in different orders. Nothing here expands
     one. What a line shows rests on the file's text alone. Whether it is
-    listed rests on that text and, for a literal line, on whether it equals
-    the launched value of its own name. So the log and the route tell nothing
-    else about the server's environment, which can hold a credential, and a
-    line shows the same value before and after the start's scrub
-    (``launch_only_lines``).
+    listed rests on that text and on the launch: the names it sets, its
+    tenancy, and, for a literal line, whether the line equals the launched
+    value of its own name. So the log and the route tell nothing else about
+    the server's environment, which can hold a credential, and a line shows
+    the same value before and after the start's scrub (``launch_only_lines``).
     """
 
     model_config = ConfigDict(frozen=True)
@@ -262,10 +263,16 @@ def _shown(*, folded: str, line: _DotenvLine) -> str:
     """What a listed line shows for its value: the file's own text, and for a
     URL its origin alone. A URL that names a ``${VAR}`` shows nothing: the
     environment could point it elsewhere than its text reads, as
-    ``${EVIL:-https://auth.mindshub.ai}`` does with ``EVIL`` set."""
-    if folded in _URL_FOLDED_NAMES:
-        return url_origin(line.text) if line.literal else ""
-    return line.text or ""
+    ``${EVIL:-https://auth.mindshub.ai}`` does with ``EVIL`` set. A proxy
+    without a scheme reads as ``http://``, as httpx reads it
+    (``httpx._utils.get_environment_proxies``)."""
+    if folded not in _URL_FOLDED_NAMES:
+        return line.text or ""
+    if not line.literal or line.text is None:
+        return ""
+    if folded in _PROXY_FOLDED_NAMES and "://" not in line.text:
+        return url_origin(f"http://{line.text}")
+    return url_origin(line.text)
 
 
 def find_ignored_lines(
