@@ -582,6 +582,17 @@ def _warm_agent_runtime() -> None:
             logger.debug("agent runtime warm-up skipped %s", name, exc_info=True)
 
 
+async def _revoke_turn_keys() -> None:
+    from cowork.services.inference_key import revoke_held_inference_keys
+
+    try:
+        # Bounded by the revoke timeout, inside the desktop's SIGTERM grace. A no-op once
+        # the desktop's pre-stop request has revoked them.
+        await asyncio.to_thread(revoke_held_inference_keys)
+    except Exception:
+        logger.warning("Could not revoke turn keys at shutdown", extra={"event": "turn_key_revoke_failed"})
+
+
 async def _run_sealing_start_check(*, check: Callable[[], None]) -> None:
     """Run a sealing start check off the event loop, and log why it refused.
 
@@ -829,6 +840,9 @@ async def lifespan(app: FastAPI):
         await pause_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))
         if watchdog is not None:
             watchdog.stop()
+        # First, beside the turn drain, so a later step that raises can't skip it: a quit or
+        # restart would otherwise leave each turn key live for up to an hour.
+        revoking_turn_keys = asyncio.create_task(_revoke_turn_keys())
         # Early, so no draft request is still reading files or the database
         # while the steps below close them.
         await stop_draft_listener(draft_listener)
@@ -851,6 +865,7 @@ async def lifespan(app: FastAPI):
             await _end_remote_turns()
         else:
             _log_cancelled_turns(await registry.shutdown())
+        await revoking_turn_keys
 
         await _cancel_and_wait(getattr(app.state, "channel_ingress_reconciler", None))
         await _cancel_and_wait(getattr(app.state, "artifact_owner_backfill", None))
@@ -1445,6 +1460,7 @@ def create_app() -> FastAPI:
             "/api/v1/settings",
             "/api/v1/connectors/oauth",
             "/api/v1/capabilities",
+            "/api/v1/runtime-credential/minds/inference-key",
         ),
     )
 
