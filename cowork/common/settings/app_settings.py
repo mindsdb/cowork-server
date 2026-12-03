@@ -730,7 +730,8 @@ def _start_gate() -> StartGate | None:
 
 
 #: The start gate's one reading of the mount table (_start_gate), kept for
-#: the data folders the settings name (get_app_settings).
+#: the data folders the settings name (get_app_settings) and those the
+#: start's load of a ``.env`` file moves (load_env_file).
 _START_GATE = _start_gate()
 
 #: The ``.env`` chain the settings read (_env_file_chain), fixed at import.
