@@ -54,7 +54,7 @@ class Project(BaseSQLModel, table=True):
     # Who the project is shared with and who selected it (ENG-4943), read and
     # changed only through cowork.services.project_access. The cascades delete
     # them with the project on SQLite, for the reason above.
-    access_rows: list["ProjectAccess"] = Relationship(
+    sharing_rows: list["ProjectAccess"] = Relationship(
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
     selections: list["ProjectSelection"] = Relationship(

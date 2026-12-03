@@ -290,8 +290,8 @@ def _project_response(
     creator_id = project.created_by
     audience = viewing.audiences.get(project.id) if viewing.per_person else None
     # The org's General, or (MindsHub mode) a person's own: immutable.
-    is_general = project.name == GENERAL_PROJECT or bool(audience and audience.is_default)
-    can_change = not pending and not is_general and access.can_change(creator_id)
+    is_general = ProjectService(access.session).is_immutable_default(project)
+    can_change = not pending and not is_general and access.can_change_project(project, creator_id=creator_id)
     directory_is_external = ProjectService(access.session).directory_is_external(project)
     payload = {
         **project.model_dump(),
@@ -305,13 +305,10 @@ def _project_response(
             # projects root. A folder the user chose is theirs, not ours to move.
             can_rename=can_change and not directory_is_external,
             can_delete=can_change,
-            can_edit_instructions=not pending and access.can_change(project.created_by),
+            can_edit_instructions=not pending and access.can_change_project(project),
             directory_is_external=directory_is_external,
             can_share=bool(
-                audience is not None
-                and not pending
-                and not is_general
-                and audience.owner_user_id == viewing.user_id
+                audience is not None and not pending and project_sharing.can_share(project, audience, viewing.user_id)
             ),
         ),
     }
@@ -595,13 +592,9 @@ def _update_project(
                             status_code=status.HTTP_403_FORBIDDEN,
                             detail="The General project is immutable",
                         )
-                    access.require_change(
-                        (
-                            attribution.created_by_id
-                            if attribution is not None
-                            else current.created_by
-                        )
-                        or current.created_by,
+                    access.require_change_project(
+                        current,
+                        creator_id=attribution.created_by_id if attribution is not None else None,
                         detail="Only the project creator or an organization admin can rename this project",
                     )
                     updated, label_stage = service.stage_project_update(
@@ -630,13 +623,9 @@ def _update_project(
                             status_code=status.HTTP_403_FORBIDDEN,
                             detail="The General project is immutable",
                         )
-                    access.require_change(
-                        (
-                            attribution.created_by_id
-                            if attribution is not None
-                            else current.created_by
-                        )
-                        or current.created_by,
+                    access.require_change_project(
+                        current,
+                        creator_id=attribution.created_by_id if attribution is not None else None,
                         detail="Only the project creator or an organization admin can rename this project",
                     )
                     _guard_project_instructions_for_move(
@@ -787,8 +776,8 @@ def _deletable_project(session: ScopedSession, *, project_id: UUID, principal: P
             status_code=status.HTTP_403_FORBIDDEN,
             detail="The General project is immutable",
         )
-    SharedResourceAccess(session, principal).require_change(
-        project.created_by,
+    SharedResourceAccess(session, principal).require_change_project(
+        project,
         detail="Only the project creator or an organization admin can delete this project",
     )
     return project
@@ -800,18 +789,17 @@ def _project_owner_id(session: ScopedSession, project: Project) -> str | None:
 
 def _give_back_before_delete(
     session: ScopedSession, *, project_id: UUID, principal: Principal | None
-) -> list[dict]:
+) -> None:
     """MindsHub mode (ENG-4943): give every other person's conversations, and
     the artifacts they own, back to their own `personal-<project>` before the
     project is deleted, instead of deleting them with it. Their owner is the
     project's: what is theirs goes with it."""
     if not visibility_applies(session.scope):
-        return []
+        return
     from cowork.services.project_give_back import give_back_for_delete
 
     project = _deletable_project(session, project_id=project_id, principal=principal)
-    owner_id = _project_owner_id(session, project)
-    return give_back_for_delete(ProjectService(session), project, owner_id).as_list()
+    give_back_for_delete(ProjectService(session), project, _project_owner_id(session, project))
 
 
 @router.get("/{project_id}/delete-impact", response_model=ProjectDeleteImpact)
@@ -867,8 +855,8 @@ def _take_down_plan(session: ScopedSession, *, project_id: UUID, principal: Prin
                 detail="The General project is immutable",
             )
         if session.scope.org_mode:
-            SharedResourceAccess(session, principal).require_change(
-                project.created_by,
+            SharedResourceAccess(session, principal).require_change_project(
+                project,
                 detail="Only the project creator or an organization admin can delete this project",
             )
         service._refuse_while_others_use(project_id)
@@ -1029,8 +1017,8 @@ def _delete_project(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="The General project is immutable",
             )
-        access.require_change(
-            project.created_by,
+        access.require_change_project(
+            project,
             detail="Only the project creator or an organization admin can delete this project",
         )
 
@@ -1183,8 +1171,8 @@ def _delete_project(
             # Re-read after waiting for all resource locks. Any writer that won
             # before the guard is now reflected in both bytes and attribution.
             project = service.get_project(project_id)
-            access.require_change(
-                project.created_by,
+            access.require_change_project(
+                project,
                 detail="Only the project creator or an organization admin can delete this project",
             )
             instructions_path = Path(project.path) / ".anton" / "anton.md"
@@ -1280,18 +1268,11 @@ def _project_org_refusal() -> str:
 
 
 def _sharing_view(session: ScopedSession, project: Project) -> dict:
-    service = ProjectService(session)
     audience = project_sharing.project_audience(session, project)
     user_id = session.scope.user_id
     return {
         "access": project_sharing.access_view(audience, user_id),
-        "capabilities": {
-            "canShare": bool(
-                audience.owner_user_id
-                and audience.owner_user_id == user_id
-                and not service.is_immutable_default(project)
-            )
-        },
+        "capabilities": {"canShare": project_sharing.can_share(project, audience, user_id)},
     }
 
 
@@ -1357,11 +1338,8 @@ async def set_project_sharing(
     team means everyone, and a person added must be a member of the org. A
     refusal that rests on what MindsHub couldn't answer is a 503. Clears the
     migration's notice. ``notify`` posts a notice to each person added."""
-    from cowork.services.mindshub_client import (
-        PERMISSIONS_UNREACHABLE,
-        TEAMS_UNREACHABLE,
-        MindsHubUnreachable,
-    )
+    from cowork.api.v1.endpoints.skill_sharing import refuse_foreign_teams
+    from cowork.services.mindshub_client import PERMISSIONS_UNREACHABLE, MindsHubUnreachable
     from cowork.services.publish import ShareOrgRequired
     from cowork.services.skill_sharing import (
         default_team_as_org,
@@ -1381,16 +1359,7 @@ async def set_project_sharing(
     teams = default_team_as_org(team_ids, viewer.default_team_id)
     org_allowed = bool(body.org_allowed or teams.named_default)
     team_ids = teams.team_ids
-    added_teams = [t for t in team_ids if t not in stored.allowed_team_ids]
-    if added_teams and not viewer.teams_known:
-        raise MindsHubUnreachable(TEAMS_UNREACHABLE)
-    if added_teams and not viewer.is_admin:
-        foreign = [t for t in added_teams if t not in viewer.team_ids]
-        if foreign:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"You can only share with teams you belong to: {', '.join(foreign)}.",
-            )
+    refuse_foreign_teams(viewer, [t for t in team_ids if t not in stored.allowed_team_ids])
     if org_allowed and not stored.org_allowed and not viewer.can_share_artifacts_org:
         if not viewer.permissions_known:
             raise MindsHubUnreachable(PERMISSIONS_UNREACHABLE)
@@ -1401,7 +1370,9 @@ async def set_project_sharing(
     added_people = [u for u in user_ids if u not in stored.allowed_user_ids]
     if added_people:
         await members_checked(members, added=added_people, refusal=PEOPLE_OUTSIDE_ORG_REFUSAL)
-    return await run_db(
+    # A file store unit: the save gives back the conversations of anyone it
+    # takes out of the project, which moves their folders.
+    return await run_efs_unit(
         partial(
             _save_project_sharing,
             project_id=project_id,
@@ -1423,12 +1394,15 @@ def _save_project_sharing(
     user_ids: tuple[str, ...],
     notify: list[str],
 ) -> dict:
+    from cowork.services.project_give_back import give_back_unshared
+
     project = _owned_project(session, project_id)
+    owner_id = _project_owner_id(session, project)
     try:
         project_sharing.stage_audience(
             session,
             project,
-            owner_user_id=_project_owner_id(session, project),
+            owner_user_id=owner_id,
             org_allowed=org_allowed,
             team_ids=team_ids,
             user_ids=user_ids,
@@ -1437,6 +1411,9 @@ def _save_project_sharing(
     except Exception:
         session.rollback()
         raise
+    # Whoever the save took out gets their conversations back now, so none
+    # of them keeps working in a project no longer shared with them.
+    give_back_unshared(ProjectService(session), project, owner_id)
     if notify:
         _notify_shared(session, project, notify)
     return _sharing_view(session, project)

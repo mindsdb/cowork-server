@@ -779,7 +779,11 @@ class MemoryService:
         ]
         items.extend(_managed_responses())
 
-        projects = list(self.session.exec(self.session.select(Project)).all())
+        # Only the projects the caller can see: in MindsHub mode a project is
+        # private until shared (ENG-4943), and so is its memory.
+        from cowork.services.project_access import visible_projects
+
+        projects = visible_projects(self.session, self.session.exec(self.session.select(Project)).all())
         visible = {project.id for project in projects}
         stores: dict[UUID, ProjectMemoryStore]
         if policy.shared:

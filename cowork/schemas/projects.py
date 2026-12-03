@@ -129,6 +129,7 @@ class ReturnedWork(BaseModel):
     user_id: str
     conversations: int = 0
     artifacts: int = 0
+    schedules: int = 0
 
 
 class ProjectDeleteImpact(BaseModel):

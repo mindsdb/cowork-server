@@ -372,6 +372,22 @@ class SharedResourceAccess:
             creator_id and self.actor_id and creator_id == self.actor_id
         )
 
+    def can_change_project(self, project, *, creator_id: str | None = None) -> bool:
+        """Whether the caller may rename, delete or reconfigure ``project``.
+        In MindsHub mode its owner alone (ENG-4943): a project is private
+        until shared, and an admin gets no extra access to one. Elsewhere its
+        creator or an org admin, as can_change, with ``creator_id`` (the
+        attribution's) before the row's."""
+        from cowork.services.project_access import owns_project, visibility_applies
+
+        if visibility_applies(self.session.scope):
+            return self._principal_matches_scope() and owns_project(self.session, project)
+        return self.can_change(creator_id or project.created_by)
+
+    def require_change_project(self, project, *, detail: str, creator_id: str | None = None) -> None:
+        if not self.can_change_project(project, creator_id=creator_id):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
     def require_actor(self) -> None:
         if self.org_mode:
             self._require_actor()

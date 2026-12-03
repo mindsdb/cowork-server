@@ -14,8 +14,11 @@ sharing and their published pages.
 - ``give_back_artifact``: one artifact of the project's shared root.
 - ``give_back_for_delete``: everything of other people's in a project about
   to be deleted.
+- ``give_back_unshared``: the conversations of people a sharing save took
+  out of a project, as soon as the owner saves.
 - ``give_back_stranded``: a person's conversations in projects they can no
-  longer see, when their project list is computed.
+  longer see, when their project list is computed (anyone the save couldn't
+  tell about, such as someone who left one of the project's teams).
 
 File store work, so each runs in a file store unit (run_efs_unit).
 """
@@ -48,13 +51,14 @@ class Returned:
     user_id: str
     conversations: int = 0
     artifacts: int = 0
-    project_id: UUID | None = None
+    schedules: int = 0
 
     def as_dict(self) -> dict:
         return {
             "user_id": self.user_id,
             "conversations": self.conversations,
             "artifacts": self.artifacts,
+            "schedules": self.schedules,
         }
 
 
@@ -190,6 +194,18 @@ def _others_artifacts(service: ProjectService, project: Project, actor_id: str) 
     }
 
 
+def _others_schedules(service: ProjectService, project: Project, actor_id: str) -> list:
+    from cowork.models.schedule import Schedule
+
+    return [
+        s
+        for s in service.session.exec(
+            service.session.select(Schedule).where(Schedule.project_id == project.id)
+        ).all()
+        if s.created_by and s.created_by != actor_id
+    ]
+
+
 def delete_impact(service: ProjectService, project: Project, actor_id: str) -> GiveBack:
     """What deleting ``project`` would give back, without moving anything."""
     impact = GiveBack()
@@ -197,13 +213,15 @@ def delete_impact(service: ProjectService, project: Project, actor_id: str) -> G
         impact.of(conversation.created_by).conversations += 1
     for owner in _others_artifacts(service, project, actor_id).values():
         impact.of(owner).artifacts += 1
+    for schedule in _others_schedules(service, project, actor_id):
+        impact.of(schedule.created_by).schedules += 1
     return impact
 
 
 def give_back_for_delete(service: ProjectService, project: Project, actor_id: str) -> GiveBack:
     """Give everything of other people's in ``project`` back to them, before
     the project is deleted: their conversations (with the artifacts they own),
-    then any other artifact they own in its shared root."""
+    any other artifact they own in its shared root, and their schedules."""
     returned = GiveBack()
     destinations: dict[str, Project] = {}
 
@@ -219,16 +237,46 @@ def give_back_for_delete(service: ProjectService, project: Project, actor_id: st
         entry = returned.of(owner)
         entry.conversations += 1
         entry.artifacts += moved
-        entry.project_id = dest.id
     from cowork.services.task_objects import TaskObjectService
 
     for slug, owner in _others_artifacts(service, project, actor_id).items():
         dest = dest_for(owner)
         if TaskObjectService(service.session).give_back_artifact(project, dest, slug) is not None:
-            entry = returned.of(owner)
-            entry.artifacts += 1
-            entry.project_id = dest.id
+            returned.of(owner).artifacts += 1
+    # Their schedules too: the project's delete would otherwise take them
+    # with it (Project.schedules cascades).
+    for schedule in _others_schedules(service, project, actor_id):
+        schedule.project_id = dest_for(schedule.created_by).id
+        service.session.add(schedule)
+        returned.of(schedule.created_by).schedules += 1
+    service.session.commit()
     return returned
+
+
+def give_back_unshared(service: ProjectService, project: Project, owner_id: str | None) -> int:
+    """Give back the conversations of everyone a sharing save just took out
+    of ``project``: anyone but its owner who isn't named in its audience now,
+    while it isn't shared with everyone. Someone it is still shared with
+    through a team may be in that team, which only MindsHub can say for them:
+    their conversations stay until their own listing (give_back_stranded).
+    Returns how many conversations moved."""
+    from cowork.services.project_access import project_audience
+
+    audience = project_audience(service.session, project)
+    if audience.org_allowed or audience.allowed_team_ids:
+        return 0
+    keep = {u.lower() for u in audience.allowed_user_ids}
+    moved = 0
+    destinations: dict[str, Project] = {}
+    for conversation in _others_conversations(service, project, owner_id or ""):
+        user_id = conversation.created_by
+        if user_id.lower() in keep:
+            continue
+        if user_id not in destinations:
+            destinations[user_id] = personal_project_for(service, user_id, project)
+        give_back_conversation(service, conversation, project, destinations[user_id])
+        moved += 1
+    return moved
 
 
 def stranded_project_ids(service: ProjectService, visible_ids: set[UUID]) -> set[UUID]:
@@ -237,7 +285,7 @@ def stranded_project_ids(service: ProjectService, visible_ids: set[UUID]) -> set
     with teams is left out while the person's teams are unknown (MindsHub
     couldn't be asked): it may well be theirs to see, and an outage must
     never move anyone's work."""
-    from cowork.services.project_access import current_viewer
+    from cowork.services.project_access import current_viewer, lost_access
 
     session = service.session
     user_id = session.scope.user_id
@@ -255,11 +303,7 @@ def stranded_project_ids(service: ProjectService, visible_ids: set[UUID]) -> set
     projects = [p for pid in candidates if (p := session.get(Project, pid)) is not None]
     by_id = audiences(session, projects)
     viewer = current_viewer(session.scope)
-    return {
-        p.id
-        for p in projects
-        if not by_id[p.id].allowed_team_ids or viewer.teams_known()
-    }
+    return {p.id for p in projects if lost_access(viewer, by_id[p.id])}
 
 
 def give_back_stranded(service: ProjectService, project_ids: set[UUID]) -> int:

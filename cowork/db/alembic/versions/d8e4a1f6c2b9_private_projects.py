@@ -8,14 +8,18 @@ Every existing project of an org gets its audience, so nothing teams already
 work on together disappears:
 
 - The org's General (``general``) is shared with everyone, owned by nobody.
-- A project someone other than its creator has worked in (a conversation, or
-  an artifact owner record, of someone else's) is shared with everyone, and
-  its owner gets a one-time notice saying so (``shared_notice``).
+- A project someone other than its creator has worked in (a conversation, an
+  artifact owner record, a schedule or a channel binding of someone else's)
+  is shared with everyone, and its owner gets a one-time notice saying so
+  (``shared_notice``).
 - A project with no recorded creator stays shared with everyone, no notice.
 - Any other project is private to its creator.
 
 Desktop rows (no org) get nothing: sharing never applies there. Idempotent:
 a project that already has a row keeps it.
+
+Each person who has worked in an org keeps the org's selected project
+(``Project.is_active``) as their own selection, where they can still see it.
 
 Revision ID: d8e4a1f6c2b9
 Revises: 520cc442e726
@@ -69,10 +73,27 @@ _projects = sa.table(
     sa.column("org_id", sa.String()),
     sa.column("created_by", sa.String()),
 )
+_projects_active = sa.table(
+    "projects",
+    sa.column("id", sa.Uuid()),
+    sa.column("org_id", sa.String()),
+    sa.column("is_active", sa.Boolean()),
+    sa.column("modified_at", sa.DateTime(timezone=True)),
+)
 _conversations = sa.table(
     "conversations",
     sa.column("project_id", sa.Uuid()),
+    sa.column("org_id", sa.String()),
     sa.column("created_by", sa.String()),
+)
+# Other work that ties someone to a project: (table, its project column).
+_OTHER_WORK = (("schedules", "project_id"), ("channel_bindings", "anton_project_id"))
+_selections = sa.table(
+    "project_selections",
+    sa.column("id", sa.Uuid()),
+    sa.column("project_id", sa.Uuid()),
+    sa.column("org_id", sa.String()),
+    sa.column("user_id", sa.String()),
 )
 _attributions = sa.table(
     "shared_resource_attributions",
@@ -134,6 +155,16 @@ def backfill(conn) -> int:
         project_id = _project_of_key(row.resource_key)
         if project_id is not None:
             workers[project_id].add(row.created_by_id)
+    for table_name, project_column in _OTHER_WORK:
+        if not _has_table(table_name):
+            continue
+        table = sa.table(table_name, sa.column(project_column, sa.Uuid()), sa.column("created_by", sa.String()))
+        for row in conn.execute(
+            sa.select(table.c[project_column], table.c.created_by)
+            .where(table.c.created_by.is_not(None), table.c[project_column].is_not(None))
+            .distinct()
+        ).all():
+            workers[row[0]].add(row.created_by)
     rows = []
     for project in projects:
         if project.id in have:
@@ -162,6 +193,47 @@ def backfill(conn) -> int:
         )
     if rows:
         conn.execute(sa.insert(_access), rows)
+    return len(rows)
+
+
+def seed_selections(conn) -> int:
+    """Each person who has a conversation in an org keeps the org's selected
+    project as their own, where they can still see it (it is shared with
+    everyone, or theirs). Returns how many selections it wrote."""
+    active: dict[str, UUID] = {}
+    for row in conn.execute(
+        sa.select(_projects_active.c.id, _projects_active.c.org_id)
+        .where(_projects_active.c.org_id.is_not(None), _projects_active.c.is_active.is_(True))
+        .order_by(_projects_active.c.modified_at.desc())
+    ).all():
+        active.setdefault(row.org_id, row.id)
+    if not active:
+        return 0
+    audience = {
+        row.project_id: row
+        for row in conn.execute(
+            sa.select(_access.c.project_id, _access.c.owner_user_id, _access.c.org_allowed).where(
+                _access.c.project_id.in_(list(active.values()))
+            )
+        ).all()
+    }
+    have = {(row.org_id, row.user_id) for row in conn.execute(sa.select(_selections.c.org_id, _selections.c.user_id)).all()}
+    rows = []
+    for row in conn.execute(
+        sa.select(_conversations.c.org_id, _conversations.c.created_by)
+        .where(_conversations.c.org_id.is_not(None), _conversations.c.created_by.is_not(None))
+        .distinct()
+    ).all():
+        project_id = active.get(row.org_id)
+        seen = audience.get(project_id)
+        if project_id is None or (row.org_id, row.created_by) in have or seen is None:
+            continue
+        if not (seen.org_allowed or seen.owner_user_id == row.created_by):
+            continue
+        rows.append({"id": uuid4(), "project_id": project_id, "org_id": row.org_id, "user_id": row.created_by})
+        have.add((row.org_id, row.created_by))
+    if rows:
+        conn.execute(sa.insert(_selections), rows)
     return len(rows)
 
 
@@ -212,6 +284,7 @@ def upgrade() -> None:
             sa.Column("owner_only", sa.Boolean(), nullable=False, server_default=sa.false()),
         )
     backfill(op.get_bind())
+    seed_selections(op.get_bind())
 
 
 def downgrade() -> None:

@@ -1455,6 +1455,17 @@ class ResponsesHandler:
                 reasoning_effort=request.reasoning_effort,
             )
 
+        # MindsHub mode (ENG-4943): a conversation in a project its owner
+        # stopped sharing with this person takes no more turns there. Their
+        # next project listing gives it back to their own personal-<project>.
+        from cowork.services.project_access import has_lost_access
+
+        if has_lost_access(session, conversation.project_id):
+            raise HTTPException(
+                status_code=404,
+                detail="This conversation's project is no longer shared with you",
+            )
+
         conversation_id = conversation.id
         side = ComparisonService(session).contained_side(conversation)
         comparison_pin = _ComparisonPin(side.model, side.reasoning_effort) if side is not None else None

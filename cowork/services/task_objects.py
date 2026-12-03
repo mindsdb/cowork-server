@@ -204,14 +204,6 @@ class TaskObjectService:
         dest_base = _artifacts_base(dest)
         dest_base.mkdir(parents=True, exist_ok=True)
         org_mode = self._org_mode
-        # Lazy, like artifact_ownership below. With live apps on, an app's
-        # shares, received mark and launches name its folder by project and
-        # slug, so they follow the folder.
-        from cowork.code_sandbox import live_apps_on
-
-        live_apps = live_apps_on()
-        if live_apps:
-            from cowork.services.live_apps import follow_moved_app
         creator = str(conversation.created_by) if conversation.created_by else None
         src_root = None
         resolutions: dict = {}
@@ -248,24 +240,14 @@ class TaskObjectService:
                         source.id, row.ref, resolution.state,
                     )
                     continue
-            dest_slug = self._unique_slug(dest_base, row.ref, conversation.id)
             try:
-                shutil.move(str(src_folder), str(dest_base / dest_slug))
+                dest_slug = self._move_artifact_folder(source, dest, row.ref, suffix_id=conversation.id)
             except OSError:
                 logger.warning("Could not move artifact %r to project %r", row.ref, dest.name, exc_info=True)
                 continue
             if org_mode:
                 rekeys.append((row.ref, dest_slug))
             moved_folders.append((src_folder, dest_base / dest_slug))
-            if live_apps:
-                follow_moved_app(
-                    self.session,
-                    partition_id=str(source.org_id),
-                    source_project_id=source.id,
-                    old_slug=row.ref,
-                    dest_project_id=dest.id,
-                    new_slug=dest_slug,
-                )
             row.project_id = dest.id
             row.ref = dest_slug
             self.session.add(row)
@@ -290,27 +272,12 @@ class TaskObjectService:
         owns it. Returns its slug in ``dest``, or None when there was no
         folder to move.
         """
-        src_base = _artifacts_base(source)
-        dest_base = _artifacts_base(dest)
-        src_folder = src_base / slug
+        src_folder = _artifacts_base(source) / slug
         if not src_folder.is_dir() or src_folder.is_symlink():
             return None
+        dest_base = _artifacts_base(dest)
         dest_base.mkdir(parents=True, exist_ok=True)
-        dest_slug = self._unique_slug(dest_base, slug, dest.id)
-        shutil.move(str(src_folder), str(dest_base / dest_slug))
-        from cowork.code_sandbox import live_apps_on
-
-        if live_apps_on():
-            from cowork.services.live_apps import follow_moved_app
-
-            follow_moved_app(
-                self.session,
-                partition_id=str(source.org_id),
-                source_project_id=source.id,
-                old_slug=slug,
-                dest_project_id=dest.id,
-                new_slug=dest_slug,
-            )
+        dest_slug = self._move_artifact_folder(source, dest, slug, suffix_id=dest.id)
         for row in self.session.exec(
             self.session.select(TaskObject).where(
                 TaskObject.project_id == source.id,
@@ -336,6 +303,29 @@ class TaskObjectService:
             actor=str(self.session.scope.user_id),
             conversation_id=None,
         )
+        return dest_slug
+
+    def _move_artifact_folder(self, source: Project, dest: Project, slug: str, *, suffix_id: UUID) -> str:
+        """Move ``slug``'s folder from ``source``'s artifacts into ``dest``'s
+        under a free slug, and return that slug. With live apps on, an app's
+        shares, received mark and launches name its folder by project and
+        slug, so they follow it. Raises OSError when the folder can't move."""
+        dest_base = _artifacts_base(dest)
+        dest_slug = self._unique_slug(dest_base, slug, suffix_id)
+        shutil.move(str(_artifacts_base(source) / slug), str(dest_base / dest_slug))
+        from cowork.code_sandbox import live_apps_on
+
+        if live_apps_on():
+            from cowork.services.live_apps import follow_moved_app
+
+            follow_moved_app(
+                self.session,
+                partition_id=str(source.org_id),
+                source_project_id=source.id,
+                old_slug=slug,
+                dest_project_id=dest.id,
+                new_slug=dest_slug,
+            )
         return dest_slug
 
     def _follow_moved_folders(

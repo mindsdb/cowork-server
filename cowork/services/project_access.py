@@ -30,7 +30,8 @@ selected project (``project_selections``), instead of the org-wide
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
@@ -81,6 +82,7 @@ class ProjectAudience:
     allowed_user_ids: tuple[str, ...] = ()
     shared_notice: bool = False
     is_default: bool = False
+    project_id: UUID | None = None
 
     @property
     def mode(self) -> AccessMode:
@@ -97,10 +99,13 @@ def audience_for(project: Project, row: ProjectAccess | None) -> ProjectAudience
     row and no recorded creator predates attribution; it stays org-wide, as
     the migration leaves such a project, so nothing disappears."""
     if is_org_general(project):
-        return ProjectAudience(owner_user_id=None, org_allowed=True)
+        return ProjectAudience(owner_user_id=None, org_allowed=True, project_id=project.id)
     if row is None:
-        return ProjectAudience(owner_user_id=project.created_by, org_allowed=not project.created_by)
+        return ProjectAudience(
+            owner_user_id=project.created_by, org_allowed=not project.created_by, project_id=project.id
+        )
     return ProjectAudience(
+        project_id=project.id,
         owner_user_id=row.owner_user_id or project.created_by,
         org_allowed=bool(row.org_allowed),
         allowed_team_ids=tuple(row.allowed_team_ids or ()),
@@ -121,6 +126,9 @@ class ProjectViewer:
     user_id: str | None
     org_id: str | None = None
     bearer_token: str = field(default="", repr=False)
+    # Background work (acting_for_standing_work): projects the person set it
+    # up in, whose team sharing counts while their teams can't be read.
+    standing_project_ids: frozenset[UUID] = frozenset()
     _team_ids: frozenset[str] | None = field(default=None, repr=False)
     _teams_known: bool = field(default=False, repr=False)
 
@@ -150,7 +158,9 @@ class ProjectViewer:
             return True
         if not audience.allowed_team_ids:
             return False
-        return not self.team_ids().isdisjoint(audience.allowed_team_ids)
+        if not self.team_ids().isdisjoint(audience.allowed_team_ids):
+            return True
+        return audience.project_id in self.standing_project_ids and not self.teams_known()
 
 
 def _read_team_ids(viewer: ProjectViewer) -> tuple[frozenset[str], bool]:
@@ -201,6 +211,28 @@ async def bind_project_viewer(
     _bound_viewer.set(
         ProjectViewer(user_id=scope.user_id, org_id=scope.org_id, bearer_token=caller_bearer(request))
     )
+
+
+@contextmanager
+def acting_for_standing_work(scope: TenantScope, project_id: UUID | None) -> Iterator[None]:
+    """Background work (a scheduled run, a channel's message) acting for the
+    person who set it up in ``project_id``. There is no request to read their
+    MindsHub teams with, so a project shared with teams counts as shared with
+    them, as it was when they set the work up there. A project that is no
+    longer shared with them at all (not with everyone, not naming them, with
+    no team) is still refused."""
+    if project_id is None or not visibility_applies(scope):
+        yield
+        return
+    token = _bound_viewer.set(
+        ProjectViewer(
+            user_id=scope.user_id, org_id=scope.org_id, standing_project_ids=frozenset({project_id})
+        )
+    )
+    try:
+        yield
+    finally:
+        _bound_viewer.reset(token)
 
 
 def current_viewer(scope: TenantScope) -> ProjectViewer:
@@ -270,6 +302,28 @@ def visible_project_or_none(session: ScopedSession, project_id: UUID | None) -> 
         return None
     project = session.get(Project, project_id)
     return project if is_visible(session, project) else None
+
+
+def lost_access(viewer: ProjectViewer, audience: ProjectAudience) -> bool:
+    """Whether ``viewer`` can't see a project with ``audience``, and that is
+    known. A project shared with teams reads as lost only once MindsHub has
+    said which teams the viewer is in: an outage must never take anyone's
+    work away."""
+    if viewer.sees(audience):
+        return False
+    return not audience.allowed_team_ids or viewer.teams_known()
+
+
+def has_lost_access(session: ScopedSession, project_id: UUID | None) -> bool:
+    """Whether the session's person may no longer work in ``project_id``,
+    which they may hold a conversation in from before it was unshared. False
+    outside MindsHub mode."""
+    if project_id is None or not visibility_applies(session.scope):
+        return False
+    project = session.get(Project, project_id)
+    if project is None:
+        return False
+    return lost_access(current_viewer(session.scope), project_audience(session, project))
 
 
 def owns_project(session: ScopedSession, project: Project) -> bool:
@@ -362,6 +416,19 @@ def selected_project_id(session: ScopedSession, *, default_id: UUID | None) -> U
 
 
 # ── what the API shows ────────────────────────────────────────────────────
+
+
+def can_share(project: Project, audience: ProjectAudience, user_id: str | None) -> bool:
+    """Whether ``user_id`` may change who ``project`` is shared with: its
+    owner, on any project but a General (the org's or a person's own)."""
+    from cowork.services.projects import GENERAL_PROJECT, is_own_general
+
+    return bool(
+        user_id
+        and audience.owner_user_id == user_id
+        and project.name != GENERAL_PROJECT
+        and not is_own_general(project.name)
+    )
 
 
 def display_label_for(project: Project, audience: ProjectAudience) -> str:

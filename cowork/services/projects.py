@@ -810,8 +810,9 @@ class ProjectService:
         """Every project in scope the person can see, comparison sandboxes
         included (cowork.services.project_access.visible_projects).
 
-        Lookups and filesystem inventories need the sandboxes. Anything that
-        shows projects to a person uses `list_visible_projects`.
+        Lookups need the sandboxes. Anything that shows projects to a person
+        uses `list_visible_projects`; work on the whole partition (filesystem
+        inventories, give-back) uses `list_org_projects`.
         """
         from cowork.services.project_access import visible_projects
 

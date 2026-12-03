@@ -39,6 +39,7 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
 from cowork.models.project_access import ProjectAccess, ProjectSelection
+from cowork.models.schedule import Schedule
 from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.services import project_access
 from cowork.services.project_access import (
@@ -340,10 +341,10 @@ def test_deleting_a_shared_project_gives_other_peoples_work_back(db):
     _owned_artifact(db, project, ALICE, "alices-chart")
 
     impact = delete_impact(alice, alice.get_project(project.id), ALICE).as_list()
-    assert impact == [{"user_id": BOB, "conversations": 1, "artifacts": 2}]
+    assert impact == [{"user_id": BOB, "conversations": 1, "artifacts": 2, "schedules": 0}]
 
     returned = give_back_for_delete(alice, alice.get_project(project.id), ALICE).as_list()
-    assert returned == [{"user_id": BOB, "conversations": 1, "artifacts": 2}]
+    assert returned == [{"user_id": BOB, "conversations": 1, "artifacts": 2, "schedules": 0}]
 
     with Session(db) as raw:
         moved = raw.get(Conversation, bob_conversation.id)
@@ -436,6 +437,73 @@ def test_an_outage_never_gives_back_work_in_a_team_project(db):
         assert stranded_project_ids(bob, {p.id for p in bob.list_projects()}) == {project.id}
 
 
+def test_lost_access_is_known_only_once_the_persons_teams_are(db):
+    from cowork.services.project_access import has_lost_access
+
+    project = _svc(db, ALICE).create_project("team-work")
+    _share(db, project, teams=[TEAM_ENG])
+    with _viewer_in_teams(BOB, [], known=False):
+        assert has_lost_access(_svc(db, BOB).session, project.id) is False
+    with _viewer_in_teams(BOB, [TEAM_OPS]):
+        assert has_lost_access(_svc(db, BOB).session, project.id) is True
+    with _viewer_in_teams(BOB, [TEAM_ENG]):
+        assert has_lost_access(_svc(db, BOB).session, project.id) is False
+    _share(db, project)
+    # Not shared at all: lost, whatever MindsHub says.
+    with _viewer_in_teams(BOB, [], known=False):
+        assert has_lost_access(_svc(db, BOB).session, project.id) is True
+    assert has_lost_access(_svc(db, ALICE).session, project.id) is False
+
+
+def test_background_work_reaches_a_team_project_its_person_set_it_up_in(db):
+    from cowork.services.conversations import ConversationService
+    from cowork.services.project_access import acting_for_standing_work
+
+    shared = _svc(db, ALICE).create_project("team-work")
+    _share(db, shared, teams=[TEAM_ENG])
+    shared_id = shared.id
+    private_id = _svc(db, ALICE).create_project("mine").id
+    bob = ScopedSession(Session(db), _scope(BOB))
+    # No request, so no teams: a scheduled run in the team project still opens.
+    with acting_for_standing_work(bob.scope, shared_id):
+        ConversationService(bob).create_conversation(topic="run", project_id=shared_id)
+    # Only for the project it was set up in, and never a private one.
+    with acting_for_standing_work(bob.scope, private_id), pytest.raises(ValueError):
+        ConversationService(bob).create_conversation(topic="run", project_id=private_id)
+    with acting_for_standing_work(bob.scope, private_id), pytest.raises(ValueError):
+        ConversationService(bob).create_conversation(topic="run", project_id=shared_id)
+
+
+def test_deleting_gives_other_peoples_schedules_back(db):
+    from cowork.models.schedule import Schedule
+    from cowork.services.project_give_back import delete_impact, give_back_for_delete
+
+    project = _svc(db, ALICE).create_project("team-work")
+    _share(db, project, org=True)
+    with Session(db) as raw:
+        raw.add(Schedule(
+            title="Bob's", prompt="hi", cadence="daily", next_run_at=datetime.now(timezone.utc),
+            project_id=project.id, model="m", org_id=ORG, created_by=BOB,
+        ))
+        raw.commit()
+    alice = _svc(db, ALICE)
+    assert delete_impact(alice, project, ALICE).as_list() == [
+        {"user_id": BOB, "conversations": 0, "artifacts": 0, "schedules": 1}
+    ]
+    give_back_for_delete(alice, alice.get_project(project.id), ALICE)
+    with Session(db) as raw:
+        schedule = raw.exec(select(Schedule)).one()
+        assert raw.get(Project, schedule.project_id).display_name == "personal-team-work"
+
+
+def test_another_persons_private_project_memory_is_not_listed(db):
+    from cowork.services.memory import MemoryService
+
+    project = _svc(db, ALICE).create_project("secret")
+    listed = MemoryService(ScopedSession(Session(db), _scope(BOB))).list_memory_sync()
+    assert str(project.id) not in {str(item.project_id) for item in listed if getattr(item, "project_id", None)}
+
+
 # ── migration backfill ────────────────────────────────────────────────────
 
 
@@ -459,7 +527,12 @@ def test_the_migration_backfills_every_org_projects_audience(tmp_path, monkeypat
         orphan = Project(name="orphan", path="/o", org_id=ORG, created_by=None)
         desktop = Project(name="desktop", path="/d", org_id=None, created_by=None)
         kept = Project(name="kept", path="/k", org_id=ORG, created_by=ALICE)
-        raw.add_all([general, solo, chatted, artifacted, orphan, desktop, kept])
+        scheduled = Project(name="scheduled", path="/sc", org_id=ORG, created_by=ALICE)
+        everything = [general, solo, chatted, artifacted, orphan, desktop, kept, scheduled]
+        # The org's selected project is `chatted`.
+        for project in everything:
+            project.is_active = project is chatted
+        raw.add_all(everything)
         raw.flush()
         raw.add_all([
             Conversation(topic="mine", project_id=solo.id, org_id=ORG, created_by=ALICE),
@@ -469,9 +542,13 @@ def test_the_migration_backfills_every_org_projects_audience(tmp_path, monkeypat
                 resource_key=artifact_resource_key(artifacted.id, "chart"), created_by_id=CAROL,
             ),
             ProjectAccess(project_id=kept.id, org_id=ORG, owner_user_id=ALICE, allowed_user_ids=[BOB]),
+            Schedule(
+                title="Bob's", prompt="hi", cadence="daily", next_run_at=datetime.now(timezone.utc),
+                project_id=scheduled.id, model="m", org_id=ORG, created_by=BOB,
+            ),
         ])
         raw.commit()
-        ids = {p.name: p.id for p in (general, solo, chatted, artifacted, orphan, desktop, kept)}
+        ids = {p.name: p.id for p in everything}
 
     with engine.begin() as connection:
         monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
@@ -489,9 +566,16 @@ def test_the_migration_backfills_every_org_projects_audience(tmp_path, monkeypat
     assert shape("chatted") == (ALICE, True, True)
     assert shape("artifacted") == (ALICE, True, True)
     assert shape("orphan") == (None, True, False)
+    # A schedule of someone else's is their work there too.
+    assert shape("scheduled") == (ALICE, True, True)
     assert rows[ids["kept"]].allowed_user_ids == [BOB] and not rows[ids["kept"]].org_allowed
     assert ids["desktop"] not in rows
-    assert len(rows) == 6
+    assert len(rows) == 7
+    # Both people who worked in the org keep its selected project, which is
+    # shared with everyone now.
+    with Session(engine) as raw:
+        selected = {(row.user_id, row.project_id) for row in raw.exec(select(ProjectSelection)).all()}
+    assert selected == {(ALICE, ids["chatted"]), (BOB, ids["chatted"])}
 
     with engine.begin() as connection:
         monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
@@ -785,7 +869,7 @@ def test_deleting_a_shared_project_gives_back_and_reports_it(client, org):
 
     impact = client.get(f"/api/v1/projects/{pid}/delete-impact", headers=_h(org, ALICE))
     assert impact.status_code == 200, impact.text
-    assert impact.json() == {"returned": [{"user_id": BOB, "conversations": 1, "artifacts": 0}]}
+    assert impact.json() == {"returned": [{"user_id": BOB, "conversations": 1, "artifacts": 0, "schedules": 0}]}
     refused = client.get(f"/api/v1/projects/{pid}/delete-impact", headers=_h(org, BOB))
     assert refused.status_code == 403, refused.text
 
@@ -828,6 +912,59 @@ def test_the_owner_can_choose_to_delete_other_peoples_work_with_the_project(clie
         assert raw.get(Project, UUID(pid)) is None
     names = {p["display_name"] for p in _listed(client, org, BOB)}
     assert f"personal-{created['display_name']}" not in names
+
+
+def test_removing_someone_gives_their_conversations_back_at_once_and_stops_their_turns(client, org, monkeypatch):
+    mindshub_sharing_answers(monkeypatch, teams=(TEAM_ENG,))
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, users=[BOB, CAROL])
+    bob_conv = client.post("/api/v1/conversations/", json={"topic": "bob", "projectId": pid}, headers=_h(org, BOB))
+    carol_conv = client.post("/api/v1/conversations/", json={"topic": "carol", "projectId": pid}, headers=_h(org, CAROL))
+    assert bob_conv.status_code == 201 and carol_conv.status_code == 201
+
+    saved = client.put(
+        f"/api/v1/projects/{pid}/sharing",
+        json={"orgAllowed": False, "allowedTeamIds": [], "allowedUserIds": [CAROL]},
+        headers=_h(org, ALICE),
+    )
+    assert saved.status_code == 200, saved.text
+    with Session(_engine()) as raw:
+        bobs = raw.get(Conversation, UUID(bob_conv.json()["id"]))
+        carols = raw.get(Conversation, UUID(carol_conv.json()["id"]))
+        assert str(carols.project_id) == pid
+        assert raw.get(Project, bobs.project_id).display_name == f"personal-{created['display_name']}"
+
+
+def test_a_turn_in_a_project_no_longer_shared_is_refused(client, org, granted_product_permissions):
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, users=[BOB])
+    conv = client.post("/api/v1/conversations/", json={"topic": "bob", "projectId": pid}, headers=_h(org, BOB))
+    assert conv.status_code == 201, conv.text
+    # Unshared without the save route (as the migration or another replica
+    # might): Bob's open tab sends another turn before his next listing.
+    _share_row(org, pid, ALICE)
+    turn = client.post(
+        "/api/v1/responses/",
+        json={"input": "hello", "conversation": conv.json()["id"], "stream": False},
+        headers=_h(org, BOB),
+    )
+    assert turn.status_code == 404, turn.text
+    assert "no longer shared" in turn.text
+
+
+def test_an_admin_cannot_rename_or_delete_someone_elses_project(client, org):
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, everyone=True)
+    listed = {p["id"]: p for p in _listed(client, org, ADMIN, admin=True)}
+    assert listed[pid]["capabilities"]["canDelete"] is False
+    assert listed[pid]["capabilities"]["canRename"] is False
+    renamed = client.patch(f"/api/v1/projects/{pid}", json={"name": "mine now"}, headers=_h(org, ADMIN, admin=True))
+    assert renamed.status_code == 403, renamed.text
+    deleted = client.delete(f"/api/v1/projects/{pid}", headers=_h(org, ADMIN, admin=True))
+    assert deleted.status_code == 403, deleted.text
 
 
 def test_the_next_listing_gives_back_conversations_in_an_unshared_project(client, org):
