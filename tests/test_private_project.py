@@ -7820,6 +7820,59 @@ def test_a_desktop_settings_check_names_a_mount_at_the_name_whose_program_refuse
     assert message.endswith("Ask an administrator to unmount it, and restart Cowork")
 
 
+@posix_only
+@pytest.mark.parametrize(
+    ("anton_home_owner", "error", "found"),
+    [
+        ("the-user", errno.EACCES, "unsearchable_folder"),
+        ("root", errno.EACCES, "roots_anton_home"),
+        ("the-user", errno.EIO, "mount_unchecked"),
+        ("root", errno.EIO, "mount_unchecked"),
+    ],
+)
+def test_a_desktop_settings_check_leaves_a_name_it_may_not_name_to_the_rest_of_the_check_and_fails_closed_on_another_error(
+    legacy_home, monkeypatch, caplog, anton_home_owner, error, found
+):
+    # Every look at ~/.anton/.env is refused, as above, while the table
+    # lists another account's FUSE mount elsewhere. When the open that only
+    # names it is refused too, as a folder on the way the user may not
+    # search refuses it, the rest of the check names the file: in a
+    # ~/.anton root owns with the chown command, and in one the user owns
+    # as in a folder the user can't search. Any other error from that open,
+    # such as EIO, leaves the file out as one whose mount couldn't be
+    # checked.
+    legacy = legacy_home / ".anton" / ".env"
+    _write_private(legacy, "COWORK_PROJECTS_DIR=/somewhere/projects\n")
+    legacy.parent.chmod(0o755)
+    if anton_home_owner == "root":
+        report_identities_as(monkeypatch, legacy.parent, uid=0)
+    anton_home = os.lstat(legacy.parent)
+    real_stat = os.stat
+    real_fstat = os.fstat
+    real_open_fd = private_project.open_fd
+
+    def refused(path, *, dir_fd=None, follow_symlinks=True):
+        if os.fspath(path) == str(legacy) or (
+            dir_fd is not None and os.fspath(path) == ".env" and real_fstat(dir_fd).st_ino == anton_home.st_ino
+        ):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    def open_to_name(path, flags, *args, **kwargs):
+        if flags == private_project._OPEN_TO_NAME and os.fspath(path) == str(legacy):
+            raise OSError(error, os.strerror(error), str(path))
+        return real_open_fd(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", refused)
+    monkeypatch.setattr(os, "lstat", lambda path, *, dir_fd=None: refused(path, dir_fd=dir_fd, follow_symlinks=False))
+    monkeypatch.setattr(private_project, "open_fd", open_to_name)
+    _mount_ids_by_device(monkeypatch)
+    _use_directory(monkeypatch, _directory())
+    _mount_table(monkeypatch, _root_mount_line(), _mount_line(device=_FUSE_DEVICE))
+
+    assert private_project.check_the_named_file(legacy) is private_project.UsersFile(found)
+
+
 def _mount_on_roots_file_while_the_check_looks(monkeypatch, folder: Path, name: Path) -> list[str]:
     """Make another account mount its FUSE filesystem on ``folder`` as the check's look starts, its program serving ``name`` as root's file; once the check reads the mount table after its look, the program refuses every look at ``folder`` by path, and every open that only names ``name``, with EACCES.
 
@@ -7972,6 +8025,16 @@ def _refuse_a_look_by_path_at(monkeypatch, folder: Path) -> None:
     monkeypatch.setattr(os, "stat", stat_any)
 
 
+def _mount_ids_by_device(monkeypatch) -> None:
+    """Give a descriptor whose device is _FUSE_DEVICE the mount ID of the FUSE mount _mount_line lists, 977, and any other root's mount's, 30, as the kernel gives them (_mount_id).
+
+    On Linux an open that only names an entry (_OPEN_TO_NAME) opens a link
+    itself, and the check then looks that open's mount ID up in the table,
+    so a test that supplies the table supplies the IDs too.
+    """
+    monkeypatch.setattr(private_project, "_mount_id", lambda fd: "977" if os.fstat(fd).st_dev == _FUSE_DEVICE else "30")
+
+
 def _answer_the_owner_probe_on_the_mount(monkeypatch) -> list[Path]:
     """Make another account's FUSE program report another owner for the owner probe file the check makes in its mount, so the probe says the mount records no owner.
 
@@ -8018,7 +8081,8 @@ def test_a_desktop_read_of_a_settings_file_takes_no_link_another_accounts_progra
     if program == "answers-the-owner-probe-too":
         report_identities_as(monkeypatch, served, uid=OTHER_UID)
     probed = _answer_the_owner_probe_on_the_mount(monkeypatch)
-    _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+    _mount_ids_by_device(monkeypatch)
+    _mount_table(monkeypatch, _root_mount_line(), _mount_line(device=_FUSE_DEVICE))
     _refuse_a_look_by_path_at(monkeypatch, env.parent)
     caplog.set_level(logging.WARNING, logger=LOGGER)
 
@@ -8048,7 +8112,8 @@ def test_a_desktop_settings_chain_leaves_out_an_anton_env_another_accounts_progr
     report_devices_as(monkeypatch, legacy.parent, legacy, device=_FUSE_DEVICE)
     report_identities_as(monkeypatch, theirs, uid=OTHER_UID)
     probed = _answer_the_owner_probe_on_the_mount(monkeypatch)
-    _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+    _mount_ids_by_device(monkeypatch)
+    _mount_table(monkeypatch, _root_mount_line(), _mount_line(device=_FUSE_DEVICE))
     _refuse_a_look_by_path_at(monkeypatch, legacy.parent)
     caplog.set_level(logging.WARNING, logger=LOGGER)
 
@@ -8087,7 +8152,8 @@ def test_a_desktop_registry_takes_no_datasources_link_another_accounts_program_s
     report_devices_as(monkeypatch, engines.parent, engines, device=_FUSE_DEVICE)
     report_identities_as(monkeypatch, theirs, uid=OTHER_UID)
     probed = _answer_the_owner_probe_on_the_mount(monkeypatch)
-    _mount_table(monkeypatch, _mount_line(device=_FUSE_DEVICE))
+    _mount_ids_by_device(monkeypatch)
+    _mount_table(monkeypatch, _root_mount_line(), _mount_line(device=_FUSE_DEVICE))
     _refuse_a_look_by_path_at(monkeypatch, engines.parent)
 
     assert "run_the_planted_code" not in DatasourceRegistry().get("postgres").test_snippet
