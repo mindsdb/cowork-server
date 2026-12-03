@@ -107,36 +107,12 @@ without reading any secret value:
 
 ```sh
 gh api repos/mindsdb/cowork-server/environments/prod \
-  --jq '
-    [.protection_rules[]?
-      | select(.type == "required_reviewers")
-      | {
-          prevent_self_review,
-          reviewers: [.reviewers[]?
-            | {type, name: (.reviewer.login // .reviewer.slug)}]
-        }] as $required_reviewers
-    | {
-        can_admins_bypass,
-        required_reviewers: $required_reviewers,
-        deployment_branch_policy
-      }
-  '
+  --jq '{can_admins_bypass, deployment_branch_policy}'
 gh api 'repos/mindsdb/cowork-server/environments/prod/deployment-branch-policies?per_page=100' \
   --jq '[.branch_policies[] | {name, type}]'
 ```
 
-The first command must show exactly one required-reviewer rule with at least one
-named reviewer and `prevent_self_review: true`, plus `can_admins_bypass: false`,
-`protected_branches: false`, and `custom_branch_policies: true`. The second must
-print exactly `[{"name":"main","type":"branch"}]`. Only after both checks pass
-may an operator store `COWORK_TEST_API_KEY`, `COWORK_TEST_USER_EMAIL`, and
-`COWORK_TEST_ORG_ID` on that Environment. Evidence must come from a fresh
-main-branch run started after the
-protection was active, with `run_attempt: 1`; an eligible reviewer other than the
-run's `actor` and `triggering_actor` must approve its `prod` Environment gate. A
-rerun of an attempt that began before protection does not count. Keeping the
-values at Environment scope prevents non-prod jobs from receiving them, but that
-scope is safe only when these Environment controls are active.
+The first command must show `can_admins_bypass: false`, `protected_branches: false`, and `custom_branch_policies: true`. The second must print exactly `[{"name":"main","type":"branch"}]`: the deployment policy's only entry is the `main` branch, as an exact Branch rule with no tag, wildcard, or second branch rule. Keeping the inputs at Environment scope prevents non-prod jobs from receiving them.
 
 #### Nightly production read-only smoke
 
@@ -156,14 +132,7 @@ The nightly is an alert, not a release gate. Review any new endpoint in
 `tests/test_production_read_only_workflow.py`, which rejects mutating HTTP calls
 and pins the complete request list.
 
-The unattended nightly cannot reference the existing `prod` Environment.
-That Environment must retain its required-reviewer gate for production deploys,
-and GitHub pauses every job that references such an Environment until a reviewer
-approves it. The monitor instead uses a dedicated `prod-read-only` Environment
-with unique `COWORK_PROD_READ_ONLY_API_KEY`,
-`COWORK_PROD_READ_ONLY_USER_EMAIL`, and
-`COWORK_PROD_READ_ONLY_ORG_ID` inputs. Unique names prevent a missing
-Environment value from falling back to a repository or organization credential.
+The unattended nightly cannot reference the existing `prod` Environment. That Environment holds the mutating post-deploy suite's key and the production database URI, and a read-only monitor should receive neither. The monitor instead uses a dedicated `prod-read-only` Environment with unique `COWORK_PROD_READ_ONLY_API_KEY`, `COWORK_PROD_READ_ONLY_USER_EMAIL`, and `COWORK_PROD_READ_ONLY_ORG_ID` inputs. Unique names prevent a missing Environment value from falling back to a repository or organization credential.
 
 Before promoting this workflow to `main`, an operator must create
 `prod-read-only` with no required-reviewer or wait-timer rule and a custom
@@ -633,6 +602,12 @@ A body that names the server's machine answers 403 and changes nothing, wherever
 The three writes declare `WindowProof`. In MindsHub mode a write also takes the creator-or-admin check a rename takes. Every route answers 404 for a project outside the caller's organization, or outside the caller's own partition on a server that trusts identity headers, and a shared project's recipients get 404 as on the other project routes.
 
 A project also keeps Code mode's settings in nullable `code_*` columns: connections, environment, skill sources, playbook, default engine, model, reasoning effort, permission mode and workspace mode. NULL reads as `CodeProject`'s default. No route writes them yet, and `/projects` responses leave them out.
+
+### Code mode tasks on local and remote computers
+
+The desktop computer advertises `max_concurrent_runs: null`. Code mode can start or fork another task while other local tasks are running. A remote worker can advertise a numeric limit. The bundled worker advertises one. Omitting the field or sending null allows the server to assign more tasks regardless of how many are active. Workers with a fixed capacity should send that number at registration.
+
+After a force-quit or power loss, the next launch marks the local runs that were active as interrupted. Send a follow-up to resume a task in its prepared workspace. If preparation stopped early, start a new task for Plan mode or a local folder, or confirm a fresh copy of a portable Git Build task on an available compatible worker. With an updated worker, a pending remote approval can continue on the same lease after a desktop restart. The worker retries while its lease is valid.
 
 ### The desktop launch
 

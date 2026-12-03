@@ -306,6 +306,7 @@ def test_codex_launch_policy_is_resolved_once_for_client_and_thread(monkeypatch)
         ),
         Path("/workspace"),
         "http://127.0.0.1:26866/api/v1/coding/inference",
+        platform="linux",
     )
 
     assert launch.approval_policy == "on-request"

@@ -37,7 +37,7 @@ from cowork.coding.contracts import (
     WorkspaceUsagePage,
 )
 from cowork.coding.control_errors import StateConflict
-from cowork.coding.control_models import CodeTask, RunStatus
+from cowork.coding.control_models import TERMINAL_RUN_STATUSES, CodeTask, RunStatus, TaskRun
 from cowork.coding.control_service import ControlPlaneService
 from cowork.coding.control_store import ControlPlaneStore
 from cowork.coding.delivery import ProjectDeliveryService
@@ -58,7 +58,7 @@ from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.project_tasks import ProjectTaskOperations
 from cowork.coding.project_workspaces import ProjectWorkspaceManager
 from cowork.coding.remote_execution import RemoteExecutionCoordinator
-from cowork.coding.run_state import InvalidRunTransition
+from cowork.coding.run_state import InvalidRunTransition, close_abandoned_local_run
 from cowork.coding.runtime import RuntimeManager
 from cowork.coding.service_delivery import CodingDeliveryOperations
 from cowork.coding.service_terminals import CodingTerminalOperations
@@ -72,12 +72,13 @@ from cowork.coding.skill_runtime import SkillRuntimeResolver
 from cowork.coding.store import CodingStore
 from cowork.coding.task_delivery import TaskDeliveryService
 from cowork.coding.terminal_service import TaskTerminalService
-from cowork.coding.turns import RunningTurn, TurnExecutor, fail_turn
+from cowork.coding.turns import RunningTurn, TurnExecutor, finish_turn, interrupt_turn
 from cowork.coding.workspace import WorkspaceError, WorkspaceManager, _org_mode
 from cowork.coding.workspace_mode import without_in_place, without_worktree, workspace_mode_options
 from cowork.coding.workspace_retention import RetentionPolicy, WorkspaceRetention
 from cowork.coding.workspace_usage import WorkspaceUsage
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.services.skills import CodeSkillService
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +212,7 @@ class CodingService(
             self.store,
             self.projects,
             self.get_session,
+            self.session_factory,
         )
         self.task_delivery = TaskDeliveryService(
             self.store,
@@ -243,9 +245,8 @@ class CodingService(
             self._emit,
             self.run_next_queued,
         )
-        interrupted = set(self.store.reconcile_interrupted())
+        sessions_by_run: dict[str, CodingSession] = {}
         for session in self.store.list_sessions():
-            session = self._fail_abandoned_preparation(session)
             try:
                 project = self.projects.get(session.project_id) if session.project_id else None
             except (KeyError, ValueError) as exc:
@@ -267,15 +268,9 @@ class CodingService(
                 session.runtime_epoch = snapshot.run.epoch
                 session.resource_ids = [item.resource_id for item in snapshot.workspaces]
                 self.store.save_session(session, touch_updated_at=False)
-            if session.id in interrupted:
-                # The process before this one died before its shutdown, which
-                # moves a running turn's run along with the task, so the run
-                # still reads as running.
-                try:
-                    self.control.sync_session(session)
-                except (KeyError, StateConflict):
-                    logger.exception("Could not synchronize Task Run state for interrupted coding task %s", session.id)
+            sessions_by_run[snapshot.run.id] = session
             self.project_workspaces.restore_ports(session.id, session.allocated_ports)
+        self._reconcile_local_runs(sessions_by_run)
         self._expiry_stop = threading.Event()
         # The first retention pass waits one expiry interval so startup is not delayed.
         self._next_retention_at = time.monotonic()
@@ -421,25 +416,48 @@ class CodingService(
             raise RuntimeError("The task workspace is still being prepared")
         return session
 
-    def _fail_abandoned_preparation(self, session: CodingSession) -> CodingSession:
-        # A local task with no workspace was preparing when the previous
-        # process stopped; nothing will finish that preparation now.
-        if session.workspace_path or not session.run_id or self._is_remote(session):
-            return session
-        try:
-            run = self.control.store.get_run(session.run_id)
-        except KeyError:
-            return session
-        if run.status != RunStatus.preparing:
-            return session
+    def _reconcile_local_runs(self, sessions_by_run: dict[str, CodingSession]) -> None:
+        """A process can die between writing the run, session and event history."""
+        local_id = self.control.local_computer.id
+        for run in self.control.store.list_runs():
+            if run.computer_id != local_id:
+                continue
+            session = sessions_by_run.get(run.id)
+            if run.status not in TERMINAL_RUN_STATUSES:
+                run = self.control.store.update_run(
+                    run.id, lambda current: close_abandoned_local_run(current, local_id, session),
+                )
+            if session is None or run.computer_id != local_id:
+                continue
+            if run.status == RunStatus.interrupted:
+                self._record_startup_interruption(session, run)
+            elif run.status in TERMINAL_RUN_STATUSES and session.status.value != run.status.value:
+                self.store.update_session(session.id, lambda current: finish_turn(current, SessionStatus(run.status.value)))
+
+    def _record_startup_interruption(self, session: CodingSession, run: TaskRun) -> None:
         message = "The app stopped before the task workspace was ready. Start the task again."
+        if session.status == SessionStatus.interrupted and (session.workspace_path or session.last_error == message):
+            return
+
+        def mark_interrupted(current: CodingSession) -> None:
+            interrupt_turn(current)
+            if not current.workspace_path:
+                current.last_error = message
+
         self.store.append_event(
             session.id,
-            CodingEvent(type=EventType.error, title="Task did not start", text=message, phase="failed"),
-            lambda current: fail_turn(current, False, message),
+            CodingEvent(
+                type=EventType.session if session.workspace_path else EventType.error,
+                title="Task interrupted" if session.workspace_path else "Task did not start",
+                text=(
+                    "The app stopped while this task was running. Send a follow-up to resume the same coding session."
+                    if session.workspace_path else message
+                ),
+                phase="failed",
+                source_event_id=f"startup-interruption:{run.id}:{run.epoch}",
+            ),
+            mark_interrupted,
         )
-        self.control.set_run_status(run.id, RunStatus.failed)
-        return self.store.load_session(session.id)
 
     def _control_view(self, session: CodingSession) -> CodingSession:
         """Project canonical Task Run state onto the compatibility session."""
@@ -559,12 +577,13 @@ class CodingService(
         computer_id: str | None = None,
         *,
         allow_recreate: bool = False,
+        code_skills: CodeSkillService | None = None,
     ) -> CodingSession:
-        return self.remote.recover(
-            session_id,
-            computer_id,
-            allow_recreate=allow_recreate,
-        )
+        # Mode changes and recovery must agree on where this task may run.
+        with self.runtimes.session_lock(session_id):
+            return self.remote.recover(
+                session_id, computer_id, allow_recreate=allow_recreate, code_skills=code_skills,
+            )
 
     def resolve_approval(self, session_id: str, approval_id: str, decision: ApprovalDecision) -> CodingSession:
         session = self.get_session(session_id)
