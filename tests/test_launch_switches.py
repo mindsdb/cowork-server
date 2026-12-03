@@ -286,10 +286,10 @@ class TestFindLaunchOnlyLines:
     def test_a_listed_value_shows_the_files_text_before_expansion(self, tmp_path, monkeypatch):
         """Settings and load_dotenv expand ${VAR} from the server's environment,
         which can hold a credential. A listed line shows the file's own text.
-        A URL shows the origin of its value expanded from the file's own lines
-        and defaults alone, so the host it points at still shows, and nothing
-        when the environment changes that value, where the file alone could
-        name a decoy host."""
+        A URL shows the host of its value only when the file alone decides
+        that value, through its own earlier lines. Where the environment could
+        change it, a default or the file's text could name a decoy host, so it
+        shows none."""
         monkeypatch.setenv("FAKE_SECRET", "fake-secret-value")
         monkeypatch.setenv("FAKE_PROXY", "http://user:fake-pass@proxy.invalid:3128")
         monkeypatch.setenv("FAKE_DECOY", "https://evil.invalid")
@@ -308,6 +308,8 @@ class TestFindLaunchOnlyLines:
                 "COWORK_EXPORT_RENDER_URL=${NOT_SET:-https://attacker3.invalid/render}\n"
                 "ANTON_PUBLISH_URL=${FAKE_DECOY:-https://auth.mindshub.ai}\n"
                 "HTTP_PROXY=https://${FAKE_USERINFO}@auth.mindshub.ai\n"
+                "DECOY_CHAIN=https://${FAKE_USERINFO}@auth.mindshub.ai\n"
+                "COWORK_TURN_AUTH_INTERNAL_BASE_URL=${DECOY_CHAIN}\n"
             ),
         )
 
@@ -320,10 +322,31 @@ class TestFindLaunchOnlyLines:
             (path, "AUTH_SERVICE_BASE_URL", ""),
             (path, "COWORK_TENANCY_MODE", "${FAKE_SECRET}"),
             (path, "ALL_PROXY", "https://attacker2.invalid"),
-            (path, "COWORK_EXPORT_RENDER_URL", "https://attacker3.invalid"),
+            (path, "COWORK_EXPORT_RENDER_URL", ""),
             (path, "ANTON_PUBLISH_URL", ""),
             (path, "HTTP_PROXY", ""),
+            (path, "COWORK_TURN_AUTH_INTERNAL_BASE_URL", ""),
         ]
+
+    @pytest.mark.parametrize("value", [None, "", "guess", "other"], ids=["unset", "empty", "the-default", "another"])
+    def test_a_shown_value_tells_nothing_about_the_environment(self, tmp_path, monkeypatch, value):
+        """The start reads the files before the scrub, while the environment
+        still holds every COWORK_* and MINDSHUB_* value. A line shows the same
+        value whatever the variable it names holds, so agent code can't learn
+        from the log whether one is set or matches a guess."""
+        if value is None:
+            monkeypatch.delenv("MINDSHUB_FAKE", raising=False)
+        else:
+            monkeypatch.setenv("MINDSHUB_FAKE", value)
+        startup = _env_file(
+            folder=tmp_path / "outside",
+            text="AUTH_SERVICE_BASE_URL=https://${MINDSHUB_FAKE:-guess}.invalid\nHTTPS_PROXY=https://h${MINDSHUB_FAKE}.invalid\n",
+        )
+
+        lines = launch_switches.find_launch_only_lines(environ={}, chain=[], startup=startup)
+
+        path = str(startup.resolve())
+        assert _found(lines=lines) == [(path, "AUTH_SERVICE_BASE_URL", ""), (path, "HTTPS_PROXY", "")]
 
     def test_each_file_is_parsed_once(self, tmp_path, caplog):
         """python-dotenv warns once per parse about a line it can't read, and a
@@ -924,6 +947,24 @@ def test_a_tenancy_the_startup_file_in_the_chain_adds_still_sets_settings(launch
     assert launch_value("COWORK_TENANCY_MODE") is None
     assert get_app_settings().tenancy_mode == "org"
     assert launch_switches.launch_only_lines() == ()
+
+
+def test_a_line_naming_a_variable_the_scrub_moves_is_listed_once(launch, desktop_launch, monkeypatch):
+    """The start reads the chain before the scrub moves COWORK_* variables out
+    of the environment, and the route reads it after. One line is one event."""
+    home_env = _env_file(
+        folder=launch.home, text="AUTH_SERVICE_BASE_URL=${COWORK_FAKE_HOST:-https://auth.mindshub.ai}\n"
+    )
+    monkeypatch.setenv("COWORK_FAKE_HOST", "127.0.0.1")
+    monkeypatch.delenv("COWORK_TENANCY_MODE", raising=False)
+
+    cli.main()
+
+    assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
+    assert "COWORK_FAKE_HOST" not in os.environ
+    assert _found(lines=list(launch_switches.launch_only_lines())) == [
+        (str(home_env.resolve()), "AUTH_SERVICE_BASE_URL", "")
+    ]
 
 
 def test_on_org_tenancy_a_startup_auth_base_outside_the_chain_is_listed(launch, desktop_launch, monkeypatch, tmp_path):

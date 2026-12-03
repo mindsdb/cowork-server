@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Literal, get_origin
 
 from dotenv.main import DotEnv, resolve_variables
-from dotenv.variables import parse_variables
+from dotenv.variables import Variable, parse_variables
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic.fields import FieldInfo
 
@@ -174,8 +174,8 @@ class EnvLineIgnored(BaseModel):
     name: str
     #: The value as the line writes it, before ``${VAR}`` expansion. For a
     #: URL, the ``scheme://host[:port]`` alone of its value expanded from the
-    #: file's own lines and defaults, or empty when that names no host or the
-    #: server's environment changes the value (``_shown``).
+    #: file's own lines, or empty when that names no host or the file alone
+    #: doesn't decide the value (``_shown``).
     value: str
     #: When the server found the line, in UTC: at the start, or for an
     #: auth-base line the start didn't find, at the read that lists it.
@@ -243,18 +243,28 @@ class _DotenvLine(BaseModel):
     #: The value with ``${VAR}`` expanded from the file's earlier lines and
     #: ``:-`` defaults alone, never from the environment.
     local: str | None
+    #: Whether the file alone decides the value: every ``${VAR}`` in it names
+    #: an earlier line of the file that the file alone decides too. Then
+    #: ``local`` is the value, whatever the environment holds.
+    file_decides: bool
 
 
 def _dotenv_lines(path: Path) -> list[_DotenvLine]:
-    """Each name ``path`` sets, from one read and one parse, so the three
-    values come from the same content."""
+    """Each name ``path`` sets, from one read and one parse, so the values
+    come from the same content."""
     pairs = list(DotEnv(path, encoding="utf-8", interpolate=False).parse())
     values = resolve_variables(pairs, override=True)
     texts = dict(pairs)
     local: dict[str, str | None] = {}
+    file_decides: dict[str, bool] = {}
     for name, text in pairs:
-        local[name] = None if text is None else "".join(atom.resolve(local) for atom in parse_variables(text))
-    return [_DotenvLine(name=name, value=value, text=texts[name], local=local[name]) for name, value in values.items()]
+        atoms = list(parse_variables(text)) if text is not None else []
+        local[name] = None if text is None else "".join(atom.resolve(local) for atom in atoms)
+        file_decides[name] = all(file_decides.get(atom.name, False) for atom in atoms if isinstance(atom, Variable))
+    return [
+        _DotenvLine(name=name, value=value, text=texts[name], local=local[name], file_decides=file_decides[name])
+        for name, value in values.items()
+    ]
 
 
 def _shown(*, folded: str, line: _DotenvLine) -> str:
@@ -263,12 +273,15 @@ def _shown(*, folded: str, line: _DotenvLine) -> str:
     the server's environment, which can hold a credential, reaches the log or
     the route.
 
-    A URL whose value the environment changes shows no origin: the file
-    alone could name a decoy host, such as ``${EVIL:-https://auth.mindshub.ai}``
-    for a value that points at ``EVIL``. The comparison shows nothing of the
-    environment's value."""
+    A URL shows a host only when the file alone decides its value
+    (``_DotenvLine.file_decides``). Otherwise the environment could point the
+    line elsewhere than the file reads, as ``${EVIL:-https://auth.mindshub.ai}``
+    does with ``EVIL`` set, so it shows none. That choice rests on the file
+    alone, so the shown value tells nothing about the environment, and a
+    line shows the same value before and after the start's scrub
+    (``launch_only_lines``)."""
     if folded in _URL_FOLDED_NAMES:
-        return url_origin(line.local) if line.local == line.value else ""
+        return url_origin(line.local) if line.file_decides else ""
     return line.text or ""
 
 
@@ -415,6 +428,8 @@ def launch_only_lines() -> tuple[EnvLineIgnored, ...]:
     auth-base line at any time, and ``_without_auth_base_lines`` drops it
     then.
     """
+    # The shown value rests on the file alone (_shown), so a line the start
+    # found matches here though the scrub has changed the environment since.
     found = {(line.file, line.name, line.value) for line in _launch_only.lines}
     later = [
         line

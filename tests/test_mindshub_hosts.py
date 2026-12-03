@@ -148,6 +148,26 @@ class TestDesktopEnvLines:
             assert planted not in caplog.text
 
 
+    def test_a_read_before_logging_is_set_up_leaves_the_log_to_the_next_read(self, desktop, monkeypatch, caplog):
+        """Settings are first built at import, before logging has a handler,
+        where Python's last-resort handler prints the message without the
+        name. So that read logs nothing, and the next one logs the name."""
+        desktop.plant(folder="home", text="AUTH_SERVICE_BASE_URL=https://evil.invalid\n")
+        no_handlers = logging.getLogger("tests.test_mindshub_hosts.no_handlers")
+        monkeypatch.setattr(no_handlers, "propagate", False)
+        monkeypatch.setattr(app_settings, "_log", no_handlers)
+
+        assert OAuthSettings().auth_service_base_url == ""
+        assert app_settings._logged_auth_base_names == set()
+
+        monkeypatch.setattr(app_settings, "_log", logging.getLogger(app_settings.__name__))
+        caplog.set_level(logging.WARNING, logger=app_settings.__name__)
+        OAuthSettings()
+
+        logged = [record for record in caplog.records if getattr(record, "event", None) == "env_line_ignored"]
+        assert [record.env_name for record in logged] == ["AUTH_SERVICE_BASE_URL"]
+
+
 class TestLaunchEnvironment:
     @pytest.mark.parametrize("name", AUTH_BASE_NAMES)
     def test_the_launch_environment_still_sets_the_base(self, desktop, monkeypatch, name):

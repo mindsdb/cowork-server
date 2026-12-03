@@ -491,7 +491,10 @@ def _without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSet
         if name is None:
             kept[env_name] = value
             continue
-        if name not in _logged_auth_base_names:
+        # Settings are first built at import, before logging has a handler,
+        # where Python's last-resort handler prints the message without the
+        # name. The first read after logging is set up logs it instead.
+        if name not in _logged_auth_base_names and _log.hasHandlers():
             _logged_auth_base_names.add(name)
             _log.warning(
                 "A .env line for the MindsHub auth base has no effect on local tenancy",
