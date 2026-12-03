@@ -174,6 +174,9 @@ class _PreviewMount:
     parent: Path
     project_base: Path
     workspace: str | None
+    # The shared-root artifact folder the mounted file lived in, which the
+    # minter was checked to own; no other one is served (ENG-4337).
+    artifact_slug: str | None
     org_id: str | None
     user_id: str | None
     # Whether conversation workspaces are private under the scope that minted
@@ -214,6 +217,10 @@ class _PreviewMount:
             rel = target.relative_to(self.project_base).as_posix()
         except ValueError:
             return False
+        if self.org_id is not None:
+            slug = _shared_artifact_slug(tuple(rel.split("/")))
+            if slug is not None and slug != self.artifact_slug:
+                return False
         parts = rel.split("/", 2)
         if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
             return True  # shared project file
@@ -235,6 +242,13 @@ def _mount_workspace(target: Path, base: Path) -> str | None:
     if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
         return None
     return parts[1]
+
+
+def _mounted_artifact_slug(target: Path, base: Path) -> str | None:
+    try:
+        return _shared_artifact_slug(target.relative_to(base.resolve()).parts)
+    except (ValueError, OSError):
+        return None
 
 
 def _register_preview_mount(target: Path, base: Path, scope: TenantScope) -> str:
@@ -270,6 +284,7 @@ def _register_preview_mount(target: Path, base: Path, scope: TenantScope) -> str
         parent=target.parent,
         project_base=base.resolve(),
         workspace=_mount_workspace(target, base),
+        artifact_slug=_mounted_artifact_slug(target, base),
         org_id=scope.org_id,
         user_id=scope.user_id,
         workspaces_private=_workspaces_private(scope),
@@ -643,6 +658,13 @@ def _require_instructions_change(
     return project, access, coordination
 
 
+def _relative_parts(target: Path, base: Path) -> tuple[str, ...]:
+    try:
+        return target.relative_to(base.resolve()).parts
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail="invalid path") from exc
+
+
 def _safe_relpath(rel: str | _ValidatedProjectPath, base: Path) -> Path:
     if isinstance(rel, _ValidatedProjectPath):
         try:
@@ -706,6 +728,95 @@ def _require_workspace_access(target: Path, base: Path, scoped: ScopedSession) -
     except (ValueError, OSError):
         raise HTTPException(status_code=404, detail="File not found")
     if not _conversation_workspace_ok(rel, scoped):
+        raise HTTPException(status_code=404, detail="File not found")
+
+
+def _shared_artifact_slug(rel_parts: tuple[str, ...]) -> str | None:
+    """The shared-root artifact folder (`.anton/artifacts/<slug>/...`) a path
+    lies in or names, else None. Case-folded, as the mutation gate is."""
+    folded = tuple(part.casefold() for part in rel_parts[:2])
+    if len(rel_parts) >= 3 and folded == _ARTIFACTS_SUBPATH:
+        return rel_parts[2]
+    return None
+
+
+def _artifact_owners(scoped: ScopedSession, project: Project, slugs) -> dict[str, str | None]:
+    """The recorded owner of each shared-root artifact folder, None when unknown."""
+    from cowork.services.artifact_ownership import project_root_source, resolve_artifact_owners
+
+    found = resolve_artifact_owners(scoped, project_root_source(project), slugs)
+    return {slug: resolution.owner_user_id for slug, resolution in found.items()}
+
+
+def _artifact_gate_applies(scoped: ScopedSession) -> bool:
+    from cowork.services.artifact_visibility import sharing_applies
+
+    return sharing_applies(scoped.scope)
+
+
+def _require_artifact_folder_reader(
+    scoped: ScopedSession, project_name: str, rel_parts: tuple[str, ...]
+) -> None:
+    """404 unless the caller owns the shared-root artifact folder a read
+    reaches (ENG-4337); colleagues a sharing rule lets in use the artifacts API."""
+    slug = _shared_artifact_slug(rel_parts)
+    if slug is None or not _artifact_gate_applies(scoped):
+        return
+    owner = _artifact_owners(scoped, _project_for_name(project_name, scoped), [slug]).get(slug)
+    if not owner or str(owner) != str(scoped.scope.user_id):
+        raise HTTPException(status_code=404, detail="File not found")
+
+
+def _require_artifact_folder_writer(
+    scoped: ScopedSession, project_name: str, rel_parts: tuple[str, ...], principal: Principal | None = None
+) -> str | None:
+    """404 when a write or delete reaches a shared-root artifact folder the
+    caller doesn't own: someone else's, or an existing ownerless one (an org
+    admin excepted), or `.anton/artifacts` in another spelling. Returns the
+    slug of a folder this write would create, which the PUT claims before
+    writing (_claim_created_folder). Another person's record is never
+    replaced, even when its folder is gone: removals outside the server keep
+    their record."""
+    slug = _shared_artifact_slug(rel_parts)
+    if slug is None or not _artifact_gate_applies(scoped):
+        return None
+    if tuple(rel_parts[:2]) != _ARTIFACTS_SUBPATH:
+        # On a case-sensitive store another spelling is another folder, so its
+        # existence says nothing about the real one (ENG-4337).
+        raise HTTPException(status_code=404, detail="File not found")
+    project = _project_for_name(project_name, scoped)
+    owner = _artifact_owners(scoped, project, [slug]).get(slug)
+    entry = Path(project.path).joinpath(*_ARTIFACTS_SUBPATH, slug)
+    exists = os.path.lexists(entry)
+    mine = bool(owner) and str(owner) == str(scoped.scope.user_id)
+    if owner and not mine:
+        raise HTTPException(status_code=404, detail="File not found")
+    # An ownerless folder (a turn still making it, say) is an org admin's alone.
+    if exists and owner is None and entry.is_dir() and not entry.is_symlink() and not _is_org_admin(scoped, principal):
+        raise HTTPException(status_code=404, detail="File not found")
+    return slug if len(rel_parts) >= 4 and not exists and owner is None else None
+
+
+def _is_org_admin(scoped: ScopedSession, principal: Principal | None) -> bool:
+    from cowork.principal import can_manage_org
+
+    scope = scoped.scope
+    return bool(
+        isinstance(principal, Principal)
+        and principal.user_id == scope.user_id
+        and principal.org_id == scope.org_id
+        and can_manage_org(principal)
+    )
+
+
+def _claim_created_folder(scoped: ScopedSession, project_name: str, slug: str) -> None:
+    """Claim the folder a PUT is about to create for the writer, before any
+    byte is written; 404 when another writer's claim won (first writer wins)."""
+    from cowork.services.artifact_ownership import record_artifact_owner
+
+    project = _project_for_name(project_name, scoped)
+    winner = record_artifact_owner(scoped, project.id, slug, scoped.scope.user_id, action="create")
+    if not winner or str(winner) != str(scoped.scope.user_id):
         raise HTTPException(status_code=404, detail="File not found")
 
 
@@ -1535,9 +1646,19 @@ def _list_project_files(
     _conv_cache: dict = {}
     budget = folder_listing.WalkBudget()
     truncated = False
-    for p in folder_listing.iter_folder_files(base, budget):
-        meta = folder_listing.file_meta(p, base)
-        if not (meta and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)):
+    seen = [
+        meta for p in folder_listing.iter_folder_files(base, budget)
+        if (meta := folder_listing.file_meta(p, base)) and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)
+    ]
+    # Shared-root artifact folders are listed to their owner only (ENG-4337),
+    # their owners read in one query.
+    slugs = {slug for meta in seen if (slug := _shared_artifact_slug(tuple(meta["path"].split("/"))))}
+    hidden: set[str] = set()
+    if slugs and _artifact_gate_applies(scoped):
+        owners = _artifact_owners(scoped, project, slugs)
+        hidden = {slug for slug in slugs if not owners.get(slug) or str(owners[slug]) != str(scoped.scope.user_id)}
+    for meta in seen:
+        if _shared_artifact_slug(tuple(meta["path"].split("/"))) in hidden:
             continue
         # Counted after the filters, not before: budgeting candidates let a
         # subtree the caller cannot see (another member's conversation
@@ -1623,6 +1744,7 @@ def _read_project_file(
         resolved_parts = target.relative_to(base.resolve()).parts
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="invalid path") from exc
+    _require_artifact_folder_reader(scoped, project_name, resolved_parts)
     instructions_project = (
         _project_for_name(project_name, scoped)
         if resolved_parts == (".anton", ANTON_INSTRUCTIONS_FILENAME)
@@ -1932,6 +2054,7 @@ def _write_project_file(
 ):
     _require_workspace_path(path, scoped)
     _require_canonical_workspace(path, scoped)
+    created_folder = _require_artifact_folder_writer(scoped, project_name, path.parts, principal)
     classification_base = (
         _project_dir(project_name, scoped) if scoped.scope.org_mode else None
     )
@@ -2020,6 +2143,9 @@ def _write_project_file(
             mutation_context=mutation_context,
             coordination_context=coordination_context,
         )
+    if created_folder is not None:
+        # Claimed before the first byte: a writer who loses the race writes nothing.
+        _claim_created_folder(scoped, project_name, created_folder)
     try:
         # The selector only chooses an already-pinned scoped project handle.
         st = _write_project_bytes(project_name, path, encoded, scoped)
@@ -2362,6 +2488,7 @@ def _delete_project_file(
     principal: Principal | None,
 ):
     _require_workspace_path(path, scoped)
+    _require_artifact_folder_writer(scoped, project_name, path.parts, principal)
     classification_base = (
         _project_dir(project_name, scoped) if scoped.scope.org_mode else None
     )
@@ -2538,6 +2665,7 @@ def _preview_mount_file(
     base = _project_dir(req.name, scoped)
     target = _safe_relpath(req.path, base)
     _require_workspace_access(target, base, scoped)
+    _require_artifact_folder_reader(scoped, req.name, _relative_parts(target, base))
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     if target.suffix.lower() not in (".html", ".htm"):
@@ -2613,6 +2741,7 @@ def _download_project_file(
     base = _project_dir(project_name, scoped)
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
+    _require_artifact_folder_reader(scoped, project_name, _relative_parts(target, base))
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
