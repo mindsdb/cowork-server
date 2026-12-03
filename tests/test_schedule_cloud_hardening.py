@@ -532,7 +532,7 @@ async def test_run_now_for_a_schedule_deleted_during_the_press_answers_404(sched
 
     monkeypatch.setattr(scheduler, "claim_manual_run", claim_after_a_delete)
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
         answer = await client.post(f"/api/v1/schedules/{schedule_id}/run-now")
 
     assert answer.status_code == 404
