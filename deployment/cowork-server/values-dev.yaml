@@ -35,9 +35,6 @@ deployment:
   webOrigin: https://cowork.dev.mindshub.ai
   ingress_secondary:
     enabled: true
-  # Members' custom MCP servers on their turns, last of the three custom MCP
-  # switches, after auth's and the gateway's. Rollback removes this line.
-  customMcpTurnsEnabled: "true"
 
   extraEnvs:
 

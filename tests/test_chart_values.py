@@ -94,7 +94,7 @@ CUSTOM_API_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "prod"})
 CUSTOM_MCP_FLAG = "COWORK_TURN_CUSTOM_MCP_ENABLED"
 # Environments whose turns carry custom MCP servers; the change that turns one on
 # adds it here and to its values file, after auth's and the gateway's switch.
-CUSTOM_MCP_ENVIRONMENTS: frozenset[str] = frozenset({"dev"})
+CUSTOM_MCP_ENVIRONMENTS: frozenset[str] = frozenset({"staging"})
 # The exact methods each enabled environment offers.
 OFFERED_METHODS: dict[str, frozenset[str]] = {
     "staging": frozenset({"mysql:host-password", "postgres:host-port"}),

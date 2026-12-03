@@ -156,7 +156,7 @@ line from the environment's values file and the environment from
 `deployment.customMcpTurnsEnabled`, rendered as `COWORK_TURN_CUSTOM_MCP_ENABLED`,
 gives a member's org-mode turns the switched-on tools of the custom MCP servers
 they added and opens the web routes under `/api/v1/connectors/custom-mcp`. It
-is `"false"` in `values.yaml` and `"true"` in `values-dev.yaml`;
+is `"false"` in `values.yaml` and `"true"` in `values-staging.yaml`;
 `CUSTOM_MCP_ENVIRONMENTS` in `tests/test_chart_values.py` pins which
 environments have it on. Turn it on per environment only after
 auth's custom MCP switch and the inference gateway's are on there, a
