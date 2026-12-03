@@ -1690,6 +1690,81 @@ def test_a_desktop_master_key_another_account_made_after_the_check_seals_nothing
 
 
 @posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("key", ["already-there", "another-start-made"])
+@pytest.mark.parametrize("taken", [False, True], ids=["read", "taken-after-the-check"])
+def test_a_desktop_master_key_is_read_from_the_very_file_its_check_judged(tmp_path, monkeypatch, key, taken):
+    # Another account that can still write the master key's folder renames
+    # its own key over the name just after the server's check of the key
+    # there, whether that key was there at start or another start made it
+    # first. The server reads only the file its check judged, so it seals
+    # nothing with that account's key and stops instead. Before, it read the
+    # key by name and used whatever file was there by then.
+    from cryptography.fernet import Fernet
+
+    from cowork.common import encryption, private_project
+    from cowork.common.encryption import _load_or_create_master_key
+    from cowork.common.private_project import PrivateFolderRefused
+
+    key_path = tmp_path / "home" / ".master_key"
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    _master_key_at(key_path, monkeypatch)
+    users_key, others_key = Fernet.generate_key(), Fernet.generate_key()
+    if key == "already-there":
+        key_path.write_bytes(users_key)
+    else:
+        checked_the_folders_mount = private_project.refuse_writing_on_others_fuse
+
+        def another_start_makes_the_key(folder, *, path: Path) -> None:
+            checked_the_folders_mount(folder, path=path)
+            path.write_bytes(users_key)
+
+        monkeypatch.setattr(private_project, "refuse_writing_on_others_fuse", another_start_makes_the_key)
+    key_path.parent.chmod(0o700)
+    check = encryption._refuse_a_key_that_isnt_the_users
+
+    def a_key_renamed_over_it_after_the_check(path: Path):
+        judged = check(path)
+        if judged is not None and taken:
+            planted = path.with_name("planted")
+            planted.write_bytes(others_key)
+            planted.chmod(0o600)
+            planted.replace(path)
+        return judged
+
+    monkeypatch.setattr(encryption, "_refuse_a_key_that_isnt_the_users", a_key_renamed_over_it_after_the_check)
+
+    if not taken:
+        assert _load_or_create_master_key() == users_key
+        return
+    with pytest.raises(PrivateFolderRefused) as refused:
+        _load_or_create_master_key()
+    assert refused.value.reason == "changed"
+    assert shown_from_home(key_path) in str(refused.value)
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_desktop_master_key_is_read_through_the_users_own_link_as_before(tmp_path, monkeypatch):
+    # The user keeps the key elsewhere, through a link of their own at the
+    # name, as on staging: the server reads the file the link leads to.
+    from cryptography.fernet import Fernet
+
+    from cowork.common.encryption import _load_or_create_master_key
+
+    key_path = tmp_path / "home" / ".master_key"
+    kept = tmp_path / "kept" / "master.key"
+    kept.parent.mkdir()
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_bytes(Fernet.generate_key() + b"\n")
+    kept.chmod(0o600)
+    key_path.symlink_to(kept)
+    _master_key_at(key_path, monkeypatch)
+
+    assert _load_or_create_master_key() == kept.read_bytes().strip()
+
+
+@posix_only
 @pytest.mark.parametrize("launcher", ["managed"], indirect=True)
 def test_a_new_managed_master_key_is_written_through_its_operators_link_as_before(launcher, tmp_path, monkeypatch):
     from cowork.common.encryption import _load_or_create_master_key

@@ -9,6 +9,7 @@ else the file at ``MASTER_KEY_PATH``, made on first use unless the deployment
 was sealed under a key file (cowork.services.sealing.sealing_marker_present).
 """
 
+import errno
 import logging
 import os
 import stat
@@ -130,8 +131,10 @@ def _load_or_create_master_key() -> bytes:
         return settings.master_key.strip().encode()
     key_path = Path(settings.master_key_path)
     if settings.protect_desktop_project_dirs:
-        _refuse_a_key_that_isnt_the_users(key_path)
-    if key_path.exists():
+        key = _read_the_users_key(key_path)
+        if key is not None:
+            return key
+    elif key_path.exists():
         return key_path.read_bytes().strip()
     # A new key beside data sealed under a key file would read every sealed
     # setting as unset, and leave a key on the disk the key file kept off it.
@@ -161,19 +164,47 @@ def _load_or_create_master_key() -> bytes:
         try:
             fd = dir_open(folder, key_path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
         except FileExistsError:
-            # Another start made the key first: use that one, checked as a
-            # key already there is, since another account that can write the
-            # folder may have put its own key, or a link to one, there after
-            # the check above.
-            _refuse_a_key_that_isnt_the_users(key_path)
-            return key_path.read_bytes().strip()
+            # Another start made the key first: use that one, checked and
+            # read as a key already there is, since another account that can
+            # write the folder may have put its own key, or a link to one,
+            # there after the check above.
+            key = _read_the_users_key(key_path)
+            if key is None:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(key_path)) from None
+            return key
         with os.fdopen(fd, "wb") as stream:
             stream.write(key)
     return key
 
 
-def _refuse_a_key_that_isnt_the_users(key_path: Path) -> None:
-    """On the desktop, raise PrivateFolderRefused for a key file at ``key_path`` that isn't the user's own.
+def _read_the_users_key(key_path: Path) -> bytes | None:
+    """On the desktop, the key in the file at ``key_path``, read from the very file the check judged the user's own (_refuse_a_key_that_isnt_the_users); None when nothing is at the name.
+
+    Another account that can still write the key's folder, as an older
+    build left it, could rename its own key over the name between the check
+    and a read by name, and the server would then seal settings with a key
+    that account knows. So the key is opened, through the user's own link at
+    the name as the check followed it, and read only when the opened file
+    is the one the check judged (read_the_judged_file). Otherwise it raises
+    PrivateFolderRefused, with reason ``changed``, and uses no key.
+    """
+    from cowork.common.private_project import PrivateFolderRefused, read_the_judged_file, shown_from_home
+
+    judged = _refuse_a_key_that_isnt_the_users(key_path)
+    if judged is None:
+        return None
+    key = read_the_judged_file(key_path, judged=judged)
+    if key is None:
+        raise PrivateFolderRefused(
+            f"Cowork won't seal your settings with {shown_from_home(key_path)}: another file took its place while "
+            "Cowork read it, as when another account replaces it. Restart Cowork to try again.",
+            reason="changed",
+        )
+    return key.strip()
+
+
+def _refuse_a_key_that_isnt_the_users(key_path: Path) -> os.stat_result | None:
+    """On the desktop, raise PrivateFolderRefused for a key file at ``key_path`` that isn't the user's own; the stat of the file it judged the user's own, or None when nothing is at the name.
 
     An older build left the Cowork home open to other accounts where the
     umask allowed it. A key another account put there is one that account
@@ -187,13 +218,16 @@ def _refuse_a_key_that_isnt_the_users(key_path: Path) -> None:
     """
     from cowork.common.private_project import (
         PrivateFolderRefused,
-        is_the_users_file,
         is_the_users_link_to_nothing,
         shown_from_home,
+        the_users_own_file,
     )
 
-    if not os.path.lexists(key_path) or is_the_users_file(key_path):
-        return
+    if not os.path.lexists(key_path):
+        return None
+    judged = the_users_own_file(key_path)
+    if judged is not None:
+        return judged
     if is_the_users_link_to_nothing(key_path):
         raise PrivateFolderRefused(
             f"{shown_from_home(key_path)} is a link to nothing, so Cowork can't read the key that seals your "

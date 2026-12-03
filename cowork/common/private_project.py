@@ -963,13 +963,31 @@ def is_the_users_file(path: Path) -> bool:
     as the user's (_entry_is_the_users). False for a missing file, a link to
     nothing, anything but a regular file, and a file whose owner can't be read.
     """
-    return _the_users_own_file(path) is not None
+    return the_users_own_file(path) is not None
 
 
-def _the_users_own_file(path: Path) -> os.stat_result | None:
-    """The stat of the regular file ``path`` names when is_the_users_file says it is the user's own, through a link at the name; None when it isn't."""
+def the_users_own_file(path: Path) -> os.stat_result | None:
+    """The stat of the regular file ``path`` names when is_the_users_file says it is the user's own, through a link at the name; None when it isn't.
+
+    A reader that must read the very file it judged passes this stat to
+    read_the_judged_file.
+    """
     looked = _look_at_the_users_own_file(path, others_fuse=frozenset())
     return None if looked is None else looked.seen
+
+
+def read_the_judged_file(path: Path, *, judged: os.stat_result) -> bytes | None:
+    """The bytes of the file at ``path``, opened through a link at the name as its check followed it, when the opened file is ``judged``, the one that check judged (_opened_is_the_judged_file); None when another file took the name.
+
+    For a reader that checks a file by its name (the_users_own_file) and
+    reads it once, such as the server's master key: another account that
+    can still write the file's folder, as an older build left it, could
+    rename its own file over the name between the check and a read by name.
+    An error opening or reading the file raises, as a read by name raises it.
+    """
+    fd = open_fd(path, os.O_RDONLY | O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        return stream.read() if _opened_is_the_judged_file(fd, path, judged=judged) else None
 
 
 def _look_at_the_users_own_file(path: Path, *, others_fuse: frozenset[int]) -> _JudgedFile | None:
