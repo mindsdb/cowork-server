@@ -8947,10 +8947,19 @@ def start_gate_desktop(tmp_path, monkeypatch) -> _DataFolders:
 
 
 def _start_with_the_mount_table(monkeypatch, *lines: str) -> None:
-    """Start the desktop server's settings with ``lines`` as Linux's mount table, as on Linux: the start gate before the settings read (_start_gate), then the settings, which the gate judges too (get_app_settings)."""
+    """Start the desktop server's settings with ``lines`` as Linux's mount table, as on Linux: the start gate before the settings read (_start_gate), then the settings, which the gate judges too (get_app_settings).
+
+    ``lines`` start with _root_mount_line, root's mount of ``/``, which every
+    file the test opens is on. On Linux a checked read of a ``.env`` file
+    looks the opened file's mount ID up in the table (_opened_files_mount),
+    so each open gets that line's ID (_mount_id), as Linux gives it the ID
+    of the mount it is on, and never the runner's real one, which this
+    table doesn't list.
+    """
     from cowork.common.settings import app_settings
 
     monkeypatch.setattr(private_project, "_mount_table_text", lambda: "".join(f"{line}\n" for line in lines))
+    monkeypatch.setattr(private_project, "_mount_id", lambda fd: None if fd is None else "30")
     monkeypatch.setattr(app_settings, "_START_GATE", app_settings._start_gate())
     get_app_settings.cache_clear()
     get_app_settings()
@@ -9335,10 +9344,14 @@ def test_on_linux_the_start_gate_reads_the_real_mount_table():
 #: import of the server's code until the start ends: the table and the
 #: account directory are put in as their modules finish loading, so a look
 #: one of them, or a module they import, makes while it loads is recorded
-#: too.
+#: too. The table's first line is root's mount of ``/`` (_root_mount_line),
+#: which every file the start opens is on, so each open gets that line's
+#: mount ID, as Linux gives it the ID of the mount it is on, and a checked
+#: read of a ``.env`` file finds it in the table (_opened_files_mount).
 _GATE_START_CHILD = """
 import builtins, importlib.abc, importlib.util, json, os, sys
 top, table, found, folders = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+root_mount_id = table.split(" ", 1)[0]
 del sys.argv[1:]
 looked = []
 def watched(path):
@@ -9364,7 +9377,10 @@ sys.addaudithook(audit)
 def directory(module):
     return module.AccountDirectory(user="me", members={}, administrators=frozenset({"root"}), administrator_uids=frozenset({0}))
 PUT_IN = {
-    "cowork.common.private_project": lambda module: setattr(module, "_mount_table_text", lambda: table),
+    "cowork.common.private_project": lambda module: (
+        setattr(module, "_mount_table_text", lambda: table),
+        setattr(module, "_mount_id", lambda fd: None if fd is None else root_mount_id),
+    ),
     "cowork.common.account_directory": lambda module: setattr(module, "process_account_directory", lambda: directory(module)),
 }
 class PutInAsLoaded(importlib.abc.MetaPathFinder):
