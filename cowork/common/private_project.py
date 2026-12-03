@@ -1492,11 +1492,14 @@ def _parse_mount_table(text: str) -> list[_MountLine]:
     superblock options. A path there holds no space, which the table writes
     as an octal escape (_unescaped_mount_path). A line without a device or a
     ``-`` is passed over.
+    The kernel ends each line with a newline, and escapes a space, a tab, a
+    newline and a backslash in a path but no other character, so the text
+    is split at newlines alone (_mount_table_lines).
     anton's ``_parse_mount_table`` and cowork's ``mountInfoLines`` read the
-    same fields.
+    same fields and split the same way.
     """
     lines: list[_MountLine] = []
-    for line in text.splitlines():
+    for line in _mount_table_lines(text):
         fields = line.split(" ")
         try:
             major, minor = (int(number) for number in fields[2].split(":"))
@@ -1513,6 +1516,20 @@ def _parse_mount_table(text: str) -> list[_MountLine]:
             )
         )
     return lines
+
+
+def _mount_table_lines(text: str) -> list[str]:
+    """The lines of Linux's mount table ``text``, split at newlines alone.
+
+    ``str.splitlines`` also ends a line at a carriage return, a form feed,
+    Unicode's line and paragraph separators and more, any of which another
+    account can put in the name of a folder it mounts its filesystem on,
+    since the table writes them as they are. The line for that mount would
+    then lose its filesystem type and its owner, and every reading of the
+    table would miss it: the start gate's, the second line's devices and an
+    opened file's own mount.
+    """
+    return text.split("\n")
 
 
 def _is_fuse_of_another_account(mount: _MountLine) -> bool:
@@ -1562,7 +1579,7 @@ def _others_fuse_devices_in(table: str) -> frozenset[int]:
 
 def _others_fuse_mounts_in(table: str) -> list[_MountLine]:
     """The FUSE mounts another account made (_is_fuse_of_another_account), by the mount table ``table``, parsing only its FUSE lines."""
-    fuse_lines = "\n".join(line for line in table.splitlines() if " - fuse" in line)
+    fuse_lines = "\n".join(line for line in _mount_table_lines(table) if " - fuse" in line)
     return [mount for mount in _parse_mount_table(fuse_lines) if _is_fuse_of_another_account(mount)]
 
 
@@ -1589,7 +1606,7 @@ def _opened_files_mount(fd: int) -> UsersFile | None:
         mount_id = _mount_id(fd)
         if mount_id is None:
             return UsersFile.OTHERS_FUSE if os.fstat(fd).st_dev in _others_fuse_devices_in(table) else None
-        line = next((line for line in table.splitlines() if line.startswith(f"{mount_id} ")), None)
+        line = next((line for line in _mount_table_lines(table) if line.startswith(f"{mount_id} ")), None)
         if line is None:
             return UsersFile.MOUNT_UNCHECKED
         mounts = _parse_mount_table(line)

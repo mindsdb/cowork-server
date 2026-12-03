@@ -8973,6 +8973,56 @@ def test_the_mount_table_gives_each_mounts_point_with_its_escapes_undone():
     assert mount.mount_point == "/home/me/my mounts\\x"
 
 
+#: The characters other than a newline that Python's str.splitlines ends a
+#: line at. Linux's mount table escapes a space, a tab, a newline and a
+#: backslash in a path, and writes every other character as it is, so a
+#: name another account gives the folder it mounts its filesystem on can
+#: hold any of these.
+_LINE_BREAKS_THE_TABLE_WRITES_AS_THEY_ARE = {
+    "carriage-return": "\r",
+    "line-tabulation": "\x0b",
+    "form-feed": "\x0c",
+    "file-separator": "\x1c",
+    "next-line": "\x85",
+    "line-separator": "\u2028",
+    "paragraph-separator": "\u2029",
+}
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "line_break",
+    _LINE_BREAKS_THE_TABLE_WRITES_AS_THEY_ARE.values(),
+    ids=_LINE_BREAKS_THE_TABLE_WRITES_AS_THEY_ARE.keys(),
+)
+def test_the_mount_table_keeps_a_mount_whose_point_holds_a_line_break_the_kernel_writes_as_it_is(
+    monkeypatch, tmp_path, line_break
+):
+    # The kernel ends each line of the table with a newline alone. Before,
+    # the server split the table with str.splitlines, which also ends a line
+    # at such a character, so the line for another account's mount there
+    # lost its filesystem type and its owner, and every check that reads the
+    # table missed it: the second line's devices, and the opened file's own
+    # mount, which read as no other account's.
+    _use_directory(monkeypatch, _directory())
+    table = "".join(
+        f"{line}\n" for line in (_root_mount_line(), _fuse_mount_at(Path(f"/home/me/.anton/x{line_break}y")))
+    )
+
+    [_, mount] = private_project._parse_mount_table(table)
+    assert mount.mount_point == f"/home/me/.anton/x{line_break}y"
+    assert private_project._others_fuse_devices_in(table) == frozenset({os.makedev(0, 977)})
+    monkeypatch.setattr(private_project, "_read_mount_table", lambda: table)
+    monkeypatch.setattr(private_project, "_mount_id", lambda fd: "977")
+    opened = tmp_path / ".env"
+    opened.write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
+    fd = os.open(opened, os.O_RDONLY)
+    try:
+        assert private_project._opened_files_mount(fd) is private_project.UsersFile.OTHERS_FUSE
+    finally:
+        os.close(fd)
+
+
 @posix_only
 @pytest.mark.parametrize("folder", _DataFolders._fields)
 @pytest.mark.parametrize("where", ["at", "above", "inside"])
@@ -9151,6 +9201,35 @@ def test_the_start_gates_refusal_keeps_a_mount_name_another_account_chose_to_one
         _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(top))
 
     shown = f"{home}/x$(curl -s example.test|sh)?;y"
+    assert refused.value.code == (
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {shown} sits at, above or "
+        f"inside ~/.cowork, which Cowork keeps private to you. Unmount it (sudo umount '{shown}'), or ask an "
+        "administrator to, then start Cowork again"
+    )
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "line_break",
+    _LINE_BREAKS_THE_TABLE_WRITES_AS_THEY_ARE.values(),
+    ids=_LINE_BREAKS_THE_TABLE_WRITES_AS_THEY_ARE.keys(),
+)
+def test_the_start_gate_refuses_another_accounts_fuse_mount_whose_top_holds_a_line_break_the_kernel_writes_as_it_is(
+    start_gate_desktop, monkeypatch, line_break
+):
+    # Another account that can write a data folder names the folder it
+    # mounts its filesystem on with a carriage return or Unicode's line
+    # separator, which the mount table writes as it is. The gate refuses the
+    # start, and its one line shows that character as "?". Before, the
+    # gate's read of the table ended a line there, the mount's line lost its
+    # filesystem type, and the start went on over that account's program.
+    home = start_gate_desktop.cowork_home
+    top = home / f"x{line_break}y"
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(top))
+
+    shown = f"{home}/x?y"
     assert refused.value.code == (
         f"cowork-server: Cowork won't start, because another account's FUSE mount at {shown} sits at, above or "
         f"inside ~/.cowork, which Cowork keeps private to you. Unmount it (sudo umount '{shown}'), or ask an "
