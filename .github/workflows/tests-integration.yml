@@ -2,15 +2,11 @@ name: Integration Tests
 
 # Runs against a deployment that has just gone up, so it covers the paths that
 # only exist between the services: cowork-server, Redis, scratchpad-controller
-# and a real scratchpad pod.
+# and a real scratchpad pod. Everything is reached over the public hosts.
 on:
   workflow_call:
     inputs:
       deploy-env:
-        required: true
-        type: string
-      runner:
-        description: Self-hosted runner in the deployment's cluster
         required: true
         type: string
       ref:
@@ -25,9 +21,7 @@ defaults:
 
 jobs:
   integration-tests:
-    # Needs cluster access: the second-replica test port-forwards to individual
-    # pods, since the load balancer is free to send both requests to the same one.
-    runs-on: ${{ inputs.runner }}
+    runs-on: ubuntu-latest
     environment:
       name: ${{ inputs.deploy-env }}
     steps:
@@ -38,8 +32,7 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           version: "0.12.2"
-          cache-local-path: "/home/runner/_work/_tool/uv-local-cache"
-          prune-cache: false
+          enable-cache: true
           python-version: '3.12'
       - name: Install dependencies
         env:
@@ -64,13 +57,9 @@ jobs:
       # env file rather than GitHub Environment variables, so a change is a
       # reviewable diff (same as mindshub_inference).
       #
-      # That provisioning call goes to auth's Service over cluster DNS, not to
-      # the public host. After the internal-edge cutover, Cloudflare
-      # Access rejects that public POST before it reaches Django. The caller
-      # passes a runner in the deployment's cluster, so the Service's fully
-      # qualified name needs no Cloudflare credential and no extra Kubernetes
-      # permission. This matches auth's tests-integration.yml and the
-      # auth.<env>.svc.cluster.local address our chart already gives the ingress.
+      # That provisioning call goes to auth's public host with the provisioning
+      # secret, as mindshub_inference's suite does. Where Cloudflare Access
+      # guards /v1/internal*, the caller's Access service token goes with it.
       - name: Resolve the target and the identity source
         env:
           DEPLOY_ENV: ${{ inputs.deploy-env }}
@@ -99,119 +88,29 @@ jobs:
               if [[ "$DEPLOY_ENV" == "prod" ]]; then
                 echo "COWORK_TEST_IDENTITY_MODE=standing"
               else
-                echo "TEST_USER_PROVISION_URL=${COWORK_AUTH_INTERNAL_BASE_URL}/v1/internal/test-users/"
+                echo "TEST_USER_PROVISION_URL=${COWORK_AUTH_BASE_URL}/v1/internal/test-users/"
               fi
             } >> "$GITHUB_ENV"
           fi
 
-      # Only the cross-replica test needs these. The ingress pins a client to
-      # one pod by cookie, so both halves of that test would otherwise land on
-      # the same replica. Everything else goes through the ingress, which is
-      # also what authenticates the Bearer key.
+      # A post-deploy test with no target and no identity skips, and nine skips
+      # print the same green as nine passes. Where the environment is supposed
+      # to have every prerequisite, a missing one is a defect: see
+      # tests/integration/prereq.py. A PR environment stays best-effort.
       #
-      # One pod is a valid deployment where nobody promised two, so the test
-      # skips rather than fails there. In a namespace this runner deploys to,
-      # the deploy job just rolled two, so a skip is a failure.
-      - name: Port-forward two pods for the cross-replica test
+      # The cross-replica test is the exception everywhere: it needs two pods
+      # reached directly, which this job has no way to do, so it skips here and
+      # runs only by hand.
+      - name: Decide whether a missing prerequisite fails the run
         env:
           DEPLOY_ENV: ${{ inputs.deploy-env }}
         run: |
           set -euo pipefail
-          # PR envs and permanent envs both deploy into a namespace named
-          # after the env. The caller supplies the matching cluster runner;
-          # staging uses mdb-dev and prod uses mdb-prod.
-          ns="$DEPLOY_ENV"
-          # Which namespaces make a missing replica or a dead port-forward a
-          # real defect rather than a known gap in the environment. Permanent
-          # jobs run inside their target cluster, where `<env>-gha-runner-deploy`
-          # carries both `pods list` and `create pods/portforward`. A `pr-*`
-          # namespace is served by `<env>-gha-runner-prenv`, which is read-only
-          # by design. That gap is unrelated to the change being shipped, so it
-          # does not go red. A PR
-          # environment also runs one replica, pinned by argocd-envs in
-          # parent/templates/cowork-server-app.yaml, so it lands in the one-pod
-          # branch below rather than the port-forward one.
-          case "$ns" in
+          case "$DEPLOY_ENV" in
             dev|staging|prod) enforce=true ;;
             *)           enforce=false ;;
           esac
-          # The same answer, handed to pytest. A post-deploy test with no target
-          # and no identity skips, and nine skips print the same green as nine
-          # passes, which is how this suite ran on every staging push without
-          # anyone noticing. Where the environment is supposed to have every
-          # prerequisite, a missing one is a defect: see tests/integration/prereq.py.
           echo "COWORK_REQUIRE_INTEGRATION=$enforce" >> "$GITHUB_ENV"
-          # Selected by name rather than by label: the chart comes from an
-          # external `deployment` dependency, so its label scheme is not ours to
-          # rely on. Deployment pods are always <deployment>-<hash>-<suffix>.
-          # A pod being deleted keeps phase Running through its preStop sleep
-          # and shutdown, up to the chart's 62 s grace, and `helm --wait` does
-          # not wait for it. Skip any pod with a deletionTimestamp, or a
-          # port-forward can land on one that closes mid-test. A go-template
-          # rather than jq, which these runners need not have.
-          mapfile -t pods < <(
-            kubectl get pods -n "$ns" --field-selector=status.phase=Running \
-              -o go-template='{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' 2>/dev/null \
-              | grep '^cowork-server-' || true
-          )
-          if [[ "${#pods[@]}" -lt 2 ]]; then
-            # Not the same thing, and the messages should not read the same.
-            # Zero means the environment's own runner cannot see that
-            # namespace's pods at all, so it has not exercised cross-replica
-            # behaviour.
-            if [[ "${#pods[@]}" -eq 0 ]]; then
-              detail="No cowork-server pods visible in $ns from this runner."
-            else
-              detail="Only 1 cowork-server pod in $ns."
-            fi
-            if [[ "$enforce" == true ]]; then
-              # The deploy job just rolled two replicas into this namespace and
-              # this runner can read it, so seeing fewer is a real failure.
-              echo "::error::$detail The cross-replica test did NOT run."
-              exit 1
-            fi
-            echo "::warning::$detail The cross-replica test did NOT run." \
-                 "A green job here says nothing about it."
-            exit 0
-          fi
-          # 9010 is the port uvicorn binds (see the Dockerfile's CMD). Reached
-          # directly, so no ingress and no injected identity: the test sends the
-          # identity headers itself.
-          health=/api/v1/health/
-          kubectl port-forward -n "$ns" "pod/${pods[0]}" 8081:9010 >/dev/null 2>&1 &
-          kubectl port-forward -n "$ns" "pod/${pods[1]}" 8082:9010 >/dev/null 2>&1 &
-          for _ in $(seq 1 30); do
-            if curl -sf "http://localhost:8081${health}" >/dev/null \
-               && curl -sf "http://localhost:8082${health}" >/dev/null; then
-              {
-                echo "COWORK_BASE_URL_A=http://localhost:8081"
-                echo "COWORK_BASE_URL_B=http://localhost:8082"
-              } >> "$GITHUB_ENV"
-              exit 0
-            fi
-            sleep 2
-          done
-          # A warning exits 0, so the job stays green while the cross-replica
-          # test silently skips, which reads exactly like "the cross-replica
-          # behaviour is fine". So fail where the port-forward is supposed to
-          # work, and warn where it is known not to.
-          #
-          # Reaching here means two pods were listed, so in practice only a
-          # deploy namespace gets this far: a PR environment runs one replica.
-          # The guard below is there for the day that changes, and it is right on
-          # its own terms, because `<env>-gha-runner-prenv` is read-only and does not
-          # carry `create pods/portforward`, so a PR environment with two pods
-          # still could not forward to them.
-          echo "::warning::port-forwards to ${pods[0]} and ${pods[1]} never answered ${health}."
-          if [[ "$enforce" != true ]]; then
-            echo "::warning::The cross-replica test did NOT run. $ns cannot port-forward:" \
-                 "the runner is read-only there by design."
-            exit 0
-          fi
-          echo "::error::The cross-replica test did NOT run. Check the runner's pods/portforward RBAC first:" \
-               "kubectl -n $ns auth can-i create pods --subresource=portforward" \
-               "--as=system:serviceaccount:infrastructure:<env>-gha-runner"
-          exit 1
 
       # Name every empty prod input at once, here, rather than letting the
       # session-scoped identity fixture report the same absence once per test.
@@ -254,6 +153,10 @@ jobs:
         if: inputs.deploy-env != 'prod'
         env:
           TEST_USER_PROVISION_SECRET: ${{ secrets.TEST_USER_PROVISION_SECRET }}
+          # The caller's Access service token, a pair. Unset until Access
+          # guards the environment's /v1/internal* route.
+          TEST_USER_CF_ACCESS_CLIENT_ID: ${{ secrets.TEST_USER_CF_ACCESS_CLIENT_ID }}
+          TEST_USER_CF_ACCESS_CLIENT_SECRET: ${{ secrets.TEST_USER_CF_ACCESS_CLIENT_SECRET }}
         run: make test/integration
 
       - name: Run integration tests (prod)

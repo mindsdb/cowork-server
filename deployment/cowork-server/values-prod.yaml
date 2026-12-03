@@ -2,13 +2,7 @@
 # `staging` merges to `main`, so staging has already run under the policy by the
 # time it applies here.
 #
-# Roll the gha-runner-scale-set chart on newprod BEFORE this reaches `main`.
-# `newprod-gha-runner` needs `create networkpolicies` in the prod namespace; the
-# release fails without it and --atomic rolls the whole deploy back. Confirm:
-#   kubectl --context newprod -n prod auth can-i create networkpolicies \
-#     --as=system:serviceaccount:infrastructure:newprod-gha-runner
-#
-# Then read the two selectors against newprod, because getting either one wrong
+# Read the two selectors against newprod, because getting either one wrong
 # fails SILENTLY. The release succeeds, both replicas stay Ready because the
 # kubelet is still allowed, and every request to cowork.mindshub.ai/api is
 # dropped with nothing going red. Both were read on newdev; newprod is a
