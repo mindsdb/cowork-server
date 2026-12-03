@@ -22,7 +22,7 @@ Each person who has worked in an org keeps the org's selected project
 (``Project.is_active``) as their own selection, where they can still see it.
 
 Revision ID: d8e4a1f6c2b9
-Revises: 520cc442e726
+Revises: 27ad57520236
 """
 from collections import defaultdict
 from typing import Sequence, Union
@@ -32,7 +32,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "d8e4a1f6c2b9"
-down_revision: Union[str, Sequence[str], None] = "520cc442e726"
+down_revision: Union[str, Sequence[str], None] = "27ad57520236"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

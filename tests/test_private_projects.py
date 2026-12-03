@@ -1172,3 +1172,18 @@ def test_desktop_projects_read_as_before(local_client):
     assert local_client.get(f"/api/v1/projects/{project['id']}/delete-impact").json() == {"returned": []}
     with Session(_engine()) as raw:
         assert raw.exec(select(ProjectAccess).where(ProjectAccess.project_id == UUID(project["id"]))).first() is None
+
+
+def test_an_artifact_folder_move_refuses_a_name_that_is_not_one_folder(tmp_path):
+    """The folder move joins the slug to a path, so it checks it there: a
+    traversal or nested name never moves anything (ENG-4943 give-back)."""
+    from types import SimpleNamespace
+
+    from cowork.services.task_objects import TaskObjectService
+
+    service = TaskObjectService.__new__(TaskObjectService)
+    project = SimpleNamespace(path=str(tmp_path / "p"), org_id=None, id=None)
+    for bad in ("..", "../escape", "a/b", "", "a\\b"):
+        with pytest.raises(ValueError):
+            service._move_artifact_folder(project, project, bad, suffix_id=None)
+        assert service.give_back_artifact(project, project, bad) is None

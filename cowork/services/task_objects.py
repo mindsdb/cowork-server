@@ -242,7 +242,7 @@ class TaskObjectService:
                     continue
             try:
                 dest_slug = self._move_artifact_folder(source, dest, row.ref, suffix_id=conversation.id)
-            except OSError:
+            except (OSError, ValueError):
                 logger.warning("Could not move artifact %r to project %r", row.ref, dest.name, exc_info=True)
                 continue
             if org_mode:
@@ -272,6 +272,10 @@ class TaskObjectService:
         owns it. Returns its slug in ``dest``, or None when there was no
         folder to move.
         """
+        from cowork.common.paths import is_child_name
+
+        if not is_child_name(slug):
+            return None
         src_folder = _artifacts_base(source) / slug
         if not src_folder.is_dir() or src_folder.is_symlink():
             return None
@@ -309,7 +313,14 @@ class TaskObjectService:
         """Move ``slug``'s folder from ``source``'s artifacts into ``dest``'s
         under a free slug, and return that slug. With live apps on, an app's
         shares, received mark and launches name its folder by project and
-        slug, so they follow it. Raises OSError when the folder can't move."""
+        slug, so they follow it. Raises OSError when the folder can't move,
+        and ValueError for a slug that isn't one folder name."""
+        from cowork.common.paths import is_child_name
+
+        # Checked beside the move, as every destructive path helper does:
+        # callers pass a resolved folder name, but this joins it to a path.
+        if not is_child_name(slug):
+            raise ValueError(f"not an artifact folder name: {slug!r}")
         dest_base = _artifacts_base(dest)
         dest_slug = self._unique_slug(dest_base, slug, suffix_id)
         shutil.move(str(_artifacts_base(source) / slug), str(dest_base / dest_slug))
