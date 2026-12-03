@@ -29,13 +29,14 @@ from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile, s
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from cowork.api.body_limits import UploadFormRoute
 from cowork.api.v1.content_disposition import attachment_disposition
 from cowork.api.v1.endpoints.connectors.sharepoint import (
     _KEY_NO_LONGER_WORKS,
     _granted_site,
     _stored_connection,
 )
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, WindowProof, require
 from cowork.api.v1.pinned_response import PinnedStreamingResponse
 
 from cowork.common.logger import log_context
@@ -120,7 +121,7 @@ logger = logging.getLogger(__name__)
 # discoverable by reading scoped.py. (preview_asset checks a mount token
 # instead of taking ScopedSessionDep, but the token is scoped per-mount, not
 # a bypass, so it needs nothing of its own here.)
-router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
+router = APIRouter(route_class=UploadFormRoute, dependencies=[Depends(require(AuthenticatedInOrgMode))])
 
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 
@@ -1904,7 +1905,7 @@ def _forget_artifact_folder_delete(scoped: ScopedSession, *, project_name: str, 
 @router.put(
     "/{project_name}/files/{path:path}",
     response_model=ProjectFileWriteResponse,
-    dependencies=[Depends(_authorize_artifact_file_mutation)],
+    dependencies=[Depends(require(WindowProof)), Depends(_authorize_artifact_file_mutation)],
     response_model_exclude_unset=True,
 )
 async def write_project_file(
@@ -2340,7 +2341,7 @@ def import_sharepoint_files(
 @router.delete(
     "/{project_name}/files/{path:path}",
     response_model=ProjectFileDeleteResponse,
-    dependencies=[Depends(_authorize_artifact_file_mutation)],
+    dependencies=[Depends(require(WindowProof)), Depends(_authorize_artifact_file_mutation)],
 )
 async def delete_project_file(
     project_name: str,

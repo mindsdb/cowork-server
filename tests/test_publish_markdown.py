@@ -462,7 +462,10 @@ async def test_the_server_keeps_answering_while_a_hostile_markdown_page_publishe
     assert answered.status_code == 413, answered.text
     assert answered.json()["detail"]["code"] == "markdown_not_publishable"
     assert len(latencies) > 10
-    assert max(latencies) < 0.5, f"liveness took {max(latencies):.3f}s"
+    # A render on the loop would hold every request for the whole 3 s wall
+    # set above. Half of it still catches that, and leaves room for a CI
+    # runner whose other workers start real server processes meanwhile.
+    assert max(latencies) < 1.5, f"liveness took {max(latencies):.3f}s"
 
 
 # ─── publish_artifact() flow ─────────────────────────────────────────────
@@ -484,7 +487,7 @@ def _wire_publish(monkeypatch, tmp_path, target: Path, key: str, *, is_fullstack
     monkeypatch.setattr(
         publish, "get_app_settings",
         lambda: SimpleNamespace(
-            tenancy_mode="local", connector=SimpleNamespace(vault_dir=str(tmp_path / "vault"))
+            tenancy_mode="local", publish_token="", connector=SimpleNamespace(vault_dir=str(tmp_path / "vault")),
         ),
     )
     monkeypatch.setattr(
@@ -565,12 +568,13 @@ def test_republish_markdown_reuses_report_id(tmp_path, monkeypatch):
 def test_publish_rejects_unsupported_extension(tmp_path, monkeypatch):
     art = tmp_path / "art"
     art.mkdir()
-    txt = art / "notes.txt"
-    txt.write_text("plain")
+    # Text, PDF and Office files publish as pages of their own (ENG-4687); a zip doesn't.
+    bundle = art / "bundle.zip"
+    bundle.write_bytes(b"PK")
 
-    _wire_publish(monkeypatch, tmp_path, txt, "notes.txt")
-    with pytest.raises(ValueError, match="HTML and Markdown"):
-        publish.publish_artifact(txt, artifacts_base=tmp_path, api_key="key", publish_url="https://4nton.ai")
+    _wire_publish(monkeypatch, tmp_path, bundle, "bundle.zip")
+    with pytest.raises(ValueError, match="can be published"):
+        publish.publish_artifact(bundle, artifacts_base=tmp_path, api_key="key", publish_url="https://4nton.ai")
 
 
 def test_html_still_published_verbatim(tmp_path, monkeypatch):

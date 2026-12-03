@@ -1413,7 +1413,9 @@ def test_local_context_exhaustion_recovers_ready_with_a_fresh_agent_session(tmp_
     run.last_error = context_error
     service.control.store.save_run(run)
 
-    restored = service.recover(created.id)
+    [option] = service.recovery_plan(created.id).options
+    assert (option.computer.id, option.mode) == (service.control.local_computer.id, "restore")
+    restored = service.recover(created.id, option.computer.id)
 
     assert restored.status == SessionStatus.ready
     assert restored.run_status == RunStatus.ready.value
@@ -1606,6 +1608,277 @@ def test_service_shutdown_marks_an_active_turn_interrupted(tmp_path: Path) -> No
     assert restored.last_error is None
     assert created.id not in service._running
     assert sum(event.title == "Task interrupted" for event in service.events(created.id).items) == 1
+
+
+def test_a_stream_that_raises_once_shutdown_closes_its_runtime_leaves_the_task_interrupted(tmp_path: Path) -> None:
+    """The app's shutdown asks every running turn to cancel and to stop as
+    interrupted, then closes the runtimes, and a closed Codex client makes the
+    turn's stream raise. The task stays interrupted, with its resume notice,
+    after close_all and after a restart; it is not "Task stopped"."""
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    engine.block_until_release = True
+    engine.events_error_when_closed = True
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=1)
+
+    service.close_all()
+    wait_for_turn_thread(created.id)
+
+    closed = wait_for_run_to_follow(service, created.id)
+    assert (closed.status, closed.run_status) == (SessionStatus.interrupted, "interrupted")
+    titles = [event.title for event in service.events(created.id).items]
+    assert "Task interrupted" in titles
+    assert "Task stopped" not in titles
+    restarted = service_with(tmp_path, FakeEngine())
+    after_restart = restarted.get_session(created.id)
+    assert (after_restart.status, after_restart.run_status) == (SessionStatus.interrupted, "interrupted")
+
+
+def test_a_restart_after_the_server_died_mid_turn_interrupts_the_run_too(tmp_path: Path) -> None:
+    """A server that dies before close_all leaves the task and its run
+    running. The next start marks the task interrupted, and its run follows,
+    so the task reads as interrupted and not as working."""
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    engine.block_until_release = True
+    # The first server never gets past this turn while the test runs, as if
+    # it had died there.
+    engine.release_timeout = 60
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=1)
+    running = wait_for_run_to_follow(service, created.id)
+    assert (running.status, running.run_status) == (SessionStatus.running, "running")
+
+    restarted = service_with(tmp_path, FakeEngine())
+
+    after_restart = restarted.get_session(created.id)
+    assert (after_restart.status, after_restart.run_status) == (SessionStatus.interrupted, "interrupted")
+
+
+@pytest.mark.parametrize(
+    ("run_status", "session_status", "expected", "new_notices"),
+    [
+        (RunStatus.ready, SessionStatus.running, RunStatus.interrupted, 1),
+        (RunStatus.running, SessionStatus.interrupted, RunStatus.interrupted, 0),
+        (RunStatus.interrupted, SessionStatus.awaiting_approval, RunStatus.interrupted, 1),
+        (RunStatus.recovering, SessionStatus.ready, RunStatus.interrupted, 1),
+        (RunStatus.running, SessionStatus.completed, RunStatus.completed, 0),
+        (RunStatus.completed, SessionStatus.completed, RunStatus.completed, 0),
+        (RunStatus.ready, SessionStatus.ready, RunStatus.ready, 0),
+    ],
+)
+def test_restart_reconciles_partial_local_writes_once(
+    tmp_path: Path, run_status: RunStatus, session_status: SessionStatus, expected: RunStatus, new_notices: int,
+) -> None:
+    legacy = stored_local_session(tmp_path, SessionStatus.ready)
+    first = service_with(tmp_path, FakeEngine())
+    session = first.store.load_session(legacy.id)
+    run = first.control.store.get_run(session.run_id)
+    run.status = run_status
+    if run_status == RunStatus.interrupted:
+        run.lease_id = "old-local-lease"
+        run.lease_expires_at = utc_now() + timedelta(minutes=1)
+    saved = first.control.store.save_run(run)
+    session.status = session_status
+    if session_status == SessionStatus.awaiting_approval:
+        session.active_turn_id = "turn"
+        session.pending_approval = PendingApproval(
+            id="approval", method="command", kind="command", title="Run", detail="ls", risk="low", scope="once",
+        )
+    first.store.save_session(session)
+
+    previous = saved
+    for restart in range(2):
+        restarted = service_with(tmp_path, FakeEngine())
+        recovered = restarted.get_session(session.id)
+        durable = restarted.control.store.get_run(run.id)
+        assert durable.lease_id is None
+        assert durable.lease_expires_at is None
+        if restart or (run_status == expected and saved.lease_id is None):
+            assert durable == previous
+        previous = durable
+        assert recovered.run_status == recovered.status.value == expected.value
+        assert recovered.active_turn_id is None
+        assert recovered.pending_approval is None
+        assert [event.title for event in restarted.events(session.id).items].count("Task interrupted") == new_notices
+
+
+def test_retry_after_an_interrupted_startup_keeps_one_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session = stored_local_session(tmp_path, SessionStatus.running)
+    save_session = CodingStore.save_session
+
+    def stop_during_recovery(store, current, **kwargs):
+        if current.status == SessionStatus.interrupted:
+            raise OSError("stopped after appending the interruption notice")
+        save_session(store, current, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodingStore, "save_session", stop_during_recovery)
+        with pytest.raises(OSError, match="after appending"):
+            service_with(tmp_path, FakeEngine())
+
+    restarted = service_with(tmp_path, FakeEngine())
+    restored = restarted.get_session(session.id)
+    assert (restored.status, restored.run_status) == (SessionStatus.interrupted, "interrupted")
+    assert [event.title for event in restarted.events(session.id).items] == ["Task interrupted"]
+    assert restored.event_count == 1
+
+
+def test_restart_interrupts_a_local_run_saved_before_its_session(tmp_path: Path) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    run = first.control.store.save_run(TaskRun(
+        id="run-before-session", task_id="task", computer_id=first.control.local_computer.id, status=RunStatus.preparing,
+    ))
+
+    restarted = service_with(tmp_path, FakeEngine())
+
+    assert restarted.control.store.get_run(run.id).status == RunStatus.interrupted
+    assert restarted.control.list_computers().items[0].active_run_count == 0
+
+
+def test_recreated_build_leases_the_original_project_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    portable_task, remote = remote_task(tmp_path, first)
+    assert first.remote.acquire_lease(remote.id).task.id == portable_task.id
+    project = first.projects.get(portable_task.project_id)
+    environment = ProjectEnvironment(variables={"APP_STAGE": "review"})
+    first.projects.update(project.id, ProjectUpdateRequest(
+        environment=environment,
+        resources=[*project.resources, RepositoryResource(
+            id="extra", name="Unselected repository", source_url="https://example.test/extra.git",
+        )],
+    ))
+    repo = tmp_path / "repo"
+    (repo / "AGENTS.md").write_text("Run the project checks before delivery.\n", encoding="utf-8")
+    git(repo, "add", "AGENTS.md")
+    git(repo, "commit", "-m", "Project guidance")
+    git(repo, "branch", "review-playbook")
+    first.playbooks.configure(project.id, str(repo), "review-playbook")
+    request = SessionCreateRequest(
+        project_id=project.id, resource_ids=["repo"], computer_id=remote.id,
+        prompt="Build", engine_id="fake", workspace_mode="worktree",
+    )
+    original = first.create_session(request, CREDS, "fake", "fake-model")
+    ordinary = first.remote.acquire_lease(remote.id)
+    assert ordinary.task.id == original.id
+    pending = first.session_factory.begin(
+        request.model_copy(update={"computer_id": first.control.local_computer.id}),
+        CREDS, "fake", "fake-model",
+    )
+    first.projects.update(project.id, ProjectUpdateRequest(environment=ProjectEnvironment(variables={"APP_STAGE": "later"})))
+    first.playbooks.set_enabled(project.id, [])
+    restarted = service_with(tmp_path, FakeEngine())
+    [option] = restarted.recovery_plan(pending.session_id).options
+    assert (option.computer.id, option.mode, option.recommended) == (remote.id, "recreate", True)
+
+    def fail_save(*_args, **_kwargs):
+        raise OSError("could not persist worker settings")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restarted.store, "save_session", fail_save)
+        with pytest.raises(OSError, match="worker settings"):
+            restarted.recover(pending.session_id, option.computer.id, allow_recreate=True)
+    assert restarted.remote.acquire_lease(remote.id) is None
+    assert restarted.get_session(pending.session_id).run_status == "interrupted"
+    moved = restarted.recover(pending.session_id, option.computer.id, allow_recreate=True)
+    assert (moved.computer_id, moved.run_status) == (remote.id, RunStatus.recovering.value)
+    recreated = restarted.remote.acquire_lease(remote.id)
+    assert recreated.task.id == moved.id
+    assert recreated.execution.environment == ordinary.execution.environment == {"APP_STAGE": "review"}
+    assert recreated.execution.developer_instructions == ordinary.execution.developer_instructions
+    assert "Run the project checks before delivery." in recreated.execution.developer_instructions
+    assert "Unselected repository" not in recreated.execution.developer_instructions
+
+
+def test_legacy_build_without_a_workspace_or_snapshot_stays_on_its_original_computer(tmp_path: Path) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    session, worker = remote_task(tmp_path, first)
+    task = first.control.store.get_task(session.task_id)
+    task.execution_project = None
+    first.control.store.save_task(task)
+    # Before snapshots, recovery could move an unprepared remote task to the desktop.
+    run = first.control.store.get_run(session.run_id)
+    run.computer_id = first.control.local_computer.id
+    run.status = RunStatus.recovering
+    first.control.store.save_run(run)
+    first.store.update_session(session.id, lambda current: setattr(current, "computer_id", run.computer_id))
+
+    restarted = service_with(tmp_path, FakeEngine())
+    before = restarted.control.store.get_run(run.id)
+    assert restarted.recovery_plan(session.id).options == []
+    with pytest.raises(RuntimeError, match="resources that only exist on its original computer"):
+        restarted.recover(session.id, worker.id, allow_recreate=True)
+    assert restarted.control.store.get_task(task.id).execution_project is None
+    assert restarted.control.store.get_run(run.id) == before
+    assert restarted.remote.acquire_lease(worker.id) is None
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_plan_recovery_only_reopens_a_prepared_local_workspace(tmp_path: Path, prepared: bool) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    portable_task, remote = remote_task(tmp_path, first)
+    local_id = first.control.local_computer.id
+    pending = first.session_factory.begin(SessionCreateRequest(
+        project_id=portable_task.project_id, computer_id=local_id, task_mode="plan", prompt="Plan", engine_id="fake",
+    ), CREDS, "fake", "fake-model")
+    if prepared:
+        first.session_factory.complete(pending, lambda: False, deleted=lambda: False)
+    restarted = service_with(tmp_path, FakeEngine())
+    options = restarted.recovery_plan(pending.session_id).options
+    assert [(option.computer.id, option.mode) for option in options] == ([(local_id, "restore")] if prepared else [])
+    with pytest.raises(RuntimeError, match="Plan mode"):
+        restarted.recover(pending.session_id, remote.id, allow_recreate=True)
+    if prepared:
+        reopened = restarted.recover(pending.session_id)
+        assert (reopened.computer_id, reopened.task_mode, reopened.run_status) == (local_id, "plan", "ready")
+    else:
+        with pytest.raises(RuntimeError, match="no prepared workspace"):
+            restarted.recover(pending.session_id)
+        assert restarted.get_session(pending.session_id).run_status == "interrupted"
+
+
+def test_old_assignment_cannot_recover_or_lease_a_plan_on_a_worker(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    task, remote = remote_task(tmp_path, service)
+    service.store.update_session(task.id, lambda current: setattr(current, "task_mode", "plan"))
+    run = service.control.store.get_run(task.run_id)
+    run.status = RunStatus.recovering
+    service.control.store.save_run(run)
+    assert service.recovery_plan(task.id).options == []
+    with pytest.raises(RuntimeError, match="Plan mode"):
+        service.recover(task.id, remote.id, allow_recreate=True)
+    assert service.remote.acquire_lease(remote.id) is None
+    stopped = service.control.store.get_run(run.id)
+    assert stopped.status == RunStatus.failed and stopped.lease_id is None
+
+
+def test_restart_preserves_a_remote_approval_even_with_a_stale_session_computer(tmp_path: Path) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    created, remote = remote_task(tmp_path, first)
+    run, lease = first.control.acquire_lease(remote.id)
+    runtime_event(first, run, lease, 1, "status", {"status": "ready"})
+    runtime_event(first, run, lease, 2, "status", {"status": "running"})
+    runtime_event(first, run, lease, 3, "status", {"status": "awaiting_approval"})
+    runtime_event(first, run, lease, 4, "approval", {"approvalId": "approval-1", "method": "command"})
+    before = first.control.store.get_run(run.id)
+    session = first.store.load_session(created.id)
+    session.computer_id = "stale-owner"
+    first.store.save_session(session)
+
+    restarted = service_with(tmp_path, FakeEngine())
+
+    assert restarted.control.store.get_run(run.id) == before
+    assert restarted.store.load_session(created.id) == session
+    assert restarted.get_session(created.id).pending_approval.id == "approval-1"
+    runtime_event(restarted, run, lease, 5, "turn_completed", {"status": "completed"})
+    assert restarted.get_session(created.id).status == SessionStatus.completed
 
 
 def test_terminal_replays_output_and_shares_runtime_across_turns(tmp_path: Path) -> None:

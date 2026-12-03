@@ -768,6 +768,7 @@ async def test_a_project_upload_reads_each_file_only_once_its_project_is_found(o
     async with _client(create_app()) as client:
         created = await client.post("/api/v1/projects/", json={"name": name}, headers=IDENTITY)
         assert created.status_code == 201, created.text
+        events.clear()  # Measure only the uploads, after the project setup request.
         missing = await client.post("/api/v1/projects/no-such-project/files/upload", files=files, headers=IDENTITY)
         read_for_a_missing_project = list(events)
         events.clear()

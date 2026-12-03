@@ -84,15 +84,19 @@ CAPABILITIES = "COWORK_DATASOURCE_CAPABILITIES"
 # Environments the release gate has switched datasource grants on in; the
 # gate's own change adds the environment here and sets both deployment scalars
 # in its values file.
-ENABLED_ENVIRONMENTS: frozenset[str] = frozenset({"staging"})
+ENABLED_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "prod"})
 LABELS_FLAG = "COWORK_TURN_DATASOURCE_LABELS_ENABLED"
 DRAFTS_FLAG = "COWORK_TURN_CONNECTOR_DRAFTS_ENABLED"
 CUSTOM_API_FLAG = "COWORK_TURN_CUSTOM_API_ENABLED"
 # Environments where auth, the inference gateway and the pod's anton serve custom
 # API connections; the change that turns one on adds it here and to its values file.
-CUSTOM_API_ENVIRONMENTS: frozenset[str] = frozenset({"staging"})
+CUSTOM_API_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "prod"})
+CUSTOM_MCP_FLAG = "COWORK_TURN_CUSTOM_MCP_ENABLED"
 # The exact methods each enabled environment offers.
-OFFERED_METHODS: dict[str, frozenset[str]] = {"staging": frozenset({"mysql:host-password", "postgres:host-port"})}
+OFFERED_METHODS: dict[str, frozenset[str]] = {
+    "staging": frozenset({"mysql:host-password", "postgres:host-port"}),
+    "prod": frozenset({"mysql:host-password", "postgres:host-port"}),
+}
 # The draft host of each environment. cowork's web build frames exactly these
 # (src/shared/draft-link-origins.ts there) and refuses a link to any other.
 DRAFT_HOSTS = {
@@ -235,6 +239,41 @@ def test_custom_api_turns_are_off_in_the_code_and_the_base_and_on_only_where_lis
         assert not [e for e in _env(env_values) if e.name == CUSTOM_API_FLAG], (
             f"{env_values.name} declares {CUSTOM_API_FLAG}; set deployment.customApiTurnsEnabled instead"
         )
+
+
+def test_custom_mcp_turns_are_off_in_the_code_the_base_and_every_environment(base, monkeypatch):
+    """Merging turns nothing on: each environment's own change, after auth's and the gateway's, sets it."""
+    monkeypatch.delenv(CUSTOM_MCP_FLAG, raising=False)
+    assert TurnQueueSettings().custom_mcp_enabled is False
+    assert _deployment(BASE)["customMcpTurnsEnabled"] == "false"
+    assert _entry(base, CUSTOM_MCP_FLAG).value == "{{ $.Values.customMcpTurnsEnabled }}"
+    for env_values in ENVIRONMENTS:
+        assert _deployment(env_values).get("customMcpTurnsEnabled") in (None, "false"), (
+            f"{env_values.name} turns custom MCP turns on"
+        )
+        assert not [e for e in _env(env_values) if e.name == CUSTOM_MCP_FLAG], (
+            f"{env_values.name} declares {CUSTOM_MCP_FLAG}; set deployment.customMcpTurnsEnabled instead"
+        )
+
+
+WEBSITES_FLAG = "COWORK_ARTIFACT_WEBSITES"
+# Environments where mindshub_services serves websites (ArtifactWebsites=on);
+# prod joins once spec section 8's prerequisites are met.
+WEBSITES_ENVIRONMENTS: frozenset[str] = frozenset({"dev", "staging"})
+
+
+def test_websites_are_off_in_the_code_and_the_base_and_on_only_where_listed(base, monkeypatch):
+    """A PR environment, which renders the base alone, offers no websites."""
+    monkeypatch.delenv(WEBSITES_FLAG, raising=False)
+    assert AppSettings().artifact_websites_enabled() is False
+    assert not [e for e in base if e.name == WEBSITES_FLAG]
+    for env_values in ENVIRONMENTS:
+        environment = env_values.stem.removeprefix("values-")
+        declared = [e for e in _env(env_values) if e.name == WEBSITES_FLAG]
+        if environment in WEBSITES_ENVIRONMENTS:
+            assert [e.value for e in declared] == ["on"], f"{env_values.name} must turn websites on"
+        else:
+            assert declared == [], f"{env_values.name} turns websites on"
 
 
 def test_datasource_methods_are_offered_exactly_where_the_gate_passed(base):

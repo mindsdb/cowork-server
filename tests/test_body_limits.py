@@ -1,28 +1,36 @@
-"""BodyLimitMiddleware (cowork/api/body_limits.py): in org tenancy the server
-refuses a request body past its route's cap with 413, before the app reads it.
-
-The request tests patch every cap down to 1 MiB, so no test sends a large
-body, and drive the real ``POST /api/v1/files/`` route of an org-mode app.
-"""
+"""HTTP body limits at the upload routes, including their storage effects."""
 from __future__ import annotations
 
+import base64
+import io
+import json
 import re
-from collections.abc import Iterator
+import zipfile
+from collections.abc import AsyncIterator
 from dataclasses import replace
+from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from sqlmodel import Session, select
 
 from cowork.api import body_limits
 from cowork.api.body_limits import BodyLimit, BodyLimitMiddleware, body_limit_for
 from cowork.api.v1.endpoints import artifact_comment_images, files, project_files, skills
 from cowork.api.v1.endpoints.compat import stubs
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.models.file import File
+from cowork.models.shared_resource import SharedResourceAttribution
+from cowork.models.skill_access import SkillAccess
 from cowork.principal import TrustedHeaderMiddleware
 from cowork.server import create_app
+from cowork.services.artifact_identity import ensure_full_id
+from cowork.services.skill_sharing import SkillViewer
 from cowork.services.skills import SkillService
+from test_files_tenancy import engine, units_read_engine  # noqa: F401  (isolated DB and file store fixtures)
 
 _CAP = 1024 * 1024
 _IDENTITY = {
@@ -48,7 +56,7 @@ def _upload_body(*, size: int) -> bytes:
     return head + b"x" * (size - len(head) - len(tail)) + tail
 
 
-def _in_two_chunks(*, body: bytes) -> Iterator[bytes]:
+async def _in_two_chunks(*, body: bytes) -> AsyncIterator[bytes]:
     """``body`` as a stream, which the client sends chunked, with no Content-Length."""
     middle = len(body) // 2
     yield body[:middle]
@@ -75,6 +83,162 @@ def one_mib_caps(monkeypatch):
         tuple(replace(route, max_bytes=_CAP) for route in body_limits.UPLOAD_ROUTES),
     )
     monkeypatch.setattr(body_limits, "DEFAULT_BODY_MAX_BYTES", _CAP)
+
+
+@pytest.fixture(params=[0, 1], ids=["at-cap", "one-byte-over"])
+def excess(request):
+    return request.param
+
+
+def _post_upload(client, monkeypatch, path, *, files, excess, headers=_IDENTITY, data=None):
+    """Set this route's cap against the entire encoded form, including its framing."""
+    request = client.build_request("POST", path, headers=headers, files=files, data=data)
+    length = len(request.read())
+    assert int(request.headers["content-length"]) == length
+    monkeypatch.setattr(
+        body_limits, "UPLOAD_ROUTES",
+        tuple(
+            replace(route, max_bytes=length - excess) if route.path.fullmatch(path) else route
+            for route in body_limits.UPLOAD_ROUTES
+        ),
+    )
+    return client.send(request)
+
+
+@pytest.mark.parametrize("attachment", [False, True], ids=["files", "attachments"])
+def test_file_upload_boundary_checks_bytes_and_row(
+    org_client, monkeypatch, tmp_path, units_read_engine, excess, attachment,
+):
+    payload = b"Notes from the meeting.\n"
+    purpose = "attachment:boundary-session" if attachment else "assistants"
+    url = "/api/v1/attachments/general/boundary-session/upload" if attachment else "/api/v1/files/"
+    response = _post_upload(
+        org_client, monkeypatch, url, excess=excess,
+        files={"files" if attachment else "file": ("notes.txt", payload, "text/plain")},
+        data=None if attachment else {"purpose": purpose},
+    )
+
+    root = tmp_path / _IDENTITY["X-Organization-Id"] / "files"
+    with Session(units_read_engine) as session:
+        rows = session.exec(select(File)).all()
+        if excess:
+            assert response.status_code == 413, response.text
+            assert rows == []
+            assert not root.exists()
+        else:
+            assert response.status_code == (200 if attachment else 201), response.text
+            result = response.json()[0] if attachment else response.json()
+            [row] = rows
+            assert str(row.id) == result["id"]
+            assert (row.purpose, row.size, row.filename) == (purpose, len(payload), "notes.txt")
+            assert Path(row.path) == root / str(row.id) / "notes.txt"
+            assert Path(row.path).read_bytes() == payload
+
+
+@pytest.fixture
+def upload_project(units_read_engine, org_client, tmp_path):
+    response = org_client.post("/api/v1/projects/", json={"name": "upload-limits"}, headers=_IDENTITY)
+    assert response.status_code == 201, response.text
+    project = response.json()
+    assert Path(project["path"]).resolve().is_relative_to(tmp_path.resolve())
+    return project
+
+
+def test_project_upload_boundary_preserves_or_replaces_the_file(org_client, upload_project, monkeypatch, excess):
+    root = Path(upload_project["path"])
+    target = root / "notes.txt"
+    target.write_bytes(b"first version")
+    entries = set(root.iterdir())
+    replacement = b"revised notes"
+    response = _post_upload(
+        org_client, monkeypatch, f"/api/v1/projects/{upload_project['name']}/files/upload",
+        files={"files": (target.name, replacement, "text/plain")}, excess=excess,
+    )
+
+    assert set(root.iterdir()) == entries
+    if excess:
+        assert response.status_code == 413, response.text
+        assert target.read_bytes() == b"first version"
+    else:
+        assert response.status_code == 200, response.text
+        assert response.json()["results"] == [{"name": target.name, "size": len(replacement), "ok": True}]
+        assert target.read_bytes() == replacement
+
+
+def test_skill_upload_boundary_checks_files_and_ownership(org_client, units_read_engine, monkeypatch, tmp_path, excess):
+    slug = "boundary-skill"
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as pack:
+        pack.writestr("SKILL.md", f"---\nname: {slug}\ndescription: Meeting notes.\n---\n\nWrite meeting notes.\n")
+        pack.writestr("agenda.txt", b"Introductions\n")
+    org_client.app.dependency_overrides[skills.get_skill_viewer] = lambda: SkillViewer(
+        user_id=_IDENTITY["X-User-Id"]
+    )
+    response = _post_upload(
+        org_client, monkeypatch, "/api/v1/skills/upload",
+        files={"file": ("notes.zip", archive.getvalue(), "application/zip")}, excess=excess,
+    )
+
+    root = tmp_path / _IDENTITY["X-Organization-Id"] / "skills"
+    with Session(units_read_engine) as session:
+        owners = session.exec(select(SharedResourceAttribution.resource_key)).all()
+        rules = session.exec(select(SkillAccess.skill_slug)).all()
+    if excess:
+        assert response.status_code == 413, response.text
+        assert not root.exists()
+        assert owners == rules == []
+    else:
+        assert response.status_code == 201, response.text
+        assert response.json()["id"] == slug
+        assert owners == rules == [slug]
+        assert "Write meeting notes." in (root / slug / "SKILL.md").read_text(encoding="utf-8")
+        assert (root / slug / "agenda.txt").read_bytes() == b"Introductions\n"
+
+
+def test_comment_image_upload_boundary_checks_the_journal(org_client, upload_project, monkeypatch, excess):
+    folder = Path(upload_project["path"]) / ".anton" / "artifacts" / "brief"
+    folder.mkdir(parents=True)
+    (folder / "metadata.json").write_text(json.dumps({"slug": "brief", "name": "Brief", "type": "html-app"}))
+    (folder / "index.html").write_text("<p>Brief</p>")
+    artifact_id, _ = ensure_full_id(folder)
+    url = f"/api/v1/artifacts/workspace/{upload_project['id']}/{artifact_id}/comment-images"
+    # A one-pixel PNG.
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg=="
+    )
+    response = _post_upload(
+        org_client, monkeypatch, url, files={"file": ("note.png", png, "image/png")}, excess=excess,
+    )
+
+    journal = folder / ".revisions" / "comment-images"
+    if excess:
+        assert response.status_code == 413, response.text
+        assert not journal.exists()
+    else:
+        assert response.status_code == 200, response.text
+        image = response.json()
+        assert (image["mediaType"], image["size"]) == ("image/png", len(png))
+        assert list(journal.iterdir()) == [journal / image["id"]]
+        assert (journal / image["id"]).read_bytes() == png
+
+
+def test_local_file_upload_above_the_org_cap_stores_the_whole_file(monkeypatch, units_read_engine, tmp_path):
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    get_app_settings.cache_clear()
+    client = TestClient(create_app())
+    payload = b"Desktop upload.\n"
+    response = _post_upload(
+        client, monkeypatch, "/api/v1/files/", headers={}, files={"file": ("notes.txt", payload, "text/plain")},
+        data={"purpose": "assistants"}, excess=1,
+    )
+
+    assert response.status_code == 201, response.text
+    with Session(units_read_engine) as session:
+        [row] = session.exec(select(File)).all()
+        assert str(row.id) == response.json()["id"]
+        assert row.size == len(payload)
+        assert Path(row.path) == tmp_path / "files" / str(row.id) / "notes.txt"
+        assert Path(row.path).read_bytes() == payload
 
 
 @pytest.fixture
@@ -117,12 +281,15 @@ def test_an_upload_at_its_cap_still_reaches_the_route(org_client, one_mib_caps, 
     assert saved_uploads == ["a.bin"]
 
 
-def test_a_chunked_upload_past_its_cap_is_refused_as_it_is_read(org_client, one_mib_caps, saved_uploads):
-    response = org_client.post(
-        "/api/v1/files/",
-        content=_in_two_chunks(body=_upload_body(size=_CAP + 1)),
-        headers={**_IDENTITY, **_FORM},
-    )
+async def test_a_chunked_upload_past_its_cap_is_refused_as_it_is_read(org_deployment, one_mib_caps, saved_uploads):
+    # ASGITransport sends each yield in its own http.request message.
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post(
+            "/api/v1/files/",
+            content=_in_two_chunks(body=_upload_body(size=_CAP + 1)),
+            headers={**_IDENTITY, **_FORM},
+        )
 
     # With no Content-Length, only the count of the bytes read can refuse it.
     assert "content-length" not in response.request.headers

@@ -81,7 +81,7 @@ def turns(monkeypatch):
     ending = SimpleNamespace(reason="completed", acted=True, stopped_by=None, handed_over=None)
 
     class CountingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -560,6 +560,15 @@ async def test_run_now_gives_its_place_back_when_the_run_ends(schedule_id, turns
     assert shown["outcome"] == "completed"
 
 
+async def test_a_run_lists_the_slot_it_was_for(schedule_id, turns):
+    # The run list sets it beside the start time, so a late run shows.
+    await scheduler.execute_schedule(schedule_id, slot_at=SLOT)
+
+    async with _client() as client:
+        (shown,) = (await client.get(f"/api/v1/schedules/{schedule_id}/runs")).json()["runs"]
+    assert datetime.fromisoformat(shown["slotAt"]) == SLOT
+
+
 # --- What counts as the agent acting ----------------------------------------
 
 
@@ -661,6 +670,150 @@ def test_a_hand_over_outranks_a_finished_turn_but_not_a_failure():
     assert handed.outcome == AttemptOutcome.failed_during_execution
     failed = scheduler._classify(scheduler._TurnEvidence(reason="error", acted=True, handed_over="Sign in."))
     assert failed.outcome == AttemptOutcome.failed_during_execution
+
+
+def _card(question_id, answer=None, summary=None):
+    asked = {"question_id": question_id, "prompt": "**Approve this change?**"}
+    if summary is not None:
+        asked["summary"] = summary
+    frames = [_sse("response.ask_user", asked)]
+    if answer is not None:
+        status, values = answer
+        frames.append(_sse("response.ask_user_answered", {"question_id": question_id, "status": status, "values": values}))
+    return frames
+
+
+@pytest.mark.parametrize(
+    ("frames", "refused"),
+    [
+        ([], ()),
+        (_card("write:a", ("answered", ["approve"])), ()),
+        (_card("write:a", ("timeout", [])), ("",)),
+        (_card("write:a", ("answered", ["cancel"])), ("",)),
+        # Asked, and the turn ended before anyone answered.
+        (_card("write:held:p1:abc"), ("",)),
+        # One approved card doesn't cover another that wasn't.
+        (_card("write:a", ("answered", ["approve"]), "delete `a.txt`")
+         + _card("write:b", ("timeout", []), "delete `b.txt`"), ("delete `b.txt`",)),
+        # A browser step or a plain question isn't write approval.
+        (_card("browser:approve:s1:p1", ("timeout", [])), ()),
+        (_card("q1", ("timeout", [])), ()),
+    ],
+)
+def test_a_turn_says_when_a_write_went_unapproved(tmp_path, monkeypatch, frames, refused):
+    buffer = FileStreamBuffer(tmp_path / "turn.jsonl")
+
+    async def fill():
+        await buffer.append("sse", {"sse": _sse("response.created")})
+        for frame in frames:
+            await buffer.append("sse", {"sse": frame})
+        await buffer.append("sse", {"sse": _sse("response.completed", {"response": {"status": "completed"}})})
+        await buffer.close("completed")
+
+    asyncio.run(fill())
+    monkeypatch.setattr(scheduler, "registry", SimpleNamespace(get=lambda _cid: SimpleNamespace(buffer=buffer)))
+    assert asyncio.run(scheduler._turn_refused_writes("c1")) == refused
+    assert asyncio.run(scheduler._turn_evidence("c1")).refused_writes == refused
+
+
+def test_a_refused_write_stops_a_finished_turn_short_and_outranks_a_limit():
+    end = scheduler._classify(scheduler._TurnEvidence(
+        reason="completed", acted=True, refused_writes=("",), stopped_by="round_cap",
+    ))
+    assert end.outcome == AttemptOutcome.writes_refused
+    assert end.error == scheduler._WRITES_REFUSED_ERROR, "a card that names no change keeps the general text"
+    failed = scheduler._classify(scheduler._TurnEvidence(reason="error", acted=True, refused_writes=("",)))
+    assert failed.outcome == AttemptOutcome.failed_during_execution
+
+
+def test_a_refused_write_error_names_the_change_its_card_named():
+    end = scheduler._classify(scheduler._TurnEvidence(
+        reason="completed", acted=True, refused_writes=("delete `report.pdf`",),
+    ))
+    assert end.error.startswith(
+        "Run stopped short: it needed approval to delete `report.pdf`, and nobody approved it while the run "
+        "waited, so it wasn't made."
+    )
+    both = scheduler._classify(scheduler._TurnEvidence(
+        reason="completed", acted=True, refused_writes=("delete `a.txt`", "send the held POST request to x.io"),
+    ))
+    assert "to delete `a.txt`; send the held POST request to x.io," in both.error
+    assert "so they weren't made." in both.error
+    long = scheduler._classify(scheduler._TurnEvidence(
+        reason="completed", acted=True, refused_writes=("delete `" + "x" * 2000 + "`",),
+    ))
+    assert len(long.error) < 700 and "…" in long.error
+
+
+@pytest.mark.parametrize("continued", [False, True])
+async def test_an_excluded_connector_is_a_blocked_outcome_when_the_run_stops(tmp_path, monkeypatch, continued):
+    from cowork.harnesses.anton_harness.schedule_connector_reporting import REPORT_BLOCKED_CONNECTOR
+
+    buffer = FileStreamBuffer(tmp_path / "turn.jsonl")
+    report = _sse("response.in_progress", {
+        "tool_use_id": "report", "tool_name": REPORT_BLOCKED_CONNECTOR,
+        "content": '{"blocked_connector": "Work mail (gmail)"}',
+    })
+    await buffer.append("sse", {"sse": report})
+    if continued:
+        await buffer.append("sse", {"sse": _sse("response.in_progress", {
+            "tool_use_id": "alternate", "tool_name": "some_other_tool", "content": "Done",
+        })})
+    await buffer.close("completed")
+    monkeypatch.setattr(scheduler, "registry", SimpleNamespace(get=lambda _cid: SimpleNamespace(buffer=buffer)))
+
+    end = scheduler._classify(await scheduler._run_evidence("c1", _leaving_out_work_mail()))
+    if continued:
+        assert end.outcome == AttemptOutcome.completed
+    else:
+        assert end.outcome == AttemptOutcome.connector_blocked
+        assert "Work mail (gmail)" in end.error
+
+
+_WORK_MAIL = {"engine": "gmail", "name": "Work mail"}
+
+
+def _leaving_out_work_mail() -> scheduler._ScheduledTurn:
+    return scheduler._ScheduledTurn(
+        principal=None, title="t", prompt="p", model=None, project_id=None, disabled_connections=[_WORK_MAIL],
+    )
+
+
+@pytest.mark.parametrize(
+    ("frames", "blocked"),
+    [
+        # anton streams the report call's name and input, and no result.
+        (_tool_frames("t1", "report_blocked_connector", _WORK_MAIL)[:2], "Work mail (gmail)"),
+        (_tool_frames("t1", "report_blocked_connector", _WORK_MAIL), "Work mail (gmail)"),
+        # The tool refuses a connection the task does not leave out.
+        (_tool_frames("t1", "report_blocked_connector", {"engine": "gmail", "name": "Personal"}), None),
+        (_tool_frames("t1", "report_blocked_connector", "not json"), None),
+        # The run went on with another tool after reporting.
+        (
+            _tool_frames("t1", "report_blocked_connector", _WORK_MAIL)
+            + _tool_frames("t2", "scratchpad", {"action": "exec"}),
+            None,
+        ),
+        (
+            _tool_frames("t1", "scratchpad", {"action": "exec"})
+            + _tool_frames("t2", "report_blocked_connector", _WORK_MAIL),
+            "Work mail (gmail)",
+        ),
+    ],
+)
+async def test_a_run_that_reports_a_left_out_connection_is_read_from_the_calls_own_frames(
+    tmp_path, monkeypatch, frames, blocked,
+):
+    buffer = FileStreamBuffer(tmp_path / "turn.jsonl")
+    for frame in frames:
+        await buffer.append("sse", {"sse": frame})
+    await buffer.close("completed")
+    monkeypatch.setattr(scheduler, "registry", SimpleNamespace(get=lambda _cid: SimpleNamespace(buffer=buffer)))
+
+    evidence = await scheduler._run_evidence("c1", _leaving_out_work_mail())
+    assert evidence.blocked_connector == blocked
+    expected = AttemptOutcome.connector_blocked if blocked else AttemptOutcome.completed
+    assert scheduler._classify(evidence).outcome == expected
 
 
 def test_a_turn_with_no_buffer_counts_as_having_acted(monkeypatch):

@@ -152,6 +152,14 @@ ProjectResource = Annotated[
     Field(discriminator="kind"),
 ]
 
+# The longest name a Code project takes. A project's display name can be
+# longer, so a CodeProject built from a project cuts it to this.
+CODE_PROJECT_NAME_MAX_LEN = 120
+
+# The most repositories and folders one project holds, a Code project's and a
+# project's own rows alike (cowork.services.project_repositories).
+MAX_PROJECT_RESOURCES = 24
+
 
 def repository_identity(source_url: str) -> tuple[Literal["github", "gitlab", "bitbucket", "git"], str]:
     """Return a stable provider and repository identity without credentials."""
@@ -171,6 +179,14 @@ def repository_identity(source_url: str) -> tuple[Literal["github", "gitlab", "b
     elif host.casefold() in {"bitbucket.org", "www.bitbucket.org"}:
         provider = "bitbucket"
     return provider, path or normalized
+
+
+def resource_location(resource: ProjectResource) -> str:
+    """Where a resource lives, as a project compares it: case-insensitively,
+    once per project. A repository's remote URL wins over its local checkout."""
+    if isinstance(resource, RepositoryResource):
+        return (resource.source_url or resource.local_path or "").casefold()
+    return resource.path.casefold()
 
 
 def resource_folder(resource: ProjectResource) -> ProjectFolder:
@@ -244,11 +260,54 @@ class ProjectEnvironment(BaseModel):
         return self
 
 
+def refuse_repeated_settings(
+    connections: list[ProjectConnection], skill_sources: list[ProjectSkillSource]
+) -> None:
+    """CodeProject's rule for its settings lists: a connection and a skill
+    source each appear once. ProjectCodeSettings keeps the same rule."""
+    pairs = [(item.provider, item.name) for item in connections]
+    if len(pairs) != len(set(pairs)):
+        raise ValueError("the same connection cannot be added twice")
+    source_ids = [item.source_id for item in skill_sources]
+    if len(source_ids) != len(set(source_ids)):
+        raise ValueError("the same skill source cannot be added twice")
+
+
+class ProjectCodeSettings(BaseModel):
+    """Code mode's settings for a project, apart from its resources.
+
+    The fields, types, defaults and rules are CodeProject's own, so a
+    project's stored settings always build a CodeProject. The engine and model
+    ids also stop at the 255 characters their project columns hold.
+    tests/test_project_repositories.py pins each default against CodeProject's.
+    """
+
+    connections: list[ProjectConnection] = Field(default_factory=list, max_length=24)
+    environment: ProjectEnvironment = Field(default_factory=ProjectEnvironment)
+    skill_sources: list[ProjectSkillSource] = Field(default_factory=list, max_length=24)
+    playbook: PlaybookReference | None = None
+    default_engine_id: str = Field(default="codex", max_length=255)
+    default_model: str = Field(default="gpt", max_length=255)
+    default_reasoning_effort: ReasoningEffort | None = None
+    permission_mode: PermissionMode = PermissionMode.supervised
+    default_workspace_mode: WorkspaceMode | None = None
+
+    @field_validator("default_model")
+    @classmethod
+    def canonicalize_default_model(cls, value: str) -> str:
+        return canonical_model_id(value)
+
+    @model_validator(mode="after")
+    def validate_unique_settings(self) -> ProjectCodeSettings:
+        refuse_repeated_settings(self.connections, self.skill_sources)
+        return self
+
+
 class CodeProject(BaseModel):
     schema_version: int = 2
     id: str
-    name: str = Field(min_length=1, max_length=120)
-    resources: list[ProjectResource] = Field(min_length=1, max_length=24)
+    name: str = Field(min_length=1, max_length=CODE_PROJECT_NAME_MAX_LEN)
+    resources: list[ProjectResource] = Field(min_length=1, max_length=MAX_PROJECT_RESOURCES)
     # Compatibility projection used by the existing workspace/review layer.
     # New durable code must use ``resources`` as its source of truth.
     folders: list[ProjectFolder] = Field(default_factory=list, max_length=24)
@@ -310,29 +369,19 @@ class CodeProject(BaseModel):
     @model_validator(mode="after")
     def validate_unique_resources(self) -> CodeProject:
         ids = [resource.id for resource in self.resources]
-        locations = [
-            (resource.source_url or resource.local_path or "").casefold()
-            if isinstance(resource, RepositoryResource)
-            else resource.path.casefold()
-            for resource in self.resources
-        ]
+        locations = [resource_location(resource) for resource in self.resources]
         if len(ids) != len(set(ids)):
             raise ValueError("project resource ids must be unique")
         if len(locations) != len(set(locations)):
             raise ValueError("the same folder cannot be added twice")
         self.folders = [resource_folder(resource) for resource in self.resources]
-        connections = [(item.provider, item.name) for item in self.connections]
-        if len(connections) != len(set(connections)):
-            raise ValueError("the same connection cannot be added twice")
-        source_ids = [item.source_id for item in self.skill_sources]
-        if len(source_ids) != len(set(source_ids)):
-            raise ValueError("the same skill source cannot be added twice")
+        refuse_repeated_settings(self.connections, self.skill_sources)
         return self
 
 
 class ProjectCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    resources: list[ProjectResource] | None = Field(default=None, min_length=1, max_length=24)
+    resources: list[ProjectResource] | None = Field(default=None, min_length=1, max_length=MAX_PROJECT_RESOURCES)
     folders: list[ProjectFolder] | None = Field(default=None, min_length=1, max_length=24)
     connections: list[ProjectConnection] = Field(default_factory=list, max_length=24)
     environment: ProjectEnvironment = Field(default_factory=ProjectEnvironment)
@@ -355,7 +404,7 @@ class ProjectCreateRequest(BaseModel):
 class ProjectUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     folders: list[ProjectFolder] | None = Field(default=None, min_length=1, max_length=24)
-    resources: list[ProjectResource] | None = Field(default=None, min_length=1, max_length=24)
+    resources: list[ProjectResource] | None = Field(default=None, min_length=1, max_length=MAX_PROJECT_RESOURCES)
     playbook: PlaybookReference | None = None
     connections: list[ProjectConnection] | None = Field(default=None, max_length=24)
     environment: ProjectEnvironment | None = None
@@ -457,12 +506,19 @@ class DraftPullRequestSpec(BaseModel):
     folder_id: str = Field(min_length=1, max_length=120)
     title: str = Field(min_length=1, max_length=256)
     body: str = Field(default="", max_length=100_000)
+    # What the person reviewed and confirmed. When given, publishing refuses a
+    # folder whose commit or destination has moved since, so a later commit or
+    # a changed remote never rides an earlier confirmation.
+    head_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+    base_branch: str | None = Field(default=None, max_length=512)
+    task_branch: str | None = Field(default=None, max_length=512)
+    remote_url: str | None = Field(default=None, max_length=8_192)
 
 
 class DraftPullRequestRequest(BaseModel):
     title: str = Field(min_length=1, max_length=256)
     body: str = Field(default="", max_length=100_000)
-    drafts: list[DraftPullRequestSpec] = Field(default_factory=list, max_length=24)
+    drafts: list[DraftPullRequestSpec] = Field(default_factory=list, min_length=1, max_length=24)
     connection_name: str | None = Field(default=None, max_length=512)
     confirmed: bool = False
 
@@ -541,6 +597,7 @@ class DeliveryPlanItem(BaseModel):
     remote_url: str | None = None
     base_branch: str | None = None
     task_branch: str | None = None
+    head_revision: str | None = None
     status: Literal["ready", "needs_commit", "no_changes", "unavailable", "published"]
     detail: str = ""
     external_url: str | None = None

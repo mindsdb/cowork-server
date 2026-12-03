@@ -1,25 +1,27 @@
-"""Per-route caps on the size of a request's body, for the hosted server.
-
-A hosted pod serves every person in it from one worker under a fixed memory
-limit, and FastAPI reads a route's whole body before the route's own code runs
-(``fastapi.routing.get_request_handler``): a JSON body into memory, and a
-multipart form into temporary files that stay in memory up to 1 MiB each. A
-route therefore can't refuse an oversize body itself. ``BodyLimitMiddleware``
-refuses it first, with a 413, and ``cowork.server.create_app`` installs it in
-org tenancy only.
-"""
+"""Validate hosted request bodies before dispatch and spool multipart uploads once."""
 from __future__ import annotations
 
 import re
+from collections.abc import AsyncGenerator, Callable, Coroutine
+from contextlib import AsyncExitStack, ExitStack
 from dataclasses import dataclass
-from typing import Literal
+from tempfile import SpooledTemporaryFile
+from typing import Any, BinaryIO, Literal
 
+from anyio import CancelScope
+from fastapi.routing import APIRoute
+from python_multipart.exceptions import FormParserError
 from starlette import status
-from starlette.datastructures import Headers
+from starlette._utils import get_route_path
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers, UploadFile
 from starlette.exceptions import HTTPException
-from starlette.responses import JSONResponse
+from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from cowork.db.units import run_to_completion
 from cowork.services.comment_images import MAX_IMAGE_BYTES
 
 #: The file upload routes. Matches the chart's ingress annotation
@@ -28,8 +30,7 @@ from cowork.services.comment_images import MAX_IMAGE_BYTES
 UPLOAD_MAX_BYTES = 500 * 1024 * 1024
 #: The skill upload: the skill zip's 200 MB expansion bound
 #: (``SkillService._ZIP_MAX_UNCOMPRESSED`` in cowork/services/skills.py) plus
-#: room for the zip's headers and the form's framing, so every zip within that
-#: bound still uploads.
+#: room for archive headers and multipart framing.
 SKILL_UPLOAD_MAX_BYTES = 208 * 1024 * 1024
 #: The comment image upload: the largest image (``MAX_IMAGE_BYTES`` in
 #: cowork/services/comment_images.py) plus 64 KiB for the form's framing.
@@ -110,26 +111,200 @@ def body_limit_for(*, method: str, path: str) -> BodyLimit:
     return BodyLimit(max_bytes=DEFAULT_BODY_MAX_BYTES, noun="request")
 
 
+# Starlette accepts at most 1,000 file parts. With a 4 KiB spool per part,
+# their combined in-memory file data stays below 4 MiB.
+_FILE_SPOOL_BYTES = 4 * 1024
+_FORM_METADATA_BYTES = 1024 * 1024
+_FORM_METADATA_REFUSAL = "The upload's form fields and headers exceed the 1 MiB limit."
+_CHUNK_BYTES = 64 * 1024
+_CHECKED_FORM = "cowork.checked_upload_form"
+
+
+async def _close_spools(spools: list[BinaryIO]) -> None:
+    remaining = [spool for spool in spools if not spool.closed]
+    if not remaining:
+        return
+
+    def close_all() -> None:
+        with ExitStack() as cleanup:
+            for spool in remaining:
+                cleanup.callback(spool.close)
+
+    # A cancelled upload still owns its temporary files. A batch of disk
+    # closes runs together on a worker, including when one close raises.
+    with CancelScope(shield=True):
+        await run_to_completion(run_in_threadpool(close_all))
+
+
+class _UploadParser(MultiPartParser):
+    spool_max_size = _FILE_SPOOL_BYTES
+
+    def __init__(self, headers: Headers, stream: AsyncGenerator[bytes, None]) -> None:
+        super().__init__(headers, stream, max_files=1000)
+        self.metadata_bytes = 0
+        self.spools: list[BinaryIO] = []
+
+    def _count_metadata(self, size: int) -> None:
+        self.metadata_bytes += size
+        if self.metadata_bytes > _FORM_METADATA_BYTES:
+            raise HTTPException(413, detail=_FORM_METADATA_REFUSAL)
+
+    def on_header_field(self, data: bytes, start: int, end: int) -> None:
+        self._count_metadata(end - start)
+        super().on_header_field(data, start, end)
+
+    def on_header_value(self, data: bytes, start: int, end: int) -> None:
+        self._count_metadata(end - start)
+        super().on_header_value(data, start, end)
+
+    def on_header_end(self) -> None:
+        # Include the delimiters of short or empty headers in the aggregate.
+        self._count_metadata(3)
+        super().on_header_end()
+
+    def on_part_data(self, data: bytes, start: int, end: int) -> None:
+        if self._current_part.file is None:
+            self._count_metadata(end - start)
+        super().on_part_data(data, start, end)
+
+    def on_headers_finished(self) -> None:
+        super().on_headers_finished()
+        # Starlette normally closes all accumulated files synchronously for
+        # some parser errors. Give their cleanup to the request's worker.
+        self.spools.extend(self._files_to_close_on_error)
+        self._files_to_close_on_error.clear()
+
+    async def close_files(self) -> None:
+        # Include a spool allocated by Starlette during an unfinished callback.
+        await _close_spools([*self.spools, *self._files_to_close_on_error])
+
+
+class UploadFormRoute(APIRoute):
+    """Give FastAPI the already parsed hosted upload when it asks for the form."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            if _CHECKED_FORM in request.scope:
+                request._form = request.scope[_CHECKED_FORM]
+            return await handler(request)
+
+        return handle
+
+
+def _replay_message(message: Message, receive: Receive) -> Receive:
+    pending: Message | None = message
+
+    async def replay() -> Message:
+        nonlocal pending
+        if pending is None:
+            return await receive()
+        first, pending = pending, None
+        return first
+
+    return replay
+
+
+async def _upload_chunks(request: Request) -> AsyncGenerator[bytes, None]:
+    async for body in request.stream():
+        # Bound the data Starlette queues for spool writes in a single parse step.
+        for offset in range(0, len(body), _CHUNK_BYTES):
+            yield body[offset : offset + _CHUNK_BYTES]
+
+
+def _reads_limited_stream(scope: Scope) -> bool:
+    # These handlers read Request.stream() under a smaller limit, before
+    # performing their write or forwarding the request upstream. Preserve
+    # their early refusals for chunked requests as well as declared bodies.
+    path = get_route_path(scope)
+    method = scope["method"]
+    if method in {"GET", "POST"}:
+        if path.startswith("/api/v1/coding/inference/") or re.fullmatch(
+            r"/api/v1/coding/runtime/computers/[^/]+/runs/[^/]+/inference/.*", path
+        ):
+            return True
+    return method == "POST" and (
+        path == "/api/v1/browse/decisions" or re.fullmatch(r"/api/v1/docs/[^/]+/[^/]+/images", path) is not None
+    )
+
+
+async def _prepare_body(
+    scope: Scope, receive: Receive, limit: BodyLimit, headers: Headers, files: AsyncExitStack
+) -> Receive:
+    content_type = headers.get("content-type", "").partition(";")[0].strip().lower()
+    urlencoded_upload = limit.noun == "upload" and content_type == "application/x-www-form-urlencoded"
+    received = 0
+
+    async def counted_receive() -> Message:
+        nonlocal received
+        message = await receive()
+        if message["type"] != "http.request":
+            return message
+        received += len(message.get("body", b""))
+        if received > limit.max_bytes:
+            raise HTTPException(413, detail=limit.refusal())
+        if urlencoded_upload and received > _FORM_METADATA_BYTES:
+            raise HTTPException(413, detail=_FORM_METADATA_REFUSAL)
+        return message
+
+    if limit.noun == "upload" and content_type == "multipart/form-data":
+        parser = _UploadParser(headers, _upload_chunks(Request(scope, counted_receive)))
+        files.push_async_callback(parser.close_files)
+        try:
+            scope[_CHECKED_FORM] = await parser.parse()
+            files.callback(scope.pop, _CHECKED_FORM)
+        except MultiPartException as exc:
+            raise HTTPException(400, detail=exc.message) from exc
+        except (FormParserError, OSError) as exc:
+            raise HTTPException(400, detail="There was an error parsing the body") from exc
+        return _replay_message({"type": "http.request", "body": b""}, receive)
+
+    # The HTTP server enforces a declared length. Keep counting actual data
+    # as the route reads it, without pulling bytes ahead of its own checks.
+    if limit.noun == "request" and ("content-length" in headers or _reads_limited_stream(scope)):
+        return counted_receive
+
+    async def read_part() -> Message:
+        message = await counted_receive()
+        if message["type"] == "http.disconnect":
+            raise ClientDisconnect()
+        return message
+
+    message = await read_part()
+    if not message.get("more_body", False):
+        return _replay_message(message, receive)
+
+    # A route can perform a write without ever requesting its body. Finish
+    # counting before dispatch, then replay in bounded chunks for consumers.
+    spool = SpooledTemporaryFile(max_size=_CHUNK_BYTES)
+    files.push_async_callback(_close_spools, [spool])
+    body = UploadFile(spool)
+    while True:
+        chunk = message.get("body", b"")
+        for offset in range(0, len(chunk), _CHUNK_BYTES):
+            await body.write(chunk[offset : offset + _CHUNK_BYTES])
+        if not message.get("more_body", False):
+            break
+        message = await read_part()
+    await body.seek(0)
+    remaining = received
+
+    async def replay() -> Message:
+        nonlocal remaining
+        if spool.closed:
+            return await receive()
+        data = await body.read(_CHUNK_BYTES)
+        remaining -= len(data)
+        if not remaining:
+            await body.close()
+        return {"type": "http.request", "body": data, "more_body": remaining > 0}
+
+    return replay
+
+
 class BodyLimitMiddleware:
-    """Refuse a request body past its route's cap (body_limit_for) with 413.
-
-    A ``Content-Length`` past the cap is answered at once: the app is never
-    called and the body is never read. A ``Content-Length`` that isn't a byte
-    count answers 400. Any other body, a chunked one with no
-    ``Content-Length`` included, is counted as the app reads it, and the read
-    that passes the cap raises ``HTTPException(413)``. FastAPI re-raises an
-    HTTPException raised while it reads the body (``get_request_handler``),
-    and the route's exception handling (Starlette's
-    ``wrap_app_handling_exceptions``) answers it as the 413.
-
-    This layer must sit inside every BaseHTTPMiddleware. That base class reads
-    the body for the app inside an anyio task group (``receive_or_disconnect``
-    in ``starlette.middleware.base``), and the group's exit wraps the 413
-    raised here in an ExceptionGroup. FastAPI answers any exception other than
-    an HTTPException raised while it reads the body as a 400, "There was an
-    error parsing the body". Pure ASGI (not BaseHTTPMiddleware) itself, so it
-    never buffers a body or an SSE stream.
-    """
+    """Reject oversized declarations and check unknown lengths before bodyless actions."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -139,35 +314,21 @@ class BodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        limit = body_limit_for(method=scope["method"], path=scope["path"])
-        declared = Headers(scope=scope).get("content-length")
-        if declared is not None:
-            if not _CONTENT_LENGTH.fullmatch(declared):
-                response = JSONResponse(
-                    {"detail": "The request's Content-Length header is not a byte count."},
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                )
-                await response(scope, receive, send)
+        headers = Headers(scope=scope)
+        limit = body_limit_for(method=scope["method"], path=get_route_path(scope))
+        async with AsyncExitStack() as files:
+            try:
+                declared = headers.get("content-length")
+                if declared is not None:
+                    if not _CONTENT_LENGTH.fullmatch(declared):
+                        raise HTTPException(400, detail="The request's Content-Length header is not a byte count.")
+                    if int(declared) > limit.max_bytes:
+                        raise HTTPException(413, detail=limit.refusal())
+                replay = await _prepare_body(scope, receive, limit, headers, files)
+            except HTTPException as exc:
+                await JSONResponse({"detail": exc.detail}, status_code=exc.status_code)(scope, receive, send)
                 return
-            if int(declared) > limit.max_bytes:
-                response = JSONResponse(
-                    {"detail": limit.refusal()},
-                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                )
-                await response(scope, receive, send)
+            except ClientDisconnect:
+                await Response(status_code=status.HTTP_400_BAD_REQUEST)(scope, receive, send)
                 return
-
-        received = 0
-
-        async def counted_receive() -> Message:
-            nonlocal received
-            message = await receive()
-            if message["type"] == "http.request":
-                received += len(message.get("body", b""))
-                if received > limit.max_bytes:
-                    raise HTTPException(
-                        status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=limit.refusal()
-                    )
-            return message
-
-        await self.app(scope, counted_receive, send)
+            await self.app(scope, replay, send)

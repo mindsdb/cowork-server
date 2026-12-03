@@ -11,6 +11,7 @@ from uvicorn.lifespan.on import LifespanOn
 
 from cowork import server
 from cowork.api.v1.endpoints.health import health
+from cowork.common import paths
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import invalidate_user_settings_cache
 from cowork.db.migrations import run_schema_migrations
@@ -109,7 +110,7 @@ def test_a_transient_unlink_failure_is_retried(store, monkeypatch):
         return real_unlink(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", flaky_unlink)
-    monkeypatch.setattr(pcc, "_UNLINK_RETRY_S", 0)
+    monkeypatch.setattr(paths, "_HELD_FILE_RETRY_S", 0)
 
     assert consume_pending_credential_clear(database_uri, "local") is True
     assert not marker.exists()
@@ -123,7 +124,7 @@ def test_a_marker_that_cannot_be_removed_fails_the_start(store, monkeypatch):
         raise PermissionError("in use")
 
     monkeypatch.setattr(Path, "unlink", stuck_unlink)
-    monkeypatch.setattr(pcc, "_UNLINK_RETRY_S", 0)
+    monkeypatch.setattr(paths, "_HELD_FILE_RETRY_S", 0)
 
     with pytest.raises(PendingCredentialClearFailed):
         consume_pending_credential_clear(database_uri, "local")

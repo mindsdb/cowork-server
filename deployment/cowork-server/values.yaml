@@ -155,6 +155,11 @@ deployment:
   # in its own values file once auth, the inference gateway and the pod's anton
   # there serve those connections. tests/test_chart_values.py pins which are on.
   customApiTurnsEnabled: "false"
+  # Gives a member's org-mode turns the switched-on tools of the custom MCP
+  # servers they added, and opens the web routes that add them
+  # (COWORK_TURN_CUSTOM_MCP_ENABLED). Off in the base and in every environment;
+  # it is the last of the three custom MCP switches, after auth's and the gateway's.
+  customMcpTurnsEnabled: "false"
 
   # The draft-preview host name and the one page allowed to frame a draft. The
   # draft Ingress and the COWORK_DRAFT_* variables below are templated from
@@ -195,7 +200,8 @@ deployment:
   #           LOCATION_BACKFILL_SHUTDOWN_SECONDS in cowork/server.py),
   #           channel tasks (3 s, then up to 5 s more while each one
   #           cancelled writes its sandbox turn's cancel flag and records its
-  #           artifacts) and scratchpad closes (5 s).
+  #           artifacts) and scratchpad closes (5 s, and alongside them the doc
+  #           publish worker's stop (3 s)).
   #   up to 8 s  last, only while a turn's artifact diff or record is still
   #           running, as during a file store stall: the wait for those
   #           (TURN_END_RECORD_DRAIN_SECONDS, cowork/db/units.py).
@@ -531,6 +537,8 @@ deployment:
       value: '{{ $.Values.connectorDraftsEnabled }}'
     - name: COWORK_TURN_CUSTOM_API_ENABLED
       value: '{{ $.Values.customApiTurnsEnabled }}'
+    - name: COWORK_TURN_CUSTOM_MCP_ENABLED
+      value: '{{ $.Values.customMcpTurnsEnabled }}'
     - name: COWORK_TURN_DATASOURCE_PRODUCER_KEY_ID
       valueFrom:
         secretKeyRef:

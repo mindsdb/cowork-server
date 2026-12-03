@@ -210,3 +210,46 @@ async def test_status_lists_the_voices_a_call_can_speak_in(inference):
     assert status["defaultVoice"] == voice.DEFAULT_VOICE
     assert status["voices"][0] == {"name": "cinder", "style": voice.VOICE_STYLES["cinder"]}
     assert [v["name"] for v in status["voices"]] == list(voice.VOICE_STYLES)
+
+
+async def test_dictation_only_listens_and_reads_no_memory(inference, monkeypatch):
+    """ENG-4630: the composer's mic starts a session that only transcribes."""
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    def no_memory(scope):
+        raise AssertionError("dictation reads no memory")
+
+    monkeypatch.setattr(endpoint, "_person_memory", no_memory)
+    started = await _call("POST", "/session", json={"sdp": "offer-sdp", "mode": "dictation", "timezone": "UTC"})
+
+    assert started.status_code == 200, started.text
+    instructions = json.loads(inference.seen[0].content)["session"]["instructions"]
+    assert instructions == voice.DICTATION_PROMPT
+    assert "Never speak" in instructions
+
+
+async def test_an_unknown_session_mode_is_refused(inference):
+    refused = await _call("POST", "/session", json={"sdp": "offer-sdp", "mode": "karaoke"})
+
+    assert refused.status_code == 422
+    assert inference.seen == []
+
+
+def test_person_memory_is_empty_when_memory_mode_is_off_alone(monkeypatch):
+    """memory_mode "off" alone, MEMORY_ENABLED left true: the call must not
+    read stored memory, the same gate _persist_turn_memory uses."""
+    import cowork.api.v1.endpoints.voice as endpoint
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    monkeypatch.setattr(
+        endpoint, "get_user_settings",
+        lambda scope: UserSettings(_env_file=None, memory_enabled=True, memory_mode="off"),
+    )
+    # Not a raise: _person_memory's own try/except would catch it and return
+    # {} either way, passing whether or not the gate actually ran.
+    reads: list[object] = []
+    monkeypatch.setattr(endpoint, "build_turn_memory", lambda scope: reads.append(scope) or {"global": {}})
+
+    assert endpoint._person_memory(LOCAL_SCOPE) == {}
+    assert reads == []

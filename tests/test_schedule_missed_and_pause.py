@@ -30,7 +30,9 @@ from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession
 from cowork.db.session import get_open_session
 from cowork.models.schedule import Schedule, ScheduleRun
 from cowork.schedule_timing import FIXED_INTERVALS, advance_occurrence, missed_slots
-from cowork.schemas.schedules import Cadence, RunStatus, ScheduleState, schedule_state
+from cowork.schedule_lifecycle import ScheduleState
+from cowork.schedule_lifecycle import state_of as schedule_state
+from cowork.schemas.schedules import Cadence, RunStatus
 from cowork.services.projects import GENERAL_PROJECT_ID
 from cowork.services.schedules import MAX_FAILED_SLOTS, ScheduleConflict, ScheduleRunService, ScheduleService
 
@@ -114,7 +116,7 @@ def turns(monkeypatch):
     during: list = []
 
     class CountingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -327,10 +329,15 @@ def test_a_one_off_an_hour_late_or_more_is_missed_and_does_not_run(made, turns):
     assert schedule.missed_runs == 1
 
 
-async def test_run_now_uses_up_a_missed_one_off(made, turns):
+@pytest.mark.parametrize("legacy_pause", [False, True])
+async def test_run_now_uses_up_a_missed_one_off(made, turns, legacy_pause):
     schedule_id = made(cadence="once", next_run_at=NOW - timedelta(hours=2))
     _poll(schedule_id)
     assert schedule_state(_schedule(schedule_id)) == ScheduleState.missed
+
+    if legacy_pause:
+        # Earlier releases allowed Pause after the scheduler marked a one-off missed.
+        _set(schedule_id, paused_at=NOW)
 
     await scheduler.execute_schedule(schedule_id, is_manual=True)
 
@@ -345,7 +352,7 @@ async def test_run_now_uses_up_a_missed_one_off(made, turns):
     ("reason", "acted"),
     [("completed", True), ("cancelled", True), ("error", False), ("error", True), ("interrupted", True), (None, True)],
 )
-async def test_only_completed_run_now_finishes_a_one_off(made, turns, prior_state, reason, acted):
+async def test_run_now_only_resolves_a_missed_one_off_after_success(made, turns, prior_state, reason, acted):
     schedule_id = made(cadence="once", next_run_at=NOW + timedelta(days=1))
     if prior_state == ScheduleState.paused:
         _service(lambda s: s.pause_schedule(schedule_id))
@@ -360,7 +367,7 @@ async def test_only_completed_run_now_finishes_a_one_off(made, turns, prior_stat
 
     after = _schedule(schedule_id)
     assert len(turns.started) == 1
-    if reason == "completed":
+    if prior_state == ScheduleState.missed and reason == "completed":
         assert schedule_state(after) == ScheduleState.done
         assert after.enabled is False
         assert after.paused_at is None and after.missed_at is None
@@ -391,12 +398,62 @@ async def test_a_one_off_paused_during_its_cron_run_is_done_after_completion(mad
     assert len(turns.started) == 1
 
 
-async def test_run_now_uses_up_a_one_off_that_has_not_come_due(made, turns):
-    schedule_id = made(cadence="once", next_run_at=NOW + timedelta(days=1))
+@pytest.mark.parametrize("cadence", ["daily", "once"])
+async def test_run_now_at_0955_preserves_the_1000_occurrence(made, turns, monkeypatch, cadence):
+    from cowork import schedule_timing
+    from cowork.services import schedules
 
-    await scheduler.execute_schedule(schedule_id, is_manual=True)
+    due = NOW.replace(hour=10, minute=0, second=0)
+    now = due - timedelta(minutes=5)
 
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    for module in (scheduler, schedules, schedule_timing):
+        monkeypatch.setattr(module, "datetime", Clock)
+
+    schedule_id = made(cadence=cadence, next_run_at=due)
+    url = f"/api/v1/schedules/{schedule_id}"
+    async with _client() as client:
+        assert (await client.post(f"{url}/run-now")).status_code == 202
+        task = (await client.get(url)).json()
+        assert task["state"] == "active"
+        assert datetime.fromisoformat(task["nextRunAt"]) == due
+        assert _poll(schedule_id) == []
+
+        now = due
+        (slot,) = _poll(schedule_id)
+        assert slot.slot_at == due
+        await _run(slot)
+        assert _poll(schedule_id) == []
+        history = (await client.get(f"{url}/runs")).json()["runs"]
+        entries = [(run["trigger"], run["status"], datetime.fromisoformat(run["startedAt"])) for run in history]
+        assert entries == [
+            ("cron", "success", due),
+            ("manual", "success", due - timedelta(minutes=5)),
+        ]
+        task = (await client.get(url)).json()
+        if cadence == "once":
+            assert task["state"] == "done"
+        else:
+            assert datetime.fromisoformat(task["nextRunAt"]) == due + timedelta(days=1)
+
+
+async def test_renaming_a_done_one_off_keeps_it_done_even_with_a_future_time(made, turns):
+    schedule_id = made(cadence="once", next_run_at=SLOT)
+    (due,) = _poll(schedule_id)
+    tomorrow = NOW + timedelta(days=1)
+    turns.during.append(lambda: _service(lambda s: s.update_schedule(schedule_id, next_run_at=tomorrow)))
+    await _run(due)
     assert schedule_state(_schedule(schedule_id)) == ScheduleState.done
+
+    # Chat sends only the changed field. An editor may resend the stored time.
+    for title, timing in [("Renamed", {}), ("Renamed again", {"next_run_at": tomorrow})]:
+        edited = _service(lambda s: s.update_schedule(schedule_id, title=title, **timing))
+        assert edited.title == title
+        assert schedule_state(edited) == ScheduleState.done
 
 
 def test_a_missed_one_off_given_a_new_time_is_scheduled_again(made, turns):
@@ -413,14 +470,11 @@ def test_a_missed_one_off_given_a_new_time_is_scheduled_again(made, turns):
 # --- Pause and resume -------------------------------------------------------
 
 
-@pytest.mark.parametrize("paused", [False, True])
-def test_a_missed_one_off_changed_to_daily_clears_missed_state_and_preserves_pause(made, paused):
+@pytest.mark.parametrize("state", [ScheduleState.missed, ScheduleState.done])
+def test_a_finished_one_off_changed_to_daily_is_scheduled_again(made, state):
     schedule_id = made(cadence="once", next_run_at=NOW - timedelta(days=1))
-    assert _poll(schedule_id) == []
-    assert schedule_state(_schedule(schedule_id)) == ScheduleState.missed
-    if paused:
-        _service(lambda s: s.pause_schedule(schedule_id))
-    paused_at = _schedule(schedule_id).paused_at
+    _set(schedule_id, enabled=False, missed_at=NOW if state == ScheduleState.missed else None)
+    assert schedule_state(_schedule(schedule_id)) == state
     tomorrow = NOW + timedelta(days=1)
 
     # The editor changes cadence and time without sending enabled.
@@ -429,10 +483,21 @@ def test_a_missed_one_off_changed_to_daily_clears_missed_state_and_preserves_pau
     schedule = _schedule(schedule_id)
     assert schedule.cadence == Cadence.daily
     assert ensure_utc(schedule.next_run_at) == tomorrow
-    assert schedule.missed_at is None
-    assert schedule.paused_at == paused_at
-    assert schedule.enabled is (not paused)
-    assert schedule_state(schedule) == (ScheduleState.paused if paused else ScheduleState.active)
+    assert (schedule.enabled, schedule.missed_at) == (True, None)
+    assert schedule_state(schedule) == ScheduleState.active
+
+
+@pytest.mark.parametrize("state", [ScheduleState.missed, ScheduleState.done])
+async def test_a_one_off_with_no_time_left_has_nothing_to_pause(made, state):
+    schedule_id = made(cadence="once", next_run_at=NOW - timedelta(days=1))
+    _set(schedule_id, enabled=False, missed_at=NOW if state == ScheduleState.missed else None)
+
+    async with _client() as client:
+        answer = await client.post(f"/api/v1/schedules/{schedule_id}/pause")
+        shown = (await client.get(f"/api/v1/schedules/{schedule_id}")).json()
+
+    assert answer.status_code == 409
+    assert (shown["state"], shown["actions"]) == (state.value, [])
 
 
 @pytest.mark.parametrize("cadence", ["daily", "once"])
@@ -645,6 +710,19 @@ async def test_three_slots_in_a_row_that_fail_pause_the_schedule(made, turns):
     assert resumed.consecutive_failures == 0 and resumed.auto_paused_at is None
 
 
+async def test_a_one_off_whose_run_ends_a_failing_streak_is_auto_paused_not_done(made, turns):
+    # The run moves the one-off to done and the streak moves it to
+    # auto-paused in one commit; the auto-pause has to win.
+    schedule_id = made(cadence="once", next_run_at=SLOT)
+    _set(schedule_id, consecutive_failures=MAX_FAILED_SLOTS - 1)
+
+    await _fail_a_slot(schedule_id, turns)
+
+    schedule = _schedule(schedule_id)
+    assert schedule.consecutive_failures == MAX_FAILED_SLOTS
+    assert schedule_state(schedule) == ScheduleState.auto_paused
+
+
 async def test_a_success_resets_the_streak(made, turns):
     schedule_id = made(next_run_at=SLOT)
     await _fail_a_slot(schedule_id, turns)
@@ -707,7 +785,7 @@ async def test_a_shutdown_before_the_turn_does_not_count(made, turns, monkeypatc
     import cowork.handlers.responses as responses_mod
 
     class RefusingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):

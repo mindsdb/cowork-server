@@ -10,17 +10,21 @@ it reads the file (_skill_wire_files).
 
 from __future__ import annotations
 
+import bz2
 import io
+import lzma
 import struct
 import tracemalloc
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import UploadFile
 from fastapi.testclient import TestClient
 
 import cowork.services.skills as skills_mod
+from cowork.services import skill_archive
 from cowork.api.v1.endpoints import skills as skills_ep
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE
@@ -41,9 +45,9 @@ def _skill_md(*, name: str = "limits-skill", size: int | None = None) -> bytes:
     return head + b"x" * (size - len(head))
 
 
-def _zip(files: dict[str, bytes]) -> bytes:
+def _zip(files: dict[str, bytes], *, compression: int = zipfile.ZIP_STORED) -> bytes:
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as archive:
+    with zipfile.ZipFile(buf, "w", compression=compression) as archive:
         for name, content in files.items():
             archive.writestr(name, content)
     return buf.getvalue()
@@ -129,14 +133,14 @@ def test_a_zip_whose_central_directory_is_past_the_bound_is_refused_before_zipfi
     assert SkillService._ZIP_MAX_DIRECTORY_BYTES == 4 * 1024 * 1024
     assert directory > SkillService._ZIP_MAX_DIRECTORY_BYTES
     few = _zip({"SKILL.md": _skill_md()})
-    real_zipfile = zipfile.ZipFile
+    real_zipfile = skills_mod.SkillArchive
     opened: list[object] = []
 
     def recording_zipfile(file, *args, **kwargs):
         opened.append(file)
         return real_zipfile(file, *args, **kwargs)
 
-    monkeypatch.setattr(zipfile, "ZipFile", recording_zipfile)
+    monkeypatch.setattr(skills_mod, "SkillArchive", recording_zipfile)
 
     with pytest.raises(SkillTooLargeError) as refused:
         svc.import_skill(many, filename="many.zip")
@@ -250,6 +254,74 @@ def test_a_zip_whose_skill_md_is_at_the_bound_imports(svc, monkeypatch):
     assert skill.name == "limits-skill"
 
 
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_plain_upload_stages_the_original_bytes_at_the_limit(svc, monkeypatch, newline):
+    upload = _skill_md().replace(b"\n", newline)
+    monkeypatch.setattr(skills_mod, "SKILL_MD_MAX_BYTES", len(upload))
+    persist = svc._persist_imported
+
+    def check_staged(folder, **kwargs):
+        assert (folder / "SKILL.md").read_bytes() == upload
+        return persist(folder, **kwargs)
+
+    monkeypatch.setattr(svc, "_persist_imported", check_staged)
+    skill = svc.import_skill_file(source=io.BytesIO(upload), filename="notes.skill")
+    assert skill.instructions.strip() == "Step 1. do the thing"
+
+
+@pytest.mark.parametrize("method", [
+    zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA,
+])
+def test_skill_archive_keeps_member_bytes_and_bounds_decoder_output(svc, monkeypatch, method):
+    reference = b"Column A,Column B\r\n" * 6000
+    archive = _zip({"SKILL.md": _skill_md(), "notes/reference.csv": reference}, compression=method)
+    checked = []
+    if method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+        module, name = ((bz2, "BZ2Decompressor") if method == zipfile.ZIP_BZIP2 else (lzma, "LZMADecompressor"))
+        original = getattr(module, name)
+
+        class RecordingDecoder:
+            def __init__(self, *args, **kwargs):
+                self.decoder = original(*args, **kwargs)
+
+            def __getattr__(self, attr):
+                return getattr(self.decoder, attr)
+
+            def decompress(self, data, max_length=-1):
+                checked.append(max_length)
+                return self.decoder.decompress(data, max_length)
+
+        monkeypatch.setattr(module, name, RecordingDecoder)
+
+    skill = svc.import_skill(archive, filename="notes.zip")
+    assert (svc.root / skill.name / "notes" / "reference.csv").read_bytes() == reference
+    if method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+        assert checked and all(0 < limit <= 1024 * 1024 for limit in checked)
+
+
+def test_lzma_dictionary_bound_accounts_for_the_member_size(client, monkeypatch):
+    monkeypatch.setattr(skill_archive, "LZMA_DICTIONARY_MAX_BYTES", 8192)
+    for size, expected in ((8192, 201), (8193, 413)):
+        archive = _zip(
+            {"SKILL.md": _skill_md(name=f"dict-{size}"), "reference.txt": b"x" * size},
+            compression=zipfile.ZIP_LZMA,
+        )
+        response = client.post("/api/v1/skills/upload", files={"file": ("notes.zip", archive, "application/zip")})
+        assert response.status_code == expected, response.text
+        if expected == 413:
+            assert "LZMA dictionary limit" in response.json()["detail"]
+            assert not (SkillService(LOCAL_SCOPE).root / f"dict-{size}").exists()
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_streamed_member_validation_checks_the_decoded_checksum(svc, monkeypatch, method):
+    archive = _zip({"SKILL.md": _skill_md()}, compression=method)
+    monkeypatch.setattr(skill_archive, "crc32", lambda data, previous: 0)
+    with pytest.raises(ValueError, match="not a valid zip"):
+        svc.import_skill(archive, filename="notes.zip")
+    assert list(svc.root.iterdir()) == []
+
+
 # ── memory ──────────────────────────────────────────────────────────────────
 
 
@@ -298,15 +370,30 @@ async def test_a_zip_upload_is_read_from_its_file_and_never_held_in_memory(store
 
 @pytest.fixture
 def reads(monkeypatch) -> list[Path]:
-    """Every path read with Path.read_text from here on, in order."""
+    """Reads by the bounded wire reader and by Anton's ordinary directory parser."""
     read: list[Path] = []
     real_read_text = Path.read_text
+
+    paths = {}
+    dir_open = skills_mod.dir_open
+    read_bounded = skills_mod.read_bounded
+
+    def recorded_open(parent, name, *args, **kwargs):
+        fd = dir_open(parent, name, *args, **kwargs)
+        paths[fd] = parent.path / name
+        return fd
+
+    def recorded_read(fd, count):
+        read.append(paths[fd])
+        return read_bounded(fd, count)
 
     def recording_read_text(self, *args, **kwargs):
         read.append(self)
         return real_read_text(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", recording_read_text)
+    monkeypatch.setattr(skills_mod, "dir_open", recorded_open)
+    monkeypatch.setattr(skills_mod, "read_bounded", recorded_read)
     return read
 
 
@@ -349,3 +436,25 @@ def test_a_turn_drops_a_skill_whose_skill_md_is_past_the_cap_without_reading_it(
 
     assert _skill_wire_files(folder, tmp_path) is None
     assert folder / "SKILL.md" not in reads
+
+
+def test_remote_selection_skips_large_skills_before_parsing_and_local_selection_keeps_them(svc, reads, monkeypatch):
+    monkeypatch.setattr(skills_mod, "_turn_skill_service", lambda *args, **kwargs: svc)
+    monkeypatch.setattr(svc, "_access_rows", lambda: {"demo": SimpleNamespace(always_on=True)})
+    monkeypatch.setattr(svc, "ensure_builtin_skills", lambda: None)
+    folder = _skill_folder(svc.root, files={"SKILL.md": _skill_md(size=skills_mod._TURN_SKILL_FILE_MAX + 1)})
+    short = svc.root / "short"
+    short.mkdir()
+    content = _skill_md(name="short").replace(b"\n", b"\r\n")
+    (short / "SKILL.md").write_bytes(content)
+
+    block = skills_mod.build_turn_skills(LOCAL_SCOPE)
+    assert set(block) == {"short"}
+    assert block["short"].files["SKILL.md"] == content.decode().replace("\r\n", "\n")
+    assert reads.count(short / "SKILL.md") == 1
+    assert folder / "SKILL.md" not in reads
+    assert not skills_mod.has_always_on_skills(LOCAL_SCOPE, project_name=None, viewer=None, session=None)
+    assert folder / "SKILL.md" not in reads
+
+    assert {skill.slug for skill in skills_mod.select_turn_skills(service=svc, project_name=None)} == {"demo", "short"}
+    assert folder / "SKILL.md" in reads

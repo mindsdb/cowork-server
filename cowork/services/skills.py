@@ -23,12 +23,14 @@ from anton.core.tools.skill_format import (
     dump_skill,
     normalize_name,
     parse_skill_dir,
+    parse_skill_text,
     validate_name,
 )
 
 from cowork import shared_skills
 from cowork.common.paths import (
     O_NOFOLLOW,
+    O_NONBLOCK,
     dir_atomic_write,
     dir_open,
     dir_rename,
@@ -38,6 +40,7 @@ from cowork.common.paths import (
     dir_unlink,
     opened_subdir_nofollow,
     pinned_dir,
+    read_bounded,
     safe_join,
 )
 from cowork.common.settings import get_app_settings
@@ -62,6 +65,7 @@ from cowork.models.skill import (
     META_UPDATED_AT,
     Skill,
 )
+from cowork.services.skill_archive import SkillArchive, SkillTooLargeError
 from cowork.services.skill_links import (
     links_apply_to,
     reconcile_skill_links,
@@ -111,13 +115,6 @@ class SkillSharingError(Exception):
 class SkillSharingUnavailableError(SkillSharingError):
     """Sharing one skill at a time is unavailable for the owner's scope
     (SkillService.sharing_available)."""
-
-
-class SkillTooLargeError(ValueError):
-    """An upload was refused for its size: a SKILL.md past SKILL_MD_MAX_BYTES,
-    or a zip whose central directory is past
-    SkillService._ZIP_MAX_DIRECTORY_BYTES. A ValueError, so a caller that
-    catches ValueError still refuses it."""
 
 
 # Every change to a skill its reader can't change: one someone else shares
@@ -295,7 +292,32 @@ def _wire_len(text: str) -> int:
     return len(json.dumps(text))
 
 
-def _skill_wire_files(skill_dir: Path, root: Path) -> dict[str, str] | None:
+def _turn_file_text(path: Path, root: Path) -> str | None:
+    """Read a regular file only when it fits the turn's JSON wire limit."""
+    try:
+        if path.is_symlink():
+            return None
+        relative = path.relative_to(root)
+        with opened_subdir_nofollow(root, *relative.parts[:-1]) as parent:
+            fd = dir_open(parent, path.name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _TURN_SKILL_FILE_MAX:
+                return None
+            # A concurrent writer may grow the opened file after fstat.
+            data = b"".join(read_bounded(fd, _TURN_SKILL_FILE_MAX + 1))
+        finally:
+            os.close(fd)
+        if len(data) > _TURN_SKILL_FILE_MAX:
+            return None
+        # Preserve Path.read_text's universal newline handling.
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        return text if _wire_len(text) <= _TURN_SKILL_FILE_MAX else None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _skill_wire_files(skill_dir: Path, root: Path, *, skill_md: str | None = None) -> dict[str, str] | None:
     """One skill directory as ``{posix relpath: text}`` for the wire, or None
     to drop it (no parseable/fitting SKILL.md).
 
@@ -323,32 +345,17 @@ def _skill_wire_files(skill_dir: Path, root: Path) -> dict[str, str] | None:
         rel = child.relative_to(skill_dir).as_posix()
         if rel == "stats.json" or any(p.startswith(".") for p in rel.split("/")):
             continue
-        try:
-            # lstat, as the checks above skip a link rather than follow it.
-            # _wire_len never comes out below the size on disk: json.dumps
-            # writes each character in at least as many bytes as UTF-8 does
-            # (a CRLF that reads back as "\n" is two bytes either way), plus
-            # two quotes. So a file over the cap on disk is over it on the
-            # wire too, and is left unread.
-            size = child.lstat().st_size
-            text = child.read_text(encoding="utf-8") if size <= _TURN_SKILL_FILE_MAX else None
-        except (OSError, UnicodeDecodeError):
-            logger.warning(
-                "turn skills: skipping unreadable or non-text file %r in %r",
-                rel,
-                skill_dir.name,
-            )
-            continue
-        if text is None or _wire_len(text) > _TURN_SKILL_FILE_MAX:
+        text = skill_md if rel == SKILL_FILE and skill_md is not None else _turn_file_text(child, root)
+        if text is None:
             if rel == SKILL_FILE:
                 logger.warning(
-                    "turn skills: dropping %r (SKILL.md over %d wire bytes)",
+                    "turn skills: dropping %r (SKILL.md unreadable or over %d wire bytes)",
                     skill_dir.name,
                     _TURN_SKILL_FILE_MAX,
                 )
                 return None
             logger.warning(
-                "turn skills: skipping oversized file %r in %r (over %d wire bytes)",
+                "turn skills: skipping %r in %r (unreadable or over %d wire bytes)",
                 rel,
                 skill_dir.name,
                 _TURN_SKILL_FILE_MAX,
@@ -366,6 +373,7 @@ class TurnSkill:
 
     slug: str
     path: Path
+    skill_md: str | None = None
 
 
 def _used_in(skill: Skill, *, project_name: str | None) -> bool:
@@ -400,7 +408,7 @@ class AlwaysOnSplit(NamedTuple):
 
 
 def _selected_turn_skills(
-    service: SkillService, project_name: str | None
+    service: SkillService, project_name: str | None, *, for_wire: bool = False
 ) -> list[SelectedSkill]:
     """The skills of ``service``'s store that a turn in ``project_name`` uses,
     each with its parsed SKILL.md.
@@ -436,7 +444,13 @@ def _selected_turn_skills(
                 "turn skills: dropping %r (directory name is not a valid slug)", slug
             )
             continue
-        skill = _skill_from_dir(skill_dir)
+        skill_md = None
+        if for_wire:
+            skill_md = _turn_file_text(skill_dir / SKILL_FILE, root)
+            if skill_md is None:
+                logger.warning("turn skills: dropping %r (SKILL.md unreadable or over wire limit)", slug)
+                continue
+        skill = _skill_from_dir(skill_dir, text=skill_md)
         if skill is None:
             logger.warning("turn skills: dropping %r (unparseable SKILL.md)", slug)
             continue
@@ -444,7 +458,7 @@ def _selected_turn_skills(
             continue
         if not service.visible_to_viewer(skill):
             continue
-        selected.append(SelectedSkill(TurnSkill(slug=slug, path=skill_dir), skill))
+        selected.append(SelectedSkill(TurnSkill(slug=slug, path=skill_dir, skill_md=skill_md), skill))
     return selected
 
 
@@ -514,8 +528,9 @@ def shared_turn_skills(
 
 def agent_skill_names() -> frozenset[str]:
     """The skills every person's agent already has from a read-only root
-    beside the managed folder: the harness's own (HOST_SKILLS_DIR) and
-    anton's packaged ones (anton's SkillStore.builtin_root).
+    beside the managed folder: the harness's own (HOST_SKILLS_DIR and the
+    doc skill's root, DOC_SKILLS_ROOT) and anton's packaged ones (anton's
+    SkillStore.builtin_root).
 
     anton reads the harness's root ahead of the shared skills and its
     packaged ones after them, so a shared skill by one of these names would
@@ -524,10 +539,13 @@ def agent_skill_names() -> frozenset[str]:
     """
     from anton.core.memory.skills import SkillStore
 
+    from cowork.docs.prompt import DOC_SKILLS_ROOT
     from cowork.harnesses.anton_harness.harness import HOST_SKILLS_DIR
 
     return frozenset(
-        {*readonly_skill_dirs(HOST_SKILLS_DIR).reserved, *readonly_skill_dirs(SkillStore().builtin_root).reserved}
+        name
+        for root in (HOST_SKILLS_DIR, DOC_SKILLS_ROOT, SkillStore().builtin_root)
+        for name in readonly_skill_dirs(root).reserved
     )
 
 
@@ -586,7 +604,7 @@ def has_always_on_skills(
     # No rows outside MindsHub mode (SkillService._access_rows).
     if not any(row.always_on for row in svc._access_rows().values()):
         return False
-    return bool(_split_always_on(svc, _selected_turn_skills(svc, project_name)).always_on)
+    return bool(_split_always_on(svc, _selected_turn_skills(svc, project_name, for_wire=True)).always_on)
 
 
 def build_turn_skills(
@@ -626,11 +644,11 @@ def build_turn_skills(
         project_name = Path(project_path).name if project_path else None
 
     # One selection, split by always-on: each SKILL.md is parsed once.
-    split = _split_always_on(svc, _selected_turn_skills(svc, project_name))
+    split = _split_always_on(svc, _selected_turn_skills(svc, project_name, for_wire=True))
     always_on_slugs = {skill.slug for skill in split.always_on}
     out: TurnSkills = {}
     for skill in [*split.always_on, *split.on_demand]:
-        files = _skill_wire_files(skill.path, svc.root)
+        files = _skill_wire_files(skill.path, svc.root, skill_md=skill.skill_md)
         if files is None:
             logger.warning(
                 "turn skills: dropping %r (no SKILL.md within size bounds)", skill.slug
@@ -753,6 +771,7 @@ def _skill_from_dir(
     skill_dir: Path,
     *,
     canonicalize_name: bool = True,
+    text: str | None = None,
 ) -> Skill | None:
     """Read a ``SKILL.md`` folder into a ``Skill``.
 
@@ -760,7 +779,7 @@ def _skill_from_dir(
     a hand edit or partial filesystem mutation, but reads must not let that
     content select another authorization or builtin identity.
     """
-    agent = parse_skill_dir(skill_dir)
+    agent = parse_skill_dir(skill_dir) if text is None else parse_skill_text(text, skill_dir.name)
     if agent is None:
         return None
     skill = Skill.model_construct(**dict(agent))
@@ -1953,14 +1972,14 @@ class SkillService:
         if len(data) > SKILL_MD_MAX_BYTES:
             raise SkillTooLargeError(SKILL_MD_TOO_LARGE)
         try:
-            content = data.decode("utf-8")
+            data.decode("utf-8")
         except UnicodeDecodeError:
             raise ValueError("File must be UTF-8 encoded text.")
         # parse_skill_dir needs a dir holding a file literally named SKILL.md.
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp) / "skill"
             tmp_dir.mkdir(parents=True)
-            (tmp_dir / SKILL_FILE).write_text(content, encoding="utf-8")
+            (tmp_dir / SKILL_FILE).write_bytes(data)
             return self._persist_imported(
                 tmp_dir,
                 copy_tree=False,
@@ -2095,14 +2114,13 @@ class SkillService:
         bound, symlinks, and escaping paths.
 
         ``source`` is read in place, never whole into memory, and each entry
-        is extracted in chunks up to its declared size: ZipExtFile stops
-        reading there whatever the entry's data holds.
+        is extracted in chunks up to its declared size.
         """
         dest_resolved = dest.resolve()
         try:
             if _zip_directory_size(source=source) > SkillService._ZIP_MAX_DIRECTORY_BYTES:
                 raise SkillTooLargeError(SKILL_ARCHIVE_TOO_MANY_FILES)
-            with zipfile.ZipFile(source) as zf:
+            with SkillArchive(source) as zf:
                 infos = zf.infolist()
                 if sum(i.file_size for i in infos) > SkillService._ZIP_MAX_UNCOMPRESSED:
                     raise ValueError("Archive would expand beyond the allowed size.")

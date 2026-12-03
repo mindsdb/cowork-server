@@ -7,7 +7,8 @@ from typing import Annotated, BinaryIO, NamedTuple
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile, status
 from sqlalchemy.exc import IntegrityError
 
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.body_limits import UploadFormRoute
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import (
     ScopedSession,
@@ -74,7 +75,7 @@ from cowork.services.skill_sharing import (
 # whenever org mode has no org in scope. Declaring it too makes the
 # requirement visible to a route walker instead of something only
 # discoverable by reading scoped.py.
-router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
+router = APIRouter(route_class=UploadFormRoute, dependencies=[Depends(require(AuthenticatedInOrgMode))])
 
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 logger = logging.getLogger(__name__)
@@ -526,6 +527,7 @@ def _list_skills(
     "/",
     status_code=status.HTTP_201_CREATED,
     response_model=SkillResponse,
+    dependencies=[Depends(require(WindowProof))],
 )
 async def create_skill(
     body: SkillCreateRequest,
@@ -686,6 +688,7 @@ def _upload_skill_file(
     "/upload",
     status_code=status.HTTP_201_CREATED,
     response_model=SkillResponse,
+    dependencies=[Depends(require(WindowProof))],
 )
 async def upload_skill(
     file: UploadFile,
@@ -738,7 +741,7 @@ def _get_skill(
     ).model_dump(by_alias=True)
 
 
-@router.put("/{skill_id}", response_model=SkillResponse)
+@router.put("/{skill_id}", response_model=SkillResponse, dependencies=[Depends(require(WindowProof))])
 async def update_skill(
     skill_id: str,
     body: SkillUpdateRequest,
@@ -981,7 +984,7 @@ def _set_personal_skill_sharing(
     ).model_dump(by_alias=True)
 
 
-@router.delete("/{skill_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{skill_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(WindowProof))])
 async def delete_skill(
     skill_id: str,
     scope: ScopeDep,

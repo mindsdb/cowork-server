@@ -7,7 +7,7 @@ from cryptography.fernet import InvalidToken
 from pydantic import SecretStr, ValidationError
 from sqlmodel import Session, select
 
-from cowork.common.encryption import decrypt, encrypt
+from cowork.common.encryption import UnopenableSettingError, decrypt, encrypt, sealing_keys
 from cowork.common.event_clock import approvals_off_ms
 from cowork.common.settings.runtime_credential import get_minds_credential
 from cowork.common.settings.user_settings import (
@@ -61,7 +61,7 @@ class SettingService:
     person) routes like an org whose ``org_id`` is the person's partition, with
     one exception: an operator-pinned key (``setting_is_operator_pinned``: the
     model, its endpoint, memory and cost, and how the agent acts: act_first,
-    proactive_dashboards) reads and writes the global row only,
+    proactive_dashboards, inline_visuals) reads and writes the global row only,
     so it resolves from that row, then the environment, and a person's own row
     for it is ignored. Admin gating on org-key writes is an endpoint concern;
     this layer only routes.
@@ -213,6 +213,10 @@ class SettingService:
                 try:
                     decrypted = decrypt(row.value)
                 except InvalidToken:
+                    # Under a key file, a secret the key doesn't open is an
+                    # error, never an unset setting the server then fills in.
+                    if sealing_keys() is not None:
+                        raise UnopenableSettingError(key=row.key) from None
                     # Wrong master key → treat as unset, not a load-wide failure.
                     logger.warning(
                         "settings: %r could not be decrypted (master key mismatch); treating as unset",

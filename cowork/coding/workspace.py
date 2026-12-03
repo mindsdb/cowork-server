@@ -298,22 +298,103 @@ class WorkspaceManager:
         root = self._git_root(path)
         if root is None:
             raise WorkspaceError(NOT_A_REPOSITORY, reason=WorkspaceReasonCode.not_a_repository)
-        if self._head_revision(root) is None:
+        if self._head_revision(root) is None and not self._has_staged_files(root):
             raise WorkspaceError(NO_COMMITS, reason=WorkspaceReasonCode.no_commits)
 
     def initialize_git(self, raw_path: str) -> None:
-        """Run ``git init`` in a folder that isn't in a Git repository yet.
+        """Make a folder usable for a worktree task, as far as it can be without choosing files.
 
-        Nothing is committed: the user decides what the first commit holds, and
-        a worktree is offered once there is one. Repositories already inside
-        the folder stay separate repositories.
+        A folder outside any repository gets ``git init``; repositories already
+        inside it stay separate. A repository with nothing to commit then gets
+        an empty starting commit, since a worktree needs one. A folder with
+        files gets no commit: a worktree from an empty commit would hide those
+        files from the task, and what the first commit holds is the user's call.
         """
         path = self._resolve_existing(raw_path)
         if path is None or not path.is_dir():
             raise WorkspaceError("Choose an existing local folder")
-        if self._git_root(path) is not None:
+        root = self._git_root(path)
+        if root is None:
+            self.git.run(path, "init")
+            root = path.resolve()
+        elif self._head_revision(root) is not None or not self._nothing_to_commit(root):
             raise WorkspaceError("This folder is already in a Git repository")
-        self.git.run(path, "init")
+        if self._nothing_to_commit(root):
+            self._make_starting_commit(root)
+
+    def can_initialize_git(self, raw_path: str) -> bool:
+        """Whether ``initialize_git`` would change anything for this folder."""
+        path = self._resolve_existing(raw_path)
+        if path is None or not path.is_dir():
+            return False
+        root = self._git_root(path)
+        return root is None or (self._head_revision(root) is None and self._nothing_to_commit(root))
+
+    def ready_after_initialize_git(self, raw_path: str) -> bool:
+        """Whether ``initialize_git`` would leave this folder ready for a worktree."""
+        path = self._resolve_existing(raw_path)
+        if path is None or not path.is_dir():
+            return False
+        if self._git_root(path) is None:
+            # Any file at all would wait for the user's first commit.
+            return next(path.iterdir(), None) is None
+        return self.can_initialize_git(raw_path)
+
+    def _has_staged_files(self, root: Path, *, environment: dict[str, str] | None = None) -> bool:
+        # On an unborn branch Git compares the index against the empty tree.
+        diff = self.git.run(root, "diff", "--cached", "--quiet", "--no-ext-diff", environment=environment, check=False)
+        if diff.returncode not in (0, 1):
+            raise WorkspaceError(diff.stderr.strip() or "Could not inspect the staged files")
+        return diff.returncode == 1
+
+    def _staged_baseline(self, root: Path) -> str:
+        # write-tree may update the index cache. Take one coherent snapshot and
+        # only give Git the copy, leaving the user's staging area byte-identical.
+        index = root / self.git.run(root, "rev-parse", "--git-path", "index").stdout.strip()
+        with tempfile.TemporaryDirectory(prefix="cowork-staged-") as temporary:
+            snapshot = Path(temporary) / "index"
+            try:
+                shutil.copyfile(index, snapshot)
+            except FileNotFoundError:
+                raise WorkspaceError(NO_COMMITS, reason=WorkspaceReasonCode.no_commits) from None
+            environment = {"GIT_INDEX_FILE": str(snapshot)}
+            if not self._has_staged_files(root, environment=environment):
+                raise WorkspaceError(NO_COMMITS, reason=WorkspaceReasonCode.no_commits)
+            tree = self.git.run(root, "write-tree", environment=environment).stdout.strip()
+        if self._head_revision(root) is not None:
+            raise WorkspaceError("The source branch changed. Refresh repositories and try again")
+        return self._commit_tree(root, tree, "Snapshot staged files for Code Mode")
+
+    def _nothing_to_commit(self, root: Path) -> bool:
+        status = self.git.run(root, "status", "--porcelain", "--untracked-files=all", "-z")
+        return not status.stdout.strip("\0")
+
+    def _make_starting_commit(self, root: Path) -> None:
+        # Plumbing rather than ``git commit``: no hooks run, no signing prompt,
+        # and the index is never read, so nothing of the user's gets staged.
+        empty_tree = self.git.run(root, "hash-object", "-t", "tree", "-w", "--stdin", input_text="").stdout.strip()
+        commit = self._commit_tree(root, empty_tree, "Initial commit")
+        # HEAD names the unborn branch, so this creates that branch at the commit.
+        try:
+            self.git.run(root, "update-ref", "HEAD", commit, "")
+        except WorkspaceError:
+            # Another writer may already have supplied the first usable commit.
+            if self._head_revision(root) is None:
+                raise
+
+    def _commit_tree(self, root: Path, tree: str, message: str) -> str:
+        try:
+            self.check_git_identity(str(root))
+            identity: dict[str, str] = {}
+        except GitIdentityMissingError:
+            # Cowork creates the worktree baseline even without a configured identity.
+            identity = {
+                "GIT_AUTHOR_NAME": "Cowork", "GIT_AUTHOR_EMAIL": "cowork@localhost",
+                "GIT_COMMITTER_NAME": "Cowork", "GIT_COMMITTER_EMAIL": "cowork@localhost",
+            }
+        return self.git.run(
+            root, "commit-tree", "--no-gpg-sign", tree, "-m", message, environment=identity,
+        ).stdout.strip()
 
     def in_place_root(self, raw_path: str) -> Path:
         """Return the folder an in-place task on ``raw_path`` works in.
@@ -377,9 +458,11 @@ class WorkspaceManager:
                 revision = self.branch_revision(repo, base_branch)
                 if revision is None:
                     raise WorkspaceError(f"Base branch is unavailable: {base_branch}")
-            # Git cannot create a worktree until the repository has a commit.
+            warning = inspection.warning
             if revision is None:
-                raise WorkspaceError(NO_COMMITS, reason=WorkspaceReasonCode.no_commits)
+                # Only the new worktree points at this commit.
+                revision = self._staged_baseline(repo)
+                warning = "The task starts from the staged files. Unstaged changes stay in the original folder."
 
             worktree = self.worktrees_root / managed_key(session_id)
             if worktree.exists():
@@ -390,7 +473,9 @@ class WorkspaceManager:
                 from cowork.coding.source_changes import copy_source_changes
 
                 try:
-                    copy_source_changes(self, repo, worktree, inspection.revision)
+                    copy_source_changes(
+                        self, repo, worktree, inspection.revision or revision, source_head=inspection.revision,
+                    )
                 except Exception:
                     self.git.run(repo, "worktree", "remove", "--force", str(worktree))
                     raise
@@ -401,7 +486,7 @@ class WorkspaceManager:
                 repository_root=repo,
                 base_revision=revision,
                 source_dirty=inspection.dirty,
-                warning=None if include_local_changes else inspection.warning,
+                warning=None if include_local_changes else warning,
             )
 
     def git_state(self, source_path: str, workspace_path: str) -> GitState:
@@ -1190,40 +1275,39 @@ class WorkspaceManager:
         *,
         truncate: bool = False,
     ) -> Path | None:
-        untracked = [path for status, path in self._status_entries(workspace) if status == "??"]
-        if untracked:
-            # Intent-to-add makes Git include new files in the binary diff while
-            # leaving their contents unstaged and the working copy unchanged.
-            # Send NUL-delimited paths over stdin so Windows command-line limits
-            # cannot break recovery for tasks with many or unusual filenames.
-            self.git.run(
-                workspace,
-                "add",
-                "-N",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-                input_text="\0".join(untracked) + "\0",
-            )
         snapshot_dir = self.snapshots_root / session_id
         snapshot_dir.mkdir(parents=True, exist_ok=True)
         snapshot = snapshot_dir / filename
-        temp = snapshot.with_suffix(".tmp")
-        try:
-            self.git.run(workspace, "diff", "--binary", f"--output={temp.resolve()}", base_revision)
-        except Exception:
-            temp.unlink(missing_ok=True)
-            raise
-        size = temp.stat().st_size
-        if not size:
-            temp.unlink()
-            return None
-        if truncate and size > MAX_TOTAL_DIFF_BYTES:
-            size = _truncate_at_file_boundary(temp, MAX_TOTAL_DIFF_BYTES)
-            snapshot.with_name(f"{filename}.truncated").write_text(SNAPSHOT_TRUNCATED_MARKER, encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=snapshot_dir) as temporary:
+            private = Path(temporary) / "index"
+            index_path = self.git.run(workspace, "rev-parse", "--path-format=absolute", "--git-path", "index")
+            index = Path(index_path.stdout.rstrip("\r\n"))
+            if index.is_file():
+                shutil.copyfile(index, private)
+            environment = {"GIT_INDEX_FILE": str(private.resolve()), "GIT_OPTIONAL_LOCKS": "0"}
+            untracked = self.git.run(
+                workspace, "ls-files", "--others", "--exclude-standard", "-z", environment=environment,
+            ).stdout
+            if untracked:
+                # Mark new files only in the private index. Treat their names
+                # literally, even when a name is also a valid Git pathspec.
+                self.git.run(
+                    workspace, "add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul",
+                    input_text=untracked, environment={**environment, "GIT_LITERAL_PATHSPECS": "1"},
+                )
+            patch = Path(temporary) / "snapshot.patch"
+            self.git.run(
+                workspace, "diff", "--binary", f"--output={patch.resolve()}", base_revision, environment=environment,
+            )
+            size = patch.stat().st_size
             if not size:
-                temp.unlink()
                 return None
-        os.replace(temp, snapshot)
+            if truncate and size > MAX_TOTAL_DIFF_BYTES:
+                size = _truncate_at_file_boundary(patch, MAX_TOTAL_DIFF_BYTES)
+                snapshot.with_name(f"{filename}.truncated").write_text(SNAPSHOT_TRUNCATED_MARKER, encoding="utf-8")
+                if not size:
+                    return None
+            os.replace(patch, snapshot)
         return snapshot
 
     def _apply_patch(
