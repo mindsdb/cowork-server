@@ -1167,6 +1167,7 @@ def create_app() -> FastAPI:
     # relative to the project and what to do about it.
     @app.exception_handler(PrivateFolderRefused)
     async def _private_folder_refused(request, exc: PrivateFolderRefused):
+        """Answer 409 with the refusal's message."""
         return JSONResponse({"detail": str(exc)}, status_code=409)
 
     # A save whose sealed record would be larger than the vault reads back

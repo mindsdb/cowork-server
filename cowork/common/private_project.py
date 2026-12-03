@@ -200,6 +200,7 @@ class PrivateTreeMarker(BaseModel):
 
     @field_serializer("tightened_at")
     def _as_anton_writes_it(self, value: datetime) -> str:
+        """``value`` as anton's marker writes ``tightenedAt``: in UTC, to the millisecond, with a ``Z``."""
         return value.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
@@ -228,6 +229,7 @@ class PrivateFolderRefused(PermissionError):
     """
 
     def __init__(self, message: str, *, reason: str) -> None:
+        """The refusal ``message``, as the user reads it, and its ``reason``, a word for a log line."""
         super().__init__(message)
         self.reason = reason
 
@@ -2836,6 +2838,7 @@ class _HomeWalk:
     """Check ownership on one filesystem below the supplied root."""
 
     def __init__(self) -> None:
+        """Start a walk that takes its filesystem's device from the first entry it checks, and takes that filesystem as one that records owners until an entry shows it doesn't."""
         self._device: int | None = None
         self._owners_recorded = True
 
@@ -4102,6 +4105,8 @@ def _remove_the_file_opened_elsewhere(elsewhere: _OpenedElsewhere) -> None:
     import win32file
 
     class FileDispositionInfo(ctypes.Structure):
+        """Windows' FILE_DISPOSITION_INFO: whether to remove the file when its last handle closes."""
+
         _fields_ = (("DeleteFile", wintypes.BOOLEAN),)
 
     try:
@@ -5796,6 +5801,8 @@ def _rename_by_handle(handle, target: str, *, flags: int) -> None:
     units = len(target.encode("utf-16-le", "surrogatepass")) // 2
 
     class FileRenameInfo(ctypes.Structure):
+        """Windows' FILE_RENAME_INFO, sized for ``target``: the rename's flags, no root folder, and the new name's length in bytes and its text."""
+
         _fields_ = (
             ("Flags", wintypes.DWORD),
             ("RootDirectory", wintypes.HANDLE),
@@ -5813,6 +5820,8 @@ def _set_attributes_by_handle(handle, attributes: int) -> None:
     from ctypes import wintypes
 
     class FileBasicInfo(ctypes.Structure):
+        """Windows' FILE_BASIC_INFO: the file's four times, each left as it is at 0, and its attributes."""
+
         _fields_ = (
             ("CreationTime", ctypes.c_int64),
             ("LastAccessTime", ctypes.c_int64),

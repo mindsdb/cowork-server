@@ -941,6 +941,7 @@ def _same_entry(parent: PinnedDir, name: str, other: str) -> bool | None:
 
 
 def _could_open_as(parent: PinnedDir, name: str, folder: str) -> bool:
+    """Whether ``name`` in ``parent`` opens ``folder``, by _same_entry where it can tell (False where ``name`` is there and ``folder`` isn't), and else, where ``name`` isn't there or an entry has no file ID, by the spelling rule (_another_spelling_of)."""
     same = _same_entry(parent, name, folder)
     return _another_spelling_of(name, folder) if same is None else same
 
