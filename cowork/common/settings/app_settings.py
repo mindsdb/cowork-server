@@ -2268,16 +2268,16 @@ def _data_folders_read_afresh() -> list[Path]:
     They are the Cowork home, its scratch folder ``<COWORK_HOME>/tmp`` and
     ``~/.anton``, which the server finds from the environment at each use;
     the data vault, which holds saved connections' credentials; and the
-    OAuth state file's folder, which holds connectors' client secrets. The
-    connection test writes a saved connection's credentials in plaintext to
-    the scratch folder for the process it starts. Judging the home covers
-    every folder whose real path is in it, but the user's own link at
-    ``tmp`` leads out of the home, and the gate follows it, as the kernel
-    does, only when it judges that folder by its own path. The server reads
-    the vault and the OAuth state file from a fresh settings object at each
-    use (ConnectorSettings, OAuthSettings), so a line the start's load of a
-    ``.env`` file adds to the environment moves them for the rest of the
-    run, as it can move the Cowork home.
+    OAuth state file's folder, which holds connectors' client secrets. Each
+    turn stages its temporary folder in the scratch folder, with links to
+    the skills it reads. Judging the home covers every folder whose real
+    path is in it, but the user's own link at ``tmp`` leads out of the
+    home, and the gate follows it, as the kernel does, only when it judges
+    that folder by its own path. The server reads the vault and the OAuth
+    state file from a fresh settings object at each use (ConnectorSettings,
+    OAuthSettings), so a line the start's load of a ``.env`` file adds to
+    the environment moves them for the rest of the run, as it can move the
+    Cowork home.
     """
     home = cowork_home()
     return [

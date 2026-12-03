@@ -1765,6 +1765,10 @@ class StartGate(NamedTuple):
     def refuse(self, folders: Iterable[Path]) -> None:
         """Raise StartRefused when one of the FUSE mounts another account made sits at, above or inside one of ``folders``, naming its top, or when a folder's path can't be followed far enough to tell.
 
+        ``folders`` may name a file too, such as the database or the master
+        key, which the server opens through the user's own link at its name:
+        the walk follows a link at a path's last name, as the kernel does.
+
         Another account names a mount it makes inside a data folder, so the
         refusal shows each path in one line (_shown_in_one_line), and quotes
         the top in the command it gives as ``shlex.quote`` does, so a name

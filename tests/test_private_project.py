@@ -9171,8 +9171,8 @@ def test_the_start_gate_follows_the_users_link_at_a_data_folder_to_another_accou
     # each link as the kernel does, one name at a time, and refuses the
     # start, naming the mount's top. Before, the scratch folder was judged
     # only as a folder in the home, by the home's real path, so its link
-    # passed, and the connection test then wrote a saved connection's
-    # credentials in plaintext to that account's program.
+    # passed, and each turn then staged its temporary folder, with links to
+    # the skills it reads, where that account's program served it.
     data_folder = getattr(start_gate_desktop, folder)
     mount = start_gate_desktop.cowork_home.parent.parent / "mnt"
     (mount / "served").mkdir(parents=True)
