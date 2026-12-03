@@ -324,7 +324,7 @@ def read_foreign_artifacts(
 
     Only an owner an attribution row records counts. An artifact with no
     recorded owner is left out: nobody can edit it in the UI, so the agent
-    stays the only way to change it. Read-only; one query.
+    stays the only way to change it. Read-only.
     """
     wanted = tuple(slugs)
     if not wanted or not project_id:
