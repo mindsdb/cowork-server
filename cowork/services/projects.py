@@ -1406,8 +1406,7 @@ class ProjectService:
 
         A person's delete reaches only rows their scope can delete. The
         scoped select misses another partition's conversations, which the
-        ``conversations.project_id`` foreign key then refuses on Postgres, or
-        which are left pointing at nothing on SQLite; and the schedules
+        ``conversations.project_id`` foreign key then refuses; and the schedules
         cascade loads another partition's schedule, which the flush hook
         refuses. This covers a shared project another person still uses, and a
         personal project the operator view wrote into (a NULL-org row an
