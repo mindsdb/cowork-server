@@ -8865,6 +8865,372 @@ def test_the_desktop_opens_no_database_in_a_folder_whose_open_fails(desktop_data
     assert db_session._engines == {}
 
 
+# ── the start gate: another account's FUSE mount at a data folder (Linux) ──
+
+
+def _fuse_mount_at(top: Path, *, maker: int | str = OTHER_UID, mount_id: int = 977) -> str:
+    """One line of Linux's mount table: a FUSE mount the account ``maker`` made at ``top``, with spaces escaped as the table writes them."""
+    point = str(top).replace("\\", "\\134").replace(" ", "\\040")
+    return (
+        f"{mount_id} 30 0:{mount_id} / {point} rw,nosuid,nodev,relatime shared:500 - "
+        f"fuse.sshfs b@example.test:/x rw,user_id={maker},group_id={OTHER_GID},allow_other"
+    )
+
+
+class _DataFolders(NamedTuple):
+    """The desktop server's data folders in a start_gate_desktop, each in a folder of its own, as a .env file or the launch can place them."""
+
+    cowork_home: Path
+    anton_home: Path
+    database: Path
+    master_key: Path
+    vault: Path
+    oauth_state: Path
+    credentials: Path
+
+
+@pytest.fixture
+def start_gate_desktop(tmp_path, monkeypatch) -> _DataFolders:
+    """The desktop, with its home folder at ``tmp_path / "user"``, its Cowork home and ``~/.anton`` there, and the database, the master key, the data vault and the OAuth state file each in a folder of its own outside them."""
+    from cowork.common import paths
+
+    real = Path(os.path.realpath(tmp_path))
+    user = real / "user"
+    folders = _DataFolders(
+        cowork_home=user / ".cowork",
+        anton_home=user / ".anton",
+        database=real / "database",
+        master_key=real / "key",
+        vault=real / "vault",
+        oauth_state=real / "oauth",
+        credentials=user / ".cowork" / "tmp",
+    )
+    for folder in folders:
+        folder.mkdir(parents=True, mode=0o700)
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.setattr(paths, "_DEFAULT_HOME", folders.cowork_home)
+    monkeypatch.delenv("COWORK_HOME", raising=False)
+    monkeypatch.setenv("COWORK_PRIVATE_PROJECT_DIRS", "true")
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.setenv("COWORK_TRUST_IDENTITY_HEADERS", "false")
+    monkeypatch.delenv("COWORK_DEPLOYMENT_KIND", raising=False)
+    monkeypatch.setenv("DATABASE_URI", f"sqlite:///{folders.database / 'cowork.db'}")
+    monkeypatch.setenv("MASTER_KEY_PATH", str(folders.master_key / ".master_key"))
+    monkeypatch.setenv("COWORK_VAULT_DIR", str(folders.vault))
+    monkeypatch.setenv("STATE_PATH", str(folders.oauth_state / "oauth_state.json"))
+    _use_directory(monkeypatch, _directory(admin=True))
+    get_app_settings.cache_clear()
+    yield folders
+    get_app_settings.cache_clear()
+
+
+def _start_with_the_mount_table(monkeypatch, *lines: str) -> None:
+    """Start the desktop server's settings with ``lines`` as Linux's mount table, as on Linux: the start gate before the settings read (_start_gate), then the settings, which the gate judges too (get_app_settings)."""
+    from cowork.common.settings import app_settings
+
+    monkeypatch.setattr(private_project, "_mount_table_text", lambda: "".join(f"{line}\n" for line in lines))
+    monkeypatch.setattr(app_settings, "_START_GATE", app_settings._start_gate())
+    get_app_settings.cache_clear()
+    get_app_settings()
+
+
+def test_the_mount_table_gives_each_mounts_point_with_its_escapes_undone():
+    [mount] = private_project._parse_mount_table(_fuse_mount_at(Path("/home/me/my mounts\\x")))
+    assert mount.mount_point == "/home/me/my mounts\\x"
+
+
+@posix_only
+@pytest.mark.parametrize("folder", _DataFolders._fields)
+@pytest.mark.parametrize("where", ["at", "above", "inside"])
+def test_the_start_gate_refuses_another_accounts_fuse_mount_at_above_or_inside_each_data_folder(
+    start_gate_desktop, monkeypatch, folder, where
+):
+    # fusermount lets an account that can write a folder or a file mount its
+    # own filesystem there, and its program then serves whatever the server
+    # reads there and gets whatever it writes, under any owner and mode it
+    # likes. The gate reads the mount table once at start and refuses the
+    # start, naming the mount's top, when such a mount sits at, above or
+    # inside a data folder: the Cowork home and ~/.anton before the settings
+    # read, and the folders the settings name once they are read. Before, the
+    # start went on, and each reader and writer had to find the mount itself.
+    data_folder = getattr(start_gate_desktop, folder)
+    top = {"at": data_folder, "above": data_folder.parent, "inside": data_folder / "a-file-another-account-made"}[where]
+    if where == "inside":
+        top.write_bytes(b"")
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(top))
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code.startswith("cowork-server: Cowork won't start: another account mounted its own filesystem at ")
+    assert f" at {private_project.shown_from_home(top)}," in refused.value.code
+    assert refused.value.code.endswith("Unmount it (sudo umount), or ask an administrator to, then start Cowork again.")
+
+
+@posix_only
+def test_the_start_gate_names_where_the_mount_sits():
+    home = Path.home()
+    gate = private_project.StartGate(tops=frozenset({str(home / ".cowork" / "data-vault")}))
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        gate.refuse([home / ".cowork"])
+
+    assert refused.value.code == (
+        "cowork-server: Cowork won't start: another account mounted its own filesystem at ~/.cowork/data-vault, "
+        "inside ~/.cowork, a folder that holds Cowork's private data, so that account's program would get what "
+        "Cowork reads and writes there. Unmount it (sudo umount), or ask an administrator to, then start Cowork again."
+    )
+
+
+@posix_only
+@pytest.mark.parametrize("link", ["absolute", "relative"])
+def test_the_start_gate_follows_the_users_link_at_a_data_folder_to_another_accounts_fuse_mount(
+    start_gate_desktop, monkeypatch, link
+):
+    # The Cowork home is the user's own link to a folder on another account's
+    # FUSE mount. The gate follows it as the kernel does, one name at a time,
+    # and refuses the start, naming the mount's top.
+    home = start_gate_desktop.cowork_home
+    mount = home.parent.parent / "mnt"
+    (mount / "served").mkdir(parents=True)
+    for entry in sorted(home.rglob("*"), reverse=True):
+        entry.rmdir()
+    home.rmdir()
+    home.symlink_to(mount / "served" if link == "absolute" else Path("..") / "mnt" / "served")
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(mount))
+
+    assert refused.value.reason == "others_fuse"
+    assert f" at {mount}, above ~/.cowork," in refused.value.code
+
+
+@posix_only
+@pytest.mark.parametrize("maker", ["the-user", "root", "an-administrator"])
+def test_the_start_gate_lets_the_users_roots_or_an_administrators_fuse_mount_at_a_data_folder_start(
+    start_gate_desktop, monkeypatch, maker
+):
+    # A FUSE mount the user made, such as a gocryptfs or rclone home, or one
+    # root or an administrator made, is no other account's, so the start
+    # goes on, while the table lists another account's FUSE mount elsewhere.
+    uid = {"the-user": os.geteuid(), "root": 0, "an-administrator": ADMIN_UID}[maker]
+    mounts = [_fuse_mount_at(getattr(start_gate_desktop, folder), maker=uid) for folder in _DataFolders._fields]
+
+    _start_with_the_mount_table(
+        monkeypatch, _root_mount_line(), *mounts, _fuse_mount_at(start_gate_desktop.cowork_home.parent.parent / "elsewhere")
+    )
+
+    assert get_app_settings().protect_desktop_project_dirs
+
+
+@posix_only
+@pytest.mark.parametrize("error", [errno.EMFILE, errno.ENOENT], ids=["emfile", "no-proc"])
+def test_the_start_gate_refuses_the_start_when_it_cant_read_the_mount_table(start_gate_desktop, monkeypatch, error):
+    # A table the gate can't read, a missing /proc included, shows nothing
+    # about the mounts at the data folders, so the start is refused.
+    from cowork.common.settings import app_settings
+
+    def no_table() -> str:
+        raise OSError(error, os.strerror(error), "/proc/self/mountinfo")
+
+    monkeypatch.setattr(private_project, "_mount_table_text", no_table)
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        app_settings._start_gate()
+
+    assert refused.value.reason == "mount_unchecked"
+    assert refused.value.code == (
+        "cowork-server: Cowork won't start: it couldn't check whether another account mounted its own filesystem "
+        f"at, above or inside a folder that holds Cowork's private data ({os.strerror(error)}). Restart Cowork to "
+        "try again."
+    )
+
+
+@posix_only
+def test_the_start_gate_refuses_the_start_when_it_cant_follow_a_data_folders_path(start_gate_desktop, monkeypatch):
+    # A lookup on the way to a data folder that fails for an error another
+    # try may not meet, such as EIO, leaves the folder's mounts unknown.
+    home = str(start_gate_desktop.cowork_home)
+    real_readlink = os.readlink
+
+    def readlink(path, *args, **kwargs):
+        if os.fspath(path) == home:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), home)
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", readlink)
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(Path("/elsewhere")))
+
+    assert refused.value.reason == "mount_unchecked"
+    assert "inside ~/.cowork (Input/output error)" in refused.value.code
+
+
+@posix_only
+@pytest.mark.parametrize("top", ["cowork-home", "above-the-home", "link-onto-the-mount"])
+def test_the_start_gate_looks_nothing_up_at_or_below_another_accounts_fuse_mount(start_gate_desktop, monkeypatch, top):
+    # The gate reads the table and compares each path with it before it
+    # looks a name up, so it asks the mount's program nothing, and a program
+    # that never answers can't hold the start up.
+    home = start_gate_desktop.cowork_home
+    if top == "link-onto-the-mount":
+        mount = home.parent.parent / "mnt"
+        mount.mkdir()
+        for entry in sorted(home.rglob("*"), reverse=True):
+            entry.rmdir()
+        home.rmdir()
+        home.symlink_to(mount)
+    else:
+        mount = home if top == "cowork-home" else home.parent
+    looked: list[str] = []
+    for name in ("stat", "lstat", "readlink", "open", "scandir", "listdir", "access"):
+        real = getattr(os, name)
+
+        def record(path, *args, _real=real, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and (os.fspath(path) + "/").startswith(f"{mount}/"):
+                looked.append(os.fspath(path))
+            return _real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, record)
+
+    with pytest.raises(private_project.StartRefused):
+        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(mount))
+
+    assert looked == []
+
+
+@posix_only
+def test_the_start_gate_reads_nothing_off_the_desktop(start_gate_desktop, monkeypatch):
+    # A server started any other way keeps its operator's files as they are,
+    # as on staging: its start reads no mount table.
+    from cowork.common.settings import app_settings
+
+    def no_table() -> str:
+        raise AssertionError("read the mount table")
+
+    monkeypatch.delenv("COWORK_PRIVATE_PROJECT_DIRS")
+    monkeypatch.setattr(private_project, "_mount_table_text", no_table)
+
+    assert app_settings._start_gate() is None
+
+
+@pytest.mark.skipif(sys.platform.startswith("linux"), reason="off Linux only")
+def test_off_linux_the_start_gate_reads_nothing_and_has_nothing_to_refuse():
+    assert private_project._mount_table_text() is None
+    assert private_project.read_the_start_gate() is None
+
+
+@linux_only
+def test_on_linux_the_start_gate_reads_the_real_mount_table():
+    # The runner's own table holds no FUSE mount another account made at the
+    # runner's home, so the gate passes it.
+    gate = private_project.read_the_start_gate()
+
+    if gate is not None:
+        gate.refuse([Path.home() / ".cowork", Path.home() / ".anton"])
+
+
+#: A start of the desktop server, run in a child process (test_a_desktop_start_reads_nothing_at_another_accounts_fuse_mount_before_the_gate_refuses_it):
+#: the mount table is the one argv[2] holds, as on Linux, and every look at a
+#: path at or below argv[1], or inside a folder argv[3:] names, is recorded
+#: until the start ends.
+_GATE_START_CHILD = """
+import builtins, json, os, sys
+top, table, folders = sys.argv[1], sys.argv[2], sys.argv[3:]
+from cowork.common import account_directory, private_project
+private_project._mount_table_text = lambda: table
+account_directory.process_account_directory = lambda: account_directory.AccountDirectory(
+    user="me", members={}, administrators=frozenset({"root"}), administrator_uids=frozenset({0})
+)
+looked = []
+def watched(path):
+    named = os.fsdecode(os.fspath(path)) + "/"
+    return named.startswith(top + "/") or any(named.startswith(folder + "/") and named != folder + "/" for folder in folders)
+def recorder(module, name):
+    real = getattr(module, name)
+    def record(path, *args, **kwargs):
+        if isinstance(path, (str, bytes, os.PathLike)) and watched(path):
+            looked.append([name, os.fsdecode(os.fspath(path))])
+        return real(path, *args, **kwargs)
+    setattr(module, name, record)
+for name in ("stat", "lstat", "readlink", "open", "scandir", "listdir", "access", "mkdir", "chmod", "rename",
+             "replace", "unlink", "rmdir"):
+    recorder(os, name)
+recorder(builtins, "open")
+outcome = {"started": False, "refusal": None}
+try:
+    import cowork.cli
+    outcome["started"] = True
+except SystemExit as refusal:
+    outcome["refusal"] = str(refusal.code)
+outcome["looked"] = looked
+print("OUTCOME " + json.dumps(outcome))
+"""
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "case", ["cowork-home", "anton-home", "above-the-home", "inside-the-home", "database-a-env-moves-elsewhere"]
+)
+def test_a_desktop_start_reads_nothing_at_another_accounts_fuse_mount_before_the_gate_refuses_it(tmp_path, case):
+    # The desktop runs the server as cowork.cli imports it. The gate runs at
+    # the first import of the settings, before the .env chain looks at
+    # ~/.anton/.env or <COWORK_HOME>/.env, and before anything reads, writes
+    # or looks anything up in a data folder, so the start stops with the one
+    # line the desktop shows, and nothing at or below the mount was looked
+    # at. A database folder the user's own <COWORK_HOME>/.env moves out of
+    # the home is judged once the settings are read, before anything opens
+    # it. Before, the start read the .env files and went on.
+    user = Path(os.path.realpath(tmp_path)) / "user"
+    cowork_home, anton_home = user / ".cowork", user / ".anton"
+    elsewhere = user.parent / "database"
+    for folder in (cowork_home / "data-vault", anton_home, elsewhere):
+        folder.mkdir(parents=True, mode=0o700)
+    for env in (cowork_home / ".env", anton_home / ".env"):
+        env.write_text("ANTON_MINDS_API_KEY=the-users-key\n", encoding="utf-8")
+        env.chmod(0o600)
+    if case == "database-a-env-moves-elsewhere":
+        (cowork_home / ".env").write_text(f"DATABASE_URI=sqlite:///{elsewhere / 'cowork.db'}\n", encoding="utf-8")
+    top = {
+        "cowork-home": cowork_home,
+        "anton-home": anton_home,
+        "above-the-home": user,
+        "inside-the-home": cowork_home / "data-vault",
+        "database-a-env-moves-elsewhere": elsewhere,
+    }[case]
+    table = f"{_root_mount_line()}\n{_fuse_mount_at(top)}\n"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(user),
+        "TMPDIR": str(tmp_path),
+        "LANG": "en_US.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "COWORK_PRIVATE_PROJECT_DIRS": "true",
+        "COWORK_TENANCY_MODE": "local",
+    }
+
+    child = subprocess.run(
+        [sys.executable, "-c", _GATE_START_CHILD, str(top), table, str(cowork_home), str(anton_home)],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    [line] = [line for line in child.stdout.splitlines() if line.startswith("OUTCOME ")]
+    outcome = json.loads(line.removeprefix("OUTCOME "))
+    assert outcome["started"] is False, child.stderr
+    assert outcome["refusal"].startswith("cowork-server: Cowork won't start: another account mounted its own filesystem at ")
+    shown = "~" if top == user else f"~/{top.relative_to(user).as_posix()}" if top.is_relative_to(user) else str(top)
+    assert f" at {shown}," in outcome["refusal"]
+    if case != "database-a-env-moves-elsewhere":
+        assert outcome["looked"] == []
+    else:
+        assert [path for _, path in outcome["looked"] if (path + "/").startswith(f"{top}/")] == []
+
+
 def _antons_private_home():
     """anton's private-home module, or None for an anton without set_private_home, such as the release uv.lock pins."""
     try:

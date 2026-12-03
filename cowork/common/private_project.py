@@ -84,6 +84,7 @@ from typing import BinaryIO, NamedTuple, TextIO
 from anton.core.tools.skill_format import SKILL_FILE
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_serializer
 
+from cowork.app_secret import SERVER_REFUSAL_PREFIX
 from cowork.common.account_directory import Exposure, exposure_of, is_administrator
 from cowork.common.paths import (
     O_NOFOLLOW,
@@ -1423,6 +1424,21 @@ class _MountLine(NamedTuple):
     fs_type: str
     #: Its superblock options, such as ``user_id=1001`` for a FUSE mount.
     super_options: tuple[str, ...]
+    #: Where it is mounted, as the kernel resolves that path, with the
+    #: table's octal escapes undone (_unescaped_mount_path).
+    mount_point: str
+
+
+def _mount_table_text() -> str | None:
+    """The text of Linux's mount table for this process; None off Linux, without a look.
+
+    Any error reading it raises, a missing /proc included, so the start
+    gate fails closed wherever it can't read the table (read_the_start_gate).
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    with open(_MOUNT_TABLE, encoding="utf-8", errors="surrogateescape") as table:
+        return table.read()
 
 
 def _read_mount_table() -> str:
@@ -1431,13 +1447,20 @@ def _read_mount_table() -> str:
     Any other error reading it, such as EMFILE, raises: an empty answer
     would read a file on another account's FUSE mount unchecked.
     """
-    if not sys.platform.startswith("linux"):
-        return ""
     try:
-        with open(_MOUNT_TABLE, encoding="utf-8", errors="surrogateescape") as table:
-            return table.read()
+        return _mount_table_text() or ""
     except FileNotFoundError:
         return ""
+
+
+#: An octal escape in a path of Linux's mount table, which writes a space, a
+#: tab, a newline and a backslash in a path that way, such as ``\040``.
+_MOUNT_TABLE_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
+def _unescaped_mount_path(field: str) -> str:
+    """The path a field of Linux's mount table holds, with its octal escapes undone."""
+    return _MOUNT_TABLE_ESCAPE.sub(lambda escape: chr(int(escape.group(1), 8)), field)
 
 
 def _parse_mount_table(text: str) -> list[_MountLine]:
@@ -1447,7 +1470,8 @@ def _parse_mount_table(text: str) -> list[_MountLine]:
     ``major:minor``, the root, the mount point, the mount options and
     optional fields, then ``-``, the filesystem type, the source and the
     superblock options. A path there holds no space, which the table writes
-    as an octal escape. A line without a device or a ``-`` is passed over.
+    as an octal escape (_unescaped_mount_path). A line without a device or a
+    ``-`` is passed over.
     anton's ``_parse_mount_table`` and cowork's ``mountInfoLines`` read the
     same fields.
     """
@@ -1465,6 +1489,7 @@ def _parse_mount_table(text: str) -> list[_MountLine]:
                 device=os.makedev(major, minor),
                 fs_type=after[0] if after else "",
                 super_options=tuple(after[2].split(",")) if len(after) > 2 else (),
+                mount_point=_unescaped_mount_path(fields[4]),
             )
         )
     return lines
@@ -1512,8 +1537,13 @@ def _others_fuse_devices() -> frozenset[int]:
 
 def _others_fuse_devices_in(table: str) -> frozenset[int]:
     """_others_fuse_devices for the mount table ``table``, parsing only its FUSE lines."""
+    return frozenset(mount.device for mount in _others_fuse_mounts_in(table))
+
+
+def _others_fuse_mounts_in(table: str) -> list[_MountLine]:
+    """The FUSE mounts another account made (_is_fuse_of_another_account), by the mount table ``table``, parsing only its FUSE lines."""
     fuse_lines = "\n".join(line for line in table.splitlines() if " - fuse" in line)
-    return frozenset(mount.device for mount in _parse_mount_table(fuse_lines) if _is_fuse_of_another_account(mount))
+    return [mount for mount in _parse_mount_table(fuse_lines) if _is_fuse_of_another_account(mount)]
 
 
 def _opened_files_mount(fd: int) -> UsersFile | None:
@@ -1644,6 +1674,189 @@ def refuse_writing_on_others_fuse(folder: PinnedDir, *, path: Path) -> None:
         raise PrivateFolderRefused(
             _NOT_WRITTEN_ON_OTHERS_FUSE[found].format(shown=shown_from_home(path)), reason=found.value
         )
+
+
+# ── the start gate: another account's FUSE mount at a data folder (Linux) ──
+
+
+class StartRefused(SystemExit):
+    """The desktop server's start, refused by its start gate (StartGate) before the server reads its settings or writes anything.
+
+    The gate runs where the settings are first read, as a module imports,
+    where nothing could turn an error into the line cowork.cli.main prints
+    for its other refusals, so this is that line: Python prints the message,
+    which starts with SERVER_REFUSAL_PREFIX for the desktop to find and
+    show, and ends the process with status 1. ``reason`` names the case in a
+    word: ``others_fuse`` or ``mount_unchecked``.
+    """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(f"{SERVER_REFUSAL_PREFIX}{message}")
+        self.reason = reason
+
+
+#: The start gate's refusal when another account's FUSE mount sits at,
+#: above or inside a data folder (StartGate.refuse), naming the mount's top
+#: as ``top`` and, as ``where``, the folder it sits above or inside.
+_START_REFUSED_ON_OTHERS_FUSE = (
+    "Cowork won't start: another account mounted its own filesystem at {top}{where}, a folder that holds "
+    "Cowork's private data, so that account's program would get what Cowork reads and writes there. Unmount it "
+    "(sudo umount), or ask an administrator to, then start Cowork again."
+)
+
+#: The start gate's refusal when it can't check the mounts at ``what``, for
+#: the error ``error`` (read_the_start_gate, StartGate.refuse).
+_START_REFUSED_UNCHECKED = (
+    "Cowork won't start: it couldn't check whether another account mounted its own filesystem at, above or "
+    "inside {what} ({error}). Restart Cowork to try again."
+)
+
+#: What _START_REFUSED_UNCHECKED names when the mount table can't be read.
+_THE_DATA_FOLDERS = "a folder that holds Cowork's private data"
+
+
+class StartGate(NamedTuple):
+    """The desktop server's start gate on Linux: the tops of the FUSE mounts another account made, by Linux's mount table, read once at start (read_the_start_gate).
+
+    fusermount lets an account that can write a folder or a file mount its
+    own filesystem there, and with ``user_allow_other`` the user's processes
+    then read what that account's program serves, and write to it, whatever
+    owner and mode it reports. "Another account" is anyone but the user,
+    root and the administrators (_is_fuse_of_another_account). The gate
+    runs before the server reads, writes, pins, walks or looks anything up
+    in its data folders, and refuses the start when such a mount sits at,
+    above or inside one of them (refuse), so no reader or writer there meets
+    one that was mounted before the start. It asks nothing of a mount's
+    program: it reads the table, and it looks a name up only in a folder no
+    such mount holds (_resolve_beside_others_fuse), so a program that never
+    answers can't hold it up. The checks each reader and writer makes stay,
+    as a second line, for a mount made after the gate read the table.
+    cowork.common.settings.app_settings runs it (_start_gate).
+    """
+
+    #: The mount points of the FUSE mounts another account made, as the kernel resolves them.
+    tops: frozenset[str]
+
+    def refuse(self, folders: Iterable[Path]) -> None:
+        """Raise StartRefused when one of the FUSE mounts another account made sits at, above or inside one of ``folders``, naming its top, or when a folder's path can't be followed far enough to tell."""
+        for folder in folders:
+            try:
+                reach = _resolve_beside_others_fuse(folder, self.tops)
+            except OSError as exc:
+                raise StartRefused(
+                    _START_REFUSED_UNCHECKED.format(what=shown_from_home(folder), error=exc.strerror or exc),
+                    reason=UsersFile.MOUNT_UNCHECKED.value,
+                ) from exc
+            top = reach.top or _top_at_above_or_inside(reach.real, self.tops)
+            if top is None:
+                continue
+            if top == reach.real:
+                where = ""
+            elif reach.real.startswith(top.rstrip("/") + "/"):
+                where = f", above {shown_from_home(folder)}"
+            else:
+                where = f", inside {shown_from_home(folder)}"
+            raise StartRefused(
+                _START_REFUSED_ON_OTHERS_FUSE.format(top=shown_from_home(Path(top)), where=where),
+                reason=UsersFile.OTHERS_FUSE.value,
+            )
+
+
+def read_the_start_gate() -> StartGate | None:
+    """The desktop's start gate, by Linux's mount table, read now and once; None off Linux, at once, and while the table lists no FUSE mount another account made, when the gate has nothing to refuse.
+
+    A table that can't be read, a missing /proc included, refuses the start
+    (StartRefused, ``mount_unchecked``): the gate fails closed. Off Linux the
+    gate is a no-op, as every FUSE check here is.
+    """
+    try:
+        table = _mount_table_text()
+    except OSError as exc:
+        raise StartRefused(
+            _START_REFUSED_UNCHECKED.format(what=_THE_DATA_FOLDERS, error=exc.strerror or exc),
+            reason=UsersFile.MOUNT_UNCHECKED.value,
+        ) from exc
+    if table is None:
+        return None
+    tops = frozenset(mount.mount_point for mount in _others_fuse_mounts_in(table))
+    return StartGate(tops=tops) if tops else None
+
+
+#: The errors that end the start gate's walk of a path where it stands, as
+#: an end the server can't follow the path past either: nothing at the name
+#: (ENOENT, ENOTDIR), or a folder on the way the user may not search
+#: (EACCES, EPERM). The rest of the path is then judged by its names
+#: (_resolve_beside_others_fuse).
+_GATE_WALK_ENDS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM})
+
+
+class _GateReach(NamedTuple):
+    """Where the start gate's walk of a path led (_resolve_beside_others_fuse)."""
+
+    #: The path the kernel resolves the walked path to, as far as the walk
+    #: went, with the rest of its names joined on.
+    real: str
+    #: The top of another account's FUSE mount the walk stopped at, at the
+    #: path or a folder above it, before it looked the name up; None when it
+    #: met none.
+    top: str | None
+
+
+def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
+    """Where the kernel's resolution of ``path`` leads, with no lookup at or below one of ``tops``, the tops of the FUSE mounts another account made.
+
+    The path is followed one name at a time, as the kernel follows it, a
+    link included, up to _LINKS_FOLLOWED_MAX links. Before a name is looked
+    up, the path it stands for is compared with ``tops``, and the walk stops
+    at a top, so no lookup reaches that account's program. Every lookup it
+    makes is in a folder whose whole path it has followed and found no top
+    at or above, so it goes to a filesystem no other account's program
+    serves. A name with nothing at it, or in a folder the user may not
+    search (_GATE_WALK_ENDS), ends the walk there, with the rest of the path
+    joined on by name: the server can't follow it further either. Any other
+    error, such as EIO or too many links, raises. cowork's
+    ``resolveBesideOthersFuse`` walks a path the same way.
+    """
+    at = "/"
+    names = list((path if path.is_absolute() else Path.cwd() / path).parts[1:])
+    followed = 0
+    while names:
+        name = names.pop(0)
+        if name == "..":
+            at = os.path.dirname(at)
+            continue
+        step = os.path.join(at, name)
+        if step in tops:
+            return _GateReach(real=os.path.normpath(os.path.join(step, *names)), top=step)
+        try:
+            target = os.readlink(step)
+        except OSError as exc:
+            if exc.errno == errno.EINVAL:
+                # Not a link.
+                at = step
+                continue
+            if exc.errno in _GATE_WALK_ENDS:
+                return _GateReach(real=os.path.normpath(os.path.join(step, *names)), top=None)
+            raise
+        followed += 1
+        if followed > _LINKS_FOLLOWED_MAX:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+        link = Path(target)
+        if link.is_absolute():
+            at = "/"
+            names = [*link.parts[1:], *names]
+        else:
+            names = [*link.parts, *names]
+    return _GateReach(real=at, top=None)
+
+
+def _top_at_above_or_inside(real: str, tops: frozenset[str]) -> str | None:
+    """The first of ``tops``, in order, that is the path ``real``, a folder above it or an entry inside it; None when none is."""
+    inside = real.rstrip("/") + "/"
+    return next(
+        (top for top in sorted(tops) if top == real or real.startswith(top.rstrip("/") + "/") or top.startswith(inside)),
+        None,
+    )
 
 
 def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:
@@ -2317,11 +2530,12 @@ def _warn_settings_file_left_out_once(path: Path, reason: str, message: str) -> 
 
 
 def shown_from_home(path: Path) -> str:
-    """``path`` as a log line or a refusal names it: from ``~`` when it is in the home folder, else in full."""
+    """``path`` as a log line or a refusal names it: from ``~`` when it is in the home folder, ``~`` for the home folder itself, else in full."""
     try:
-        return f"~/{path.relative_to(Path.home()).as_posix()}"
+        relative = path.relative_to(Path.home()).as_posix()
     except ValueError:
         return str(path)
+    return "~" if relative == "." else f"~/{relative}"
 
 
 class EntryNotTheUsers(NamedTuple):

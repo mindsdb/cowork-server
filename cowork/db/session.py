@@ -4,11 +4,9 @@ import hashlib
 import re
 import time
 from collections.abc import Callable
-from pathlib import Path
 
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import sessionmaker
@@ -16,7 +14,7 @@ from sqlmodel import Session as SQLModelSession
 from starlette.exceptions import HTTPException
 
 from cowork.common.logger import get_logger, setup_logging
-from cowork.common.settings.app_settings import DatabaseSettings, get_app_settings
+from cowork.common.settings.app_settings import DatabaseSettings, get_app_settings, sqlite_database_file
 
 logger = setup_logging()
 statement_logger = get_logger("cowork.db.statements")
@@ -162,9 +160,10 @@ def keep_the_database_to_the_users_files(db_uri: str) -> None:
     folder, and such a program can give that answer for the folder it
     serves while it answers SQLite's own look at the database as it likes.
     The check runs once, at engine creation, and SQLite then opens the files
-    by path. Elsewhere, where the operator's files stay as they are
-    (protect_desktop_project_dirs), and for a database that isn't a SQLite
-    file, it does nothing.
+    by path; the start gate judged the folder's mounts before anything read
+    or wrote it (StartGate). Elsewhere, where the operator's files stay as
+    they are (protect_desktop_project_dirs), and for a database that isn't a
+    SQLite file, it does nothing.
     """
     from cowork.common.paths import pinned_dir
     from cowork.common.private_project import (
@@ -280,19 +279,6 @@ def get_engine(db_uri: str):
     if db_uri not in _engines:
         _engines[db_uri] = _create_engine(db_uri=db_uri)
     return _engines[db_uri]
-
-
-def sqlite_database_file(*, db_uri: str) -> Path | None:
-    """The file a SQLite ``db_uri`` names, or None for an in-memory SQLite
-    database or another kind of database."""
-    parsed = make_url(db_uri)
-    if (
-        parsed.drivername.startswith("sqlite")
-        and parsed.database
-        and parsed.database != ":memory:"
-    ):
-        return Path(parsed.database)
-    return None
 
 
 def get_session_factory(engine):

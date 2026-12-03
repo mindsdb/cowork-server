@@ -30,10 +30,18 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 from pydantic_settings.sources.utils import parse_env_vars
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from cowork.common.launch_environment import captured_environment, launch_value
 from cowork.common.paths import cowork_home, dir_atomic_write, open_fd, pinned_dir
-from cowork.common.private_project import env_file_may_be_read, read_settings_file, refuse_writing_on_others_fuse
+from cowork.common.private_project import (
+    StartGate,
+    env_file_may_be_read,
+    read_settings_file,
+    read_the_start_gate,
+    refuse_writing_on_others_fuse,
+)
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
@@ -382,8 +390,10 @@ def _env_file_chain() -> list[str]:
     key file or a provider's URL somewhere it chose. On Linux, one on a FUSE
     mount another account made there, whose program reports whatever owner
     it likes, is left out too, by the mount table (check_the_users_file's
-    OTHERS_FUSE). Every settings object
-    then reads each of the two that stay checked again, from the very file
+    OTHERS_FUSE), as a second line behind the start gate, which refused the
+    start for such a mount at, above or inside either folder before this
+    ran (_start_gate). Every settings object then reads each of the two
+    that stay checked again, from the very file
     the check judged (dotenv_sources), so one another account renames over
     the name, or mounts its own filesystem on, after this check is left out
     there too. The local ``.env`` stays as it is, read by name.
@@ -682,6 +692,32 @@ def settings_files_read_checked(
         return None
     return SettingsFilesReadChecked(settings_cls, env_file=list(files))
 
+
+def _start_gate() -> StartGate | None:
+    """The desktop server's start gate (StartGate), run once, at import, before the ``.env`` chain below reads any file; None where it has nothing to refuse.
+
+    Off the desktop (_launcher_keeps_folders_private), where the operator's
+    files stay as they are, it reads nothing. On the Linux desktop it reads
+    the mount table once (read_the_start_gate) and refuses the start
+    (StartRefused) when another account's FUSE mount sits at, above or
+    inside the Cowork home or ``~/.anton``, whose files every settings
+    object reads and anton reads in this process, or when the table can't
+    be read. The data folders the settings name, which they may move out of
+    the home, are judged by the same reading once the settings are built
+    and before they are returned (get_app_settings, _settings_data_folders).
+    Off Linux it is a no-op.
+    """
+    if not _launcher_keeps_folders_private():
+        return None
+    gate = read_the_start_gate()
+    if gate is not None:
+        gate.refuse([cowork_home(), Path.home() / ".anton"])
+    return gate
+
+
+#: The start gate's one reading of the mount table (_start_gate), kept for
+#: the data folders the settings name (get_app_settings).
+_START_GATE = _start_gate()
 
 #: The ``.env`` chain the settings read (_env_file_chain), fixed at import.
 _ENV_FILE_CHAIN = _env_file_chain()
@@ -2149,8 +2185,55 @@ class AppSettings(Settings):
 
 @lru_cache
 def get_app_settings() -> AppSettings:
-    """Get cached application settings."""
-    return AppSettings()
+    """Get cached application settings.
+
+    On the Linux desktop the start gate judges the data folders the settings
+    name before they are returned (_settings_data_folders), so before
+    anything reads or writes there: the start is refused (StartRefused) when
+    another account's FUSE mount sits at, above or inside one of them.
+    """
+    settings = AppSettings()
+    if _START_GATE is not None:
+        _START_GATE.refuse(_settings_data_folders(settings))
+    return settings
+
+
+def sqlite_database_file(*, db_uri: str) -> Path | None:
+    """The file a SQLite ``db_uri`` names, or None for an in-memory SQLite
+    database or another kind of database."""
+    parsed = make_url(db_uri)
+    if (
+        parsed.drivername.startswith("sqlite")
+        and parsed.database
+        and parsed.database != ":memory:"
+    ):
+        return Path(parsed.database)
+    return None
+
+
+def _settings_data_folders(settings: AppSettings) -> list[Path]:
+    """The data folders ``settings`` name, which the start gate judges (get_app_settings).
+
+    They are the database's folder, for a SQLite file; the master key's
+    folder; the data vault, which holds saved connections' credentials; the
+    OAuth state file's folder, which holds connectors' client secrets; and
+    the connection test's credential folder, ``<COWORK_HOME>/tmp``. By
+    default each is the Cowork home or a folder in it, which the gate judged
+    before the settings read (_start_gate); a ``.env`` file or the launch
+    can move the first four elsewhere. A database URI that doesn't parse
+    names no folder: creating the engine reports it, as it always has.
+    """
+    folders = [
+        Path(settings.master_key_path).parent,
+        Path(settings.connector.vault_dir),
+        Path(OAuthSettings().state_path).parent,
+        cowork_home() / "tmp",
+    ]
+    try:
+        database = sqlite_database_file(db_uri=settings.database.uri)
+    except ArgumentError:
+        database = None
+    return folders if database is None else [database.parent, *folders]
 
 
 EXPORT_PDF_ENGINE_VAR = "COWORK_EXPORT_PDF_ENGINE"
