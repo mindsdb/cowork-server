@@ -38,8 +38,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, get_origin
 
-from dotenv.main import DotEnv, resolve_variables
-from dotenv.variables import Variable, parse_variables
+from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic.fields import FieldInfo
 
@@ -173,9 +172,8 @@ class EnvLineIgnored(BaseModel):
     #: The name as the line spells it.
     name: str
     #: The value as the line writes it, before ``${VAR}`` expansion. For a
-    #: URL, the ``scheme://host[:port]`` alone of its value expanded from the
-    #: file's own lines, or empty when that names no host or the file alone
-    #: doesn't decide the value (``_shown``).
+    #: URL, its ``scheme://host[:port]`` alone, or empty when the value names
+    #: a ``${VAR}`` or no host (``_shown``).
     value: str
     #: When the server found the line, in UTC: at the start, or for an
     #: auth-base line the start didn't find, at the read that lists it.
@@ -229,59 +227,42 @@ def _unique_files(paths: Sequence[Path]) -> dict[tuple[int, int] | Path, Path]:
 
 
 class _DotenvLine(BaseModel):
-    """One name of a ``.env`` file, the last line for it."""
+    """One name of a ``.env`` file, the last line for it, as the file writes it.
+
+    Settings and ``load_dotenv`` expand a ``${VAR}`` in the value from the
+    environment, and they do it in different orders. Nothing here expands
+    one. Whether a line is listed and what it shows rest on the file's text
+    alone, so the log and the route tell nothing about the server's
+    environment, which can hold a credential, and a line shows the same value
+    before and after the start's scrub (``launch_only_lines``).
+    """
 
     model_config = ConfigDict(frozen=True)
 
     name: str
-    #: The value settings read (``dotenv_values``): ``${VAR}`` expanded from
-    #: the file's earlier lines, then the environment. None for a line
-    #: without ``=``.
-    value: str | None
-    #: The value as the file writes it, before any expansion.
+    #: None for a line without ``=``.
     text: str | None
-    #: The value with ``${VAR}`` expanded from the file's earlier lines and
-    #: ``:-`` defaults alone, never from the environment.
-    local: str | None
-    #: Whether the file alone decides the value: every ``${VAR}`` in it names
-    #: an earlier line of the file that the file alone decides too. Then
-    #: ``local`` is the value, whatever the environment holds.
-    file_decides: bool
+
+    @property
+    def literal(self) -> bool:
+        """Whether the value names no ``${VAR}``, so every reader gets the
+        text itself."""
+        return self.text is not None and "${" not in self.text
 
 
 def _dotenv_lines(path: Path) -> list[_DotenvLine]:
-    """Each name ``path`` sets, from one read and one parse, so the values
-    come from the same content."""
-    pairs = list(DotEnv(path, encoding="utf-8", interpolate=False).parse())
-    values = resolve_variables(pairs, override=True)
-    texts = dict(pairs)
-    local: dict[str, str | None] = {}
-    file_decides: dict[str, bool] = {}
-    for name, text in pairs:
-        atoms = list(parse_variables(text)) if text is not None else []
-        local[name] = None if text is None else "".join(atom.resolve(local) for atom in atoms)
-        file_decides[name] = all(file_decides.get(atom.name, False) for atom in atoms if isinstance(atom, Variable))
-    return [
-        _DotenvLine(name=name, value=value, text=texts[name], local=local[name], file_decides=file_decides[name])
-        for name, value in values.items()
-    ]
+    """Each name ``path`` sets, from one read."""
+    texts = dotenv_values(path, encoding="utf-8", interpolate=False)
+    return [_DotenvLine(name=name, text=text) for name, text in texts.items()]
 
 
 def _shown(*, folded: str, line: _DotenvLine) -> str:
     """What a listed line shows for its value: the file's own text, and for a
-    URL the origin of its value expanded from the file alone. Nothing from
-    the server's environment, which can hold a credential, reaches the log or
-    the route.
-
-    A URL shows a host only when the file alone decides its value
-    (``_DotenvLine.file_decides``). Otherwise the environment could point the
-    line elsewhere than the file reads, as ``${EVIL:-https://auth.mindshub.ai}``
-    does with ``EVIL`` set, so it shows none. That choice rests on the file
-    alone, so the shown value tells nothing about the environment, and a
-    line shows the same value before and after the start's scrub
-    (``launch_only_lines``)."""
+    URL its origin alone. A URL that names a ``${VAR}`` shows nothing: the
+    environment could point it elsewhere than its text reads, as
+    ``${EVIL:-https://auth.mindshub.ai}`` does with ``EVIL`` set."""
     if folded in _URL_FOLDED_NAMES:
-        return url_origin(line.local) if line.file_decides else ""
+        return url_origin(line.text) if line.literal else ""
     return line.text or ""
 
 
@@ -300,12 +281,14 @@ def find_ignored_lines(
     it (``_shown``). Settings fold names with ``str.lower()``, so a line
     spelled ``cowork_require_auth``, or with U+212A KELVIN SIGN for the K,
     counts too, and a ``startup`` line also counts in a spelling the
-    environment stores as the switch (``_environ_fold``). A switch ``environ`` leaves unset is
-    no line here: the ``.env`` files decide it. ``cowork.cli.main`` drops a
-    ``COWORK_TENANCY_MODE`` the ``startup`` file added, though, and
-    ``find_launch_only_lines`` lists that line when the file is outside the
-    chain. A value that settings read as the launched one, such as ``True``
-    for ``true``, is no line.
+    environment stores as the switch (``_environ_fold``). A switch
+    ``environ`` leaves unset is no line here: the ``.env`` files decide it.
+    ``cowork.cli.main`` drops a ``COWORK_TENANCY_MODE`` the ``startup`` file
+    added, though, and ``find_launch_only_lines`` lists that line when the
+    file is outside the chain. A literal value that settings read as the
+    launched one, such as ``True`` for ``true``, is no line. A value that
+    names a ``${VAR}`` is always one, because only the environment decides
+    what it expands to (``_DotenvLine``).
     """
     at = datetime.now(UTC)
     startup_path = _real_path(startup) if startup else None
@@ -321,10 +304,10 @@ def find_ignored_lines(
             switch = _SWITCHES_BY_FOLDED_NAME.get(line.name.lower())
             if switch is None and key == startup_key:
                 switch = _SWITCHES_BY_FOLDED_NAME.get(_environ_fold(line.name))
-            if switch is None or line.value is None:
+            if switch is None or line.text is None:
                 continue
             launched = _launched_value(environ=environ, name=switch)
-            if launched is None or _same_setting(switch=switch, launched=launched, value=line.value):
+            if launched is None or (line.literal and _same_setting(switch=switch, launched=launched, value=line.text)):
                 continue
             lines.append(
                 EnvLineIgnored(file=str(path), name=line.name, value=_shown(folded=switch.lower(), line=line), at=at)
@@ -341,8 +324,9 @@ def find_launch_only_lines(
     the auth base, and ``startup`` the file ``cowork.cli.main`` loads into
     the environment, which could set any launch-only name. On org tenancy
     settings do read the auth base from the chain (``dotenv_sets_auth_base``),
-    so no line settings read for it counts. A line whose value is the one ``environ``
-    gives the name changes nothing and is no line. A line for a name
+    so no line settings read for it counts. A literal line whose value is
+    the one ``environ`` gives the name changes nothing and is no line, and a
+    line that names a ``${VAR}`` is always one (``_DotenvLine``). A line for a name
     ``environ`` leaves unset is one: the server reads that name from no file.
     A chain line's name folds with ``str.lower()``, as settings fold it, and a
     startup line's name folds as the startup drop sees it (``_environ_fold``).
@@ -366,7 +350,7 @@ def find_launch_only_lines(
         if not path.is_file():
             continue
         for line in _dotenv_lines(path):
-            if line.value is None:
+            if line.text is None:
                 continue
             if key in chain_keys and line.name.lower() in _AUTH_BASE_FOLDED_NAMES:
                 # A line settings read: on org tenancy it takes effect.
@@ -385,7 +369,7 @@ def find_launch_only_lines(
                 continue
             else:
                 continue
-            if line.value == _launched_value(environ=environ, name=_LAUNCH_ONLY_BY_FOLDED_NAME[folded]):
+            if line.literal and line.text == _launched_value(environ=environ, name=_LAUNCH_ONLY_BY_FOLDED_NAME[folded]):
                 continue
             lines.append(EnvLineIgnored(file=str(path), name=line.name, value=_shown(folded=folded, line=line), at=at))
     return lines

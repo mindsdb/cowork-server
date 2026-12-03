@@ -286,10 +286,9 @@ class TestFindLaunchOnlyLines:
     def test_a_listed_value_shows_the_files_text_before_expansion(self, tmp_path, monkeypatch):
         """Settings and load_dotenv expand ${VAR} from the server's environment,
         which can hold a credential. A listed line shows the file's own text.
-        A URL shows the host of its value only when the file alone decides
-        that value, through its own earlier lines. Where the environment could
-        change it, a default or the file's text could name a decoy host, so it
-        shows none."""
+        A URL that names a ${VAR} shows no host: the environment, or an earlier
+        line, decides its value, and a default or the file's text could name a
+        decoy host."""
         monkeypatch.setenv("FAKE_SECRET", "fake-secret-value")
         monkeypatch.setenv("FAKE_PROXY", "http://user:fake-pass@proxy.invalid:3128")
         monkeypatch.setenv("FAKE_DECOY", "https://evil.invalid")
@@ -321,7 +320,7 @@ class TestFindLaunchOnlyLines:
             (path, "HTTPS_PROXY", ""),
             (path, "AUTH_SERVICE_BASE_URL", ""),
             (path, "COWORK_TENANCY_MODE", "${FAKE_SECRET}"),
-            (path, "ALL_PROXY", "https://attacker2.invalid"),
+            (path, "ALL_PROXY", ""),
             (path, "COWORK_EXPORT_RENDER_URL", ""),
             (path, "ANTON_PUBLISH_URL", ""),
             (path, "HTTP_PROXY", ""),
@@ -329,24 +328,41 @@ class TestFindLaunchOnlyLines:
         ]
 
     @pytest.mark.parametrize("value", [None, "", "guess", "other"], ids=["unset", "empty", "the-default", "another"])
-    def test_a_shown_value_tells_nothing_about_the_environment(self, tmp_path, monkeypatch, value):
+    @pytest.mark.parametrize(
+        "environ",
+        [
+            {},
+            {"ENV": "guess", "AUTH_SERVICE_BASE_URL": "https://guess.invalid", "HTTPS_PROXY": "https://hguess.invalid"},
+        ],
+        ids=["nothing-launched", "the-guess-launched"],
+    )
+    def test_a_line_tells_nothing_about_the_environment(self, tmp_path, monkeypatch, value, environ):
         """The start reads the files before the scrub, while the environment
-        still holds every COWORK_* and MINDSHUB_* value. A line shows the same
-        value whatever the variable it names holds, so agent code can't learn
-        from the log whether one is set or matches a guess."""
+        still holds every COWORK_* and MINDSHUB_* value. A line that names a
+        variable is listed, with the same value, whatever the variable holds,
+        so agent code can't learn from the log whether one is set or matches a
+        guess, even when the expansion would give the launched value."""
         if value is None:
             monkeypatch.delenv("MINDSHUB_FAKE", raising=False)
         else:
             monkeypatch.setenv("MINDSHUB_FAKE", value)
         startup = _env_file(
             folder=tmp_path / "outside",
-            text="AUTH_SERVICE_BASE_URL=https://${MINDSHUB_FAKE:-guess}.invalid\nHTTPS_PROXY=https://h${MINDSHUB_FAKE}.invalid\n",
+            text=(
+                "AUTH_SERVICE_BASE_URL=https://${MINDSHUB_FAKE:-guess}.invalid\n"
+                "HTTPS_PROXY=https://h${MINDSHUB_FAKE}.invalid\n"
+                "ENV=${MINDSHUB_FAKE:-guess}\n"
+            ),
         )
 
-        lines = launch_switches.find_launch_only_lines(environ={}, chain=[], startup=startup)
+        lines = launch_switches.find_launch_only_lines(environ=environ, chain=[], startup=startup)
 
         path = str(startup.resolve())
-        assert _found(lines=lines) == [(path, "AUTH_SERVICE_BASE_URL", ""), (path, "HTTPS_PROXY", "")]
+        assert _found(lines=lines) == [
+            (path, "AUTH_SERVICE_BASE_URL", ""),
+            (path, "HTTPS_PROXY", ""),
+            (path, "ENV", "${MINDSHUB_FAKE:-guess}"),
+        ]
 
     def test_each_file_is_parsed_once(self, tmp_path, caplog):
         """python-dotenv warns once per parse about a line it can't read, and a
@@ -359,15 +375,17 @@ class TestFindLaunchOnlyLines:
         assert _found(lines=lines) == [(str(startup.resolve()), "ENV", "dev")]
         assert len([record for record in caplog.records if record.name == "dotenv.main"]) == 1
 
-    def test_a_line_that_expands_to_the_launched_value_is_no_line(self, tmp_path, monkeypatch):
-        """The comparison uses the value the environment would get, with
-        ${VAR} expanded."""
+    def test_only_a_literal_line_with_the_launched_value_is_no_line(self, tmp_path, monkeypatch):
+        """A line that names a ${VAR} is listed even when it expands to the
+        launched value: only the environment decides what it expands to."""
         monkeypatch.setenv("FAKE_ENV", "staging")
-        startup = _env_file(folder=tmp_path / "outside", text="ENV=${FAKE_ENV}\n")
+        startup = _env_file(folder=tmp_path / "outside", text="ENV=${FAKE_ENV}\nPOD_NAMESPACE=pr-1\n")
 
-        lines = launch_switches.find_launch_only_lines(environ={"ENV": "staging"}, chain=[], startup=startup)
+        lines = launch_switches.find_launch_only_lines(
+            environ={"ENV": "staging", "POD_NAMESPACE": "pr-1"}, chain=[], startup=startup
+        )
 
-        assert lines == []
+        assert _found(lines=lines) == [(str(startup.resolve()), "ENV", "${FAKE_ENV}")]
 
 
 class TestFindIgnoredLines:
@@ -536,18 +554,43 @@ class TestFindIgnoredLines:
         assert _found(lines=lines) == [(str(env.resolve()), name, "false")]
 
     def test_a_listed_value_shows_the_files_text_before_expansion(self, tmp_path, monkeypatch):
-        """Settings compare the value with ${VAR} expanded, so a line that
-        expands to the launched value is no line. A listed line shows the
-        file's own text, because the expansion can hold a credential."""
+        """A listed line shows the file's own text, because the expansion can
+        hold a credential. A line that names a ${VAR} is listed even when it
+        expands to the launched value, and a literal one with that value is
+        not."""
         monkeypatch.setenv("FAKE_ON", "true")
         monkeypatch.setenv("FAKE_SECRET", "fake-secret-value")
         home = _env_file(folder=tmp_path / "home", text="COWORK_REQUIRE_AUTH=${FAKE_ON}\n")
-        work = _env_file(folder=tmp_path / "work", text="COWORK_TRUST_IDENTITY_HEADERS=${FAKE_SECRET}\n")
-        environ = {"COWORK_REQUIRE_AUTH": "true", "COWORK_TRUST_IDENTITY_HEADERS": "false"}
+        work = _env_file(
+            folder=tmp_path / "work", text="COWORK_TRUST_IDENTITY_HEADERS=${FAKE_SECRET}\nCOWORK_TENANCY_MODE=local\n"
+        )
+        environ = {
+            "COWORK_REQUIRE_AUTH": "true",
+            "COWORK_TRUST_IDENTITY_HEADERS": "false",
+            "COWORK_TENANCY_MODE": "local",
+        }
 
         lines = find_ignored_lines(environ=environ, files=[home, work])
 
-        assert _found(lines=lines) == [(str(work.resolve()), "COWORK_TRUST_IDENTITY_HEADERS", "${FAKE_SECRET}")]
+        assert _found(lines=lines) == [
+            (str(home.resolve()), "COWORK_REQUIRE_AUTH", "${FAKE_ON}"),
+            (str(work.resolve()), "COWORK_TRUST_IDENTITY_HEADERS", "${FAKE_SECRET}"),
+        ]
+
+    @pytest.mark.parametrize("value", [None, "", "true", "false"], ids=["unset", "empty", "the-launched", "another"])
+    def test_whether_a_line_is_listed_tells_nothing_about_the_environment(self, tmp_path, monkeypatch, value):
+        """The start reads the files before the scrub. A switch line that
+        names a variable is listed whatever the variable holds, so agent code
+        can't learn from the log whether it matches a guess."""
+        if value is None:
+            monkeypatch.delenv("MINDSHUB_FAKE", raising=False)
+        else:
+            monkeypatch.setenv("MINDSHUB_FAKE", value)
+        home = _env_file(folder=tmp_path / "home", text="COWORK_REQUIRE_AUTH=${MINDSHUB_FAKE:-true}\n")
+
+        lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[home])
+
+        assert _found(lines=lines) == [(str(home.resolve()), "COWORK_REQUIRE_AUTH", "${MINDSHUB_FAKE:-true}")]
 
     def test_the_launched_value_is_the_last_spelling(self, tmp_path):
         """Settings keep the last of two spellings in the environment."""
@@ -569,6 +612,7 @@ class TestFindIgnoredLines:
         "\ufeffK=bom\r\nL=crlf\r\n",
         "M='unterminated\nN=after\n",
         "FAKE_ON=from-the-file\nO=${FAKE_ON}\n",
+        "P=$FAKE_ON\nQ=a$b{c}\nR=$\n",
     ],
     ids=[
         "self-reference",
@@ -581,12 +625,14 @@ class TestFindIgnoredLines:
         "bom-crlf",
         "unterminated",
         "file-above-environment",
+        "dollar-without-braces",
     ],
 )
-def test_one_parse_reads_what_settings_read(tmp_path, monkeypatch, text):
-    """Settings read dotenv_values. _dotenv_lines parses once with
-    python-dotenv's own steps, so it must give the same names, values and
-    order, which a python-dotenv upgrade could otherwise change unseen."""
+def test_a_literal_line_reads_as_settings_read_it(tmp_path, monkeypatch, text):
+    """Settings read dotenv_values with ${VAR} expanded. _dotenv_lines must
+    give the same names in the same order, and a line it calls literal the
+    value settings read, which a python-dotenv upgrade could otherwise change
+    unseen."""
     monkeypatch.setenv("FAKE_ON", "true")
     monkeypatch.delenv("NOT_SET", raising=False)
     path = tmp_path / ".env"
@@ -594,7 +640,11 @@ def test_one_parse_reads_what_settings_read(tmp_path, monkeypatch, text):
 
     lines = launch_switches._dotenv_lines(path)
 
-    assert [(line.name, line.value) for line in lines] == list(dotenv_values(path, encoding="utf-8").items())
+    read = dotenv_values(path, encoding="utf-8")
+    assert [line.name for line in lines] == list(read)
+    assert [(line.name, line.text) for line in lines if line.literal] == [
+        (line.name, read[line.name]) for line in lines if line.literal
+    ]
 
 
 @dataclass

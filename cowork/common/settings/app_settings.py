@@ -475,8 +475,9 @@ def _without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSet
 
     Org tenancy keeps the file when the environment names it
     (``dotenv_sets_auth_base``): the hosted image ships none, and the pod
-    environment outranks it. The first dropped line for each name is logged,
-    once per process and by name alone: settings expand ``${VAR}`` from the
+    environment outranks it. The first line dropped for each name once
+    logging has a handler is logged, once per process and by name alone:
+    settings expand ``${VAR}`` from the
     environment, so the value can hold a credential the server was started
     with. On a ``cowork-server`` start, ``GET /api/v1/security/events`` lists
     each line with its file and a value that leaves the environment out
