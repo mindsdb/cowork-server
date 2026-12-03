@@ -302,6 +302,13 @@ def default_draft_env_label() -> str:
     return _pr_namespace() or _env_slug() or "prod"
 
 
+def caller_inference_origin() -> str:
+    """Destination for a gateway request carrying the caller's MindsHub credential."""
+    from cowork.app_secret import desktop_minds_api_origin
+
+    return desktop_minds_api_origin() or default_turn_minds_api_host()
+
+
 def default_minds_auth_host() -> str:
     """MindsHub auth-service host, derived from the API host rather than built.
 

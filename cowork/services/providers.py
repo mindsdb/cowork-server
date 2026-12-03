@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import SecretStr
 
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.build_info import supported_kwargs, surface
 from cowork.coding.inference_trace import SURFACE_TAG_PREFIX
 from cowork.common.settings import runtime_credential
@@ -77,7 +78,8 @@ def minds_chat_base_url(minds_url: str) -> str:
     base = minds_url.rstrip("/")
     if base.endswith("/v1"):
         return base
-    return f"{base}/api/v1" if "mdb.ai" in base else f"{base}/v1"
+    host = (_url_host(base if "://" in base else f"//{base}") or "").rstrip(".")
+    return f"{base}/api/v1" if host == "mdb.ai" or host.endswith(".mdb.ai") else f"{base}/v1"
 
 
 def is_minds_host(url: str | None) -> bool:
@@ -142,6 +144,46 @@ def _url_host(url: str) -> str | None:
 # not. So prod, plus anything we can't map to a non-prod MindsHub env, falls
 # back here.
 PUBLISH_FAILSAFE_URL = "https://view.mindshub.ai"
+
+
+def publish_url_for_desktop_origin(*, origin: str) -> str:
+    if origin == "https://api.mindshub.ai":
+        return PUBLISH_FAILSAFE_URL
+    # Dev, staging and per-PR APIs serve the publish routes themselves.
+    # A private deployment owns its publisher on this exact origin too.
+    return origin
+
+
+def desktop_publish_url() -> str | None:
+    """The publisher for the desktop's launched API, or None on other servers."""
+    origin = desktop_minds_api_origin()
+    return publish_url_for_desktop_origin(origin=origin) if origin is not None else None
+
+
+def matches_desktop_origin(*, url: str | None, origin: str) -> bool:
+    """Whether a provider URL names the launched origin without embedded credentials."""
+    launched = httpx.URL(origin)
+    try:
+        provider = httpx.URL(url or "")
+    except httpx.InvalidURL:
+        return False
+    # HTTPX normalizes hosts and default ports. Callers append their own paths.
+    return not provider.userinfo and (provider.scheme, provider.netloc) == (launched.scheme, launched.netloc)
+
+
+def desktop_minds_credentials(*, settings: UserSettings) -> tuple[str, str] | None:
+    """The launch origin and its credential for desktop comments and publishing."""
+    from cowork.common.settings.user_settings import Provider, provider_api_key
+
+    origin = desktop_minds_api_origin()
+    if origin is None:
+        return None
+
+    key = settings.minds_api_key
+    if matches_desktop_origin(url=settings.openai_base_url, origin=origin):
+        key = provider_api_key(settings, Provider.OPENAI_COMPATIBLE) or key
+    return origin, key.get_secret_value() if isinstance(key, SecretStr) else key or ""
+
 
 # The former prod publish host. It serves the same API but is being retired
 # for publishing, while saved settings may still name it.

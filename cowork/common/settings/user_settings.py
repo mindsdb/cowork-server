@@ -508,19 +508,19 @@ SETTING_ENV_ALIASES: dict[str, str] = {
 ENV_ALIAS_TO_SETTING: dict[str, str] = {v: k for k, v in SETTING_ENV_ALIASES.items()}
 
 
-def normalize_provider_value(val: str, *, minds_key_present: bool) -> str:
+def normalize_provider_value(val: str, *, minds_key_present: bool, minds_endpoint: bool = True) -> str:
     """Translate a .env / UI provider string to the DB ``Provider`` enum value.
 
     The single home for the hyphen→underscore canonicalization plus the
-    "a Minds key is present, so ``openai-compatible`` really means
-    ``minds_cloud``" heuristic. This was reimplemented in
+    legacy ``openai-compatible`` spelling of ``minds_cloud``. Desktop imports
+    also check which endpoint the role uses. This was reimplemented in
     ``migrations._normalize_provider_value``, the client's ``syncSettings.ts``,
     and ``settingsTransform.js`` — three copies that could disagree, silently
     routing a provider to the wrong client (the inverse direction, DB→UI, is
     ``Provider.ui_value``).
     """
     canonical = val.replace("-", "_")
-    if canonical == Provider.OPENAI_COMPATIBLE.value and minds_key_present:
+    if canonical == Provider.OPENAI_COMPATIBLE.value and minds_key_present and minds_endpoint:
         return Provider.MINDS_CLOUD.value
     return canonical
 

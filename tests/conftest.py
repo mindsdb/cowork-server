@@ -377,6 +377,29 @@ def handoff_held(monkeypatch):
 
 
 @pytest.fixture
+def offline_publisher_transport(monkeypatch):
+    """Supply Anton's same-origin capability to tests that mock its network calls."""
+    from anton import minds_client
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("Mock the publisher request before it reaches the HTTP opener")
+
+    monkeypatch.setattr(minds_client, "open_same_origin_request", unexpected_request, raising=False)
+
+
+@pytest.fixture
+def private_inference_launch(monkeypatch):
+    """A desktop launch against a private MindsHub gateway on a non-default port."""
+    from cowork import app_secret
+    from tests._launch_handoff import GOOD
+
+    origin = "https://inference.example.test:8443"
+    handoff = app_secret.LaunchHandoff.model_validate({**GOOD, "minds_api_origin": origin})
+    monkeypatch.setattr(app_secret, "_handoff", handoff)
+    return origin
+
+
+@pytest.fixture
 def landlock_kernel(monkeypatch):
     """stub_landlock_kernel for one test: a kernel at Landlock ABI 6 whose
     self-test passes."""
