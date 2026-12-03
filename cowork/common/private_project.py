@@ -2238,8 +2238,8 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
     error, such as EIO, is raised: the kernel's lookup ends with ELOOP
     there, but ``os.path.realpath`` follows one link at a time with no such
     limit, so it would follow the 41st link onto whatever mount it leads
-    to. anton's ``_others_fuse_top_for`` and cowork's
-    ``resolveBesideOthersFuse`` walk a path one name at a time too.
+    to. anton's ``_resolve_beside_others_fuse`` and cowork's
+    ``resolveBesideOthersFuse`` walk a path the same way.
     """
     tops = gate.tops
     listings: _Listings = {}
