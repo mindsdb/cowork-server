@@ -813,7 +813,7 @@ class TurnQueueSettings(Settings):
     @property
     def needs_turn_key_id(self) -> bool:
         """Whether a turn key's public prefix is minted, which auth binds turn grants to."""
-        return self.datasource_enabled or self.custom_api_enabled
+        return self.datasource_enabled or self.custom_api_enabled or self.custom_mcp_enabled
 
     redis_url: str = Field(
         default="redis://localhost:6379/0",
@@ -1001,6 +1001,14 @@ class TurnQueueSettings(Settings):
             "anton that serve those connections are deployed."
         ),
     )  # COWORK_TURN_CUSTOM_API_ENABLED
+    custom_mcp_enabled: bool = Field(
+        default=False,
+        description=(
+            "Give a member's org-mode cloud turns the switched-on tools of the custom MCP "
+            "servers they added, and open the web routes that add and manage them. Keep "
+            "false until auth, the inference gateway and the pod's anton serve them."
+        ),
+    )  # COWORK_TURN_CUSTOM_MCP_ENABLED
     custom_connect_refused_domains: list[str] = Field(
         default=[
             "mindshub.ai", "mindshub.co", "mindsdb.com", "mindsdb.cloud", "mindscloud.ai",
@@ -1124,7 +1132,7 @@ class AppSettings(Settings):
     # webSecurity:false so no Origin header is sent — not needed here.
     # Override for cloud/VPC:  COWORK_ALLOWED_ORIGINS='["https://app.example.com"]'
     # Use ["*"] only when an ingress controller enforces origin filtering upstream.
-    allowed_origins: list[str] = Field(
+    allowed_origins: Annotated[list[str], NoDecode] = Field(
         default=[],
         validation_alias=AliasChoices("COWORK_ALLOWED_ORIGINS"),
         description=(
@@ -1132,6 +1140,17 @@ class AppSettings(Settings):
             "Defaults to localhost on COWORK_LISTEN_PORT and COWORK_RENDERER_PORT."
         ),
     )
+
+    # NoDecode leaves the JSON to this validator, which sees only the value
+    # that won. pydantic-settings would otherwise decode the field in every
+    # source, so a malformed .env line the launch environment overrides
+    # (cowork.launch_switches) would still stop the start.
+    @field_validator("allowed_origins", mode="before")
+    @classmethod
+    def _decode_allowed_origins(cls, value: object) -> object:
+        if isinstance(value, str):
+            return json.loads(value)
+        return value
 
     @model_validator(mode="after")
     def _default_allowed_origins(self) -> "AppSettings":

@@ -71,6 +71,22 @@ class LocalSessionPreparation:
 
 
 @dataclass(frozen=True)
+class RemoteSessionSettings:
+    environment: dict[str, str]
+    instructions: str
+    guidance_summary: str | None
+    skills: SkillResolution
+
+    def apply(self, session: CodingSession) -> None:
+        session.environment = self.environment
+        session.developer_instructions = self.instructions
+        session.guidance_summary = self.guidance_summary
+        session.resolved_skills = self.skills.items
+        session.skill_roots = self.skills.roots
+        session.skill_instructions = self.skills.developer_instructions
+
+
+@dataclass(frozen=True)
 class PendingLocalSession:
     """A local task recorded by ``begin`` whose workspace is not prepared yet."""
 
@@ -746,6 +762,19 @@ class CodingSessionFactory:
             source_contexts=contexts,
         )
 
+    def remote_settings(
+        self, session_id: str, project: CodeProject, contexts: list[SourceContext], code_skills: CodeSkillService | None,
+    ) -> RemoteSessionSettings:
+        guidance, summary = self.playbooks.guidance(project) if project.playbook else ("", None)
+        skills = self.skills.resolve(session_id, project, code_skills)
+        instructions = project_instructions(project, [], contexts, guidance)
+        if skills.developer_instructions:
+            instructions = f"{instructions}\n\n{skills.developer_instructions}".strip()
+        return RemoteSessionSettings(
+            environment=project.environment.variables, instructions=instructions, skills=skills,
+            guidance_summary=" · ".join(part for part in (summary, skills.summary) if part) or None,
+        )
+
     def _create_remote_session(
         self,
         session_id: str,
@@ -767,16 +796,6 @@ class CodingSessionFactory:
             **project.model_dump(mode="python"),
             "resources": selected_resources,
         })
-        guidance, playbook_summary = self.playbooks.guidance(project.id) if project.playbook else ("", None)
-        skill_resolution = self.skills.resolve(session_id, selected_project, code_skills)
-        instructions = project_instructions(
-            selected_project,
-            [],
-            list(request.source_contexts),
-            guidance,
-        )
-        if skill_resolution.developer_instructions:
-            instructions = f"{instructions}\n\n{skill_resolution.developer_instructions}".strip()
         primary = selected_resources[0]
         source_path = getattr(primary, "local_path", None) or getattr(primary, "source_url", None) or ""
         permission_mode = (
@@ -809,17 +828,10 @@ class CodingSessionFactory:
             workspace_kind=WorkspaceKind.local_copy,
             workspace_mode=workspace_mode,
             workspace_warning=f"Waiting for {control_snapshot.computer.name}",
-            guidance_summary=" · ".join(
-                part for part in (playbook_summary, skill_resolution.summary) if part
-            ) or None,
-            developer_instructions=instructions,
-            resolved_skills=skill_resolution.items,
-            skill_roots=skill_resolution.roots,
-            skill_instructions=skill_resolution.developer_instructions,
-            environment=project.environment.variables,
             source_contexts=list(request.source_contexts),
         )
         try:
+            self.remote_settings(session.id, selected_project, session.source_contexts, code_skills).apply(session)
             self.store.save_session(session)
             task = self.control.store.get_task(control_snapshot.task.id)
             task.source_contexts = list(request.source_contexts)

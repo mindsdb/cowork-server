@@ -264,6 +264,16 @@ class ScheduleRunResponse(CamelResponse):
     # manual run.
     slot_at: datetime | None = None
     created_at: datetime | None
+    execution_claimed_at: datetime | None = Field(default=None, exclude=True)
+
+    @computed_field
+    @property
+    def phase(self) -> Literal["claimed", "executing", "finished"]:
+        """A run going is `claimed` until its turn is handed off, which can
+        then be stopped by its conversation, and `executing` after."""
+        if self.status != RunStatus.running:
+            return "finished"
+        return "claimed" if self.execution_claimed_at is None else "executing"
 
     @computed_field
     @property

@@ -153,6 +153,21 @@ custom API block is deployed, and the producer key bundle
 line from the environment's values file and the environment from
 `CUSTOM_API_ENVIRONMENTS` in the same change.
 
+`deployment.customMcpTurnsEnabled`, rendered as `COWORK_TURN_CUSTOM_MCP_ENABLED`,
+gives a member's org-mode turns the switched-on tools of the custom MCP servers
+they added and opens the web routes under `/api/v1/connectors/custom-mcp`. It
+is `"false"` in `values.yaml` and in every environment;
+`tests/test_chart_values.py` pins that. Turn it on per environment only after
+auth's custom MCP switch and the inference gateway's are on there, a
+scratchpad image whose anton reads the version 1 `custom_mcp` block is
+deployed, the turn controller passes that block on (one older than the
+change that forwards it drops it without a log line, so turns would run
+without the tools while each still spends a grant and quota), the producer key bundle (`datasource-service-keys`) exists, and
+every model cloud turns offer was checked against a large custom tool set. With it on, the producer mints the
+turn key prefix even when datasource and custom API turns are off. Rollback
+sets it back to `"false"`; a member can still remove a stored server through
+`DELETE /api/v1/connectors/custom-mcp/connections/{name}`.
+
 ## Required cluster permissions
 
 In `dev`, `staging` and `prod` this chart renders a NetworkPolicy (`networkPolicy.enabled`
@@ -325,6 +340,17 @@ on only where mindshub_services runs with `ArtifactWebsites=on`: elsewhere the
 owner's save gets 409 `website_not_enabled` from the upload service. The server
 refuses to start with `on` on an anton without the website mode. Setting it back
 to `off` keeps existing websites re-publishing and only stops new ones.
+
+`COWORK_REMOTE_DOCS` turns docs on in org mode: `/health` reports
+`docs_enabled`, the web app offers docs, and web turns get the doc tools, which
+this server runs for the turn's pod. `values-staging.yaml` sets it to `"true"`;
+dev, prod and PR environments keep the code default `false`, so they offer no
+docs. Turn it on only where the `minds-anton-scratchpad` image runs an anton
+that relays host tools (every release since 2.26.11.29.1) and the
+scratchpad-controller relays them too: otherwise the agent is told to call doc
+tools its pod does not have. It also needs `COWORK_ASK_USER_ENABLED` on (the
+default), because doc tools answer the pod over the stdin only an interactive
+turn keeps open.
 
 Deploy this server only with the capability-aware Cowork client image. An older
 client does not send the expected-organization header and receives 426. The

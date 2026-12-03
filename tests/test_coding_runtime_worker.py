@@ -7,15 +7,17 @@ import sys
 import threading
 import time
 import uuid
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from tests.support.coding.service_fakes import FakeEngine, FakeSession, repository
 
-from cowork.coding.contracts import PermissionMode
+from cowork.coding.contracts import PermissionMode, utc_now
 from cowork.coding.control_models import (
     CodeTask,
     Computer,
@@ -326,6 +328,65 @@ def test_runtime_client_gives_up_redelivery_on_a_rejected_event() -> None:
 
     assert raised.value.status_code == 409
     assert attempts == [1]
+
+
+def test_live_lease_retries_claim_checkpoint_and_ack_after_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lease, _ = _lease_only("restart")
+    now = utc_now()
+    monkeypatch.setattr("cowork.coding.runtime_client.utc_now", lambda: now)
+    lease.run.lease_expires_at = now + timedelta(milliseconds=250)
+    renewed = (now + timedelta(seconds=30)).isoformat()
+    cancel = RuntimeCommand(id="cancel", kind="cancel", run_id=lease.run.id, epoch=lease.run.epoch)
+    calls: dict[str, list[dict]] = {"status": [], "claim": [], "ack": [], "checkpoint": []}
+
+    def control_plane(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        operation = body.get("kind") or request.url.path.rsplit("/", 1)[1]
+        calls[operation].append(body)
+        if operation == "status":
+            return httpx.Response(200, json={"lease_expires_at": renewed})
+        if len(calls[operation]) == 1:
+            if operation == "claim":
+                # The engine reports progress while the first command poll is outstanding.
+                client.event(lease, "status", {"status": "running"})
+            raise httpx.ReadError("response lost during restart")
+        if operation == "claim":
+            return httpx.Response(200, json={"items": [cancel.model_dump(mode="json")]})
+        if operation == "checkpoint" and len(calls[operation]) <= 3:
+            return httpx.Response(503)
+        return httpx.Response(200, json={})
+
+    with httpx.Client(transport=httpx.MockTransport(control_plane)) as http:
+        client = RemoteRuntimeClient(
+            "https://control.example.test", RuntimeIdentity("remote-computer", "token", "Remote"),
+            http, sleep=lambda delay: None,
+        )
+        [claimed] = client.commands(lease)
+        engine = Mock()
+        CodeOnlyRuntime(tmp_path, client)._route_command(lease, engine, Mock(), "turn-1", threading.Event(), claimed)
+        client.event(lease, "checkpoint", {"waitingForApproval": "approval"})
+
+    engine.cancel.assert_called_once_with("turn-1")
+    assert len(calls["claim"]) == len(calls["ack"]) == 2
+    assert calls["ack"][0] == calls["ack"][1]
+    assert len(calls["checkpoint"]) == 4
+    assert all(body == calls["checkpoint"][0] for body in calls["checkpoint"])
+
+
+@pytest.mark.parametrize("status", [401, 409, 503])
+def test_claim_stops_on_a_rejected_or_expired_lease(status: int) -> None:
+    lease, _ = _lease_only("fenced")
+    lease.run.lease_expires_at = utc_now() + timedelta(seconds=-1 if status == 503 else 30)
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(status))) as http:
+        client = RemoteRuntimeClient(
+            "https://control.example.test", RuntimeIdentity("remote-computer", "token", "Remote"),
+            http, sleep=lambda delay: pytest.fail("claim retried after rejection or expiry"),
+        )
+        with pytest.raises(RuntimeClientError) as error:
+            client.commands(lease)
+    assert error.value.status_code == status
 
 
 def test_runtime_client_advances_the_sequence_after_an_event_fails_every_delivery() -> None:
@@ -1200,6 +1261,29 @@ def test_approval_ids_are_unique_per_request(tmp_path: Path) -> None:
     assert len(set(approval_ids)) == 2
     for approval_id in approval_ids:
         uuid.UUID(approval_id.removeprefix(f"approval-{lease.run.id}-"))
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"), [("approve_once", "accept"), ("approve_session", "accept"), ("deny", "decline")],
+)
+def test_worker_returns_the_engine_decision_for_a_remote_approval(tmp_path: Path, answer: str, expected: str) -> None:
+    lease, start = _lease_only("decision")
+    client = FakeRuntimeClient(lease, start)
+    runtime = CodeOnlyRuntime(tmp_path, client)
+    emit = client.event
+
+    def answer_card(lease: RuntimeLease, kind: str, payload: dict) -> None:
+        emit(lease, kind, payload)
+        if kind == "approval":
+            reply = RuntimeCommand(
+                id="reply", run_id=lease.run.id, epoch=lease.run.epoch, kind="approve",
+                payload={"approvalId": payload["approvalId"], "decision": answer},
+            )
+            runtime._route_command(lease, Mock(), Mock(), "turn-1", threading.Event(), reply)
+
+    client.event = answer_card
+    assert runtime._approval(lease, "command", {"command": "pwd"}) == {"decision": expected}
+    assert client.acknowledged == ["reply"]
 
 
 def test_read_only_remote_task_declines_without_a_card(tmp_path: Path) -> None:

@@ -47,6 +47,7 @@ from cowork.api.v1.endpoints import (
     schedules,
     shared_projects,
     search,
+    security,
     settings,
     skill_sharing,
     skills,
@@ -57,6 +58,7 @@ from cowork.api.v1.endpoints.connectors import (
     custom,
     custom_connections,
     custom_mcp,
+    custom_mcp_cloud,
     datasources,
     notion,
     oauth,
@@ -88,6 +90,7 @@ api_router.include_router(custom.router, prefix="/connectors/custom", tags=["con
 api_router.include_router(
     custom_connections.router, prefix="/connectors/custom-connections", tags=["connectors"]
 )
+api_router.include_router(custom_mcp_cloud.router, prefix="/connectors/custom-mcp", tags=["connectors"])
 api_router.include_router(submissions.router, prefix="/connectors/submissions", tags=["connectors"])
 api_router.include_router(posthog.router, prefix="/connectors/posthog", tags=["connectors"])
 api_router.include_router(notion.router, prefix="/connectors/notion", tags=["connectors"])
@@ -136,6 +139,7 @@ api_router.include_router(
     runtime_credential.router, prefix="/runtime-credential", tags=["runtime-credential"]
 )
 api_router.include_router(search.router, prefix="/search", tags=["search"])
+api_router.include_router(security.router, prefix="/security", tags=["security"])
 api_router.include_router(coding.router, prefix="/coding", tags=["coding"])
 api_router.include_router(coding_personal_skills.router, prefix="/coding/skills/personal", tags=["coding"])
 api_router.include_router(coding_runtime.router, prefix="/coding/runtime", tags=["coding-runtime"])
