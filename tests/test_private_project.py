@@ -8973,6 +8973,18 @@ def start_gate_desktop(tmp_path, monkeypatch) -> _DataFolders:
     get_app_settings.cache_clear()
 
 
+def _top_elsewhere(folders: _DataFolders, name: str = "elsewhere") -> Path:
+    """A folder ``name`` beside a start_gate_desktop's data folders and outside each of them, made, as another account's mount top.
+
+    The kernel's table names only mounts on entries that are there, and the
+    gate lists the folder that holds such a top beside a name on its way
+    (_top_another_spelling_may_reach), so the top is made.
+    """
+    top = folders.cowork_home.parent.parent / name
+    top.mkdir(exist_ok=True)
+    return top
+
+
 def _start_with_the_mount_table(monkeypatch, *lines: str) -> None:
     """Start the desktop server's settings with ``lines`` as Linux's mount table, as on Linux: the start gate before the settings read (_start_gate), then the settings, which the gate judges too (get_app_settings).
 
@@ -9171,13 +9183,15 @@ def test_the_start_gate_judges_again_each_data_folder_a_env_file_the_start_loads
 
     from cowork.common.settings import app_settings
 
-    elsewhere = start_gate_desktop.cowork_home.parent.parent / "elsewhere"
+    elsewhere = _top_elsewhere(start_gate_desktop)
     line, folder, top = {
         "cowork-home": ("COWORK_HOME", elsewhere, elsewhere),
         "the-moved-homes-scratch-folder": ("COWORK_HOME", elsewhere, elsewhere / "tmp"),
         "vault": ("COWORK_VAULT_DIR", elsewhere, elsewhere),
         "oauth-state-folder": ("STATE_PATH", elsewhere / "oauth_state.json", elsewhere),
     }[moved]
+    top.mkdir(exist_ok=True)
+    made = sorted(elsewhere.rglob("*"))
     monkeypatch.delenv(line, raising=False)
     found = _found_env_file(start_gate_desktop.cowork_home.parent, f"{line}={folder}")
     _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(top))
@@ -9189,7 +9203,7 @@ def test_the_start_gate_judges_again_each_data_folder_a_env_file_the_start_loads
     assert refused.value.code.startswith(
         f"cowork-server: Cowork won't start, because another account's FUSE mount at {top} sits at, above or inside "
     )
-    assert not elsewhere.exists()
+    assert sorted(elsewhere.rglob("*")) == made
 
 
 @posix_only
@@ -9211,7 +9225,7 @@ def test_the_start_goes_on_when_a_env_file_it_loads_moves_the_vault_onto_a_fuse_
         monkeypatch,
         _root_mount_line(),
         _fuse_mount_at(vault, maker=uid),
-        _fuse_mount_at(vault.parent / "other", mount_id=978),
+        _fuse_mount_at(_top_elsewhere(start_gate_desktop, "other"), mount_id=978),
     )
 
     with mock.patch.dict(os.environ):
@@ -9398,7 +9412,7 @@ def test_the_start_gate_follows_the_users_link_at_the_database_or_the_master_key
     (shared / name).chmod(0o600)
     file = getattr(start_gate_desktop, folder) / name
     file.symlink_to(shared / name)
-    top = shared if mount_at == "the-files-folder" else shared.parent / "elsewhere"
+    top = shared if mount_at == "the-files-folder" else _top_elsewhere(start_gate_desktop)
 
     if mount_at == "elsewhere":
         _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(top))
@@ -9424,7 +9438,7 @@ def test_the_start_gate_lets_the_users_roots_or_an_administrators_fuse_mount_at_
         _fuse_mount_at(getattr(start_gate_desktop, folder), maker=uid, mount_id=977 + index)
         for index, folder in enumerate(_DataFolders._fields)
     ]
-    elsewhere = _fuse_mount_at(start_gate_desktop.cowork_home.parent.parent / "elsewhere", mount_id=977 + len(mounts))
+    elsewhere = _fuse_mount_at(_top_elsewhere(start_gate_desktop), mount_id=977 + len(mounts))
 
     _start_with_the_mount_table(monkeypatch, _root_mount_line(), *mounts, elsewhere)
 
@@ -9496,7 +9510,9 @@ def test_the_start_gate_refuses_the_start_when_it_cant_follow_a_data_folders_pat
     _readlink_failing_at(monkeypatch, start_gate_desktop.cowork_home, error)
 
     with pytest.raises(private_project.StartRefused) as refused:
-        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(Path("/elsewhere")))
+        _start_with_the_mount_table(
+            monkeypatch, _root_mount_line(), _fuse_mount_at(_top_elsewhere(start_gate_desktop))
+        )
 
     assert refused.value.reason == "mount_unchecked"
     assert refused.value.code == (
@@ -9518,7 +9534,7 @@ def test_an_end_no_lookup_of_the_users_can_pass_ends_the_start_gates_walk(start_
     # at ENOTCONN and said to try again, which never helps, while the
     # desktop app's and anton's gates end their walks there.
     home = start_gate_desktop.cowork_home
-    top = Path("/elsewhere") if top_at == "elsewhere" else home / "data-vault"
+    top = _top_elsewhere(start_gate_desktop) if top_at == "elsewhere" else home / "data-vault"
     gate = private_project.StartGate(tops=frozenset({str(top)}))
     _readlink_failing_at(monkeypatch, home, error)
 
@@ -9628,7 +9644,7 @@ def test_a_loop_of_links_on_the_way_refuses_the_start_after_as_many_links_as_lin
         entry.rmdir()
     home.rmdir()
     home.symlink_to(home)
-    top = Path("/elsewhere") if top_at == "elsewhere" else home / "data-vault"
+    top = _top_elsewhere(start_gate_desktop) if top_at == "elsewhere" else home / "data-vault"
     gate = private_project.StartGate(tops=frozenset({str(top)}))
     real_readlink = os.readlink
     looked: list[str] = []
