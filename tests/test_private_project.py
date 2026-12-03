@@ -8890,12 +8890,24 @@ def test_the_desktop_opens_no_database_in_a_folder_whose_open_fails(desktop_data
 # ── the start gate: another account's FUSE mount at a data folder (Linux) ──
 
 
-def _fuse_mount_at(top: Path, *, maker: int | str = OTHER_UID, mount_id: int = 977) -> str:
-    """One line of Linux's mount table: a FUSE mount the account ``maker`` made at ``top``, with a space, a tab, a newline and a backslash escaped as the table writes them."""
-    point = str(top).replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011").replace("\n", "\\012")
+def _escaped_as_the_table_writes_it(text: str) -> str:
+    """``text`` with a space, a tab, a newline and a backslash escaped as Linux's mount table writes them in a mount's top, source and type, and every other character as it is."""
+    return text.replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011").replace("\n", "\\012")
+
+
+def _fuse_mount_at(
+    top: Path,
+    *,
+    maker: int | str = OTHER_UID,
+    mount_id: int = 977,
+    fs_type: str = "fuse.sshfs",
+    source: str = "b@example.test:/x",
+) -> str:
+    """One line of Linux's mount table: a FUSE mount of ``fs_type`` from ``source`` the account ``maker`` made at ``top``, written as the table writes them (_escaped_as_the_table_writes_it)."""
     return (
-        f"{mount_id} 30 0:{mount_id} / {point} rw,nosuid,nodev,relatime shared:500 - "
-        f"fuse.sshfs b@example.test:/x rw,user_id={maker},group_id={OTHER_GID},allow_other"
+        f"{mount_id} 30 0:{mount_id} / {_escaped_as_the_table_writes_it(str(top))} rw,nosuid,nodev,relatime "
+        f"shared:500 - {_escaped_as_the_table_writes_it(fs_type)} {_escaped_as_the_table_writes_it(source)} "
+        f"rw,user_id={maker},group_id={OTHER_GID},allow_other"
     )
 
 
@@ -8958,11 +8970,30 @@ def _start_with_the_mount_table(monkeypatch, *lines: str) -> None:
     """
     from cowork.common.settings import app_settings
 
-    monkeypatch.setattr(private_project, "_mount_table_text", lambda: "".join(f"{line}\n" for line in lines))
+    _the_mount_table_reads_as_on_linux(monkeypatch, "".join(f"{line}\n" for line in lines))
     monkeypatch.setattr(private_project, "_mount_id", lambda fd: None if fd is None else "30")
     monkeypatch.setattr(app_settings, "_START_GATE", app_settings._start_gate())
     get_app_settings.cache_clear()
     get_app_settings()
+
+
+def _the_mount_table_reads_as_on_linux(monkeypatch, text: str) -> None:
+    """Have the server's own read of Linux's mount table (_mount_table_text) open a table that holds ``text``, as on Linux.
+
+    The table gives the bytes the kernel would write for ``text``, which
+    the open reads with the decoding and the newline handling the server
+    asks of it, so a test of the table's text tests that read too.
+    """
+    real_open = builtins.open
+
+    def open_the_table(path, *args, **kwargs):
+        if path != private_project._MOUNT_TABLE:
+            return real_open(path, *args, **kwargs)
+        assert not args, "the mount table is opened with keyword arguments alone"
+        return io.TextIOWrapper(io.BytesIO(text.encode("utf-8", "surrogateescape")), **kwargs)
+
+    monkeypatch.setattr(private_project, "open", open_the_table, raising=False)
+    monkeypatch.setattr(private_project, "sys", SimpleNamespace(platform="linux"))
 
 
 @posix_only
@@ -8990,30 +9021,38 @@ _LINE_BREAKS_THE_TABLE_WRITES_AS_THEY_ARE = {
 
 
 @posix_only
+@pytest.mark.parametrize("field", ["top", "source", "type"])
 @pytest.mark.parametrize(
     "line_break",
     _LINE_BREAKS_THE_TABLE_WRITES_AS_THEY_ARE.values(),
     ids=_LINE_BREAKS_THE_TABLE_WRITES_AS_THEY_ARE.keys(),
 )
-def test_the_mount_table_keeps_a_mount_whose_point_holds_a_line_break_the_kernel_writes_as_it_is(
-    monkeypatch, tmp_path, line_break
+def test_the_mount_table_read_from_its_file_keeps_a_mount_whose_line_holds_a_line_break_the_kernel_writes_as_it_is(
+    monkeypatch, tmp_path, line_break, field
 ):
-    # The kernel ends each line of the table with a newline alone. Before,
-    # the server split the table with str.splitlines, which also ends a line
-    # at such a character, so the line for another account's mount there
-    # lost its filesystem type and its owner, and every check that reads the
-    # table missed it: the second line's devices, and the opened file's own
-    # mount, which read as no other account's.
+    # The kernel ends each line of the table with a newline alone, and writes
+    # such a character as it is in a mount's top, its source and its type,
+    # each of which another account names for its own mount. Before, the
+    # server read the table in text mode, which reads a carriage return as a
+    # newline, and split it with str.splitlines, which ends a line at each of
+    # these characters, so the line for that account's mount lost its
+    # filesystem type or its owner, and every reading of the table missed
+    # it: the start gate's, the second line's devices, and the opened file's
+    # own mount, which read as no other account's. The table is read here
+    # from a file, by the server's own open of it.
     _use_directory(monkeypatch, _directory())
-    table = "".join(
-        f"{line}\n" for line in (_root_mount_line(), _fuse_mount_at(Path(f"/home/me/.anton/x{line_break}y")))
-    )
-
-    [_, mount] = private_project._parse_mount_table(table)
-    assert mount.mount_point == f"/home/me/.anton/x{line_break}y"
-    assert private_project._others_fuse_devices_in(table) == frozenset({os.makedev(0, 977)})
-    monkeypatch.setattr(private_project, "_read_mount_table", lambda: table)
+    top = Path(f"/home/me/.cowork/x{line_break}y") if field == "top" else Path("/home/me/.cowork")
+    named = {"source": {"source": f"b@example.test:/x{line_break}y"}, "type": {"fs_type": f"fuse.ss{line_break}hfs"}}
+    table = tmp_path / "mountinfo"
+    table.write_bytes(f"{_root_mount_line()}\n{_fuse_mount_at(top, **named.get(field, {}))}\n".encode())
+    monkeypatch.setattr(private_project, "_MOUNT_TABLE", str(table))
+    monkeypatch.setattr(private_project, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(private_project, "_mount_id", lambda fd: "977")
+
+    [_, mount] = private_project._parse_mount_table(private_project._mount_table_text())
+    assert mount.mount_point == str(top)
+    assert private_project.read_the_start_gate() == private_project.StartGate(tops=frozenset({str(top)}))
+    assert private_project._others_fuse_devices() == frozenset({os.makedev(0, 977)})
     opened = tmp_path / ".env"
     opened.write_text("COWORK_PROJECTS_DIR=/somewhere/projects\n", encoding="utf-8")
     fd = os.open(opened, os.O_RDONLY)
@@ -9234,6 +9273,35 @@ def test_the_start_gate_refuses_another_accounts_fuse_mount_whose_top_holds_a_li
         f"cowork-server: Cowork won't start, because another account's FUSE mount at {shown} sits at, above or "
         f"inside ~/.cowork, which Cowork keeps private to you. Unmount it (sudo umount '{shown}'), or ask an "
         "administrator to, then start Cowork again"
+    )
+
+
+@posix_only
+@pytest.mark.parametrize("field", ["source", "type"])
+@pytest.mark.parametrize(
+    "line_break",
+    _LINE_BREAKS_THE_TABLE_WRITES_AS_THEY_ARE.values(),
+    ids=_LINE_BREAKS_THE_TABLE_WRITES_AS_THEY_ARE.keys(),
+)
+def test_the_start_gate_refuses_another_accounts_fuse_mount_whose_source_or_type_holds_a_line_break(
+    start_gate_desktop, monkeypatch, line_break, field
+):
+    # fusermount takes the source and the type's last part from the account
+    # that mounts, as -o fsname= and -o subtype=, and the table writes a
+    # carriage return or Unicode's line separator there as it is. Before, the
+    # gate's read of the table ended the mount's line there, after its type,
+    # so the line lost its owner, read as no other account's, and the start
+    # went on over that account's program at the Cowork home itself.
+    home = start_gate_desktop.cowork_home
+    named = {"source": {"source": f"b@example.test:/x{line_break}y"}, "type": {"fs_type": f"fuse.ss{line_break}hfs"}}
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(home, **named[field]))
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code.startswith(
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {home} sits at, above or "
+        "inside ~/.cowork,"
     )
 
 

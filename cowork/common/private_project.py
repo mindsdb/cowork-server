@@ -1450,14 +1450,21 @@ class _MountLine(NamedTuple):
 
 
 def _mount_table_text() -> str | None:
-    """The text of Linux's mount table for this process; None off Linux, without a look.
+    """The text of Linux's mount table for this process, as the kernel wrote it; None off Linux, without a look.
 
     Any error reading it raises, a missing /proc included, so the start
     gate fails closed wherever it can't read the table (read_the_start_gate).
+    ``newline=""`` keeps each carriage return as it is. Text mode's default
+    reads a carriage return as a newline, and the kernel writes one as it is
+    in a mount's top, its source and its type, so a carriage return in a
+    name another account chose for its mount would end that mount's line
+    there, before _mount_table_lines splits the text at newlines alone, and
+    the line would lose its filesystem type or its owner. anton's
+    ``_mount_table_text`` reads the table the same way.
     """
     if not sys.platform.startswith("linux"):
         return None
-    with open(_MOUNT_TABLE, encoding="utf-8", errors="surrogateescape") as table:
+    with open(_MOUNT_TABLE, encoding="utf-8", errors="surrogateescape", newline="") as table:
         return table.read()
 
 
@@ -1494,7 +1501,8 @@ def _parse_mount_table(text: str) -> list[_MountLine]:
     ``-`` is passed over.
     The kernel ends each line with a newline, and escapes a space, a tab, a
     newline and a backslash in a path but no other character, so the text
-    is split at newlines alone (_mount_table_lines).
+    is read with each carriage return kept (_mount_table_text) and split at
+    newlines alone (_mount_table_lines).
     anton's ``_parse_mount_table`` and cowork's ``mountInfoLines`` read the
     same fields and split the same way.
     """
@@ -1524,10 +1532,11 @@ def _mount_table_lines(text: str) -> list[str]:
     ``str.splitlines`` also ends a line at a carriage return, a form feed,
     Unicode's line and paragraph separators and more, any of which another
     account can put in the name of a folder it mounts its filesystem on,
-    since the table writes them as they are. The line for that mount would
-    then lose its filesystem type and its owner, and every reading of the
-    table would miss it: the start gate's, the second line's devices and an
-    opened file's own mount.
+    or in its mount's source or type, since the table writes them as they
+    are. The line for that mount would then lose its filesystem type or its
+    owner, and every reading of the table would miss it: the start gate's,
+    the second line's devices and an opened file's own mount. The text keeps
+    each carriage return the kernel wrote (_mount_table_text).
     """
     return text.split("\n")
 
