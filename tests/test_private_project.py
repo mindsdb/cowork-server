@@ -10275,6 +10275,41 @@ def test_the_start_gate_looks_at_another_accounts_folder_once_per_start_and_at_n
 
 
 @posix_only
+def test_the_start_gate_looks_at_the_users_own_folder_once_per_start_however_many_tops_it_compares_it_with(
+    tmp_path, monkeypatch
+):
+    # Where the folder on the user's way can't be listed, such as a /home
+    # the user may search but not list, and another account keeps many
+    # FUSE mounts in its own home folder there, the gate compares the
+    # user's home folder with that account's by device and inode for each
+    # of those mounts. It looks at the user's folder once per start, as it
+    # looks at the other account's, though a start judges its folders in up
+    # to three calls. Before, it looked at the user's folder again for each
+    # mount at each call, so a few thousand mounts slowed every start.
+    base, home, _top = _beside_another_accounts_home(tmp_path)
+    tops = [base / "someone-else" / f"m{number}" for number in range(50)]
+    for top in tops:
+        top.mkdir()
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    own = base / "user"
+    looked: list[str] = []
+    real_lstat = os.lstat
+
+    def lstat(name, *args, **kwargs):
+        if os.fsdecode(os.fspath(name)) == str(own):
+            looked.append(str(own))
+        return real_lstat(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    gate = private_project.StartGate(tops=frozenset(str(top) for top in tops))
+
+    for _ in range(3):
+        gate.refuse([home, own / ".anton"])
+
+    assert looked == [str(own)]
+
+
+@posix_only
 @pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["eio", "estale"])
 def test_a_failed_look_at_a_folder_that_holds_another_accounts_fuse_mount_refuses_the_start_naming_that_folder(
     tmp_path, monkeypatch, error

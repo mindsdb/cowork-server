@@ -1885,6 +1885,10 @@ class StartGate:
     #: as a lookup of the user's ends there (_GATE_WALK_ENDS), kept for the
     #: rest of the start (same_entry).
     seen: dict[str, tuple[int, int] | None] = field(default_factory=dict, init=False, repr=False, compare=False)
+    #: The device and inode of each folder on a walk's way that the gate
+    #: compared with one in ``seen``, by its path as the walk spells it, kept
+    #: for the rest of the start (same_entry).
+    walked: dict[str, tuple[int, int]] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Place the tops once (_placed_tops)."""
@@ -1898,7 +1902,8 @@ class StartGate:
         the walk follows a link at a path's last name, as the kernel does.
         A start calls this up to three times (_start_gate, load_env_file and
         get_app_settings in cowork.common.settings.app_settings), and the
-        gate looks at each folder above a top at most once in all of them
+        gate looks at each folder above a top, and at each folder of the
+        walk's way it compares with one, at most once in all of them
         (same_entry).
 
         Another account names a mount it makes inside a data folder, so the
@@ -2009,6 +2014,8 @@ class StartGate:
         there (_GATE_WALK_ENDS), such as at a folder removed since the gate
         read the table, finds no entry the walk can stand in, and any other
         error, such as EIO, raises _HolderUnseen, which names that folder.
+        The walk's own entry is looked at by an lstat of its path, at most
+        once per start too (walked), however many tops it is compared for.
         """
         listed = _listed(os.path.join(*mine[:-1]), listings)
         if (
@@ -2030,8 +2037,11 @@ class StartGate:
                 self.seen[holder] = (seen.st_dev, seen.st_ino)
         if self.seen[holder] is None:
             return False
-        own = os.lstat(os.path.join(*mine))
-        return self.seen[holder] == (own.st_dev, own.st_ino)
+        own = os.path.join(*mine)
+        if own not in self.walked:
+            walked = os.lstat(own)
+            self.walked[own] = (walked.st_dev, walked.st_ino)
+        return self.seen[holder] == self.walked[own]
 
 
 def _fold_to_one_name(one: str, other: str) -> bool:
