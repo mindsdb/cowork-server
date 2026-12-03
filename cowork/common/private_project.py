@@ -1853,8 +1853,8 @@ def read_the_start_gate() -> StartGate | None:
 #: such end, and refuses the start: one the next lookup may not meet, such
 #: as EIO, or ESTALE on a network share, and ELOOP, which
 #: ``os.path.realpath`` passes, since it follows one link at a time
-#: (_resolve_beside_others_fuse). anton's ``_GATE_WALK_ENDS`` holds the
-#: same errors.
+#: (_resolve_beside_others_fuse). anton's ``_GATE_WALK_ENDS`` and cowork's
+#: ``GATE_WALK_ENDS`` hold the same errors.
 _GATE_WALK_ENDS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.ENOTCONN})
 
 
@@ -1890,9 +1890,8 @@ def _resolve_beside_others_fuse(path: Path, tops: frozenset[str]) -> _GateReach:
     on the Cowork home (cowork.services.skill_links.checks_project_skills),
     follows one link at a time with no such limit, so it would follow the
     41st link onto whatever mount it leads to. anton's
-    ``_others_fuse_top_for`` walks a path the same way, and cowork's
-    ``resolveBesideOthersFuse`` too, except that cowork's ends its walk at
-    ELOOP.
+    ``_others_fuse_top_for`` and cowork's ``resolveBesideOthersFuse`` walk a
+    path the same way.
     """
     at = "/"
     names = list((path if path.is_absolute() else Path.cwd() / path).parts[1:])
