@@ -636,13 +636,16 @@ def _link_conversation(
         # org_id: the scheduler's SYSTEM_SCOPE is deliberately unscoped (it
         # scans every org), so creating through `session` would write an
         # invisible NULL-org row.
+        from cowork.services.project_access import acting_for_standing_work
+
         conv_session = ScopedSession(
             unsafe_unscoped_session(session), scope_from_principal(scheduled.principal)
         )
-        conversation_id = ConversationService(conv_session).create_conversation(
-            topic=schedule_conversation_topic(scheduled.title),
-            project_id=scheduled.project_id,
-        ).id
+        with acting_for_standing_work(conv_session.scope, scheduled.project_id):
+            conversation_id = ConversationService(conv_session).create_conversation(
+                topic=schedule_conversation_topic(scheduled.title),
+                project_id=scheduled.project_id,
+            ).id
     if not ScheduleRunService(session).set_run_conversation(run_id, conversation_id):
         if created:
             _delete_unstarted_conversation(session, scheduled=scheduled, conversation_id=conversation_id)
