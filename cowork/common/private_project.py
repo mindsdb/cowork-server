@@ -1769,7 +1769,8 @@ _START_REFUSED_ON_OTHERS_FUSE = (
 #: ``top``, sits at an entry of a folder on the way to the data folder
 #: ``folder``, and that folder's listing leaves open whether the way's next
 #: name finds that entry (_top_the_listing_leaves_open): the folder doesn't
-#: list the name or the top's own name byte for byte, or can't be listed.
+#: list the name or the top's own name byte for byte, lists a name that
+#: folds to the top's own name (_fold_to_one_name), or can't be listed.
 #: ``umount_top`` is as above.
 _START_REFUSED_BESIDE_OTHERS_FUSE = (
     "Cowork won't start, because another account's FUSE mount at {top} sits in a folder on the way to {folder}, "
@@ -1851,7 +1852,8 @@ class StartGate:
     one that was mounted before the start. It asks nothing of a mount the
     table lists: it looks a name up only in a folder no such mount holds,
     and in a folder that holds one only by a name the folder lists byte for
-    byte (_resolve_beside_others_fuse). Off the walk's way it looks only at
+    byte that isn't the mount's own name, even once both are folded
+    (_resolve_beside_others_fuse). Off the walk's way it looks only at
     an entry of a folder on that way, where the walk's way and a top's way
     part there and the folder's listing can't tell the two names apart, and
     at most once per start (same_entry). The checks each reader and writer
@@ -2090,7 +2092,7 @@ def _listed(folder: str, listings: _Listings) -> frozenset[bytes] | None:
 
 
 def _top_the_listing_leaves_open(folder: str, name: str, entries: list[str], listings: _Listings) -> str | None:
-    """The top among ``entries`` that a lookup of ``name`` in ``folder`` may reach, by the folder's own listing; None when ``entries`` is empty, or when the listing shows ``name`` and each top's own name byte for byte.
+    """The top among ``entries`` that a lookup of ``name`` in ``folder`` may reach, by the folder's own listing; None when ``entries`` is empty, or when the listing shows ``name`` and each top's own name byte for byte, and no top's own name is ``name`` once both are folded (_fold_to_one_name).
 
     ``entries`` are the tops of the FUSE mounts another account made at
     entries of ``folder`` (StartGate.tops_held), none of them at ``name``
@@ -2110,8 +2112,15 @@ def _top_the_listing_leaves_open(folder: str, name: str, entries: list[str], lis
     listing doesn't show, such as a mount the table names ``ANTON~1`` while
     the folder lists ``.anton``, which may sit on any entry there; and a
     listing that fails, as for a folder the user may search but not list.
-    The first top whose own name isn't listed comes first, else the first
-    of ``entries``. The walk lists each folder once (_listed).
+    A name the listing shows byte for byte isn't that entry alone where it
+    is a top's own name once both are NFC-normalized and case-folded
+    (_fold_to_one_name): a CIFS share mounted with nocase over a server
+    that keeps case, or an ntfs3 disk mounted with nocase, lists both
+    ``THEIRMOUNT`` and ``theirmount`` and may find the entry a mount sits
+    on by either, so such a name gives that top too. The first top whose
+    own name isn't listed comes first, then the first whose own name folds
+    to ``name``, else the first of ``entries``. The walk lists each folder
+    once (_listed).
     """
     if not entries:
         return None
@@ -2121,6 +2130,9 @@ def _top_the_listing_leaves_open(folder: str, name: str, entries: list[str], lis
     unlisted = [top for top in entries if os.fsencode(os.path.basename(top)) not in listed]
     if unlisted:
         return unlisted[0]
+    folded = [top for top in entries if _fold_to_one_name(name, os.path.basename(top))]
+    if folded:
+        return folded[0]
     return None if os.fsencode(name) in listed else entries[0]
 
 
@@ -2149,8 +2161,9 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
     at a top, so no lookup reaches that account's program. In a folder that
     holds a top as an entry, whatever spelling of its path the walk took
     (StartGate.tops_held), the walk goes on only with a name the folder's
-    listing shows byte for byte, that is no such top's own name, while the
-    listing shows each such top's own name byte for byte too
+    listing shows byte for byte, that is no such top's own name, even once
+    both are NFC-normalized and case-folded, while the listing shows each
+    such top's own name byte for byte too
     (_top_the_listing_leaves_open). A top's own name stops the walk at that
     top, and any other case stops it with the top it can't tell the way
     apart from. A folder that holds no top as an entry is walked by any

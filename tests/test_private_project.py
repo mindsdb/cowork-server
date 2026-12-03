@@ -9975,23 +9975,64 @@ def test_a_data_folder_not_made_yet_beside_another_accounts_fuse_mount_refuses_t
 @posix_only
 @pytest.mark.parametrize(
     ("name", "variant"),
-    [(".anton", ".Anton"), (".anton", ".anton."), (".anton", ".anton "), ("caf\u00e9", "cafe\u0301")],
-    ids=["case", "trailing-dot", "trailing-space", "unicode-form"],
+    [(".anton", ".anton."), (".anton", ".anton ")],
+    ids=["trailing-dot", "trailing-space"],
 )
 def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_from_another_accounts_mount(
     start_gate_desktop, monkeypatch, name, variant
 ):
-    # A folder that lists both .anton and .Anton byte for byte keeps case,
-    # one that lists .anton and .anton. keeps the dots at a name's end, and
-    # one that lists café with its é as one code point (NFC) and as e and a
-    # combining acute accent (NFD) keeps the two Unicode forms apart, so
-    # another account's mount on its own .Anton, .anton. or NFD café lets
-    # the user's ~/.anton or NFC café start.
+    # A folder that lists both .anton and .anton. byte for byte keeps the
+    # dots at a name's end, and one that lists both .anton and ".anton "
+    # keeps the spaces there, so another account's mount on its own .anton.
+    # or ".anton " lets the user's ~/.anton start. Two listed names that are
+    # one name once NFC-normalized and case-folded refuse the start instead
+    # (test_a_listed_name_that_folds_to_another_accounts_fuse_mounts_own_name_refuses_the_start).
     folder = start_gate_desktop.anton_home.parent / name
     folder.mkdir(exist_ok=True)
     _listing_of(monkeypatch, folder.parent, sorted({*os.listdir(folder.parent), variant}))
 
     private_project.StartGate(tops=frozenset({str(folder.parent / variant)})).refuse([folder])
+
+
+#: A name on the way and another account's FUSE mount's own name beside it
+#: in one folder that lists both byte for byte, though they are one name
+#: once NFC-normalized and case-folded: case variants, and café with its é
+#: as one code point (NFC) and as e and a combining acute accent (NFD).
+_NAMES_THAT_FOLD_TO_ONE = {
+    "case": ("THEIRMOUNT", "theirmount"),
+    "case-of-anton": (".anton", ".Anton"),
+    "unicode-form": ("café", "café"),
+}
+
+
+@posix_only
+@pytest.mark.parametrize("names", _NAMES_THAT_FOLD_TO_ONE.values(), ids=_NAMES_THAT_FOLD_TO_ONE.keys())
+def test_a_listed_name_that_folds_to_another_accounts_fuse_mounts_own_name_refuses_the_start(
+    tmp_path, monkeypatch, names
+):
+    # A CIFS share mounted with nocase over a server that keeps case, or an
+    # ntfs3 disk mounted with nocase, lists both THEIRMOUNT and theirmount
+    # byte for byte, yet a lookup of THEIRMOUNT can find the entry another
+    # account's FUSE mount sits on at theirmount. So in a folder that holds
+    # such a mount as an entry, a name the folder lists that is the mount's
+    # own name once both are NFC-normalized and case-folded refuses the
+    # start, naming the mount, with no lookup of that name. The folder lists
+    # the name, so the refusal says nothing of making it. Before, the gate
+    # took the listed name for an entry of its own and read it as a link,
+    # which can cross onto that account's mount.
+    name, mounts_name = names
+    share = Path(os.path.realpath(tmp_path)) / "share"
+    top = share / mounts_name
+    top.mkdir(parents=True)
+    home = share / name / "home"
+    _listing_of(monkeypatch, share, [name, mounts_name])
+    _no_look_at_or_below(monkeypatch, share / name, top)
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(top)})).refuse([home])
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code == _refused_by_the_listing(top, home)
 
 
 @posix_only
