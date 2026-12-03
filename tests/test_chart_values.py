@@ -92,6 +92,9 @@ CUSTOM_API_FLAG = "COWORK_TURN_CUSTOM_API_ENABLED"
 # API connections; the change that turns one on adds it here and to its values file.
 CUSTOM_API_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "prod"})
 CUSTOM_MCP_FLAG = "COWORK_TURN_CUSTOM_MCP_ENABLED"
+# Environments whose turns carry custom MCP servers; the change that turns one on
+# adds it here and to its values file, after auth's and the gateway's switch.
+CUSTOM_MCP_ENVIRONMENTS: frozenset[str] = frozenset({"dev"})
 # The exact methods each enabled environment offers.
 OFFERED_METHODS: dict[str, frozenset[str]] = {
     "staging": frozenset({"mysql:host-password", "postgres:host-port"}),
@@ -241,16 +244,17 @@ def test_custom_api_turns_are_off_in_the_code_and_the_base_and_on_only_where_lis
         )
 
 
-def test_custom_mcp_turns_are_off_in_the_code_the_base_and_every_environment(base, monkeypatch):
-    """Merging turns nothing on: each environment's own change, after auth's and the gateway's, sets it."""
+def test_custom_mcp_turns_are_off_in_the_code_and_the_base_and_on_only_where_listed(base, monkeypatch):
+    """Each environment's own change, after auth's and the gateway's, turns it on; a PR
+    environment, which renders the base alone, stays off."""
     monkeypatch.delenv(CUSTOM_MCP_FLAG, raising=False)
     assert TurnQueueSettings().custom_mcp_enabled is False
     assert _deployment(BASE)["customMcpTurnsEnabled"] == "false"
     assert _entry(base, CUSTOM_MCP_FLAG).value == "{{ $.Values.customMcpTurnsEnabled }}"
     for env_values in ENVIRONMENTS:
-        assert _deployment(env_values).get("customMcpTurnsEnabled") in (None, "false"), (
-            f"{env_values.name} turns custom MCP turns on"
-        )
+        environment = env_values.stem.removeprefix("values-")
+        expected = "true" if environment in CUSTOM_MCP_ENVIRONMENTS else None
+        assert _deployment(env_values).get("customMcpTurnsEnabled") == expected, f"{env_values.name} flips custom MCP turns"
         assert not [e for e in _env(env_values) if e.name == CUSTOM_MCP_FLAG], (
             f"{env_values.name} declares {CUSTOM_MCP_FLAG}; set deployment.customMcpTurnsEnabled instead"
         )
