@@ -107,15 +107,19 @@ class ProjectSharingResponse(BaseModel):
     capabilities: ProjectSharingCapabilities
 
 
-class ProjectArtifactRemoveRequest(CamelRequest):
-    """What the project's owner does with an artifact someone else owns:
-    delete it, or give it back to its owner's own project."""
+# What a project's owner does with other people's work in it (ENG-4943):
+# delete it, or give it back to its owner's own `personal-<project>`.
+OthersWorkAction = Literal["delete", "return"]
 
-    action: Literal["delete", "return"]
+
+class ProjectArtifactRemoveRequest(CamelRequest):
+    """What the project's owner does with an artifact someone else owns."""
+
+    action: OthersWorkAction
 
 
 class ProjectArtifactRemoveResponse(BaseModel):
-    action: Literal["delete", "return"]
+    action: OthersWorkAction
     moved_to_project_id: UUID | None = None
 
 

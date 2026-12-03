@@ -807,6 +807,29 @@ def test_deleting_a_shared_project_gives_back_and_reports_it(client, org):
     assert [p["is_default"] for p in bobs.values() if p["is_active"]] == [True]
 
 
+def test_the_owner_can_choose_to_delete_other_peoples_work_with_the_project(client, org):
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, everyone=True)
+    bob_conv = client.post("/api/v1/conversations/", json={"topic": "bob", "projectId": pid}, headers=_h(org, BOB))
+    assert bob_conv.status_code == 201, bob_conv.text
+
+    unknown = client.delete(f"/api/v1/projects/{pid}?others_work=keep", headers=_h(org, ALICE))
+    assert unknown.status_code == 422, unknown.text
+    # A member can't delete it, whatever they ask for.
+    refused = client.delete(f"/api/v1/projects/{pid}?others_work=delete", headers=_h(org, BOB))
+    assert refused.status_code == 403, refused.text
+
+    deleted = client.delete(f"/api/v1/projects/{pid}?others_work=delete", headers=_h(org, ALICE))
+    assert deleted.status_code == 204, deleted.text
+
+    with Session(_engine()) as raw:
+        assert raw.get(Conversation, UUID(bob_conv.json()["id"])) is None
+        assert raw.get(Project, UUID(pid)) is None
+    names = {p["display_name"] for p in _listed(client, org, BOB)}
+    assert f"personal-{created['display_name']}" not in names
+
+
 def test_the_next_listing_gives_back_conversations_in_an_unshared_project(client, org):
     created = _create(client, org, ALICE)
     pid = created["id"]

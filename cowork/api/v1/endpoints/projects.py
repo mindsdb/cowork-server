@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from cowork.api.v1.permissions import Authenticated, AuthenticatedInOrgMode, WindowProof, require
@@ -19,6 +19,7 @@ from cowork.harnesses.memory.store import PROJECT_SLOTS, ProjectMemoryStore
 from cowork.models.project import Project
 from cowork.principal import Principal, get_principal
 from cowork.schemas.projects import (
+    OthersWorkAction,
     ProjectArtifactRemoveRequest,
     ProjectArtifactRemoveResponse,
     ProjectCreateRequest,
@@ -760,12 +761,15 @@ async def delete_project(
     project_id: UUID,
     scope: TenantScopeDep,
     principal: Principal | None = Depends(get_principal),
+    others_work: OthersWorkAction = Query("return"),
 ):
     # Other people's work is given back before anything is taken down
-    # (ENG-4943), so their published pages stay up with their artifacts.
-    await run_efs_unit(
-        partial(_give_back_before_delete, project_id=project_id, principal=principal), scope=scope
-    )
+    # (ENG-4943), so their published pages stay up with their artifacts,
+    # unless the owner chose to delete it with the project.
+    if others_work == "return":
+        await run_efs_unit(
+            partial(_give_back_before_delete, project_id=project_id, principal=principal), scope=scope
+        )
     await _take_down_published_pages(scope, project_id=project_id, principal=principal)
     return await run_efs_unit(partial(_delete_project, project_id=project_id, principal=principal), scope=scope)
 
