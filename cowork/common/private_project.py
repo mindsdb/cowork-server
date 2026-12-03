@@ -2227,9 +2227,9 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
     user may not search, ends the walk there, with the rest of the path
     joined on by name, and gives a top that the last folder the walk stood
     in holds, where the top's path below that folder, joined to the walk's
-    spelling of it, is at, above or inside that path
-    (_top_held_at_above_or_inside), unless a ``..`` is among the rest: then
-    the error that ended the walk is raised.
+    spelling of it, is at, above or inside that path, asking that folder
+    only about such tops (_top_held_at_above_or_inside), unless a ``..`` is
+    among the rest: then the error that ended the walk is raised.
     ``os.path.realpath``, which the server runs on the Cowork home
     (cowork.services.skill_links.checks_project_skills), takes a name it
     can't look up for no link and walks on, so past that ``..`` it looks
@@ -2279,7 +2279,7 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
             # takes the name for no link and walks on past that "..".
             if exc.errno in _GATE_WALK_ENDS and ".." not in names:
                 real = os.path.normpath(os.path.join(step, *names))
-                return _GateReach(real=real, top=_top_held_at_above_or_inside(at, real, gate.tops_held(at, listings)))
+                return _GateReach(real=real, top=_top_held_at_above_or_inside(at, real, gate, listings))
             raise
         followed += 1
         if followed > _LINKS_FOLLOWED_MAX:
@@ -2306,8 +2306,8 @@ def _top_at_above_or_inside(real: str, tops: frozenset[str]) -> str | None:
     return next((top for top in sorted(tops) if _at_above_or_inside(top, real)), None)
 
 
-def _top_held_at_above_or_inside(at: str, real: str, held: list[str]) -> str | None:
-    """The first of ``held``, the tops that the folder at the path ``at`` holds (StartGate.tops_held), whose path below that folder, joined to ``at``, is the path ``real``, a folder above it or an entry inside it; None when none is.
+def _top_held_at_above_or_inside(at: str, real: str, gate: StartGate, listings: _Listings) -> str | None:
+    """The first of the gate's tops, in order, that the folder at the path ``at`` holds (StartGate.holds) and whose path below that folder, joined to ``at``, is the path ``real``, a folder above it or an entry inside it; None when none is.
 
     The start gate's walk ended early, in the folder at ``at``, at the path
     ``real``, with the rest of the path joined on by name
@@ -2317,9 +2317,28 @@ def _top_held_at_above_or_inside(at: str, real: str, held: list[str]) -> str | N
     path as the walk spelled it, rather than by the table's. anton's
     ``_top_held_at_above_or_inside`` and cowork's start gate count such a
     top the same way.
+
+    Only a top whose path below ``at`` leads at, above or inside ``real``
+    is asked whether the folder holds it, and the first such top the folder
+    holds ends the search, so the gate makes no look off the walk's way
+    (StartGate.same_entry) whose answer can't change the verdict. A top
+    beside the rest of the path, such as one deep in another account's home
+    folder beside the user's, is passed over with no look at that account's
+    folder, so a look there that would fail, such as with EIO, refuses
+    nothing. ``listings`` are the listings the walk read, by folder.
     """
-    depth = len(Path(at).parts)
-    return next((top for top in held if _at_above_or_inside(os.path.join(at, *Path(top).parts[depth:]), real)), None)
+    names = Path(at).parts
+    depth = len(names)
+    return next(
+        (
+            placed.top
+            for placed in gate.placed
+            if len(placed.names) > depth
+            and _at_above_or_inside(os.path.join(at, *placed.names[depth:]), real)
+            and gate.holds(names, placed, listings)
+        ),
+        None,
+    )
 
 
 def _roots_file_in_the_anton_home(path: Path) -> _JudgedFile:

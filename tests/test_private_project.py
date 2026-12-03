@@ -10405,6 +10405,113 @@ def test_a_look_at_a_folder_that_holds_another_accounts_fuse_mount_that_ends_as_
 
 
 @posix_only
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["eio", "estale"])
+def test_an_early_ended_walk_looks_at_nothing_for_another_accounts_fuse_mount_beside_the_rest_of_its_path(
+    tmp_path, monkeypatch, error
+):
+    # The Cowork home, <base>/user/.cowork, isn't made yet, as at a first
+    # launch, so the walk ends early at <base>/user and judges the rest of
+    # the path by its names. The user may search <base> but not list it, as
+    # a /home of mode 0711, and another account keeps a mount deep in its
+    # own home folder, at <base>/someone-else/deep/remote, where an lstat of
+    # <base>/someone-else fails with EIO, or ESTALE on a network /home.
+    # Whatever that look found, the mount's path below <base>, joined to the
+    # walk's <base>/user, is <base>/user/deep/remote, which isn't at, above
+    # or inside the Cowork home, so the gate asks nothing about that mount,
+    # looks at nothing of that account's, and the start goes on. Before, the
+    # early end asked about every top below <base>/user and matched the
+    # rest of the path only after, so it looked at <base>/someone-else and
+    # refused the start with words that named that folder.
+    base = Path(os.path.realpath(tmp_path))
+    (base / "user").mkdir()
+    home = base / "user" / ".cowork"
+    top = base / "someone-else" / "deep" / "remote"
+    top.mkdir(parents=True)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, base / "someone-else", error)
+    looked = _looks_at_or_below(monkeypatch, base / "someone-else")
+
+    private_project.StartGate(tops=frozenset({str(top)})).refuse([home])
+
+    assert looked == []
+
+
+@posix_only
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["eio", "estale"])
+@pytest.mark.parametrize("top_at", ["at-the-rest", "inside-the-rest"])
+def test_an_early_ended_walk_whose_verdict_needs_a_failed_look_refuses_the_start_naming_that_folder(
+    tmp_path, monkeypatch, error, top_at
+):
+    # As above, the Cowork home isn't made yet and <base> can't be listed,
+    # but another account's mount sits at <base>/someone-else/.cowork, or at
+    # <base>/someone-else/.cowork/sub. Joined to the walk's <base>/user, its
+    # path is at or inside the Cowork home, so whether <base>/user is that
+    # account's folder by another spelling decides the start, and the
+    # listing of <base> can't tell. The gate looks at <base>/someone-else,
+    # that look fails, and the start is refused with words that name that
+    # folder and the mount.
+    base = Path(os.path.realpath(tmp_path))
+    monkeypatch.setenv("HOME", str(base / "elsewhere"))
+    (base / "user").mkdir()
+    home = base / "user" / ".cowork"
+    top = base.joinpath("someone-else", ".cowork", *(["sub"] if top_at == "inside-the-rest" else []))
+    top.mkdir(parents=True)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, base / "someone-else", error)
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(top)})).refuse([home])
+
+    assert refused.value.reason == "mount_unchecked"
+    assert refused.value.code == (
+        f"cowork-server: Cowork won't start, because it could not look at {base}/someone-else, which holds another "
+        f"account's FUSE mount at {top}, to tell whether the way to {base}/user/.cowork passes through that folder. "
+        "Start Cowork again"
+    )
+    assert refused.value.__cause__.errno == error
+
+
+@posix_only
+def test_an_early_ended_walk_refuses_by_the_first_top_its_last_folder_holds_with_no_look_for_a_later_one(
+    tmp_path, monkeypatch
+):
+    # The user may not search <base>/user/locked, so the walk to the Cowork
+    # home <base>/user/locked/home ends early at locked. Another account's
+    # mount at <base>/user/locked/home/sub sits inside the Cowork home by the
+    # walk's own spelling, which needs no look, and that refuses the start,
+    # naming it. A second account's mount at <base>/zzz/locked/home/sub
+    # would sit there too were <base>/zzz the user's folder by another
+    # spelling, which only a look at <base>/zzz could tell, behind a <base>
+    # that can't be listed. That look can't change the verdict, so the gate
+    # makes none, and its EIO there refuses nothing. Before, the early end
+    # asked about every top first, so that look failed and the start was
+    # refused with words that named <base>/zzz rather than the mount inside
+    # the Cowork home.
+    base = Path(os.path.realpath(tmp_path))
+    monkeypatch.setenv("HOME", str(base / "elsewhere"))
+    home = base / "user" / "locked" / "home"
+    inside = home / "sub"
+    inside.mkdir(parents=True)
+    later = base / "zzz" / "locked" / "home" / "sub"
+    later.mkdir(parents=True)
+    _readlink_failing_at(monkeypatch, home, errno.EACCES)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, base / "zzz", errno.EIO)
+    looked = _looks_at_or_below(monkeypatch, base / "zzz")
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(inside), str(later)})).refuse([home])
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code == (
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {inside} sits at, above or "
+        f"inside {base}/user/locked/home, which Cowork keeps private to you. Unmount it "
+        f"(sudo umount {shlex.quote(str(inside))}), or ask an administrator to, then start Cowork again"
+    )
+    assert looked == []
+
+
+@posix_only
 def test_another_accounts_fuse_mount_at_the_root_folder_refuses_the_start_with_no_lookup(tmp_path, monkeypatch):
     # A FUSE mount another account made at / holds every path, so the gate
     # refuses the start at once, naming it, and looks nothing up, since
