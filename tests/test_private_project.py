@@ -9295,29 +9295,27 @@ def test_on_linux_without_proc_the_start_gate_refuses_the_start(tmp_path, monkey
     assert isinstance(refused.value.__cause__, FileNotFoundError)
 
 
+def _readlink_failing_at(monkeypatch, path: Path, error: int) -> None:
+    """Make every readlink of ``path`` fail with ``error``, as the kernel's lookup of that name would."""
+    real_readlink = os.readlink
+
+    def readlink(name, *args, **kwargs):
+        if os.fspath(name) == str(path):
+            raise OSError(error, os.strerror(error), str(path))
+        return real_readlink(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", readlink)
+
+
 @posix_only
-@pytest.mark.parametrize("error", ["eio", "a-loop-of-links"])
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["eio", "estale"])
 def test_the_start_gate_refuses_the_start_when_it_cant_follow_a_data_folders_path(
     start_gate_desktop, monkeypatch, error
 ):
-    # A lookup on the way to a data folder that fails for an error another
-    # try may not meet, such as EIO, or a path with more links than the
-    # kernel follows, leaves the folder's mounts unknown.
-    home = start_gate_desktop.cowork_home
-    if error == "eio":
-        real_readlink = os.readlink
-
-        def readlink(path, *args, **kwargs):
-            if os.fspath(path) == str(home):
-                raise OSError(errno.EIO, os.strerror(errno.EIO), str(home))
-            return real_readlink(path, *args, **kwargs)
-
-        monkeypatch.setattr(os, "readlink", readlink)
-    else:
-        for entry in sorted(home.rglob("*"), reverse=True):
-            entry.rmdir()
-        home.rmdir()
-        home.symlink_to(home)
+    # A lookup on the way to a data folder that fails for an error the next
+    # lookup may not meet, such as EIO, or ESTALE on a network share, leaves
+    # the folder's mounts unknown.
+    _readlink_failing_at(monkeypatch, start_gate_desktop.cowork_home, error)
 
     with pytest.raises(private_project.StartRefused) as refused:
         _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(Path("/elsewhere")))
@@ -9327,7 +9325,188 @@ def test_the_start_gate_refuses_the_start_when_it_cant_follow_a_data_folders_pat
         "cowork-server: Cowork won't start, because it could not follow the path of ~/.cowork to check that no other "
         "account's FUSE mount sits at, above or inside it. Start Cowork again"
     )
-    assert refused.value.__cause__.errno == (errno.EIO if error == "eio" else errno.ELOOP)
+    assert refused.value.__cause__.errno == error
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "error", [errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTCONN], ids=["eacces", "eperm", "eloop", "enotconn"]
+)
+@pytest.mark.parametrize("top_at", ["elsewhere", "inside-the-folder"])
+def test_an_end_no_lookup_of_the_users_can_pass_ends_the_start_gates_walk(start_gate_desktop, monkeypatch, error, top_at):
+    # A folder on the way the user may not search, more links than the
+    # kernel follows, or a FUSE mount there whose program is gone (ENOTCONN)
+    # ends every lookup of the user's at that name, the server's own
+    # included, so the gate's walk ends there too, and the folder is judged
+    # by its names: another account's mount inside it still refuses the
+    # start. Before, the gate refused the start at ELOOP and ENOTCONN and
+    # said to try again, which never helps, while the desktop app's and
+    # anton's gates end their walks there.
+    home = start_gate_desktop.cowork_home
+    top = Path("/elsewhere") if top_at == "elsewhere" else home / "data-vault"
+    gate = private_project.StartGate(tops=frozenset({str(top)}))
+    _readlink_failing_at(monkeypatch, home, error)
+
+    if top_at == "elsewhere":
+        gate.refuse([home])
+        return
+    with pytest.raises(private_project.StartRefused) as refused:
+        gate.refuse([home])
+    assert refused.value.reason == "others_fuse"
+    assert f" at {top} sits at, above or inside ~/.cowork," in refused.value.code
+
+
+@posix_only
+@pytest.mark.parametrize("top_at", ["elsewhere", "inside-the-loop"])
+def test_a_loop_of_links_ends_the_start_gates_walk_where_the_kernel_gives_up(start_gate_desktop, monkeypatch, top_at):
+    # The Cowork home is a link to itself. The gate follows 40 links, as
+    # Linux does, and its walk ends at the 41st, as the kernel's lookup ends
+    # with ELOOP, so the start goes on, and another account's mount inside
+    # the home's path still refuses it.
+    home = start_gate_desktop.cowork_home
+    for entry in sorted(home.rglob("*"), reverse=True):
+        entry.rmdir()
+    home.rmdir()
+    home.symlink_to(home)
+    top = Path("/elsewhere") if top_at == "elsewhere" else home / "data-vault"
+    gate = private_project.StartGate(tops=frozenset({str(top)}))
+    real_readlink = os.readlink
+    looked: list[str] = []
+
+    def readlink(path, *args, **kwargs):
+        looked.append(os.fspath(path))
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", readlink)
+
+    if top_at == "elsewhere":
+        gate.refuse([home])
+    else:
+        with pytest.raises(private_project.StartRefused) as refused:
+            gate.refuse([home])
+        assert refused.value.reason == "others_fuse"
+    assert looked.count(str(home)) == 41
+
+
+@posix_only
+@pytest.mark.parametrize(("links", "refused"), [(40, True), (41, False)], ids=["40-links", "41-links"])
+def test_the_start_gate_follows_as_many_links_on_the_way_as_linux_does(start_gate_desktop, links, refused):
+    # Linux follows at most 40 links in one path, so the gate follows 40
+    # too: a chain of 40 from the Cowork home to another account's mount is
+    # one the kernel follows, and a chain of 41 ends with ELOOP, so no
+    # lookup of the user's reaches the mount through it.
+    home = start_gate_desktop.cowork_home
+    base = home.parent.parent
+    mount = base / "theirs"
+    (mount / "cowork").mkdir(parents=True)
+    chain = base / "chain"
+    chain.mkdir()
+    for index in range(1, links - 1):
+        (chain / f"l{index}").symlink_to(f"l{index + 1}")
+    (chain / f"l{links - 1}").symlink_to(mount / "cowork")
+    for entry in sorted(home.rglob("*"), reverse=True):
+        entry.rmdir()
+    home.rmdir()
+    home.symlink_to(chain / "l1")
+    gate = private_project.StartGate(tops=frozenset({str(mount)}))
+
+    if not refused:
+        gate.refuse([home])
+        return
+    with pytest.raises(private_project.StartRefused) as refusal:
+        gate.refuse([home])
+    assert f" at {mount} sits at, above or inside ~/.cowork," in refusal.value.code
+
+
+@posix_only
+@pytest.mark.parametrize("variant", [".Anton", ".ANTON"])
+def test_the_start_gate_refuses_another_accounts_fuse_mount_at_a_case_variant_of_a_data_folders_name(
+    start_gate_desktop, monkeypatch, variant
+):
+    # On a filesystem that ignores case, as APFS does by default and vfat,
+    # exFAT or a casefolded ext4 folder do, a lookup of ~/.anton finds
+    # ~/.Anton, so another account that can write the home folder could make
+    # .Anton and mount its filesystem there, and the gate's comparison of
+    # names passed it, and its own lookup reached that account's program. The
+    # gate now lists the folder, takes the entry that is there, and looks
+    # nothing up on the mount, as anton's gate does.
+    anton_home = start_gate_desktop.anton_home
+    anton_home.rmdir()
+    (anton_home.parent / variant).mkdir()
+    top = str(anton_home.parent / variant)
+    real_lstat, real_readlink = os.lstat, os.readlink
+
+    def guarded(real):
+        def look(path, *args, **kwargs):
+            folded = os.fspath(path).casefold()
+            if folded == top.casefold() or folded.startswith(f"{top.casefold()}/"):
+                raise AssertionError(f"the gate looked up {path} on another account's mount")
+            return real(path, *args, **kwargs)
+
+        return look
+
+    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
+    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(Path(top)))
+
+    assert refused.value.reason == "others_fuse"
+    assert f" at {top} sits at, above or inside ~/.anton," in refused.value.code
+
+
+@posix_only
+def test_the_start_gate_takes_a_case_variant_in_another_form_of_unicode_too(start_gate_desktop):
+    # APFS also takes a name in Unicode's composed and decomposed forms as
+    # one, so the gate compares names in one form.
+    shared = start_gate_desktop.cowork_home.parent.parent / "shared"
+    composed, decomposed = "Caf\u00e9", "cafe\u0301"
+    (shared / decomposed).mkdir(parents=True)
+    top = str(shared / decomposed)
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({top})).refuse([shared / composed / "vault"])
+
+    assert refused.value.reason == "others_fuse"
+
+
+@posix_only
+def test_a_folder_that_holds_the_name_itself_keeps_it_apart_from_a_case_variant(start_gate_desktop, monkeypatch):
+    # A folder that holds both .anton and .Anton keeps case, so another
+    # account's mount on its own .Anton lets the user's ~/.anton start.
+    anton_home = start_gate_desktop.anton_home
+    home = str(anton_home.parent)
+    real_listdir = os.listdir
+
+    def listed(path="."):
+        names = real_listdir(path)
+        return sorted({*names, ".Anton"}) if os.fspath(path) == home else names
+
+    monkeypatch.setattr(os, "listdir", listed)
+
+    private_project.StartGate(tops=frozenset({str(anton_home.parent / ".Anton")})).refuse([anton_home])
+
+
+@posix_only
+def test_a_folder_the_start_gate_cant_list_beside_a_case_variant_refuses_the_start(start_gate_desktop, monkeypatch):
+    # Where a case variant of a name on the way is another account's mount
+    # and the folder can't be listed, the gate can't tell which entry a
+    # lookup finds, so the start is refused.
+    anton_home = start_gate_desktop.anton_home
+
+    def unlisted(path="."):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path))
+
+    monkeypatch.setattr(os, "listdir", unlisted)
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(anton_home.parent / ".Anton")})).refuse([anton_home])
+
+    assert refused.value.reason == "mount_unchecked"
+    assert refused.value.code == (
+        "cowork-server: Cowork won't start, because it could not follow the path of ~/.anton to check that no other "
+        "account's FUSE mount sits at, above or inside it. Start Cowork again"
+    )
 
 
 @posix_only
