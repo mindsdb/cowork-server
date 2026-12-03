@@ -2248,17 +2248,24 @@ def _settings_data_folders(settings: AppSettings) -> list[Path]:
 def _data_folders_read_afresh() -> list[Path]:
     """The data folders the environment and a settings object built now name, which the start gate judges (get_app_settings, load_env_file).
 
-    They are the Cowork home, with every folder in it, such as the scratch
-    folder ``<COWORK_HOME>/tmp``, and ``~/.anton``, which the server finds
-    from the environment at each use; the data vault, which holds saved
-    connections' credentials; and the OAuth state file's folder, which holds
-    connectors' client secrets. The server reads the last two from a fresh
-    settings object at each use (ConnectorSettings, OAuthSettings), so a
-    line the start's load of a ``.env`` file adds to the environment moves
-    them for the rest of the run, as it can move the Cowork home.
+    They are the Cowork home, its scratch folder ``<COWORK_HOME>/tmp`` and
+    ``~/.anton``, which the server finds from the environment at each use;
+    the data vault, which holds saved connections' credentials; and the
+    OAuth state file's folder, which holds connectors' client secrets. The
+    connection test writes a saved connection's credentials in plaintext to
+    the scratch folder for the process it starts. Judging the home covers
+    every folder whose real path is in it, but the user's own link at
+    ``tmp`` leads out of the home, and the gate follows it, as the kernel
+    does, only when it judges that folder by its own path. The server reads
+    the vault and the OAuth state file from a fresh settings object at each
+    use (ConnectorSettings, OAuthSettings), so a line the start's load of a
+    ``.env`` file adds to the environment moves them for the rest of the
+    run, as it can move the Cowork home.
     """
+    home = cowork_home()
     return [
-        cowork_home(),
+        home,
+        home / "tmp",
         Path.home() / ".anton",
         Path(ConnectorSettings().vault_dir),
         Path(OAuthSettings().state_path).parent,

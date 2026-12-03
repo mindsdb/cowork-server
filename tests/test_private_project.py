@@ -9159,26 +9159,35 @@ def test_the_start_gates_refusal_keeps_a_mount_name_another_account_chose_to_one
 
 
 @posix_only
+@pytest.mark.parametrize("folder", _DataFolders._fields)
 @pytest.mark.parametrize("link", ["absolute", "relative"])
 def test_the_start_gate_follows_the_users_link_at_a_data_folder_to_another_accounts_fuse_mount(
-    start_gate_desktop, monkeypatch, link
+    start_gate_desktop, monkeypatch, folder, link
 ):
-    # The Cowork home is the user's own link to a folder on another account's
-    # FUSE mount. The gate follows it as the kernel does, one name at a time,
-    # and refuses the start, naming the mount's top.
-    home = start_gate_desktop.cowork_home
-    mount = home.parent.parent / "mnt"
+    # A data folder is the user's own link to a folder on another account's
+    # FUSE mount, such as a Cowork home kept on another disk, or a scratch
+    # folder <COWORK_HOME>/tmp linked to /tmp, where another account made
+    # the folder it leads to after a restart emptied /tmp. The gate follows
+    # each link as the kernel does, one name at a time, and refuses the
+    # start, naming the mount's top. Before, the scratch folder was judged
+    # only as a folder in the home, by the home's real path, so its link
+    # passed, and the connection test then wrote a saved connection's
+    # credentials in plaintext to that account's program.
+    data_folder = getattr(start_gate_desktop, folder)
+    mount = start_gate_desktop.cowork_home.parent.parent / "mnt"
     (mount / "served").mkdir(parents=True)
-    for entry in sorted(home.rglob("*"), reverse=True):
+    for entry in sorted(data_folder.rglob("*"), reverse=True):
         entry.rmdir()
-    home.rmdir()
-    home.symlink_to(mount / "served" if link == "absolute" else Path("..") / "mnt" / "served")
+    data_folder.rmdir()
+    data_folder.symlink_to(
+        mount / "served" if link == "absolute" else Path(os.path.relpath(mount / "served", data_folder.parent))
+    )
 
     with pytest.raises(private_project.StartRefused) as refused:
         _start_with_the_mount_table(monkeypatch, _root_mount_line(), _fuse_mount_at(mount))
 
     assert refused.value.reason == "others_fuse"
-    assert f" at {mount} sits at, above or inside ~/.cowork," in refused.value.code
+    assert f" at {mount} sits at, above or inside {private_project.shown_from_home(data_folder)}," in refused.value.code
 
 
 @posix_only
