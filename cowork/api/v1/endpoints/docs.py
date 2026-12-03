@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -60,6 +61,9 @@ router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
 
 _KEEPALIVE_S = 15.0
 _POLL_S = 2.0
+# How often a reviewer's stream asks again whether they may still see the doc,
+# as long as the sharing gate's answer cache keeps one (ENG-4337).
+_RECHECK_S = 15.0
 #: Polls in a row that reread the file for a nudged rev under an unchanged
 #: mtime without reaching it, before the stream stops waiting for that rev (a
 #: doc recreated in the same folder, or rewritten with a lower rev, never
@@ -291,8 +295,21 @@ async def add_doc_image(
 async def doc_events(
     project_ref: str, artifact_id: ArtifactIdDep, request: Request, scope: TenantScope = Depends(get_tenant_scope)
 ):
-    _source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=False)
-    return _sse(request, doc_topic(folder), initial=folder, scope=scope)
+    _source, folder, _metadata, is_own = await _resolve(scope, project_ref, artifact_id, write=False)
+
+    async def still_allowed() -> bool:
+        # A reviewer's access can end mid-stream (ENG-4337): only a refusal ends it.
+        try:
+            await _resolve(scope, project_ref, artifact_id, write=False)
+        except HTTPException as refused:
+            return refused.status_code != status.HTTP_404_NOT_FOUND
+        except Exception:
+            return True
+        return True
+
+    return _sse(
+        request, doc_topic(folder), initial=folder, scope=scope, still_allowed=None if is_own else still_allowed
+    )
 
 
 # How a refused or failed Word or PDF export answers, as the artifact export does.
@@ -501,6 +518,7 @@ def _sse(
     initial: Path | None,
     scope: TenantScope | None = None,
     replay: bool = False,
+    still_allowed: Callable[[], Awaitable[bool]] | None = None,
 ) -> StreamingResponse:
     """Hub events for ``topic``; for a doc stream, also catch writes the hub never saw.
 
@@ -511,7 +529,8 @@ def _sse(
     stream also watches the file's mtime and sends the doc when it moved
     without an event for that rev.
     A doc stream (``initial``) needs ``scope``: the file reads run on the file
-    store's threads.
+    store's threads. ``still_allowed`` is asked every _RECHECK_S, and the
+    stream ends once it answers no.
     """
 
     async def poll_mtime(last: int) -> int:
@@ -571,10 +590,14 @@ def _sse(
                 yield _frame("ready", {})
             idle = 0.0
             clock = asyncio.get_running_loop().time
-            last_poll = clock()
+            last_poll = last_check = clock()
             while True:
                 if await request.is_disconnected():
                     return
+                if still_allowed is not None and clock() - last_check >= _RECHECK_S:
+                    last_check = clock()
+                    if not await still_allowed():
+                        return
                 # A queued event is always taken before the poll: the poll sends no
                 # clientId, so it must not answer a write whose nudge is waiting.
                 event = None

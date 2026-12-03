@@ -133,15 +133,17 @@ async def test_list_returns_own_org_artifacts(session, tmp_path, org_mode):
     assert "dash" in [c["slug"] for c in cards]
 
 
-async def test_shared_preview_finds_an_older_image_by_reference_over_http(session, tmp_path, org_mode):
+async def test_shared_preview_finds_an_older_image_by_reference_over_http(session, tmp_path, org_mode, monkeypatch):
     from cowork.server import create_app
-    from cowork.services.artifact_draft_review import disable_draft_review, enable_draft_review
 
     row, folder = _project_with_artifact(session, tmp_path, name="charts", org_id=ORG_A, slug="old-image")
     (folder / "index.html").unlink()
     (folder / "chart.png").write_bytes(b"png")
     (folder / "metadata.json").write_text(json.dumps({"slug": "old-image", "name": "Old chart", "type": "file"}))
     artifact_id, _ = ensure_full_id(folder)
+    from test_artifact_roots import published_identity
+
+    published_identity(ORG_A, artifact_id, USER_A)
     for index in range(ep.LIST_CARDS):
         newer = folder.parent / f"newer-{index}"
         newer.mkdir()
@@ -159,7 +161,12 @@ async def test_shared_preview_finds_an_older_image_by_reference_over_http(sessio
     assert client.post(path, headers=headers, json=ref).status_code == 404
     assert client.post(path, headers=headers, json={"url": "https://view.example/a/old/"}).status_code == 422
 
-    enable_draft_review(folder, org_id=ORG_A, enabled_by=USER_A)
+    allowed = {"yes": True}
+
+    async def check(_key, scope, **_kw):
+        return allowed["yes"] and scope.user_id == USER_A2
+
+    monkeypatch.setattr("cowork.services.artifact_visibility.sharing_allows", check)
     response = client.post(path, headers=headers, json=ref)
     assert response.status_code == 200, response.text
     preview = response.json()
@@ -167,7 +174,7 @@ async def test_shared_preview_finds_an_older_image_by_reference_over_http(sessio
     assert preview["ext"] == ".png" and preview["draftUrl"].endswith("/chart.png")
     assert client.post(path, headers=other_org, json=ref).status_code == 404
 
-    assert disable_draft_review(folder)
+    allowed["yes"] = False
     assert client.post(path, headers=headers, json=ref).status_code == 404
 
 
@@ -453,13 +460,22 @@ async def _sent_body(response) -> bytes:
     return b"".join(sent)
 
 
-async def _grant_draft_review(session, tmp_path, monkeypatch, *, slug="dash", org_id=ORG_A):
-    """Own an artifact and open it for same-org review, the way the owner does.
+def _sharing_rule_allows(monkeypatch, key: str, *viewers: str) -> list:
+    """MindsHub's check answering that the rule under ``key`` lets
+    ``viewers`` in (ENG-4337). Returns the (key, viewer) pairs asked."""
+    asked = []
 
-    The grant is the whole point of these tests: a project is org-shared but the
-    conversation workspace under it is private (ENG-1910), so without an owner
-    action a co-member cannot see the artifact at all.
-    """
+    async def check(rule_key, scope, **_kw):
+        asked.append((rule_key, scope.user_id))
+        return rule_key == key and scope.user_id in viewers
+
+    monkeypatch.setattr("cowork.services.artifact_visibility.sharing_allows", check)
+    return asked
+
+
+async def _shared_with_reviewer(session, tmp_path, monkeypatch, *, slug="dash", org_id=ORG_A):
+    """Own an artifact, turn its comments on, and have its MindsHub sharing
+    rule let USER_A2 in. Without the rule a co-member can't see it at all."""
     row, folder = _project_with_artifact(
         session, tmp_path, name="mine", org_id=org_id, slug=slug
     )
@@ -480,13 +496,14 @@ async def _grant_draft_review(session, tmp_path, monkeypatch, *, slug="dash", or
         str(row.id), card["id"], _scoped(session, org_id).scope
     )
     assert enabled.enabled is True
+    _sharing_rule_allows(monkeypatch, card["artifactKey"], USER_A2)
     return row, folder, card
 
 
 async def test_same_org_reviewer_can_preview_but_cannot_edit_source(
     session, tmp_path, org_mode, monkeypatch
 ):
-    row, _folder, card = await _grant_draft_review(session, tmp_path, monkeypatch)
+    row, _folder, card = await _shared_with_reviewer(session, tmp_path, monkeypatch)
     with Session(session.get_bind()) as reviewer_session:
         reviewer = _scoped(reviewer_session, ORG_A, user_id=USER_A2)
         entry = await workspace_ep.artifact_review_entry(str(row.id), card["id"], reviewer.scope)
@@ -526,10 +543,46 @@ async def test_ungranted_draft_stays_invisible_to_a_co_member(session, tmp_path,
             assert err.value.status_code == 404
 
 
+async def test_comments_access_opens_the_draft_to_nobody(session, tmp_path, org_mode, monkeypatch):
+    """ENG-4337: turning comments on writes no review marker, and a co-member
+    the sharing rule doesn't name still gets 404."""
+    row, folder, card = await _shared_with_reviewer(session, tmp_path, monkeypatch)
+    assert not (folder / ".revisions" / "draft-review.json").exists()
+    _sharing_rule_allows(monkeypatch, card["artifactKey"])
+    with Session(session.get_bind()) as reviewer_session:
+        with pytest.raises(HTTPException) as err:
+            await workspace_ep.artifact_review_entry(
+                str(row.id), card["id"], _scoped(reviewer_session, ORG_A, user_id=USER_A2).scope
+            )
+    assert err.value.status_code == 404
+
+
+async def test_a_leftover_review_marker_grants_nothing(session, tmp_path, org_mode, monkeypatch):
+    """A draft-review.json an older build wrote is inert."""
+    from cowork.services.artifact_journal import write_journal_file
+
+    row, folder = _project_with_artifact(session, tmp_path, name="mine", org_id=ORG_A, slug="dash")
+    artifact_id, _metadata = ensure_full_id(folder)
+    write_journal_file(folder, "draft-review.json", content=json.dumps(
+        {"version": 1, "scope": "organization", "orgId": ORG_A, "enabledBy": USER_A}
+    ).encode())
+    with Session(session.get_bind()) as reviewer_session:
+        reviewer = _scoped(reviewer_session, ORG_A, user_id=USER_A2)
+        for call in (
+            workspace_ep.artifact_review_entry(str(row.id), artifact_id, reviewer.scope),
+            workspace_ep.serve_private_draft(
+                str(row.id), artifact_id, "index.html", MagicMock(query_params={}), reviewer.scope
+            ),
+        ):
+            with pytest.raises(HTTPException) as err:
+                await call
+            assert err.value.status_code == 404
+
+
 async def test_reviewer_cannot_provision_draft_review(session, tmp_path, org_mode, monkeypatch):
     """Provisioning mints an auth rule and reopens a private workspace, so it is
     the owner's decision. A reviewer's client reads `review` instead."""
-    row, _folder, card = await _grant_draft_review(session, tmp_path, monkeypatch)
+    row, _folder, card = await _shared_with_reviewer(session, tmp_path, monkeypatch)
     with Session(session.get_bind()) as reviewer_session:
         with pytest.raises(HTTPException) as err:
             await workspace_ep.enable_artifact_comments(
@@ -578,7 +631,7 @@ async def test_a_comparison_sides_draft_is_never_opened_to_the_org(session, tmp_
 async def test_same_org_reviewer_receives_the_current_revision_for_comments(
     session, tmp_path, org_mode, monkeypatch
 ):
-    row, _folder, card = await _grant_draft_review(session, tmp_path, monkeypatch)
+    row, _folder, card = await _shared_with_reviewer(session, tmp_path, monkeypatch)
     with Session(session.get_bind()) as reviewer_session:
         result = await workspace_ep.artifact_review_entry(
             str(row.id),
@@ -595,7 +648,7 @@ async def test_same_org_reviewer_receives_the_current_revision_for_comments(
 async def test_fullstack_draft_preview_cannot_read_backend_source(
     session, tmp_path, org_mode, monkeypatch
 ):
-    row, folder, _card = await _grant_draft_review(session, tmp_path, monkeypatch, slug="app")
+    row, folder, _card = await _shared_with_reviewer(session, tmp_path, monkeypatch, slug="app")
     (folder / "static").mkdir()
     (folder / "index.html").replace(folder / "static" / "index.html")
     (folder / "static" / "app.js").write_text("console.log('safe')")
@@ -628,7 +681,7 @@ async def test_fullstack_draft_preview_cannot_read_backend_source(
 async def test_fullstack_draft_preview_refuses_a_root_level_primary(
     session, tmp_path, org_mode, monkeypatch
 ):
-    row, folder, _card = await _grant_draft_review(
+    row, folder, _card = await _shared_with_reviewer(
         session, tmp_path, monkeypatch, slug="legacy-app"
     )
     (folder / "backend.py").write_text("API_SECRET = 'server-only'")
@@ -974,7 +1027,7 @@ async def test_reviewer_cannot_delete_an_owners_artifact(
     """A granted reviewer sees the artifact, so the delete is refused as 403 —
     not hidden as a 404, which would read as "already gone" to a client that is
     looking at the draft."""
-    row, folder, card = await _grant_draft_review(session, tmp_path, monkeypatch)
+    row, folder, card = await _shared_with_reviewer(session, tmp_path, monkeypatch)
 
     async def revoke(identifier, scope):
         pytest.fail("A reviewer must never reach the policy mutation")

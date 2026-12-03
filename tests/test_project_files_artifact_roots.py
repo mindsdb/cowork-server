@@ -124,6 +124,23 @@ def _put_artifact(api, org_id: str, user: str, project_path: Path, root: str, sl
         assert response.status_code == 200, response.text
 
 
+def _owned_shared_folders(org_id: str, project_path: Path, owner: str, *slugs: str) -> None:
+    """Owner rows for shared-root folders, as a turn's claim records them:
+    without one nobody may list a shared-root folder (ENG-4337)."""
+    from cowork.models.shared_resource import SharedResourceAttribution
+    from cowork.services.artifact_ownership import artifact_resource_key
+    from cowork.services.shared_resources import ARTIFACT
+
+    with Session(_engine()) as raw:
+        for slug in slugs:
+            raw.add(SharedResourceAttribution(
+                org_id=org_id, resource_kind=ARTIFACT,
+                resource_key=artifact_resource_key(_project_id(org_id, project_path), slug),
+                created_by_id=owner, updated_by_id=owner,
+            ))
+        raw.commit()
+
+
 def _slugs(api, org_id: str, user: str, query: str = "") -> list[str]:
     response = api.get(f"/api/v1/artifacts/{query}", headers=_headers(org_id, user))
     assert response.status_code == 200, response.text
@@ -139,13 +156,16 @@ def test_a_put_into_a_projects_artifacts_root_holds_it_so_the_list_shows_the_fol
     path = _project(client, org)
     held_roots()
 
+    # The PUT that creates the folder makes Alice its owner.
     _put_artifact(client, org, ALICE, path, ".anton/artifacts", "handmade")
 
     project_id = _project_id(org, path)
     assert held_roots_of(org) == {HeldRoot(project_id, None)}
     metadata = path / ".anton" / "artifacts" / "handmade" / "metadata.json"
     assert _sort_times(org) == {SortTime(project_id, None, "handmade", _mtime(metadata))}
-    assert _slugs(client, org, BOB) == ["handmade"]
+    assert _slugs(client, org, ALICE) == ["handmade"]
+    # A co-member sees it only once its sharing rule lets them in (ENG-4337).
+    assert _slugs(client, org, BOB) == []
 
 
 def test_a_put_into_the_owners_conversation_workspace_holds_its_legacy_root(client, org, held_roots):  # noqa: F811
@@ -238,6 +258,8 @@ def test_a_later_put_of_metadata_json_moves_its_folder_to_the_top_of_the_list(
     for slug, mtime in (("first", 1_000_000.0), ("second", 2_000_000.0)):
         _write_artifact(path / root, slug)
         os.utime(path / root / slug / "metadata.json", (mtime, mtime))
+    if not legacy:
+        _owned_shared_folders(org, path, ALICE, "first", "second")
     held_roots()
     query = f"?project_id={_project_id(org, path)}"
     assert _slugs(client, org, ALICE, query) == ["second", "first"]
@@ -322,6 +344,8 @@ def test_a_failed_hold_is_logged_and_leaves_the_written_file(client, org, caplog
     root = _artifacts_root(conversation_id)
     project_id = _project_id(org, path)
     _write_artifact(path / root, "handmade")
+    if not legacy:
+        _owned_shared_folders(org, path, ALICE, "handmade")
 
     with _held_root_inserts_fail(), caplog.at_level(logging.ERROR, logger=project_files.logger.name):
         response = _put(client, org, ALICE, path, f"{root}/handmade/index.html", "<p>edited</p>")
@@ -444,6 +468,8 @@ def test_a_delete_of_a_folders_metadata_json_drops_its_sort_time(
     for slug, mtime in (("kept", 1_000_000.0), ("unlisted", 2_000_000.0)):
         _write_artifact(path / root, slug)
         os.utime(path / root / slug / "metadata.json", (mtime, mtime))
+    if not legacy:
+        _owned_shared_folders(org, path, ALICE, "kept", "unlisted")
     held_roots()
     project_id = _project_id(org, path)
     logged = owned_logger(project_files.logger.name, level=logging.WARNING)
@@ -472,6 +498,8 @@ def test_a_put_of_metadata_json_during_the_delete_keeps_its_folders_sort_time(
     conversation_id = _conversation(org, path, ALICE) if legacy else None
     root = _artifacts_root(conversation_id)
     _write_artifact(path / root, "chart")
+    if not legacy:
+        _owned_shared_folders(org, path, ALICE, "chart")
     metadata = path / root / "chart" / "metadata.json"
     os.utime(metadata, (1_000_000.0, 1_000_000.0))
     held_roots()
@@ -513,6 +541,7 @@ def test_a_delete_of_a_file_that_is_no_folders_metadata_json_drops_no_sort_time(
     card, so the DELETE of any other file leaves every row as it was."""
     path = _project(client, org)
     _write_artifact(path / ".anton" / "artifacts", "chart")
+    _owned_shared_folders(org, path, ALICE, "chart")
     (path / rel).parent.mkdir(parents=True, exist_ok=True)
     (path / rel).write_text("{}")
     held_roots()
@@ -531,6 +560,7 @@ def test_a_delete_of_an_artifact_folder_is_refused_and_keeps_its_sort_time(clien
     its metadata.json goes."""
     path = _project(client, org)
     _write_artifact(path / ".anton" / "artifacts", "chart")
+    _owned_shared_folders(org, path, ALICE, "chart")
     held_roots()
     before = _sort_times(org)
 
@@ -552,6 +582,8 @@ def test_a_failed_drop_is_logged_and_the_delete_still_succeeds(
     conversation_id = _conversation(org, path, ALICE) if legacy else None
     root = _artifacts_root(conversation_id)
     _write_artifact(path / root, "unlisted")
+    if not legacy:
+        _owned_shared_folders(org, path, ALICE, "unlisted")
     held_roots()
     project_id = _project_id(org, path)
     logged = owned_logger(project_files.logger.name, level=logging.WARNING)

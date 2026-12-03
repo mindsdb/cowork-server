@@ -904,6 +904,15 @@ def test_held_root_rows_never_returns_a_co_members_legacy_row(tmp_path, org_depl
     assert held(None) == {shared, HeldRoot(project.id, nobodys)}
 
 
+def _owned(project, slug: str, owner: str) -> None:
+    """The owner record a turn's claim writes: a shared-root folder no one
+    owns opens to nobody (ENG-4337)."""
+    from cowork.services import artifact_ownership
+
+    with scoped(project.org_id, owner) as session:
+        artifact_ownership.record_artifact_owner(session, project.id, slug, owner, action="create")
+
+
 def _slugs(http, path: str, *, org_id: str, user_id: str = OWNER) -> set[str]:
     """The slugs of the cards `path` lists for `user_id`."""
     response = http.get(path, headers=_headers(org_id, user_id))
@@ -921,6 +930,8 @@ def test_the_list_trusts_the_rows_except_for_the_projects_the_backfill_could_not
     read, unread = make_project(tmp_path, org_id), make_project(tmp_path, org_id)
     write_artifact(project_root(read).base, "from-a-row")
     write_artifact(project_root(unread).base, "walked")
+    _owned(read, "from-a-row", OWNER)
+    _owned(unread, "walked", OWNER)
     with monkeypatch.context() as failing:
         _failing_scandir(failing, unreadable=project_root(unread).base)
         run_held_root_backfill(try_lock=_no_lock, project_ids=[read.id, unread.id])
@@ -933,9 +944,10 @@ def test_the_list_trusts_the_rows_except_for_the_projects_the_backfill_could_not
     assert _slugs(client, "/api/v1/artifacts/", org_id=org_id) == {"from-a-row", "walked", "walked-old"}
     assert _slugs(client, f"/api/v1/artifacts/?project_id={read.id}", org_id=org_id) == {"from-a-row"}
     assert _slugs(client, f"/api/v1/artifacts/?project_id={unread.id}", org_id=org_id) == {"walked", "walked-old"}
+    # OWNER's shared-base folder isn't the co-member's to see (ENG-4337).
     assert _slugs(
         client, f"/api/v1/artifacts/?project_id={unread.id}", org_id=org_id, user_id=CO_MEMBER
-    ) == {"walked", "co-members"}
+    ) == {"co-members"}
 
 
 def test_a_sentinel_value_it_cannot_read_reads_as_no_sentinel(tmp_path, org_deployment, backfill_pending, caplog):
@@ -1017,6 +1029,7 @@ def test_a_held_row_never_shows_a_project_in_another_partition(
         write_artifact(project_root(elsewhere).base, "in-another-partition")
         home = make_project(tmp_path, org_id)
         write_artifact(project_root(home).base, "ours")
+        _owned(home, "ours", OWNER)
         walked = _walked(monkeypatch)
         run_held_root_backfill(try_lock=_no_lock, project_ids=[elsewhere.id, home.id])
         assert walked == [home.id]

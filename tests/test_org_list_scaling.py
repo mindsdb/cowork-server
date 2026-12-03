@@ -61,6 +61,23 @@ def client() -> Iterator:
         get_app_settings.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def every_artifact_shared_with_every_member(monkeypatch):
+    """These tests pin how the list reads its roots, so every artifact's
+    sharing rule lets every member in; who may see each card is pinned in
+    test_a_co_member_lists_no_unshared_artifact and test_artifact_sharing_gate."""
+    from cowork.services import artifact_visibility
+
+    async def everyone(keys, _scope, **_kw):
+        return set(keys)
+
+    monkeypatch.setattr(artifact_visibility, "identities", lambda _s, ids: {i: artifact_visibility.Identity(f"artifact/{i}", "") for i in ids})
+    monkeypatch.setattr(artifact_visibility, "sharing_allows_many", everyone)
+    from test_artifact_locations import bind_stub_aliases_to_folder_owners
+
+    bind_stub_aliases_to_folder_owners(monkeypatch)
+
+
 @pytest.fixture()
 def org() -> str:
     """A fresh organization per test, so sizes never mix across tests."""
@@ -569,10 +586,31 @@ def test_the_list_shows_the_same_cards_through_the_held_rows(client, org, held_r
 
     assert through_rows == walked
     shown = {card["slug"] for card in walked[("/api/v1/artifacts/", ALICE)]}
+    # A folder nobody owns opens to nobody, whatever its rule (ENG-4337).
     assert shown == {
-        "alices-chart", "bobs-chart", "nobodys-chart", "alices-old-chart", "bobs-other-chart",
-        "alices-other-old-chart",
+        "alices-chart", "bobs-chart", "alices-old-chart", "bobs-other-chart", "alices-other-old-chart",
     }
+
+
+def test_a_co_member_lists_no_unshared_artifact(client, org, held_roots, monkeypatch):
+    """ENG-4337: with no sharing rule letting them in, each member lists only
+    their own artifacts, through the walk and through the held rows."""
+    from cowork.services import artifact_visibility
+
+    async def nobody(_keys, _scope, **_kw):
+        return set()
+
+    monkeypatch.setattr(artifact_visibility, "sharing_allows_many", nobody)
+    _seed_every_kind_of_root(client, org)
+
+    def shown(viewer: str) -> set[str]:
+        return {card["slug"] for card in client.get("/api/v1/artifacts/", headers=_headers(org, viewer)).json()}
+
+    for _ in range(2):
+        assert shown(BOB) == {"bobs-chart", "bobs-other-chart", "bobs-old-chart"}
+        assert shown(ALICE) == {"alices-chart", "alices-old-chart", "alices-other-old-chart"}
+        assert shown(CAROL) == set()
+        held_roots()
 
 
 def test_a_held_row_never_shows_a_co_members_workspace_or_another_organizations_project(

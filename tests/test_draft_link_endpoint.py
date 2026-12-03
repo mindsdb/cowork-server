@@ -22,7 +22,6 @@ from cowork.draft_host import app as draft_app_module
 from cowork.draft_host.app import create_draft_app
 from cowork.draft_host.token import verify_draft_token
 from cowork.server import create_app
-from cowork.services.artifact_draft_review import disable_draft_review
 from cowork.services.artifact_identity import ensure_full_id
 
 import test_artifacts_api_tenancy as tenancy
@@ -310,15 +309,15 @@ async def test_an_owner_link_opens_through_the_real_review(session, tmp_path):
 
 
 @real_review
-async def test_a_reviewer_link_stops_opening_when_the_grant_is_withdrawn(session, tmp_path, monkeypatch):
-    row, folder, card = await tenancy._grant_draft_review(session, tmp_path, monkeypatch)
+async def test_a_reviewer_link_stops_opening_when_the_sharing_rule_drops_them(session, tmp_path, monkeypatch):
+    row, folder, card = await tenancy._shared_with_reviewer(session, tmp_path, monkeypatch)
     with Session(session.get_bind()) as reviewer_session:
         reviewer = tenancy._scoped(reviewer_session, tenancy.ORG_A, tenancy.USER_A2)
         url = await _issue_link(row, card["id"], reviewer)
     draft = TestClient(create_draft_app(), base_url=f"https://{DRAFT_HOST}")
     assert draft.get(_on_the_draft_host(url), headers=FETCH).status_code == 200
 
-    assert disable_draft_review(folder) is True
+    tenancy._sharing_rule_allows(monkeypatch, card["artifactKey"])
 
     assert draft.get(_on_the_draft_host(url), headers=FETCH).status_code == 404
 

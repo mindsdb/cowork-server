@@ -708,6 +708,35 @@ class _RemoteArtifactsDir:
     # The conversation's creator, recorded in org mode as the owner of each
     # artifact the turn creates.
     creator: str | None
+    # When this was read, before the turn's before-snapshot, on the database
+    # clock (artifact_ownership.turn_clock); None outside org mode or on failure.
+    started_at: datetime | None = None
+
+
+def _channel_owner(session, conv_id) -> str | None:
+    """A channel conversation has no creator: its binding's creator owns its
+    artifacts (channels.channel_artifact_owner). None on any failure."""
+    from cowork.services.channels import channel_artifact_owner
+
+    try:
+        return channel_artifact_owner(session, conv_id)
+    except Exception:
+        logger.warning("Could not read a channel conversation's binding", exc_info=True)
+        return None
+
+
+def _turn_clock(session) -> datetime | None:
+    """artifact_ownership.turn_clock in org mode; None elsewhere or on failure
+    (the turn end then keeps first-writer-wins)."""
+    if not getattr(getattr(session, "scope", None), "org_mode", False):
+        return None
+    from cowork.services.artifact_ownership import turn_clock
+
+    try:
+        return turn_clock(session)
+    except Exception:
+        logger.warning("Could not read the turn's start on the database clock", exc_info=True)
+        return None
 
 
 @dataclass(frozen=True)
@@ -2753,7 +2782,8 @@ class ResponsesHandler:
                 base=project_artifacts_base(conversation.project.path),
                 project_id=str(conversation.project_id) if conversation.project_id else None,
                 project_name=conversation.project.name,
-                creator=conversation.created_by,
+                creator=conversation.created_by or _channel_owner(session, conv_id),
+                started_at=_turn_clock(session),
             )
         except Exception:
             logger.exception(
@@ -3213,6 +3243,7 @@ class ResponsesHandler:
                             listed_ids=changes.listed_ids,
                             sort_times=changes.sort_times,
                             untimed=changes.untimed,
+                            turn_started_at=directory.started_at,
                         ),
                         scope=scope,
                     )

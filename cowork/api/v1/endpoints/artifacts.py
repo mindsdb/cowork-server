@@ -373,9 +373,8 @@ async def _cards_for(
     cards = found.cards if include_widgets else [
         card for card in found.cards if not is_widget(card.card.display)
     ]
-    return await run_db(
-        partial(_card_capabilities, sources=found.sources, cards=cards), scope=scope
-    )
+    gated = await run_db(partial(_gated_cards, sources=found.sources, cards=cards), scope=scope)
+    return await _visible_cards(scope, gated)
 
 
 def _ask_for_location_checks(scope: TenantScope, *, roots: tuple[ProjectArtifacts, ...]) -> None:
@@ -443,12 +442,87 @@ def _card_capabilities(session, *, sources, cards: list[_FoundCard]) -> list[Art
             )
     plain = [found.card for found in cards]
     _mark_received_live_apps(session, cards_by_base=cards_by_base, by_base=by_base, cards=plain)
-    # An artifact its owner kept to themselves ("Only me") is not listed to
-    # the other members of its project (ENG-4943).
-    from cowork.services.artifact_owner_choice import owner_only_hidden
+    return plain
 
-    hidden = owner_only_hidden(session, [card.id for card in plain])
-    return [card for card in plain if card.id not in hidden] if hidden else plain
+
+class _GatedCards(NamedTuple):
+    """The cards and, when the sharing gate applies, each non-owned card's
+    access settled from its owner's choice or the rule keys to ask MindsHub
+    about, by the card's place in ``cards``: two folders can carry one id."""
+
+    cards: list[ArtifactCard]
+    keys: dict[int, tuple[str, ...]]
+    gated: bool
+    settled: dict[int, bool] = {}
+    # Each card's stable ``artifact/<uuid>`` key: the only rule comments go by.
+    stable: dict[int, str] = {}
+
+
+def _gated_cards(session, *, sources, cards: list[_FoundCard]) -> _GatedCards:
+    """_card_capabilities, plus what the sharing gate needs (ENG-4337) in the
+    same database unit: each non-owned card's identity alias and its owner's
+    recorded choice, settled where that choice decides
+    (artifact_visibility.decide)."""
+    from cowork.services.artifact_visibility import decide, identities, legacy_rule_key, owner_choices, sharing_applies
+
+    plain = _card_capabilities(session, sources=sources, cards=cards)
+    if not sharing_applies(session.scope):
+        return _GatedCards(plain, {}, False)
+    others = [(index, card) for index, card in enumerate(plain) if not _owns_card(card)]
+    found = identities(session, [card.id for _, card in others]) if others else {}
+    choices = owner_choices(session, [identity.key for identity in found.values()])
+    keys: dict[int, tuple[str, ...]] = {}
+    settled: dict[int, bool] = {}
+    stable: dict[int, str] = {}
+    for index, card in others:
+        owner = (card.capabilities or {}).get("ownerUserId")
+        identity = found.get(card.id)
+        if identity is not None:
+            stable[index] = identity.key
+        choice = choices.get(identity.key) if identity else None
+        legacy = legacy_rule_key(card.report_id, owner) if choice is None else ""
+        decision = decide(identity=identity, choice=choice, owner=owner, legacy_key=legacy)
+        if decision.settled is not None:
+            settled[index] = decision.settled
+        else:
+            keys[index] = decision.keys
+    return _GatedCards(plain, keys, True, settled, stable)
+
+
+def _owns_card(card: ArtifactCard) -> bool:
+    # The recorded owner, or a legacy folder's conversation creator
+    # (artifact_ownership), as the review lookup reads it.
+    return (card.capabilities or {}).get("role") == "owner"
+
+
+async def _visible_cards(scope: TenantScope, gated: _GatedCards) -> list[ArtifactCard]:
+    """The caller's own cards, and the others MindsHub's sharing rule lets
+    them see: one check-batch call per MAX_ARTIFACTS_PER_CHECK such keys."""
+    if not gated.gated:
+        return gated.cards
+    from cowork.services.artifact_visibility import sharing_allows_many
+
+    wanted = [key for keys in gated.keys.values() for key in keys]
+    allowed = await sharing_allows_many(wanted, scope) if wanted else set()
+    shown = []
+    for index, card in enumerate(gated.cards):
+        if _owns_card(card):
+            shown.append(card)
+        elif gated.settled.get(index) or any(key in allowed for key in gated.keys.get(index, ())):
+            # As the review says: only the stable rule lets a non-owner comment.
+            card.capabilities = {**(card.capabilities or {}), "canComment": gated.stable.get(index) in allowed}
+            shown.append(card)
+    # Nobody owns an unknown-owner card, so only a rule could show it; the
+    # rest stay hidden (fail closed), counted once per list to size the gap.
+    hidden = sum(1 for card in gated.cards if (card.capabilities or {}).get("ownerUnknown")) - sum(
+        1 for card in shown if (card.capabilities or {}).get("ownerUnknown")
+    )
+    if hidden:
+        logger.warning(
+            "artifacts with no recorded owner hidden from a list",
+            extra={"event": "artifact_list_owner_unknown", "count": hidden, "org_id": scope.org_id},
+        )
+    return shown
 
 
 def _mark_received_live_apps(
@@ -1037,12 +1111,12 @@ async def take_down_credential(scope: TenantScope) -> tuple[str, str]:
 
 
 async def resolve_artifact_for_request(
-    scope: TenantScope, ref: _ArtifactDeleteRef, *, project_id: UUID, hide_owner_only: bool = True
+    scope: TenantScope, ref: _ArtifactDeleteRef, *, project_id: UUID, enforce_sharing: bool = True
 ) -> tuple[ProjectArtifacts, Path]:
     """The root and folder of one artifact of one project the caller may at
     least review, by its id or (older desktop clients) its folder name; 404
-    when there is none. ``hide_owner_only`` off finds an artifact its owner
-    kept to themselves too, for the project owner's removal of it."""
+    when there is none. ``enforce_sharing`` off skips the sharing gate, for
+    the project owner's removal of someone else's artifact."""
     project_id = UUID(str(project_id))
     # New clients address deletion by artifact id. Keep the slug fallback for
     # older desktop clients, but never use it when the caller supplied a UUID:
@@ -1065,7 +1139,7 @@ async def resolve_artifact_for_request(
         from cowork.api.v1.artifact_scope import review_artifact_for_request
 
         source, folder, _metadata, _is_own = await review_artifact_for_request(
-            scope, project_ref, artifact_id, hide_owner_only=hide_owner_only
+            scope, project_ref, artifact_id, enforce_sharing=enforce_sharing
         )
     else:
         # The legacy name is compared with entries discovered under each
@@ -1079,6 +1153,20 @@ async def resolve_artifact_for_request(
     if source is None or folder is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
     return source, folder
+
+
+def _org_admin(scope: TenantScope, principal: Principal | None) -> bool:
+    """The request's own org admin, who must find an ownerless artifact to
+    delete it (D7) past the sharing gate."""
+    from cowork.principal import can_manage_org
+
+    return bool(
+        isinstance(principal, Principal)
+        and scope.org_mode
+        and principal.user_id == scope.user_id
+        and principal.org_id == scope.org_id
+        and can_manage_org(principal)
+    )
 
 
 async def delete_artifact_for_request(
@@ -1104,9 +1192,18 @@ async def delete_artifact_for_request(
 
     project_id = UUID(str(project_id))
     ref = slug if isinstance(slug, _ArtifactDeleteRef) else _artifact_delete_ref(slug)
-    source, folder = await resolve_artifact_for_request(
-        scope, ref, project_id=project_id, hide_owner_only=not removed_by_project_owner
-    )
+    bypassed = False
+    try:
+        source, folder = await resolve_artifact_for_request(
+            scope, ref, project_id=project_id, enforce_sharing=not removed_by_project_owner
+        )
+    except HTTPException as refused:
+        # An org admin may still find an ownerless artifact to delete it (D7);
+        # an owned one stays a 404 to them, as to any non-owner.
+        if refused.status_code != status.HTTP_404_NOT_FOUND or not _org_admin(scope, principal):
+            raise
+        source, folder = await resolve_artifact_for_request(scope, ref, project_id=project_id, enforce_sharing=False)
+        bypassed = True
     artifact_id = UUID(ref.artifact_id).hex if ref.artifact_id is not None else None
     folder_name = _artifact_folder_name(source, folder)
 
@@ -1115,6 +1212,9 @@ async def delete_artifact_for_request(
         may_delete_ownerless_artifact,
         require_artifact_owner,
     )
+    from cowork.services.artifact_visibility import is_owner, sharing_applies
+
+    by_name = ref.artifact_id is None and sharing_applies(scope)
 
     def owner_decision(unit) -> bool:
         # One resolution for both decisions, so they cannot disagree.
@@ -1129,6 +1229,10 @@ async def delete_artifact_for_request(
         admin_delete = may_delete_ownerless_artifact(
             unit, source, folder_name, principal, resolution=resolution
         )
+        # Found past the sharing gate (an admin's retry, or by name, which
+        # never went through it): anyone else gets the 404 the gate gives.
+        if (bypassed or by_name) and not admin_delete and not is_owner(resolution.owner_user_id, scope):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
         if not admin_delete:
             require_artifact_owner(unit, source, folder_name, resolution=resolution)
         return admin_delete
@@ -1209,9 +1313,9 @@ async def delete_artifact_for_request(
     from cowork.services.artifact_ownership import forget_artifact_owner
 
     # After the bytes are gone: a later artifact with the same slug starts with
-    # its own owner (a no-op outside org mode). Best-effort; a stale row is
-    # replaced on rekey and never grants anything to a folder that does not
-    # exist.
+    # its own owner (a no-op outside org mode). Best-effort: a row left behind
+    # grants nothing while no folder exists, and a turn end replaces it only on
+    # server-side evidence (artifact_ownership.replace_stale_artifact_owner).
     try:
         await run_db(
             lambda unit: forget_artifact_owner(unit, source, folder_name, actor_id=str(scope.user_id)),

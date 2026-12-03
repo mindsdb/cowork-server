@@ -32,6 +32,7 @@ from cowork.services.artifact_locations import (
     record_checked_folders,
 )
 from cowork.services.artifact_metadata import ArtifactMetadata
+from cowork.services.artifact_visibility import Choice, Identity
 from cowork.services.artifact_roots import (
     RootsPlan,
     discover_roots,
@@ -157,10 +158,8 @@ def _canonical_or_400(artifact_id: str) -> str:
 class ResolvedArtifact(NamedTuple):
     """An artifact folder the caller may at least review.
 
-    `is_own` false means the bytes sit in a co-member's private conversation
-    workspace and the only reason resolution succeeded is the owner's
-    draft-review grant on that artifact: the caller is a reviewer, and no
-    route may let them mutate anything.
+    `is_own` false means the caller is a reviewer whom the artifact's MindsHub
+    sharing rule lets in (ENG-4337): no route may let them mutate anything.
     """
 
     source: ProjectArtifacts
@@ -181,6 +180,64 @@ def _read_nothing(_artifact: ResolvedArtifact) -> None:
     return None
 
 
+class _Pending(NamedTuple):
+    """A found artifact whose read waits for the sharing check (_authorized),
+    with the report id its publish record keeps, for a rule from before
+    stable ids."""
+
+    report_id: str = ""
+
+
+class _Gate(NamedTuple):
+    """The sharing gate of one lookup (ENG-4337): whether it applies, the
+    row's folder when the database unit already found the caller owns it,
+    the caller's conversations, whose legacy roots are theirs by path, the
+    artifact's identity alias and its owner's recorded choice, and
+    MindsHub's answer on the stable key once asked."""
+
+    applies: bool = False
+    # The caller's own check decides instead (enforce_sharing off): a
+    # co-member's legacy folder is found too.
+    unrestricted: bool = False
+    owned: tuple[Path, str] | None = None
+    conversations: frozenset[UUID] = frozenset()
+    identity: Identity | None = None
+    choice: Choice | None = None
+    stable: bool | None = None
+
+    @property
+    def asks_the_stable_key(self) -> bool:
+        return self.identity is not None and (self.choice is None or self.choice.asks_the_rule)
+
+    @property
+    def lets_in_before_the_owner_read(self) -> bool:
+        """MindsHub's stable rule already let the caller in and nothing the
+        owner chose overrides it, or the owner chose public or a website; the
+        owner is still read (_authorized)."""
+        if self.identity is not None and self.choice is not None and self.choice.open_to_the_org:
+            return True
+        return bool(self.stable) and self.asks_the_stable_key
+
+    def trusts(self, artifact: ResolvedArtifact) -> bool:
+        if not self.applies:
+            return True
+        if self.owned == (Path(artifact.source.base), artifact.folder.name):
+            return True
+        from cowork.services.artifact_ownership import _legacy_conversation_id
+
+        return _legacy_conversation_id(artifact.source) in self.conversations
+
+
+def _reviewed(artifact: ResolvedArtifact, read: Callable[[ResolvedArtifact], T], gate: _Gate) -> ReviewedRead:
+    """``read`` now when the gate trusts the folder, else after the check,
+    which reads the folder's owner first (_authorized)."""
+    if gate.trusts(artifact):
+        return ReviewedRead(artifact, read(artifact))
+    from cowork.services.artifact_visibility import published_report_id
+
+    return ReviewedRead(artifact, _Pending(published_report_id(artifact.folder, artifact.metadata.primary)))
+
+
 class _Lookup(NamedTuple):
     """The database half of one artifact lookup: the request's roots plan,
     and the artifact's location row, if any, with the one root that row
@@ -192,6 +249,7 @@ class _Lookup(NamedTuple):
     source: ProjectArtifacts | None = None
     own: bool = False
     in_plan: bool = False
+    gate: _Gate = _Gate()
 
     @property
     def serves(self) -> bool:
@@ -207,8 +265,8 @@ def _lookup_for_request(session: ScopedSession, *, project_ref: str, artifact_id
     the one the request names and the id is not conflicted. Its root is
     rebuilt from that project's row, and a legacy conversation root counts as
     the caller's own only when the conversation is theirs; otherwise the
-    folder is a co-member's and needs the owner's review grant, the same as a
-    scan that finds it. A row naming another project of the organization is
+    folder is a co-member's and needs the sharing check, the same as a scan
+    that finds it. A row naming another project of the organization is
     opened too, never served, so the lookup learns whether its folder still
     holds the id."""
     plan = _plan_for_project_ref(session, project_ref=project_ref)
@@ -239,25 +297,23 @@ class _Opened(NamedTuple):
 
 
 def _open_recorded(
-    lookup: _Lookup, *, artifact_id: str, org_id: str | None, read: Callable[[ResolvedArtifact], T],
+    lookup: _Lookup, *, artifact_id: str, read: Callable[[ResolvedArtifact], T],
 ) -> _Opened:
     """The file store half of a lookup by its location row: one root, one
-    folder, its metadata, then `read` when that folder answers the request.
-    Runs on a file store thread (run_efs)."""
-    from cowork.services.artifact_draft_review import draft_review_allows
-
+    folder, its metadata, then `read` when that folder answers the request
+    and the gate trusts it (_reviewed). Runs on a file store thread (run_efs)."""
     recorded = resolve_recorded_folder(lookup.source, lookup.row.location.slug, artifact_id)
     if recorded.check is not FolderCheck.HOLDS or not lookup.serves:
         return _Opened(recorded.check)
-    if lookup.own:
-        artifact = ResolvedArtifact(lookup.source, recorded.folder, recorded.metadata, True)
-    elif draft_review_allows(recorded.folder, org_id):
+    if not lookup.own:
+        if not (lookup.gate.lets_in_before_the_owner_read or lookup.gate.unrestricted):
+            # A co-member's folder the rule doesn't open: the scan decides,
+            # so a refusal reads as a missing artifact.
+            return _Opened(recorded.check)
         artifact = ResolvedArtifact(lookup.source, recorded.folder, recorded.metadata, False)
-    else:
-        # No grant on a co-member's folder: the scan decides, as it did
-        # before rows existed, so a refusal reads as a missing artifact.
-        return _Opened(recorded.check)
-    return _Opened(recorded.check, ReviewedRead(artifact, read(artifact)))
+        return _Opened(recorded.check, _reviewed(artifact, read, lookup.gate))
+    artifact = ResolvedArtifact(lookup.source, recorded.folder, recorded.metadata, True)
+    return _Opened(recorded.check, _reviewed(artifact, read, lookup.gate))
 
 
 class _Scanned(NamedTuple):
@@ -280,12 +336,12 @@ def _duplicated() -> HTTPException:
 
 
 def _reviewable_among(
-    matches: list[HeldFolder], *, own: list[ProjectArtifacts], org_id: str | None,
+    matches: list[HeldFolder], *, own: list[ProjectArtifacts], gate: _Gate,
 ) -> ResolvedArtifact:
     """What a scan answers from `matches`, every folder of the plan's roots
     that holds the id: the one in the caller's own roots; else, in org mode,
-    a co-member's behind the owner's review grant. Two folders in the roots
-    that decide are a 409, and none the caller may read a 404."""
+    a co-member's, left to the sharing check. Two folders in the roots that
+    decide are a 409, and none the caller may read a 404."""
     mine = [match for match in matches if match.source in own]
     if len(mine) > 1:
         raise _duplicated()
@@ -295,12 +351,9 @@ def _reviewable_among(
         raise _not_found()
     if len(matches) > 1:
         raise _duplicated()
-
-    from cowork.services.artifact_draft_review import draft_review_allows
-
-    held = matches[0]
-    if not draft_review_allows(held.folder, org_id):
+    if not (gate.applies or gate.unrestricted):
         raise _not_found()
+    held = matches[0]
     return ResolvedArtifact(held.source, held.folder, held.metadata, False)
 
 
@@ -308,7 +361,7 @@ def _scan_found(
     plan: RootsPlan,
     *,
     artifact_id: str,
-    org_id: str | None,
+    gate: _Gate,
     read: Callable[[ResolvedArtifact], T],
     own_first: bool = False,
 ) -> _Scanned:
@@ -337,10 +390,10 @@ def _scan_found(
         matches = artifact_folders_holding(found.unfiltered(), artifact_id=artifact_id)
     folders = _locations(matches)
     try:
-        artifact = _reviewable_among(matches, own=found.sources(), org_id=org_id)
+        artifact = _reviewable_among(matches, own=found.sources(), gate=gate)
     except HTTPException as refusal:
         return _Scanned(folders, refusal=refusal)
-    return _Scanned(folders, reviewed=ReviewedRead(artifact, read(artifact)))
+    return _Scanned(folders, reviewed=_reviewed(artifact, read, gate))
 
 
 def _locations(held: list[HeldFolder] | list[FolderInRoot]) -> tuple[Location, ...]:
@@ -473,12 +526,12 @@ def _open_or_scan(
             # Never opened, and stale: the scan moves the row or drops it.
             opened = _Opened(FolderCheck.STALE)
         else:
-            opened = _open_recorded(lookup, artifact_id=artifact_id, org_id=org_id, read=read)
+            opened = _open_recorded(lookup, artifact_id=artifact_id, read=read)
             if opened.reviewed is not None:
                 return _Found(opened)
     settled = opened is not None and opened.check is FolderCheck.HOLDS and not lookup.serves
     scanned = _scan_found(
-        lookup.plan, artifact_id=artifact_id, org_id=org_id, read=read, own_first=settled,
+        lookup.plan, artifact_id=artifact_id, gate=lookup.gate, read=read, own_first=settled,
     )
     if settled:
         row = lookup.row
@@ -513,18 +566,103 @@ async def _record(
 
 
 def _visible_lookup(
-    session: ScopedSession, *, project_ref: str, artifact_id: str, hide_owner_only: bool
+    session: ScopedSession, *, project_ref: str, artifact_id: str, enforce_sharing: bool
 ) -> _Lookup:
-    """_lookup_for_request, refused as not found when the artifact's owner
-    kept it to themselves ("Only me") and the caller is someone else
-    (ENG-4943), in the same database unit."""
-    lookup = _lookup_for_request(session, project_ref=project_ref, artifact_id=artifact_id)
-    if hide_owner_only:
-        from cowork.services.artifact_owner_choice import owner_only_hidden
+    """_lookup_for_request with its sharing gate (ENG-4337), in the same
+    database unit: in MindsHub mode every folder but one the caller owns is
+    read only after MindsHub's rule lets them in (_authorized)."""
+    from cowork.services.artifact_visibility import sharing_applies
 
-        if owner_only_hidden(session, [artifact_id]):
+    lookup = _lookup_for_request(session, project_ref=project_ref, artifact_id=artifact_id)
+    if not enforce_sharing and session.scope.org_mode:
+        return lookup._replace(gate=_Gate(unrestricted=True))
+    if not sharing_applies(session.scope):
+        return lookup
+    from cowork.services.artifact_visibility import identities, owner_choices
+
+    owned = None
+    if lookup.source is not None and lookup.row is not None and lookup.serves and lookup.own:
+        from cowork.services.artifact_ownership import resolve_artifact_owner
+        from cowork.services.artifact_visibility import is_owner
+
+        slug = lookup.row.location.slug
+        if is_owner(resolve_artifact_owner(session, lookup.source, slug).owner_user_id, session.scope):
+            owned = (Path(lookup.source.base), slug)
+    # Read even when the row's folder is the caller's: a stale row can end in another folder.
+    identity = identities(session, [artifact_id]).get(artifact_id)
+    choice = owner_choices(session, [identity.key]).get(identity.key) if identity else None
+    return lookup._replace(
+        gate=_Gate(applies=True, owned=owned, conversations=lookup.plan.owned, identity=identity, choice=choice)
+    )
+
+
+async def _asked_first(scope: TenantScope, lookup: _Lookup) -> _Lookup:
+    """MindsHub's answer before the file store call when the row names a
+    co-member's folder, so that folder is served or left to the scan as the
+    review grant was."""
+    gate = lookup.gate
+    if not gate.applies or not gate.asks_the_stable_key or lookup.row is None or lookup.own or lookup.source is None:
+        return lookup
+    from cowork.services.artifact_visibility import sharing_allows
+
+    return lookup._replace(gate=gate._replace(stable=await sharing_allows(gate.identity.key, scope)))
+
+
+def _owner_of(session: ScopedSession, *, source: ProjectArtifacts, slug: str) -> str | None:
+    from cowork.services.artifact_ownership import resolve_artifact_owner
+
+    return resolve_artifact_owner(session, source, slug).owner_user_id
+
+
+async def _any_rule_allows(scope: TenantScope, gate: _Gate, keys: tuple[str, ...]) -> bool:
+    """MindsHub's rule under any of ``keys``, reusing the stable key's answer
+    when the lookup already has it (artifact_visibility.any_rule_allows)."""
+    from cowork.services.artifact_visibility import any_rule_allows
+
+    known = {gate.identity.key: gate.stable} if gate.identity is not None and gate.stable is not None else {}
+    return await any_rule_allows(scope, keys, known=known)
+
+
+def _could_open(gate: _Gate) -> bool:
+    """Whether the stable key or the owner's choice could still let a
+    non-owner in, before the folder's owner is known (decide)."""
+    if gate.identity is None:
+        return False
+    if gate.choice is not None and gate.choice.open_to_the_org:
+        return True
+    return gate.asks_the_stable_key and gate.stable is not False
+
+
+async def _authorized(
+    scope: TenantScope,
+    artifact: ResolvedArtifact,
+    *,
+    pending: _Pending,
+    gate: _Gate,
+    read: Callable[[ResolvedArtifact], T],
+) -> ReviewedRead[T]:
+    """A found artifact the gate didn't trust: its owner, or someone its
+    owner's choice or MindsHub rule lets in (artifact_visibility.decide),
+    gets the route's read; anyone else a 404."""
+    from cowork.services.artifact_visibility import decide, is_owner, legacy_rule_key
+
+    choice = gate.choice
+    if not artifact.is_own and not pending.report_id and not _could_open(gate):
+        # Nothing could let them in, whoever owns the folder: no owner read.
+        raise _not_found()
+    # No folder opens unless its owner is the alias's (decide), so it is read.
+    owner = await run_db(partial(_owner_of, source=artifact.source, slug=artifact.folder.name), scope=scope)
+    owned = artifact.is_own and is_owner(owner, scope)
+    if not owned:
+        legacy = legacy_rule_key(pending.report_id, owner) if choice is None else ""
+        decision = decide(identity=gate.identity, choice=choice, owner=owner, legacy_key=legacy)
+        allowed = decision.settled if decision.settled is not None else await _any_rule_allows(
+            scope, gate, decision.keys
+        )
+        if not allowed:
             raise _not_found()
-    return lookup
+    artifact = artifact._replace(is_own=owned)
+    return ReviewedRead(artifact, await run_efs(partial(read, artifact), scope=scope))
 
 
 async def _review(
@@ -533,21 +671,21 @@ async def _review(
     project_ref: str,
     artifact_id: str,
     read: Callable[[ResolvedArtifact], T],
-    hide_owner_only: bool = True,
+    enforce_sharing: bool = True,
 ) -> ReviewedRead[T]:
     """The lookup behind review_artifact_for_request and
     review_artifact_and_read: the location row's folder when the row answers
     the request, else a scan of the project's roots, whose folders are then
-    recorded unless they leave the row as it is. ``hide_owner_only`` off
-    finds an artifact its owner kept to themselves too, for the project
-    owner's removal of it."""
+    recorded unless they leave the row as it is. ``enforce_sharing`` off
+    skips the sharing gate, for the project owner's removal of an artifact."""
     artifact_id = _canonical_or_400(artifact_id)
     lookup = await run_db(
         partial(
-            _visible_lookup, project_ref=project_ref, artifact_id=artifact_id, hide_owner_only=hide_owner_only
+            _visible_lookup, project_ref=project_ref, artifact_id=artifact_id, enforce_sharing=enforce_sharing
         ),
         scope=scope,
     )
+    lookup = await _asked_first(scope, lookup)
     keeps_rows = keeps_locations(scope)
     found = await run_efs(
         partial(
@@ -557,7 +695,7 @@ async def _review(
     )
     opened, scanned, records, clears = found
     if scanned is None:
-        return opened.reviewed
+        return await _settled(scope, opened.reviewed, gate=lookup.gate, read=read)
     seen: tuple[Location, ...] = ()
     if opened is not None and opened.check is FolderCheck.HOLDS and lookup.in_plan:
         # A folder of this project holds the id, whether or not the caller
@@ -584,22 +722,33 @@ async def _review(
         await _record(artifact_id, folders=folders, replaces=replaces, scope=scope)
     if scanned.refusal is not None:
         raise scanned.refusal
-    return scanned.reviewed
+    return await _settled(scope, scanned.reviewed, gate=lookup.gate, read=read)
+
+
+async def _settled(
+    scope: TenantScope, reviewed: ReviewedRead, *, gate: _Gate, read: Callable[[ResolvedArtifact], T],
+) -> ReviewedRead[T]:
+    """``reviewed``, or, when its read waits for the sharing check, the
+    check's answer (_authorized)."""
+    if isinstance(reviewed.value, _Pending):
+        return await _authorized(scope, reviewed.artifact, pending=reviewed.value, gate=gate, read=read)
+    return reviewed
 
 
 async def review_artifact_for_request(
-    scope: TenantScope, project_ref: str, artifact_id: str, *, hide_owner_only: bool = True
+    scope: TenantScope, project_ref: str, artifact_id: str, *, enforce_sharing: bool = True
 ) -> ResolvedArtifact:
     """Resolve an artifact the caller may at least review, and say which it is.
 
-    An artifact without a grant is a 404 rather than a 403: the private case
-    must not be distinguishable from a missing artifact.
+    An artifact the caller may not see is a 404 rather than a 403: the
+    private case must not be distinguishable from a missing artifact. In
+    MindsHub mode the artifact's owner always sees it, and anyone else only
+    when its MindsHub sharing rule lets them in (ENG-4337, _authorized).
 
     In org tenancy the artifact's location row names its folder, and the
-    lookup opens only that one: the caller's own, or a co-member's behind the
-    owner's review grant. Without a row that answers, or when its folder no
-    longer holds the artifact, the lookup lists the project's roots: the
-    caller's own folder answers, else a co-member's behind the grant, and two
+    lookup opens only that one. Without a row that answers, or when its folder
+    no longer holds the artifact, the lookup lists the project's roots: the
+    caller's own folder answers, else a co-member's, and two
     folders in the roots that decide are a 409. That scan reads every folder
     of the project holding the id and records them
     (cowork.services.artifact_locations.record_checked_folders): a row names
@@ -624,7 +773,7 @@ async def review_artifact_for_request(
             project_ref=project_ref,
             artifact_id=artifact_id,
             read=_read_nothing,
-            hide_owner_only=hide_owner_only,
+            enforce_sharing=enforce_sharing,
         )
     ).artifact
 

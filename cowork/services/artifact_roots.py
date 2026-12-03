@@ -344,8 +344,8 @@ def plan_project_roots(
 
     `include_other_members` drops that filter and is NOT an access decision: it
     only widens the search so a co-member's artifact can be found by id, and
-    every caller must then check the owner's per-artifact grant
-    (`artifact_draft_review.draft_review_allows`). It exists because a review
+    every caller must then check the artifact's MindsHub sharing rule
+    (`api.v1.artifact_scope._authorized`). It exists because a review
     route receives an artifact id and no conversation id, so there is nothing
     else to look the folder up by. Never reachable from the artifacts list or
     from any mutation.

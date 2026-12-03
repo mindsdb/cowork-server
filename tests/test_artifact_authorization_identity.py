@@ -33,6 +33,7 @@ from cowork.models.project import Project
 from cowork.schemas.artifact_access import ArtifactAccessRequest
 from cowork.services import (
     artifact_access,
+    artifact_visibility,
     artifact_authorization_identity as identities,
 )
 from cowork.services.artifact_access import ArtifactAccessUnavailable
@@ -124,6 +125,12 @@ class AuthIssuer:
         assert request.headers["X-Internal-Auth"] == "test-secret"
         if self.failure:
             return httpx.Response(503)
+        if path.endswith("/check/"):
+            # The in-app sharing gate (ENG-4337): org-wide or named people.
+            rule = self.rules.get(body["artifact_id"])
+            viewer = body["viewer_sub"]
+            allowed = rule is not None and (rule["org_allowed"] or viewer in rule["allowed_user_ids"])
+            return httpx.Response(200, json={"allowed": allowed})
         owner = (body["owner_keycloak_id"], body["organization_id"])
         if path.endswith("/allocate/"):
             assert set(body) == {
@@ -185,6 +192,7 @@ def issuer(monkeypatch):
     )
     monkeypatch.setattr(identities, "TurnQueueSettings", lambda: settings)
     monkeypatch.setattr(artifact_access, "TurnQueueSettings", lambda: settings)
+    monkeypatch.setattr(artifact_visibility, "TurnQueueSettings", lambda: settings)
     return fake
 
 
@@ -517,7 +525,8 @@ async def test_live_editor_sync_preserves_canonical_identity_and_refuses_peer(
             await artifact_workspace.update_artifact_source(
                 str(project.id), local_id, body, peer_session.scope
             )
-        assert excinfo.value.status_code == 403
+        # The rule names only reviewer@example.com, so the peer can't see it (ENG-4337).
+        assert excinfo.value.status_code == 404
     assert len(uploads) == 1
     authority_calls = len(issuer.calls)
 
@@ -2131,8 +2140,8 @@ def test_two_saves_racing_to_record_an_artifacts_first_choice_both_succeed(scope
     stage = choices._stage_choice
     raced: list = []
 
-    def stage_then_race(session, *, key, choice, owner_only=None):
-        stage(session, key=key, choice=choice, owner_only=owner_only)
+    def stage_then_race(session, *, key, choice):
+        stage(session, key=key, choice=choice)
         if not raced:
             # The other save found no row either, and commits its own first.
             raced.append(choice)

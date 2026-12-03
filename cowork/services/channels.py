@@ -323,3 +323,27 @@ async def check_channel_connection(
             scope=scope,
         )
     return result
+
+
+def channel_artifact_owner(session: ScopedSession, conversation_id) -> str | None:
+    """Who owns what a channel conversation's turns make (ENG-4337): the
+    member who created the binding routing into it, a server-written row.
+    None when no binding names it, or its bindings name different people."""
+    from uuid import UUID
+
+    from cowork.models.channel import ChannelBinding, ChannelSession
+
+    if not session.scope.org_mode:
+        return None
+    pinned = session.exec(
+        session.select(ChannelBinding).where(ChannelBinding.anton_conversation_id == UUID(str(conversation_id)))
+    ).all()
+    served = session.exec(
+        session.select(ChannelBinding)
+        .join(ChannelSession, ChannelSession.binding_id == ChannelBinding.id)
+        .where(ChannelSession.anton_session_id == str(conversation_id))
+    ).all()
+    creators = {binding.created_by for binding in [*pinned, *served]}
+    if len(creators) != 1:
+        return None
+    return next(iter(creators)) or None

@@ -3453,7 +3453,7 @@ async def test_produce_remote_claims_an_unattributed_artifact_of_a_failed_turn(m
 
     def spy_index_new(
         session, *, conversation_id, project_id, slugs, creator, artifact_ids=None, listed_ids=None, sort_times=None,
-        untimed=(),
+        untimed=(), turn_started_at=None,
     ):
         indexed["new"] = set(slugs)
 
@@ -3500,7 +3500,7 @@ async def test_produce_remote_drops_an_unattributed_artifact_of_a_clean_turn(mon
 
     def spy_index_new(
         session, *, conversation_id, project_id, slugs, creator, artifact_ids=None, listed_ids=None, sort_times=None,
-        untimed=(),
+        untimed=(), turn_started_at=None,
     ):
         indexed["new"] = set(slugs)
 

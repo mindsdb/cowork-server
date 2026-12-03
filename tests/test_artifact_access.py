@@ -43,7 +43,8 @@ async def test_provision_draft_review_access_uses_authenticated_org_identity():
     assert str(request.url) == "http://auth.internal/v1/internal/artifact-access/"
     assert request.headers["X-Internal-Auth"] == "secret"
     assert b'"artifact_id":"artifact-draft/11111111-1111-1111-1111-111111111111"' in request.content
-    assert b'"org_allowed":true' in request.content
+    # Owner-only: colleagues comment through the sharing rule (ENG-4337).
+    assert b'"org_allowed":false' in request.content
     assert b'"owner_keycloak_id":"44444444-4444-4444-4444-444444444444"' in request.content
 
 

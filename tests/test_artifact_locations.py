@@ -44,7 +44,6 @@ from cowork.models.artifact_location import ArtifactLocation
 from cowork.models.project import Project
 from cowork.models.setting import Setting
 from cowork.services import (
-    artifact_draft_review,
     artifact_identity,
     artifact_location_backfill,
     artifact_locations,
@@ -171,6 +170,73 @@ async def _review(org_id: str, user_id: str, project, artifact_id: str, *, entry
     return await entry(scope, str(project.id), artifact_id)
 
 
+@pytest.fixture(autouse=True)
+def _every_artifact_shared_with_the_org(monkeypatch):
+    """These tests pin where an artifact's row points, so every artifact here
+    is published and its MindsHub rule lets every member in. Ownership is
+    real: a folder with no owner record is nobody's. A test narrows the rule
+    with _shared_with."""
+    from cowork.services import artifact_visibility
+
+    real = artifact_visibility.identities
+
+    def published(session, local_ids):
+        local_ids = list(local_ids)
+        found = real(session, local_ids)
+        return {i: found.get(i) or artifact_visibility.Identity(f"artifact/{UUID(i)}", "") for i in local_ids}
+
+    async def everyone_but_private(key, _scope, **_kw):
+        return key not in _PRIVATE_KEYS
+
+    _PRIVATE_KEYS.clear()
+    monkeypatch.setattr(artifact_visibility, "identities", published)
+    monkeypatch.setattr(artifact_visibility, "sharing_allows", everyone_but_private)
+    bind_stub_aliases_to_folder_owners(monkeypatch)
+    yield
+    _PRIVATE_KEYS.clear()
+
+
+def bind_stub_aliases_to_folder_owners(monkeypatch) -> None:
+    """A stub alias (owner "") stands for the one a publish binds to the
+    folder's own owner; the real policy still denies an ownerless folder."""
+    from cowork.services import artifact_visibility
+
+    real = artifact_visibility.decide
+
+    def bound(*, identity, choice, owner, legacy_key):
+        if identity is not None and identity.owner == "":
+            identity = identity._replace(owner=owner or "")
+        return real(identity=identity, choice=choice, owner=owner, legacy_key=legacy_key)
+
+    monkeypatch.setattr(artifact_visibility, "decide", bound)
+
+
+#: Rule keys of artifacts kept to their owner in the current test (_private).
+_PRIVATE_KEYS: set[str] = set()
+
+
+def _private(artifact_id: str) -> None:
+    """Keep ``artifact_id`` to its owner: its rule lets no one else in."""
+    _PRIVATE_KEYS.add(f"artifact/{UUID(artifact_id)}")
+
+
+def _record_owner(project, slug: str, owner: str) -> None:
+    from test_artifact_ownership import ownership
+
+    with scoped(project.org_id, owner) as session:
+        ownership.record_artifact_owner(session, project.id, slug, owner, action="create")
+
+
+def _shared_with(monkeypatch, viewers: set) -> set:
+    """MindsHub's sharing check letting ``viewers`` in (ENG-4337)."""
+
+    async def check(_key, scope, **_kw):
+        return scope.user_id in viewers
+
+    monkeypatch.setattr("cowork.services.artifact_visibility.sharing_allows", check)
+    return viewers
+
+
 async def _refused(org_id: str, user_id: str, project, artifact_id: str, *, entry=_for_request) -> int:
     with pytest.raises(HTTPException) as refused:
         await _review(org_id, user_id, project, artifact_id, entry=entry)
@@ -196,6 +262,7 @@ async def test_a_warm_lookup_opens_one_folder_however_many_conversation_folders(
     org_id, user = str(uuid4()), str(uuid4())
     project = make_project(tmp_path, org_id)
     artifact_id, _folder = _write(project_root(project), "brief")
+    _record_owner(project, "brief", user)
     # Legacy roots that each hold an artifact: the scan lists and indexes each.
     for _ in range(conversations):
         _write(legacy_root(project, str(uuid4())), "old")
@@ -221,8 +288,7 @@ async def test_a_reviewer_reads_no_other_members_conversation_folders(tmp_path, 
     artifact_id, folder = _write(legacy_root(project, str(conversation)), "draft")
     for _ in range(20):
         _write(legacy_root(project, str(make_conversation(project, owner))), "other")
-    granted = {folder}
-    monkeypatch.setattr(artifact_draft_review, "draft_review_allows", lambda path, _org: Path(path) in granted)
+    granted = _shared_with(monkeypatch, {reviewer})
     with scoped(org_id, owner) as session:
         record_checked_folders(session, artifact_id=artifact_id, folders=[Location(project.id, conversation, "draft")])
 
@@ -238,6 +304,25 @@ async def test_a_reviewer_reads_no_other_members_conversation_folders(tmp_path, 
     with pytest.raises(HTTPException) as refused:
         await _review(org_id, reviewer, project, artifact_id)
     assert refused.value.status_code == 404
+
+
+async def test_a_co_member_is_refused_an_unshared_shared_base_artifact(tmp_path, org_deployment, monkeypatch):
+    """ENG-4337: the owner's recorded shared-base artifact is a 404 to a
+    co-member until its sharing rule lets them in, row or no row."""
+    org_id, owner, member = str(uuid4()), str(uuid4()), str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id, folder = _write(project_root(project), "brief")
+    _record_owner(project, "brief", owner)
+    _private(artifact_id)
+
+    assert await _refused(org_id, member, project, artifact_id) == 404
+    assert (await _review(org_id, owner, project, artifact_id)).is_own  # records the row
+    assert _row(org_id, artifact_id) == Location(project.id, None, "brief")
+    assert await _refused(org_id, member, project, artifact_id) == 404
+
+    _shared_with(monkeypatch, {member})
+    seen = await _review(org_id, member, project, artifact_id)
+    assert (seen.folder, seen.is_own) == (folder, False)
 
 
 def _touched_by_discovery(monkeypatch) -> list[Path]:
@@ -262,7 +347,7 @@ def _touched_by_discovery(monkeypatch) -> list[Path]:
 class _CoMembersWorkspaces(NamedTuple):
     """A project of `owner`'s artifact in the shared root beside 50 of
     `member`'s legacy workspaces, each holding an artifact, the first also a
-    draft `member` opened for review."""
+    draft whose sharing rule lets `owner` in."""
 
     org_id: str
     owner: str
@@ -277,11 +362,11 @@ def _co_members_workspaces(tmp_path) -> _CoMembersWorkspaces:
     org_id, owner, member = str(uuid4()), str(uuid4()), str(uuid4())
     project = make_project(tmp_path, org_id)
     artifact_id, _folder = _write(project_root(project), "brief")
+    _record_owner(project, "brief", owner)
     sources = [legacy_root(project, str(make_conversation(project, member))) for _ in range(50)]
     for source in sources:
         _write(source, "chart")
     granted_id, granted = _write(sources[0], "dash")
-    artifact_draft_review.enable_draft_review(granted, org_id=org_id, enabled_by=member)
     artifact_identity._clear_identity_indexes()
     return _CoMembersWorkspaces(
         org_id, owner, project, artifact_id, [source.base.parent.parent for source in sources], granted_id, granted,
@@ -301,6 +386,7 @@ async def test_an_owners_lookup_by_its_row_never_stats_a_co_members_workspace(
     first lookup, with no row, scans every root, since the row it records
     answers every member's lookup (artifact_scope._scan_found)."""
     plant = _co_members_workspaces(tmp_path)
+    _shared_with(monkeypatch, {plant.owner})
     await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id)  # scans, records the row
     assert _row(plant.org_id, plant.artifact_id) == Location(plant.project.id, None, "brief")
     touched = _touched_by_discovery(monkeypatch)
@@ -370,6 +456,7 @@ async def test_a_row_whose_folder_moved_follows_the_folder_the_scan_finds(tmp_pa
     org_id, user = str(uuid4()), str(uuid4())
     project = make_project(tmp_path, org_id)
     artifact_id, folder = _write(project_root(project), "renamed")
+    _record_owner(project, "renamed", user)
     with scoped(org_id) as session:
         record_checked_folders(session, artifact_id=artifact_id, folders=[Location(project.id, None, "brief")])
     artifact_identity._clear_identity_indexes()
@@ -560,11 +647,14 @@ def _owners_artifact(tmp_path) -> _Plant:
     project = make_project(tmp_path, org_id)
     conversation = make_conversation(project, owner)
     artifact_id, folder = _write(legacy_root(project, str(conversation)), "owners-draft")
+    _private(artifact_id)
     return _Plant(org_id, owner, member, project, artifact_id, folder, project_root(project).base / "planted")
 
 
 def _plant(plant: _Plant) -> None:
     _write(project_root(plant.project), plant.planted.name, plant.artifact_id)
+    # The co-member's turn claims what their agent wrote.
+    _record_owner(plant.project, plant.planted.name, plant.member)
     artifact_identity._clear_identity_indexes()
 
 
@@ -840,6 +930,7 @@ async def test_a_conflicted_mark_clears_where_no_caller_reads_every_root_as_thei
     _write(legacy_root(project, str(make_conversation(project, owner))), "owners-old")
     _write(legacy_root(project, str(make_conversation(project, member))), "members-old")
     artifact_id, brief = _write(project_root(project), "brief")
+    _record_owner(project, "brief", owner)
     await _review(org_id, owner, project, artifact_id, entry=entry_point)
     assert _row(org_id, artifact_id) == Location(project.id, None, "brief")
     copy = brief.with_name("brief-copy")
@@ -1148,6 +1239,7 @@ async def _owners_brief(tmp_path, *, entry) -> _Brief:
     org_id, owner, member = str(uuid4()), str(uuid4()), str(uuid4())
     project = make_project(tmp_path, org_id)
     artifact_id, folder = _write(project_root(project), "brief")
+    _record_owner(project, "brief", owner)
     first = await _review(org_id, owner, project, artifact_id, entry=entry)
     assert first.folder == folder and _row(org_id, artifact_id) == Location(project.id, None, "brief")
     return _Brief(org_id, owner, member, project, artifact_id, folder)
@@ -1604,6 +1696,8 @@ async def test_a_full_listing_after_a_rename_marks_no_conflict(
     brief = await _owners_brief(tmp_path, entry=entry_point)
     before, before_mtimes = snapshot_artifact_state(project_root(brief.project).base)
     renamed = brief.folder.rename(brief.folder.with_name("brief-renamed"))
+    # Ownership is keyed by folder name; a shell `mv` would leave it ownerless.
+    _record_owner(brief.project, "brief-renamed", brief.owner)
     artifact_identity._clear_identity_indexes()
 
     with caplog.at_level(logging.WARNING, logger=artifact_locations.logger.name):
@@ -2189,6 +2283,7 @@ async def test_a_no_list_turn_end_reads_a_row_naming_a_folder_it_created_as_one_
     (folder / "metadata.json").write_text(
         json.dumps({**metadata, "provenance": [{"conversation": str(conversation)}]})
     )
+    _record_owner(project, "brief", owner)
     assert (await _review(org_id, owner, project, artifact_id, entry=entry_point)).folder == folder
     copy = folder.with_name("brief-copy")
     copy.mkdir()
@@ -2221,7 +2316,6 @@ async def test_a_granted_copy_in_a_co_members_workspace_never_replaces_the_owner
     plant = _owners_artifact(tmp_path)
     member_conversation = make_conversation(plant.project, plant.member)
     _, planted = _write(legacy_root(plant.project, str(member_conversation)), "planted", plant.artifact_id)
-    monkeypatch.setattr(artifact_draft_review, "draft_review_allows", lambda path, _org: Path(path) == planted)
 
     seen = await _review(plant.org_id, plant.member, plant.project, plant.artifact_id, entry=entry_point)
     assert (seen.folder, seen.is_own) == (planted, True)
@@ -2281,6 +2375,7 @@ async def test_a_read_error_on_the_recorded_folder_leaves_its_row(tmp_path, org_
     org_id, user = str(uuid4()), str(uuid4())
     project = make_project(tmp_path, org_id)
     artifact_id, folder = _write(project_root(project), "brief")
+    _record_owner(project, "brief", user)
     with scoped(org_id) as session:
         record_checked_folders(session, artifact_id=artifact_id, folders=[Location(project.id, None, "brief")])
     failing = _failing_reads(monkeypatch, folder_name="brief")
@@ -2322,6 +2417,7 @@ async def test_a_row_left_in_another_project_follows_the_folder_the_scan_finds(
     org_id, user = str(uuid4()), str(uuid4())
     source, dest = make_project(tmp_path, org_id), make_project(tmp_path, org_id)
     artifact_id, folder = _write(project_root(dest), "brief")
+    _record_owner(dest, "brief", user)
     with scoped(org_id) as session:
         record_checked_folders(session, artifact_id=artifact_id, folders=[Location(source.id, None, "brief")])
 
@@ -2511,6 +2607,7 @@ async def test_a_folder_the_server_may_not_read_holds_no_id_for_the_strict_count
     org_id, user = str(uuid4()), str(uuid4())
     project = make_project(tmp_path, org_id)
     artifact_id, folder = _write(project_root(project), "brief")
+    _record_owner(project, "brief", user)
     _write(project_root(project), "decoy")
     artifact_identity._clear_identity_indexes()
     _unreadable(monkeypatch, "decoy", strict_too=True, error=errno.EACCES)
@@ -2863,6 +2960,7 @@ async def test_a_lookup_from_a_project_the_row_does_not_name_records_nothing(
     a, b = make_project(tmp_path, org_id), make_project(tmp_path, org_id)
     artifact_id, _ = _write(project_root(a), "brief-a")
     _, b_folder = _write(project_root(b), "brief-b", artifact_id)
+    _record_owner(b, "brief-b", user)
     with scoped(org_id) as session:
         record_checked_folders(session, artifact_id=artifact_id, folders=[Location(a.id, None, "brief-a")])
     if a_folder == "fails_to_read":
@@ -2872,7 +2970,9 @@ async def test_a_lookup_from_a_project_the_row_does_not_name_records_nothing(
     for _ in range(2):
         assert (await _review(org_id, user, b, artifact_id)).folder == b_folder
 
-    assert hops == ["run_db", "run_efs"] * 2
+    # A shared-base folder whose owner the row doesn't name waits for the
+    # owner read and its own file store read (artifact_scope._authorized).
+    assert hops == ["run_db", "run_efs", "run_db", "run_efs"] * 2
     assert _row(org_id, artifact_id) == Location(a.id, None, "brief-a")
 
 

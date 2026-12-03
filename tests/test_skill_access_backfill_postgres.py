@@ -265,8 +265,8 @@ def test_two_saves_racing_to_record_an_artifacts_first_choice_both_succeed_on_po
     stage = choices._stage_choice
     raced: list = []
 
-    def stage_then_race(session, *, key, choice, owner_only=None):
-        stage(session, key=key, choice=choice, owner_only=owner_only)
+    def stage_then_race(session, *, key, choice):
+        stage(session, key=key, choice=choice)
         if not raced:
             # The other save found no row either, and commits its own first.
             raced.append(choice)
@@ -369,8 +369,8 @@ def test_a_record_waits_for_a_restore_in_progress_and_writes_its_mode_over_it_on
     restoring = threading.Event()
     record_waits = threading.Event()
 
-    def stage_then_hold_a_restore(session, *, key, choice, owner_only=None):
-        stamp = stage(session, key=key, choice=choice, owner_only=owner_only)
+    def stage_then_hold_a_restore(session, *, key, choice):
+        stamp = stage(session, key=key, choice=choice)
         if choice == public:
             # The restore keeps the row's lock until the record waits on it.
             restoring.set()

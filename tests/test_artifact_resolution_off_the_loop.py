@@ -484,9 +484,10 @@ def _as(user_id: str) -> dict[str, str]:
 
 
 @pytest.fixture
-def org_project_review(org_deployment, cleanup_tmp_projects, tmp_path):
+def org_project_review(org_deployment, cleanup_tmp_projects, tmp_path, monkeypatch):
     """An artifact in the shared base of one of ORG's projects, which every
-    member may review. Returns the review route's path."""
+    member may review (its sharing rule lets the org in, ENG-4337). Returns
+    the review route's path."""
     project_id = uuid4()
     project = tmp_path / "shared"
     folder = project / ".anton" / "artifacts" / "brief"
@@ -495,10 +496,29 @@ def org_project_review(org_deployment, cleanup_tmp_projects, tmp_path):
         json.dumps({"id": ARTIFACT_ID, "type": "html-app", "title": "Brief", "primary": "index.html"})
     )
     (folder / "index.html").write_text("<!doctype html><p>brief</p>")
+    from cowork.models.shared_resource import SharedResourceAttribution
+    from cowork.services.artifact_ownership import artifact_resource_key
+    from cowork.services.shared_resources import ARTIFACT
+
+    owner = str(uuid4())
     with Session(db_session.get_engine(get_app_settings().database.uri)) as session:
         session.add(Project(id=project_id, name="shared", path=str(project), org_id=ORG))
+        session.add(SharedResourceAttribution(
+            org_id=ORG, resource_kind=ARTIFACT, resource_key=artifact_resource_key(project_id, "brief"),
+            created_by_id=owner, updated_by_id=owner,
+        ))
         session.commit()
     artifact_identity._clear_identity_indexes()
+
+    async def org_wide(_key, _scope, **_kw):
+        return True
+
+    from cowork.services import artifact_visibility
+
+    monkeypatch.setattr(artifact_visibility, "sharing_allows", org_wide)
+    monkeypatch.setattr(
+        artifact_visibility, "identities", lambda _s, ids: {i: artifact_visibility.Identity(f"artifact/{i}", owner) for i in ids}
+    )
     yield f"/api/v1/artifacts/workspace/{project_id}/{ARTIFACT_ID}/review"
     artifact_identity._clear_identity_indexes()
 
@@ -716,6 +736,9 @@ LOOKUP = ["run_db", "run_efs"]
 SCANNED_LOOKUP = [*LOOKUP, "record"]
 # The lookup, the owner check, then the route's one read.
 OWNER_READ = [*LOOKUP, "run_db", "run_efs"]
+# A reviewer's lookup: the folder's owner is read before the route's read
+# runs in a file store call of its own (ENG-4337, artifact_scope._authorized).
+REVIEWER_LOOKUP = [*LOOKUP, "run_db", "run_efs"]
 
 
 def _own_slug() -> str:
@@ -730,7 +753,7 @@ def _own_slug() -> str:
 async def owned(session, tmp_path, org_deployment, cleanup_tmp_projects, granted_product_permissions, monkeypatch):
     """USER_A's artifact in an ORG_A project, opened for same-org review.
     Returns (project_id, artifact_id)."""
-    row, _folder, card = await tenancy._grant_draft_review(session, tmp_path, monkeypatch, slug=_own_slug())
+    row, _folder, card = await tenancy._shared_with_reviewer(session, tmp_path, monkeypatch, slug=_own_slug())
     with Session(db_session.get_engine(get_app_settings().database.uri)) as raw:
         location = raw.exec(
             select(ArtifactLocation).where(
@@ -790,7 +813,7 @@ async def test_a_review_entry_reads_its_revision_in_the_lookups_file_store_call(
     assert entry["currentRevision"]["artifactId"] == artifact_id
     assert reads == [True]
     # Then the capabilities, in a database unit.
-    assert hops == [*LOOKUP, "run_db"]
+    assert hops == ([*LOOKUP, "run_db"] if role == "owner" else [*REVIEWER_LOOKUP, "run_db"])
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError, OSError, ValueError, TimeoutError])
@@ -809,7 +832,7 @@ async def test_a_review_entry_with_no_readable_source_still_answers_without_a_re
 
     assert entry["currentRevision"] is None
     assert entry["capabilities"]["role"] == "reviewer"
-    assert hops == [*LOOKUP, "run_db"]
+    assert hops == [*REVIEWER_LOOKUP, "run_db"]
 
 
 async def test_a_draft_link_names_its_file_in_the_lookups_file_store_call(
@@ -886,7 +909,7 @@ async def test_a_draft_file_is_opened_in_the_lookups_file_store_call(owned, monk
 
     assert response.status_code == 200
     assert opens == [_PinnedOpen(("index.html",), True)]
-    assert hops == LOOKUP
+    assert hops == (LOOKUP if user_id == tenancy.USER_A else REVIEWER_LOOKUP)
 
 
 @pytest.mark.parametrize("route", ["drafts", "draft_host"])
@@ -983,7 +1006,7 @@ async def test_a_non_owner_is_refused_access_before_any_read(
     granted, status_code,
 ):
     if granted:
-        row, _folder, card = await tenancy._grant_draft_review(session, tmp_path, monkeypatch, slug=_own_slug())
+        row, _folder, card = await tenancy._shared_with_reviewer(session, tmp_path, monkeypatch, slug=_own_slug())
         artifact_id = card["id"]
     else:
         row, folder = tenancy._project_with_artifact(
@@ -1001,7 +1024,7 @@ async def test_a_non_owner_is_refused_access_before_any_read(
     # with no grant, the lookup scans, records its folder and refuses. Either
     # way the access state is never read.
     assert access_reads == []
-    assert hops == ([*LOOKUP, "run_db"] if granted else SCANNED_LOOKUP)
+    assert hops == ([*REVIEWER_LOOKUP, "run_db"] if granted else SCANNED_LOOKUP)
 
 
 # In org tenancy, where COWORK_HOME is the shared file store: with every file

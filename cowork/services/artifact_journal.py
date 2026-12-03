@@ -1,8 +1,7 @@
 """An artifact's journal folder, `.revisions`, opened without following links.
 
 The journal holds the server's own records of one artifact: its revisions, a
-pending source write, agent repairs, local comments, the draft-review grant and
-the lock. It sits inside the artifact folder, which the agent's code can write.
+pending source write, agent repairs, local comments and the lock. It sits inside the artifact folder, which the agent's code can write.
 A cell locked by the code sandbox can rewrite any file there and hard-link any
 file it can read, and a link left from before the sandbox, or planted by a
 remote worker, can stand where any folder should be. So every read and write
@@ -54,7 +53,7 @@ COMMENTS_JOURNAL_NAME = "comments.json"
 #: its `truncate` right, from filling the server's memory.
 MAX_JOURNAL_FILE_BYTES = 32 * 1024 * 1024
 #: The cap for a journal record the server only ever writes small: a pending
-#: source write or the draft-review grant.
+#: source write.
 MAX_JOURNAL_RECORD_BYTES = 64 * 1024
 
 # An open that fails with one of these found no folder at the name, which reads

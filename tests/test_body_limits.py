@@ -195,12 +195,28 @@ def test_skill_upload_boundary_checks_files_and_ownership(org_client, units_read
         assert (root / slug / "agenda.txt").read_bytes() == b"Introductions\n"
 
 
-def test_comment_image_upload_boundary_checks_the_journal(org_client, upload_project, monkeypatch, excess):
+def test_comment_image_upload_boundary_checks_the_journal(
+    org_client, upload_project, units_read_engine, monkeypatch, excess  # noqa: F811
+):
     folder = Path(upload_project["path"]) / ".anton" / "artifacts" / "brief"
     folder.mkdir(parents=True)
     (folder / "metadata.json").write_text(json.dumps({"slug": "brief", "name": "Brief", "type": "html-app"}))
     (folder / "index.html").write_text("<p>Brief</p>")
     artifact_id, _ = ensure_full_id(folder)
+    # The caller owns it, as a turn's claim records: a shared-root folder no
+    # one owns opens to nobody (ENG-4337).
+    from uuid import UUID
+
+    from cowork.services.artifact_ownership import artifact_resource_key
+    from cowork.services.shared_resources import ARTIFACT
+
+    with Session(units_read_engine) as session:
+        session.add(SharedResourceAttribution(
+            org_id=_IDENTITY["X-Organization-Id"], resource_kind=ARTIFACT,
+            resource_key=artifact_resource_key(UUID(upload_project["id"]), "brief"),
+            created_by_id=_IDENTITY["X-User-Id"], updated_by_id=_IDENTITY["X-User-Id"],
+        ))
+        session.commit()
     url = f"/api/v1/artifacts/workspace/{upload_project['id']}/{artifact_id}/comment-images"
     # A one-pixel PNG.
     png = base64.b64decode(

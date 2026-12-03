@@ -6,7 +6,7 @@ header of the API app are not on this code path at all. The only route is
 ``GET/HEAD /_t/{token}/{rel_path}``, and only for a ``Host`` in
 COWORK_DRAFT_HOSTS. User, organization, project and artifact come from the
 signed token alone, and the file is found by the same code the authenticated
-``/drafts`` route uses, so the review grant is checked again on every request.
+``/drafts`` route uses, so the sharing check runs again on every request.
 
 The boot-time route walker does not see this app, so
 tests/test_draft_host_app.py pins its surface instead.

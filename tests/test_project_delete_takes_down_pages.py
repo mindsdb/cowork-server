@@ -102,6 +102,28 @@ def _artifact(base: Path, slug: str, *, published: dict | None, primary: bool = 
     return folder
 
 
+def _owned_by_alice(org: str, project: dict) -> None:
+    """Owner records for every folder of the shared root, as Alice's turns
+    claim them: a delete refuses a folder no one owns (ENG-4337)."""
+    from uuid import UUID
+
+    from sqlmodel import Session
+
+    from cowork.db.session import get_engine
+    from cowork.models.shared_resource import SharedResourceAttribution
+    from cowork.services.artifact_ownership import artifact_resource_key
+    from cowork.services.shared_resources import ARTIFACT
+
+    base = Path(project["path"]) / ".anton" / "artifacts"
+    with Session(get_engine(get_app_settings().database.uri)) as raw:
+        for folder in base.iterdir():
+            raw.add(SharedResourceAttribution(
+                org_id=org, resource_kind=ARTIFACT, resource_key=artifact_resource_key(UUID(project["id"]), folder.name),
+                created_by_id=ALICE, updated_by_id=ALICE,
+            ))
+        raw.commit()
+
+
 def _project_ids(client, org: str, user: str = ALICE) -> set[str]:
     res = client.get("/api/v1/projects/", headers=_headers(org, user))
     assert res.status_code == 200, res.text
@@ -116,6 +138,7 @@ def test_org_project_delete_takes_down_every_live_page_then_removes_the_project(
     _artifact(base, "orphan", published={"report_id": "rid-orphan", "published": True}, primary=False)
     _artifact(base, "down", published={"report_id": "rid-down", "published": False})
     _artifact(base, "draft", published=None)
+    _owned_by_alice(org, project)
 
     res = org_client.delete(f"/api/v1/projects/{project['id']}", headers=_headers(org, ALICE))
 
@@ -134,6 +157,7 @@ def test_a_failed_take_down_aborts_the_project_delete(org_client, org, upstream)
     base = Path(project["path"]) / ".anton" / "artifacts"
     first = _artifact(base, "a-first", published={"report_id": "rid-1"})
     second = _artifact(base, "b-second", published={"report_id": "rid-2"})
+    _owned_by_alice(org, project)
     upstream.fail_on = {"rid-2"}
 
     res = org_client.delete(f"/api/v1/projects/{project['id']}", headers=_headers(org, ALICE))
@@ -170,6 +194,7 @@ def test_a_refused_project_delete_takes_no_page_down(org_client, org, upstream):
 def test_a_project_with_no_live_page_mints_no_credential(org_client, org, upstream):
     project = _create_project(org_client, org)
     _artifact(Path(project["path"]) / ".anton" / "artifacts", "draft", published=None)
+    _owned_by_alice(org, project)
 
     res = org_client.delete(f"/api/v1/projects/{project['id']}", headers=_headers(org, ALICE))
 
