@@ -322,7 +322,22 @@ def default_minds_auth_host() -> str:
     (cowork.services.mindshub_client.mindshub_v1) and keeps this host only for
     the URLs a browser loads, such as brand images (org_branding.absolute_auth_url).
     """
+    origin = _desktop_auth_origin()
+    if origin:
+        return origin
     return re.sub(r"^(https?://)api([.-])", r"\1auth\2", default_turn_minds_api_host())
+
+
+def _desktop_auth_origin() -> str:
+    """The auth origin the desktop signed in against, from its spawn environment.
+
+    A desktop pointed at a PR environment has ENV=dev and no namespace, so the
+    derived host would be shared dev's. Only a MindsHub https origin counts, and
+    only from the launch environment, never the account dotenv.
+    """
+    value = (launch_value("COWORK_MINDS_AUTH_ORIGIN") or "").strip().rstrip("/")
+    match = re.fullmatch(r"https://([a-z0-9-]+\.)*mindshub\.ai", value)
+    return value if match else ""
 
 
 def default_publish_url() -> str:
