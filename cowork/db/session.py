@@ -156,8 +156,13 @@ def keep_the_database_to_the_users_files(db_uri: str) -> None:
     whose folder sits on a FUSE mount another account made, or one whose
     mount can't be checked, raises PrivateFolderRefused before anything is
     opened (refuse_writing_on_others_fuse): SQLite would write every row,
-    the sealed settings among them, to that account's program. Elsewhere,
-    where the operator's files stay as they are
+    the sealed settings among them, to that account's program. Any error
+    opening the folder for that check, an answer that it is missing
+    included, stops startup with reason ``unreadable``: SQLite makes no
+    folder, and such a program can give that answer for the folder it
+    serves while it answers SQLite's own look at the database as it likes.
+    The check runs once, at engine creation, and SQLite then opens the files
+    by path. Elsewhere, where the operator's files stay as they are
     (protect_desktop_project_dirs), and for a database that isn't a SQLite
     file, it does nothing.
     """
@@ -184,10 +189,12 @@ def keep_the_database_to_the_users_files(db_uri: str) -> None:
             refuse_writing_on_others_fuse(folder, path=database)
     except PrivateFolderRefused:
         raise
-    except OSError:
-        # No folder yet, or one Cowork can't open: check_sqlite_file says
-        # so, as it always has.
-        pass
+    except OSError as exc:
+        raise PrivateFolderRefused(
+            f"Cowork couldn't verify {shown_from_home(database.parent)}, the folder that holds the database "
+            f"({exc}). Check its ownership and restart Cowork.",
+            reason="unreadable",
+        ) from exc
     checked = check_sqlite_file(database)
     if checked is SqliteFileCheck.NOT_THE_USERS:
         raise PrivateFolderRefused(

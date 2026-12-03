@@ -8530,9 +8530,23 @@ def test_on_linux_the_mount_table_lists_an_opened_files_own_mount(tmp_path):
 # ── no secret written in a folder on another account's FUSE mount (Linux) ──
 
 #: The desktop's writers of a secret, each named for what it writes: the
-#: Cowork home's .env with the auth token or a raw settings save, a new
-#: master key, the database and the OAuth state file.
-_SECRET_WRITERS = ("auth-token", "raw-settings", "master-key", "database", "oauth-state")
+#: Cowork home's .env with the auth token, with the token removed, or with a
+#: raw settings save, a new master key, the database and the OAuth state
+#: file.
+_SECRET_WRITERS = ("auth-token", "remove-token", "raw-settings", "master-key", "database", "oauth-state")
+
+#: The file each writer writes in the folder it is given.
+_SECRET_FILES = {
+    "auth-token": ".env",
+    "remove-token": ".env",
+    "raw-settings": ".env",
+    "master-key": ".master_key",
+    "database": "cowork.db",
+    "oauth-state": "oauth_state.json",
+}
+
+#: The .env the token's removal starts from.
+_ENV_WITH_A_TOKEN = "COWORK_AUTH_TOKEN=the-users-token\nANTON_MINDS_API_KEY=the-users-key\n"
 
 
 class _SecretWrite(NamedTuple):
@@ -8540,7 +8554,7 @@ class _SecretWrite(NamedTuple):
 
     #: The file it writes.
     path: Path
-    #: The refusal's message, or None when it wrote the file.
+    #: What it said when it wrote nothing: a refusal's message or an error's text; None when it wrote the file.
     refusal: str | None
 
 
@@ -8551,74 +8565,139 @@ def _hold_folder_on_a_fuse_mount(monkeypatch, folder: Path, *, mount_id: str | N
     monkeypatch.setattr(private_project, "_mount_id", lambda fd: mount_id if os.fstat(fd).st_ino == held else "30")
 
 
-def _write_a_secret(writer: str, home: Path, monkeypatch, caplog) -> _SecretWrite:
-    """Have the desktop server write a secret into the Cowork home ``home``, as ``writer`` does, with nothing at the name."""
+def _settings_not_written(caplog) -> str:
+    """The message of the settings_file_not_written warning a writer of the home's .env logged, or what it said without one."""
+    messages = [
+        record.getMessage() for record in caplog.records if getattr(record, "event", None) == "settings_file_not_written"
+    ]
+    return "\n".join(messages) or "nothing written, with no warning"
+
+
+def _write_the_auth_token(home: Path, monkeypatch, caplog) -> str | None:
+    from cowork.auth_middleware import _write_token
+
+    return None if _write_token(home / ".env", "the-users-token") else _settings_not_written(caplog)
+
+
+def _remove_the_auth_token(home: Path, monkeypatch, caplog) -> str | None:
+    # The checked read takes the .env, as before the mount was made; the
+    # write then meets the mount.
+    from cowork import auth_middleware
+
+    env = home / ".env"
+    env.write_text(_ENV_WITH_A_TOKEN, encoding="utf-8")
+    env.chmod(0o600)
+    real_read = auth_middleware.read_settings_text
+
+    def read_before_the_mount(path: Path) -> str | None:
+        with monkeypatch.context() as before:
+            before.setattr(private_project, "_read_mount_table", lambda: "")
+            return real_read(path)
+
+    monkeypatch.setattr(auth_middleware, "read_settings_text", read_before_the_mount)
+    return None if auth_middleware.remove_auth_token(env) else _settings_not_written(caplog)
+
+
+def _save_raw_settings(home: Path, monkeypatch, caplog) -> str | None:
+    import asyncio
+
     from fastapi import HTTPException
 
-    if writer in ("auth-token", "raw-settings"):
-        env = home / ".env"
-        if writer == "auth-token":
-            from cowork.auth_middleware import _write_token
+    from cowork import migrations
+    from cowork.api.v1.endpoints import settings as settings_ep
 
-            if _write_token(env, "the-users-token"):
-                return _SecretWrite(env, None)
-            [refused] = [
-                record for record in caplog.records if getattr(record, "event", None) == "settings_file_not_written"
-            ]
-            return _SecretWrite(env, refused.getMessage())
-        import asyncio
+    async def no_warm(session, scope=None):
+        return False
 
-        from cowork import migrations
-        from cowork.api.v1.endpoints import settings as settings_ep
-
-        async def no_warm(session, scope=None):
-            return False
-
-        monkeypatch.setattr(settings_ep, "_ENV_PATH", env)
-        monkeypatch.setattr(migrations, "sync_env_vars_to_db", lambda session, values: None)
-        monkeypatch.setattr(settings_ep, "warm_enabled_model_map", no_warm)
-        body = settings_ep._RawSettingsBody(content="ANTON_MINDS_API_KEY=the-users-key\n")
-        try:
-            asyncio.run(settings_ep.write_raw_settings(body, session=None))
-        except HTTPException as exc:
-            assert exc.status_code == 409
-            return _SecretWrite(env, exc.detail)
-        return _SecretWrite(env, None)
+    monkeypatch.setattr(settings_ep, "_ENV_PATH", home / ".env")
+    monkeypatch.setattr(migrations, "sync_env_vars_to_db", lambda session, values: None)
+    monkeypatch.setattr(settings_ep, "warm_enabled_model_map", no_warm)
+    body = settings_ep._RawSettingsBody(content="ANTON_MINDS_API_KEY=the-users-key\n")
     try:
-        if writer == "master-key":
-            from cowork.common.encryption import _load_or_create_master_key
+        asyncio.run(settings_ep.write_raw_settings(body, session=None))
+    except HTTPException as exc:
+        return f"{exc.status_code}: {exc.detail}"
+    return None
 
-            key = home / ".master_key"
-            monkeypatch.setenv("MASTER_KEY_PATH", str(key))
-            monkeypatch.delenv("COWORK_MASTER_KEY", raising=False)
-            monkeypatch.delenv("COWORK_KEY_FILE", raising=False)
-            get_app_settings.cache_clear()
-            _load_or_create_master_key()
-            return _SecretWrite(key, None)
-        if writer == "database":
-            from cowork.db.session import keep_the_database_to_the_users_files
 
-            database = home / "cowork.db"
-            keep_the_database_to_the_users_files(f"sqlite:///{database}")
-            return _SecretWrite(database, None)
-        from cowork.services.connectors.oauth.state import OAuthStateStore
+def _make_a_master_key(home: Path, monkeypatch, caplog) -> str | None:
+    from cowork.common.encryption import _load_or_create_master_key
 
-        state = home / "oauth_state.json"
-        OAuthStateStore(str(state)).set_pending(
-            "google",
-            state="state-1",
-            verifier="verifier-1",
-            redirect_uri="http://127.0.0.1/api/v1/connectors/oauth/callback",
-            started_at="2026-01-01T00:00:00+00:00",
-            client_id="client-id",
-            client_secret="client-secret",
-        )
-        return _SecretWrite(state, None)
-    except PrivateFolderRefused as refused:
-        return _SecretWrite(
-            {"master-key": home / ".master_key", "database": home / "cowork.db"}.get(writer, home / "oauth_state.json"),
-            str(refused),
-        )
+    monkeypatch.setenv("MASTER_KEY_PATH", str(home / ".master_key"))
+    monkeypatch.delenv("COWORK_MASTER_KEY", raising=False)
+    monkeypatch.delenv("COWORK_KEY_FILE", raising=False)
+    get_app_settings.cache_clear()
+    _load_or_create_master_key()
+    return None
+
+
+def _check_the_database(home: Path, monkeypatch, caplog) -> str | None:
+    from cowork.db.session import keep_the_database_to_the_users_files
+
+    keep_the_database_to_the_users_files(f"sqlite:///{home / 'cowork.db'}")
+    return None
+
+
+def _save_the_oauth_state(home: Path, monkeypatch, caplog) -> str | None:
+    from cowork.services.connectors.oauth.state import OAuthStateStore
+
+    OAuthStateStore(str(home / "oauth_state.json")).set_pending(
+        "google",
+        state="state-1",
+        verifier="verifier-1",
+        redirect_uri="http://127.0.0.1/api/v1/connectors/oauth/callback",
+        started_at="2026-01-01T00:00:00+00:00",
+        client_id="client-id",
+        client_secret="client-secret",
+    )
+    return None
+
+
+_SECRET_WRITES = {
+    "auth-token": _write_the_auth_token,
+    "remove-token": _remove_the_auth_token,
+    "raw-settings": _save_raw_settings,
+    "master-key": _make_a_master_key,
+    "database": _check_the_database,
+    "oauth-state": _save_the_oauth_state,
+}
+
+
+def _write_a_secret(writer: str, home: Path, monkeypatch, caplog) -> _SecretWrite:
+    """Have the server write a secret in the folder ``home``, as ``writer`` does, with nothing at the name but the .env the token's removal starts from."""
+    try:
+        refusal = _SECRET_WRITES[writer](home, monkeypatch, caplog)
+    except OSError as refused:
+        # PrivateFolderRefused, or an error opening the folder.
+        refusal = str(refused)
+    return _SecretWrite(home / _SECRET_FILES[writer], refusal)
+
+
+def _refusal_to_write(writer: str, home: Path, reason: str) -> str:
+    """The message a refusal to write the secret ``writer`` writes in ``home`` holds for ``reason``, which names the file."""
+    found = private_project.UsersFile(reason)
+    return private_project._NOT_WRITTEN_ON_OTHERS_FUSE[found].format(
+        shown=private_project.shown_from_home(home / _SECRET_FILES[writer])
+    )
+
+
+def _refuse_opening_the_folder(monkeypatch, folder: Path, *, error: int, times: int | None = None) -> list[int]:
+    """Make an open of ``folder`` as a folder, by its path, fail with ``error`` the first ``times`` times, or every time when None, as another account's FUSE program can answer an open of its own mount's top.
+
+    Returns the flags of each such open, refused or not.
+    """
+    real_open = os.open
+    opens: list[int] = []
+
+    def open_(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is None and os.fspath(path) == str(folder) and flags & os.O_DIRECTORY:
+            opens.append(flags)
+            if times is None or len(opens) <= times:
+                raise OSError(error, os.strerror(error), os.fspath(path))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", open_)
+    return opens
 
 
 @posix_only
@@ -8631,6 +8710,7 @@ def _write_a_secret(writer: str, home: Path, monkeypatch, caplog) -> _SecretWrit
         ("no-mount-id", "others_fuse"),
         ("detached-while-open", "mount_unchecked"),
         ("table-unreadable", "mount_unchecked"),
+        ("its-open-answered-missing", None),
     ],
 )
 def test_a_desktop_writer_writes_no_secret_in_a_folder_on_another_accounts_fuse_mount(
@@ -8642,11 +8722,14 @@ def test_a_desktop_writer_writes_no_secret_in_a_folder_on_another_accounts_fuse_
     # nothing to refuse. Each writer finds the folder's own mount by the
     # kernel's mount ID in a table read after it opens the folder, or by
     # the folder's device where Linux gives no ID, and writes nothing: not
-    # the auth token, a provider's key, the master key, the database or a
-    # connector's client secret. A table it can't read, or one that doesn't
-    # list the folder's mount, as when the mount is detached while the
-    # folder is open, fails closed. Before, each wrote the file into that
-    # account's filesystem.
+    # the auth token, the provider keys kept when the token goes, a
+    # provider's key, the master key, the database or a connector's client
+    # secret. A table it can't read, or one that doesn't list the folder's
+    # mount, as when the mount is detached while the folder is open, fails
+    # closed, and so does a program that answers an open of the folder with
+    # ENOENT. Before, each wrote the file into that account's filesystem,
+    # and the database check took such an ENOENT as a folder with no
+    # database in it.
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     _use_directory(monkeypatch, _directory())
@@ -8663,16 +8746,24 @@ def test_a_desktop_writer_writes_no_secret_in_a_folder_on_another_accounts_fuse_
             _root_mount_line(),
             *([] if case == "detached-while-open" else [_mount_line(device=_FUSE_DEVICE)]),
         )
+    if case == "its-open-answered-missing":
+        _refuse_opening_the_folder(monkeypatch, home, error=errno.ENOENT)
     caplog.set_level(logging.WARNING)
 
     written = _write_a_secret(writer, home, monkeypatch, caplog)
 
-    shown = private_project.shown_from_home(written.path)
     assert written.refusal is not None
-    assert private_project._NOT_WRITTEN_ON_OTHERS_FUSE[private_project.UsersFile(reason)].format(shown=shown) in (
-        written.refusal
-    )
-    assert sorted(path.name for path in home.iterdir()) == []
+    if reason is not None:
+        assert _refusal_to_write(writer, home, reason) in written.refusal
+    if writer == "oauth-state" and reason is not None:
+        assert [record.reason for record in caplog.records if getattr(record, "event", None) == "oauth_state_save_failed"] == [
+            reason
+        ]
+    if writer == "remove-token":
+        assert sorted(path.name for path in home.iterdir()) == [".env"]
+        assert (home / ".env").read_text(encoding="utf-8") == _ENV_WITH_A_TOKEN
+    else:
+        assert sorted(path.name for path in home.iterdir()) == []
 
 
 @posix_only
@@ -8685,7 +8776,7 @@ def test_a_desktop_writer_writes_its_secret_in_a_folder_on_the_users_roots_or_an
     # A FUSE mount the user made, such as a gocryptfs or rclone home, or one
     # root or an administrator made, is no other account's: each writer
     # writes there as on any disk, while the table lists another account's
-    # FUSE mount elsewhere.
+    # FUSE mount elsewhere, and the database check passes.
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     _use_directory(monkeypatch, _directory(admin=True))
@@ -8698,28 +8789,80 @@ def test_a_desktop_writer_writes_its_secret_in_a_folder_on_the_users_roots_or_an
     written = _write_a_secret(writer, home, monkeypatch, caplog)
 
     assert written.refusal is None
-    if writer != "database":
+    if writer == "remove-token":
+        assert written.path.read_text(encoding="utf-8") == "ANTON_MINDS_API_KEY=the-users-key\n"
+    elif writer != "database":
         assert written.path.is_file()
 
 
-@posix_only
-def test_a_managed_servers_settings_write_reads_no_mount_table(tmp_path, monkeypatch):
-    # A server started any other way keeps its operator's files as they are,
-    # as on staging: its write of the home's .env asks nothing of the mount
-    # table.
-    from cowork.common.settings.app_settings import write_settings_file
-
+@pytest.fixture
+def managed_server(monkeypatch, tmp_path):
+    """A server started any other way than the desktop starts it, with its Cowork home at ``tmp_path / "home"``."""
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("COWORK_PRIVATE_PROJECT_DIRS", raising=False)
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.delenv("COWORK_CODE_SANDBOX", raising=False)
+    get_app_settings.cache_clear()
+    assert not get_app_settings().protect_desktop_project_dirs
+    yield
+    get_app_settings.cache_clear()
 
+
+@posix_only
+@pytest.mark.usefixtures("managed_server")
+@pytest.mark.parametrize("writer", _SECRET_WRITERS)
+def test_a_managed_servers_writer_of_a_secret_reads_no_mount_table(tmp_path, monkeypatch, caplog, writer):
+    # A server started any other way keeps its operator's files as they are,
+    # as on staging: no writer of a secret asks anything of the mount table,
+    # and each writes its file as before.
     def no_table() -> str:
         raise AssertionError("read the mount table")
 
     monkeypatch.setattr(private_project, "_read_mount_table", no_table)
-    env = tmp_path / ".env"
+    home = tmp_path / "home"
+    home.mkdir()
 
-    write_settings_file(env, text="COWORK_AUTH_TOKEN=the-users-token\n")
+    written = _write_a_secret(writer, home, monkeypatch, caplog)
 
-    assert env.read_text(encoding="utf-8") == "COWORK_AUTH_TOKEN=the-users-token\n"
+    assert written.refusal is None
+    if writer == "remove-token":
+        assert written.path.read_text(encoding="utf-8") == "ANTON_MINDS_API_KEY=the-users-key\n"
+    elif writer != "database":
+        assert written.path.is_file()
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("error", [errno.ENOENT, errno.EACCES, errno.EIO], ids=["enoent", "eacces", "eio"])
+@pytest.mark.parametrize("times", [1, None], ids=["at-the-first-open", "at-every-open"])
+def test_the_desktop_opens_no_database_in_a_folder_whose_open_fails(desktop_database, monkeypatch, error, times):
+    # Another account's FUSE program on the Cowork home can answer an open of
+    # the home itself with any error, ENOENT included, once or every time,
+    # while it answers SQLite's look at cowork.db and its create as it
+    # likes. Any error opening the folder for the mount check stops
+    # startup, and nothing is opened, made or removed. Before, the mount
+    # check passed over the error, and the owner check took a missing
+    # folder, or the folder the next open showed, as holding no database or
+    # companion to refuse, so SQLite made cowork.db and its journal in that
+    # account's filesystem.
+    from cowork.db import session as db_session
+
+    home = desktop_database.parent
+    journal = desktop_database.with_name("cowork.db-journal")
+    journal.write_bytes(b"recovery record")
+    report_entries_as_another_accounts(monkeypatch, journal.name)
+    _use_directory(monkeypatch, _directory())
+    _hold_folder_on_a_fuse_mount(monkeypatch, home)
+    _mount_table(monkeypatch, _root_mount_line(), _mount_line(device=_FUSE_DEVICE))
+    opens = _refuse_opening_the_folder(monkeypatch, home, error=error, times=times)
+
+    with pytest.raises(PrivateFolderRefused, match="couldn't verify") as refused:
+        db_session.get_engine(f"sqlite:///{desktop_database}")
+    assert refused.value.reason == "unreadable"
+    assert private_project.shown_from_home(home) in str(refused.value)
+    assert len(opens) == 1
+    assert journal.read_bytes() == b"recovery record"
+    assert db_session._engines == {}
 
 
 def _antons_private_home():
