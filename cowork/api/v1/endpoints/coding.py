@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import logging
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlmodel import Session
 
-from cowork.api.v1.permissions import LoopbackDesktopOnly, require
+from cowork import capability_tokens
+from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox
+from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
 from cowork.coding.connector_capabilities import (
     ConnectorCapability,
     ConnectorCapabilityIssueRequest,
@@ -44,14 +46,18 @@ from cowork.coding.contracts import (
     TurnRequest,
     GitIdentity,
     GitIdentityRequest,
+    InitializeGitRequest,
+    WorkspaceModeOptions,
+    WorkspaceReasonCode,
+    WorkspaceUsagePage,
+    WorkspaceCleanupStatus,
 )
-from cowork.coding.control_errors import ModelDiscoveryAuthenticationError, StateConflict
+from cowork.coding.control_errors import ModelDiscoveryAuthenticationError, ModelDiscoveryUnavailableError, StateConflict
 from cowork.coding.contracts import ModeTurnRequest
 from cowork.coding.questions import QuestionResponse
 from cowork.coding.control_models import TaskResourceScope
 from cowork.coding.delivery_automation import DeliveryAutomationService
 from cowork.coding.engines.base import EngineCredentials
-from cowork.coding.engines.codex_config import LOCAL_PROXY_TOKEN
 from cowork.coding.inference_proxy import (
     inference_body as _inference_body,  # noqa: F401 - retained for endpoint-test compatibility.
 )
@@ -65,6 +71,7 @@ from cowork.coding.inference_proxy import (
     proxy_inference,
 )
 from cowork.coding.integrations import DeveloperIntegrationService
+from cowork.coding.repository_discovery import GitHubRepositoryPage
 from cowork.coding.project_models import (
     DraftPullRequestRequest,
     PlaybookConfigureRequest,
@@ -72,6 +79,7 @@ from cowork.coding.project_models import (
     ProjectActionPage,
     ProjectActionRunRequest,
     ProjectActionRunResponse,
+    ProjectCommandRefresh,
     ProjectCreateRequest,
     ProjectFolder,
     ProjectPage,
@@ -84,7 +92,8 @@ from cowork.coding.project_models import (
     WorkItemSearchRequest,
     canonical_model_id,
 )
-from cowork.coding.reasoning import check_reasoning_effort
+from cowork.coding.reasoning import advertised_levels, check_reasoning_effort
+from cowork.coding.repository_setup import RepositorySetupService
 from cowork.coding.redaction import redact_text
 from cowork.coding.runtime_protocol import (
     ComputerUpdateRequest,
@@ -118,8 +127,18 @@ from cowork.services.skills import CodeSkillService
 # whole credential this surface has. Declared on the router rather than per
 # route because it REFUSES — the 106 routes below inherit a check, so a new
 # one added here is closed until someone opens it, which is the opposite of
-# what inheriting OpenByDesign did.
-router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
+# what inheriting OpenByDesign did. Under the code sandbox the whole surface
+# answers 403 (refuse_code_mode_in_sandbox).
+#
+# Every write route also declares WindowProof at the route, so agent code
+# holding the bearer token can't start, steer or deliver a task for the
+# person. Only the inference proxy doesn't: Codex calls it with its session's
+# inference token. tests/test_window_proof_pin.py walks every Code mode write
+# route and fails on one that neither declares WindowProof nor names its
+# caller there.
+router = APIRouter(
+    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(refuse_code_mode_in_sandbox)]
+)
 logger = logging.getLogger(__name__)
 
 
@@ -165,12 +184,27 @@ def _integration_service(scope: ScopeDep):
 IntegrationsDep = Annotated[DeveloperIntegrationService, Depends(_integration_service)]
 
 
+@router.get("/github/repositories", response_model=GitHubRepositoryPage)
+def list_github_repositories(
+    integrations: IntegrationsDep,
+    connection_name: Annotated[str, Query(min_length=1, max_length=512)],
+    page: Annotated[int, Query(ge=1, le=10_000)] = 1,
+):
+    return _call(integrations.repositories, connection_name, page)
+
+
 def _http_error(exc: Exception) -> HTTPException:
     if isinstance(exc, KeyError):
         return HTTPException(status_code=404, detail=str(exc).strip("'"))
     if isinstance(exc, ModelDiscoveryAuthenticationError):
         return HTTPException(
             status_code=401,
+            detail=str(exc),
+            headers={"X-MindsHub-Error-Code": exc.code},
+        )
+    if isinstance(exc, ModelDiscoveryUnavailableError):
+        return HTTPException(
+            status_code=502,
             detail=str(exc),
             headers={"X-MindsHub-Error-Code": exc.code},
         )
@@ -181,10 +215,25 @@ def _http_error(exc: Exception) -> HTTPException:
             headers={"X-MindsHub-Error-Code": exc.code},
         )
     if isinstance(exc, (StateConflict, WorkspaceError, RuntimeError)):
-        return HTTPException(status_code=409, detail=redact_text(str(exc))[:4_000])
+        return HTTPException(status_code=409, detail=redact_text(str(exc))[:4_000], headers=_reason_headers(exc))
     if isinstance(exc, ValueError):
-        return HTTPException(status_code=400, detail=redact_text(str(exc))[:4_000])
+        return HTTPException(status_code=400, detail=redact_text(str(exc))[:4_000], headers=_reason_headers(exc))
     return HTTPException(status_code=500, detail="Coding operation failed")
+
+
+def _reason_headers(exc: Exception) -> dict[str, str] | None:
+    """Name a workspace-mode refusal so the client can word it in the person's language.
+
+    The folder is percent-encoded because a header carries only Latin-1.
+    """
+    reason = getattr(exc, "reason", None)
+    if not isinstance(reason, WorkspaceReasonCode):
+        return None
+    headers = {"X-MindsHub-Error-Code": reason.value}
+    folder = getattr(exc, "folder", None)
+    if folder:
+        headers["X-MindsHub-Error-Folder"] = quote(folder, safe="")
+    return headers
 
 
 def _call[Result](operation: Callable[..., Result], *args, **kwargs) -> Result:
@@ -201,8 +250,12 @@ def _call[Result](operation: Callable[..., Result], *args, **kwargs) -> Result:
 
 
 def _require_inference_client(request: Request) -> None:
+    """Admit only a live Code mode engine session: the bearer must be an
+    ``inference`` capability token (cowork.capability_tokens) that
+    RuntimeManager.open_locked minted and has not revoked. The bearer
+    middleware exempts these routes, so this is their whole credential check."""
     scheme, _, credential = request.headers.get("authorization", "").partition(" ")
-    if scheme.lower() != "bearer" or not hmac.compare_digest(credential, LOCAL_PROXY_TOKEN):
+    if scheme.lower() != "bearer" or capability_tokens.verify(token=credential, purpose="inference") is None:
         raise HTTPException(status_code=401, detail="invalid inference client")
 
 
@@ -211,13 +264,46 @@ def engines():
     return _service().capabilities()
 
 
+@router.get("/workspace-usage", response_model=WorkspaceUsagePage)
+def workspace_usage(session_id: str | None = Query(default=None, min_length=1, max_length=128)):
+    """Approximate storage Cowork manages for each task; measured in the background.
+
+    Passing the task being looked at measures again if the last measurement predates it.
+    """
+    return _service().workspace_usage_page(session_id)
+
+
+@router.get("/workspace-cleanup", response_model=WorkspaceCleanupStatus)
+def workspace_cleanup():
+    return _call(_service().workspaces.pending_removals.status)
+
+
+@router.post(
+    "/workspace-cleanup/retry",
+    response_model=WorkspaceCleanupStatus,
+    dependencies=[Depends(require(WindowProof))],
+)
+def retry_workspace_cleanup():
+    return _call(_service().workspaces.pending_removals.retry)
+
+
+@router.get("/workspace-modes", response_model=WorkspaceModeOptions)
+def workspace_modes(
+    project_id: str | None = Query(default=None, min_length=1, max_length=128),
+    computer_id: str | None = Query(default=None, min_length=1, max_length=128),
+    path: str | None = Query(default=None, min_length=1, max_length=32_768),
+):
+    """Which workspace modes the composer may offer for a new task, optionally for one folder."""
+    return _call(_service().workspace_mode_options, project_id, computer_id, path)
+
+
 @router.get("/models")
 def models(session: SessionDep, scope: ScopeDep, engine_id: str = Query(default="codex", alias="engineId")):
     settings = _settings(session, scope)
     return {"items": _call(_service().discover_models, engine_id, _credentials(settings))}
 
 
-@router.post("/runtime/prepare-shutdown")
+@router.post("/runtime/prepare-shutdown", dependencies=[Depends(require(WindowProof))])
 def prepare_shutdown():
     """Persist resumable task state before the desktop stops the process tree."""
     return {"interrupted": _service().prepare_shutdown()}
@@ -228,22 +314,30 @@ def coding_computers():
     return _service().control.list_computers()
 
 
-@router.patch("/computers/{computer_id}")
+@router.patch("/computers/{computer_id}", dependencies=[Depends(require(WindowProof))])
 def update_coding_computer(computer_id: str, body: ComputerUpdateRequest):
     return _call(_service().control.rename_computer, computer_id, body.name)
 
 
-@router.delete("/computers/{computer_id}", status_code=204)
+@router.delete("/computers/{computer_id}", status_code=204, dependencies=[Depends(require(WindowProof))])
 def revoke_coding_computer(computer_id: str):
     _call(_service().control.revoke_computer, computer_id)
 
 
-@router.post("/runtime/registration-token", response_model=RegistrationTokenResponse)
+@router.post(
+    "/runtime/registration-token",
+    response_model=RegistrationTokenResponse,
+    dependencies=[Depends(require(WindowProof))],
+)
 def runtime_registration_token():
     return RegistrationTokenResponse(registration_token=_service().control.issue_registration_token())
 
 
-@router.post("/runs/{run_id}/connector-capabilities", response_model=ConnectorCapability)
+@router.post(
+    "/runs/{run_id}/connector-capabilities",
+    response_model=ConnectorCapability,
+    dependencies=[Depends(require(WindowProof))],
+)
 def issue_connector_capability(run_id: str, body: ConnectorCapabilityIssueRequest):
     grant, token = _call(
         _service().control.issue_connector_grant,
@@ -271,6 +365,16 @@ async def inference_proxy(path: str, request: Request, session: SessionDep, scop
     return await proxy_inference(request, path, credentials)
 
 
+@router.post(
+    "/workspace/initialize-git",
+    response_model=WorkspaceModeOptions,
+    dependencies=[Depends(require(WindowProof))],
+)
+def initialize_git(body: InitializeGitRequest):
+    """Make a folder, or a project's folders, on this computer ready for a worktree task."""
+    return _call(_service().initialize_git, body.path, body.project_id)
+
+
 @router.get("/workspace/inspect")
 def inspect_workspace(path: str):
     return _call(_service().inspect_workspace, path)
@@ -293,27 +397,39 @@ def code_skill_document(
     return _call(_service().skill_library.document, CodeSkillService(scope), item_id, path)
 
 
-@router.post("/skills/sources", response_model=SkillLibrarySource)
+@router.post("/skills/sources", response_model=SkillLibrarySource, dependencies=[Depends(require(WindowProof))])
 def add_code_skill_source(body: SkillSourceCreateRequest):
     return _call(_service().skill_library.add, body.repository, body.branch, body.name)
 
 
-@router.post("/skills/sources/{source_id}/refresh", response_model=SkillLibrarySource)
+@router.post(
+    "/skills/sources/{source_id}/refresh",
+    response_model=SkillLibrarySource,
+    dependencies=[Depends(require(WindowProof))],
+)
 def refresh_code_skill_source(source_id: str):
     return _call(_service().skill_library.refresh, source_id)
 
 
-@router.post("/skills/sources/{source_id}/apply", response_model=SkillLibrarySource)
+@router.post(
+    "/skills/sources/{source_id}/apply",
+    response_model=SkillLibrarySource,
+    dependencies=[Depends(require(WindowProof))],
+)
 def apply_code_skill_source(source_id: str):
     return _call(_service().skill_library.apply_update, source_id)
 
 
-@router.delete("/skills/sources/{source_id}", status_code=204)
+@router.delete("/skills/sources/{source_id}", status_code=204, dependencies=[Depends(require(WindowProof))])
 def remove_code_skill_source(source_id: str):
     _call(_service().skill_library.remove, source_id)
 
 
-@router.put("/projects/{project_id}/skills/{source_id}", response_model=SkillLibraryPage)
+@router.put(
+    "/projects/{project_id}/skills/{source_id}",
+    response_model=SkillLibraryPage,
+    dependencies=[Depends(require(WindowProof))],
+)
 def update_code_project_skill_source(
     project_id: str,
     source_id: str,
@@ -327,7 +443,11 @@ def update_code_project_skill_source(
     )
 
 
-@router.put("/skills/sources/{source_id}/projects", response_model=SkillLibraryPage)
+@router.put(
+    "/skills/sources/{source_id}/projects",
+    response_model=SkillLibraryPage,
+    dependencies=[Depends(require(WindowProof))],
+)
 def update_code_skill_source_projects(
     source_id: str,
     body: SkillSourceAssignmentsRequest,
@@ -344,7 +464,7 @@ def list_code_projects():
     return _service().projects.list()
 
 
-@router.post("/projects")
+@router.post("/projects", dependencies=[Depends(require(WindowProof))])
 def create_code_project(body: ProjectCreateRequest, session: SessionDep, scope: ScopeDep):
     if body.default_reasoning_effort is not None:
         settings = _settings(session, scope)
@@ -358,7 +478,7 @@ def get_code_project(project_id: str):
     return _call(_service().projects.get, project_id)
 
 
-@router.patch("/projects/{project_id}")
+@router.patch("/projects/{project_id}", dependencies=[Depends(require(WindowProof))])
 def update_code_project(project_id: str, body: ProjectUpdateRequest, session: SessionDep, scope: ScopeDep):
     if body.default_reasoning_effort is not None:
         current = _call(_service().projects.get, project_id)
@@ -367,7 +487,7 @@ def update_code_project(project_id: str, body: ProjectUpdateRequest, session: Se
     return _call(_service().projects.update, project_id, body)
 
 
-@router.delete("/projects/{project_id}", status_code=204)
+@router.delete("/projects/{project_id}", status_code=204, dependencies=[Depends(require(WindowProof))])
 def delete_code_project(project_id: str):
     _call(_service().delete_project, project_id)
 
@@ -377,9 +497,30 @@ def inspect_code_project_folders(project_id: str):
     return {"items": _call(_service().projects.inspect_folders, project_id)}
 
 
-@router.post("/project-resources/inspect")
+@router.post("/project-resources/inspect", dependencies=[Depends(require(WindowProof))])
 def inspect_local_project_resource(body: ProjectFolder):
     return _call(_service().projects.resolve_local_resource, body)
+
+
+@router.get("/projects/{project_id}/repository-status")
+def code_project_repository_status(project_id: str):
+    service = _service()
+    project = _call(service.projects.get, project_id)
+    return {"items": _call(RepositorySetupService(service.workspaces, service.control.local_computer.id).status, project)}
+
+
+@router.get("/projects/{project_id}/repositories/{resource_id}/diff")
+def code_project_repository_diff(project_id: str, resource_id: str):
+    service = _service()
+    project = _call(service.projects.get, project_id)
+    return {"files": _call(RepositorySetupService(service.workspaces, service.control.local_computer.id).diff, project, resource_id)}
+
+
+@router.get("/projects/{project_id}/repositories/{resource_id}/branches")
+def code_project_repository_branches(project_id: str, resource_id: str):
+    service = _service()
+    project = _call(service.projects.get, project_id)
+    return {"items": _call(RepositorySetupService(service.workspaces, service.control.local_computer.id).branches, project, resource_id)}
 
 
 @router.get("/projects/{project_id}/resources")
@@ -409,7 +550,7 @@ def eligible_code_project_computers(
     return {"items": _call(_service().control.eligible_computers, project, scope, engine_id)}
 
 
-@router.post("/projects/{project_id}/playbook")
+@router.post("/projects/{project_id}/playbook", dependencies=[Depends(require(WindowProof))])
 def configure_code_project_playbook(project_id: str, body: PlaybookConfigureRequest):
     return _call(_service().playbooks.configure, project_id, body.repository, body.branch)
 
@@ -419,22 +560,22 @@ def code_project_playbook(project_id: str):
     return _call(_service().playbooks.status, project_id)
 
 
-@router.delete("/projects/{project_id}/playbook", status_code=204)
+@router.delete("/projects/{project_id}/playbook", status_code=204, dependencies=[Depends(require(WindowProof))])
 def remove_code_project_playbook(project_id: str):
     _call(_service().playbooks.remove, project_id)
 
 
-@router.post("/projects/{project_id}/playbook/refresh")
+@router.post("/projects/{project_id}/playbook/refresh", dependencies=[Depends(require(WindowProof))])
 def refresh_code_project_playbook(project_id: str):
     return _call(_service().playbooks.refresh, project_id)
 
 
-@router.post("/projects/{project_id}/playbook/apply")
+@router.post("/projects/{project_id}/playbook/apply", dependencies=[Depends(require(WindowProof))])
 def apply_code_project_playbook(project_id: str):
     return _call(_service().playbooks.apply_update, project_id)
 
 
-@router.post("/projects/{project_id}/playbook/items")
+@router.post("/projects/{project_id}/playbook/items", dependencies=[Depends(require(WindowProof))])
 def update_code_project_playbook_items(project_id: str, body: PlaybookItemsRequest):
     return _call(_service().playbooks.set_enabled, project_id, body.enabled_paths)
 
@@ -445,23 +586,23 @@ def code_project_integrations(project_id: str, integrations: IntegrationsDep):
     return {"items": _call(integrations.statuses, project)}
 
 
-@router.post("/projects/{project_id}/source-context")
+@router.post("/projects/{project_id}/source-context", dependencies=[Depends(require(WindowProof))])
 def read_code_project_source(project_id: str, body: SourceContextRequest, integrations: IntegrationsDep):
     project = _call(_service().projects.get, project_id)
     return _call(integrations.read, project, body)
 
 
-@router.post("/source-context")
+@router.post("/source-context", dependencies=[Depends(require(WindowProof))])
 def read_code_source(body: SourceContextRequest, integrations: IntegrationsDep):
     return _call(integrations.read, None, body)
 
 
-@router.post("/work-items/search")
+@router.post("/work-items/search", dependencies=[Depends(require(WindowProof))])
 def search_code_work(body: WorkItemSearchRequest, integrations: IntegrationsDep):
     return _call(integrations.search, None, body)
 
 
-@router.post("/projects/{project_id}/work-items/search")
+@router.post("/projects/{project_id}/work-items/search", dependencies=[Depends(require(WindowProof))])
 def search_code_project_work(project_id: str, body: WorkItemSearchRequest, integrations: IntegrationsDep):
     project = _call(_service().projects.get, project_id)
     return _call(integrations.search, project, body)
@@ -472,7 +613,7 @@ def list_sessions(include_archived: bool = Query(default=False, alias="includeAr
     return _service().list_sessions(include_archived)
 
 
-@router.post("/sessions")
+@router.post("/sessions", dependencies=[Depends(require(WindowProof))])
 def create_session(body: SessionCreateRequest, session: SessionDep, scope: ScopeDep):
     settings = _settings(session, scope)
     return _call(
@@ -572,7 +713,7 @@ def platform_status(session_id: str, session: SessionDep, scope: ScopeDep):
     )
 
 
-@router.post("/sessions/{session_id}/windows-sandbox/setup")
+@router.post("/sessions/{session_id}/windows-sandbox/setup", dependencies=[Depends(require(WindowProof))])
 def setup_windows_sandbox(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().setup_windows_sandbox,
@@ -581,51 +722,61 @@ def setup_windows_sandbox(session_id: str, session: SessionDep, scope: ScopeDep)
     )
 
 
-@router.patch("/sessions/{session_id}")
+@router.patch("/sessions/{session_id}", dependencies=[Depends(require(WindowProof))])
 def update_session(session_id: str, body: SessionUpdateRequest, session: SessionDep, scope: ScopeDep):
-    if body.reasoning_effort is not None:
+    if body.model or body.reasoning_effort is not None:
         current = _call(_service().get_session, session_id)
         model = canonical_model_id(body.model) if body.model else current.model
-        _call(check_reasoning_effort, model, body.reasoning_effort, _model_levels(_settings(session, scope)))
+        levels = _model_levels(_settings(session, scope))
+        _call(check_reasoning_effort, model, body.reasoning_effort, levels)
+        if body.reasoning_effort is None and current.reasoning_effort:
+            offered = advertised_levels(model, levels)
+            if offered is not None and current.reasoning_effort not in offered:
+                # The previous model's level would reach Codex on the next turn and fail it there.
+                body = body.model_copy(update={"reasoning_effort": None})
     return _call(_service().update_session_config, session_id, body)
 
 
-@router.put("/sessions/{session_id}/delivery-policy")
+@router.put("/sessions/{session_id}/delivery-policy", dependencies=[Depends(require(WindowProof))])
 def update_delivery_policy(session_id: str, body: DeliveryAutomationPolicy):
     return _call(DeliveryAutomationService(_service().store).update_policy, session_id, body)
 
 
-@router.post("/sessions/{session_id}/delivery-automation/claim", response_model=DeliveryAutomationClaim)
+@router.post(
+    "/sessions/{session_id}/delivery-automation/claim",
+    response_model=DeliveryAutomationClaim,
+    dependencies=[Depends(require(WindowProof))],
+)
 def claim_delivery_automation(session_id: str, body: DeliveryAutomationClaimRequest):
     return _call(DeliveryAutomationService(_service().store).claim_fix, session_id, body)
 
 
-@router.post("/sessions/{session_id}/rename")
+@router.post("/sessions/{session_id}/rename", dependencies=[Depends(require(WindowProof))])
 def rename_session(session_id: str, body: RenameSessionRequest):
     return _call(_service().rename_session, session_id, body.title)
 
 
-@router.post("/sessions/{session_id}/archive")
+@router.post("/sessions/{session_id}/archive", dependencies=[Depends(require(WindowProof))])
 def archive_session(session_id: str):
     return _call(_service().set_archived, session_id, True)
 
 
-@router.post("/sessions/{session_id}/unarchive")
+@router.post("/sessions/{session_id}/unarchive", dependencies=[Depends(require(WindowProof))])
 def unarchive_session(session_id: str):
     return _call(_service().set_archived, session_id, False)
 
 
-@router.post("/sessions/{session_id}/pin")
+@router.post("/sessions/{session_id}/pin", dependencies=[Depends(require(WindowProof))])
 def pin_session(session_id: str):
     return _call(_service().set_pinned, session_id, True)
 
 
-@router.post("/sessions/{session_id}/unpin")
+@router.post("/sessions/{session_id}/unpin", dependencies=[Depends(require(WindowProof))])
 def unpin_session(session_id: str):
     return _call(_service().set_pinned, session_id, False)
 
 
-@router.post("/sessions/{session_id}/fork")
+@router.post("/sessions/{session_id}/fork", dependencies=[Depends(require(WindowProof))])
 def fork_session(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().fork_session,
@@ -634,7 +785,7 @@ def fork_session(session_id: str, session: SessionDep, scope: ScopeDep):
     )
 
 
-@router.delete("/sessions/{session_id}", status_code=204)
+@router.delete("/sessions/{session_id}", status_code=204, dependencies=[Depends(require(WindowProof))])
 def delete_session(session_id: str):
     _call(_service().delete_session, session_id)
 
@@ -665,7 +816,7 @@ async def stream_events(request: Request, session_id: str, after: int = Query(de
     return StreamingResponse(generate(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-@router.post("/sessions/{session_id}/turns")
+@router.post("/sessions/{session_id}/turns", dependencies=[Depends(require(WindowProof))])
 def submit_turn(session_id: str, body: TurnRequest, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().submit_turn,
@@ -676,32 +827,32 @@ def submit_turn(session_id: str, body: TurnRequest, session: SessionDep, scope: 
     )
 
 
-@router.post("/sessions/{session_id}/steer")
+@router.post("/sessions/{session_id}/steer", dependencies=[Depends(require(WindowProof))])
 def steer(session_id: str, body: TurnRequest):
     return _call(_service().steer, session_id, body.prompt, body.attachments)
 
 
-@router.post("/sessions/{session_id}/mode-turns")
+@router.post("/sessions/{session_id}/mode-turns", dependencies=[Depends(require(WindowProof))])
 def submit_mode_turn(session_id: str, body: ModeTurnRequest, session: SessionDep, scope: ScopeDep):
     return _call(_service().submit_mode_turn, session_id, body, _credentials(_settings(session, scope)))
 
 
-@router.post("/sessions/{session_id}/queue")
+@router.post("/sessions/{session_id}/queue", dependencies=[Depends(require(WindowProof))])
 def queue_turn(session_id: str, body: TurnRequest):
     return _call(_service().queue_turn, session_id, body.prompt, body.attachments)
 
 
-@router.delete("/sessions/{session_id}/queue/{instruction_id}")
+@router.delete("/sessions/{session_id}/queue/{instruction_id}", dependencies=[Depends(require(WindowProof))])
 def remove_queued_turn(session_id: str, instruction_id: str):
     return _call(_service().remove_queued_turn, session_id, instruction_id)
 
 
-@router.post("/sessions/{session_id}/queue/{instruction_id}/steer")
+@router.post("/sessions/{session_id}/queue/{instruction_id}/steer", dependencies=[Depends(require(WindowProof))])
 def steer_queued_turn(session_id: str, instruction_id: str):
     return _call(_service().steer_queued_turn, session_id, instruction_id)
 
 
-@router.post("/sessions/{session_id}/queue/run")
+@router.post("/sessions/{session_id}/queue/run", dependencies=[Depends(require(WindowProof))])
 def run_next_queued(
     session_id: str,
     session: SessionDep,
@@ -716,23 +867,24 @@ def run_next_queued(
     )
 
 
-@router.post("/sessions/{session_id}/cancel")
+@router.post("/sessions/{session_id}/cancel", dependencies=[Depends(require(WindowProof))])
 def cancel(session_id: str):
     return _call(_service().cancel, session_id)
 
 
-@router.post("/sessions/{session_id}/questions/{question_id}")
+@router.post("/sessions/{session_id}/questions/{question_id}", dependencies=[Depends(require(WindowProof))])
 def answer_question(session_id: str, question_id: str, body: QuestionResponse):
     return _call(_service().answer_question, session_id, question_id, body)
 
 
-@router.post("/sessions/{session_id}/recover")
-def recover(session_id: str, body: SessionRecoverRequest):
+@router.post("/sessions/{session_id}/recover", dependencies=[Depends(require(WindowProof))])
+def recover(session_id: str, body: SessionRecoverRequest, scope: ScopeDep):
     return _call(
         _service().recover,
         session_id,
         body.computer_id,
         allow_recreate=body.allow_recreate,
+        code_skills=CodeSkillService(scope),
     )
 
 
@@ -746,7 +898,11 @@ def terminals(session_id: str):
     return _call(_service().terminals, session_id)
 
 
-@router.post("/sessions/{session_id}/project-actions/run", response_model=ProjectActionRunResponse)
+@router.post(
+    "/sessions/{session_id}/project-actions/run",
+    response_model=ProjectActionRunResponse,
+    dependencies=[Depends(require(WindowProof))],
+)
 def run_project_action(
     session_id: str,
     body: ProjectActionRunRequest,
@@ -766,17 +922,38 @@ def project_actions(session_id: str):
     return _call(_service().project_action_page, session_id)
 
 
-@router.post("/sessions/{session_id}/terminals", response_model=TerminalTabState)
+@router.post(
+    "/sessions/{session_id}/project-commands/refresh",
+    response_model=ProjectCommandRefresh,
+    dependencies=[Depends(require(WindowProof))],
+)
+def refresh_project_commands(session_id: str):
+    return _call(_service().refresh_project_commands, session_id)
+
+
+@router.post(
+    "/sessions/{session_id}/terminals",
+    response_model=TerminalTabState,
+    dependencies=[Depends(require(WindowProof))],
+)
 def create_terminal(session_id: str, body: TerminalCreateRequest):
     return _call(_service().create_terminal_tab, session_id, body.label)
 
 
-@router.patch("/sessions/{session_id}/terminals/{terminal_id}", response_model=TerminalTabState)
+@router.patch(
+    "/sessions/{session_id}/terminals/{terminal_id}",
+    response_model=TerminalTabState,
+    dependencies=[Depends(require(WindowProof))],
+)
 def rename_terminal(session_id: str, terminal_id: str, body: TerminalRenameRequest):
     return _call(_service().rename_terminal_tab, session_id, terminal_id, body.label)
 
 
-@router.delete("/sessions/{session_id}/terminals/{terminal_id}", status_code=204)
+@router.delete(
+    "/sessions/{session_id}/terminals/{terminal_id}",
+    status_code=204,
+    dependencies=[Depends(require(WindowProof))],
+)
 def delete_terminal(session_id: str, terminal_id: str):
     _call(_service().delete_terminal_tab, session_id, terminal_id)
 
@@ -786,7 +963,7 @@ def terminal_tab(session_id: str, terminal_id: str, after: int = Query(default=0
     return _call(_service().terminal_tab, session_id, terminal_id, after)
 
 
-@router.post("/sessions/{session_id}/terminals/{terminal_id}/start")
+@router.post("/sessions/{session_id}/terminals/{terminal_id}/start", dependencies=[Depends(require(WindowProof))])
 def start_terminal_tab(
     session_id: str,
     terminal_id: str,
@@ -805,17 +982,17 @@ def start_terminal_tab(
     )
 
 
-@router.post("/sessions/{session_id}/terminals/{terminal_id}/input")
+@router.post("/sessions/{session_id}/terminals/{terminal_id}/input", dependencies=[Depends(require(WindowProof))])
 def terminal_tab_input(session_id: str, terminal_id: str, body: TerminalInputRequest):
     return _call(_service().write_terminal_tab, session_id, terminal_id, body.data_base64)
 
 
-@router.post("/sessions/{session_id}/terminals/{terminal_id}/resize")
+@router.post("/sessions/{session_id}/terminals/{terminal_id}/resize", dependencies=[Depends(require(WindowProof))])
 def terminal_tab_resize(session_id: str, terminal_id: str, body: TerminalResizeRequest):
     return _call(_service().resize_terminal_tab, session_id, terminal_id, body.cols, body.rows)
 
 
-@router.post("/sessions/{session_id}/terminals/{terminal_id}/stop")
+@router.post("/sessions/{session_id}/terminals/{terminal_id}/stop", dependencies=[Depends(require(WindowProof))])
 def terminal_tab_stop(session_id: str, terminal_id: str):
     return _call(_service().stop_terminal_tab, session_id, terminal_id)
 
@@ -846,7 +1023,7 @@ def terminal(session_id: str, after: int = Query(default=0, ge=0)):
     return _call(_service().terminal, session_id, after)
 
 
-@router.post("/sessions/{session_id}/terminal/start")
+@router.post("/sessions/{session_id}/terminal/start", dependencies=[Depends(require(WindowProof))])
 def start_terminal(
     session_id: str,
     body: TerminalStartRequest,
@@ -863,17 +1040,17 @@ def start_terminal(
     )
 
 
-@router.post("/sessions/{session_id}/terminal/input")
+@router.post("/sessions/{session_id}/terminal/input", dependencies=[Depends(require(WindowProof))])
 def terminal_input(session_id: str, body: TerminalInputRequest):
     return _call(_service().write_terminal, session_id, body.data_base64)
 
 
-@router.post("/sessions/{session_id}/terminal/resize")
+@router.post("/sessions/{session_id}/terminal/resize", dependencies=[Depends(require(WindowProof))])
 def terminal_resize(session_id: str, body: TerminalResizeRequest):
     return _call(_service().resize_terminal, session_id, body.cols, body.rows)
 
 
-@router.post("/sessions/{session_id}/terminal/stop")
+@router.post("/sessions/{session_id}/terminal/stop", dependencies=[Depends(require(WindowProof))])
 def terminal_stop(session_id: str):
     return _call(_service().stop_terminal, session_id)
 
@@ -921,7 +1098,7 @@ def _terminal_stream_response(
     )
 
 
-@router.post("/sessions/{session_id}/approvals/{approval_id}")
+@router.post("/sessions/{session_id}/approvals/{approval_id}", dependencies=[Depends(require(WindowProof))])
 def approval(session_id: str, approval_id: str, body: ApprovalRequest):
     return _call(_service().resolve_approval, session_id, approval_id, body.decision)
 
@@ -941,7 +1118,7 @@ def diff(session_id: str):
     return {"files": _call(_service().diff, session_id)}
 
 
-@router.post("/sessions/{session_id}/review/file")
+@router.post("/sessions/{session_id}/review/file", dependencies=[Depends(require(WindowProof))])
 def review_file(session_id: str, body: ReviewFileActionRequest):
     return {
         "files": _call(
@@ -954,12 +1131,12 @@ def review_file(session_id: str, body: ReviewFileActionRequest):
     }
 
 
-@router.post("/sessions/{session_id}/branch")
+@router.post("/sessions/{session_id}/branch", dependencies=[Depends(require(WindowProof))])
 def create_branch(session_id: str, body: BranchRequest):
     return _call(_service().create_branch, session_id, body.name)
 
 
-@router.post("/sessions/{session_id}/commit")
+@router.post("/sessions/{session_id}/commit", dependencies=[Depends(require(WindowProof))])
 def commit(session_id: str, body: CommitRequest):
     return _call(_service().commit, session_id, body.message)
 
@@ -970,18 +1147,18 @@ def git_identity():
     return _call(_service().workspaces.git_identity)
 
 
-@router.put("/git/identity", response_model=GitIdentity)
+@router.put("/git/identity", response_model=GitIdentity, dependencies=[Depends(require(WindowProof))])
 def set_git_identity(body: GitIdentityRequest):
     """Fill in whichever of user.name / user.email is unset; configured values are kept."""
     return _call(_service().workspaces.set_git_identity, body.name, body.email)
 
 
-@router.post("/sessions/{session_id}/apply")
+@router.post("/sessions/{session_id}/apply", dependencies=[Depends(require(WindowProof))])
 def apply_to_source(session_id: str):
     return _call(_service().apply_to_source, session_id)
 
 
-@router.post("/sessions/{session_id}/validate")
+@router.post("/sessions/{session_id}/validate", dependencies=[Depends(require(WindowProof))])
 def validate_project(session_id: str):
     return {"items": _call(_service().validate_project, session_id)}
 
@@ -991,7 +1168,7 @@ def delivery_plan(session_id: str, integrations: IntegrationsDep):
     return _call(_service().delivery_plan, session_id, integrations)
 
 
-@router.post("/sessions/{session_id}/draft-pull-requests")
+@router.post("/sessions/{session_id}/draft-pull-requests", dependencies=[Depends(require(WindowProof))])
 def create_draft_pull_requests(session_id: str, body: DraftPullRequestRequest, integrations: IntegrationsDep):
     return {
         "items": _call(
@@ -1003,16 +1180,16 @@ def create_draft_pull_requests(session_id: str, body: DraftPullRequestRequest, i
     }
 
 
-@router.post("/sessions/{session_id}/pull-request-action")
+@router.post("/sessions/{session_id}/pull-request-action", dependencies=[Depends(require(WindowProof))])
 def pull_request_action(session_id: str, body: PullRequestActionRequest, integrations: IntegrationsDep):
     return _call(_service().pull_request_action, session_id, body, integrations)
 
 
-@router.post("/sessions/{session_id}/publish")
+@router.post("/sessions/{session_id}/publish", dependencies=[Depends(require(WindowProof))])
 def publish_task_update(session_id: str, body: PublishRequest, integrations: IntegrationsDep):
     return _call(_service().publish_task_update, session_id, body, integrations)
 
 
-@router.post("/sessions/{session_id}/source-action")
+@router.post("/sessions/{session_id}/source-action", dependencies=[Depends(require(WindowProof))])
 def source_action(session_id: str, body: SourceActionRequest, integrations: IntegrationsDep):
     return _call(_service().complete_task_source, session_id, body, integrations)

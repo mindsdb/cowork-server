@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from cowork.coding.connector_delegation import ConnectorDelegationService
+from cowork.coding.repository_setup_models import TaskRepositorySetup
 from cowork.coding.contracts import CodingSession, SessionStatus, TaskCapability, utc_now
 from cowork.coding.control_errors import RuntimeAuthenticationError, StaleRuntimeEvent, StateConflict
 from cowork.coding.control_models import (
@@ -95,6 +96,7 @@ class ControlPlaneService:
         now = utc_now()
         self.store.prune(now - timedelta(days=30), now - timedelta(days=90))
         self.local_computer = self._register_local(capabilities)
+        self.retired_local_computer_ids = self._retire_duplicate_local_computers()
 
     @staticmethod
     def default_capabilities(agent_engines: list[str], shells: list[str]) -> ComputerCapabilities:
@@ -265,8 +267,8 @@ class ControlPlaneService:
             capabilities = computer.capabilities
             if computer.status != ComputerStatus.online:
                 continue
-            active_runs = max(computer.active_run_count, self._active_count(computer.id))
-            if active_runs >= capabilities.max_concurrent_runs:
+            limit = capabilities.max_concurrent_runs
+            if limit is not None and max(computer.active_run_count, self._active_count(computer.id)) >= limit:
                 continue
             if engine_id and engine_id not in capabilities.agent_engines:
                 continue
@@ -309,6 +311,7 @@ class ControlPlaneService:
         computer_id: str | None,
         engine_id: str,
         standalone_computer_id: str | None = None,
+        repository_setup: TaskRepositorySetup | None = None,
     ) -> TaskControlSnapshot:
         with self._lock:
             return self._create_task_run(
@@ -320,6 +323,7 @@ class ControlPlaneService:
                 computer_id=computer_id,
                 engine_id=engine_id,
                 standalone_computer_id=standalone_computer_id,
+                repository_setup=repository_setup,
             )
 
     def _create_task_run(
@@ -332,6 +336,7 @@ class ControlPlaneService:
         computer_id: str | None,
         engine_id: str,
         standalone_computer_id: str | None,
+        repository_setup: TaskRepositorySetup | None = None,
     ) -> TaskControlSnapshot:
         scope = TaskResourceScope(
             all_project_resources=requested_resource_ids is None,
@@ -356,6 +361,7 @@ class ControlPlaneService:
             project_id=project.id if project else None,
             resource_scope=scope,
             execution_project=self.execution_project_snapshot(project, resources),
+            repository_setup=repository_setup,
         )
         run = TaskRun(
             id=f"run-{uuid.uuid4().hex}",
@@ -397,6 +403,40 @@ class ControlPlaneService:
             TaskResourceScope(all_project_resources=True),
             computer_id,
         )
+
+    def refresh_task_commands(self, task_id: str, project: CodeProject) -> CodeTask:
+        """Copy the project's current commands onto a task's frozen resource snapshot.
+
+        Only ``commands`` move. The resources a task may touch, and the paths,
+        branches and computers behind them, stay exactly as frozen at creation,
+        so adopting newer project settings can never widen a task's reach or
+        change the checkouts a recovered run resumes on. A resource the project
+        has since removed keeps the commands it was frozen with.
+        """
+
+        with self._lock:
+            task = self.store.get_task(task_id)
+            if task.execution_project is None:
+                raise ValueError("This task has no saved Code Project to update")
+            if task.project_id != project.id:
+                raise ValueError("That project does not belong to this task")
+            live = {resource.id: resource for resource in project.resources}
+            resources = [
+                resource.model_copy(update={
+                    "commands": [command.model_copy(deep=True) for command in live[resource.id].commands],
+                })
+                if resource.id in live
+                else resource
+                for resource in task.execution_project.resources
+            ]
+            # Re-validate rather than model_copy: the ``folders`` projection that
+            # command execution reads is rebuilt by the model validator only.
+            task.execution_project = CodeProject.model_validate({
+                **task.execution_project.model_dump(mode="python"),
+                "resources": resources,
+            })
+            task.updated_at = utc_now()
+            return self.store.save_task(task)
 
     def set_run_status(self, run_id: str, status: RunStatus, *, error: str | None = None) -> TaskRun:
         return self.store.update_run(run_id, lambda run: transition_run(run, status, error=error))
@@ -508,7 +548,7 @@ class ControlPlaneService:
         return TaskControlSnapshot(
             task=task,
             run=run,
-            computer=self.store.get_computer(computer_id),
+            computer=self.store.get_computer(run.computer_id),
             workspaces=workspaces,
         )
 
@@ -522,6 +562,10 @@ class ControlPlaneService:
                 # CodingSession is only a compatibility read model for the
                 # renderer, so ordinary UI events must never project its stale
                 # status back into a leased/fenced remote run.
+                return
+            if run.status == RunStatus.preparing and session.status == SessionStatus.running:
+                # A new task's placeholder reads as running while its workspace
+                # prepares; only preparation moves the Run on to ready.
                 return
             transition_run(run, _SESSION_STATUS[session.status], error=session.last_error)
 
@@ -757,6 +801,8 @@ class ControlPlaneService:
             if project is not None
             else []
         )
+        if task.repository_setup is not None:
+            eligible = [computer for computer in eligible if computer.id == run.computer_id]
         return build_recovery_plan(self.store, run, eligible)
 
     def recover_run(
@@ -769,6 +815,10 @@ class ControlPlaneService:
         with self._lock:
             run = self.store.get_run(run_id)
             computer = self.store.get_computer(computer_id or run.computer_id)
+            task = self.store.get_task(run.task_id)
+            if task.repository_setup is not None:
+                if computer.id != run.computer_id:
+                    raise StateConflict("This task uses repository choices from its original computer. Resume it there")
             return apply_recovery(
                 self.store,
                 run.id,
@@ -784,6 +834,8 @@ class ControlPlaneService:
             if run.status != RunStatus.queued:
                 raise StateConflict("Only queued Task Runs can be reassigned; recover a leased run instead")
             task = self.store.get_task(run.task_id)
+            if task.repository_setup is not None and computer_id != run.computer_id:
+                raise StateConflict("This task uses repository choices from its original computer. Run it there")
             if task.execution_project is None:
                 raise NoEligibleComputer("This task includes resources that only exist on its original computer")
             eligible = self.eligible_computers(
@@ -879,6 +931,59 @@ class ControlPlaneService:
                 capabilities=capabilities,
             ))
 
+    def _retire_duplicate_local_computers(self) -> frozenset[str]:
+        """Fold stray local Computer records for this home into the live one.
+
+        Concurrent first starts used to mint more than one local identity. Only
+        the id in ``local-computer-id`` heartbeats, so work bound to any other
+        local record reads as offline forever. Remote runtimes register with
+        ``is_local=False`` and are never touched here. Already retired records
+        stay in the set so an interrupted repair finishes on the next start.
+        """
+        stale = {
+            computer.id
+            for computer in self.store.list_computers()
+            if computer.is_local and computer.id != self.local_computer.id
+        }
+        if not stale:
+            return frozenset()
+        local_id = self.local_computer.id
+
+        # Existing tasks fork and recover from their frozen project, not the
+        # live project. Repair ownership there without changing their scope.
+        for task in self.store.list_tasks():
+            project = task.execution_project
+            if project is None:
+                continue
+            changed = False
+            for resource in project.resources:
+                if resource.computer_id in stale:
+                    resource.computer_id = local_id
+                    changed = True
+            if changed:
+                self.store.save_task(task)
+
+        def rebind(run: TaskRun) -> None:
+            run.computer_id = local_id
+
+        for run in self.store.list_runs():
+            if run.computer_id in stale:
+                self.store.update_run(run.id, rebind)
+        for workspace in self.store.list_workspaces():
+            if workspace.computer_id in stale:
+                workspace.computer_id = local_id
+                self.store.save_workspace(workspace)
+        now = utc_now()
+        for computer_id in stale:
+            computer = self.store.get_computer(computer_id)
+            if computer.revoked_at is not None:
+                continue
+            computer.status = ComputerStatus.offline
+            computer.active_run_count = 0
+            computer.revoked_at = now
+            self.store.save_computer(computer)
+        return frozenset(stale)
+
     def _read_local_computer_name(self) -> str | None:
         try:
             value = (self.root / "control" / "local-computer-name").read_text(encoding="utf-8").strip()
@@ -906,9 +1011,21 @@ class ControlPlaneService:
             pass
         value = f"computer-{uuid.uuid4().hex}"
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".tmp")
-        temp.write_text(value + "\n", encoding="utf-8")
-        os.replace(temp, path)
+        temp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            temp.write_text(value + "\n", encoding="utf-8")
+            try:
+                # Linking fails if the id already exists, so a concurrent
+                # first start adopts the winner's id instead of minting a
+                # second local computer.
+                os.link(temp, path)
+            except FileExistsError:
+                existing = path.read_text(encoding="utf-8").strip()
+                if existing:
+                    return existing
+                os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
         return value
 
     @staticmethod

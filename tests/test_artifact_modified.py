@@ -5,6 +5,8 @@ import os
 import sys
 from pathlib import Path
 
+from cowork.db.scoped import LOCAL_SCOPE
+from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services.artifacts import _content_mtime, _user_files_with_mtimes
 
 
@@ -104,12 +106,13 @@ def test_prepare_artifact_card_walks_folder_once(tmp_path: Path, monkeypatch):
         tmp_path,
         0,
         artifact_id=artifact_id,
-        meta=meta,
+        meta=ArtifactMetadata.model_validate(meta),
         published_map={},
         project_id=None,
         project_name="proj",
         pinned_folder=None,
         pinned_root=None,
+        scope=LOCAL_SCOPE,
     )
 
     assert prepared is not None
@@ -141,14 +144,14 @@ def _make_static_html(tmp_path: Path, body: str = "<h1>hi</h1>") -> Path:
 
 
 def _patch_scan(container: Path):
-    return patch("cowork.services.artifacts._scan_artifact_dirs", lambda: [container])
+    return patch("cowork.services.artifacts._scan_artifact_dirs", lambda *, scope: [container])
 
 
 def _patch_publish_scan(container: Path):
     """publish.py binds `_scan_artifact_dirs` at import, so patching only the
     artifacts module leaves its own reference pointing at the real projects
     root — which `desktop_publish_context` then scans and finds nothing in."""
-    return patch.object(publish_mod, "_scan_artifact_dirs", lambda: [container])
+    return patch.object(publish_mod, "_scan_artifact_dirs", lambda *, scope: [container])
 
 
 def _publish(root: Path, container: Path, **kw):
@@ -191,6 +194,8 @@ class _FakeUserSettings:
 
 
 class _FakeAppSettings:
+    publish_token = None
+
     class connector:  # noqa: N801
         vault_dir = "/tmp/does-not-matter"
 
@@ -202,8 +207,8 @@ def _patched_publish(container: Path, view_url="https://4nton.ai/a/uuid-1",
     stack.enter_context(_patch_publish_scan(container))
     stack.enter_context(patch.object(publish_mod, "get_user_settings", lambda: _FakeUserSettings()))
     stack.enter_context(patch.object(publish_mod, "get_app_settings", lambda: _FakeAppSettings()))
-    stack.enter_context(patch.object(publish_mod, "_load_state", lambda: {}))
-    stack.enter_context(patch.object(publish_mod, "_save_state", lambda state: None))
+    stack.enter_context(patch.object(publish_mod, "_load_state", lambda *, scope: {}))
+    stack.enter_context(patch.object(publish_mod, "_save_state", lambda state, *, scope: None))
     stack.enter_context(patch("anton.core.datasources.data_vault.LocalDataVault", lambda *a, **k: object()))
     stack.enter_context(
         patch("anton.publisher.publish",
@@ -240,14 +245,14 @@ def _publish_static(tmp_path: Path) -> Path:
 def test_modified_false_when_unchanged(tmp_path: Path):
     root = _publish_static(tmp_path)
     with _patch_scan(tmp_path):
-        card = card_for_folder(root)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is False
 
 
 def test_modified_false_for_unpublished(tmp_path: Path):
     root = _make_static_html(tmp_path)  # never published
     with _patch_scan(tmp_path):
-        card = card_for_folder(root)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is False
 
 
@@ -258,7 +263,7 @@ def test_modified_true_after_content_change(tmp_path: Path):
     idx.write_text("<h1>CHANGED</h1>", encoding="utf-8")
     _touch(idx, publish_mod._content_mtime(root) + 100)
     with _patch_scan(tmp_path):
-        card = card_for_folder(root)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is True
 
 
@@ -270,7 +275,7 @@ def test_touch_without_change_self_heals(tmp_path: Path):
     idx = root / "index.html"
     _touch(idx, old + 100)
     with _patch_scan(tmp_path):
-        card = card_for_folder(root)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is False
     # Self-heal: published_mtime advanced so the next listing hits the cheap gate.
     healed = json.loads(pub.read_text(encoding="utf-8"))["index.html"]["published_mtime"]
@@ -305,11 +310,11 @@ def test_update_reuses_report_id_and_refreshes_state(tmp_path: Path):
         stack.enter_context(_patch_publish_scan(tmp_path))
         stack.enter_context(patch.object(publish_mod, "get_user_settings", lambda: _FakeUserSettings()))
         stack.enter_context(patch.object(publish_mod, "get_app_settings", lambda: _FakeAppSettings()))
-        stack.enter_context(patch.object(publish_mod, "_load_state", lambda: {}))
-        stack.enter_context(patch.object(publish_mod, "_save_state", lambda state: None))
+        stack.enter_context(patch.object(publish_mod, "_load_state", lambda *, scope: {}))
+        stack.enter_context(patch.object(publish_mod, "_save_state", lambda state, *, scope: None))
         stack.enter_context(patch("anton.core.datasources.data_vault.LocalDataVault", lambda *a, **k: object()))
         stack.enter_context(patch("anton.publisher.publish", _spy_publish))
-        out = publish_mod.update_artifact(str(root))
+        out = publish_mod.update_artifact(str(root), scope=LOCAL_SCOPE)
 
     assert seen["report_id"] == "uuid-1"          # same anchor -> AWS update
     assert out["status"] == "ok"
@@ -341,11 +346,11 @@ def test_update_preserves_password_access(tmp_path: Path):
         stack.enter_context(_patch_publish_scan(tmp_path))
         stack.enter_context(patch.object(publish_mod, "get_user_settings", lambda: _FakeUserSettings()))
         stack.enter_context(patch.object(publish_mod, "get_app_settings", lambda: _FakeAppSettings()))
-        stack.enter_context(patch.object(publish_mod, "_load_state", lambda: {}))
-        stack.enter_context(patch.object(publish_mod, "_save_state", lambda state: None))
+        stack.enter_context(patch.object(publish_mod, "_load_state", lambda *, scope: {}))
+        stack.enter_context(patch.object(publish_mod, "_save_state", lambda state, *, scope: None))
         stack.enter_context(patch("anton.core.datasources.data_vault.LocalDataVault", lambda *a, **k: object()))
         stack.enter_context(patch("anton.publisher.publish", _spy_publish))
-        publish_mod.update_artifact(str(root))
+        publish_mod.update_artifact(str(root), scope=LOCAL_SCOPE)
 
     assert seen["access"] == {"mode": "password", "password": "s3cret"}
     entry = json.loads((root / ".published.json").read_text(encoding="utf-8"))["index.html"]
@@ -353,7 +358,10 @@ def test_update_preserves_password_access(tmp_path: Path):
     assert entry["access_password"] == "s3cret"
 
 
-def test_update_refreshes_mtime_when_publish_does_not_rewrite_state(tmp_path: Path):
+def test_update_leaves_the_state_write_to_publish(tmp_path: Path):
+    # publish_artifact saves the entry, published_mtime included, under its
+    # folder lock. A second write after it returns would save a map read
+    # outside that lock, so update leaves .published.json as publish left it.
     root = _make_static_html(tmp_path)
     published_json = root / ".published.json"
     published_json.write_text(
@@ -364,6 +372,7 @@ def test_update_refreshes_mtime_when_publish_does_not_rewrite_state(tmp_path: Pa
         }}),
         encoding="utf-8",
     )
+    before = published_json.read_bytes()
 
     with ExitStack() as stack:
         stack.enter_context(_patch_scan(tmp_path))
@@ -374,10 +383,10 @@ def test_update_refreshes_mtime_when_publish_does_not_rewrite_state(tmp_path: Pa
         stack.enter_context(patch.object(
             publish_mod, "publish_artifact", lambda *args, **kwargs: {"status": "ok"}
         ))
-        publish_mod.update_artifact(str(root))
+        out = publish_mod.update_artifact(str(root), scope=LOCAL_SCOPE)
 
-    entry = json.loads(published_json.read_text(encoding="utf-8"))["index.html"]
-    assert entry["published_mtime"] == publish_mod._content_mtime(root)
+    assert out == {"status": "ok"}
+    assert published_json.read_bytes() == before
 
 
 def test_update_unpublished_raises(tmp_path: Path):
@@ -385,7 +394,7 @@ def test_update_unpublished_raises(tmp_path: Path):
     root = _make_static_html(tmp_path)  # no .published.json at all
     with _patch_scan(tmp_path):
         with pytest.raises(FileNotFoundError):
-            publish_mod.update_artifact(str(root))
+            publish_mod.update_artifact(str(root), scope=LOCAL_SCOPE)
 
 
 # ---------------------------------------------------------------------------
@@ -404,8 +413,10 @@ def test_update_endpoint_delegates(tmp_path: Path):
 
     captured = {}
 
-    def _fake_update(path):
+    def _fake_update(path, *, scope, approved_datasources=None):
         captured["path"] = path
+        captured["scope"] = scope
+        captured["approved_datasources"] = approved_datasources
         return {"status": "ok", "url": "https://4nton.ai/a/uuid-1"}
 
     with patch.object(publish_ep, "_update", _fake_update):
@@ -413,6 +424,9 @@ def test_update_endpoint_delegates(tmp_path: Path):
     assert res.status_code == 200
     assert res.json()["url"] == "https://4nton.ai/a/uuid-1"
     assert captured["path"] == "/some/art"
+    # The request's own scope, which resolves the path; no person here.
+    assert captured["scope"] == LOCAL_SCOPE
+    assert captured["approved_datasources"] is None
 
 
 def test_update_endpoint_404_when_not_published(tmp_path: Path):
@@ -424,7 +438,7 @@ def test_update_endpoint_404_when_not_published(tmp_path: Path):
     app.include_router(publish_ep.router, prefix="/api/v1/publish")
     client = TestClient(app)
 
-    def _raise(path):
+    def _raise(path, *, scope, approved_datasources=None):
         raise FileNotFoundError("No published version to update")
 
     with patch.object(publish_ep, "_update", _raise):
@@ -436,13 +450,18 @@ def test_update_endpoint_404_when_not_published(tmp_path: Path):
 # Task 6: artifact_status — the preview viewer's live in-place refresh (ENG-468)
 # ---------------------------------------------------------------------------
 
-from cowork.services.artifacts import artifact_status
+from cowork.services.artifacts import artifact_status as _artifact_status
+
+
+def artifact_status(raw_path: str, *, scope) -> dict:
+    """The service's status as the wire carries it, under the app's names."""
+    return _artifact_status(raw_path, scope=scope).model_dump(by_alias=True, mode="json")
 
 
 def test_artifact_status_unpublished(tmp_path: Path):
     root = _make_static_html(tmp_path)  # never published
     with _patch_scan(tmp_path):
-        s = artifact_status(str(root))
+        s = artifact_status(str(root), scope=LOCAL_SCOPE)
     assert s["publishedUrl"] == ""
     assert s["modified"] is False
     assert s["accessMode"] == "public"
@@ -452,7 +471,7 @@ def test_artifact_status_unpublished(tmp_path: Path):
 def test_artifact_status_published_unmodified(tmp_path: Path):
     root = _publish_static(tmp_path)
     with _patch_scan(tmp_path):
-        s = artifact_status(str(root))
+        s = artifact_status(str(root), scope=LOCAL_SCOPE)
     assert s["publishedUrl"]            # carries the view_url
     assert s["modified"] is False
 
@@ -463,7 +482,7 @@ def test_artifact_status_modified_after_change(tmp_path: Path):
     idx.write_text("<h1>CHANGED</h1>", encoding="utf-8")
     _touch(idx, publish_mod._content_mtime(root) + 100)
     with _patch_scan(tmp_path):
-        s = artifact_status(str(root))
+        s = artifact_status(str(root), scope=LOCAL_SCOPE)
     assert s["modified"] is True
     assert s["publishedUrl"]            # still published
 
@@ -471,10 +490,28 @@ def test_artifact_status_modified_after_change(tmp_path: Path):
 def test_artifact_status_unknown_path_is_blank(tmp_path: Path):
     # A path that can't be resolved → blank default, never raises.
     with _patch_scan(tmp_path):
-        s = artifact_status(str(tmp_path / "does-not-exist"))
+        s = artifact_status(str(tmp_path / "does-not-exist"), scope=LOCAL_SCOPE)
     assert s["publishedUrl"] == ""
     assert s["modified"] is False
     assert s["accessMode"] == "public"
+
+
+def test_artifact_status_leaves_an_audience_the_card_does_not_know_null(tmp_path: Path, monkeypatch):
+    """In MindsHub mode a restricted artifact's card doesn't know who it is
+    shared with and answers null, so its status answers null too, never a
+    false that would say the artifact is shared with nobody."""
+    from cowork.services import artifacts
+
+    root = _make_static_html(tmp_path)
+    (root / ".published.json").write_text(json.dumps({"index.html": {
+        "report_id": "rid", "url": "https://4nton.ai/a/rid", "published": True,
+        "mode": "restricted", "emails": [], "org_allowed": False, "owner_only": True,
+    }}), encoding="utf-8")
+    monkeypatch.setattr(artifacts, "_org_mode", lambda: True)
+    with _patch_scan(tmp_path):
+        s = artifact_status(str(root), scope=LOCAL_SCOPE)
+    assert (s["accessMode"], s["orgAllowed"], s["ownerOnly"]) == ("restricted", None, None)
+    assert "accessPassword" not in s
 
 
 def test_artifact_status_loose_file_never_leaks_password(tmp_path: Path):
@@ -494,7 +531,7 @@ def test_artifact_status_loose_file_never_leaks_password(tmp_path: Path):
         encoding="utf-8",
     )
     with _patch_scan(tmp_path):
-        s = artifact_status(str(f))
+        s = artifact_status(str(f), scope=LOCAL_SCOPE)
     assert s["accessMode"] == "password"
     assert s["accessProtected"] is True
     assert s["publishedUrl"] == "https://4nton.ai/a/rid"
@@ -507,20 +544,7 @@ def test_artifact_status_loose_file_never_leaks_password(tmp_path: Path):
 
 import time
 
-import pytest
-
 from anton.publisher import _zip_fullstack
-import anton.publisher as _anton_publisher
-
-# These cases assert the publish bundle md5 is time-independent, which requires
-# anton's deterministic-zip fix (_write_scrubbed via a fixed-date_time ZipInfo,
-# marked by the `_ZIP_EPOCH` constant). CI pins anton-agent to a main commit in
-# uv.lock that may predate it — skip there and auto-re-enable once anton is
-# bumped. Remove this guard when uv.lock points at an anton that has the fix.
-_needs_anton_deterministic_zip = pytest.mark.skipif(
-    not hasattr(_anton_publisher, "_ZIP_EPOCH"),
-    reason="requires anton deterministic-zip fix (_write_scrubbed / _ZIP_EPOCH)",
-)
 
 
 def _make_fullstack(tmp_path: Path) -> Path:
@@ -542,7 +566,6 @@ def _make_fullstack(tmp_path: Path) -> Path:
     return root
 
 
-@_needs_anton_deterministic_zip
 def test_publish_bundle_md5_is_time_independent(tmp_path: Path):
     """The bundle md5 must depend only on content + arcname, never on the
     wall clock (the root cause of the false 'Unpublished changes' badge)."""
@@ -566,11 +589,13 @@ def test_publish_bundle_md5_is_time_independent(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# Task 2: backend.log excluded from the mtime gate
+# Non-content files excluded from the mtime gate
 # ---------------------------------------------------------------------------
 
-from cowork.services.artifacts import _HOUSEKEEPING_FILES
+from anton.core.artifacts.internal_files import NON_CONTENT_NAMES
 from anton.publisher import _FULLSTACK_EXCLUDED
+from cowork.api.v1.endpoints.artifact_workspace import _PRIVATE_DRAFT_ENTRIES
+from cowork.services.artifacts import _user_files, content_mtime_ns
 
 
 def _publish_fullstack(tmp_path: Path) -> Path:
@@ -592,15 +617,57 @@ def test_fullstack_modified_false_when_only_backend_log_changes(tmp_path: Path):
     log.write_text("server started\n", encoding="utf-8")
     _touch(log, publish_mod._content_mtime(root) + 10_000)
     with _patch_scan(tmp_path):
-        card = card_for_folder(root)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is False
 
 
-def test_housekeeping_lists_consistent(tmp_path: Path):
-    """backend.log must be excluded both from the mtime gate (cowork-server)
-    and from the published bundle (anton publisher)."""
-    assert "backend.log" in _HOUSEKEEPING_FILES
-    assert "backend.log" in _FULLSTACK_EXCLUDED
+def test_housekeeping_lists_consistent():
+    """The mtime walk and the draft deny-list share anton's set, and the
+    publisher bundle excludes the same names."""
+    assert _PRIVATE_DRAFT_ENTRIES is NON_CONTENT_NAMES
+    assert _FULLSTACK_EXCLUDED == NON_CONTENT_NAMES
+    assert {"backend.log", ".revisions"} <= NON_CONTENT_NAMES
+
+
+def test_state_and_generation_files_are_not_content(tmp_path: Path):
+    """STATE driver files and generation inputs must not show on the card,
+    move the mtime gate, or count as a turn's edit."""
+    index = tmp_path / "index.html"
+    index.write_text("<h1>hi</h1>", encoding="utf-8")
+    _touch(index, 1000.0)
+    noise = [
+        ".anton_state.db", ".anton_state.db-wal", ".anton_state.db-shm",
+        ".state_manifest.published.json", "prd.md", "spec.md",
+        "openapi.json", "discovery.json", ".revisions/r1.json",
+    ]
+    for rel in noise:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x", encoding="utf-8")
+        _touch(p, 9999.0)
+
+    assert _user_files(tmp_path) == [index]
+    assert _content_mtime(tmp_path) == 1000
+    assert content_mtime_ns(tmp_path) == 1000 * 10**9
+
+
+def test_nested_names_matching_non_content_names_are_content(tmp_path: Path):
+    """Only the first path component decides: nested files are content."""
+    prd = tmp_path / "static" / "prd.md"
+    log = tmp_path / "static" / "backend.log"
+    prd.parent.mkdir()
+    prd.write_text("x", encoding="utf-8")
+    log.write_text("x", encoding="utf-8")
+
+    assert sorted(_user_files(tmp_path)) == [log, prd]
+
+
+def test_state_manifest_is_content(tmp_path: Path):
+    """The publisher bundles state_manifest.json, so it is a deliverable."""
+    manifest = tmp_path / "state_manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+
+    assert _user_files(tmp_path) == [manifest]
 
 
 # ---------------------------------------------------------------------------
@@ -614,11 +681,10 @@ def test_fullstack_modified_true_after_real_change(tmp_path: Path):
     idx.write_text("<h1>CHANGED</h1>", encoding="utf-8")
     _touch(idx, publish_mod._content_mtime(root) + 100)
     with _patch_scan(tmp_path):
-        card = card_for_folder(root)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is True
 
 
-@_needs_anton_deterministic_zip
 def test_fullstack_binary_touch_self_heals(tmp_path: Path):
     """Touching a binary asset (no content change) must not raise the badge:
     the recomputed md5 matches and published_mtime self-heals."""
@@ -628,7 +694,136 @@ def test_fullstack_binary_touch_self_heals(tmp_path: Path):
     png = root / "static" / "logo.png"
     _touch(png, old + 100)  # bump past the gate, identical bytes
     with _patch_scan(tmp_path):
-        card = card_for_folder(root)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is False
     healed = json.loads(pub.read_text(encoding="utf-8"))["index.html"]["published_mtime"]
     assert healed >= old + 100
+
+
+# ---------------------------------------------------------------------------
+# The card names the live page's report id, for the client's sharing analytics
+# ---------------------------------------------------------------------------
+
+def _record(root: Path, **entry) -> None:
+    (root / ".published.json").write_text(json.dumps({"index.html": {
+        "report_id": "rid-1", "url": "https://4nton.ai/view/u/rid-1", "published": True, **entry,
+    }}), encoding="utf-8")
+
+
+def test_card_names_the_live_pages_report_id(tmp_path: Path):
+    root = _make_static_html(tmp_path)
+    _record(root)
+    with _patch_scan(tmp_path):
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
+    assert card["reportId"] == "rid-1"
+    assert card["publishedUrl"] == "https://4nton.ai/view/u/rid-1"
+
+
+def test_card_names_no_report_id_without_a_live_page(tmp_path: Path):
+    root = _make_static_html(tmp_path)
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["reportId"] == ""
+    # A soft-deleted record keeps its report_id for a later re-publish; the
+    # page is down, so the card names none.
+    _record(root, published=False)
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["reportId"] == ""
+
+
+def test_status_names_the_live_pages_report_id(tmp_path: Path):
+    """The viewer's on-open status read carries the id, so an artifact opened
+    from a chat message, whose card is built from the stream, learns it."""
+    root = _make_static_html(tmp_path)
+    _record(root)
+    with _patch_scan(tmp_path):
+        assert artifact_status(str(root), scope=LOCAL_SCOPE)["reportId"] == "rid-1"
+    _record(root, published=False)
+    with _patch_scan(tmp_path):
+        assert artifact_status(str(root), scope=LOCAL_SCOPE)["reportId"] == ""
+
+
+def test_loose_file_status_names_the_live_pages_report_id(tmp_path: Path):
+    f = tmp_path / "page.html"
+    f.write_text("<h1>hi</h1>", encoding="utf-8")
+    (tmp_path / ".published.json").write_text(json.dumps({"page.html": {
+        "report_id": "rid-loose", "url": "https://4nton.ai/view/u/rid-loose", "published": True,
+    }}), encoding="utf-8")
+    with _patch_scan(tmp_path):
+        assert artifact_status(str(f), scope=LOCAL_SCOPE)["reportId"] == "rid-loose"
+
+
+def test_access_view_names_the_live_pages_report_id_in_every_mode(tmp_path: Path, monkeypatch):
+    """GET .../access (MindsHub mode's on-open read) is built from this view,
+    restricted to MindsHub's rule when there is one; every branch keeps the id."""
+    from cowork.services.artifact_access import ArtifactRule
+    from cowork.services import artifacts
+    from cowork.services.artifacts import published_access_view
+
+    root = _make_static_html(tmp_path)
+    primary = root / "index.html"
+    for mode in ({}, {"mode": "password", "access_password": "x"}, {"mode": "restricted", "emails": []}):
+        _record(root, **mode)
+        assert published_access_view(root, primary).report_id == "rid-1"
+    monkeypatch.setattr(artifacts, "_org_mode", lambda: True)
+    unknown = published_access_view(root, primary)
+    assert unknown.report_id == "rid-1"
+    rule = ArtifactRule(org_allowed=True, allowed_team_ids=[], allowed_user_ids=[], allowed_emails=[])
+    assert unknown.restricted_to(rule).model_dump(by_alias=True)["reportId"] == "rid-1"
+
+
+def test_card_names_no_report_id_for_a_record_without_a_live_link(tmp_path: Path):
+    """The card reads the id through the access fields; a record that keeps
+    its report_id but has no URL names no page."""
+    root = _make_static_html(tmp_path)
+    _record(root, url="")
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["reportId"] == ""
+
+
+def test_publish_answer_names_its_page_only_under_result(tmp_path: Path):
+    """The app reads a publish's page id from ``result``. A top-level
+    ``reportId`` would change what the viewer's ``artifact_published`` sends as
+    its ``artifact_id`` (it reads ``r.report_id || r.reportId`` first), so the
+    event's history would stop being comparable."""
+    root = _make_static_html(tmp_path)
+    with _patched_publish(tmp_path, report_id="rid-top"):
+        answer = _publish(root, tmp_path)
+    assert answer["result"]["report_id"] == "rid-top"
+    assert "reportId" not in answer
+    assert "report_id" not in answer
+
+
+def test_content_clock_ignores_inline_state_json(tmp_path: Path):
+    """ENG-4684: saving an inline page's picks must not look like a page edit,
+    or every open frame reloads, saves again and reloads again."""
+    from cowork.services.artifacts import content_mtime_ns
+
+    (tmp_path / "metadata.json").write_text(
+        json.dumps({"slug": "picks", "type": "html-app", "display": "inline"})
+    )
+    page = tmp_path / "index.html"
+    page.write_text("<p>hi</p>")
+    _touch(page, 1000)
+    state = tmp_path / "state.json"
+    state.write_text('{"picked": ["a"]}')
+    _touch(state, 5000)
+    assert _content_mtime(tmp_path) == 1000
+    assert content_mtime_ns(tmp_path) == 1000 * 1_000_000_000
+
+
+def test_content_clock_ignores_inline_snapshot_json(tmp_path: Path):
+    """ENG-4684: the form snapshot the shim reports is saved on every change,
+    like state.json, and is no page edit either."""
+    from cowork.services.artifacts import content_mtime_ns
+
+    (tmp_path / "metadata.json").write_text(
+        json.dumps({"slug": "picks", "type": "html-app", "display": "inline"})
+    )
+    page = tmp_path / "index.html"
+    page.write_text("<p>hi</p>")
+    _touch(page, 1000)
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text('{"controls": [], "text": ""}')
+    _touch(snapshot, 6000)
+    assert _content_mtime(tmp_path) == 1000
+    assert content_mtime_ns(tmp_path) == 1000 * 1_000_000_000

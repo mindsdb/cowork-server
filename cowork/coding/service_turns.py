@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import dataclasses
+import logging
 import threading
 import uuid
+from collections.abc import Iterable
+from pathlib import Path
 
 from cowork.coding.commands import CommandIntent
 from cowork.coding.connector_capabilities import ConnectorCapability
-from cowork.coding.context import validate_references
+from cowork.coding.context import message_attachments, require_attachments_exist, validate_references
 from cowork.coding.contracts import (
     CodingEvent,
     CodingSession,
@@ -15,13 +19,41 @@ from cowork.coding.contracts import (
     SessionCreateRequest,
     SessionStatus,
     TaskCapability,
+    WorkspaceMode,
 )
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.control_models import TERMINAL_RUN_STATUSES, RunStatus, RuntimeCommand, RuntimeEvent, TaskRun
-from cowork.coding.engines.base import EngineCredentials, EngineSession
+from cowork.coding.engines.base import EngineCredentials, EngineInputReference, EngineSession
 from cowork.coding.reasoning import ModelLevels
+from cowork.coding.session_factory import PendingLocalSession
 from cowork.coding.turns import RunningTurn, fail_turn, mark_running
+from cowork.coding.workspace import WorkspaceError
 from cowork.services.skills import CodeSkillService
+
+
+logger = logging.getLogger(__name__)
+
+
+IN_PLACE_BUSY = (
+    "Another task is working in this folder. Wait for it to finish, or choose Worktree to run them side by side"
+)
+FOLDER_BEING_UPDATED = "Another task is changing files in this folder. Try again when it finishes"
+
+
+def _overlaps(left: Iterable[Path], right: Iterable[Path]) -> bool:
+    """Whether any folder in ``left`` is, contains, or is inside one in ``right``."""
+    right = tuple(right)
+    return any(
+        first == second or first in second.parents or second in first.parents
+        for first in left
+        for second in right
+    )
+
+
+def _await_first_turn(current: CodingSession) -> None:
+    # The placeholder is ``running`` so the task reads as active while it
+    # prepares; the first turn's own start marks it running again.
+    current.status = SessionStatus.ready
 
 
 class CodingTurnOperations:
@@ -36,24 +68,158 @@ class CodingTurnOperations:
         code_skills: CodeSkillService | None = None,
         model_levels: ModelLevels | None = None,
     ) -> CodingSession:
-        session = self.session_factory.create(
+        """Record a task and return it; a local task prepares in the background."""
+
+        def folder_busy(roots: set[Path]) -> bool:
+            with self._lock:
+                return self._shared_folder_conflict("", roots) is not None
+
+        begun = self.session_factory.begin(
             request,
             credentials,
             default_engine,
             default_model,
             code_skills,
             model_levels=model_levels,
+            folder_busy=folder_busy,
         )
-        if self._is_remote(session):
-            intent = self._validated_command_intent(session, request.prompt, request.attachments)
-            self.remote.queue_turn(session, request.prompt, request.attachments, intent)
-            return self.get_session(session.id)
+        if isinstance(begun, CodingSession):
+            intent = self._validated_command_intent(begun, request.prompt, request.attachments)
+            self.remote.queue_turn(begun, request.prompt, request.attachments, intent)
+            return self.get_session(begun.id)
         try:
-            self.submit_turn(session.id, request.prompt, credentials, request.attachments)
+            self._validated_command_intent(self.get_session(begun.session_id), request.prompt, request.attachments)
+            require_attachments_exist(request.attachments)
+            in_place_roots = (
+                self.session_factory.in_place_roots(begun.project, request.resource_ids, request.path)
+                if begun.workspace_mode == WorkspaceMode.in_place
+                else set()
+            )
+            thread = threading.Thread(
+                target=self._prepare_and_start,
+                args=(begun, credentials),
+                name=f"coding-prepare-{begun.session_id[:8]}",
+                daemon=True,
+            )
+            with self._lock:
+                busy = self._shared_folder_conflict(begun.session_id, in_place_roots)
+                if busy:
+                    raise RuntimeError(busy)
+                self._running[begun.session_id] = RunningTurn(engine=None, turn_id="", thread=thread, preparing=True)
+            thread.start()
         except Exception:
-            self.session_factory.discard(session)
+            with self._lock:
+                self._running.pop(begun.session_id, None)
+            self.session_factory.abandon(begun)
             raise
-        return self.get_session(session.id)
+        return self.get_session(begun.session_id)
+
+    def _prepare_and_start(self, pending: PendingLocalSession, credentials: EngineCredentials) -> None:
+        session_id = pending.session_id
+        request = pending.request
+
+        def cancelled() -> bool:
+            with self._lock:
+                running = self._running.get(session_id)
+                return running is not None and running.cancel_requested
+
+        # Project rollback checks this event while holding its workspace lock.
+        with self._lock:
+            deleted = self._running[session_id].delete_requested.is_set
+
+        try:
+            prepared = self.session_factory.complete(pending, cancelled, deleted=deleted)
+        except Exception as exc:
+            with self._lock:
+                preparing = self._running.pop(session_id, None)
+            if preparing is not None and deleted():
+                # Rollback has finished, so it cannot recreate recovery files
+                # after this removal (including partial preparation failures).
+                self._discard_deleted_recovery(session_id)
+                return
+            logger.warning("Coding task %s could not prepare its workspace", session_id, exc_info=True)
+            message = f"The task workspace could not be prepared: {exc}"
+            self._emit(
+                session_id,
+                CodingEvent(type=EventType.error, title="Task did not start", text=message, phase="failed"),
+                lambda current: fail_turn(current, False, message),
+            )
+            return
+        # Setup commands may have written into the workspace since it was
+        # first published.
+        self.workspace_usage.invalidate()
+        with self._lock:
+            preparing = self._running.pop(session_id, None)
+            if preparing is not None and deleted():
+                try:
+                    self.session_factory.release(prepared, request)
+                finally:
+                    self._discard_deleted_recovery(session_id)
+                return
+            if preparing is None or preparing.cancel_requested:
+                self._emit(
+                    session_id,
+                    CodingEvent(
+                        type=EventType.session,
+                        title="Task stopped",
+                        text="Stopped before the agent started.",
+                        phase="completed",
+                    ),
+                    lambda current: fail_turn(current, True, ""),
+                )
+                return
+            self.store.update_session(session_id, _await_first_turn)
+            try:
+                self._submit_turn(session_id, request.prompt, credentials, request.attachments, announced=True)
+            except Exception as exc:
+                logger.warning("Coding task %s could not start its first turn", session_id, exc_info=True)
+                message = str(exc)
+                self._emit(
+                    session_id,
+                    CodingEvent(type=EventType.error, title="Task did not start", text=message, phase="failed"),
+                    lambda current: fail_turn(current, False, message),
+                )
+                return
+            started = self._running.get(session_id)
+            if started is not None:
+                # Instructions sent while the workspace was preparing reach the
+                # first turn as soon as it is ready for steering.
+                started.pending_steers.extend(preparing.pending_steers)
+                return
+            # A first prompt such as /status runs at once and starts no turn,
+            # so work sent while the task prepared would wait for one forever.
+            try:
+                self._start_waiting_work(session_id, credentials, preparing.pending_steers)
+            except Exception as exc:
+                logger.warning("Coding task %s could not start its waiting work", session_id, exc_info=True)
+                self._emit(
+                    session_id,
+                    CodingEvent(type=EventType.error, title="Follow-up did not start", text=str(exc), phase="failed"),
+                )
+
+    def _start_waiting_work(
+        self,
+        session_id: str,
+        credentials: EngineCredentials,
+        steers: list[tuple[str, tuple[EngineInputReference, ...]]],
+    ) -> None:
+        if not steers:
+            if self.get_session(session_id).queued_instructions:
+                self.run_next_queued(session_id, credentials)
+            return
+        # The first follow-up becomes the turn, and the rest steer it. Each is
+        # already in the timeline as a follow-up.
+        (prompt, attachments), *rest = steers
+        self._submit_turn(
+            session_id,
+            prompt,
+            credentials,
+            [InputReference(**dataclasses.asdict(item)) for item in attachments],
+            announced=True,
+        )
+        started = self._running.get(session_id)
+        if started is not None:
+            started.pending_steers.extend(rest)
 
     def submit_turn(
         self,
@@ -63,14 +229,12 @@ class CodingTurnOperations:
         attachments: list[InputReference] | tuple[InputReference, ...] = (),
     ) -> CodingSession:
         session = self.get_session(session_id)
-        intent = self._validated_command_intent(session, prompt, attachments)
-        if not intent.runs_immediately:
-            # A read-only command such as /status must not roll a finished task
-            # into a fresh run; only real turns continue the task.
-            session = self._continue_completed_task(session)
         if self._is_remote(session):
+            intent = self._validated_command_intent(session, prompt, attachments)
+            if not intent.runs_immediately:
+                session = self._continue_completed_task(session)
             return self.remote.queue_turn(session, prompt, attachments, intent)
-        return self._submit_turn(session_id, prompt, credentials, attachments)
+        return self._submit_turn(session_id, prompt, credentials, attachments, continue_completed=True)
 
     def _continue_completed_task(self, session: CodingSession) -> CodingSession:
         if not session.run_id:
@@ -107,6 +271,61 @@ class CodingTurnOperations:
     ) -> RuntimeCommand:
         return self.remote.acknowledge_command(run_id, command_id, computer_id, lease_id, epoch, result, error)
 
+    def _shared_folder_conflict(self, session_id: str, roots: Iterable[Path]) -> str | None:
+        """Why ``session_id`` may not change ``roots`` now, or None if it may.
+
+        Folders another task can work in are changed by one task at a time:
+        an active in-place turn (including one still preparing) or a
+        maintenance operation such as discard, commit or apply holds every
+        folder it works in, and any overlapping folder, parent or child, is
+        refused to everyone else. Call with ``self._lock`` held so two starts
+        cannot both pass. Changes made outside Cowork, such as in an editor or
+        a task terminal, are not coordinated.
+        """
+        targets = {root.resolve() for root in roots}
+        if not targets:
+            return None
+        for other_id, other_roots in self._maintenance_roots.items():
+            if other_id != session_id and _overlaps(targets, other_roots):
+                return FOLDER_BEING_UPDATED
+        for other_id in self._running:
+            if other_id == session_id:
+                continue
+            try:
+                other = self.store.load_session(other_id)
+            except (FileNotFoundError, KeyError, ValueError):
+                continue
+            if other.workspace_mode != WorkspaceMode.in_place:
+                continue
+            try:
+                if _overlaps(targets, self._in_place_roots(other)):
+                    return IN_PLACE_BUSY
+            except (KeyError, WorkspaceError):
+                continue
+        return None
+
+    def _shared_roots(self, session: CodingSession, *, touches_source: bool = False) -> frozenset[Path]:
+        """Folders outside the task's own workspace that changing it may change."""
+        roots: set[Path] = set()
+        if session.workspace_mode == WorkspaceMode.in_place:
+            roots |= self._in_place_roots(session)
+        if touches_source:
+            sources = [item.source_path for item in session.workspaces] or [session.source_path]
+            roots |= {Path(source).resolve() for source in sources if source}
+        return frozenset(roots)
+
+    def _in_place_roots(self, session: CodingSession) -> set[Path]:
+        """The repositories an in-place task works in."""
+        if session.workspaces:
+            return {Path(item.workspace_path).resolve() for item in session.workspaces}
+        if session.workspace_path:
+            return {Path(session.workspace_path).resolve()}
+        # Still preparing: its folders resolve to the repositories its
+        # workspaces will be.
+        project = self.projects.get(session.project_id) if session.project_id else None
+        resource_ids = None if session.scope_all_project_resources else session.resource_ids
+        return {root.resolve() for root in self.session_factory.in_place_roots(project, resource_ids, session.source_path)}
+
     def _is_remote(self, session: CodingSession) -> bool:
         return self.remote.is_remote(session)
 
@@ -122,17 +341,24 @@ class CodingTurnOperations:
         *,
         maintenance_reserved: bool = False,
         continue_completed: bool = False,
+        announced: bool = False,
     ) -> CodingSession:
-        """Validate and launch one turn, optionally inside a service reservation."""
+        """Validate and launch one turn, optionally inside a service reservation.
+
+        ``announced`` means the prompt is already in the timeline, as it is for
+        a new task's first turn.
+        """
         intent = self._validated_command_intent(self.get_session(session_id), prompt, attachments)
+        # Reject invalid commands before rebuilding a released workspace.
+        self.ensure_workspace(session_id, reserved=maintenance_reserved)
         if intent.runs_immediately:
             if maintenance_reserved:
-                return self.commands.run_immediate(session_id, intent, prompt, credentials)
+                return self.commands.run_immediate(session_id, intent, prompt, credentials, announced=announced)
             with self._maintenance_session(
                 session_id,
                 "Wait for the active turn to finish before running this command",
             ):
-                return self.commands.run_immediate(session_id, intent, prompt, credentials)
+                return self.commands.run_immediate(session_id, intent, prompt, credentials, announced=announced)
         with self._lock:
             session = self.get_session(session_id)
             if session_id in self._maintenance and not maintenance_reserved:
@@ -142,13 +368,30 @@ class CodingTurnOperations:
                 SessionStatus.awaiting_approval,
             }:
                 raise RuntimeError("This coding task already has a running turn")
+            if not session.workspace_path:
+                raise RuntimeError("This task did not start because its workspace could not be prepared. Start a new task.")
+            busy = self._shared_folder_conflict(session_id, self._shared_roots(session))
+            if busy:
+                raise RuntimeError(busy)
             engine_attachments = validate_references(session, attachments)
             # Mode changes must finish preflight before allocating a new run.
             if continue_completed:
                 self._continue_completed_task(session)
             self._emit(
                 session_id,
-                CodingEvent(type=EventType.user_message, title="You", text=prompt, phase="completed"),
+                CodingEvent(
+                    type=EventType.session,
+                    title="Starting agent",
+                    phase="started",
+                )
+                if announced
+                else CodingEvent(
+                    type=EventType.user_message,
+                    title="You",
+                    text=prompt,
+                    phase="completed",
+                    data=message_attachments(attachments),
+                ),
                 mark_running,
             )
             thread = threading.Thread(
@@ -246,6 +489,8 @@ class CodingTurnOperations:
         with self._lock:
             session = self.get_session(session_id)
             self.commands.validate(session, intent.name)
+            if attachments and not session.workspace_path:
+                raise RuntimeError("Attach files once the task workspace is ready")
             engine_attachments = validate_references(session, attachments)
             running = self._running.get(session_id)
             if running is None:
@@ -260,7 +505,13 @@ class CodingTurnOperations:
                 raise RuntimeError("Coding agent state is inconsistent")
             self._emit(
                 session.id,
-                CodingEvent(type=EventType.user_message, title="You", text=prompt, phase="completed"),
+                CodingEvent(
+                    type=EventType.user_message,
+                    title="You",
+                    text=prompt,
+                    phase="completed",
+                    data=message_attachments(attachments),
+                ),
             )
             if intent.name == "status":
                 self.commands.emit_status(session, engine)
@@ -276,7 +527,13 @@ class CodingTurnOperations:
         if outcome is None:
             self._emit(
                 session.id,
-                CodingEvent(type=EventType.user_message, title="Follow-up", text=prompt, phase="completed"),
+                CodingEvent(
+                    type=EventType.user_message,
+                    title="Follow-up",
+                    text=prompt,
+                    phase="completed",
+                    data=message_attachments(attachments),
+                ),
             )
             return self.get_session(session_id)
         # Codex has not answered within its deadline. The instruction is in
@@ -290,7 +547,7 @@ class CodingTurnOperations:
                 title="Follow-up (unconfirmed)",
                 text=prompt,
                 phase="pending",
-                data={"delivery": "unconfirmed"},
+                data={"delivery": "unconfirmed", **message_attachments(attachments)},
             ),
         )
         outcome.on_settled(lambda ok, detail: self._record_late_steer(session_id, prompt, ok, detail))
@@ -330,6 +587,8 @@ class CodingTurnOperations:
         with self._lock:
             session = self.get_session(session_id)
             self.commands.validate(session, intent.name)
+            if attachments and not session.workspace_path and not self._is_remote(session):
+                raise RuntimeError("Attach files once the task workspace is ready")
             validate_references(session, attachments)
             instruction = QueuedInstruction(
                 id=str(uuid.uuid4()),
@@ -355,7 +614,7 @@ class CodingTurnOperations:
                     title="Queued next",
                     text=prompt,
                     phase="pending",
-                    data={"queueId": instruction.id},
+                    data={"queueId": instruction.id, **message_attachments(attachments)},
                 ),
                 lambda current: current.queued_instructions.append(instruction),
             )
@@ -439,11 +698,6 @@ class CodingTurnOperations:
                 if not session.queued_instructions:
                     return session
                 instruction = session.queued_instructions[0]
-                intent = self._validated_command_intent(session, instruction.prompt, instruction.attachments)
-                if not intent.runs_immediately:
-                    # Same rule as submit_turn: a queued /status or /compact
-                    # must not roll a finished task into a fresh run.
-                    session = self._continue_completed_task(session)
                 target_id = instruction.id
                 self.store.update_session(
                     session_id,
@@ -456,6 +710,7 @@ class CodingTurnOperations:
                         credentials,
                         instruction.attachments,
                         maintenance_reserved=True,
+                        continue_completed=True,
                     )
                 except Exception:
                     queued_instruction = instruction
@@ -500,12 +755,17 @@ class CodingTurnOperations:
             if running.turn_id and running.engine is not None:
                 engine = running.engine
                 turn_id = running.turn_id
+            preparing = running.preparing
         self._emit(
             session_id,
             CodingEvent(
                 type=EventType.session,
                 title="Stopping task",
-                text="Cancellation requested. The agent is cleaning up the active turn.",
+                text=(
+                    "Cancellation requested. The task stops once its current preparation step ends."
+                    if preparing
+                    else "Cancellation requested. The agent is cleaning up the active turn."
+                ),
                 phase="pending",
             ),
         )

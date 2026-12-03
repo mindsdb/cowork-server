@@ -6,7 +6,12 @@ from functools import partial
 
 from cowork.coding.commands import CommandIntent
 from cowork.coding.connector_capabilities import ConnectorCapability
-from cowork.coding.context import is_context_exhaustion_error
+from cowork.coding.context import (
+    BUDGET_MODEL_PATTERN,
+    BUDGET_PERIOD_ADJECTIVES,
+    BUDGET_SCOPE_PATTERN,
+    is_context_exhaustion_error,
+)
 from cowork.coding.contracts import (
     CodingEvent,
     CodingSession,
@@ -17,6 +22,7 @@ from cowork.coding.contracts import (
     TaskWorkspace,
 )
 from cowork.coding.control_models import (
+    RecoveryPlan,
     RunStatus,
     RuntimeCommand,
     RuntimeEvent,
@@ -27,7 +33,9 @@ from cowork.coding.control_service import ControlPlaneService
 from cowork.coding.project_service import CodeProjectService
 from cowork.coding.redaction import redact_text
 from cowork.coding.runtime_protocol import RuntimeExecutionConfig, RuntimeLease
+from cowork.coding.session_factory import CodingSessionFactory
 from cowork.coding.store import CodingStore
+from cowork.services.skills import CodeSkillService
 
 
 class RemoteExecutionCoordinator:
@@ -39,11 +47,13 @@ class RemoteExecutionCoordinator:
         store: CodingStore,
         projects: CodeProjectService,
         get_session: Callable[[str], CodingSession],
+        session_factory: CodingSessionFactory,
     ) -> None:
         self.control = control
         self.store = store
         self.projects = projects
         self.get_session = get_session
+        self.session_factory = session_factory
 
     def is_remote(self, session: CodingSession) -> bool:
         return bool(session.computer_id and session.computer_id != self.control.local_computer.id)
@@ -199,11 +209,27 @@ class RemoteExecutionCoordinator:
         )
         return self.get_session(session.id)
 
-    def recovery_plan(self, session_id: str):
+    def _missing_local_workspace(self, session: CodingSession) -> bool:
+        return session.computer_id == self.control.local_computer.id and not session.workspace_path
+
+    def recovery_plan(self, session_id: str) -> RecoveryPlan:
         session = self.get_session(session_id)
         if not session.run_id:
             raise RuntimeError("This task does not have a recoverable run")
-        return self.control.recovery_plan(session.run_id)
+        plan = self.control.recovery_plan(session.run_id)
+        if session.task_mode == "plan":
+            # An older server may already have assigned this run to a worker.
+            # Only an existing workspace on this computer can reopen in Plan.
+            plan.options = [
+                option for option in plan.options
+                if option.computer.id == self.control.local_computer.id and option.mode == "restore"
+            ]
+        if self._missing_local_workspace(session):
+            # A portable task can still be recreated from Git on another computer.
+            plan.options = [option for option in plan.options if option.mode == "recreate"]
+            if plan.options:
+                plan.options[0].recommended = True
+        return plan
 
     def recover(
         self,
@@ -211,6 +237,7 @@ class RemoteExecutionCoordinator:
         computer_id: str | None = None,
         *,
         allow_recreate: bool = False,
+        code_skills: CodeSkillService | None = None,
     ) -> CodingSession:
         session = self.get_session(session_id)
         if not session.run_id or not session.task_id:
@@ -218,6 +245,9 @@ class RemoteExecutionCoordinator:
         run = self.control.store.get_run(session.run_id)
         if run.status not in {RunStatus.interrupted, RunStatus.failed, RunStatus.recovering}:
             raise RuntimeError("This task does not need to be restored")
+        local_id = self.control.local_computer.id
+        if session.task_mode == "plan" and (run.computer_id != local_id or computer_id not in {None, local_id}):
+            raise RuntimeError("Plan mode can only reopen its original workspace on this computer")
         refresh_agent_session = (
             is_context_exhaustion_error(session.last_error)
             or is_context_exhaustion_error(run.last_error)
@@ -233,12 +263,20 @@ class RemoteExecutionCoordinator:
         )
         target = computer_id or run.computer_id
         if not any(item.id == target for item in eligible):
-            if computer_id is None and any(item.id == run.computer_id for item in eligible):
-                target = run.computer_id
-            elif computer_id is None and len(eligible) == 1:
+            if session.task_mode != "plan" and computer_id is None and len(eligible) == 1:
                 target = eligible[0].id
             else:
-                raise RuntimeError("No online computer can restore this task with its selected resources")
+                raise RuntimeError("The selected computer is unavailable to restore this task")
+        if self._missing_local_workspace(session):
+            if target == run.computer_id:
+                raise RuntimeError("This task has no prepared workspace to restore. Start a new task.")
+            if allow_recreate and task.repository_setup is None and task.execution_project is not None:
+                # Preparation never populated this session. Persist the same scoped
+                # settings as a new remote task before the worker can claim it.
+                settings = self.session_factory.remote_settings(
+                    session.id, task.execution_project, session.source_contexts, code_skills,
+                )
+                self.store.update_session(session.id, settings.apply)
         recovered = self.control.recover_run(run.id, target, allow_recreate=allow_recreate)
 
         def mark_restored(current: CodingSession) -> None:
@@ -395,6 +433,12 @@ class RemoteExecutionCoordinator:
         if acquired is None:
             return None
         run, lease_id = acquired
+        session = self.store.load_session(run.task_id)
+        if session.task_mode == "plan":
+            # A previous server could already have queued a Plan run for a
+            # worker. Close that assignment before issuing an engine lease.
+            self.control.set_run_status(run.id, RunStatus.failed, error="Plan mode requires a workspace on this computer.")
+            return None
         task = self.control.store.get_task(run.task_id)
         runtime_project = self.control.runtime_project_for_task(task, computer_id)
         # One-time compatibility for tasks created before immutable execution
@@ -406,7 +450,6 @@ class RemoteExecutionCoordinator:
             runtime_project = self.control.runtime_project(project, task.resource_scope, computer_id)
             task.execution_project = self.control.execution_project_snapshot(project, scoped_resources)
             self.control.store.save_task(task)
-        session = self.store.load_session(task.id)
         return RuntimeLease(
             task=task,
             run=run,
@@ -548,6 +591,16 @@ class RemoteExecutionCoordinator:
             for key in ("code", "detail", "model")
             if run.status == RunStatus.failed and event.payload.get(key)
         }
+        # A budget stop's scope and period ride along like a local run's, so the app can name them.
+        if failure.get("code") == "budget_exceeded":
+            scope, period = event.payload.get("budget_scope"), event.payload.get("budget_period")
+            if isinstance(scope, str) and BUDGET_SCOPE_PATTERN.fullmatch(scope):
+                failure["budget_scope"] = scope
+            if isinstance(period, str) and period in BUDGET_PERIOD_ADJECTIVES:
+                failure["budget_period"] = period
+            budget_model = event.payload.get("budget_model")
+            if isinstance(budget_model, str) and BUDGET_MODEL_PATTERN.fullmatch(budget_model):
+                failure["budget_model"] = budget_model
         return None, CodingEvent(
             type=EventType.error if run.status == RunStatus.failed else EventType.session,
             title=title,

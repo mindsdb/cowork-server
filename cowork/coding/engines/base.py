@@ -47,15 +47,25 @@ class EngineSessionConfig:
     network_access: bool = False
     web_search: bool = False
     additional_dirs: tuple[str, ...] = ()
+    # Server-owned paths recorded when the task workspaces were prepared.
+    managed_workspaces: tuple[str, ...] = ()
+    backing_repositories: tuple[str, ...] = ()
+    # False holds a sandboxed task to read-only while it has no starting commit.
+    writes_allowed: bool = True
     developer_instructions: str = ""
     skill_roots: tuple[str, ...] | None = None
     environment: tuple[tuple[str, str], ...] = ()
     session_id: str = ""
     cowork_root: str = ""
+    # The local integration MCP server serves a Code Project's connections.
+    # A folder task has none, and the server would start only to exit.
+    project_linked: bool = False
     workspace_label: str = ""
     inference_base_url: str = ""
     inference_api_key: str = ""
     mcp_servers: tuple[EngineMcpServer, ...] = ()
+    # The connected worker keeps its identity and run credentials beside its coding tree.
+    worker_storage_root: str | None = None
 
 
 @dataclass(frozen=True)

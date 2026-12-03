@@ -13,7 +13,8 @@ from typing import Any
 import httpx
 
 from cowork.coding.context import classify_engine_failure, goal_status_text
-from cowork.coding.contracts import CodingEvent, EventType
+from cowork.coding.approvals import ApprovalBroker, read_only_refusal
+from cowork.coding.contracts import PERMISSION_LABELS, ApprovalDecision, CodingEvent, EventType, PermissionMode
 from cowork.coding.control_models import RuntimeCommand
 from cowork.coding.engines.base import (
     EngineCredentials,
@@ -31,7 +32,7 @@ from cowork.coding.runtime_operations import RuntimeWorkspaceOperations
 from cowork.coding.runtime_client import (
     RemoteRuntimeClient,
     RuntimeClientError,
-    RuntimeIdentity,
+    RuntimeIdentity as RuntimeIdentity,
     load_runtime_identity,
     run_runtime_forever,
     save_runtime_identity,
@@ -133,7 +134,7 @@ class CodeOnlyRuntime:
         prepared = (
             self.workspaces.restore(lease.task.id, lease.project, lease.workspaces)
             if lease.run.workspace_resume_mode == "restore" and can_restore
-            else self.workspaces.prepare(lease.task.id, lease.project)
+            else self.workspaces.prepare(lease.task.id, lease.project, lease.task.repository_setup)
         )
         self.client.event(lease, "workspace", {
             "items": [item.model_dump(mode="json") for item in prepared.workspaces],
@@ -187,6 +188,9 @@ class CodeOnlyRuntime:
                 network_access=lease.execution.network_access,
                 web_search=lease.execution.web_search,
                 additional_dirs=tuple(item.workspace_path for item in prepared.workspaces[1:]),
+                worker_storage_root=str(self.root),
+                managed_workspaces=tuple(item.workspace_path for item in prepared.workspaces),
+                backing_repositories=tuple(item.repository_root for item in prepared.workspaces if item.repository_root),
                 developer_instructions="\n\n".join(
                     item for item in (lease.execution.developer_instructions, setup_note) if item
                 ),
@@ -383,7 +387,7 @@ class CodeOnlyRuntime:
                 "Task status",
                 "\n".join((
                     f"Model: {lease.execution.model}",
-                    f"Permissions: {lease.execution.permission_mode.value}",
+                    f"Permissions: {PERMISSION_LABELS[lease.execution.permission_mode]}",
                     f"Network: {'on' if lease.execution.network_access else 'off'}",
                     goal_line,
                 )),
@@ -438,11 +442,15 @@ class CodeOnlyRuntime:
         while not stop.wait(1):
             try:
                 for command in self._take_commands(lease):
-                    self._route_command(lease, session, operations, turn_id, cancelled, command)
+                    if stop.is_set():
+                        # The turn ended during the poll. Its idle loop owns this claim.
+                        self._defer_command(command)
+                    else:
+                        self._route_command(lease, session, operations, turn_id, cancelled, command)
                 if stop.is_set():
                     return
                 self.client.event(lease, "checkpoint", {"activeTurn": turn_id})
-            except RuntimeClientError:
+            except (RuntimeClientError, httpx.TransportError):
                 return
 
     def _route_command(
@@ -530,23 +538,32 @@ class CodeOnlyRuntime:
         # misrepresent an unsupported question as a remote security approval.
         if method == "item/tool/requestUserInput":
             return {"answers": {}}
+        if lease.execution.permission_mode == PermissionMode.read_only:
+            # Codex runs an accepted request outside the read-only sandbox,
+            # so a Read only task declines without offering a card.
+            refusal = read_only_refusal(ApprovalBroker.describe(method, params))
+            self.client.event(lease, "event", {"event": refusal.model_dump(mode="json")})
+            return {"decision": "decline"}
         approval_id = f"approval-{lease.run.id}-{uuid.uuid4()}"
         resolved = threading.Event()
         decision: dict[str, str] = {}
         with self._approval_lock:
             self._approval_waiters[approval_id] = (resolved, decision)
-        self.client.event(lease, "status", {"status": "awaiting_approval"})
-        self.client.event(lease, "approval", {
-            "approvalId": approval_id,
-            "method": method,
-            "params": params or {},
-        })
-        deadline = time.monotonic() + self._approval_timeout_seconds
         try:
+            self.client.event(lease, "status", {"status": "awaiting_approval"})
+            self.client.event(lease, "approval", {
+                "approvalId": approval_id,
+                "method": method,
+                "params": params or {},
+            })
+            deadline = time.monotonic() + self._approval_timeout_seconds
             while time.monotonic() < deadline:
                 if resolved.wait(timeout=5):
                     self.client.event(lease, "status", {"status": "running"})
-                    return {"decision": decision.get("decision", "decline")}
+                    approved = decision.get("decision") in {
+                        ApprovalDecision.approve_once, ApprovalDecision.approve_session,
+                    }
+                    return {"decision": "accept" if approved else "decline"}
                 self.client.event(lease, "checkpoint", {"waitingForApproval": approval_id})
             # The engine will continue after receiving the decline. Persist
             # that transition before returning so the control plane and UI do

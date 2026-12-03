@@ -1,14 +1,27 @@
 """Schema migration helpers."""
 
+import contextlib
 import logging
+import sqlite3
 from pathlib import Path
+from typing import NamedTuple
 
+import psutil
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.pool import StaticPool
+
+from cowork.db.migration_backup import (
+    back_up_before_migrating,
+    failure_reason,
+    remove_leftover_backup,
+)
+from cowork.db.session import sqlite_database_file
+from cowork.services.shared_resources import advisory_lock_key
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +51,25 @@ INITIAL_SCHEMA_TABLES = {
     "settings",
     "skills",
 }
+
+
+MIGRATION_LOCK_KEY = advisory_lock_key(b"cowork\0alembic_upgrade")
+
+
+def lock_migrations(connection: sa.Connection) -> None:
+    """Take the migration lock on PostgreSQL, inside the migration's
+    transaction, before Alembic reads the database's revision.
+
+    Every pod a rollout creates runs ``alembic upgrade head`` in its
+    ``db-migrate`` init container, and they start together. With the lock
+    they run one at a time: a run that waited reads the revision the one
+    before it committed and applies nothing. The transaction's end releases
+    it. A SQLite file (desktop) has one process migrating it and no such lock;
+    its migration still runs in one transaction (_migrate_sqlite_file).
+    """
+    if connection.dialect.name != "postgresql":
+        return
+    connection.execute(sa.text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
 
 
 def _script_location() -> Path:
@@ -73,11 +105,17 @@ def _assert_db_not_ahead(config: Config, connection: sa.Connection) -> None:
     A fresh database (no ``alembic_version`` row) reports no current heads, so
     this is a no-op there and on any in-sync or behind database.
     """
-    script = ScriptDirectory.from_config(config)
-    known_revisions = {script_rev.revision for script_rev in script.walk_revisions()}
-
     context = MigrationContext.configure(connection)
-    current_heads = set(context.get_current_heads())
+    _refuse_unknown_heads(
+        script=ScriptDirectory.from_config(config),
+        current_heads=frozenset(context.get_current_heads()),
+    )
+
+
+def _refuse_unknown_heads(*, script: ScriptDirectory, current_heads: frozenset[str]) -> None:
+    """Raise DatabaseSchemaAheadError when *current_heads* names a revision
+    *script* does not ship."""
+    known_revisions = {script_rev.revision for script_rev in script.walk_revisions()}
 
     unknown = current_heads - known_revisions
     if unknown:
@@ -90,8 +128,8 @@ def _assert_db_not_ahead(config: Config, connection: sa.Connection) -> None:
         )
         raise DatabaseSchemaAheadError(
             f"This database was created by a newer version of the app "
-            f"(unknown migration(s): {revs}). Update to the latest version, or "
-            f"reset this build's database, to continue."
+            f"(unknown migration(s): {revs}). Update to the latest version "
+            f"to continue."
         )
 
 
@@ -156,12 +194,156 @@ def _rekey_stray_legacy_attachment_rows(connection: sa.Connection) -> int:
     return rekeyed
 
 
+class _SqliteFileState(NamedTuple):
+    tables: frozenset[str]
+    heads: frozenset[str]
+
+
 def run_schema_migrations(engine: Engine, db_uri: str) -> None:
-    """Run schema migrations, baselining pre-Alembic local databases."""
+    """Run schema migrations, baselining pre-Alembic local databases.
+
+    A SQLite file migrates on a connection of its own, in one transaction,
+    after a copy of the file is taken (_migrate_sqlite_file); *engine* is not
+    used for it. Every other database migrates on *engine*. PostgreSQL holds
+    the whole migration in one transaction there. In-memory SQLite and a
+    SQLite URI with a query string run on the engine's legacy-mode driver,
+    which opens no transaction before DDL, so each schema change there still
+    commits on its own.
+
+    On PostgreSQL the app's engine can carry statement and idle-in-transaction
+    timeouts (cowork.db.session.postgres_session_options). The migration turns
+    both off for its own transaction: it waits on the migration lock for as
+    long as another process migrates, and runs as one long transaction.
+    """
     config = _alembic_config(db_uri)
+    database_file = _migrated_sqlite_file(db_uri=db_uri)
+    if database_file is not None:
+        _migrate_sqlite_file(config=config, database_file=database_file)
+        return
     with engine.begin() as connection:
+        if connection.dialect.name == "postgresql":
+            connection.exec_driver_sql("SET LOCAL statement_timeout = 0")
+            connection.exec_driver_sql("SET LOCAL idle_in_transaction_session_timeout = 0")
         config.attributes["connection"] = connection
         _stamp_existing_schema(config, connection)
         _assert_db_not_ahead(config, connection)
         command.upgrade(config, "head")
         _rekey_stray_legacy_attachment_rows(connection)
+
+
+def _migrated_sqlite_file(*, db_uri: str) -> Path | None:
+    """The SQLite file *db_uri* names, or None for in-memory SQLite, for a URI
+    with query parameters (a ``file:`` URI SQLite itself parses), and for
+    every other database."""
+    if make_url(db_uri).query:
+        return None
+    return sqlite_database_file(db_uri=db_uri)
+
+
+def _migrate_sqlite_file(*, config: Config, database_file: Path) -> None:
+    """Migrate a SQLite file in one transaction, backing it up first when a
+    migration is pending.
+
+    The app's engine runs Python's sqlite3 in its legacy transaction mode,
+    which opens no transaction before DDL, so each revision's schema changes
+    would commit as they ran and a failure midway would leave a half-migrated
+    file. This connection turns autocommit off instead, which opens a real
+    transaction that holds the DDL too.
+
+    In order, on that one connection: the ahead guard, before any write, so a
+    database from a newer build never replaces a good backup; the backup, when
+    the file has tables and a revision to apply; foreign keys off, so a
+    rebuilt parent table doesn't cascade-delete its children; then the stamp,
+    the upgrade and the rekey in one transaction. A start with nothing to
+    migrate removes a backup an earlier process left (remove_leftover_backup).
+    """
+    connection = sqlite3.connect(database_file, autocommit=True)
+    try:
+        state = _read_sqlite_file_state(connection=connection)
+        script = ScriptDirectory.from_config(config)
+        _refuse_unknown_heads(script=script, current_heads=state.heads)
+        target_heads = frozenset(script.get_heads())
+        # An unstamped database has no heads, so a pre-Alembic one is pending too.
+        pending = state.heads != target_heads
+        if pending and state.tables:
+            backup = back_up_before_migrating(database_file=database_file, connection=connection)
+            logger.warning(
+                "Backed up the database before migrating it",
+                extra={
+                    "event": "migration_backup_taken",
+                    "from_revision": ", ".join(sorted(state.heads)) or "unstamped",
+                    "to_revision": ", ".join(sorted(target_heads)),
+                    "backup_bytes": backup.size_bytes,
+                },
+            )
+        # Inside a transaction this PRAGMA is a silent no-op, so it runs while
+        # autocommit is still on.
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.autocommit = False
+        _upgrade_in_one_transaction(config=config, connection=connection)
+    finally:
+        connection.close()
+    if not pending:
+        try:
+            remove_leftover_backup(database_file=database_file)
+        except (OSError, psutil.Error) as error:
+            logger.warning(
+                "Could not remove a leftover migration backup",
+                extra={
+                    "event": "migration_backup_not_removed",
+                    "error_type": type(error).__name__,
+                    "reason": failure_reason(error=error),
+                },
+            )
+
+
+def _read_sqlite_file_state(*, connection: sqlite3.Connection) -> _SqliteFileState:
+    """The file's tables, without SQLite's own, as the inspector lists them,
+    and the revisions its ``alembic_version`` table records."""
+    tables = frozenset(
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite~_%' ESCAPE '~'"
+        )
+    )
+    heads: frozenset[str] = frozenset()
+    if "alembic_version" in tables:
+        heads = frozenset(row[0] for row in connection.execute("SELECT version_num FROM alembic_version"))
+    return _SqliteFileState(tables=tables, heads=heads)
+
+
+def _upgrade_in_one_transaction(*, config: Config, connection: sqlite3.Connection) -> None:
+    """Stamp, upgrade and rekey inside the transaction *connection* holds, then
+    commit, or roll back and raise the first error.
+
+    The engine wraps this one connection and nothing else: the app's pooled
+    engine would hand a connection with autocommit off back to app sessions.
+    Alembic sees the open transaction and adds none of its own. The pool
+    doesn't roll back on checkin, since this function ends the transaction
+    itself.
+    """
+    engine = sa.create_engine(
+        "sqlite://",
+        creator=lambda: connection,
+        poolclass=StaticPool,
+        pool_reset_on_return=None,
+        hide_parameters=True,
+    )
+    try:
+        with engine.connect() as migration:
+            migration.begin()
+            config.attributes["connection"] = migration
+            try:
+                _stamp_existing_schema(config, migration)
+                command.upgrade(config, "head")
+                _rekey_stray_legacy_attachment_rows(migration)
+                migration.commit()
+            except BaseException:
+                # SQLite rolls back by itself after an I/O error, and a second
+                # rollback then raises "no transaction is active"; the first
+                # error is the one to raise.
+                with contextlib.suppress(sa.exc.SQLAlchemyError, sqlite3.Error):
+                    migration.rollback()
+                raise
+    finally:
+        engine.dispose()

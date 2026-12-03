@@ -3,47 +3,108 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import aclosing
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from sqlmodel import Session
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.build_info import build_trace_metadata
 from cowork.common.chat_session import in_process_agent_allowed
+from cowork.common.event_clock import event_at_ms
 from cowork.common.history_scrub import scrub_credentials, scrubbed_openai_dump
-from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSettings
+from cowork.common.logger import log_context
+from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSettings, get_app_settings
 from cowork.common.settings.user_settings import (
     Provider,
+    UserSettings,
     get_user_settings,
     provider_api_key,
+    provider_api_key_str,
     use_settings_scope,
+    use_turn_settings,
 )
-from cowork.db.session import get_open_session
-from cowork.harnesses.base import available_harness_ids, get_harness
-from cowork.handlers import jev_shadow
+from cowork.db.units import (
+    FilesystemBusy,
+    TurnEndRecord,
+    busy_retry_seconds,
+    conversation_writes,
+    note_turn_end_slugs,
+    run_db,
+    run_efs,
+    run_efs_unit,
+    run_on_unit_threads,
+    run_to_completion,
+    run_turn_end_record,
+)
+from cowork.harnesses.base import available_harness_ids, get_harness, prompt_text
+from cowork.handlers import direct_answer, jev_route
+from cowork.services.providers import build_llm_client, minds_chat_base_url
+from cowork.handlers.first_take import FirstTake, clears_take as first_take_clears
 from cowork.handlers.response_routing import (
+    DOC_OPEN_MARKER,
     DELEGATED_AGENTIC,
     DIRECT_CONTEXT,
-    _MAX_HISTORY_MESSAGES,
-    _text_history,
+    ANSWER_HISTORY_MESSAGES,
+    DIRECT_HARNESS,
+    _settings_binding,
     RouteDecision,
     RouterBinding,
     decide_route,
     ineligible_reason,
 )
-from cowork.harnesses.anton_harness.stream_formatter import SkillCreated, format_responses_stream
+from cowork.harnesses.anton_harness.agent_files import AgentFiles
+from cowork.harnesses.anton_harness.figure_sources import has_figures
+from cowork.harnesses.memory.policy import memory_reads_off
+from cowork.schemas.figure_sources import EarlierAnswer, FigureSources
+from cowork.harnesses.anton_harness.stream_formatter import (
+    ConnectorDrafted,
+    PreviewCheckRequest,
+    SkillCreated,
+    TurnContext,
+    TurnEvidence,
+    TurnMemoryRead,
+    find_answer_sources,
+    format_responses_stream,
+)
+from cowork.models.conversation import Conversation
 from cowork.models.message import Message
-from cowork.streaming import TurnLifecycle, new_buffer, registry, sse_frame
+from cowork.streaming import StreamBuffer, TurnLifecycle, new_buffer, registry, sse_frame
 from cowork.streaming.answer_text import accumulate_answer_text
-from cowork.streaming.backend import get_backend
-from cowork.streaming.turn_index import record_turn
-from cowork.turnqueue.producer import step_stream_events, stream_remote_replies
-from cowork.turnqueue.redis_client import cancel_flag_key, get_redis
+from cowork.streaming import liveness
+from cowork.streaming.liveness import MODEL_WAIT_PHASE, WORKER_ALIVE_PHASE, ModelWaitTicker
+from cowork.streaming.records import TerminalReason
+from cowork.streaming.registry import RunHandle, RunIdentity, mark_question_saved
+from cowork.turnqueue.addons import ADDON_STEP, relay_addon_step
+from cowork.turnqueue.host_tools import HOST_TOOL_CALL_STEP
+from cowork.turnqueue.preview_checks import ARTIFACT_CHECK_STEP, register_remote_check
+from cowork.turnqueue.producer import (
+    RemoteWorkspace,
+    TurnLlm,
+    revoke_turn_key_quietly,
+    step_stream_events,
+    stream_remote_replies,
+)
+from cowork.turnqueue.redis_client import (
+    DISCARDED_CANCEL_REASON,
+    STALLED_CANCEL_REASON,
+    cancel_cause_key,
+    cancel_flag_key,
+    get_redis,
+)
+from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_block
+from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
+from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
+from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
+from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
 from cowork.schemas.responses import (
     Content,
     ContentType,
@@ -56,77 +117,166 @@ from cowork.schemas.responses import (
 )
 from cowork.handlers._turn_history import (
     reject_unreplayable_tool_rows,
-    sanitize_turn_history_rows,
+    remote_turn_history,
 )
 from cowork.handlers.turn_errors import (
     AUTH_ERROR_CODE,
+    BUDGET_EXCEEDED_CODE,
     CONTENT_REPAIR_CODES,
     GENERIC_TURN_ERROR_CODE,
     GENERIC_TURN_ERROR_MESSAGE,
+    INTERRUPTED_TURN_MESSAGE,
+    MODEL_NOT_IN_TIER_CODE,
     MODEL_UNAVAILABLE_CODES,
     PROVIDER_OVERLOADED_CODE,
     RATE_LIMITED_CODE,
     REMOTE_CANCEL_LITERAL,
     REMOTE_CANCEL_VIA_FAIL_JOB,
     RESET_AT_CODES,
+    SERVER_BUSY_CODE,
+    STALLED_CODE,
+    STALLED_TURN_MESSAGE,
+    TURN_LOST_CODE,
+    TURN_LOST_MESSAGE,
+    WINDOW_ALLOWANCE_EXHAUSTED_CODE,
     auth_error_detail,
     friendly_turn_error,
+    gate_budget_model,
+    gate_budget_period,
+    gate_budget_scope,
+    gate_required_tier,
     gate_reset_at,
+    gate_window,
     model_unavailable_info,
     provider_overloaded_info,
+    remote_error_label,
     response_failed_payload,
     retry_after_seconds,
     retry_at_instant,
     response_failed_sse,
+    server_busy_message,
 )
-from cowork.db.scoped import ScopedSession, TenantScope, scope_from_principal
+from cowork.db.scoped import (
+    MissingTenantScopeError,
+    ScopedSession,
+    TenantScope,
+    scope_from_principal,
+    unsafe_unscoped_session,
+)
 from cowork.principal import Principal, identity_trace_metadata
-from cowork.services.conversations import ConversationService
-from cowork.services.files import FileService
+from cowork.services.connectors.custom_connectors import turn_connector_cards
+from cowork.schemas.connectors import DisabledConnection
+from cowork.services.comparisons import (
+    COMPARISON_HARNESS,
+    ComparisonService,
+    blocked_connections,
+)
+from cowork.services.connectors.vault_secrets import register_vault_secrets
+from cowork.services.conversations import ConversationService, read_earlier_answers
+from cowork.services.files import FileService, attachment_purpose, project_holds_files
+from cowork.services.live_apps import use_live_app_launcher
+from cowork.services import product_permissions
 from cowork.services.product_permissions import (
     ProductPermissionDenied, ProductPermissionUnavailable, require_product_permission,
 )
 from cowork.services.memory import apply_turn_memory, build_turn_memory
-from cowork.services.projects import ProjectService
-from cowork.services.skills import SkillService
-from cowork.services.task_objects import remote_skill_draft_result
+from cowork.services.projects import ProjectNotFoundError, ProjectService, is_comparison_sandbox
+from cowork.services.queued_repairs import QueuedRepairs
+from cowork.services.settings import SettingService
+from cowork.schemas.turn_skills import TurnSkills
+from cowork.services.skill_sharing import SkillViewer, sharing_applies
+from cowork.services.skills import SkillService, has_always_on_rows, has_always_on_skills
+from cowork.services.task_objects import ArtifactChanges, remote_skill_draft_result, tracked_artifacts_from_reply
 
 
 import logging
 
 logger = logging.getLogger(__name__)
 
-# Strong references for fire-and-forget probe tasks: asyncio holds only a weak
-# reference to a task once nothing else does, so a bare `create_task` result
-# that's dropped can be garbage-collected mid-flight. Discarded on completion
-# via the done-callback below.
-_jev_shadow_tasks: set[asyncio.Task] = set()
+
+# Every block the server puts ahead of what the person typed: the doc ones
+# and a scheduled run's clock.
+_TURN_CONTEXT_PREFIXES = (*CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>")
 
 
-def _spawn_jev_shadow_probe(
-    *, conversation_id: UUID, correlation_id: str | None, messages: list[dict],
-    llm_block: dict | None, settings: TurnQueueSettings,
-) -> None:
-    """Runs `jev_shadow.probe` detached from the request path and logs its
-    own result. Never awaited by the caller, so a slow or hung probe cannot
-    delay the turn it's shadowing.
+def _typed_text(blocks: list[dict]) -> str:
+    """What the person typed, without the blocks the client puts ahead of it:
+    the doc open beside the chat and the Output: Doc choice. Empty when they
+    typed nothing ("Edit with agent")."""
+    own = [b for b in blocks if b.get("type") == "text" and not str(b.get("text", "")).startswith(_TURN_CONTEXT_PREFIXES)]
+    return prompt_text(own)
 
-    `create_task` copies the caller's context, so the probe runs under the
-    gate's anton TraceContext and `jev_shadow` attributes its Langfuse trace to
-    the same conversation and correlation_id."""
 
-    async def _run() -> None:
-        jev_result = await jev_shadow.probe(messages=messages, llm_block=llm_block, settings=settings)
-        if jev_result is None:
-            return
-        fields = " ".join(f"{k}={v}" for k, v in jev_result.items())
-        logger.warning(
-            "[jev-shadow] conversation=%s correlation_id=%s %s", conversation_id, correlation_id, fields,
-        )
+def _pod_input_text(blocks: list[dict]) -> str:
+    """A remote turn's input for the pod. With the doc blocks ahead of the
+    typed text, each text block is its own paragraph, as the in-process
+    harness sees them; otherwise the same text prompt_text gives."""
+    texts = [b for b in blocks if b.get("type") == "text"]
+    if any(str(b.get("text", "")).startswith(_TURN_CONTEXT_PREFIXES) for b in texts):
+        return "\n\n".join(b["text"] for b in texts)
+    return prompt_text(blocks)
 
-    task = asyncio.create_task(_run())
-    _jev_shadow_tasks.add(task)
-    task.add_done_callback(_jev_shadow_tasks.discard)
+
+def _title_text(blocks: list[dict]) -> str:
+    """What the person typed, for a new conversation's title; titled from the
+    doc blocks, the sidebar showed "<doc-view-context>{"artifactId"…" instead
+    of the question. With nothing typed, the blocks, rather than an empty row."""
+    return _typed_text(blocks) or prompt_text(blocks)
+
+
+_DOC_REF_FOR_LOG = re.compile(
+    r"[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    rf"|[a-z0-9]+(?:-[a-z0-9]+)*-[0-9a-f]{{{ARTIFACT_ID_SLUG_PREFIX_LEN}}}",
+    re.IGNORECASE,
+)
+
+
+def _doc_ref_for_log(call_input: dict) -> str | None:
+    """The doc a doc tool call names, when it names it by an artifact id or a
+    slug; a title is the person's text and stays out of the logs."""
+    ref = call_input.get("doc")
+    if isinstance(ref, str) and len(ref) <= 100 and _DOC_REF_FOR_LOG.fullmatch(ref.strip()):
+        return ref.strip()
+    return None
+
+
+def _runs_remotely(request: ResponsesRequest) -> bool:
+    """A streaming turn on the remote backend runs on a worker pod (see _select_producer)."""
+    return bool(request.stream) and TurnQueueSettings().is_remote
+
+
+def _turn_has_doc(request: ResponsesRequest, *, remote_docs: bool = False) -> bool:
+    """Sent with a doc open, or asking for the answer as a doc (see ineligible_reason).
+
+    A remote turn has it only when the request's one decision gives its pod
+    the doc tools (ResponsesHandler._remote_docs); otherwise the open doc and
+    Output: Doc are dropped there and the turn is answered like any other.
+    """
+    if _runs_remotely(request) and not remote_docs:
+        return False
+    return request.doc_context is not None or request.output == "doc"
+
+
+def _turn_needs_doc_agent(request: ResponsesRequest, *, remote_docs: bool = False) -> bool:
+    """A doc turn only the agent can answer: Output: Doc, "Edit with agent", or a selection.
+
+    With the doc merely open, the gate still decides: a "thanks" needs no
+    agent turn, and the gate is told to delegate anything about the doc.
+    """
+    if not _turn_has_doc(request, remote_docs=remote_docs):
+        return False
+    if request.output == "doc":
+        return True
+    ctx = request.doc_context
+    if ctx is None:
+        return False
+    picked = ctx.selection is not None and (bool(ctx.selection.blockIds) or bool(ctx.selection.quote))
+    return bool(ctx.request) or picked
+
+
+def _client_shows_docs(request: ResponsesRequest) -> bool:
+    """Whether the turn's agent gets the doc tools (see ResponsesRequest.docs)."""
+    return request.docs or request.doc_context is not None or request.output == "doc"
 
 
 class _RemoteTurnFailed(Exception):
@@ -137,6 +287,19 @@ class _RemoteTurnFailed(Exception):
 # this module synthesizes when a turn is stopped while a question is on screen.
 ASK_USER_EVENT = "response.ask_user"
 ASK_USER_ANSWERED_EVENT = "response.ask_user_answered"
+
+#: Trace metadata for a turn Jev routed direct that went to the agent after
+#: all: the user's model delegated, or could not be reached. Counting these
+#: is how a wrong direct route shows up in traces.
+_DIRECT_DELEGATED_METADATA = {
+    "response_route": DELEGATED_AGENTIC,
+    "response_route_reason": "direct_answer_delegated",
+}
+
+#: A direct answer from the routing gate runs no agent, so it reads no learned
+#: memory. It sends and saves the record an agent turn does, in the same shape
+#: (TurnMemoryRead.payload).
+_DIRECT_MEMORY_READ = TurnMemoryRead(read=False, entries=0)
 
 #: Budget for a pod-reported history summary. Well above what the summarizer's
 #: own output cap can produce, and the summary is sticky: it is replayed on
@@ -187,13 +350,34 @@ def cancelled_ask_user_retirements(events: list[dict]) -> list[dict]:
     return synthesized
 
 
+#: The terminal a Stop saves with the turn's events. The live stream ends a
+#: stopped turn with this frame too, but the stream is not saved, so without it
+#: a reload could not tell a stopped turn from one still running (ENG-4345).
+STOPPED_EVENT = "response.cancelled"
+
+
+def stopped_turn_events(events: list[dict]) -> list[dict]:
+    """What a Stop adds to the turn's saved *events*: a retirement for each
+    question it left open, then the ``response.cancelled`` terminal. Its
+    ``at_ms`` is when the turn stopped, so a reload ends the turn's time there.
+
+    Nothing when the turn produced no events: a Stop that came before any
+    output saves no answer row, and the terminal alone must not create one.
+    """
+    if not events:
+        return []
+    return [*cancelled_ask_user_retirements(events), {"type": STOPPED_EVENT, "at_ms": event_at_ms()}]
+
+
 async def _remote_cancel_confirmed(error: str | None, correlation_id: str) -> bool:
     """Whether a remote ``turn_failed`` is the user's own Stop, not a failure.
 
     ``REMOTE_CANCEL_LITERAL`` is proof on its own. ``REMOTE_CANCEL_VIA_FAIL_JOB``
-    is not: a controller replica taking SIGTERM mid-turn unwinds through the
-    same handler that a keepalive-driven cancel does, so the string cannot tell
-    a Stop from a rolling deploy killing the turn.
+    is not: a controller replica without a shutdown drain sends it too when its
+    whole process is cancelled mid-turn, as SIGINT in a local run does, through
+    the same handler that a keepalive-driven cancel uses. So the string cannot
+    tell a Stop from the process ending the turn. A hosted SIGTERM never takes
+    that path: such a controller runs as PID 1 and ignores it.
 
     The cancel flag separates them. ``/cancel`` writes it, the producer clears
     a stale one before each turn, and the keepalive-driven path never clears
@@ -216,6 +400,31 @@ async def _remote_cancel_confirmed(error: str | None, correlation_id: str) -> bo
             "treating the turn as failed", correlation_id,
         )
         return False
+
+
+async def _remote_cancel_cause(correlation_id: str) -> str | None:
+    """Why a confirmed remote cancel was asked for: ``STALLED_CANCEL_REASON``
+    when the UI gave up on a stall, ``DISCARDED_CANCEL_REASON`` when another
+    replica deleted the conversation, else None (a Stop).
+
+    A ``/cancel`` that lands on a replica which does not own the turn can only
+    leave Redis keys behind, and scratchpad-controller's ``_clear_cancel`` may
+    already have deleted the flag when this replica hears of the cancel. The
+    cause key outlives it, so it is what tells a stall or a delete from a Stop
+    here.
+    """
+    try:
+        return await get_redis().get(cancel_cause_key(correlation_id))
+    except Exception:
+        # Read as a Stop, the outcome of any cancel with no cause: reading it
+        # as a stall would put a failure row under a real Stop, the more
+        # common cancel. The partial answer is kept either way; only the
+        # stall card is lost. ERROR, like _remote_cancel_confirmed's fallback.
+        logger.exception(
+            "[responses] could not read the cancel cause for correlation_id=%s; "
+            "saving the turn as a Stop", correlation_id,
+        )
+        return None
 
 
 async def _seal_unterminated_buffer(
@@ -241,11 +450,12 @@ async def _seal_unterminated_buffer(
     absent flag as already-terminated so a stub can't trigger a spurious second
     terminal.
 
-    ``request_id`` is the producing turn's own correlation id — the remote
-    one for ``_produce_remote``, the locally minted one for ``_run_turn``.
-    This is the hardest-failing turn (one that escaped every named ``except``),
-    so it's exactly the one a user is most likely to report. Still optional:
-    the direct/channel producers have no such id to offer.
+    ``request_id`` is the producing turn's own correlation id — the remote one
+    for ``_produce_remote``, the locally minted one for ``_run_turn``, the
+    caller's ``direct-`` id for ``_produce_direct``. This is the hardest-failing
+    turn (one that escaped every named ``except``), so it's exactly the one a
+    user is most likely to report. Every producer that reaches this now has one;
+    the parameter stays optional only so a test double can omit it.
     """
     if lifecycle.discarded or getattr(buffer, "is_closed", True):
         return
@@ -309,60 +519,879 @@ def _turn_anchor_id(user_message: Message, assistant_message: Message | None) ->
     return assistant_message.id if assistant_message is not None else user_message.id
 
 
-def _message_id_str(message: Message | None) -> str | None:
-    """The row's id as a string, or None when the producer persisted nothing.
+@dataclass(frozen=True)
+class _TurnStart:
+    """What a request reads, as one unit, before its gate runs."""
 
-    Shapes a Message for the optional `assistant_message_id` field the
-    failure frames carry.
+    settings: UserSettings
+    harness_name: str
+    harness_input: list[dict]
+    conversation_id: UUID
+    turn_id: int
+    # The gate's history: user and assistant rows, oldest first, at most
+    # ANSWER_HISTORY_MESSAGES. Empty when the turn's shape or an
+    # always-on skill skips the gate, and None when the history or always-on
+    # read failed, which sends the turn to the agent.
+    gate_rows: list[Message] | None
+    # Whether an always-on skill reaches the turn (has_always_on_skills),
+    # which sends it to the agent: the gate's answer would not follow it.
+    always_on_skills: bool = False
+    # An always-on row exists and the gate could run: whether one reaches the
+    # turn takes its SKILL.md, read after this unit on the file store's
+    # threads, and the gate's history after that
+    # (ResponsesHandler._settle_always_on). gate_rows is unread until then.
+    always_on_unread: bool = False
+    # Set when the gate could run: whether a file was attached on any turn,
+    # and the project's folder, which handle() checks for files after this unit.
+    attached_files: bool = False
+    project_path: str | None = None
+    # Set when the conversation is a contained model-comparison side: what it
+    # was set up with, read here because the side row stays in the unit.
+    comparison_pin: "_ComparisonPin | None" = None
+
+
+@dataclass(frozen=True)
+class _ComparisonPin:
+    model: str
+    reasoning_effort: str | None
+
+
+@dataclass(frozen=True)
+class _StartedTurn:
+    """What a turn's first unit read and wrote: the conversation, detached with
+    the project the harness reads, and the id of the question it saved."""
+
+    conversation: Conversation
+    question_id: UUID
+
+
+@dataclass(frozen=True)
+class _SavedAnswer:
+    """What the turn-end unit did with the answer.
+
+    ``message_id`` names the assistant row it wrote, and ``failure`` is why the
+    save failed. Neither means there was nothing to save: an empty turn, a turn
+    whose question was never saved, or an answer this turn already saved.
     """
-    return str(message.id) if message is not None else None
+
+    message_id: UUID | None = None
+    failure: Exception | None = None
+
+    @property
+    def assistant_message_id(self) -> str | None:
+        """The row's id as the terminal frames carry it, or None."""
+        return str(self.message_id) if self.message_id is not None else None
+
+
+# Saves that outlived the wait in _saved_by. Held here because the event loop
+# keeps only a weak reference to a task.
+_saves_past_their_deadline: set[asyncio.Task] = set()
+
+
+async def _saved_by(save: Awaitable[_SavedAnswer], *, deadline: float) -> _SavedAnswer:
+    """Run ``save`` in its own task and wait for it until the loop time
+    ``deadline``. One still running then goes on in the background and this
+    returns an empty _SavedAnswer, which names no row and no failure."""
+    task = asyncio.ensure_future(save)
+    loop = asyncio.get_running_loop()
+    await asyncio.wait([task], timeout=max(0.0, deadline - loop.time()))
+    if task.done():
+        return task.result()
+    _saves_past_their_deadline.add(task)
+    task.add_done_callback(_saves_past_their_deadline.discard)
+    return _SavedAnswer()
+
+
+@dataclass(frozen=True)
+class _DirectTurn:
+    """The rows a direct answer saved."""
+
+    user_message_id: UUID
+    assistant_message_id: UUID | None
+
+
+def _routing_history(gate_rows: list[Message], harness_input: list[dict]) -> list[dict]:
+    """The gate's and the direct answer's history: the read rows, then the
+    turn's own prompt.
+
+    Scrubbed of credentials: this history bypasses the normal turn's
+    _scrub_user_input/_stamp_message pass. Its DS_* values were registered by
+    handle(), not _build_chat_session. Scrubbed on the loop, after that
+    registration, never inside the unit."""
+    history = [scrubbed_openai_dump(m) for m in gate_rows]
+    history.append({"role": "user", "content": scrub_credentials(prompt_text(_doc_blocks_as_marker(harness_input)))})
+    return history
+
+
+def _doc_blocks_as_marker(blocks: list[dict]) -> list[dict]:
+    """The doc view block as one short line the gate prompt knows: the gate
+    never needs the doc's ids, only that a doc is open."""
+    out = []
+    for block in blocks:
+        text = str(block.get("text", "")) if block.get("type") == "text" else ""
+        if text.startswith(CONTEXT_PREFIXES):
+            block = {"type": "text", "text": DOC_OPEN_MARKER}
+        out.append(block)
+    return out
+
+
+def _conversation_for_harness(session: ScopedSession, *, conversation_id: UUID) -> Conversation:
+    """The conversation, with the project the harness reads loaded, so both
+    stay readable after the unit's session closes. The harness reads the
+    conversation's history and attachments in units of its own."""
+    conversation = ConversationService(session).get_conversation(conversation_id)
+    _ = conversation.project
+    return conversation
+
+
+def _start_turn(
+    session: ScopedSession, *, lifecycle: TurnLifecycle, conversation_id: UUID, content, sent_at: datetime,
+) -> _StartedTurn | None:
+    """A streamed turn's first unit: load the conversation, then save the
+    question as pending (ENG-1231), so a refresh mid-turn shows it while
+    replayed history (get_ordered_messages) leaves it out. A turn handed over
+    by a direct answer reuses the question that producer already saved."""
+    if lifecycle.discarded:
+        return None
+    conversation = _conversation_for_harness(session, conversation_id=conversation_id)
+    if lifecycle.question_id is not None:
+        return _StartedTurn(conversation=conversation, question_id=lifecycle.question_id)
+    question = ConversationService(session).save_user_message(
+        conversation_id, content, created_at=sent_at, pending=True,
+    )
+    lifecycle.question_id = question.id
+    return _StartedTurn(conversation=conversation, question_id=question.id)
+
+
+def _save_answer(
+    session: ScopedSession,
+    *,
+    lifecycle: TurnLifecycle,
+    conversation_id: UUID,
+    question_id: UUID,
+    text: str,
+    events: tuple[dict, ...],
+    tool_rows: tuple[dict, ...],
+    harness: str | None,
+) -> UUID | None:
+    """A streamed turn's last unit: the saved assistant row's id, or None when
+    it saved no answer (an empty turn, or a deleted one)."""
+    if lifecycle.discarded:
+        # The turn was deleted while this save waited for a connection. Its
+        # rows would land in the history the delete cut.
+        return None
+    service = ConversationService(session)
+    # Re-anchor before ANY write: the conversation may be gone (deleted
+    # mid-turn) or out of scope.
+    service.get_conversation(conversation_id)
+    # The question's pending flag is cleared in the commit that saves the
+    # answer, so the two land together or not at all: a failed save leaves the
+    # question pending and out of replayed history, never an answer whose
+    # question stays pending. Scoped to THIS turn's row, so a completing turn
+    # can't absorb into history a pending row stranded by an earlier crashed
+    # turn. An empty turn saves no row and commits nothing itself; the unit's
+    # own commit lands the flag, so the question rejoins replayed history.
+    service.clear_pending(conversation_id, message_id=question_id)
+    message = service.save_assistant_turn(
+        conversation_id, text, list(events), harness=harness, tool_rows=list(tool_rows),
+    )
+    return message.id if message is not None else None
+
+
+@dataclass(frozen=True)
+class _RemoteArtifactsDir:
+    """The project artifacts directory a remote turn's pod writes into."""
+
+    base: Path
+    project_id: str | None
+    project_name: str
+    # The conversation's creator, recorded in org mode as the owner of each
+    # artifact the turn creates.
+    creator: str | None
+
+
+@dataclass(frozen=True)
+class _RemoteTurnInputs:
+    """What a remote turn's pod is seeded with, read in one unit
+    (ResponsesHandler._read_remote_turn_inputs)."""
+
+    history: list[dict]
+    # Maps the pod's compaction count back onto our message ids
+    # (_remote_seed_history); None when compaction is off.
+    seed_info: dict | None
+    artifacts: _RemoteArtifactsDir | None
+    # The project's memory slots (_remote_memory); None for a channel turn,
+    # which has never sent them.
+    memory: dict | None
+    # The project the turn runs in, or None when it could not be resolved
+    # (_remote_workspace).
+    workspace: RemoteWorkspace | None
+    started_at: str | None
+    # Where the pod's scratchpad works, as this server finds it in the
+    # project, or None when it could not be resolved (_remote_agent_files).
+    files: AgentFiles | None
+
+
+def remote_turn_skills(
+    session: ScopedSession, conv_id: UUID, *, viewer: SkillViewer | None = None
+) -> TurnSkills:
+    """The skills block for a cloud turn's request: every skill the pod's
+    agent may recall in it, and the always-on ones flagged and first
+    (cowork.services.skills.build_turn_skills). In MindsHub mode only the
+    skills ``viewer`` sees; without one (a scheduled or channel turn, or one
+    whose teams couldn't be read) the fail-closed viewer's.
+
+    Never None: the pod's anton recalls only what a block names, and falls
+    back to whatever org skills tree its pod mounts for a request without
+    one, which can hold every member's skills, so every turn path sends one.
+    A failure sends an empty block, a turn with no skills, rather than
+    failing the turn or leaving the pod to fall back.
+    """
+    from cowork.services.skills import build_turn_skills
+
+    try:
+        conversation = ConversationService(session).get_conversation(conv_id)
+        return build_turn_skills(
+            session.scope,
+            project_name=conversation.project.name,
+            viewer=viewer,
+            session=session,
+        )
+    except Exception:
+        logger.exception(
+            "[responses] failed to build the turn's skills; sending none",
+            extra=log_context(conversation_id=conv_id),
+        )
+        return {}
+
+
+@dataclass
+class _RemoteTurnArtifacts:
+    """A remote turn's view of its project's artifacts directory: how it stood
+    before the pod ran, whether the pod's workspace may keep what it writes
+    there (persistent), and whether the turn has recorded what changed."""
+
+    directory: _RemoteArtifactsDir
+    before_slugs: set[str]
+    before_mtimes: dict[str, int]
+    # The rows of the folders holding an agent repair queued to the
+    # conversation (queued_agent_repairs), read before the pod runs: the
+    # repair is queued before its turn starts. None when they couldn't be read.
+    repairs: QueuedRepairs | None = None
+    writes_allowed: bool = False
+    recorded: bool = False
+
+
+def _save_remote_question(
+    session: ScopedSession, *, lifecycle: TurnLifecycle, conversation_id: UUID, content,
+) -> UUID | None:
+    """A remote turn's first write: the question, saved as pending
+    so a refresh mid-turn shows it while replayed history
+    (get_ordered_messages) leaves it out. None when the turn was deleted
+    while this unit waited for a connection: its row would land in the
+    history the delete cut. A turn handed over by a direct answer reuses the
+    question that producer already saved."""
+    if lifecycle.discarded:
+        return None
+    if lifecycle.question_id is not None:
+        return lifecycle.question_id
+    lifecycle.question_id = ConversationService(session).save_user_message(
+        conversation_id, content, pending=True,
+    ).id
+    return lifecycle.question_id
+
+
+def _failed_frame_for(exc: Exception, *, request_id: str | None = None) -> str:
+    """The response.failed frame for a turn failure that is the server's own:
+    no database connection freed in time (server_busy, carrying the wait as
+    rate_limited does, so a card can time its Retry), or anything else (the
+    generic error, which leaks no internals)."""
+    if isinstance(exc, PoolTimeoutError):
+        retry_after = busy_retry_seconds()
+        return response_failed_sse(
+            server_busy_message(retry_after), SERVER_BUSY_CODE,
+            retry_after=retry_after, retry_at=retry_at_instant(retry_after), request_id=request_id,
+        )
+    return response_failed_sse(GENERIC_TURN_ERROR_MESSAGE, GENERIC_TURN_ERROR_CODE, request_id=request_id)
+
+
+def _allowed_web_tools(provider_kind: Provider) -> frozenset[str]:
+    """The native web tools a direct answer may use: the same switches the
+    agent's turns honor (`web_tool_switches`: the server's ANTON_WEB_* env,
+    and openai_compatible on the Responses flavor, where hosted search would
+    bypass the egress gateway)."""
+    from cowork.services.providers import web_tool_switches
+
+    switches = web_tool_switches(provider_kind)
+    if switches.get("internet_research_enabled") is False:
+        return frozenset()
+    return frozenset(
+        tool for tool, key in (("web_search", "web_search_enabled"), ("web_fetch", "web_fetch_enabled"))
+        if switches.get(key) is not False
+    )
+
+
+def _last_answer_harness(rows: list[Message]) -> str | None:
+    """The harness of the newest assistant row in `rows`, oldest first; None without one."""
+    answer = next((row for row in reversed(rows) if row.role == Role.assistant), None)
+    return None if answer is None else answer.harness
+
+
+def _first_take_binding(
+    minted: RouterBinding | None,
+    *,
+    binding_factory: Callable[[], RouterBinding | None] | None = None,
+) -> RouterBinding | None:
+    """The gate's own binding: the take only helps if it lands within a second
+    or two, which a chat model is routinely too slow for. `minted` is the
+    gate's per-turn MindsHub binding on hosted orgs. None when there is no
+    gate model, and then there is no take; the turn is unaffected."""
+    if minted is not None:
+        return minted
+    try:
+        return (binding_factory or _settings_binding)()
+    except Exception:
+        return None
+
+
+def _first_take_enabled() -> bool:
+    try:
+        return bool(get_user_settings().first_take_enabled)
+    except Exception:
+        return False
+
+
+def _start_first_take(
+    minted: RouterBinding | None,
+    *,
+    history: list[dict],
+    conversation_id: UUID,
+    harness: str | None,
+    metadata: dict[str, str],
+    binding_factory: Callable[[], RouterBinding | None] | None = None,
+    ui_locale: str | None = None,
+) -> FirstTake | None:
+    """Start the turn's first take on the gate's model, or None when it is
+    switched off or there is no model to run it on.
+
+    Its trace is its own (tag ``cowork-first-take``), joined to the gate's by
+    the correlation id, so its cost is countable apart from the gate's.
+    """
+    from cowork.services.content_safety import ContentSafetySettings
+    if ContentSafetySettings().required or not _first_take_enabled():
+        return None
+    binding = _first_take_binding(minted, binding_factory=binding_factory)
+    if binding is None:
+        return None
+    from anton.core.llm.tracing import TraceContext, reset_trace_context, set_trace_context
+
+    token = set_trace_context(TraceContext(
+        session_id=str(conversation_id),
+        harness=harness,
+        tags=("cowork-first-take",),
+        metadata=metadata,
+    ))
+    try:
+        # The task copies the context here, trace included.
+        return FirstTake(binding, history, ui_locale=ui_locale).start()
+    finally:
+        reset_trace_context(token)
+
+
+def _carries_attachments(request: ResponsesRequest) -> bool:
+    """Whether the turn names an uploaded file, which its start reads from the
+    file store."""
+    if request.attachment_ids:
+        return True
+    if not isinstance(request.input, list):
+        return False
+    return any(
+        isinstance(item, Content) and item.type == ContentType.file and item.file_id
+        for message in request.input
+        if isinstance(message.content, list)
+        for item in message.content
+    )
+
+
+async def _drop_gate_key(turn_llm: dict | None) -> None:
+    """Revoke the turn key the routing gate minted, for a turn that won't run."""
+    if turn_llm and turn_llm.get("correlation_id"):
+        await revoke_turn_key_quietly(turn_llm["correlation_id"])
+
+
+def _gate_block(turn_llm: dict | None) -> dict:
+    """The llm block of the turn key the routing gate minted; empty when it minted none."""
+    gate: TurnLlm | None = (turn_llm or {}).get("llm")
+    return gate.block if gate is not None else {}
 
 
 class ResponsesHandler:
-    def __init__(self, session: Session, principal: Principal | None = None) -> None:
-        self.session = session
+    # Also the class default, so a producer reached without __init__ reads
+    # the common case: a person watching who can answer a card.
+    interactive: bool = True
+    # Same reason: no language line unless a request named one.
+    ui_locale: str | None = None
+    schedule_id: str | None = None
+    schedule_timezone: str | None = None
+
+    def __init__(
+        self,
+        *,
+        principal: Principal | None = None,
+        interactive: bool = True,
+        mindshub_bearer: str = "",
+        ui_locale: str | None = None,
+        schedule_id: str | None = None,
+        schedule_timezone: str | None = None,
+    ) -> None:
         self.principal = principal
+        # The app's language, normalized from X-Cowork-UI-Locale
+        # (cowork.common.ui_locale), for every model call that writes to the
+        # user. None for a turn with no request behind it (a scheduled run),
+        # which leaves every prompt as it was.
+        self.ui_locale = ui_locale
         self.scope = scope_from_principal(principal)
-        self.scoped = ScopedSession(session, self.scope)
-        # Resolve the selected harness name now, but initialize Anton lazily only
-        # after Cowork delegates a turn. Direct context responses must never build
-        # the Anton harness.
-        self.harness_name = get_user_settings(self.scope).harness
+        # The Authorization the gateway validated (cowork.principal.caller_bearer),
+        # used only to read the caller's teams and permissions for skill
+        # sharing. Empty for a turn with no caller present, such as a
+        # scheduled one: that turn gets the fail-closed set, without skills
+        # shared only with a team.
+        self.mindshub_bearer = mindshub_bearer
+        # Skill sharing's view of the caller in MindsHub mode, resolved once
+        # per remote turn before its inputs are read (remote_turn_skills).
+        self._skill_viewer: SkillViewer | None = None
+        # The harness this turn runs: the request's own pick or the stored
+        # setting, resolved by handle() from the settings its first unit reads.
+        # Anton itself is built lazily, only after Cowork delegates a turn:
+        # direct context responses must never build the Anton harness.
+        self.harness_name: str | None = None
         self.harness = None
         self.last_conversation_id: str | None = None
+        self.last_run_handle: RunHandle | None = None
+        # Whether a person is watching this turn and can answer ask_user cards.
+        self.interactive = interactive
+        # The schedule whose run this turn is. Set by the scheduler only, not
+        # read from the request or the conversation: a person chatting in a
+        # run's conversation makes ordinary edits.
+        self.schedule_id = schedule_id
+        # The run's schedule's time zone, so the turn is told the task's
+        # local date and time. Set by the scheduler only, like schedule_id.
+        self.schedule_timezone = schedule_timezone
+        # The instant first take, started beside the gate by
+        # _route_request and handed to the turn's producer if it delegates.
+        self.first_take: FirstTake | None = None
+        # The gate's scrubbed history, set by _route_request for a direct answer.
+        self.routing_history: list[dict] | None = None
 
     def _get_harness(self):
         if self.harness is None:
             self.harness = get_harness(self.harness_name)
         return self.harness
 
+    async def _remote_docs(self, request: ResponsesRequest) -> bool:
+        """Whether this remote turn's pod gets the doc tools. Decided once per
+        request, before its first unit (the artifact.manage check is async and
+        the unit is not), and passed to every place that decides about docs: the
+        pod's input, the gate and the host tools never disagree."""
+        settings = get_app_settings()
+        if not (
+            settings.remote_docs_available()
+            and _runs_remotely(request)
+            and _client_shows_docs(request)
+            # A doc tool's answer reaches the pod on the stdin only an
+            # interactive turn keeps open.
+            and self.interactive
+            and self.schedule_id is None
+        ):
+            return False
+        try:
+            return await product_permissions.has_product_permission(self.scope, "artifact.manage")
+        except Exception:
+            logger.warning("[responses] could not check artifact.manage; the turn runs without doc tools",
+                           exc_info=True)
+            return False
+
     async def handle(self, request: ResponsesRequest) -> AsyncGenerator[str, None] | Response:
         logger.info("[responses] handle() called — conversation=%s, stream=%s", request.conversation, request.stream)
 
         await require_product_permission(self.scope, "product.execute")
-
-        # A per-conversation harness pick (Coding Mode's composer pill)
-        # overrides the account default for THIS call only — mirrors the
-        # per-conversation model override below. Ignored (not raised) when it
-        # doesn't name a currently-registered/available harness: a stale
-        # client cache (a harness removed since the picker last loaded)
-        # must never fail the turn, it just falls back to the
-        # account default. self.harness stays None either way — still lazy,
-        # only self.harness_name (which harness _get_harness() will build)
-        # changes here.
-        if request.harness and request.harness in available_harness_ids():
-            self.harness_name = request.harness
+        from cowork.services.content_safety import check_request
+        await check_request(request, scope=self.scope)
 
         # Identity + the running build into the run's trace metadata;
         # server-derived keys win. The build stamp (ENG-1279) is what lets a
         # metric be attributed to a release instead of to a date on which
         # several changes happened to ship together.
         trace_metadata = build_trace_metadata(identity_trace_metadata(self.principal, request.trace_metadata))
-
-        conversation_service = ConversationService(self.scoped)
-
-        harness_input = self._build_harness_input(request)
+        if self.ui_locale:
+            # Server-derived, so it wins over a client key, like the build stamp.
+            trace_metadata["ui_locale"] = self.ui_locale
         original_content = self._extract_original_content(request)
+        disabled = (
+            [dc.model_dump() for dc in request.disabled_connections]
+            if request.disabled_connections else None
+        )
+
+        # Before the reads: the gate and the producer task both scrub history
+        # in this request's context, so the vault's secrets are registered
+        # first. It needs only the scope.
+        await register_vault_secrets(self.scope)
+        # The unit reads which always-on skills reach the caller, so their
+        # teams are read first (cached per caller). A no-op outside MindsHub mode.
+        await self._resolve_skill_viewer(self.scope)
+        remote_docs = await self._remote_docs(request)
+
+        # The request's reads run as one unit in a worker thread, which holds a
+        # connection only while it reads: none is held across the gate's model
+        # call, and a wait for one never stalls the event loop. Attachments are
+        # read from the file store, and a turn that names no project by id may
+        # start its conversation in the general project, whose folder is
+        # checked there, so either waits for a file store slot, as a
+        # conversation create without a project id does.
+        read_unit = run_efs_unit if _carries_attachments(request) or request.project_id is None else run_db
+        start = await read_unit(
+            partial(
+                self._read_turn_start, request=request, has_disabled_connections=bool(disabled),
+                remote_docs=remote_docs,
+            ),
+            scope=self.scope,
+        )
+        if start.always_on_unread:
+            start = await self._settle_always_on(start)
+        has_files = start.attached_files
+        if not has_files and start.project_path and start.gate_rows is not None and not start.always_on_skills:
+            has_files = await self._project_has_files(start.project_path)
+        self.harness_name = start.harness_name
+        self.last_conversation_id = str(start.conversation_id)
+
+        # A model-comparison side runs on what it was set up with, whatever
+        # the client sent: a stale composer pick or a second tab must not
+        # change what is being compared. Its messaging connectors are off, so
+        # two agents doing the same task don't each send the message.
+        if start.comparison_pin is not None:
+            self.harness_name = COMPARISON_HARNESS
+            try:
+                blocked = await blocked_connections(self.scope)
+            except Exception:
+                # Fail closed: running without the list could reach a
+                # messaging app the side must not use.
+                logger.exception(
+                    "[responses] could not list connections for comparison side %s", start.conversation_id
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail="Couldn't check this comparison's connections. Try again in a moment.",
+                )
+            request = request.model_copy(update={
+                "model": start.comparison_pin.model,
+                "reasoning_effort": start.comparison_pin.reasoning_effort,
+                "disabled_connections": [
+                    *(request.disabled_connections or []),
+                    *(DisabledConnection(**entry) for entry in blocked),
+                ] or None,
+            })
+            disabled = [dc.model_dump() for dc in request.disabled_connections] if request.disabled_connections else None
+
+        # Every settings read for this turn, in the gate and in the producer
+        # task created below (create_task copies this context), is served from
+        # the snapshot the unit loaded. A question with "memory": "off" gets a
+        # copy with memory off, so AntonHarness._build_chat_session gives it
+        # two empty tiers in its scratch folder and no background passes.
+        # A task with its browser switched off gets a copy with it off, so the
+        # turn neither offers anton the browser nor scopes the router for it.
+        off: dict = {}
+        if request.memory == "off":
+            off["memory_enabled"] = False
+        if request.browser == "off":
+            off["browser_enabled"] = False
+        turn_settings = start.settings.model_copy(update=off) if off else start.settings
+        # Read once, here, and threaded through: a direct call to the
+        # remote producer (tests included) has no ambient settings to read.
+        memory_off = memory_reads_off(
+            memory_enabled=turn_settings.memory_enabled, memory_mode=turn_settings.memory_mode,
+        )
+        with use_turn_settings(self.scope, turn_settings):
+            try:
+                route, turn_llm = await self._route_request(
+                    conversation_id=start.conversation_id,
+                    harness_input=start.harness_input,
+                    gate_rows=start.gate_rows,
+                    has_attachments=bool(request.attachment_ids),
+                    has_disabled_connections=bool(disabled),
+                    has_always_on_skills=start.always_on_skills,
+                    has_files=has_files,
+                    is_comparison_side=start.comparison_pin is not None,
+                    is_pinned_schedule=self.schedule_id is not None and request.model is not None,
+                    trace_metadata=trace_metadata,
+                    first_take=bool(request.stream) and self.interactive,
+                    has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
+                    doc_open=_turn_has_doc(request, remote_docs=remote_docs),
+                )
+            except BaseException:
+                # A refused or cancelled request must not leave the take's model call running.
+                if getattr(self, "first_take", None) is not None:
+                    self.first_take.cancel()
+                    self.first_take = None
+                raise
+            first_take, self.first_take = getattr(self, "first_take", None), None
+            trace_metadata = {
+                **trace_metadata,
+                "response_route": route.route,
+                "response_route_reason": route.reason,
+                **({"response_router_provider": route.provider} if route.provider else {}),
+                **({"response_router_model": route.model} if route.model else {}),
+                **({"response_route_fallback": "true"} if route.fallback else {}),
+            }
+            # Fields, not template values: the log formatter drops those. A
+            # fallback is WARNING so the default level keeps it.
+            logger.log(
+                logging.WARNING if route.fallback else logging.INFO,
+                "Router fell back to the agent" if route.fallback else "Router chose the turn's route",
+                extra={
+                    "event": "router_fallback" if route.fallback else "router_route",
+                    "outcome": route.route,
+                    "reason": route.reason,
+                    "provider": route.provider,
+                    **log_context(conversation_id=start.conversation_id),
+                },
+            )
+
+            if route.text and first_take is not None:
+                # The gate answered: there is nothing to fill the wait for. A
+                # Jev direct route keeps the take: its frames wait for the
+                # agent to attach them, and the answer cancels it once shown.
+                first_take.cancel()
+                first_take = None
+
+            if route.route == DIRECT_CONTEXT and route.text:
+                # The LLM gate decided and answered in one call.
+                try:
+                    return await self._handle_direct_response(
+                        request=request,
+                        conversation_id=start.conversation_id,
+                        turn_id=start.turn_id,
+                        original_content=original_content,
+                        question=prompt_text(start.harness_input),
+                        route=route,
+                    )
+                finally:
+                    # The gate minted this key for a turn that now never runs.
+                    await _drop_gate_key(turn_llm)
+
+            # Jev decided the turn goes direct: the user's own model writes the
+            # answer, and can still hand the turn to the agent, so the agent's
+            # path below stays ready. None when it routes to the agent.
+            answer_binding: RouterBinding | None = None
+            answer_history: list[dict] = []
+            if route.route == DIRECT_CONTEXT:
+                # With files, the answer never comes from the web: the files may hold it.
+                answer_binding = self._answer_binding(
+                    model=request.model, reasoning_effort=request.reasoning_effort, turn_llm=turn_llm,
+                    web=not has_files,
+                )
+                answer_history = self.routing_history or _routing_history(
+                    start.gate_rows or [], start.harness_input,
+                )
+                if answer_binding is not None and not request.stream:
+                    from anton.core.llm.tracing import TraceContext, reset_trace_context, set_trace_context
+
+                    # Attributes the answer's model call, as the streamed one's is.
+                    token = set_trace_context(TraceContext(
+                        session_id=str(start.conversation_id),
+                        harness=self.harness_name,
+                        tags=("cowork-direct",),
+                        metadata={**trace_metadata, **({"correlation_id": cid} if (cid := (turn_llm or {}).get("correlation_id")) else {})},
+                    ))
+                    try:
+                        text = await direct_answer.complete_answer(
+                            answer_binding, history=answer_history, needs_search=route.needs_search,
+                        )
+                    finally:
+                        reset_trace_context(token)
+                    if text is not None:
+                        try:
+                            return await self._handle_direct_response(
+                                request=request,
+                                conversation_id=start.conversation_id,
+                                turn_id=start.turn_id,
+                                original_content=original_content,
+                                question=prompt_text(start.harness_input),
+                                route=replace(route, text=text, model=answer_binding.model),
+                            )
+                        finally:
+                            # Answered without the agent: no turn runs on the gate's key.
+                            await _drop_gate_key(turn_llm)
+                    answer_binding = None
+                if answer_binding is None:
+                    trace_metadata = {**trace_metadata, **_DIRECT_DELEGATED_METADATA}
+
+            # Built lazily on a direct answer: it may never need the agent.
+            harness = None if answer_binding is not None else self._get_harness()
+
+            if request.stream:
+                # Detached + resumable. The agent run executes in a background
+                # task that writes events to a per-turn buffer; this request just
+                # tails the buffer. Closing the connection never reaches the
+                # producer — only an explicit /cancel does.
+                #
+                # The user message is persisted (pending) as the producer's FIRST
+                # action, not here (ENG-1231). registry.start() refuses a second
+                # turn for a conversation before it builds this turn's buffer or
+                # producer, so persisting here, before that check, would commit a
+                # pending row whose producer never runs and never finalizes,
+                # stranding it out of LLM history. Persisting inside the producer
+                # ties the write to the one coroutine that actually runs, so there
+                # is at most one pending row per conversation.
+                #
+                # Created here, before the coroutine, and handed to BOTH: it is
+                # the only channel by which a turn delete can tell this producer
+                # that the history it is writing into no longer exists (the handle
+                # it will be registered under does not exist yet).
+                lifecycle = TurnLifecycle(
+                    identity=RunIdentity(
+                        correlation_id=(turn_llm or {}).get("correlation_id") or str(uuid4()),
+                        remote=TurnQueueSettings().is_remote,
+                    ),
+                    interactive=self.interactive,
+                )
+
+                def delegated(buffer: StreamBuffer, metadata: dict[str, str]):
+                    return self._select_producer(
+                        lifecycle=lifecycle,
+                        conv_id=start.conversation_id,
+                        harness_input=start.harness_input,
+                        original_content=original_content,
+                        model=request.model,
+                        reasoning_effort=request.reasoning_effort,
+                        disabled=disabled,
+                        harness_name=self.harness_name,
+                        harness_id=getattr(harness or self._get_harness(), "id", None),
+                        buffer=buffer,
+                        turn_id=start.turn_id,
+                        trace_tags=request.trace_tags,
+                        trace_metadata=metadata,
+                        turn_llm=turn_llm,
+                        first_take=first_take,
+                        memory_off=memory_off,
+                        docs=_client_shows_docs(request),
+                        remote_docs=remote_docs,
+                    )
+
+                def produce(buffer: StreamBuffer):
+                    if answer_binding is None:
+                        return delegated(buffer, trace_metadata)
+                    return self._produce_answer(
+                        lifecycle=lifecycle,
+                        conv_id=start.conversation_id,
+                        original_content=original_content,
+                        question=prompt_text(start.harness_input),
+                        route=route,
+                        binding=answer_binding,
+                        history=answer_history,
+                        trace_metadata=trace_metadata,
+                        buffer=buffer,
+                        delegate=lambda: delegated(buffer, {**trace_metadata, **_DIRECT_DELEGATED_METADATA}),
+                        first_take=first_take,
+                        gate_key=turn_llm,
+                    )
+
+                try:
+                    handle = await registry.start(
+                        conversation_id=str(start.conversation_id),
+                        turn_id=start.turn_id,
+                        open_buffer=partial(new_buffer, str(start.conversation_id), start.turn_id),
+                        produce=produce,
+                        org_id=self.scope.org_id,
+                        user_id=self.scope.user_id,
+                        lifecycle=lifecycle,
+                    )
+                except BaseException:
+                    if first_take is not None:
+                        first_take.cancel()
+                    # A refused or cancelled start never runs the turn that would
+                    # revoke the gate's key: start() launches the producer after
+                    # its last await, so none is running on the key either way.
+                    # Shielded, so a dropped connection doesn't cancel the revoke.
+                    await asyncio.shield(_drop_gate_key(turn_llm))
+                    raise
+                self.last_run_handle = handle
+                return sse_from_buffer(
+                    handle.buffer, 0, watching=(str(start.conversation_id), start.turn_id),
+                )
+
+            if first_take is not None:
+                first_take.cancel()
+
+            # Non-streaming (legacy/rare): run synchronously within the request.
+            # There is nowhere to run it in org mode. Only the streaming branch
+            # above has a remote producer (_select_producer dispatches the turn to
+            # a worker); this branch drives the harness in this process, and
+            # AntonHarness.stream_response refuses in org mode because doing so
+            # would execute agent-written code here. Without this check that
+            # refusal surfaces as an unhandled RuntimeError from _collect and the
+            # client sees an opaque 500. 501 with a concrete instruction instead:
+            # this deployment really does not implement a non-streaming turn, which
+            # is a statement about what the server can do. The org-mode tenancy
+            # guards answer 403 because they refuse a caller rather than admit a
+            # missing capability. `stream` defaults to False in ResponsesRequest, so
+            # a client can land here by simply omitting the field.
+            if not in_process_agent_allowed():
+                await _drop_gate_key(turn_llm)
+                raise HTTPException(
+                    status_code=501,
+                    detail=(
+                        "This deployment only serves streaming turns. "
+                        'Retry the request with "stream": true.'
+                    ),
+                )
+            # The user message is persisted by _collect after the turn (deferred),
+            # so the harness reads history WITHOUT the current turn — otherwise the
+            # fresh-query history would replay it AND resend it as the live input.
+            #
+            # The harness gets the conversation detached, and reads its history
+            # in units of its own.
+            conversation = await run_db(
+                partial(_conversation_for_harness, conversation_id=start.conversation_id),
+                scope=self.scope,
+            )
+            with use_settings_scope(self.scope), use_live_app_launcher(self.principal):
+                stream = harness.stream_response(
+                    conversation=conversation,
+                    input=start.harness_input,
+                    model=request.model,
+                    reasoning_effort=request.reasoning_effort,
+                    disabled_connections=disabled,
+                    trace_tags=request.trace_tags,
+                    trace_metadata=trace_metadata,
+                    ui_locale=self.ui_locale,
+                    schedule_id=self.schedule_id,
+                    docs=_client_shows_docs(request),
+                )
+                return await self._collect(stream, start.conversation_id, request.model, original_content)
+
+    def _read_turn_start(
+        self, session: ScopedSession, *, request: ResponsesRequest, has_disabled_connections: bool,
+        remote_docs: bool = False,
+    ) -> _TurnStart:
+        """The request's database work, run as one unit: the turn's settings,
+        its attachments, the conversation (read, adopted or created), the turn
+        number and the gate's history."""
+        # SettingService routes each key to its global, org or user row itself,
+        # so it reads through the raw session with the scope passed explicitly.
+        settings = SettingService(unsafe_unscoped_session(session), session.scope).load()
+        # A per-conversation harness pick (Coding Mode's composer pill)
+        # overrides the account default for THIS call only — mirrors the
+        # per-conversation model override. Ignored (not raised) when it
+        # doesn't name a currently-registered/available harness: a stale
+        # client cache (a harness removed since the picker last loaded)
+        # must never fail the turn, it just falls back to the
+        # account default.
+        harness_name = settings.harness
+        if request.harness and request.harness in available_harness_ids():
+            harness_name = request.harness
+
+        harness_input = self._build_harness_input(request, session=session, remote_docs=remote_docs)
+        conversation_service = ConversationService(session)
 
         if request.conversation:
             try:
@@ -377,175 +1406,251 @@ class ResponsesHandler:
                     # up front so attachments can be uploaded against it before
                     # the first stream. Adopt it, otherwise those uploads strand
                     # under an id no conversation ever gets (ENG-264).
-                    conversation = conversation_service.create_conversation(
-                        topic=self._prompt_text(harness_input)[:80],
-                        project_id=self._resolve_project_id(request),
-                        conversation_id=conv_id,
-                        harness=self.harness_name,
-                        model=request.model,
-                        reasoning_effort=request.reasoning_effort,
-                    )
+                    try:
+                        conversation = conversation_service.create_conversation(
+                            topic=_title_text(harness_input)[:80],
+                            project_id=self._resolve_project_id(request, session=session),
+                            conversation_id=conv_id,
+                            harness=harness_name,
+                            model=request.model,
+                            reasoning_effort=request.reasoning_effort,
+                        )
+                    except IntegrityError:
+                        # A second first send for this new conversation (a
+                        # double click, a client retry) inserted it between
+                        # the read above and this insert. Go on with that row:
+                        # both requests compute the same turn number, and the
+                        # registry refuses whichever reaches it second, while
+                        # the first turn answers or after it has ended, since
+                        # that turn saved its question.
+                        #
+                        # Or the id is a conversation outside the caller's
+                        # scope, which the read above could not see either:
+                        # another person's or another org's. That reads as
+                        # absent, a 404, never the IntegrityError's 500.
+                        session.rollback()
+                        try:
+                            conversation = conversation_service.get_conversation(conv_id)
+                        except ValueError as exc:
+                            raise HTTPException(status_code=404, detail="Conversation not found") from exc
             else:
                 # Client sent a non-UUID id (e.g. the legacy timestamp
                 # allocator, or a name-based format) — it can't become the
                 # row id, so create a fresh conversation and re-link any
                 # attachments uploaded against the client's id (ENG-264).
                 conversation = conversation_service.create_conversation(
-                    topic=self._prompt_text(harness_input)[:80],
-                    project_id=self._resolve_project_id(request),
-                    harness=self.harness_name,
+                    topic=_title_text(harness_input)[:80],
+                    project_id=self._resolve_project_id(request, session=session),
+                    harness=harness_name,
                     model=request.model,
                     reasoning_effort=request.reasoning_effort,
                 )
-                self._relink_attachments(request.conversation, conversation)
+                self._relink_attachments(request.conversation, conversation, session=session)
         else:
             conversation = conversation_service.create_conversation(
-                topic=self._prompt_text(harness_input)[:80],
-                project_id=self._resolve_project_id(request),
-                harness=self.harness_name,
+                topic=_title_text(harness_input)[:80],
+                project_id=self._resolve_project_id(request, session=session),
+                harness=harness_name,
                 model=request.model,
                 reasoning_effort=request.reasoning_effort,
             )
 
-        self.last_conversation_id = str(conversation.id)
-
-        # Pre-load messages before adding the new user message so the ORM
-        # cache (and thus the harness's initial_history) doesn't include the
-        # current turn's input — it's passed separately via `input`.
-        _ = conversation.messages
+        conversation_id = conversation.id
+        side = ComparisonService(session).contained_side(conversation)
+        comparison_pin = _ComparisonPin(side.model, side.reasoning_effort) if side is not None else None
+        if comparison_pin is None:
+            # A side runs on its own pin, so the request's picks never ran there.
+            conversation_service.record_turn_picks(
+                conversation=conversation, model=request.model, reasoning_effort=request.reasoning_effort,
+                reset=request.reset_picks,
+            )
         # turn_id: prior message count. The current user message is NOT
         # persisted yet (deferred to the producer for the streaming path), so
         # this is a stable per-conversation index for the buffer file.
-        turn_id = len(conversation.messages)
+        turn_id = conversation_service.message_count(conversation)
 
-        disabled = (
-            [dc.model_dump() for dc in request.disabled_connections]
-            if request.disabled_connections else None
-        )
-        route, turn_llm = await self._route_request(
-            conversation_id=conversation.id,
-            harness_input=harness_input,
+        # Shape checks first, then the always-on skills: a turn the gate
+        # cannot route skips the history read, as _route_request skips the gate.
+        has_non_text_input = any(block.get("type") != "text" for block in harness_input)
+        gate_rows: list[Message] | None = []
+        always_on_unread = False
+        gate_eligible = ineligible_reason(
+            has_non_text_input=has_non_text_input,
             has_attachments=bool(request.attachment_ids),
-            has_disabled_connections=bool(disabled),
-            trace_metadata=trace_metadata,
+            has_disabled_connections=has_disabled_connections,
+            is_comparison_side=comparison_pin is not None,
+            is_pinned_schedule=self.schedule_id is not None and request.model is not None,
+            has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
+        ) is None
+        attached_files = False
+        project_path = None
+        if gate_eligible:
+            attached_files = self._reads_attached_files(session, conversation_id=conversation_id)
+            project_path = conversation.project.path
+            rows = self._reads_always_on_rows(session, conversation_id=conversation_id)
+            if rows is None:
+                # The read failed: the turn goes to the agent as when the
+                # history read fails.
+                gate_rows = None
+            elif rows:
+                # Whether one reaches this turn takes its SKILL.md, which this
+                # unit does not read (_settle_always_on).
+                always_on_unread = True
+            else:
+                gate_rows = self._read_gate_rows(session, conversation_id=conversation_id)
+
+        return _TurnStart(
+            settings=settings,
+            harness_name=harness_name,
+            harness_input=harness_input,
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            gate_rows=gate_rows,
+            always_on_unread=always_on_unread,
+            attached_files=attached_files,
+            project_path=project_path,
+            comparison_pin=comparison_pin,
         )
-        trace_metadata = {
-            **trace_metadata,
-            "response_route": route.route,
-            "response_route_reason": route.reason,
-            **({"response_router_provider": route.provider} if route.provider else {}),
-            **({"response_router_model": route.model} if route.model else {}),
-            **({"response_route_fallback": "true"} if route.fallback else {}),
-        }
-        logger.info(
-            "[responses] route=%s reason=%s fallback=%s provider=%s model=%s conversation=%s",
-            route.route, route.reason, route.fallback, route.provider, route.model, conversation.id,
+
+    async def _settle_always_on(self, start: _TurnStart) -> _TurnStart:
+        """``start`` once its always-on read is done: whether an always-on
+        skill reaches the turn, which parses SKILL.md and so runs as a unit on
+        the file store's threads (run_efs_unit), then, when none does, the
+        gate's history in a database unit, as _read_turn_start reads it."""
+        reaches = await run_efs_unit(
+            partial(self._reads_always_on_skills, conversation_id=start.conversation_id), scope=self.scope
         )
+        if reaches is None:
+            # The read failed: the turn goes to the agent as when the history
+            # read fails.
+            return replace(start, gate_rows=None, always_on_unread=False)
+        if reaches:
+            return replace(start, gate_rows=[], always_on_skills=True, always_on_unread=False)
+        gate_rows = await run_db(
+            partial(self._read_gate_rows, conversation_id=start.conversation_id), scope=self.scope
+        )
+        return replace(start, gate_rows=gate_rows, always_on_unread=False)
 
-        if route.route == DIRECT_CONTEXT:
-            return await self._handle_direct_response(
-                request=request,
-                conversation_id=conversation.id,
-                turn_id=turn_id,
-                original_content=original_content,
-                route=route,
+    def _reads_always_on_rows(self, session: ScopedSession, *, conversation_id: UUID) -> bool | None:
+        """Whether any skill_access row of the org is always on in MindsHub
+        mode (has_always_on_rows): the database half of the always-on read,
+        which parses no SKILL.md and lists no skill store. None when the read
+        fails, as _reads_always_on_skills."""
+        if not sharing_applies(session.scope):
+            return False
+        try:
+            return has_always_on_rows(session=session)
+        except PoolTimeoutError:
+            raise
+        except Exception:
+            logger.exception(
+                "[responses] could not read the turn's always-on skills; delegating",
+                extra=log_context(conversation_id=conversation_id),
             )
+            # Rolling back loses nothing: creating or relinking above committed already.
+            session.rollback()
+            return None
 
-        harness = self._get_harness()
+    def _reads_always_on_skills(self, session: ScopedSession, *, conversation_id: UUID) -> bool | None:
+        """Whether an always-on skill reaches this turn in MindsHub mode, for
+        the viewer handle() resolved (has_always_on_skills). None when the
+        read fails: like a failed history read, that sends the turn to the
+        agent as a fallback, so the gate never answers past a skill it could
+        not check, and the route names no skill that may not exist."""
+        if not sharing_applies(session.scope):
+            return False
+        try:
+            conversation = ConversationService(session).get_conversation(conversation_id)
+            return has_always_on_skills(
+                session.scope,
+                project_name=conversation.project.name,
+                viewer=self._skill_viewer,
+                session=session,
+            )
+        except PoolTimeoutError:
+            raise
+        except Exception:
+            logger.exception(
+                "[responses] could not read the turn's always-on skills; delegating",
+                extra=log_context(conversation_id=conversation_id),
+            )
+            session.rollback()
+            return None
 
-        if request.stream:
-            # Detached + resumable. The agent run executes in a background
-            # task that writes events to a per-turn buffer; this request just
-            # tails the buffer. Closing the connection never reaches the
-            # producer — only an explicit /cancel does.
-            #
-            # The user message is persisted (pending) as the producer's FIRST
-            # action, not here (ENG-1231). registry.start() dedups a duplicate
-            # start for an already-in-flight conversation and discards the second
-            # producer coroutine unawaited — persisting here (before that dedup)
-            # would commit a pending row whose producer never runs and never
-            # finalizes, stranding it out of LLM history. Persisting inside the
-            # producer ties the write to the one coroutine that actually runs, so
-            # there is at most one pending row per conversation.
-            buffer = new_buffer(str(conversation.id), turn_id)
-            # Created here, before the coroutine, and handed to BOTH: it is the
-            # only channel by which a turn delete can tell this producer that
-            # the history it is writing into no longer exists (the handle it
-            # will be registered under does not exist yet).
-            lifecycle = TurnLifecycle()
-            producer_coro = self._select_producer(
-                lifecycle=lifecycle,
-                conv_id=conversation.id,
-                harness_input=harness_input,
-                original_content=original_content,
-                model=request.model,
-                reasoning_effort=request.reasoning_effort,
-                disabled=disabled,
-                harness_name=self.harness_name,
-                harness_id=getattr(harness, "id", None),
-                buffer=buffer,
-                turn_id=turn_id,
-                trace_tags=request.trace_tags,
-                trace_metadata=trace_metadata,
-                turn_llm=turn_llm,
+    @staticmethod
+    def _reads_attached_files(session: ScopedSession, *, conversation_id: UUID) -> bool:
+        """Whether a file was attached to the conversation on any turn. True
+        when the read fails: the direct answer then only loses web search."""
+        try:
+            return bool(FileService(session).list_file_rows(attachment_purpose(str(conversation_id))))
+        except PoolTimeoutError:
+            raise
+        except Exception:
+            logger.warning(
+                "[responses] could not read the conversation's attachments", exc_info=True,
+                extra=log_context(conversation_id=conversation_id),
             )
-            await registry.start(
-                conversation_id=str(conversation.id),
-                turn_id=turn_id,
-                buffer=buffer,
-                org_id=self.scoped.scope.org_id,
-                user_id=self.scoped.scope.user_id,
-                producer_coro=producer_coro,
-                lifecycle=lifecycle,
-            )
-            return sse_from_buffer(buffer, 0)
+            # Rolling back loses nothing: creating or relinking above committed already.
+            session.rollback()
+            return True
 
-        # Non-streaming (legacy/rare): run synchronously within the request.
-        # There is nowhere to run it in org mode. Only the streaming branch
-        # above has a remote producer (_select_producer dispatches the turn to
-        # a worker); this branch drives the harness in this process, and
-        # AntonHarness.stream_response refuses in org mode because doing so
-        # would execute agent-written code here. Without this check that
-        # refusal surfaces as an unhandled RuntimeError from _collect and the
-        # client sees an opaque 500. 501 with a concrete instruction instead:
-        # this deployment really does not implement a non-streaming turn, which
-        # is a statement about what the server can do. The org-mode tenancy
-        # guards answer 403 because they refuse a caller rather than admit a
-        # missing capability. `stream` defaults to False in ResponsesRequest, so
-        # a client can land here by simply omitting the field.
-        if not in_process_agent_allowed():
-            raise HTTPException(
-                status_code=501,
-                detail=(
-                    "This deployment only serves streaming turns. "
-                    'Retry the request with "stream": true.'
-                ),
+    async def _project_has_files(self, project_path: str) -> bool:
+        """project_holds_files on the file store's threads, with no database
+        session held. True when the read fails, as _reads_attached_files."""
+        try:
+            return await run_efs(partial(project_holds_files, project_path), scope=self.scope)
+        except Exception:
+            logger.warning("[responses] could not check the project's files", exc_info=True)
+            return True
+
+    @staticmethod
+    def _read_gate_rows(session: ScopedSession, *, conversation_id: UUID) -> list[Message] | None:
+        """The rows decide_route and the direct answer can use: user and
+        assistant messages, at most the direct answer's window (the gate reads
+        the newest _MAX_HISTORY_MESSAGES of its text), so neither the read nor
+        scrubbing pays for the whole conversation. None when the read fails:
+        routing failures send the turn to the agent rather than failing it."""
+        try:
+            return ConversationService(session).get_recent_messages(
+                conversation_id, roles=(Role.user, Role.assistant),
+                limit=ANSWER_HISTORY_MESSAGES,
             )
-        # The user message is persisted by _collect after the turn (deferred),
-        # so the harness reads history WITHOUT the current turn — otherwise the
-        # fresh-query history would replay it AND resend it as the live input.
-        with use_settings_scope(self.scope):
-            stream = harness.stream_response(
-                conversation=conversation,
-                input=harness_input,
-                model=request.model,
-                reasoning_effort=request.reasoning_effort,
-                disabled_connections=disabled,
-                trace_tags=request.trace_tags,
-                trace_metadata=trace_metadata,
-            )
-            return await self._collect(stream, conversation.id, request.model, original_content)
+        except PoolTimeoutError:
+            raise
+        except Exception:
+            logger.exception("[responses] could not read the gate's history; delegating")
+            # The failed read left its transaction unusable. Rolling it back
+            # loses nothing: creating or relinking above committed already.
+            session.rollback()
+            return None
 
     async def _route_request(
         self,
         *,
         conversation_id: UUID,
         harness_input: list[dict],
+        gate_rows: list[Message] | None,
         has_attachments: bool,
         has_disabled_connections: bool,
+        has_always_on_skills: bool = False,
+        has_files: bool = False,
+        is_comparison_side: bool = False,
+        is_pinned_schedule: bool = False,
         trace_metadata: dict[str, str] | None = None,
+        first_take: bool = False,
+        has_doc: bool = False,
+        doc_open: bool = False,
     ) -> tuple[RouteDecision, dict | None]:
         """Run Cowork's narrow pre-Anton gate with only safe text context.
+
+        With `first_take`, the instant first take starts beside the gate on the
+        same history and model, left on `self.first_take` for handle() to keep
+        or cancel once the route is known.
+
+        `gate_rows` is the history handle()'s first unit read for the gate
+        (see _TurnStart). `has_always_on_skills` delegates the turn without a
+        gate call: an always-on skill applies to every answer, and only the
+        agent's prompt carries it. `has_files` goes to decide_route.
 
         The composer's per-conversation model pick (`request.model`) is
         deliberately not passed down: it drives Anton's turn, not the gate
@@ -554,29 +1659,32 @@ class ResponsesHandler:
         Returns the decision plus pre-minted turn credentials
         (`{"correlation_id", "llm"}`) for a delegated remote turn to reuse."""
         has_non_text_input = any(block.get("type") != "text" for block in harness_input)
-        # Shape checks first: ineligible turns skip the history query.
+        # Shape checks first: ineligible turns were never given history.
         reason = ineligible_reason(
             has_non_text_input=has_non_text_input,
             has_attachments=has_attachments,
             has_disabled_connections=has_disabled_connections,
+            is_comparison_side=is_comparison_side,
+            is_pinned_schedule=is_pinned_schedule,
+            has_doc=has_doc,
         )
         if reason:
             return RouteDecision(route=DELEGATED_AGENTIC, reason=reason), None
+        if has_always_on_skills:
+            return RouteDecision(route=DELEGATED_AGENTIC, reason="always_on_skills"), None
+        if gate_rows is None:
+            # The history read failed. Like any other gate failure, the turn
+            # goes to the agent rather than failing.
+            return RouteDecision(
+                route=DELEGATED_AGENTIC, reason="router_unavailable", fallback=True
+            ), None
+        # Set once the gate mints a key; a failure after that must revoke it,
+        # since no turn will run to do so.
+        turn_llm = None
         try:
-            # Scrub credentials: this history bypasses the normal turn's
-            # _scrub_user_input/_stamp_message pass. Bounded to the rows
-            # decide_route can actually use (_text_history keeps at most
-            # _MAX_HISTORY_MESSAGES) so scrubbing doesn't pay for the whole
-            # conversation on every gated turn.
-            ordered = [
-                m for m in ConversationService(self.scoped).get_ordered_messages(conversation_id)
-                if m.role in {"user", "assistant"}
-            ][-_MAX_HISTORY_MESSAGES:]
-            history = [scrubbed_openai_dump(m) for m in ordered]
-            history.append({
-                "role": "user",
-                "content": scrub_credentials(self._prompt_text(harness_input)),
-            })
+            history = _routing_history(gate_rows, harness_input)
+            # Kept for a direct answer, which reads the same scrubbed rows.
+            self.routing_history = history
             # The gate's LLM call is the only one a direct turn makes, and it
             # is made outside any ChatSession — so without a trace context it
             # reaches MindsHub anonymous, and a direct turn leaves no trace to
@@ -595,13 +1703,34 @@ class ResponsesHandler:
                 with use_settings_scope(self.scope):
                     # Minted before the context goes in (it is an auth call, not
                     # an LLM call), so the context can carry the turn's
-                    # correlation_id: the gate's trace and the Jev shadow probe's
-                    # (which inherits this context) share it, making gate
-                    # decision <-> Jev answer an exact join. Never
+                    # correlation_id: the gate's trace and Jev's decision
+                    # (which inherits this context) share it, making the
+                    # decision <-> turn an exact join. Never
                     # turn_id: the gateway renames harness+turn_id traces to
                     # "{harness}:turn-N", which would count these as user turns.
                     binding, turn_llm = await self._router_binding()
+
+                    @cache
+                    def binding_for_turn() -> RouterBinding | None:
+                        # Share successful resolution (including no model) only
+                        # in this request. Exceptions remain retryable by the gate,
+                        # which must still propagate a database pool timeout.
+                        return binding if binding is not None else _settings_binding()
+
                     correlation_id = (turn_llm or {}).get("correlation_id")
+                    if first_take:
+                        self.first_take = _start_first_take(
+                            binding,
+                            binding_factory=binding_for_turn,
+                            history=history,
+                            conversation_id=conversation_id,
+                            harness=self.harness_name,
+                            metadata={
+                                **(trace_metadata or {}),
+                                **({"correlation_id": correlation_id} if correlation_id else {}),
+                            },
+                            ui_locale=self.ui_locale,
+                        )
                     trace_token = set_trace_context(TraceContext(
                         session_id=str(conversation_id),
                         harness=self.harness_name,
@@ -611,51 +1740,161 @@ class ResponsesHandler:
                             **({"correlation_id": correlation_id} if correlation_id else {}),
                         },
                     ))
-                    turn_queue_settings = TurnQueueSettings()
-
                     gate_started = time.monotonic()
-                    decision = await decide_route(
-                        history=history,
-                        has_non_text_input=has_non_text_input,
-                        has_attachments=has_attachments,
-                        has_disabled_connections=has_disabled_connections,
-                        binding=binding,
-                    )
+                    jev = self._jev_gate(turn_llm)
+                    if jev == "off":
+                        # The organization opted out of Jev: no fast path on
+                        # MindsHub, and no LLM gate in its place, so every
+                        # turn runs the agent.
+                        decision = RouteDecision(route=DELEGATED_AGENTIC, reason="jev_disabled")
+                    else:
+                        decision = await decide_route(
+                            history=history,
+                            has_non_text_input=has_non_text_input,
+                            has_attachments=has_attachments,
+                            has_disabled_connections=has_disabled_connections,
+                            after_router_answer=_last_answer_harness(gate_rows) == DIRECT_HARNESS,
+                            has_files=has_files,
+                            binding=binding,
+                            binding_factory=binding_for_turn,
+                            # Jev cannot be told a doc is open; the LLM gate is.
+                            jev=None if doc_open else jev,
+                            ui_locale=self.ui_locale,
+                        )
                     gate_ms = round((time.monotonic() - gate_started) * 1000)
                     # warning, not info: this deployment's LOG_LEVEL defaults to
                     # WARNING (app_settings.py's own default too), so an info-level
                     # line here is silently dropped everywhere it would actually
                     # be read from — found live on staging, zero [gate] lines
-                    # across 8 real requests until this was bumped.
+                    # across 8 real requests until this was bumped. Fields, not
+                    # template values: the log formatter drops those.
                     logger.warning(
-                        "[gate] conversation=%s correlation_id=%s route=%s reason=%s "
-                        "provider=%s model=%s gate_ms=%d",
-                        conversation_id, correlation_id, decision.route, decision.reason,
-                        decision.provider, decision.model, gate_ms,
-                    )
-                    # Detached on purpose: awaiting this (even via asyncio.gather)
-                    # would make a ready gate decision wait for Jev, exactly the
-                    # thing a *shadow* probe must never do. Logs on its own once
-                    # it finishes; never read by anything on the request path.
-                    _spawn_jev_shadow_probe(
-                        conversation_id=conversation_id,
-                        correlation_id=correlation_id,
-                        messages=_text_history(history),
-                        llm_block=(turn_llm or {}).get("llm"),
-                        settings=turn_queue_settings,
+                        "Router gate decided the turn's route",
+                        extra={
+                            "event": "router_gate_decided",
+                            "outcome": decision.route,
+                            "reason": decision.reason,
+                            "provider": decision.provider,
+                            "duration_ms": gate_ms,
+                            # Jev's probability of a direct answer, when Jev decided.
+                            "p_direct": decision.p_direct,
+                            **log_context(conversation_id=conversation_id),
+                        },
                     )
             finally:
                 if trace_token is not None:
                     reset_trace_context(trace_token)
             return decision, turn_llm
         except (ProductPermissionDenied, ProductPermissionUnavailable):
+            await self._drop_gate_key_and_take(turn_llm)
+            raise
+        except PoolTimeoutError:
+            # No database connection freed in time. The agent would meet the
+            # same full pool, so the request is refused (503), not delegated.
+            await self._drop_gate_key_and_take(turn_llm)
             raise
         except Exception:
-            # Non-authorization routing failures may delegate to the agent.
+            # Non-authorization routing failures may delegate to the agent,
+            # which mints its own key.
             logger.exception("[responses] routing gate failed — delegating")
+            await self._drop_gate_key_and_take(turn_llm)
             return RouteDecision(
                 route=DELEGATED_AGENTIC, reason="router_unavailable", fallback=True
             ), None
+        except BaseException:
+            # Cancelled (the client went away) after the mint: no turn runs on
+            # the key. Shielded, so the same cancellation can't stop the revoke.
+            await asyncio.shield(self._drop_gate_key_and_take(turn_llm))
+            raise
+
+    async def _drop_gate_key_and_take(self, turn_llm: dict | None) -> None:
+        """Revoke the gate's key after a gate failure, cancelling the first take
+        first: it runs on that key, and handle() would otherwise hand it to the
+        agent to fail on a revoked key."""
+        if turn_llm and getattr(self, "first_take", None) is not None:
+            self.first_take.cancel()
+            self.first_take = None
+        await _drop_gate_key(turn_llm)
+
+    def _jev_gate(self, turn_llm: dict | None):
+        """How this turn is gated: a decision callable, "off" when the turn
+        answers on MindsHub and the organization opted out of Jev there, or
+        None for the LLM gate. A decision MindsHub refuses falls back to the
+        LLM gate (`decide_route`).
+
+        The organization's own decision model, when configured, decides for
+        every provider: configuring it is the opt-in, so the Jev opt-out does
+        not apply to it. Otherwise Jev on MindsHub decides turns that answer
+        on MindsHub, on the turn's minted key when the gate minted one, else
+        on the stored MindsHub key. Turns on other providers, or on MindsHub
+        with no key to ask Jev with, keep the LLM gate."""
+        settings = get_user_settings(self.scope)
+        queue_settings = TurnQueueSettings()
+        mode = jev_route.gate_mode(settings)
+        if mode == "llm":
+            return None
+        if mode == "off":
+            return "off"
+        if mode == "own":
+            target = jev_route.own_decision_target(settings)
+            model = settings.decision_model or queue_settings.jev_route_model
+        else:
+            block = _gate_block(turn_llm)
+            if block.get("base_url") and block.get("api_key"):
+                target = jev_route.JevTarget.mindshub(block["base_url"], block["api_key"])
+            else:
+                key = provider_api_key_str(settings, Provider.MINDS_CLOUD)
+                if not key:
+                    return None
+                target = jev_route.JevTarget.mindshub(minds_chat_base_url(settings.minds_url), key)
+            model = queue_settings.jev_route_model
+
+        async def ask(messages: list[dict]) -> jev_route.JevRoute:
+            return await jev_route.decide(
+                target=target,
+                messages=messages,
+                model=model,
+                timeout_seconds=queue_settings.jev_route_timeout_seconds,
+                min_p_direct=queue_settings.jev_route_min_p_direct,
+            )
+
+        return ask
+
+    def _answer_binding(
+        self, *, model: str | None, reasoning_effort: str | None = None, turn_llm: dict | None,
+        web: bool = True,
+    ) -> RouterBinding | None:
+        """The model that writes a direct answer the gate routed: the
+        composer's pick, else the planning model, on the planning provider,
+        which is the user's own keys when they brought them, at the reasoning
+        effort the composer picked. A MindsHub turn uses the key the gate
+        minted for it when there is one. None when no model resolves, which
+        delegates. Without `web`, it has no web tools and delegates what
+        needs them."""
+        settings = get_user_settings(self.scope)
+        answer_model = model or settings.resolved_planning_model
+        if not answer_model:
+            return None
+        provider_kind = settings.resolved_planning_provider
+        block = _gate_block(turn_llm)
+        try:
+            if provider_kind is Provider.MINDS_CLOUD and block.get("base_url") and block.get("api_key"):
+                from anton.core.llm.openai import OpenAIProvider
+
+                provider = OpenAIProvider(
+                    api_key=block["api_key"],
+                    base_url=block["base_url"],
+                    flavor=OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH,
+                )
+            else:
+                provider = build_llm_client(model_override=model, settings=settings).planning_provider
+        except Exception:
+            logger.warning("[direct] could not build the answer's provider; delegating", exc_info=True)
+            return None
+        return RouterBinding(
+            provider=provider, model=answer_model, label=provider_kind.value,
+            reasoning_effort=reasoning_effort, web_tools=_allowed_web_tools(provider_kind) if web else frozenset(),
+        )
 
     async def _router_binding(self) -> tuple[RouterBinding | None, dict | None]:
         """Hosted orgs keep no stored Minds key (remote turns mint one), so the
@@ -668,27 +1907,30 @@ class ResponsesHandler:
                 or provider_api_key(settings, Provider.MINDS_CLOUD) is not None):
             return None, None
         from anton.core.llm.openai import OpenAIProvider
-        from cowork.turnqueue.producer import _mint_llm_block
+        from cowork.turnqueue.producer import mint_turn_llm
 
         corr = str(uuid4())
-        block = await _mint_llm_block(
-            org_id=self.scoped.scope.org_id,
-            user_id=self.scoped.scope.user_id,
+        gate = await mint_turn_llm(
+            org_id=self.scope.org_id,
+            user_id=self.scope.user_id,
             correlation_id=corr,
             settings=TurnQueueSettings(),
             workspace_id=getattr(settings, "hub_workspace_id", "") or None,
         )
         provider = OpenAIProvider(
-            api_key=block["api_key"],
-            base_url=block["base_url"],
+            api_key=gate.block["api_key"],
+            base_url=gate.block["base_url"],
             flavor=OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH,
         )
+        # Built outside LLMClient, so nothing else names this call's role.
+        provider.trace_role = "router"
         binding = RouterBinding(
             provider=provider,
             model=settings.resolved_gate_model or MINDS_FREE_MODEL,
             label=Provider.MINDS_CLOUD.value,
         )
-        return binding, {"correlation_id": corr, "llm": block}
+        # The producer reuses this key, with its prefix and the lifetime auth gave it.
+        return binding, {"correlation_id": corr, "llm": gate}
 
     async def _handle_direct_response(
         self,
@@ -697,61 +1939,111 @@ class ResponsesHandler:
         conversation_id: UUID,
         turn_id: int,
         original_content,
+        question: str,
         route: RouteDecision,
     ) -> AsyncGenerator[str, None] | Response:
-        """Return the router model's direct answer without initializing Anton."""
+        """Return the router model's direct answer without initializing Anton.
+
+        `question` is the text the turn was sent with (prompt_text), which a
+        figure in the answer may repeat."""
+        # One id for the turn, not one per consumer: both halves quote it on a
+        # failure. The streaming half also carries it on the turn's identity,
+        # which registry.start records in the turn index on the Redis backend,
+        # so there the Reference a user reports resolves in the index too; the
+        # non-streaming half leaves only the log line.
+        from cowork.services.content_safety import check_content
+        await check_content(route.text, purpose="output", scope=self.scope)
+        corr = f"direct-{uuid4()}"
         if not request.stream:
             text = route.text
-            user_message = ConversationService(self.scoped).save_user_message(
-                conversation_id, original_content,
+            sources = await self._direct_figure_sources(
+                conversation_id=conversation_id, answer=text, question=question,
             )
             events = [{
                 "type": "response.output_text.delta",
                 "delta": text,
                 "response_route": route.route,
                 "response_route_reason": route.reason,
-            }, {"type": "response.completed"}]
-            assistant_message = ConversationService(self.scoped).save_assistant_turn(
-                conversation_id, text, events, harness="cowork-direct",
-            )
+            }, _DIRECT_MEMORY_READ.payload(), *([] if sources is None else [{
+                "type": "response.figure_sources",
+                **sources.model_dump(mode="json"),
+            }]), {"type": "response.completed"}]
+
+            def save_turn(session: ScopedSession) -> UUID:
+                service = ConversationService(session)
+                user_message = service.save_user_message(conversation_id, original_content)
+                assistant_message = service.save_assistant_turn(
+                    conversation_id, text, events, harness=DIRECT_HARNESS,
+                )
+                return _turn_anchor_id(user_message, assistant_message)
+
+            try:
+                async with conversation_writes(conversation_id):
+                    anchor_id = await run_db(save_turn, scope=self.scope)
+            except (MissingTenantScopeError, PoolTimeoutError):
+                # server.py classifies both on purpose: a missing org scope is a
+                # 401, and a database with no free connection (DatabaseBusy
+                # included) is a 503 with Retry-After. The blanket clause below
+                # would answer either as a 500.
+                raise
+            except Exception:
+                # Without this the escape reaches the client as Starlette's bare
+                # 500: no body, no code, no id. Same shape the delegated
+                # non-streaming path raises, so a caller reads one body whichever
+                # producer answered.
+                logger.exception(
+                    "[responses] direct turn failed",
+                    extra=log_context(request_id=corr, conversation_id=conversation_id),
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail=response_failed_payload(
+                        GENERIC_TURN_ERROR_MESSAGE, GENERIC_TURN_ERROR_CODE, request_id=corr,
+                    ),
+                )
             return Response(
                 status=ResponseStatus.completed,
                 model=route.model,
-                output=[self._build_output(str(_turn_anchor_id(user_message, assistant_message)), text)],
+                output=[self._build_output(str(anchor_id), text, figure_sources=sources)],
             )
 
         # turn_id comes from handle(): same numbering as the delegated path.
-        buffer = new_buffer(str(conversation_id), turn_id)
-        lifecycle = TurnLifecycle()
+        lifecycle = TurnLifecycle(identity=RunIdentity(correlation_id=corr), interactive=self.interactive)
         handle = await registry.start(
             conversation_id=str(conversation_id),
             turn_id=turn_id,
-            buffer=buffer,
-            org_id=self.scoped.scope.org_id,
-            user_id=self.scoped.scope.user_id,
-            producer_coro=self._produce_direct(
+            open_buffer=partial(new_buffer, str(conversation_id), turn_id),
+            produce=lambda buffer: self._produce_direct(
                 lifecycle=lifecycle,
                 conv_id=conversation_id,
                 original_content=original_content,
+                question=question,
                 route=route,
                 buffer=buffer,
+                request_id=corr,
             ),
+            org_id=self.scope.org_id,
+            user_id=self.scope.user_id,
             lifecycle=lifecycle,
         )
-        # A direct answer still uses the shared Redis buffer in a multi-replica
-        # deployment. Register it just like a delegated turn so another replica
-        # can locate and replay that buffer. Do this only when start accepted our
-        # buffer: a duplicate send returns the existing handle and must not
-        # overwrite its index entry with the discarded turn.
-        if get_backend() == "redis" and handle.buffer is buffer:
-            await record_turn(
-                str(conversation_id),
-                turn_id=turn_id,
-                correlation_id=f"direct-{uuid4()}",
-                org_id=self.scoped.scope.org_id,
-                user_id=self.scoped.scope.user_id,
-            )
-        return sse_from_buffer(buffer, 0)
+        self.last_run_handle = handle
+        return sse_from_buffer(handle.buffer, 0, watching=(str(conversation_id), turn_id))
+
+    async def _direct_figure_sources(
+        self, *, conversation_id: UUID, answer: str, question: str,
+    ) -> FigureSources | None:
+        """A direct answer's figures, or None when it has none. The router
+        answers from what it knows and runs no step, so each figure is the
+        question's, an earlier answer's, or has no source. The earlier
+        answers are read only for an answer with figures, before this one
+        is saved. The figure check parses the whole answer, so it runs in a
+        worker thread, as the matching does: every other request waits on
+        the loop."""
+        earlier: tuple[EarlierAnswer, ...] = ()
+        if await asyncio.to_thread(has_figures, answer):
+            earlier = await read_earlier_answers(conversation_id=conversation_id, scope=self.scope)
+        sources = await find_answer_sources(TurnEvidence(answer=answer, question=question, earlier_answers=earlier))
+        return sources if sources.figures else None
 
     async def _produce_direct(
         self,
@@ -759,34 +2051,75 @@ class ResponsesHandler:
         lifecycle: TurnLifecycle,
         conv_id: UUID,
         original_content,
+        question: str,
         route: RouteDecision,
         buffer,
+        request_id: str,
     ) -> None:
         """Persist and emit a direct answer using the normal detached lifecycle.
 
         The full answer exists up front — the gate does not return until its
         stream ends — so persistence happens before any frame is emitted: the
         client can never see a completed turn the DB does not have, and no
-        pending row is needed."""
-        producer_session = None
-        try:
-            producer_session = ScopedSession(get_open_session(), scope_from_principal(self.principal))
-            item_id = f"msg-{conv_id.hex[:12]}"
-            delta = {
-                "type": "response.output_text.delta",
-                "sequence_number": 2,
-                "item_id": item_id,
-                "delta": route.text,
-                "response_route": route.route,
-                "response_route_reason": route.reason,
-            }
-            svc = ConversationService(producer_session)
-            user_msg = svc.save_user_message(conv_id, original_content)
-            assistant_msg = svc.save_assistant_turn(
-                conv_id, route.text, [delta, {"type": "response.completed"}],
-                harness="cowork-direct",
+        pending row is needed. Both rows are saved in one unit, under the
+        conversation's write lock.
+
+        The save, the frames that report it and the terminal record are one
+        step a Stop cannot split: a Stop that lands during the save waits for
+        it, so the stream ends with what the database holds.
+
+        ``request_id`` is the turn's correlation id, minted by the caller and
+        carried on the turn's identity, so that on the Redis backend the same
+        value reaches the turn index through ``registry.start``."""
+        item_id = f"msg-{conv_id.hex[:12]}"
+        delta = {
+            "type": "response.output_text.delta",
+            "sequence_number": 2,
+            "item_id": item_id,
+            "delta": route.text,
+            "response_route": route.route,
+            "response_route_reason": route.reason,
+        }
+
+        def save_turn(session: ScopedSession, *, events: list[dict]) -> _DirectTurn | None:
+            if lifecycle.discarded:
+                # The turn was deleted while this save waited for a
+                # connection. Its rows would land in the history the delete
+                # cut.
+                return None
+            service = ConversationService(session)
+            user_message = service.save_user_message(conv_id, original_content)
+            assistant_message = service.save_assistant_turn(
+                conv_id, route.text, events, harness=DIRECT_HARNESS,
+            )
+            return _DirectTurn(
+                user_message_id=user_message.id,
+                assistant_message_id=assistant_message.id if assistant_message is not None else None,
             )
 
+        async def answer() -> None:
+            # Found before the save, which keeps them with the answer.
+            sources = await self._direct_figure_sources(conversation_id=conv_id, answer=route.text, question=question)
+            memory_frame = _DIRECT_MEMORY_READ.payload(sequence_number=3)
+            sources_frame = None if sources is None else {
+                "type": "response.figure_sources",
+                "sequence_number": 4,
+                "item_id": item_id,
+                **sources.model_dump(mode="json"),
+            }
+            saved_events = [
+                delta, memory_frame, *([] if sources_frame is None else [sources_frame]), {"type": "response.completed"},
+            ]
+            async with conversation_writes(conv_id):
+                saved = await run_db(
+                    partial(save_turn, events=saved_events), scope=scope_from_principal(self.principal),
+                )
+            if saved is not None:
+                await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
+            if saved is None or lifecycle.discarded:
+                # Deleted while it saved: its buffer is gone, and writing a
+                # terminal record would recreate it for the next turn to tail.
+                return
             response = Response(status=ResponseStatus.created, model=route.model)
             # conversation_id/harness sit at the event root, like both
             # delegated paths — the GUI reads them there.
@@ -794,11 +2127,15 @@ class ResponsesHandler:
                 "type": "response.created",
                 "sequence_number": 1,
                 "conversation_id": str(conv_id),
-                "harness": "cowork-direct",
-                "user_message_id": str(user_msg.id),
+                "run_id": lifecycle.identity.run_id,
+                "harness": DIRECT_HARNESS,
+                "user_message_id": str(saved.user_message_id),
                 "response": response.model_dump(),
             })})
             await buffer.append("sse", {"sse": sse_frame("response.output_text.delta", delta)})
+            await buffer.append("sse", {"sse": sse_frame("response.memory_read", memory_frame)})
+            if sources_frame is not None:
+                await buffer.append("sse", {"sse": sse_frame("response.figure_sources", sources_frame)})
             completed_response = Response(
                 id=response.id,
                 created_at=response.created_at,
@@ -808,7 +2145,7 @@ class ResponsesHandler:
             ).model_dump()
             completed_frame = {
                 "type": "response.completed",
-                "sequence_number": 3,
+                "sequence_number": 4 if sources_frame is None else 5,
                 "response": completed_response,
             }
             # The persisted row's real id, at the frame root (not
@@ -818,24 +2155,351 @@ class ResponsesHandler:
             # reordering is needed on this path. Omitted, not null, when
             # nothing was persisted — same convention every other producer
             # uses for this field.
-            if assistant_msg is not None:
-                completed_frame["assistant_message_id"] = str(assistant_msg.id)
+            if saved.assistant_message_id is not None:
+                completed_frame["assistant_message_id"] = str(saved.assistant_message_id)
             await buffer.append("sse", {"sse": sse_frame("response.completed", completed_frame)})
             await buffer.close("completed")
+
+        try:
+            await run_to_completion(answer())
         except asyncio.CancelledError:
             if lifecycle.discarded:
                 # Same reasoning as _produce_remote's discarded branch.
                 logger.info("[responses] discarded direct turn %s — not persisting", conv_id)
                 return
             await buffer.close("cancelled")
-        except Exception:
-            logger.exception("[responses] direct turn failed for conversation %s", conv_id)
-            await buffer.append("sse", {"sse": response_failed_sse(GENERIC_TURN_ERROR_MESSAGE, GENERIC_TURN_ERROR_CODE)})
+        except Exception as exc:
+            if isinstance(exc, PoolTimeoutError):
+                # No database connection freed in time to save the answer. The
+                # frame says so with the wait, as a refused request's 503 does.
+                logger.warning(
+                    "[responses] direct turn for conversation %s found no free database connection",
+                    conv_id, extra=log_context(request_id=request_id, conversation_id=conv_id),
+                )
+            else:
+                logger.exception(
+                    "[responses] direct turn failed",
+                    extra=log_context(request_id=request_id, conversation_id=conv_id),
+                )
+            await buffer.append("sse", {"sse": _failed_frame_for(exc, request_id=request_id)})
             await buffer.close("error")
         finally:
-            await _seal_unterminated_buffer(buffer, lifecycle, conv_id)
-            if producer_session is not None:
-                producer_session.close()
+            await _seal_unterminated_buffer(buffer, lifecycle, conv_id, request_id=request_id)
+
+    async def _produce_answer(
+        self,
+        *,
+        lifecycle: TurnLifecycle,
+        conv_id: UUID,
+        original_content,
+        question: str,
+        route: RouteDecision,
+        binding: RouterBinding,
+        history: list[dict],
+        trace_metadata: dict[str, str],
+        buffer,
+        delegate: Callable[[], Awaitable[None]],
+        first_take: FirstTake | None = None,
+        gate_key: dict | None = None,
+    ) -> None:
+        """Stream the direct answer Jev routed, on the user's own model, or
+        hand the turn to the agent on this same buffer.
+
+        `gate_key` is the turn key the gate minted. A delegated turn runs on
+        it; otherwise it is revoked when this answer ends, however it ends.
+
+        `first_take` runs while the answer starts and goes to the agent on a
+        delegation, whose producer shows it; the answer cancels it once its
+        own text is shown, and on any other ending.
+
+        The question is saved pending first (`_start_turn`, ENG-1231), as on
+        the agent's producers, so a crash while the answer starts cannot lose
+        it. Nothing is shown until the answer starts with text
+        (`direct_answer.start_answer`): a delegation, a timeout or a failure
+        before then runs `delegate`, whose producer reuses that question
+        (`TurnLifecycle.question_id`). Once text has started the text streams,
+        and the answer is saved with the pending flag cleared in one commit
+        (`_save_answer`), before the completed frame reports it. A Stop saves
+        the answer as it stands; a failure saves it and reports the error.
+        A Stop before the answer starts leaves the question with no answer,
+        as an agent turn stopped before its first output does.
+        A turn the server ended (shutdown, duration bound) is saved and
+        reported as interrupted, as the agent's are, and waits for its save
+        only until ``lifecycle.shutdown_frame_deadline``.
+
+        The turn's correlation id is its request id: on its failure frames,
+        its log lines and the buffer seal, as on the other producers."""
+        from anton.core.llm.tracing import TraceContext, reset_trace_context, set_trace_context
+
+        corr = lifecycle.identity.correlation_id
+
+        scope = scope_from_principal(self.principal)
+        item_id = f"msg-{conv_id.hex[:12]}"
+        answer: direct_answer.DirectAnswer | None = None
+        parts: list[str] = []
+        question_id: UUID | None = None
+        persisted = False
+        delegated = False
+        sequence = 1
+
+        def text_delta(text: str, *, sequence_number: int | None = None) -> dict:
+            nonlocal sequence
+            if sequence_number is None:
+                sequence += 1
+                sequence_number = sequence
+            return {
+                "type": "response.output_text.delta",
+                "sequence_number": sequence_number,
+                "item_id": item_id,
+                "delta": text,
+                "response_route": route.route,
+                "response_route_reason": route.reason,
+            }
+
+        async def start() -> UUID | None:
+            """Save the question, pending, under the conversation's write lock."""
+            nonlocal question_id
+            async with conversation_writes(conv_id):
+                started = await run_db(
+                    partial(
+                        _start_turn, lifecycle=lifecycle, conversation_id=conv_id,
+                        content=original_content, sent_at=datetime.now(timezone.utc),
+                    ),
+                    scope=scope,
+                )
+            if started is None:
+                return None
+            question_id = started.question_id
+            await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
+            return question_id
+
+        async def persist(events: list[dict]) -> _SavedAnswer:
+            """Save the answer as it stands, once, clearing the question's
+            pending flag in the same commit."""
+            nonlocal persisted
+            if persisted or question_id is None:
+                return _SavedAnswer()
+            persisted = True
+            save = partial(
+                _save_answer,
+                lifecycle=lifecycle,
+                conversation_id=conv_id,
+                question_id=question_id,
+                text="".join(parts),
+                events=tuple(events),
+                tool_rows=(),
+                harness=DIRECT_HARNESS,
+            )
+            try:
+                async with conversation_writes(conv_id):
+                    return _SavedAnswer(message_id=await run_db(save, scope=scope))
+            except Exception as exc:
+                logger.exception(
+                    "[direct] failed to save the answer",
+                    extra=log_context(request_id=corr, conversation_id=conv_id),
+                )
+                return _SavedAnswer(failure=exc)
+
+        async def end_turn(
+            reason: TerminalReason,
+            exc: Exception | None = None,
+            failed_frame: Callable[[str | None], str] | None = None,
+        ) -> None:
+            """Save the partial answer, then the failure frame if any, then
+            the terminal record. A turn a shutdown ended waits for its save
+            only until ``lifecycle.shutdown_frame_deadline``, so its frame
+            reaches the open stream before Uvicorn's request drain cuts it."""
+            # A turn stopped before its answer started saves no answer row.
+            events = [text_delta("".join(parts), sequence_number=2), _DIRECT_MEMORY_READ.payload()] if parts else []
+            if reason == "cancelled":
+                events.extend(stopped_turn_events(events))
+            if lifecycle.shutdown_frame_deadline is None:
+                saved = await persist(events)
+            else:
+                saved = await _saved_by(persist(events), deadline=lifecycle.shutdown_frame_deadline)
+            if lifecycle.discarded:
+                return
+            if failed_frame is not None:
+                await buffer.append("sse", {"sse": failed_frame(saved.assistant_message_id)})
+            elif (failure := exc or saved.failure) is not None:
+                await buffer.append("sse", {"sse": _failed_frame_for(failure, request_id=corr)})
+                reason = "error"
+            await buffer.close(reason)
+
+        try:
+            if await run_to_completion(start()) is None:
+                return
+            # Attributes the answer's model call to the conversation, as the
+            # gate's is; without it the call reaches MindsHub anonymous.
+            token = set_trace_context(TraceContext(
+                session_id=str(conv_id),
+                harness=self.harness_name,
+                tags=("cowork-direct",),
+                metadata={**trace_metadata, "correlation_id": corr},
+            ))
+            try:
+                answer = await direct_answer.start_answer(
+                    binding, history=history, needs_search=route.needs_search, ui_locale=self.ui_locale,
+                )
+            finally:
+                reset_trace_context(token)
+            if answer is None:
+                # Fields, not template values: the log formatter drops those. A
+                # delegation here is Jev's wrong direct route, or a failure before
+                # the answer started.
+                logger.warning(
+                    "Direct answer handed the turn to the agent",
+                    extra={
+                        "event": "direct_answer_delegated",
+                        "model": binding.model,
+                        **log_context(request_id=corr, conversation_id=conv_id),
+                    },
+                )
+                # The agent's producer ends this turn, a Stop during it included.
+                delegated = True
+                await delegate()
+                return
+
+            if first_take is not None:
+                first_take.cancel()
+            from cowork.services.content_safety import ContentSafetySettings, MAX_CONTENT_CHARS, check_content
+            first_text = answer.first_text
+            remaining_text = answer.rest()
+            if ContentSafetySettings().required:
+                held = [first_text]
+                size = len(first_text)
+                async for chunk in remaining_text:
+                    size += len(chunk)
+                    if size > MAX_CONTENT_CHARS:
+                        raise HTTPException(413, "This content is too large for a safety check.")
+                    held.append(chunk)
+                first_text = "".join(held)
+                await check_content(first_text, purpose="output", scope=scope)
+            parts.append(first_text)
+            response = Response(status=ResponseStatus.created, model=binding.model)
+            await buffer.append("sse", {"sse": sse_frame("response.created", {
+                "type": "response.created",
+                "sequence_number": 1,
+                "conversation_id": str(conv_id),
+                "run_id": lifecycle.identity.run_id,
+                "harness": DIRECT_HARNESS,
+                "user_message_id": str(question_id),
+                "response": response.model_dump(),
+            })})
+            await buffer.append("sse", {"sse": sse_frame("response.output_text.delta", text_delta(first_text))})
+            async for text in remaining_text:
+                parts.append(text)
+                await buffer.append("sse", {"sse": sse_frame("response.output_text.delta", text_delta(text))})
+
+            text = "".join(parts)
+            sources = await self._direct_figure_sources(conversation_id=conv_id, answer=text, question=question)
+            memory_frame = _DIRECT_MEMORY_READ.payload(sequence_number=sequence + 1)
+            sources_frame = None if sources is None else {
+                "type": "response.figure_sources",
+                "sequence_number": sequence + 2,
+                "item_id": item_id,
+                **sources.model_dump(mode="json"),
+            }
+            # Saved as one delta holding the whole answer, as the gate's direct
+            # answers are: a reload replays the text, not its chunking.
+            saved_events = [
+                text_delta(text, sequence_number=2),
+                memory_frame,
+                *([] if sources_frame is None else [sources_frame]),
+                {"type": "response.completed"},
+            ]
+
+            async def finish() -> None:
+                saved = await persist(saved_events)
+                if lifecycle.discarded:
+                    return
+                if saved.failure is not None:
+                    await buffer.append("sse", {"sse": _failed_frame_for(saved.failure, request_id=corr)})
+                    await buffer.close("error")
+                    return
+                await buffer.append("sse", {"sse": sse_frame("response.memory_read", memory_frame)})
+                if sources_frame is not None:
+                    await buffer.append("sse", {"sse": sse_frame("response.figure_sources", sources_frame)})
+                completed_frame = {
+                    "type": "response.completed",
+                    "sequence_number": sequence + (3 if sources_frame is not None else 2),
+                    "response": Response(
+                        id=response.id,
+                        created_at=response.created_at,
+                        status=ResponseStatus.completed,
+                        model=binding.model,
+                        output=[self._build_output(item_id, text, figure_sources=sources)],
+                    ).model_dump(),
+                }
+                if saved.assistant_message_id is not None:
+                    completed_frame["assistant_message_id"] = saved.assistant_message_id
+                await buffer.append("sse", {"sse": sse_frame("response.completed", completed_frame)})
+                await buffer.close("completed")
+
+            # A Stop that lands here waits for the save and its frames.
+            await run_to_completion(finish())
+        except asyncio.CancelledError:
+            if lifecycle.discarded:
+                # Deleted mid-answer: its rows and buffer are gone (see _produce_direct).
+                logger.info(
+                    "[direct] discarded turn — not persisting",
+                    extra=log_context(request_id=corr, conversation_id=conv_id),
+                )
+                return
+            if buffer.is_closed:
+                return
+            if delegated:
+                # The agent's producer ended the turn and saved the question.
+                return
+            if question_id is None:
+                # Cancelled while the question was being saved, and the turn
+                # was deleted: nothing to finalize.
+                return
+            if lifecycle.shutting_down or lifecycle.timed_out:
+                # The server ended the turn, not the user: say so, as the
+                # agent's producers do, rather than reading as a Stop.
+                await run_to_completion(end_turn("interrupted", failed_frame=lambda message_id: response_failed_sse(
+                    INTERRUPTED_TURN_MESSAGE, GENERIC_TURN_ERROR_CODE,
+                    request_id=corr, assistant_message_id=message_id,
+                )))
+                return
+            await run_to_completion(end_turn("cancelled"))
+        except Exception as exc:
+            if delegated and buffer.is_closed:
+                # The agent's producer ended the turn, then raised.
+                raise
+            if delegated:
+                # The hand-off failed before the agent's producer ended the
+                # turn, for example on a harness that no longer resolves:
+                # close it here, clearing the question's pending flag.
+                logger.exception(
+                    "[direct] hand-off to the agent failed",
+                    extra=log_context(request_id=corr, conversation_id=conv_id),
+                )
+                if first_take is not None:
+                    first_take.cancel()
+                # No agent turn runs on the gate's key, so revoke it below.
+                delegated = False
+            elif isinstance(exc, PoolTimeoutError):
+                logger.warning(
+                    "[direct] turn found no free database connection",
+                    extra=log_context(request_id=corr, conversation_id=conv_id),
+                )
+            else:
+                logger.exception(
+                    "[direct] answer failed", extra=log_context(request_id=corr, conversation_id=conv_id),
+                )
+            if not buffer.is_closed:
+                await run_to_completion(end_turn("error", exc))
+        finally:
+            if answer is not None:
+                await answer.close()
+            if first_take is not None and not delegated:
+                first_take.cancel()
+            # A no-op when a producer closed the buffer, a delegated one included.
+            await _seal_unterminated_buffer(buffer, lifecycle, conv_id, request_id=corr)
+            if not delegated:
+                await _drop_gate_key(gate_key)
 
     def _select_producer(
         self,
@@ -854,6 +2518,10 @@ class ResponsesHandler:
         trace_metadata: dict[str, str] | None = None,
         lifecycle: TurnLifecycle | None = None,
         turn_llm: dict | None = None,
+        first_take: FirstTake | None = None,
+        memory_off: bool = False,
+        docs: bool = False,
+        remote_docs: bool = False,
     ):
         """Choose the streaming producer coroutine.
 
@@ -866,20 +2534,37 @@ class ResponsesHandler:
         either producer from persisting into truncated history; it defaults to
         a fresh one so a directly-called producer (tests) still has a flag to
         read.
+
+        `memory_off` is handle()'s own read of this turn's settings
+        (memory_reads_off), not re-read inside the remote producer: a direct
+        call to it, in tests among others, carries no ambient settings.
+
+        `docs` reaches only the in-process turn. A remote turn's pod gets the
+        doc tools when `remote_docs` says so (ResponsesHandler._remote_docs).
         """
-        lifecycle = lifecycle if lifecycle is not None else TurnLifecycle()
+        lifecycle = lifecycle if lifecycle is not None else TurnLifecycle(identity=RunIdentity(
+            correlation_id=(turn_llm or {}).get("correlation_id") or str(uuid4()),
+            remote=TurnQueueSettings().is_remote,
+        ))
         if TurnQueueSettings().is_remote:
             return self._produce_remote(
                 lifecycle=lifecycle,
                 conv_id=conv_id,
-                input_text=self._prompt_text(harness_input),
+                input_text=_pod_input_text(harness_input),
                 original_content=original_content,
                 model=model,
+                reasoning_effort=reasoning_effort,
                 harness_id=harness_id,
                 buffer=buffer,
                 turn_id=turn_id,
                 turn_llm=turn_llm,
                 disabled=disabled,
+                first_take=first_take,
+                memory_off=memory_off,
+                # What the person typed, without the doc blocks ahead of it:
+                # the turn's question and its revision labels read this.
+                question_text=_typed_text(harness_input),
+                remote_docs=remote_docs,
             )
         return self._produce(
             lifecycle=lifecycle,
@@ -894,19 +2579,35 @@ class ResponsesHandler:
             buffer=buffer,
             trace_tags=trace_tags,
             trace_metadata=trace_metadata,
+            first_take=first_take,
+            docs=docs,
         )
+
+    async def _resolve_skill_viewer(self, scope) -> None:
+        """Skill sharing's view of the caller in MindsHub mode, for this
+        turn's skills. Never fails the turn: a failure leaves the fail-closed
+        view (build_turn_skills)."""
+        from cowork.services.skill_sharing import resolve_skill_viewer
+
+        try:
+            self._skill_viewer = await resolve_skill_viewer(
+                scope=scope, principal=self.principal, bearer_token=self.mindshub_bearer
+            )
+        except Exception:
+            logger.warning("[responses] could not resolve the caller's teams for skills", exc_info=True)
+            self._skill_viewer = None
 
     @staticmethod
     def _stage_remote_workspace_files(session: ScopedSession, conv_id: UUID) -> None:
-        """Stage the project-level files the pod can't otherwise see — the
-        conversation's attachments and the project's anton.md instructions —
+        """Stage the project-level files the pod can't otherwise see (the
+        conversation's attachments and the project's anton.md instructions)
         into the conversation workspace on the shared mount, and seed this
         org's skill store with the packaged builtins if it hasn't been yet.
 
-        The seeding call belongs here, not just behind ``GET /skills``: the pod
-        reads skills straight off the shared mount (no payload), so this is the
-        only place that runs on every remote turn and can catch an org that
-        chats before it ever opens the skills menu. Never fails the turn: a
+        The seeding call belongs here, not just behind ``GET /skills``: this
+        runs before every remote turn, web or channel, and catches an org that
+        chats before it ever opens the skills menu, as the turn's skills block
+        (remote_turn_skills) seeds again. Never fails the turn: a
         staging error degrades to a turn without the missing piece."""
         try:
             from cowork.services.artifact_roots import project_artifacts_base
@@ -925,34 +2626,7 @@ class ResponsesHandler:
             stage_project_instructions(project_path, conv_id)
             SkillService(session.scope).ensure_builtin_skills()
         except Exception:
-            logger.exception("[responses] failed to stage workspace files for conversation %s", conv_id)
-
-    @staticmethod
-    def _stage_remote_workspace_files_in_new_session(
-        conv_id: UUID,
-        scope: TenantScope,
-    ) -> None:
-        raw_session = None
-        session = None
-        try:
-            raw_session = get_open_session()
-            session = ScopedSession(raw_session, scope)
-            ResponsesHandler._stage_remote_workspace_files(session, conv_id)
-        except Exception:
-            logger.exception(
-                "[responses] failed to open workspace staging session for conversation %s",
-                conv_id,
-            )
-        finally:
-            opened = session or raw_session
-            if opened is not None:
-                try:
-                    opened.close()
-                except Exception:
-                    logger.exception(
-                        "[responses] failed to close workspace staging session for conversation %s",
-                        conv_id,
-                    )
+            logger.exception("[responses] failed to stage workspace files", extra=log_context(conversation_id=conv_id))
 
     @staticmethod
     def _remote_started_at(session: ScopedSession, conv_id: UUID) -> str | None:
@@ -966,80 +2640,113 @@ class ResponsesHandler:
             )
             return created_at.isoformat() if created_at is not None else None
         except Exception:
-            logger.exception("[responses] failed to resolve started_at for conversation %s", conv_id)
+            logger.exception("[responses] failed to resolve started_at", extra=log_context(conversation_id=conv_id))
             return None
 
     @staticmethod
-    def _remote_workspace(session: ScopedSession, conv_id: UUID) -> dict:
-        """The conversation's project as a path relative to the org root.
+    def _remote_workspace(session: ScopedSession, conv_id: UUID) -> RemoteWorkspace | None:
+        """The conversation's project, with its path relative to the org root.
 
         Absolute paths must not cross the wire: cowork-server sees the shared
         tree at ``<root>/<org_id>`` and the pod mounts its own org's access
         point at ``<root>``, so an absolute path built here names nothing
         inside the pod. Both sides join their own root to this.
 
-        A lookup failure degrades to the org's default project rather than
-        failing the turn, matching how memory and skills used to degrade.
+        None on a lookup failure, which runs the turn in the org's default
+        project (stream_remote_replies) rather than failing it.
         """
         from pathlib import Path
 
-        from cowork.common.settings.app_settings import get_app_settings
-        from cowork.db.scoped import scoped_storage_root
+        from cowork.services.projects import projects_root
 
         try:
             conversation = ConversationService(session).get_conversation(conv_id)
-            org_root = scoped_storage_root(
-                Path(get_app_settings().project.root_dir), session.scope, store="projects"
-            ).parent
+            org_root = projects_root(scope=session.scope).parent
             rel = Path(conversation.project.path).relative_to(org_root).as_posix()
-            return {"project_id": str(conversation.project.id), "workspace_rel_path": rel}
+            return RemoteWorkspace(
+                project_id=str(conversation.project.id),
+                workspace_rel_path=rel,
+                project_name=getattr(conversation.project, "name", None),
+            )
         except Exception:
-            logger.exception("[responses] failed to resolve workspace for conversation %s", conv_id)
-            return {}
+            logger.exception("[responses] failed to resolve workspace", extra=log_context(conversation_id=conv_id))
+            return None
 
     @staticmethod
-    def _remote_artifacts_context(session: ScopedSession, conv_id: UUID):
-        """`(conversation, artifacts_base, project_id, project_name)` for the
-        remote turn's end-of-turn artifact bookkeeping, or None if unavailable.
+    def _remote_agent_files(
+        session: ScopedSession, conv_id: UUID, *, workspace: RemoteWorkspace | None,
+    ) -> AgentFiles | None:
+        """What the pod's scratchpad reads, as this server finds it: the
+        conversation's folder in its project on the shared mount, placed in
+        the pod by ``workspace``, the same project path the turn's job carries
+        (_remote_workspace), the project the turn runs in, and the files
+        attached to the conversation, which the pod reads from that folder.
+        ``workspace`` is None when the project could not be resolved, and the
+        project's path is then unknown (AgentFiles.in_cloud_pod).
+
+        None on a lookup failure, so the turn's figure sources name no files
+        rather than the turn failing.
+        """
+        from cowork.harnesses.anton_harness.agent_files import conversation_attachments
+
+        try:
+            conversation = ConversationService(session).get_conversation(conv_id)
+            return AgentFiles.in_cloud_pod(
+                conversation.project.path,
+                conversation_id=conv_id,
+                workspace_rel_path=workspace.workspace_rel_path if workspace is not None else None,
+                project_id=conversation.project_id,
+                attachments=conversation_attachments(session, conversation_id=conv_id),
+            )
+        except Exception:
+            logger.exception("[responses] failed to resolve the agent's files", extra=log_context(conversation_id=conv_id))
+            return None
+
+    @staticmethod
+    def _remote_artifacts_context(session: ScopedSession, conv_id: UUID) -> _RemoteArtifactsDir | None:
+        """Where the remote turn's end-of-turn artifact bookkeeping reads, or
+        None if unavailable.
 
         The pod writes artifacts into `<project>/.anton/artifacts/` on the shared
         mount, so cowork-server reads the same directory the worker just wrote —
         this is the whole reason the in-process flow transplants onto the remote
-        path unchanged. `conversation` comes back attached to `session` because
-        `index_turn_artifacts` recovers the tenant scope from the session the row
-        is bound to; the ids and the project name are read here, while it is
-        unambiguously attached, rather than after the turn.
+        path unchanged. The project's id and name, and the conversation's
+        creator (`created_by`), which the turn's end records as the owner of the
+        artifacts the turn created, are read here, while the row is attached,
+        rather than after the turn. The turn's tenant scope comes from its
+        caller, not from this row.
 
-        None on any failure: no artifact card and no autopublish is a recoverable
-        outcome (the next turn in this project reconciles), a failed turn is not.
+        None on any failure: no artifact card and no autopublish is better than
+        a failed turn. Outside org mode the next turn in this project
+        reconciles them; in org mode nothing does.
         """
         from cowork.services.artifact_roots import project_artifacts_base
 
         try:
             conversation = ConversationService(session).get_conversation(conv_id)
-            # ENG-2056: project-scoped in BOTH modes. The pod mounts the
-            # PROJECT-level base at /project-artifacts and anton writes there
+            # Project-scoped in BOTH modes. The pod mounts the PROJECT-level
+            # base at /project-artifacts and anton writes there
             # (ANTON_CLOUD_ARTIFACTS_ROOT), so that is where the worker's
             # artifacts land — no longer under conversations/<id>/. Resolved
             # through artifact_roots so this and the artifacts list agree on
             # the layout.
             #
-            # The base is now shared by every task in the project, so the raw
-            # before/after diff below can attribute a concurrent sibling turn's
-            # artifact to this turn. Pre-existing caveat, not new machinery: the
-            # in-process path bounds the same diff with the session's
-            # artifacts_touched set (ENG-1933), but the remote pod reports no
-            # equivalent yet, so the diff stands alone here.
-            artifacts_base = project_artifacts_base(conversation.project.path)
-            return (
-                conversation,
-                artifacts_base,
-                str(conversation.project_id) if conversation.project_id else None,
-                conversation.project.name,
+            # The base is shared by every task in the project, so a raw
+            # before/after diff could attribute a concurrent sibling turn's
+            # artifact to this turn. A pod that sends its artifacts_touched
+            # list on turn_completed bounds the turn end's diff to those
+            # folders, as the in-process path's session list does. An older
+            # pod, or any exit other than turn_completed, still diffs the
+            # whole folder, with provenance deciding what the turn created.
+            return _RemoteArtifactsDir(
+                base=project_artifacts_base(conversation.project.path),
+                project_id=str(conversation.project_id) if conversation.project_id else None,
+                project_name=conversation.project.name,
+                creator=conversation.created_by,
             )
         except Exception:
             logger.exception(
-                "[responses] failed to resolve artifacts context for conversation %s", conv_id)
+                "[responses] failed to resolve artifacts context", extra=log_context(conversation_id=conv_id))
             return None
 
     @staticmethod
@@ -1058,7 +2765,7 @@ class ResponsesHandler:
             project = resolved.get("project")
             return {"project": project} if project else {}
         except Exception:
-            logger.exception("[responses] failed to read memory for conversation %s", conv_id)
+            logger.exception("[responses] failed to read memory", extra=log_context(conversation_id=conv_id))
             return {}
 
     @staticmethod
@@ -1071,11 +2778,20 @@ class ResponsesHandler:
         """Apply what the pod asked to remember, re-anchoring the conversation
         first (like persist(): one deleted mid-turn must not write memory).
 
+        Honours the user's memory settings the way the desktop harness does:
+        memory disabled, or the mode "off", writes nothing. A settings read that
+        fails writes nothing either, like every other error on this path.
+
         Never fails the turn — a lost memory is recoverable, a lost reply isn't.
         """
         if not entries:
             return
         try:
+            settings = get_user_settings(session.scope)
+            if memory_reads_off(memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode):
+                logger.info("[responses] memory is off; dropped %d memory entr(ies) for conversation %s",
+                            len(entries), conv_id, extra=log_context(conversation_id=conv_id))
+                return
             conversation = ConversationService(session).get_conversation(conv_id)
             from cowork.models.project import Project
             from cowork.services.shared_resources import (
@@ -1101,6 +2817,14 @@ class ResponsesHandler:
                 if project is None:
                     raise ValueError("Project not found")
                 session.refresh(project)
+                if is_comparison_sandbox(getattr(project, "name", None)):
+                    # A comparison side reads memory but never writes it,
+                    # same as the in-process harness's Cortex in "off" mode.
+                    logger.info(
+                        "[responses] dropped %d memory entr(ies) from comparison side %s",
+                        len(entries), conv_id,
+                    )
+                    return
                 applied = apply_turn_memory(
                     session.scope,
                     project.path,
@@ -1111,43 +2835,32 @@ class ResponsesHandler:
             logger.info("[responses] applied %d memory entr(ies) for conversation %s",
                         applied, conv_id)
         except Exception:
-            logger.exception("[responses] failed to apply memory for conversation %s", conv_id)
+            logger.exception("[responses] failed to apply memory", extra=log_context(conversation_id=conv_id))
 
     @staticmethod
-    def _persist_turn_memory_in_new_session(
-        conv_id: UUID,
-        entries: list,
-        principal: Principal | None,
-        scope: TenantScope,
-    ) -> None:
-        if not entries:
-            return
-        raw_session = None
-        session = None
-        try:
-            raw_session = get_open_session()
-            session = ScopedSession(raw_session, scope)
-            ResponsesHandler._persist_turn_memory(
-                session,
-                conv_id,
-                entries,
-                principal,
-            )
-        except Exception:
-            logger.exception(
-                "[responses] failed to open memory persistence session for conversation %s",
-                conv_id,
-            )
-        finally:
-            opened = session or raw_session
-            if opened is not None:
-                try:
-                    opened.close()
-                except Exception:
-                    logger.exception(
-                        "[responses] failed to close memory persistence session for conversation %s",
-                        conv_id,
-                    )
+    def _read_remote_turn_inputs(
+        session: ScopedSession, *, conv_id: UUID, with_memory: bool,
+    ) -> _RemoteTurnInputs:
+        """What a remote turn's pod is seeded with, read as one unit once the
+        question is saved: the scrubbed history, where the project's artifacts
+        live and who created the conversation, the project's memory when
+        ``with_memory``, its workspace, and when the conversation started. A
+        browser turn reads memory, which lives on the file store, so it reads
+        this on the file store's threads (run_efs_unit); a channel turn never
+        sends memory, and reads only rows here. Its skills block reads skill
+        folders, so each turn reads it in a unit of its own on the file
+        store's threads (_produce_remote, remote_turn_events)."""
+        history, seed_info = ResponsesHandler._remote_seed_history(session, conv_id)
+        workspace = ResponsesHandler._remote_workspace(session, conv_id)
+        return _RemoteTurnInputs(
+            history=history,
+            seed_info=seed_info,
+            artifacts=ResponsesHandler._remote_artifacts_context(session, conv_id),
+            memory=ResponsesHandler._remote_memory(session, conv_id) if with_memory else None,
+            workspace=workspace,
+            started_at=ResponsesHandler._remote_started_at(session, conv_id),
+            files=ResponsesHandler._remote_agent_files(session, conv_id, workspace=workspace),
+        )
 
     @staticmethod
     def _remote_seed_history(session, conv_id) -> tuple[list[dict], dict | None]:
@@ -1169,7 +2882,7 @@ class ResponsesHandler:
         Unlike in-process, messages are not timestamp-stamped here; that
         divergence is tracked separately.
         """
-        from cowork.harnesses.anton_harness.harness import AntonHarness
+        from cowork.harnesses.anton_harness.harness import AntonHarness, _without_repeated_narration
 
         service = ConversationService(session)
         replayable = [
@@ -1178,7 +2891,7 @@ class ResponsesHandler:
         ]
         fmt = partial(scrubbed_openai_dump, mode="json")
         if not get_user_settings(session.scope).history_compaction_enabled:
-            return [fmt(m) for m in replayable], None
+            return _without_repeated_narration([fmt(m) for m in replayable]), None
 
         conversation = service.get_conversation(conv_id)
         history, seed_info = AntonHarness._seed_history(
@@ -1195,9 +2908,10 @@ class ResponsesHandler:
 
     @staticmethod
     def _persist_remote_compaction(
-        conv_id: UUID, data: dict, seed_info: dict | None, scope: TenantScope,
+        session: ScopedSession, *, conv_id: UUID, data: dict, seed_info: dict | None,
     ) -> None:
-        """Save the summary the pod folded this turn's leading history into.
+        """Save the summary the pod folded this turn's leading history into,
+        in the caller's session (a unit's, on the remote producer).
 
         Everything here is untrusted: the pod reports `covered_through` against
         the history we sent it, so a wrong or malformed count must degrade to
@@ -1240,28 +2954,32 @@ class ResponsesHandler:
         )
         if idx is None:
             return
-        raw_session = None
         try:
-            raw_session = get_open_session()
-            ConversationService(
-                ScopedSession(raw_session, scope)
-            ).update_history_compaction(conv_id, summary, message_ids[idx])
-        except Exception:
-            logger.exception(
-                "[responses] failed to persist history compaction for conversation %s",
-                conv_id,
+            ConversationService(session).update_history_compaction(
+                conv_id, summary, message_ids[idx],
             )
-        finally:
-            if raw_session is not None:
-                try:
-                    raw_session.close()
-                except Exception:
-                    logger.exception(
-                        "[responses] failed to close compaction session for conversation %s",
-                        conv_id,
-                    )
+        except Exception:
+            # Rolled back so the session stays usable: the unit still commits,
+            # and a channel turn goes on in the same session.
+            session.rollback()
+            logger.exception(
+                "[responses] failed to persist history compaction",
+                extra=log_context(conversation_id=conv_id),
+            )
 
-    async def _produce_remote(
+    async def _produce_remote(self, **kwargs) -> None:
+        # Detached task: bind the turn's org scope, as _produce does. Every
+        # settings read in the remote turn's subtree then resolves this org,
+        # and the turn's settings snapshot, which handle() bound around this
+        # task's creation, answers it without a connection (use_turn_settings).
+        with use_settings_scope(scope_from_principal(self.principal)):
+            try:
+                await self._run_remote_turn(**kwargs)
+            finally:
+                if kwargs.get("first_take") is not None:
+                    kwargs["first_take"].cancel()
+
+    async def _run_remote_turn(
         self,
         *,
         conv_id: UUID,
@@ -1274,13 +2992,35 @@ class ResponsesHandler:
         lifecycle: TurnLifecycle | None = None,
         turn_llm: dict | None = None,
         disabled: list[dict] | None = None,
+        reasoning_effort: str | None = None,
+        first_take: FirstTake | None = None,
+        memory_off: bool = False,
+        remote_docs: bool = False,
+        question_text: str | None = None,
     ) -> None:
-        """Remote-backend counterpart of _produce: pipe the turn's replies
+        """Remote-backend counterpart of _run_turn: pipe the pod's replies
         through the same SSE formatter as the in-process path (full step /
-        thinking parity, live and in the persisted events log) and persist
-        user + assistant together on terminal (deferred, so _remote_seed_history
-        reads prior turns without the current input)."""
-        lifecycle = lifecycle if lifecycle is not None else TurnLifecycle()
+        thinking parity, live and in the persisted events log).
+
+        Its database work runs as units (cowork.db.units), so it holds no
+        pooled connection while the pod answers, and a wait for one never
+        stalls the event loop. Staging the workspace is the first unit. The
+        next saves the question (pending) under the conversation's
+        write lock. What the pod is seeded with is read in one unit when the
+        reply stream starts (get_ordered_messages leaves the pending row out,
+        so the current input isn't replayed). Memory and compaction the pod
+        reports are saved as they arrive, the artifacts it created are
+        recorded once whichever way the turn ends, and the last unit saves the
+        assistant turn and clears the question's pending flag in one commit.
+        Never reaches the HTTP response: readers tail the buffer.
+        """
+        lifecycle = lifecycle if lifecycle is not None else TurnLifecycle(identity=RunIdentity(
+            correlation_id=(turn_llm or {}).get("correlation_id") or str(uuid4()),
+            remote=True,
+        ))
+        # Scoped from the immutable principal captured at handler
+        # construction, never from request state.
+        scope = scope_from_principal(self.principal)
         collected_text: list[str] = []
         collected_events: list[dict] = []
         # This turn's tool block-rows, for LLM-history persistence only. Kept
@@ -1288,20 +3028,29 @@ class ResponsesHandler:
         # tool rows are hidden from the UI (mirrors _run_turn's event_sink).
         turn_rows: list[dict] = []
         persisted = False
-        pending_message_id: UUID | None = None
+        question_id: UUID | None = None
+        turn_artifacts: _RemoteTurnArtifacts | None = None
         failure: dict = {}
+        # The pod's doc tools, run here, when the request's remote_docs gives them.
+        doc_tools: RemoteDocTools | None = None
         # Resolved once, up front — not left for stream_remote_replies to mint
         # internally on a None — so every failure branch below (classified or
         # not) can attach the SAME id a support/log lookup would use. Each of
         # those branches logs the id at WARNING or above, which is the floor
         # the deployed environments run at; this INFO line is only the
         # per-turn breadcrumb that ties a successful turn to its id in dev.
-        corr = (turn_llm or {}).get("correlation_id") or str(uuid4())
+        corr = lifecycle.identity.correlation_id
+        # The input may open with the doc blocks; the question is what was typed.
+        question = question_text if question_text is not None else input_text
         logger.info(
             "[responses] remote turn conversation=%s correlation_id=%s", conv_id, corr,
         )
 
         def event_sink(event_type: str, data: dict) -> None:
+            if event_type == "response.turn_history":
+                # Already kept as this turn's tool rows (turn_rows), which
+                # are saved as rows, never as an event.
+                return
             # Same event log the in-process path records, so the client
             # rebuilds the thinking block + steps identically on reload.
             # at_ms is stamped at receipt (the pod sends no timestamps), so
@@ -1309,252 +3058,705 @@ class ResponsesHandler:
             collected_events.append(data)
             accumulate_answer_text(collected_text, event_type, data)
 
-        producer_scope: TenantScope | None = None
-        producer_session: ScopedSession | None = None
+        async def record_artifacts(
+            *, completed_cleanly: bool, touched: set[str] | None = None,
+        ) -> ArtifactChanges | None:
+            """Record what the pod did to the project's artifacts, once per
+            turn, whichever way the turn ends, as the in-process harness's
+            `finally` does: the folders it created are indexed as this
+            conversation's (and, in org mode, its creator's), in a unit. The
+            changes, for a clean finish to publish and card; None when the
+            turn may not keep what the pod wrote (its workspace was not
+            persistent), when it recorded them already, or when the diff
+            failed. Outside org mode the next turn in the project reconciles
+            them; in org mode nothing does. `touched` is the pod's own list of
+            the artifacts its tools touched: with it, the diff claims and
+            checks only those, less any whose provenance names another
+            conversation; without it, provenance decides what the turn
+            created, and every folder is checked for edits. With it, the
+            project's self-heal is asked for before the diff starts
+            (request_turn_end_self_heal), so a turn end whose diff fails, or
+            that a Stop cuts, still asks: neither its diff nor its publish
+            lists the project. Without it, the diff's listing is the
+            project's location check, so a diff whose listing could not read
+            a folder, or the project's folder itself, asks for that check
+            again once it returns (request_self_heal_for_unread_folders), and
+            a diff or a record that fails asks for the project's self-heal
+            (request_turn_end_self_heal). With the list or without it, a
+            folder whose sort time the diff could not read has its root held
+            by the record and asks for the project's location check
+            (request_self_heal_for_untimed_folders), whose listing reads the
+            time again. The caller drops the rows of the repair folders the
+            diff checked once the turn's cards are out
+            (forget_checked_repairs)."""
+            from cowork.services.artifact_autopublish import (
+                request_self_heal_for_unread_folders,
+                request_self_heal_for_untimed_folders,
+                request_turn_end_self_heal,
+            )
+            from cowork.services.revision_summaries import summaries_from_messages
+            from cowork.services.task_objects import (
+                ListedLocationsUnchecked,
+                record_new_artifacts,
+                turn_artifact_changes,
+            )
+
+            if doc_tools is not None:
+                # Never cancelled: a call's worker thread writes on regardless,
+                # so the turn end waits for the calls, a bounded time, and
+                # claims what they wrote with what the pod's own tools touched.
+                # finish() waits once per turn; later passes return [] at once.
+                for call in await doc_tools.runner.finish():
+                    # The slug is known only once the write landed; a call still
+                    # waiting for the doc's lock is named by the id or slug it asked for.
+                    logger.warning(
+                        "[responses] a doc tool call was still running when the turn ended: the pod got no "
+                        "answer, and a doc it writes after this keeps no index or card until the self-heal "
+                        "tool=%s call_id=%s doc=%s", call.tool, call.call_id, _doc_ref_for_log(call.input),
+                        extra=log_context(request_id=corr, conversation_id=conv_id,
+                                          artifact_slug=doc_tools.writes.slug_for(call.call_id)),
+                    )
+                # On every pass, not only the first: each pass records with its own `touched`.
+                if touched is not None:
+                    touched = touched | doc_tools.writes.slugs()
+            if turn_artifacts is None or not turn_artifacts.writes_allowed or turn_artifacts.recorded:
+                return None
+            turn_artifacts.recorded = True
+            directory = turn_artifacts.directory
+            # With the pod's list, the folders holding a repair queued to this
+            # conversation are all the diff needs besides the touched ones.
+            repairs = turn_artifacts.repairs if touched is not None else None
+
+            async def record() -> ArtifactChanges | None:
+                try:
+                    # It waits on each touched artifact's lock and parses its
+                    # journal, so it runs off the event loop the server shares.
+                    # Waits for a file store slot rather than failing: in org
+                    # mode nothing reconciles a turn whose diff was refused.
+                    changes = await run_efs(
+                        partial(
+                            turn_artifact_changes,
+                            conversation_id=conv_id,
+                            artifacts_base=directory.base,
+                            before=turn_artifacts.before_slugs,
+                            before_mtimes=turn_artifacts.before_mtimes,
+                            # The project base is shared, so a folder whose
+                            # provenance names another conversation is never
+                            # this turn's, even one the pod named: anton also
+                            # names a sibling's folder that changed during one
+                            # of this turn's cells. Without the pod's list, only
+                            # a folder whose provenance names this conversation
+                            # is its own.
+                            attribute_by_provenance=True,
+                            tracked_new=touched,
+                            tracked_edits=touched,
+                            completed_cleanly=completed_cleanly,
+                            repair_slugs=repairs.slugs if repairs is not None else None,
+                            schedule_id=self.schedule_id,
+                            scope=scope,
+                            # Each revision's label: the editor's summary in
+                            # the pod's tool rows, the reply, or the request.
+                            summaries=summaries_from_messages(
+                                turn_rows, reply="".join(collected_text), request=question,
+                            ),
+                        ),
+                        scope=scope,
+                        deadline=False,
+                    )
+                except Exception:
+                    logger.warning(
+                        "[responses] could not diff the artifacts of remote turn %s", conv_id,
+                        exc_info=True, extra={"request_id": corr},
+                    )
+                    if touched is None:
+                        # This listing was the project's location check, so
+                        # its self-heal checks instead. With the pod's list
+                        # it was asked for before the diff.
+                        request_turn_end_self_heal(
+                            artifacts_base=directory.base, scope=scope, project_id=directory.project_id,
+                        )
+                    return None
+                # Even when the listing found no id: the self-heal lists the
+                # folders it could not read again, and reads again the times
+                # it could not read.
+                request_self_heal_for_unread_folders(
+                    listing=changes.listed_ids, artifacts_base=directory.base, scope=scope,
+                    project_id=directory.project_id,
+                )
+                request_self_heal_for_untimed_folders(
+                    folders=changes.untimed, artifacts_base=directory.base, scope=scope,
+                    project_id=directory.project_id,
+                )
+                if not changes.needs_record:
+                    return changes
+                note_turn_end_slugs(slugs=changes.created)
+                try:
+                    await run_db(
+                        partial(
+                            record_new_artifacts,
+                            conversation_id=conv_id,
+                            project_id=UUID(directory.project_id) if directory.project_id else None,
+                            slugs=changes.created,
+                            creator=directory.creator,
+                            artifact_ids=changes.created_ids,
+                            listed_ids=changes.listed_ids,
+                            sort_times=changes.sort_times,
+                            untimed=changes.untimed,
+                        ),
+                        scope=scope,
+                    )
+                except Exception as exc:
+                    # record_new_artifacts logs each write that fails itself;
+                    # this covers the unit's own refusal (a busy pool), a
+                    # failed commit, or ListedLocationsUnchecked, which it
+                    # raises once its other writes have committed when a
+                    # write the project's self-heal makes again failed: the
+                    # check of the folders the diff listed, the hold of
+                    # their root, or their sort times. The self-heal's
+                    # listing writes those three again
+                    # (artifact_autopublish._record_listing), but nothing
+                    # writes a created folder's index row or owner later:
+                    # reconcile_conversation skips org roots and the owner
+                    # backfill runs once, at startup. So after a failed unit
+                    # those folders keep no index row and their owner stays
+                    # unknown, which the line then says. Otherwise the turn
+                    # lost only what the self-heal writes again, and the
+                    # line names it: the location check only when the diff
+                    # listed the whole folder, so an edit-only turn never
+                    # claims a check it did not make. Without the pod's list
+                    # nothing has asked for the project's self-heal yet, so
+                    # it is asked for here; with the list, it was asked for
+                    # before the diff.
+                    if touched is None:
+                        request_turn_end_self_heal(
+                            artifacts_base=directory.base, scope=scope, project_id=directory.project_id,
+                        )
+                    if changes.created and not isinstance(exc, ListedLocationsUnchecked):
+                        unrecorded = "[responses] could not record the artifacts a remote turn created"
+                    elif changes.listed_ids.ids:
+                        unrecorded = (
+                            "[responses] could not check the locations of the artifacts a remote turn found,"
+                            " or record the folder that holds them or their sort times"
+                        )
+                    else:
+                        unrecorded = (
+                            "[responses] could not record the sort times of the artifacts a remote turn made"
+                            " or changed, or the folder that holds them"
+                        )
+                    logger.error(
+                        unrecorded,
+                        exc_info=True,
+                        extra=log_context(
+                            request_id=corr,
+                            project_id=directory.project_id,
+                            conversation_id=conv_id,
+                            artifact_slugs=changes.created,
+                        ),
+                    )
+                return changes
+
+            # The turn is marked recorded before the diff, so its cancel
+            # branches never record again. A Stop that lands while the diff
+            # or the record waits for a slot, or while either runs, waits for
+            # both and the record's error log, so the rows are written once
+            # and a refusal still names the slugs it left unrecorded. A
+            # shutdown's last step waits for it too (drain_turn_end_records).
+            if touched is not None:
+                request_turn_end_self_heal(
+                    artifacts_base=directory.base, scope=scope, project_id=directory.project_id,
+                )
+            return await run_turn_end_record(
+                work=record(),
+                # The pod's list until the diff returns; record then names
+                # the new slugs it found (note_turn_end_slugs).
+                record=TurnEndRecord(
+                    conversation_id=conv_id, project_id=directory.project_id, touched=tuple(sorted(touched or ())),
+                ),
+            )
+
+        async def persist(*, clean: bool) -> _SavedAnswer:
+            """Save the answer as it stands, once per turn, in one unit.
+
+            The flag is set and the collected parts copied here, on the event
+            loop, before the unit starts: the loop goes on appending to the
+            lists while the unit's thread reads its copies, and a later call
+            must not save the turn again. A turn whose question was never
+            saved has nothing to answer, so it saves nothing.
+
+            Tool rows only on a clean finish. They arrive before the terminal
+            event, so a turn can carry rows and then fail or be cancelled,
+            and this runs on those paths too.
+            """
+            nonlocal persisted
+            if persisted or question_id is None:
+                return _SavedAnswer()
+            persisted = True
+            save = partial(
+                _save_answer,
+                lifecycle=lifecycle,
+                conversation_id=conv_id,
+                question_id=question_id,
+                text="".join(collected_text),
+                events=tuple(collected_events),
+                tool_rows=tuple(turn_rows) if clean else (),
+                harness=harness_id,
+            )
+            try:
+                async with conversation_writes(conv_id):
+                    return _SavedAnswer(message_id=await run_db(save, scope=scope))
+            except PoolTimeoutError as exc:
+                logger.warning(
+                    "[responses] no database connection freed in time to save the remote turn "
+                    "for conversation %s", conv_id, extra={"request_id": corr},
+                )
+                return _SavedAnswer(failure=exc)
+            except Exception as exc:
+                logger.exception(
+                    "[responses] failed to persist remote turn",
+                    extra=log_context(request_id=corr, conversation_id=conv_id),
+                )
+                return _SavedAnswer(failure=exc)
+
+        async def finish(completed_frame: str | None) -> None:
+            """Save the answer, then write the frame that reports it and the
+            terminal record: completed with the saved row's id, or failed when
+            the save failed, so the stream never says completed for an answer
+            the database does not hold."""
+            saved = await persist(clean=True)
+            if lifecycle.discarded:
+                # Deleted while it saved: its buffer is gone, and writing a
+                # terminal record would recreate it for the next turn to tail.
+                return
+            if saved.failure is not None:
+                await buffer.append("sse", {"sse": _failed_frame_for(saved.failure, request_id=corr)})
+                await buffer.close("error")
+                return
+            if completed_frame is not None:
+                await buffer.append("sse", {"sse": self._inject_completion_id(completed_frame, saved.message_id)})
+            await buffer.close("completed")
+
+        async def save_as_it_stands() -> _SavedAnswer:
+            """Record the pod's artifacts, then save the answer. The answer is
+            saved even when the record is cut: the event loop's close at the
+            end of a shutdown cancels a record still waiting for a file store
+            slot, and the answer does not depend on it."""
+            try:
+                await record_artifacts(completed_cleanly=False)
+            finally:
+                saved = await persist(clean=False)
+            return saved
+
+        async def end_turn(
+            reason: TerminalReason, failed_frame: Callable[[str | None], str] | None = None,
+        ) -> None:
+            """Record the pod's artifacts and save the answer as it stands,
+            then write the failure frame, if any, carrying the saved row's id,
+            and the terminal record. The cancel and error branches below run it
+            under run_to_completion, so a second Stop or a shutdown that lands
+            during a save waits for it, and the stream still ends the way this
+            turn did.
+
+            A turn a shutdown ended waits for its save only until
+            ``lifecycle.shutdown_frame_deadline``, so its frame reaches the
+            open stream before Uvicorn's request drain cuts it. A save still
+            running then goes on in the background, and the frame carries no
+            row id, as a failed save's does."""
+            if lifecycle.shutdown_frame_deadline is None:
+                saved = await save_as_it_stands()
+            else:
+                saved = await _saved_by(save_as_it_stands(), deadline=lifecycle.shutdown_frame_deadline)
+            if lifecycle.discarded:
+                # Deleted while it saved: see finish().
+                return
+            if failed_frame is not None:
+                # Interrupted and error endings keep their own frame and
+                # terminal even when the save fails: an error keeps its own
+                # code and reset_at, and boot recovery seals an `interrupted`
+                # turn.
+                await buffer.append("sse", {"sse": failed_frame(saved.assistant_message_id)})
+            elif saved.failure is not None:
+                # A Stop whose save failed says so, as finish() does.
+                await buffer.append("sse", {"sse": _failed_frame_for(saved.failure, request_id=corr)})
+                reason = "error"
+            await buffer.close(reason)
+
+        async def start() -> None:
+            """The question's unit, under the conversation's write lock. Run
+            under run_to_completion: a cancel that lands while the unit
+            writes waits for it, so the branches below know the question it
+            saved and finalize it instead of leaving it pending."""
+            nonlocal question_id
+            async with conversation_writes(conv_id):
+                question_id = await run_db(
+                    partial(
+                        _save_remote_question,
+                        lifecycle=lifecycle, conversation_id=conv_id, content=original_content,
+                    ),
+                    scope=scope,
+                )
+            if question_id is not None:
+                await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
 
         async def replies_as_stream_events():
-            if producer_session is None or producer_scope is None:
-                raise RuntimeError("Remote producer session is not initialized")
+            nonlocal turn_artifacts, doc_tools
             from anton.core.llm.provider import StreamTaskProgress, StreamTextDelta
             from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
             from cowork.services.task_objects import (
-                index_turn_artifacts,
                 publish_and_card_turn_artifacts,
                 snapshot_artifact_state,
             )
 
-            # Resolved once and held for the whole turn: the pod counts its
-            # compaction against exactly the history seeded here, so re-reading
-            # it when the reply arrives could map the count onto a different list.
-            seeded_history, seed_info = self._remote_seed_history(producer_session, conv_id)
-            # The worker writes artifacts into the shared tree while this turn
-            # runs, so cowork-server does the same before/after diff it does for
-            # an in-process turn. Snapshotting here rather than in the caller is
-            # what makes it a genuine "before": stream_remote_replies below only
-            # enqueues the job once this generator is first iterated.
-            artifacts = self._remote_artifacts_context(producer_session, conv_id)
-            before_slugs, before_mtimes = (
-                snapshot_artifact_state(artifacts[1]) if artifacts else (set(), {})
+            # Read once and held for the whole turn: the pod counts its
+            # compaction against exactly the history seeded here, so
+            # re-reading it when the reply arrives could map the count onto a
+            # different list.
+            # The caller's teams and permissions, read from MindsHub (cached
+            # per caller) before the seed, which selects the skills they see.
+            await self._resolve_skill_viewer(scope)
+            # The project's memory it reads lives on the file store, so the
+            # seed is read in a unit on the file store's threads.
+            seed = await run_efs_unit(
+                partial(self._read_remote_turn_inputs, conv_id=conv_id, with_memory=not memory_off), scope=scope
             )
-            new_slugs: list[str] = []
-            touched_slugs: set[str] = set()
-            turn_scope = None
-            artifact_writes_allowed = False
+            # The skills the caller sees, the pod's whole recallable set
+            # (remote_turn_skills); empty when they see none. It seeds the
+            # built-in skills and reads each selected skill's folder, so it
+            # runs on the file store's threads.
+            skills: TurnSkills = await run_efs_unit(
+                partial(remote_turn_skills, conv_id=conv_id, viewer=self._skill_viewer), scope=scope
+            )
+            # A unit of its own, so a failed read can't abort the seed's.
+            earlier = await read_earlier_answers(conversation_id=conv_id, scope=scope)
+            yield TurnContext(question=question, files=seed.files, history=seed.history, earlier_answers=earlier)
+            artifacts = seed.artifacts
+            if remote_docs and artifacts is None:
+                # The pod's input already carries the doc blocks: without a folder
+                # it would get no tools for them. Read the project's artifacts
+                # folder (project_artifacts_base) again, in a unit of its own.
+                try:
+                    artifacts = await run_db(partial(self._remote_artifacts_context, conv_id=conv_id), scope=scope)
+                except Exception:
+                    logger.warning(
+                        "[responses] a remote turn whose input carries the open doc could not read the "
+                        "artifacts folder; its pod gets no doc tools", exc_info=True,
+                        extra=log_context(request_id=corr, conversation_id=conv_id),
+                    )
+                    artifacts = None
+                else:
+                    if artifacts is None:
+                        logger.warning(
+                            "[responses] a remote turn whose input carries the open doc found no artifacts "
+                            "folder; its pod gets no doc tools",
+                            extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
+            if artifacts is not None:
+                # The worker writes artifacts into the shared tree while this
+                # turn runs, so cowork-server does the same before/after diff
+                # it does for an in-process turn. Snapshotting here rather than
+                # in the caller is what makes it a genuine "before":
+                # stream_remote_replies below only enqueues the job once this
+                # generator is first iterated.
+                before_slugs, before_mtimes = await run_efs(
+                    partial(snapshot_artifact_state, artifacts.base), scope=scope, deadline=False
+                )
+                from cowork.services.queued_repairs import queued_repair_folders
+
+                turn_artifacts = _RemoteTurnArtifacts(
+                    directory=artifacts, before_slugs=before_slugs, before_mtimes=before_mtimes,
+                    repairs=await queued_repair_folders(conversation_id=conv_id, scope=scope),
+                )
+            if remote_docs and artifacts is not None:
+                # On the folder the pod writes, with this turn's owner and provenance.
+                doc_tools = start_remote_doc_tools(
+                    scope=scope,
+                    correlation_id=corr,
+                    conversation_id=str(conv_id),
+                    # Provenance only: turn_id counts messages, so these indexes
+                    # differ from the desktop's turn count; nothing orders by them.
+                    turn_index=turn_id + 1,
+                    artifacts_base=artifacts.base,
+                    project_id=artifacts.project_id,
+                    project_name=artifacts.project_name,
+                    creator=artifacts.creator,
+                    files=seed.files,
+                )
+            # A pod left without its doc tools gets what a turn without docs gets:
+            # the typed text, without the doc blocks that tell it to call them.
+            pod_input = question if remote_docs and doc_tools is None and question else input_text
             # Set only on turn_completed: any other exit (Stop, cancel, failure)
             # may have cut anton off between writing an artifact's metadata and
             # appending its provenance, see `turn_created_slugs`.
             completed_cleanly = False
-            # Off the loop: this reads the project's memory slots off the shared
-            # mount, and one worker serves every other request on this process
-            # while a blocking EFS round trip is in flight.
-            memory = await asyncio.to_thread(
-                self._remote_memory, producer_session, conv_id
-            )
+            # The artifacts the pod's tools touched, from turn_completed; None
+            # for a pod that sends no list, and for every other exit.
+            pod_touched: set[str] | None = None
+            # Whether the pod compacted or hard-truncated the turn's context:
+            # its compacted step comes for both, its compaction reply for a
+            # summary. Both arrive before the history frame.
+            compacted = False
+            # When the pod last sent this turn anything but a liveness relay.
+            quiet_since = time.monotonic()
+            # Questions the pod asked that are still open. Its heartbeat goes on
+            # while one waits, and a "Still working" line over the question card
+            # would say the turn is busy when it is waiting on the user.
+            open_questions: set[str] = set()
 
-            try:
-                async for kind, data in stream_remote_replies(
-                    conversation_id=str(conv_id),
-                    org_id=self.scoped.scope.org_id,
-                    user_id=self.scoped.scope.user_id,
-                    input_text=input_text,
-                    model=model,
-                    turn_id=turn_id,
-                    # Producer session, NOT self.scoped: this coroutine is detached
-                    # and the request session may be closed by the time it runs.
-                    history=seeded_history,
-                    # Global memory and skills use read-only mounts. Project
-                    # memory is outside the conversation workspace and therefore
-                    # travels as a bounded, sheddable wire block.
-                    memory=memory,
-                    **self._remote_workspace(producer_session, conv_id),
-                    started_at=self._remote_started_at(producer_session, conv_id),
-                    correlation_id=corr,
-                    llm=(turn_llm or {}).get("llm"),
-                    disabled=disabled,
-                ):
-                    if kind == "progress" and data.get("phase") == "workspace_authorized":
-                        artifact_writes_allowed = data.get("workspace_mode") == "persistent"
-                    elif kind == "turn_delta":
-                        yield StreamTextDelta(text=data.get("text", ""))
-                    elif kind == "turn_step":
-                        for event in step_stream_events(data):
+            async for kind, data in stream_remote_replies(
+                conversation_id=str(conv_id),
+                org_id=self.scope.org_id,
+                user_id=self.scope.user_id,
+                input_text=pod_input,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                turn_id=turn_id,
+                history=seed.history,
+                # Global memory uses a read-only mount. Project memory is
+                # outside the conversation workspace and therefore travels as
+                # a bounded, sheddable wire block. Skills travel as the
+                # caller's whole recallable set (remote_turn_skills).
+                memory=seed.memory,
+                memory_off=memory_off,
+                skills=with_docs_skill(skills) if doc_tools is not None else skills,
+                workspace=seed.workspace,
+                started_at=seed.started_at,
+                correlation_id=corr,
+                run_id=lifecycle.identity.run_id,
+                llm=(turn_llm or {}).get("llm"),
+                disabled=disabled,
+                # Questions need someone to answer them: this path serves
+                # the web UI, which renders the card and posts /answer.
+                interactive=self.interactive and get_app_settings().ask_user_enabled,
+                scheduled=self.schedule_id is not None,
+                # The web app answers response.artifact_check from the open
+                # viewer (ENG-4227); the producer sends it only with
+                # interactive, whose stdin the answer comes back on.
+                preview_checks=self.interactive and self.schedule_id is None,
+                # The doc tools this server runs for the pod (cowork/docs/remote.py).
+                host_tools=doc_tools.specs if doc_tools is not None else None,
+                # This handler serves the cowork UI (scheduled turns show
+                # there too), which renders a tool's message whether or
+                # not it can answer questions. Channel turns build their
+                # own request in turnqueue/remote_turn.py and leave it off.
+                tool_messages=True,
+                # A member's turn in the cowork UI, where the card is saved.
+                connector_drafts=True,
+                # Rides the queued job, so the pod's anton gets it (ENG-4149).
+                ui_locale=self.ui_locale,
+            ):
+                if kind == "progress" and data.get("phase") == WORKER_ALIVE_PHASE:
+                    # The controller relays on a timer, busy or not. Shown
+                    # only after a quiet stretch, as the model_wait frame the
+                    # UI and the idle watchdog already count as activity, so
+                    # it never flashes "Still working" while text streams.
+                    if not open_questions and time.monotonic() - quiet_since >= liveness.MODEL_WAIT_TICK_SECONDS:
+                        quiet_since = time.monotonic()
+                        # The UI shows the message, or "Waiting for the model"
+                        # without one, which a long cell is not doing.
+                        yield StreamTaskProgress(phase=MODEL_WAIT_PHASE, message=liveness.MODEL_WAIT_LABEL)
+                    continue
+                quiet_since = time.monotonic()
+                if kind == "progress" and data.get("phase") == "workspace_authorized":
+                    if turn_artifacts is not None:
+                        turn_artifacts.writes_allowed = data.get("workspace_mode") == "persistent"
+                elif kind == "turn_delta":
+                    # The pod writes nothing while a question waits, so text
+                    # means it's answered, even if that reply was lost.
+                    open_questions.clear()
+                    yield StreamTextDelta(text=data.get("text", ""))
+                elif kind == "turn_step":
+                    if data.get("step") == "compacted":
+                        compacted = True
+                    step = data.get("step")
+                    question_id = data.get("id")
+                    if step == "ask_user":
+                        # Only an id step_stream_events renders as a card counts.
+                        if isinstance(question_id, str) and question_id:
+                            open_questions.add(question_id)
+                    elif step == "ask_user_answered":
+                        if isinstance(question_id, str):
+                            open_questions.discard(question_id)
+                    elif step != "ask_user_answer_rejected":
+                        # As for text: the pod writes nothing else while a
+                        # question waits, so a cell's start, progress or end
+                        # means it is over, even if the answered reply was lost.
+                        open_questions.clear()
+                    if step == HOST_TOOL_CALL_STEP:
+                        # Runs as a task of its own, so this loop goes on reading Stop and liveness.
+                        if doc_tools is not None:
+                            # The turn end records nothing for a workspace that is not
+                            # persistent, so a write would go unclaimed: refuse it at once
+                            # rather than let the pod wait out its timeout. Reads still run.
+                            may_write = turn_artifacts is not None and turn_artifacts.writes_allowed
+                            refused = data.get("tool") in DOC_WRITE_TOOL_NAMES and not may_write
+                            doc_tools.runner.start(
+                                data,
+                                refusal="Refused (not_allowed): this turn cannot change files." if refused else None,
+                            )
+                        continue
+                    if step == ADDON_STEP:
+                        # A message added mid-task (ENG-4194): relayed only for
+                        # an addon /addon accepted for this turn.
+                        for event in await relay_addon_step(correlation_id=corr, data=data):
                             yield event
-                    elif kind == "turn_memory":
-                        await asyncio.to_thread(
-                            self._persist_turn_memory_in_new_session,
-                            conv_id,
-                            data.get("entries") or [],
-                            self.principal,
-                            producer_scope,
+                    if step == ARTIFACT_CHECK_STEP:
+                        # The pod's anton asks the open preview (ENG-4227):
+                        # recorded with this turn's owner for the app's
+                        # answer, and sent to the app as an in-process turn's.
+                        check = await register_remote_check(
+                            data, conversation_id=str(conv_id), correlation_id=corr,
+                            org_id=self.scope.org_id, user_id=self.scope.user_id,
                         )
-                    elif kind == "turn_history":
-                        # Slice-assign, not extend: the pod emits one frame per
-                        # turn, so a repeated frame must replace the rows rather
-                        # than double them. Sanitized at the boundary — the pod
-                        # is semi-trusted and these rows reach both the DB and
-                        # every later turn's LLM context.
-                        turn_rows[:] = sanitize_turn_history_rows(data.get("rows"))
-                    elif kind == "turn_compaction":
-                        # Persisted as it arrives, like memory: the cutoff names
-                        # a message from an earlier turn, so it stays correct
-                        # even if this turn goes on to fail.
-                        await asyncio.to_thread(
-                            self._persist_remote_compaction,
-                            conv_id,
-                            data,
-                            seed_info,
-                            producer_scope,
-                        )
-                    elif kind == "turn_skill":
-                        # Not persisted like memory: a draft is the user's decision.
-                        # Yielding SkillCreated puts it through the same formatter the
-                        # in-process path uses, so the card renders — and replays off
-                        # the events log — identically to a desktop one. A rejected
-                        # draft, or a sibling file quietly excluded from an otherwise
-                        # saved one, also gets a StreamTaskProgress notice — the
-                        # generic "thought_progress" role already rendered inline,
-                        # so a loss is visible in the turn instead of only in the
-                        # server log.
-                        for entry in data.get("entries") or []:
-                            payload, reasons = remote_skill_draft_result(entry)
-                            if payload is not None:
-                                yield SkillCreated(payload)
-                            for reason in reasons:
-                                yield StreamTaskProgress(phase="skill_draft_dropped", message=reason)
-                    elif kind == "turn_completed":
-                        # `break`, not `return`: the publish/card block below the
-                        # try must still run on a clean finish.
-                        completed_cleanly = True
-                        break
-                    elif kind == "turn_failed":
-                        if await _remote_cancel_confirmed(data.get("error"), corr):
-                            # A /cancel that reached a replica which doesn't
-                            # own the producer sets the Redis flag only, so
-                            # the controller is what discards the pod and it
-                            # reports the stop as a turn_failed. Neither of
-                            # its cancel literals reaches remote_turn_error,
-                            # which would collapse them to anton_error.
-                            # Route them through the same path a locally
-                            # aborted turn takes: partial text persists, no
-                            # response.failed frame, no error bubble on
-                            # reload.
-                            raise asyncio.CancelledError()
-                        failure.update(data)
-                        raise _RemoteTurnFailed()
-            finally:
-                # Mirrors the in-process harness: indexing runs on EVERY exit so
-                # an artifact the worker wrote is recorded even when the turn
-                # failed or was stopped, and it is synchronous because an await
-                # in a generator's finally is skipped on cancellation.
-                if artifacts is not None and artifact_writes_allowed:
-                    new_slugs, touched_slugs, turn_scope = index_turn_artifacts(
-                        artifacts[0], conv_id, artifacts[2], artifacts[1],
-                        before_slugs, before_mtimes,
-                        # ENG-2961: the project base is shared, so only folders
-                        # whose provenance names this conversation are its own.
-                        attribute_by_provenance=True,
-                        completed_cleanly=completed_cleanly,
+                        if check is not None:
+                            yield PreviewCheckRequest(
+                                check_id=check["check_id"], artifact_slug=check["artifact_slug"],
+                                timeout_s=check["timeout_s"],
+                            )
+                        continue
+                    for event in step_stream_events(data):
+                        yield event
+                elif kind == "turn_memory":
+                    await save_turn_memory(
+                        conv_id=conv_id,
+                        entries=data.get("entries") or [],
+                        principal=self.principal,
+                        scope=scope,
+                        request_id=corr,
                     )
+                elif kind == "turn_history":
+                    # Sanitized at the boundary (remote_turn_history): the pod
+                    # is semi-trusted and these rows reach both the DB and
+                    # every later turn's LLM context.
+                    history = remote_turn_history(pod_rows=data.get("rows"), compacted=compacted)
+                    # Slice-assign, not extend: the pod emits one frame per
+                    # turn, so a repeated frame must replace the rows rather
+                    # than double them.
+                    turn_rows[:] = [] if history is None else history.rows
+                    if history is not None:
+                        yield history
+                elif kind == "turn_compaction":
+                    compacted = True
+                    await save_turn_compaction(
+                        conv_id=conv_id, data=data, seed_info=seed.seed_info, scope=scope, request_id=corr,
+                    )
+                elif kind == "turn_skill":
+                    # Not persisted like memory: a draft is the user's decision.
+                    # Yielding SkillCreated puts it through the same formatter the
+                    # in-process path uses, so the card renders — and replays off
+                    # the events log — identically to a desktop one. A rejected
+                    # draft, or a sibling file quietly excluded from an otherwise
+                    # saved one, also gets a StreamTaskProgress notice — the
+                    # generic "thought_progress" role already rendered inline,
+                    # so a loss is visible in the turn instead of only in the
+                    # server log.
+                    for entry in data.get("entries") or []:
+                        payload, reasons = remote_skill_draft_result(entry)
+                        if payload is not None:
+                            yield SkillCreated(payload)
+                        for reason in reasons:
+                            yield StreamTaskProgress(phase="skill_draft_dropped", message=reason)
+                elif kind == "turn_connector":
+                    # Shown as cards, never stored: the member saves one
+                    # through POST /connectors/custom, which checks it again.
+                    cards, notices = turn_connector_cards(data.get("entries"))
+                    for card in cards:
+                        yield ConnectorDrafted(card)
+                    for notice in notices:
+                        yield StreamTaskProgress(phase="connector_draft_dropped", message=notice)
+                elif kind == "turn_completed":
+                    # `break`, not `return`: the record/publish/card block
+                    # below must still run on a clean finish.
+                    completed_cleanly = True
+                    pod_touched = tracked_artifacts_from_reply(data)
+                    break
+                elif kind == "turn_failed":
+                    if await _remote_cancel_confirmed(data.get("error"), corr):
+                        cause = await _remote_cancel_cause(corr)
+                        if cause == STALLED_CANCEL_REASON:
+                            lifecycle.stalled = True
+                        elif cause == DISCARDED_CANCEL_REASON:
+                            # Another replica deleted the conversation: the
+                            # discarded branch below saves nothing.
+                            lifecycle.note_discarded_elsewhere()
+                        # A /cancel that reached a replica which doesn't
+                        # own the producer sets the Redis flag only, so
+                        # the controller is what discards the pod and it
+                        # reports the stop as a turn_failed. Neither of
+                        # its cancel literals reaches remote_turn_error,
+                        # which would collapse them to anton_error.
+                        # Route them through the same path a locally
+                        # aborted turn takes: partial text persists, no
+                        # response.failed frame, no error bubble on
+                        # reload.
+                        raise asyncio.CancelledError()
+                    failure.update(data)
+                    raise _RemoteTurnFailed()
 
-            # Clean completion only — a raise inside the try skips this, matching
-            # the in-process path where Stop/error produce no cards and the next
-            # turn in the project heals the publish.
-            if artifacts is not None and artifact_writes_allowed:
+            # The reply stream ended without a raise. Every other exit records
+            # the artifacts in end_turn, with no publish and no cards, matching
+            # the in-process path, where Stop/error produce no cards. Outside
+            # org mode the next turn in the project reconciles the publish.
+            changes = await record_artifacts(completed_cleanly=completed_cleanly, touched=pod_touched)
+            if changes is not None:
                 for card in await publish_and_card_turn_artifacts(
-                    artifacts[1],
-                    new_slugs=new_slugs,
-                    touched_slugs=touched_slugs,
-                    scope=turn_scope,
-                    project_id=artifacts[2],
-                    project_name=artifacts[3],
+                    turn_artifacts.directory.base,
+                    new_slugs=changes.created,
+                    touched_slugs=changes.touched,
+                    revisions=changes.revisions,
+                    scope=scope,
+                    project_id=turn_artifacts.directory.project_id,
+                    project_name=turn_artifacts.directory.project_name,
+                    # With the pod's list the publish opens only this turn's
+                    # folders too; record_artifacts asked for the project's
+                    # self-heal.
+                    only_touched=pod_touched is not None,
                 ):
                     yield ArtifactCreated(card)
+                # Last, once the cards are out: the rows only spare the next
+                # turn end a folder check, so a full pool delays nothing the
+                # person waits for.
+                from cowork.services.queued_repairs import forget_checked_repairs
 
-        def persist(*, clean: bool = False) -> Message | None:
-            nonlocal persisted
-            if persisted:
-                return None  # already persisted this turn — the caller has no new row to report
-            persisted = True
-            if producer_session is None:
-                logger.error(
-                    "[responses] cannot persist remote turn without a session for conversation %s",
-                    conv_id,
+                await forget_checked_repairs(
+                    conversation_id=conv_id, repairs=turn_artifacts.repairs, checked=changes.checked_repairs,
+                    scope=scope,
                 )
-                return None
-            try:
-                # Re-anchor first: the conversation may be gone or out of scope.
-                svc = ConversationService(producer_session)
-                svc.get_conversation(conv_id)
-                # The user message was already persisted (pending) at turn start
-                # (ENG-1231). Clear the flag first — even if save_assistant_turn
-                # early-returns on an empty turn — so the question rejoins replayed
-                # history; then persist the assistant turn. Scope to THIS turn's
-                # row so a completing turn can't absorb a pending row stranded by
-                # an earlier crashed turn into history. If the pending persist
-                # never succeeded (id unset), this turn owns no row — skip
-                # finalize rather than fall back to clearing every pending row.
-                if pending_message_id is not None:
-                    svc.finalize_pending(conv_id, pending_message_id)
-                return svc.save_assistant_turn(
-                    conv_id, "".join(collected_text), collected_events, harness=harness_id,
-                    # Tool rows only on a clean finish. They arrive before the
-                    # terminal event, so a turn can carry rows and then fail or
-                    # be cancelled — and this is called on those paths too. The
-                    # default is False so a future except-branch inherits
-                    # text-only instead of silently persisting a torn turn.
-                    tool_rows=turn_rows if clean else None,
-                )
-            except Exception:
-                logger.exception("[responses] failed to persist remote turn for conversation %s", conv_id)
-                return None
 
         try:
-            # Stage attachments + project instructions before the pod runs. The
-            # copies use a worker-owned session, so cancellation can safely close
-            # this producer without racing blocking EFS or database work.
-            producer_scope = scope_from_principal(self.principal)
-            await asyncio.to_thread(
-                self._stage_remote_workspace_files_in_new_session,
-                conv_id,
-                producer_scope,
-            )
-            producer_session = ScopedSession(
-                get_open_session(),
-                producer_scope,
-            )
-            # Persist the user message (pending) as the first thing this producer
-            # does (ENG-1231) — see the note in handle(). Committed here, before
-            # streaming, so a refresh/reconnect mid-turn shows the question via
-            # /items. _remote_seed_history reads get_ordered_messages, which excludes
-            # pending, so the current input isn't replayed into the remote job.
-            pending_message_id = ConversationService(producer_session).save_user_message(
-                conv_id, original_content, pending=True,
-            ).id
+            # Stage attachments + project instructions before the pod runs.
+            await stage_remote_workspace(conv_id=conv_id, scope=scope)
+            # Save the question (pending) as this producer's first write
+            # (ENG-1231); see the note in handle(). Committed before
+            # streaming, so a refresh/reconnect mid-turn shows the question
+            # via /items.
+            await run_to_completion(start())
             first = True
+            completed_frame: str | None = None
             async for sse in format_responses_stream(
                 replies_as_stream_events(), model or "", event_sink,
             ):
+                event_type = self._sse_event_type(sse)
+                if first_take is not None and first_take_clears(event_type, sse):
+                    await first_take.clear(buffer)
                 if first:
                     # The formatter's created frame lacks conversation_id +
                     # harness; inject them like the in-process path does.
-                    sse = self._inject_created(sse, conv_id, harness_id, pending_message_id)
+                    sse = self._inject_created(sse, conv_id, harness_id, question_id, run_id=lifecycle.identity.run_id)
                     first = False
-                if self._sse_event_type(sse) == "response.completed":
-                    # Persist now — event_sink has already seen
-                    # every delta/event this turn produced, since the
-                    # formatter only yields its terminal frame after its
-                    # source is exhausted — so this turn's real id can ride
-                    # the frame the client's SSE reader actually stops at.
-                    # The unconditional persist(clean=True) below stays as a
-                    # fallback for a formatter that (today, never) returns
-                    # without yielding a terminal frame; it's a no-op here.
-                    assistant_msg = persist(clean=True)
-                    sse = self._inject_completion_id(
-                        sse, assistant_msg.id if assistant_msg else None
-                    )
+                    await buffer.append("sse", {"sse": sse})
+                    if first_take is not None:
+                        first_take.attach(buffer)
+                    continue
+                if event_type == "response.completed":
+                    # The formatter yields its terminal frame last, once its
+                    # source is exhausted, so event_sink has already seen
+                    # everything this turn produced. finish() sends it once
+                    # the answer is saved, carrying the saved row's id.
+                    completed_frame = sse
+                    continue
                 await buffer.append("sse", {"sse": sse})
-            persist(clean=True)
-            await buffer.close("completed")
+            # A Stop that lands here waits for the save and its frame, so the
+            # stream's terminal record always matches what the database holds.
+            await run_to_completion(finish(completed_frame))
         except _RemoteTurnFailed:
             message = failure.get("message") or GENERIC_TURN_ERROR_MESSAGE
             code = failure.get("code") or GENERIC_TURN_ERROR_CODE
@@ -1564,79 +3766,136 @@ class ResponsesHandler:
             # or support has nothing to search for.
             logger.warning(
                 "[responses] remote turn reported a failure for conversation %s "
-                "correlation_id=%s code=%s", conv_id, corr, code,
+                "correlation_id=%s error_code=%s", conv_id, corr, code,
                 extra={"request_id": corr},
             )
             # The producer keeps `reset_at` only for RESET_AT_CODES and only as
             # an offset-aware instant (`_remote_reset_at` in producer.py), so
             # it rides both the frame and the persisted event as sent.
             reset_at = failure.get("reset_at")
+            # Kept by the producer for budget_exceeded only, already validated.
+            budget_scope = failure.get("budget_scope")
+            budget_period = failure.get("budget_period")
+            budget_model = failure.get("budget_model")
+            # Kept by the producer for their own ENG-4186 codes only, already validated.
+            window = failure.get("window")
+            required_tier = failure.get("required_tier")
+            # The pod never got to retire a question it was blocked on.
+            collected_events.extend(cancelled_ask_user_retirements(collected_events))
             collected_events.append(response_failed_payload(
-                message, code, reset_at=reset_at, request_id=corr))
-            # Persist before building the frame — a client's SSE
-            # reader stops at response.failed, so any id has to ride this
-            # frame, not one after it.
-            assistant_msg = persist()
-            await buffer.append("sse", {"sse": response_failed_sse(
-                message, code, reset_at=reset_at, request_id=corr,
-                assistant_message_id=_message_id_str(assistant_msg),
-            )})
-            if code in CONTENT_REPAIR_CODES:
-                # ENG-1992: the remote/org path's twin of the streaming
-                # handler's repair — producer.py already classified this via
-                # remote_turn_error from the pod's scrubbed error string, so
-                # `code` alone is enough to act on here.
-                try:
-                    repaired = ConversationService(producer_session).repair_image_content(conv_id)
-                    logger.warning(
-                        "[responses] content validation error on remote conversation %s — "
-                        "repaired %d message(s) with image content: %s",
-                        conv_id, len(repaired), failure.get("error"),
-                    )
-                except Exception:
-                    logger.exception(
-                        "[responses] failed to repair conversation %s after remote content validation error",
-                        conv_id,
-                    )
-            await buffer.close("error")
+                message, code, reset_at=reset_at, budget_scope=budget_scope, budget_period=budget_period,
+                budget_model=budget_model, window=window, required_tier=required_tier, request_id=corr))
+
+            async def fail() -> None:
+                if code in CONTENT_REPAIR_CODES:
+                    # ENG-1992: the remote/org path's twin of the streaming
+                    # handler's repair. producer.py already classified this
+                    # via remote_turn_error from the pod's scrubbed error
+                    # string, so `code` alone is enough to act on here.
+                    # Repaired before the terminal record, so the next
+                    # question into this conversation reads the repaired
+                    # history. Never lets a repair failure mask the turn's
+                    # real outcome.
+                    try:
+                        async with conversation_writes(conv_id):
+                            repaired = await run_db(
+                                lambda session: ConversationService(session).repair_image_content(conv_id),
+                                scope=scope,
+                            )
+                        # A fixed label and the code only: the pod's error
+                        # text can quote the provider.
+                        logger.warning(
+                            "[responses] content validation error; "
+                            "repaired %d message(s) with image content: error_type=%s error_code=%s",
+                            len(repaired), remote_error_label(error=failure.get("error")), code,
+                            extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
+                    except Exception:
+                        logger.exception(
+                            "[responses] failed to repair the conversation after a remote content "
+                            "validation error", extra=log_context(conversation_id=conv_id),
+                        )
+                await end_turn("error", lambda message_id: response_failed_sse(
+                    message, code, reset_at=reset_at, budget_scope=budget_scope, budget_period=budget_period,
+                    budget_model=budget_model, window=window, required_tier=required_tier, request_id=corr,
+                    assistant_message_id=message_id,
+                ))
+
+            await run_to_completion(fail())
         except asyncio.CancelledError:
             if lifecycle.discarded:
                 # Same reasoning as _run_turn's discarded branch — see there.
+                # The artifacts the pod wrote are still recorded, as the
+                # in-process harness's `finally` records them.
                 logger.info("[responses] discarded remote turn %s — not persisting", conv_id)
+                await record_artifacts(completed_cleanly=False)
                 return
-            # Partial text generated before cancellation is persisted.
-            persist()
-            await buffer.close("cancelled")
-        except Exception:
-            logger.exception(
-                "[responses] remote turn failed for conversation %s correlation_id=%s",
-                conv_id, corr, extra={"request_id": corr},
-            )
-            collected_events.append(response_failed_payload(
-                GENERIC_TURN_ERROR_MESSAGE, GENERIC_TURN_ERROR_CODE, request_id=corr))
-            # Persist before building the frame — see the
-            # _RemoteTurnFailed branch above for why.
-            assistant_msg = persist()
-            await buffer.append("sse", {"sse": response_failed_sse(
-                GENERIC_TURN_ERROR_MESSAGE, GENERIC_TURN_ERROR_CODE, request_id=corr,
-                assistant_message_id=_message_id_str(assistant_msg),
-            )})
-            await buffer.close("error")
+            if buffer.is_closed:
+                # The cancel arrived while finish() saved the answer and wrote
+                # the terminal record, and waited for both. The turn is over.
+                return
+            interrupted = lifecycle.shutting_down or lifecycle.timed_out
+            if interrupted or lifecycle.stalled:
+                # Same split as _run_turn's branch; see there.
+                message, code = (
+                    (TURN_LOST_MESSAGE, TURN_LOST_CODE) if lifecycle.shutting_down
+                    else (INTERRUPTED_TURN_MESSAGE, GENERIC_TURN_ERROR_CODE) if interrupted
+                    else (STALLED_TURN_MESSAGE, STALLED_CODE)
+                )
+                collected_events.extend(cancelled_ask_user_retirements(collected_events))
+                collected_events.append(response_failed_payload(message, code, request_id=corr))
+                await run_to_completion(end_turn("interrupted", lambda message_id: response_failed_sse(
+                    message, code, request_id=corr, assistant_message_id=message_id,
+                )))
+                return
+            # Partial text generated before cancellation is persisted, with
+            # every question the Stop left open retired, and the Stop itself.
+            collected_events.extend(stopped_turn_events(collected_events))
+            await run_to_completion(end_turn("cancelled"))
+        except Exception as exc:
+            if isinstance(exc, PoolTimeoutError):
+                # No database connection freed in time. The frame says so with
+                # the wait, as a refused request's 503 does. friendly_turn_error
+                # answers a pool timeout at its first check, from the cached
+                # POOL_TIMEOUT alone, so it runs inline.
+                code, message = friendly_turn_error(exc)
+                retry_after = busy_retry_seconds()
+                extra: dict = {"retry_after": retry_after, "retry_at": retry_at_instant(retry_after)}
+                logger.warning(
+                    "[responses] remote turn for conversation %s correlation_id=%s found no free "
+                    "database connection", conv_id, corr, extra={"request_id": corr},
+                )
+            else:
+                code, message, extra = GENERIC_TURN_ERROR_CODE, GENERIC_TURN_ERROR_MESSAGE, {}
+                logger.exception(
+                    "[responses] remote turn failed",
+                    extra=log_context(request_id=corr, conversation_id=conv_id),
+                )
+            collected_events.extend(cancelled_ask_user_retirements(collected_events))
+            collected_events.append(response_failed_payload(message, code, request_id=corr, **extra))
+            # Saved before the frame is built: a client's SSE reader stops
+            # at response.failed, so any id has to ride this frame.
+            await run_to_completion(end_turn("error", lambda message_id: response_failed_sse(
+                message, code, request_id=corr, assistant_message_id=message_id, **extra,
+            )))
         finally:
+            if doc_tools is not None:
+                # Whichever way the turn ended, nothing more goes to its pod.
+                doc_tools.runner.close()
             await _seal_unterminated_buffer(
                 buffer, lifecycle, conv_id, request_id=corr
             )
-            # The session is only bound part-way into the try above, so a
-            # failure before that point leaves it None. Closing unguarded would
-            # raise here and mask the exception that actually ended the turn.
-            if producer_session is not None:
-                producer_session.close()
 
     async def _produce(self, **kwargs) -> None:
         # Detached task: bind the turn's org scope so every settings reader in the
         # harness/provider/publish subtree resolves this org's config.
-        with use_settings_scope(scope_from_principal(self.principal)):
-            await self._run_turn(**kwargs)
+        with use_settings_scope(scope_from_principal(self.principal)), use_live_app_launcher(self.principal):
+            try:
+                await self._run_turn(**kwargs)
+            finally:
+                # However the turn ended, the first take writes nothing more.
+                if kwargs.get("first_take") is not None:
+                    kwargs["first_take"].cancel()
 
     async def _run_turn(
         self,
@@ -1654,33 +3913,38 @@ class ResponsesHandler:
         trace_tags: list[str] | None = None,
         trace_metadata: dict[str, str] | None = None,
         lifecycle: TurnLifecycle | None = None,
+        first_take: FirstTake | None = None,
+        docs: bool = False,
     ) -> None:
         """Detached producer: run the turn and write events to the buffer.
 
-        Runs in its OWN DB session (it outlives the request). Persists the user
-        message (pending) as its first action so a mid-turn refresh shows the
-        question, reads history via get_ordered_messages (which excludes pending,
-        so the current input isn't double-fed), and on terminal finalizes the
-        pending flag + persists the assistant turn (ENG-1231). Never reaches the
-        HTTP response — readers tail the buffer.
+        Its database work runs as units (cowork.db.units), so it holds no
+        pooled connection while the model answers. The first unit saves the
+        question (pending) so a mid-turn refresh shows it, and loads the
+        conversation for the harness, which reads history (get_ordered_messages
+        leaves the pending row out, so the current input isn't double-fed) in
+        units of its own. The last unit saves the assistant turn and clears
+        the question's pending flag in one commit (ENG-1231). Both hold the
+        conversation's write lock.
+        Never reaches the HTTP response: readers tail the buffer.
         """
         lifecycle = lifecycle if lifecycle is not None else TurnLifecycle()
-        # Fresh session (outlives the request), scoped from the immutable
-        # principal captured at handler construction — never request state.
-        producer_session = ScopedSession(get_open_session(), scope_from_principal(self.principal))
+        # Scoped from the immutable principal captured at handler
+        # construction, never from request state.
+        scope = scope_from_principal(self.principal)
         collected_text: list[str] = []
         collected_events: list[dict] = []
         turn_rows: list[dict] = []
         persisted = False
         # Send time captured before the turn
         sent_at = datetime.now(timezone.utc)
-        pending_message_id: UUID | None = None
+        question_id: UUID | None = None
         # The in-process twin of _produce_remote's correlation id. Minted up
         # front so the failure branch and the seal below attach the SAME id the
         # log line carries. This path has no pod and so no correlation id of its
         # own to reuse — a desktop turn's only trace is the local log, which is
         # exactly the report this id exists to make possible.
-        corr = str(uuid4())
+        corr = lifecycle.identity.correlation_id
 
         def event_sink(event_type: str, data: dict) -> None:
             # Tool block-rows are for LLM-history persistence, not UI replay —
@@ -1694,70 +3958,164 @@ class ResponsesHandler:
             collected_events.append(data)
             accumulate_answer_text(collected_text, event_type, data)
 
-        def persist() -> Message | None:
+        async def persist() -> _SavedAnswer:
+            """Save the answer as it stands, once per turn, in one unit.
+
+            The flag is set and the collected parts copied here, on the event
+            loop, before the unit starts: the loop goes on appending to the
+            lists while the unit's thread reads its copies, and a later call
+            must not save the turn again. A turn whose question was never
+            saved has nothing to answer, so it saves nothing.
+            """
             nonlocal persisted
-            if persisted:
-                return None  # already persisted this turn — no new row to report
+            if persisted or question_id is None:
+                return _SavedAnswer()
             persisted = True
+            save = partial(
+                _save_answer,
+                lifecycle=lifecycle,
+                conversation_id=conv_id,
+                question_id=question_id,
+                text="".join(collected_text),
+                events=tuple(collected_events),
+                tool_rows=tuple(turn_rows),
+                harness=harness_id,
+            )
             try:
-                # Re-anchor before ANY write: the conversation may be gone
-                # (deleted mid-turn) or out of scope on this fresh session.
-                svc = ConversationService(producer_session)
-                svc.get_conversation(conv_id)
-                # The user message was already persisted (pending) at turn start
-                # (ENG-1231). Clear the flag first — even if save_assistant_turn
-                # early-returns on an empty turn — so the question rejoins replayed
-                # history; then persist the assistant turn. Scope to THIS turn's
-                # row so a completing turn can't absorb a pending row stranded by
-                # an earlier crashed turn into history. If the pending persist
-                # never succeeded (id unset), this turn owns no row — skip
-                # finalize rather than fall back to clearing every pending row.
-                if pending_message_id is not None:
-                    svc.finalize_pending(conv_id, pending_message_id)
-                return svc.save_assistant_turn(
-                    conv_id, "".join(collected_text), collected_events, harness=harness_id,
-                    tool_rows=turn_rows,
+                async with conversation_writes(conv_id):
+                    return _SavedAnswer(message_id=await run_db(save, scope=scope))
+            except PoolTimeoutError as exc:
+                logger.warning(
+                    "[responses] no database connection freed in time to save the turn for conversation %s",
+                    conv_id, extra={"request_id": corr},
                 )
-            except Exception:
+                return _SavedAnswer(failure=exc)
+            except Exception as exc:
                 logger.exception(
-                    "[responses] failed to persist turn for conversation %s", conv_id,
-                    extra={"request_id": corr},
+                    "[responses] failed to persist turn",
+                    extra=log_context(request_id=corr, conversation_id=conv_id),
                 )
+                return _SavedAnswer(failure=exc)
+
+        async def finish(completed_frame: str | None) -> None:
+            """Save the answer, then write the frame that reports it and the
+            terminal record: completed with the saved row's id, or failed when
+            the save failed, so the stream never says completed for an answer
+            the database does not hold."""
+            saved = await persist()
+            if lifecycle.discarded:
+                # Deleted while it saved: its buffer is gone, and writing a
+                # terminal record would recreate it for the next turn to tail.
+                return
+            if saved.failure is not None:
+                await buffer.append("sse", {"sse": _failed_frame_for(saved.failure, request_id=corr)})
+                await buffer.close("error")
+                return
+            if completed_frame is not None:
+                await buffer.append("sse", {"sse": self._inject_completion_id(completed_frame, saved.message_id)})
+            await buffer.close("completed")
+
+        async def end_turn(
+            reason: TerminalReason, failed_frame: Callable[[str | None], str] | None = None,
+        ) -> None:
+            """Save the answer as it stands, then write the failure frame, if
+            any, carrying the saved row's id, and the terminal record. The
+            cancel and error branches below run it under run_to_completion, so
+            a second Stop or a shutdown that lands during the save waits for
+            it, and the stream still ends the way this turn did."""
+            saved = await persist()
+            if lifecycle.discarded:
+                # Deleted while it saved: see finish().
+                return
+            if failed_frame is not None:
+                # Interrupted and error endings keep their own frame and
+                # terminal even when the save fails: boot recovery seals an
+                # `interrupted` turn, and an error keeps its own code.
+                await buffer.append("sse", {"sse": failed_frame(saved.assistant_message_id)})
+            elif saved.failure is not None:
+                # A Stop whose save failed says so, as finish() does.
+                await buffer.append("sse", {"sse": _failed_frame_for(saved.failure, request_id=corr)})
+                reason = "error"
+            await buffer.close(reason)
+
+        async def start() -> Conversation | None:
+            """The turn's first unit, under the conversation's write lock.
+            Run under run_to_completion: a cancel that lands while the unit
+            writes waits for it, so the branches below know the question it
+            saved and finalize it instead of leaving it pending."""
+            nonlocal question_id
+            async with conversation_writes(conv_id):
+                started = await run_db(
+                    partial(
+                        _start_turn, lifecycle=lifecycle, conversation_id=conv_id,
+                        content=original_content, sent_at=sent_at,
+                    ),
+                    scope=scope,
+                )
+            if started is None:
                 return None
+            question_id = started.question_id
+            await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
+            return started.conversation
 
         try:
-            conv = ConversationService(producer_session).get_conversation(conv_id)
-            # Persist the user message (pending) as the first thing this producer
-            # does (ENG-1231) — see the note in handle(). The harness reads history
-            # via get_ordered_messages, which excludes pending, so this write isn't
-            # replayed into the turn as duplicate context.
-            pending_message_id = ConversationService(producer_session).save_user_message(
-                conv_id, original_content, created_at=sent_at, pending=True,
-            ).id
+            conversation = await run_to_completion(start())
+            if conversation is None:
+                return
             harness = get_harness(harness_name)
+            # Keeps the turn alive while anton waits on a quiet model call. An
+            # installed anton without the tracker gives the ticker nothing to
+            # read, so it writes no frames (ModelWaitTicker._snapshot).
+            model_wait = ModelWaitTicker()
             stream = harness.stream_response(
-                conversation=conv, input=harness_input, model=model,
+                conversation=conversation, input=harness_input, model=model,
                 reasoning_effort=reasoning_effort, disabled_connections=disabled,
                 trace_tags=trace_tags, trace_metadata=trace_metadata,
+                # The cowork UI (scheduled turns show there too) renders a
+                # tool's message to the user, as on the remote path.
+                tool_messages=True,
+                model_wait=model_wait,
+                interactive=self.interactive,
+                ui_locale=self.ui_locale,
+                schedule_id=self.schedule_id,
+                docs=docs,
             )
             event_count = 0
-            async for sse_string in harness.formatter(stream, model, event_sink):
-                event_count += 1
-                sse_string = self._inject_created(sse_string, conv_id, harness_id, pending_message_id)
-                if self._sse_event_type(sse_string) == "response.completed":
-                    # Persist now, same reasoning as _produce_remote:
-                    # the formatter only yields its terminal frame once its
-                    # source is exhausted, so event_sink has already seen
-                    # everything this turn produced. The unconditional
-                    # persist() below stays as a fallback and is a no-op here.
-                    assistant_msg = persist()
-                    sse_string = self._inject_completion_id(
-                        sse_string, assistant_msg.id if assistant_msg else None
+            completed_frame: str | None = None
+            # The ticker stops before finish() or any branch below closes the
+            # buffer, so it can never write after the terminal record.
+            async with model_wait.running(buffer=buffer):
+                async for sse_string in harness.formatter(stream, model, event_sink, form_blocks=True):
+                    if lifecycle.discarded:
+                        # A frame sent after a turn delete's cancel landed, such
+                        # as the turn's memory record: the delete removed this
+                        # turn's buffer, and a write would recreate it for the
+                        # next turn at this number. The stream raises the
+                        # cancel on the next read.
+                        continue
+                    event_count += 1
+                    sse_string = self._inject_created(
+                        sse_string, conv_id, harness_id, question_id, run_id=lifecycle.identity.run_id,
                     )
-                await buffer.append("sse", {"sse": sse_string})
+                    event_type = self._sse_event_type(sse_string)
+                    if first_take is not None and first_take_clears(event_type, sse_string):
+                        await first_take.clear(buffer)
+                    if event_type == "response.completed":
+                        # The formatter yields its terminal frame last, once its
+                        # source is exhausted, so event_sink has already seen
+                        # everything this turn produced. finish() sends it once
+                        # the answer is saved, carrying the saved row's id.
+                        completed_frame = sse_string
+                        continue
+                    await buffer.append("sse", {"sse": sse_string})
+                    if event_count == 1 and first_take is not None:
+                        # After response.created, so the renderer has a turn
+                        # to put the take on.
+                        first_take.attach(buffer)
             logger.info("[responses] turn %s finished — %d events", conv_id, event_count)
-            persist()
-            await buffer.close("completed")
+            # A Stop that lands here waits for the save and its frame, so the
+            # stream's terminal record always matches what the database holds.
+            await run_to_completion(finish(completed_frame))
         except asyncio.CancelledError:
             if lifecycle.discarded:
                 # This cancellation came from a turn delete (registry.discard),
@@ -1769,21 +4127,43 @@ class ResponsesHandler:
                 # truncation. So drop the turn entirely.
                 logger.info("[responses] discarded turn %s — not persisting", conv_id)
                 return
-            # Nothing special is emitted on cancellation.
+            if buffer.is_closed:
+                # The cancel arrived while finish() saved the answer and wrote
+                # the terminal record, and waited for both. The turn is over.
+                return
+            # Shutdown and the watchdog win over a stall: the server ended the
+            # turn on its own, whatever the UI decided. A stall is saved as a
+            # failure with its own code, so a reload shows the stall card
+            # rather than a partial answer that reads like a Stop. Both pass
+            # their own frame to end_turn, so a failed save keeps that frame.
+            interrupted = lifecycle.shutting_down or lifecycle.timed_out
+            if interrupted or lifecycle.stalled:
+                message, code = (
+                    (TURN_LOST_MESSAGE, TURN_LOST_CODE) if lifecycle.shutting_down
+                    else (INTERRUPTED_TURN_MESSAGE, GENERIC_TURN_ERROR_CODE) if interrupted
+                    else (STALLED_TURN_MESSAGE, STALLED_CODE)
+                )
+                collected_events.extend(cancelled_ask_user_retirements(collected_events))
+                collected_events.append(response_failed_payload(message, code, request_id=corr))
+                await run_to_completion(end_turn("interrupted", lambda message_id: response_failed_sse(
+                    message, code, request_id=corr, assistant_message_id=message_id,
+                )))
+                return
             # The partial text and events generated before cancellation are persisted.
             # A question that was on screen when Stop was pressed never got its
             # `response.ask_user_answered` (see cancelled_ask_user_retirements),
             # so retire it here — otherwise the persisted log holds a published
-            # question that nothing in it ever closes.
-            collected_events.extend(cancelled_ask_user_retirements(collected_events))
-            persist()
-            await buffer.close("cancelled")
+            # question that nothing in it ever closes. The Stop's own terminal
+            # follows, so a reload shows the turn as stopped.
+            collected_events.extend(stopped_turn_events(collected_events))
+            await run_to_completion(end_turn("cancelled"))
             return
         except Exception as exc:
             # Resolve the model-403 info once and hand it to friendly_turn_error
             # so it isn't computed twice on this path (reused by the extras below).
             model_info = model_unavailable_info(exc)
-            friendly = friendly_turn_error(exc, model_info=model_info)
+            # Off the loop: the classification reads settings.
+            friendly = await run_on_unit_threads(partial(friendly_turn_error, exc, model_info=model_info))
             if friendly is not None:
                 code, message = friendly
                 logger.info(
@@ -1797,27 +4177,9 @@ class ResponsesHandler:
                 # nothing — so the id has to survive that level or the
                 # Reference they quote resolves to no line.
                 logger.exception(
-                    "[responses] turn failed for conversation %s correlation_id=%s",
-                    conv_id, corr, extra={"request_id": corr},
+                    "[responses] turn failed",
+                    extra=log_context(request_id=corr, conversation_id=conv_id),
                 )
-            if code in CONTENT_REPAIR_CODES:
-                # ENG-1992: the provider permanently rejected an image block in
-                # this conversation's stored history — repair the DATA once,
-                # here, rather than special-case every future replay. Never
-                # lets a repair failure mask the turn's real outcome; the
-                # user-facing message above already went out either way.
-                try:
-                    repaired = ConversationService(producer_session).repair_image_content(conv_id)
-                    logger.warning(
-                        "[responses] content validation error on conversation %s — "
-                        "repaired %d message(s) with image content: %s",
-                        conv_id, len(repaired), exc, extra={"request_id": corr},
-                    )
-                except Exception:
-                    logger.exception(
-                        "[responses] failed to repair conversation %s after content validation error",
-                        conv_id, extra={"request_id": corr},
-                    )
             # For an auth failure, tell the client which provider failed so it
             # offers the right action: "Reconnect" only for MindsHub (we can
             # re-provision the key in place), "Open Settings" for a BYOK key the
@@ -1830,7 +4192,7 @@ class ResponsesHandler:
                 # (no reconnectable flag), so the stream still closes cleanly.
                 try:
                     provider = _auth_failure_provider(
-                        get_user_settings(), getattr(exc, "role", None)
+                        await run_on_unit_threads(get_user_settings), getattr(exc, "role", None)
                     )
                     # An unattributable failure keeps the generic auth copy with
                     # no provider fields, rather than naming a provider that may
@@ -1865,6 +4227,26 @@ class ResponsesHandler:
                 _reset = gate_reset_at(exc)
                 if _reset is not None:
                     extra = {"reset_at": _reset}
+                # A spent plan window also says which one (ENG-4186), so the
+                # card can tell a five-hour pause from a weekly one.
+                if code == WINDOW_ALLOWANCE_EXHAUSTED_CODE:
+                    _window = gate_window(exc)
+                    if _window is not None:
+                        extra["window"] = _window
+            elif code == MODEL_NOT_IN_TIER_CODE:
+                # The tier that covers the model, so the card can offer that
+                # upgrade beside adding credits.
+                _tier = gate_required_tier(exc)
+                if _tier is not None:
+                    extra["required_tier"] = _tier
+            elif code == BUDGET_EXCEEDED_CODE:
+                # Whose budget is spent and its period, so the card can name them.
+                _budget = {
+                    "budget_scope": gate_budget_scope(exc),
+                    "budget_period": gate_budget_period(exc),
+                    "budget_model": gate_budget_model(exc),
+                }
+                extra = {key: value for key, value in _budget.items() if value is not None}
             elif code == RATE_LIMITED_CODE:
                 # Pass the server's own wait interval so the card can time-gate
                 # its Retry (ENG-1537). An ungated Retry re-sends a large
@@ -1889,6 +4271,11 @@ class ResponsesHandler:
                         "[responses] could not resolve the retry hint",
                         extra={"request_id": corr},
                     )
+            elif code == SERVER_BUSY_CODE:
+                # No database connection freed in time. The same time-gated
+                # Retry as rate_limited, with the pool's wait as the interval.
+                retry_after = busy_retry_seconds()
+                extra = {"retry_after": retry_after, "retry_at": retry_at_instant(retry_after)}
             elif code == PROVIDER_OVERLOADED_CODE:
                 # Transient-incident timeout (ENG-673): give the card the failing
                 # model AND the active provider, and flag whether the user is
@@ -1900,7 +4287,7 @@ class ResponsesHandler:
                 failed_model = overloaded_info[1] if overloaded_info else ""
                 extra = {"model": failed_model}
                 try:
-                    s = get_user_settings()
+                    s = await run_on_unit_threads(get_user_settings)
                     # The nudge keys on WHICH provider overloaded. anton passes the
                     # actual failing model (planning OR coding); map it back to its
                     # provider so a coding-model incident on a DIFFERENT provider
@@ -1927,10 +4314,12 @@ class ResponsesHandler:
             # Set after the branches above, each of which REPLACES `extra`
             # rather than adding to it — seeding it earlier would survive only
             # the unmapped path. Carried on every failure so the payload shape
-            # stays uniform, but only the unmapped branch tags its log line
-            # with the id, so a curated failure can reach the log with nothing
-            # to match a quoted reference against. The client renders it on
-            # the generic card alone, so there is nothing to quote for one.
+            # stays uniform. Both branches tag their log line with the id, but
+            # only the unmapped one does so above the deployed level floor:
+            # the curated line is INFO and staging/prod run at WARNING, so a
+            # curated failure's id can reach the log with nothing to match. The
+            # client renders it on the generic card alone, so there is nothing
+            # to quote for one anyway.
             extra["request_id"] = corr
             failed = response_failed_payload(message, code, **extra)
             # Append to collected_events BEFORE persisting — persist()
@@ -1939,15 +4328,46 @@ class ResponsesHandler:
             # an id; only the append/persist order relative to the SSE frame
             # below actually changed.
             collected_events.append(failed)
-            assistant_msg = persist()
-            await buffer.append("sse", {"sse": response_failed_sse(
-                message, code, **extra,
-                assistant_message_id=_message_id_str(assistant_msg),
-            )})
-            await buffer.close("error")
+
+            async def fail(*, error: BaseException) -> None:
+                """Repair the stored history when the turn's error asks for
+                it, then save the answer and write its frame. One step under
+                run_to_completion, so a Stop that lands during the repair
+                waits for both and the turn still ends with its own error.
+                `error` is passed in because Python unbinds `exc` when the
+                except block ends."""
+                if code in CONTENT_REPAIR_CODES:
+                    # ENG-1992: the provider permanently rejected an image block in
+                    # this conversation's stored history — repair the DATA once,
+                    # here, rather than special-case every future replay. Never
+                    # lets a repair failure mask the turn's real outcome; the
+                    # terminal frame below goes out either way.
+                    try:
+                        async with conversation_writes(conv_id):
+                            repaired = await run_db(
+                                lambda session: ConversationService(session).repair_image_content(conv_id),
+                                scope=scope,
+                            )
+                        # The class only: the provider filter would replace a
+                        # line that carries the error itself, count included.
+                        logger.warning(
+                            "[responses] content validation error; "
+                            "repaired %d message(s) with image content: error_type=%s",
+                            len(repaired), type(error).__name__,
+                            extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
+                    except Exception:
+                        logger.exception(
+                            "[responses] failed to repair the conversation after a content validation error",
+                            extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
+                await end_turn("error", lambda message_id: response_failed_sse(
+                    message, code, **extra, assistant_message_id=message_id,
+                ))
+
+            await run_to_completion(fail(error=exc))
         finally:
             await _seal_unterminated_buffer(buffer, lifecycle, conv_id, request_id=corr)
-            producer_session.close()
 
     @staticmethod
     def _sse_event_type(sse_string: str) -> str | None:
@@ -1972,6 +4392,8 @@ class ResponsesHandler:
         conversation_id: UUID,
         harness_id: str | None,
         user_message_id: UUID | None = None,
+        *,
+        run_id: str | None = None,
     ) -> str:
         """Inject conversation_id + harness into the response.created event so
         the client learns the canonical id and which agent generated this.
@@ -1989,9 +4411,11 @@ class ResponsesHandler:
             lines = sse_string.strip().split("\n")
             data_line = next(line for line in lines if line.startswith("data:"))
             payload = json.loads(data_line[5:])
-            if "conversation_id" in payload:
+            if "conversation_id" in payload and run_id is None:
                 return sse_string
-            payload["conversation_id"] = str(conversation_id)
+            payload.setdefault("conversation_id", str(conversation_id))
+            if run_id is not None:
+                payload["run_id"] = run_id
             if harness_id:
                 payload["harness"] = harness_id
             if user_message_id is not None:
@@ -2036,10 +4460,13 @@ class ResponsesHandler:
         collected_text: list[str] = []
         collected_events: list[dict] = []
         turn_rows: list[dict] = []
+        # The answer's figure_sources event, which the response carries too.
+        figure_sources: FigureSources | None = None
         # Send time captured before the turn
         sent_at = datetime.now(timezone.utc)
 
         def event_sink(event_type: str, data: dict) -> None:
+            nonlocal figure_sources
             if event_type == "response.turn_history":
                 # Id-checked even though we produced these ourselves: an
                 # unreplayable id here is permanent for the conversation, and
@@ -2048,10 +4475,16 @@ class ResponsesHandler:
                 return
             collected_events.append(data)
             accumulate_answer_text(collected_text, event_type, data)
+            if event_type == "response.figure_sources":
+                figure_sources = FigureSources.model_validate(data)
 
         try:
             async for _ in self._get_harness().formatter(stream, model, event_sink):
                 pass
+        except PoolTimeoutError:
+            # No database connection freed in time: the app answers 503 with
+            # the wait, not a turn failure.
+            raise
         except Exception as exc:
             # Mirror the streaming path: a recognised failure (e.g. an
             # unsupported image) surfaces its curated message with a 400;
@@ -2060,7 +4493,8 @@ class ResponsesHandler:
             # Minted here rather than up front like the streaming twin: this
             # path has no seal to feed, so a successful turn needs no id.
             corr = str(uuid4())
-            friendly = friendly_turn_error(exc)
+            # Off the loop: the classification reads settings.
+            friendly = await run_on_unit_threads(partial(friendly_turn_error, exc))
             if friendly is not None:
                 code, message = friendly
                 logger.info(
@@ -2072,27 +4506,42 @@ class ResponsesHandler:
                     # rationale — repair the conversation's stored history
                     # once here rather than special-case every future replay.
                     try:
-                        repaired = ConversationService(self.scoped).repair_image_content(conversation_id)
+                        async with conversation_writes(conversation_id):
+                            repaired = await run_db(
+                                lambda session: ConversationService(session).repair_image_content(conversation_id),
+                                scope=self.scope,
+                            )
+                        # The class only, as in the streaming twin.
                         logger.warning(
-                            "[responses] content validation error on conversation %s — "
-                            "repaired %d message(s) with image content: %s",
-                            conversation_id, len(repaired), exc,
-                            extra={"request_id": corr},
+                            "[responses] content validation error; "
+                            "repaired %d message(s) with image content: error_type=%s",
+                            len(repaired), type(exc).__name__,
+                            extra=log_context(request_id=corr, conversation_id=conversation_id),
                         )
                     except Exception:
                         logger.exception(
-                            "[responses] failed to repair conversation %s after content validation error",
-                            conversation_id, extra={"request_id": corr},
+                            "[responses] failed to repair the conversation after a content validation error",
+                            extra=log_context(request_id=corr, conversation_id=conversation_id),
                         )
                 # The ladder already produced a code; carry it instead of dropping
-                # it here. Same wire shape the streaming twin emits.
+                # it here. Same wire shape the streaming twin emits. The reset
+                # instant, the plan fields and the budget fields ride along for
+                # their own codes, as they do there.
                 raise HTTPException(
                     status_code=400,
-                    detail=response_failed_payload(message, code, request_id=corr),
+                    detail=response_failed_payload(
+                        message, code, request_id=corr,
+                        reset_at=gate_reset_at(exc) if code in RESET_AT_CODES else None,
+                        window=gate_window(exc) if code == WINDOW_ALLOWANCE_EXHAUSTED_CODE else None,
+                        required_tier=gate_required_tier(exc) if code == MODEL_NOT_IN_TIER_CODE else None,
+                        budget_scope=gate_budget_scope(exc) if code == BUDGET_EXCEEDED_CODE else None,
+                        budget_period=gate_budget_period(exc) if code == BUDGET_EXCEEDED_CODE else None,
+                        budget_model=gate_budget_model(exc) if code == BUDGET_EXCEEDED_CODE else None,
+                    ),
                 )
             logger.exception(
-                "[responses] turn failed for conversation %s correlation_id=%s",
-                conversation_id, corr, extra={"request_id": corr},
+                "[responses] turn failed",
+                extra=log_context(request_id=corr, conversation_id=conversation_id),
             )
             # Same shape as the 400 above: one body for every turn failure, so a
             # caller never has to branch on status to know how to read `detail`.
@@ -2104,48 +4553,74 @@ class ResponsesHandler:
             )
 
         assistant_text = "".join(collected_text)
+        harness_id = getattr(self._get_harness(), "id", None)
+
         # Persist the user message now — after the harness has read history for
         # this turn — so it isn't replayed into the turn as duplicate context.
-        user_message = ConversationService(self.scoped).save_user_message(
-            conversation_id, original_content, created_at=sent_at,
-        )
-        assistant_message = self._save_assistant_turn(
-            conversation_id, assistant_text, collected_events, turn_rows
-        )
+        def save_turn(session: ScopedSession) -> UUID:
+            service = ConversationService(session)
+            user_message = service.save_user_message(
+                conversation_id, original_content, created_at=sent_at,
+            )
+            assistant_message = service.save_assistant_turn(
+                conversation_id, assistant_text, collected_events,
+                harness=harness_id, tool_rows=turn_rows,
+            )
+            return _turn_anchor_id(user_message, assistant_message)
 
+        async with conversation_writes(conversation_id):
+            anchor_id = await run_db(save_turn, scope=self.scope)
+
+        # Same status and reason as the streamed response.completed.
+        final = next(
+            (e.get("response") for e in reversed(collected_events) if e.get("type") == "response.completed"),
+            None,
+        ) or {}
         return Response(
-            status=ResponseStatus.completed,
+            status=final.get("status") or ResponseStatus.completed,
+            incomplete_details=final.get("incomplete_details"),
             model=model,
-            output=[self._build_output(str(_turn_anchor_id(user_message, assistant_message)), assistant_text)],
+            output=[self._build_output(str(anchor_id), assistant_text, figure_sources=figure_sources)],
         )
 
-    def _save_assistant_turn(
-        self,
-        conversation_id: UUID,
-        text: str,
-        events: list[dict],
-        tool_rows: list[dict] | None = None,
-    ) -> Message | None:
-        harness_id = getattr(self._get_harness(), 'id', None)
-        return ConversationService(self.scoped).save_assistant_turn(
-            conversation_id, text, events, harness=harness_id, tool_rows=tool_rows,
-        )
-
-    def _build_harness_input(self, request: ResponsesRequest) -> list[dict]:
+    def _build_harness_input(
+        self, request: ResponsesRequest, *, session: ScopedSession, remote_docs: bool = False,
+    ) -> list[dict]:
         blocks: list[dict] = []
 
         # Resolve attachment_ids to image/file blocks
         if request.attachment_ids:
-            file_svc = FileService(self.scoped)
+            file_svc = FileService(session)
             for aid in request.attachment_ids:
                 try:
-                    content_type, filename, filepath = file_svc.get_file_content(UUID(aid))
-                except (ValueError, Exception):
+                    stored = file_svc.get_file_content(UUID(aid))
+                except PoolTimeoutError:
+                    # A full pool is not a missing attachment: dropping it would
+                    # run the turn without the file the user sent.
+                    raise
+                except Exception:
                     continue
-                if content_type and content_type.startswith("image/"):
-                    blocks.append(self._image_block(filepath, content_type))
+                if stored.content_type and stored.content_type.startswith("image/"):
+                    blocks.append(self._image_block(stored.path, stored.content_type))
                 else:
-                    blocks.append({"type": "file", "path": str(filepath), "filename": filename})
+                    blocks.append({"type": "file", "path": str(stored.path), "filename": stored.filename})
+
+        # The doc open beside the chat goes ahead of what the person typed, as
+        # data the agent reads ("this section" = their selection), not as part
+        # of their message: it is never saved with the user turn. Both blocks
+        # tell the agent to use the doc tools, so a remote turn carries them
+        # only when its pod gets those tools (remote_docs).
+        if _turn_has_doc(request, remote_docs=remote_docs):
+            if request.doc_context is not None:
+                blocks.append({"type": "text", "text": doc_context_block(request.doc_context.model_dump(exclude_none=True))})
+            if request.output == "doc":
+                blocks.append({"type": "text", "text": DOC_OUTPUT_NOTE})
+
+        if self.schedule_timezone is not None:
+            blocks.append({
+                "type": "text",
+                "text": run_clock_block(self.schedule_timezone, datetime.now(timezone.utc)),
+            })
 
         # Extract text input
         if isinstance(request.input, str):
@@ -2162,24 +4637,26 @@ class ResponsesHandler:
                                     blocks.append({"type": "text", "text": item.text})
                                 elif item.type == ContentType.file and item.file_id:
                                     try:
-                                        content_type, filename, filepath = FileService(self.scoped).get_file_content(UUID(item.file_id))
+                                        stored = FileService(session).get_file_content(UUID(item.file_id))
                                     except ValueError:
                                         raise HTTPException(status_code=404, detail=f"File {item.file_id!r} not found")
-                                    if content_type and content_type.startswith("image/"):
-                                        blocks.append(self._image_block(filepath, content_type))
+                                    if stored.content_type and stored.content_type.startswith("image/"):
+                                        blocks.append(self._image_block(stored.path, stored.content_type))
                                     else:
-                                        blocks.append({"type": "file", "path": str(filepath), "filename": filename})
+                                        blocks.append({"type": "file", "path": str(stored.path), "filename": stored.filename})
                     break
 
         return blocks or [{"type": "text", "text": ""}]
 
-    def _relink_attachments(self, client_session_id: str, conversation) -> None:
+    def _relink_attachments(
+        self, client_session_id: str, conversation, *, session: ScopedSession,
+    ) -> None:
         """Repoint attachments uploaded against a client-side session id to
         the conversation that actually got created, so the Task Uploads
         rail (which queries by the live conversation id) still finds them."""
         from cowork.services.files import attachment_purpose
 
-        moved = FileService(self.scoped).relink_purpose(
+        moved = FileService(session).relink_purpose(
             attachment_purpose(client_session_id),
             attachment_purpose(str(conversation.id)),
         )
@@ -2189,7 +4666,7 @@ class ResponsesHandler:
                 moved, client_session_id, conversation.id,
             )
 
-    def _resolve_project_id(self, request: ResponsesRequest) -> UUID:
+    def _resolve_project_id(self, request: ResponsesRequest, *, session: ScopedSession) -> UUID:
         """Project for a conversation being CREATED this turn.
 
         Only called on the creation paths: an existing conversation already
@@ -2197,9 +4674,15 @@ class ResponsesHandler:
         name it echoes can be stale after a project rename — resolving it
         eagerly used to 404 every later turn of the task (ENG-1028).
         """
-        service = ProjectService(self.scoped)
+        service = ProjectService(session)
         if request.project_id is not None:
-            return request.project_id
+            # An id outside the caller's scope answers like one that never
+            # existed. create_conversation anchors the parent too, but its
+            # ValueError would surface as a 500.
+            try:
+                return service.get_project(request.project_id).id
+            except ProjectNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=f"Project not found: {request.project_id}") from exc
         if request.project:
             try:
                 # Provisions the org's default when the name is `general` — a fresh
@@ -2224,10 +4707,6 @@ class ResponsesHandler:
         }
 
     @staticmethod
-    def _prompt_text(harness_input: list[dict]) -> str:
-        return " ".join(b["text"] for b in harness_input if b.get("type") == "text")
-
-    @staticmethod
     def _extract_original_content(request: ResponsesRequest) -> str | list:
         if isinstance(request.input, str):
             return request.input
@@ -2241,11 +4720,116 @@ class ResponsesHandler:
         return ""
 
     @staticmethod
-    def _build_output(item_id: str, text: str) -> ResponseOutput:
+    def _build_output(item_id: str, text: str, *, figure_sources: FigureSources | None = None) -> ResponseOutput:
         return ResponseOutput(
             id=item_id,
             status=ResponseStatus.completed,
             content=[ResponseOutputContent(text=text)],
+            figure_sources=figure_sources,
+        )
+
+
+async def stage_remote_workspace(*, conv_id: UUID, scope: TenantScope) -> None:
+    """Stage what a remote turn's pod reads from the shared mount
+    (ResponsesHandler._stage_remote_workspace_files), in a unit on the file
+    store's threads (run_efs_unit), before the pod runs. The browser and the
+    channel producers both stage here. Staging stuck on a slow file store
+    holds a file store slot from the caller's share, and file units together
+    hold at most EFS_UNIT_SLOTS of the database unit slots, so database units
+    keep the rest.
+
+    A full pool or a busy file store is not a missing file: PoolTimeoutError
+    and FilesystemBusy propagate, so the turn is refused rather than run
+    without what the user sent. Staging itself degrades on its own, so any
+    other failure is the unit's own connect or commit; it is logged, and the
+    turn runs without the staged files.
+    """
+    try:
+        await run_efs_unit(
+            partial(ResponsesHandler._stage_remote_workspace_files, conv_id=conv_id), scope=scope,
+        )
+    except (PoolTimeoutError, FilesystemBusy):
+        raise
+    except Exception:
+        logger.exception(
+            "[responses] failed to stage workspace files", extra=log_context(conversation_id=conv_id),
+        )
+
+
+async def save_turn_memory(
+    *,
+    conv_id: UUID,
+    entries: list,
+    principal: Principal | None,
+    scope: TenantScope,
+    request_id: str | None,
+) -> None:
+    """Apply what a remote turn's pod asked to remember, in a unit on the
+    file store's threads (run_efs_unit), as it arrives: the memory store
+    lives on the file store. The browser and the channel producers both save
+    memory here.
+
+    Never fails the turn: a lost memory is recoverable, a lost reply isn't.
+    A pool that frees no connection, or a file store that frees no slot,
+    within POOL_TIMEOUT drops the entries with a WARNING, and any other
+    failure with an ERROR.
+    """
+    if not entries:
+        return
+    try:
+        await run_efs_unit(
+            partial(
+                ResponsesHandler._persist_turn_memory,
+                conv_id=conv_id, entries=entries, principal=principal,
+            ),
+            scope=scope,
+        )
+    except (PoolTimeoutError, FilesystemBusy):
+        logger.warning(
+            "[responses] no database connection or file store slot freed in time to apply a turn's memory",
+            extra=log_context(request_id=request_id, conversation_id=conv_id),
+        )
+    except Exception:
+        logger.exception(
+            "[responses] failed to apply memory",
+            extra=log_context(request_id=request_id, conversation_id=conv_id),
+        )
+
+
+async def save_turn_compaction(
+    *,
+    conv_id: UUID,
+    data: dict,
+    seed_info: dict | None,
+    scope: TenantScope,
+    request_id: str | None,
+) -> None:
+    """Save the summary a remote turn's pod folded earlier history into, in a
+    unit, as it arrives: the cutoff names a message from an earlier turn, so
+    it stays correct even if this turn goes on to fail. The browser and the
+    channel producers both save compaction here.
+
+    Never fails the turn: without the summary the next turn replays in full.
+    A pool that frees no connection within POOL_TIMEOUT drops it with a
+    WARNING, and any other failure with an ERROR.
+    """
+    try:
+        await run_db(
+            partial(
+                ResponsesHandler._persist_remote_compaction,
+                conv_id=conv_id, data=data, seed_info=seed_info,
+            ),
+            scope=scope,
+        )
+    except PoolTimeoutError:
+        logger.warning(
+            "[responses] no database connection freed in time to save a turn's compaction",
+            extra=log_context(request_id=request_id, conversation_id=conv_id),
+        )
+    except Exception:
+        logger.exception(
+            "[responses] failed to persist history compaction",
+            extra=log_context(request_id=request_id, conversation_id=conv_id),
         )
 
 
@@ -2262,12 +4846,45 @@ class ResponsesHandler:
 SSE_KEEPALIVE_SECONDS = 20.0
 
 
-async def sse_from_buffer(buffer, from_seq: int = 0) -> AsyncGenerator[str, None]:
+def sse_from_buffer(
+    buffer, from_seq: int = 0, *, watching: tuple[str, int] | None = None,
+) -> AsyncGenerator[str, None]:
+    """``_sse_from_buffer``. With ``watching`` (conversation id, turn id) the
+    reader also counts as watching that turn while it streams, which holds
+    back the turn's "task finished" push (cowork.streaming.watchers). Where
+    push is off nothing reads that signal, so the stream skips recording it."""
+    if watching is None or not _push_reads_watchers():
+        return _sse_from_buffer(buffer, from_seq)
+    return _watched_sse_from_buffer(buffer, from_seq, watching)
+
+
+def _push_reads_watchers() -> bool:
+    from cowork.services.push.dispatch import push_enabled
+
+    return push_enabled()
+
+
+async def _watched_sse_from_buffer(
+    buffer, from_seq: int, watching: tuple[str, int],
+) -> AsyncGenerator[str, None]:
+    from cowork.streaming import watchers
+
+    async with watchers.watch(*watching) as held:
+        # aclosing: closing this generator closes the inner one at once, so
+        # its own finally (which settles the prefetch) runs before the watch
+        # is released.
+        async with aclosing(_sse_from_buffer(buffer, from_seq, held)) as frames:
+            async for frame in frames:
+                yield frame
+
+
+async def _sse_from_buffer(buffer, from_seq: int = 0, held=None) -> AsyncGenerator[str, None]:
     """Serialize a turn buffer to the SSE wire, replaying from ``from_seq``
     then live-tailing. Used by both the initial POST /responses stream
     (from_seq=0) and reconnects via GET /responses/tail. The terminal record
-    just ends the stream — the harness's own response.completed/failed frame
-    was already written as a normal record.
+    ends the stream — the harness's own response.completed/failed frame was
+    already written as a normal record. User Stop has no such frame, so its
+    terminal is turned into ``response.cancelled`` here.
 
     Emits a comment heartbeat whenever the buffer has been quiet for
     ``SSE_KEEPALIVE_SECONDS``, so an intermediary cannot mistake a pending
@@ -2297,6 +4914,10 @@ async def sse_from_buffer(buffer, from_seq: int = 0) -> AsyncGenerator[str, None
             # Checked BEFORE prefetching: the terminal record ends the stream,
             # so scheduling another __anext__() here would only be cancelled.
             if rec.is_terminal:
+                if held is not None:
+                    held.saw_end = True
+                if rec.data.get("reason") == "cancelled":
+                    yield sse_frame("response.cancelled", {"type": "response.cancelled"})
                 return
             pending = asyncio.ensure_future(records.__anext__())
             sse = rec.data.get("sse")

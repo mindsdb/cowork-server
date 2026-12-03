@@ -6,14 +6,22 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from cowork.coding import local_copy as local_copy_module
 from cowork.coding import workspace as workspace_module
 from cowork.coding.contracts import WorkspaceKind
-from cowork.coding.local_copy import LocalCopyError
-from cowork.coding.workspace import GitIdentityMissingError, GitRunner, GitUnavailableError, WorkspaceError, WorkspaceManager
+from cowork.coding.local_copy import CloneUnavailable, LocalCopyError
+from cowork.coding.workspace import (
+    GitIdentityMissingError,
+    GitRunner,
+    GitUnavailableError,
+    WorkspaceError,
+    WorkspaceManager,
+)
 from cowork.coding.workspace_key import managed_key
 from cowork.common.settings.app_settings import get_app_settings
 
@@ -31,6 +39,9 @@ def repository(tmp_path: Path) -> Path:
     git(repo, "init")
     git(repo, "config", "user.email", "cowork@example.invalid")
     git(repo, "config", "user.name", "Cowork Test")
+    # A commit starts a detached `git maintenance`, which since git 2.55 holds
+    # .git/objects/maintenance.lock after the commit returns.
+    git(repo, "config", "maintenance.auto", "false")
     (repo / "keep.txt").write_text("base\n", encoding="utf-8")
     (repo / "remove.txt").write_text("remove\n", encoding="utf-8")
     git(repo, "add", ".")
@@ -59,7 +70,7 @@ def test_prepare_uses_detached_worktree_and_preserves_dirty_source(tmp_path: Pat
     (repo / "source-only.txt").write_text("uncommitted\n", encoding="utf-8")
     manager = WorkspaceManager(tmp_path / "coding")
 
-    prepared = manager.prepare("session-1", str(repo), False)
+    prepared = manager.prepare("session-1", str(repo))
 
     assert prepared.kind == WorkspaceKind.git_worktree
     assert prepared.workspace_path != repo
@@ -72,7 +83,7 @@ def test_prepare_uses_detached_worktree_and_preserves_dirty_source(tmp_path: Pat
 def test_diff_includes_uncommitted_untracked_deleted_and_committed_changes(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-2", str(repo), False)
+    prepared = manager.prepare("session-2", str(repo))
     worktree = prepared.workspace_path
     (worktree / "keep.txt").write_text("changed\n", encoding="utf-8")
     (worktree / "new.txt").write_text("new\n", encoding="utf-8")
@@ -98,7 +109,7 @@ def test_diff_includes_uncommitted_untracked_deleted_and_committed_changes(tmp_p
 def test_review_file_actions_stage_unstage_and_discard(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-review", str(repo), False)
+    prepared = manager.prepare("session-review", str(repo))
     worktree = prepared.workspace_path
     (worktree / "keep.txt").write_text("changed\n", encoding="utf-8")
     (worktree / "new.txt").write_text("new\n", encoding="utf-8")
@@ -124,7 +135,7 @@ def test_review_file_actions_stage_unstage_and_discard(tmp_path: Path) -> None:
 def test_review_file_actions_reject_paths_outside_workspace(tmp_path: Path, path: str) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare(f"session-review-{len(path)}", str(repo), False)
+    prepared = manager.prepare(f"session-review-{len(path)}", str(repo))
 
     with pytest.raises(WorkspaceError, match="inside this task workspace"):
         manager.review_file_action(str(prepared.workspace_path), path, "discard")
@@ -133,7 +144,7 @@ def test_review_file_actions_reject_paths_outside_workspace(tmp_path: Path, path
 def test_diff_bounds_large_tracked_file_content(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-large", str(repo), False)
+    prepared = manager.prepare("session-large", str(repo))
     large = prepared.workspace_path / "large.txt"
     large.write_text("x" * (2 * 1024 * 1024 + 1), encoding="utf-8")
     git(prepared.workspace_path, "add", "large.txt")
@@ -147,7 +158,7 @@ def test_diff_bounds_large_tracked_file_content(tmp_path: Path) -> None:
 def test_untracked_symlink_diff_does_not_follow_external_content(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-symlink", str(repo), False)
+    prepared = manager.prepare("session-symlink", str(repo))
     secret = tmp_path / "outside-secret.txt"
     secret.write_text("must-not-appear-in-review\n", encoding="utf-8")
     link = prepared.workspace_path / "outside-link"
@@ -166,7 +177,7 @@ def test_untracked_symlink_diff_does_not_follow_external_content(tmp_path: Path)
 def test_diff_bounds_the_combined_inline_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-budget", str(repo), False)
+    prepared = manager.prepare("session-budget", str(repo))
     (prepared.workspace_path / "keep.txt").write_text("changed\n", encoding="utf-8")
     (prepared.workspace_path / "remove.txt").write_text("also changed\n", encoding="utf-8")
     monkeypatch.setattr(workspace_module, "MAX_TOTAL_DIFF_BYTES", 1)
@@ -182,7 +193,7 @@ def test_cleanup_snapshot_is_truncated_at_the_combined_patch_budget(
 ) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-snapshot-budget", str(repo), False)
+    prepared = manager.prepare("session-snapshot-budget", str(repo))
     (prepared.workspace_path / "keep.txt").write_text("changed\n", encoding="utf-8")
     (prepared.workspace_path / "large.bin").write_bytes(random.Random(0).randbytes(50_000))
     monkeypatch.setattr(workspace_module, "MAX_TOTAL_DIFF_BYTES", 4_096)
@@ -207,7 +218,7 @@ def test_cleanup_snapshot_keeps_only_the_note_when_the_first_file_exceeds_the_bu
 ) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-snapshot-oversized", str(repo), False)
+    prepared = manager.prepare("session-snapshot-oversized", str(repo))
     (prepared.workspace_path / "large.bin").write_bytes(random.Random(0).randbytes(50_000))
     monkeypatch.setattr(workspace_module, "MAX_TOTAL_DIFF_BYTES", 4_096)
 
@@ -227,7 +238,7 @@ def test_handoff_and_fork_move_a_patch_over_the_cleanup_budget_intact(
 ) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-handoff-budget", str(repo), False)
+    prepared = manager.prepare("session-handoff-budget", str(repo))
     (prepared.workspace_path / "keep.txt").write_text("from task\n", encoding="utf-8")
     (prepared.workspace_path / "new.bin").write_bytes(bytes(range(256)) * 20)
     monkeypatch.setattr(workspace_module, "MAX_TOTAL_DIFF_BYTES", 1)
@@ -246,19 +257,23 @@ def test_handoff_and_fork_move_a_patch_over_the_cleanup_budget_intact(
 def test_failed_snapshot_leaves_no_partial_patch_behind(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-snapshot-failure", str(repo), False)
+    prepared = manager.prepare("session-snapshot-failure", str(repo))
     (prepared.workspace_path / "keep.txt").write_text("changed\n", encoding="utf-8")
+
+    (prepared.workspace_path / "extra.txt").write_text("new\n", encoding="utf-8")
+    before = git(prepared.workspace_path, "status", "--porcelain")
 
     with pytest.raises(WorkspaceError):
         manager.cleanup("session-snapshot-failure", str(repo), str(prepared.workspace_path), prepared.kind, "no-such-rev")
 
+    assert git(prepared.workspace_path, "status", "--porcelain") == before
     assert list((tmp_path / "coding" / "snapshots" / "session-snapshot-failure").iterdir()) == []
 
 
 def test_apply_preflights_and_saves_recovery_patch(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-3", str(repo), False)
+    prepared = manager.prepare("session-3", str(repo))
     (prepared.workspace_path / "keep.txt").write_text("from task\n", encoding="utf-8")
     (prepared.workspace_path / "new.txt").write_text("new\n", encoding="utf-8")
 
@@ -272,10 +287,58 @@ def test_apply_preflights_and_saves_recovery_patch(tmp_path: Path) -> None:
     assert (repo / "new.txt").read_text(encoding="utf-8") == "new\n"
 
 
+def test_apply_leaves_the_task_diff_as_it_was_reviewed(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    prepared = manager.prepare("session-apply-diff", str(repo))
+    (prepared.workspace_path / "keep.txt").write_text("from task\n", encoding="utf-8")
+    (prepared.workspace_path / "new.txt").write_text("new\n", encoding="utf-8")
+    reviewed = manager.diff(str(prepared.workspace_path), prepared.base_revision)
+
+    manager.apply_to_source("session-apply-diff", str(repo), str(prepared.workspace_path), prepared.base_revision)
+
+    # The review panel recognises an applied change by its diff, so taking the
+    # handoff patch must not turn a new file into a staged one.
+    assert manager.diff(str(prepared.workspace_path), prepared.base_revision) == reviewed
+    assert git(prepared.workspace_path, "status", "--porcelain", "new.txt") == "?? new.txt"
+
+
+def test_apply_preserves_staged_deletion_with_a_working_copy(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    prepared = manager.prepare("staged-deletion", str(repo))
+    task = prepared.workspace_path
+    git(task, "rm", "--cached", "remove.txt")
+    (task / "remove.txt").write_text("kept on disk\n", encoding="utf-8")
+
+    manager.apply_to_source("staged-deletion", str(repo), str(task), prepared.base_revision)
+
+    assert (repo / "remove.txt").read_text(encoding="utf-8") == "kept on disk\n"
+    assert git(task, "status", "--porcelain", "--", "remove.txt") == "D  remove.txt\n?? remove.txt"
+
+
+def test_apply_preserves_partial_staging_beside_a_literal_bracket_filename(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    prepared = manager.prepare("literal-path", str(repo))
+    task = prepared.workspace_path
+    (task / "keep.txt").write_text("staged\n", encoding="utf-8")
+    git(task, "add", "keep.txt")
+    (task / "keep.txt").write_text("working copy\n", encoding="utf-8")
+    (task / "[k]eep.txt").write_text("literal filename\n", encoding="utf-8")
+
+    manager.apply_to_source("literal-path", str(repo), str(task), prepared.base_revision)
+
+    assert git(task, "show", ":keep.txt") == "staged"
+    assert git(task, "status", "--porcelain", "--", "keep.txt") == "MM keep.txt"
+    assert (repo / "keep.txt").read_text(encoding="utf-8") == "working copy\n"
+    assert (repo / "[k]eep.txt").read_text(encoding="utf-8") == "literal filename\n"
+
+
 def test_apply_conflict_does_not_partially_change_source(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-4", str(repo), False)
+    prepared = manager.prepare("session-4", str(repo))
     (prepared.workspace_path / "keep.txt").write_text("from task\n", encoding="utf-8")
     (repo / "keep.txt").write_text("from user\n", encoding="utf-8")
 
@@ -285,20 +348,18 @@ def test_apply_conflict_does_not_partially_change_source(tmp_path: Path) -> None
     assert (repo / "keep.txt").read_text(encoding="utf-8") == "from user\n"
 
 
-def test_non_git_folder_requires_isolation_and_uses_a_managed_copy(tmp_path: Path) -> None:
+def test_a_worktree_needs_a_git_repository_and_a_folder_is_never_copied(tmp_path: Path) -> None:
     folder = tmp_path / "plain"
     folder.mkdir()
     manager = WorkspaceManager(tmp_path / "coding")
-    with pytest.raises(WorkspaceError, match="Local folder isolation was not enabled"):
-        manager.prepare("direct-1", str(folder), False)
-
-    prepared = manager.prepare("direct-2", str(folder), True)
-    assert prepared.kind == WorkspaceKind.local_copy
-    assert prepared.workspace_path != folder.resolve()
-    assert prepared.workspace_path.is_dir()
+    with pytest.raises(WorkspaceError, match="Initialize Git to use a Worktree"):
+        manager.check_source(str(folder))
+    with pytest.raises(WorkspaceError, match="Initialize Git to use a Worktree"):
+        manager.prepare("direct-1", str(folder))
+    assert not (tmp_path / "coding" / "workspaces").exists() or not any((tmp_path / "coding" / "workspaces").iterdir())
 
 
-def test_repository_without_commits_uses_an_isolated_copy(tmp_path: Path) -> None:
+def test_a_repository_without_commits_cannot_start_a_worktree(tmp_path: Path) -> None:
     repo = tmp_path / "empty-repository"
     repo.mkdir()
     git(repo, "init")
@@ -306,18 +367,36 @@ def test_repository_without_commits_uses_an_isolated_copy(tmp_path: Path) -> Non
     manager = WorkspaceManager(tmp_path / "coding")
 
     inspection = manager.inspect(str(repo))
-    prepared = manager.prepare("unborn-1", str(repo), False)
-
     assert inspection.is_git is True
     assert inspection.revision is None
-    assert inspection.warning is None
-    assert prepared.kind == WorkspaceKind.local_copy
-    assert prepared.workspace_path != repo.resolve()
-    assert (prepared.workspace_path / "untracked.txt").read_text(encoding="utf-8") == "source\n"
-    assert manager.git_state(str(repo), str(prepared.workspace_path)).revision is None
+    with pytest.raises(WorkspaceError, match="Make a first commit to use a Worktree"):
+        manager.check_source(str(repo))
+    with pytest.raises(WorkspaceError, match="Make a first commit to use a Worktree"):
+        manager.prepare("unborn-1", str(repo))
 
 
-def test_unborn_repository_copy_never_reviews_or_hands_off_git_metadata(tmp_path: Path) -> None:
+def test_a_folder_without_git_or_commits_is_worked_in_place_without_review(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    (plain / "inner-repo").mkdir(parents=True)
+    git(plain / "inner-repo", "init")
+    empty = tmp_path / "empty-repository"
+    empty.mkdir()
+    git(empty, "init")
+    manager = WorkspaceManager(tmp_path / "coding")
+
+    for folder, repository_root, hint in ((plain, None, "Initialize Git"), (empty, empty.resolve(), "first commit")):
+        prepared = manager.prepare_in_place(str(folder))
+        assert prepared.kind == WorkspaceKind.direct_folder
+        assert prepared.workspace_path == folder.resolve()
+        assert prepared.repository_root == repository_root
+        assert prepared.base_revision is None
+        assert hint in (prepared.warning or "")
+    # A subfolder of a folder of repositories is its own folder, not a repository.
+    assert manager.in_place_root(str(plain / "inner-repo")) == (plain / "inner-repo").resolve()
+    assert manager.in_place_root(str(plain)) == plain.resolve()
+
+
+def test_an_existing_unborn_repository_copy_never_reviews_or_hands_off_git_metadata(tmp_path: Path) -> None:
     source = tmp_path / "repository-container"
     nested = source / "nested"
     nested.mkdir(parents=True)
@@ -325,7 +404,8 @@ def test_unborn_repository_copy_never_reviews_or_hands_off_git_metadata(tmp_path
     git(nested, "init")
     (nested / "file.txt").write_text("base\n", encoding="utf-8")
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("container-1", str(source), False)
+    # Folder copies are no longer made, but tasks that have one keep working.
+    prepared = manager._prepare_local_copy("container-1", source)
 
     assert prepared.kind == WorkspaceKind.local_copy
     git(prepared.workspace_path / "nested", "add", "file.txt")
@@ -346,7 +426,7 @@ def test_unborn_repository_copy_never_reviews_or_hands_off_git_metadata(tmp_path
 def test_cleanup_only_removes_the_managed_task_worktree(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-5", str(repo), False)
+    prepared = manager.prepare("session-5", str(repo))
     (prepared.workspace_path / "uncommitted.txt").write_text("discarded\n", encoding="utf-8")
 
     manager.cleanup(
@@ -359,6 +439,63 @@ def test_cleanup_only_removes_the_managed_task_worktree(tmp_path: Path) -> None:
     snapshot = tmp_path / "coding" / "snapshots" / "session-5" / "cleanup.patch"
     assert snapshot.is_file()
     assert "uncommitted.txt" in snapshot.read_text(encoding="utf-8")
+
+
+def test_cleanup_without_recovery_writes_no_patch_for_a_worktree(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    prepared = manager.prepare("session-6", str(repo), False)
+    (prepared.workspace_path / "uncommitted.txt").write_text("discarded\n", encoding="utf-8")
+
+    manager.cleanup(
+        "session-6", str(repo), str(prepared.workspace_path), prepared.kind, prepared.base_revision,
+        keep_recovery=False,
+    )
+
+    assert not prepared.workspace_path.exists()
+    assert not (tmp_path / "coding" / "snapshots" / "session-6").exists()
+
+
+def test_cleanup_without_recovery_removes_a_changed_copy_without_reading_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "plain"
+    source.mkdir()
+    (source / "notes.txt").write_text("v1\n", encoding="utf-8")
+    manager = WorkspaceManager(tmp_path / "coding")
+    prepared = manager._prepare_local_copy("copy-1", source)
+    (prepared.workspace_path / "notes.txt").write_text("v2\n", encoding="utf-8")
+    baseline = manager.local_copies.baselines_root / managed_key("copy-1")
+    assert baseline.is_dir()
+
+    def no_diff(_workspace: Path) -> list[str]:
+        raise AssertionError("deleting a task must not walk its copy")
+
+    monkeypatch.setattr(manager.local_copies, "diff", no_diff)
+    manager.cleanup(
+        "copy-1", str(source), str(prepared.workspace_path), WorkspaceKind.local_copy, None,
+        keep_recovery=False,
+    )
+
+    assert not prepared.workspace_path.exists()
+    assert not baseline.exists()
+    assert not (manager.local_copies.recovery_root / managed_key("copy-1")).exists()
+    assert (source / "notes.txt").read_text(encoding="utf-8") == "v1\n"
+
+
+def test_discard_recovery_removes_only_that_tasks_folder(tmp_path: Path) -> None:
+    manager = WorkspaceManager(tmp_path / "coding")
+    for task in ("gone", "kept"):
+        (manager.snapshots_root / task / "app" / "local-copy").mkdir(parents=True)
+        (manager.snapshots_root / task / "cleanup.patch").write_text("patch\n", encoding="utf-8")
+
+    manager.discard_recovery("gone")
+    manager.discard_recovery("never-existed")
+
+    assert not (manager.snapshots_root / "gone").exists()
+    assert (manager.snapshots_root / "kept" / "cleanup.patch").is_file()
+    with pytest.raises(WorkspaceError):
+        manager.discard_recovery("gone/app")
 
 
 def test_cleanup_refuses_unmanaged_paths(tmp_path: Path) -> None:
@@ -388,6 +525,31 @@ def test_git_runner_rejects_an_unavailable_working_directory_before_spawning(
         GitRunner().run(tmp_path / "missing", "status")
 
 
+@pytest.mark.parametrize(
+    ("platform", "expected_prefix"),
+    [
+        ("win32", ["git", "-c", "core.longpaths=true", "status"]),
+        ("darwin", ["git", "status"]),
+        ("linux", ["git", "status"]),
+    ],
+)
+def test_git_runner_enables_long_paths_only_on_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str, expected_prefix: list[str]
+) -> None:
+    calls: list[list[str]] = []
+
+    def record(argv: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(workspace_module.sys, "platform", platform)
+    monkeypatch.setattr(subprocess, "run", record)
+
+    GitRunner().run(tmp_path, "status")
+
+    assert calls == [expected_prefix]
+
+
 def test_local_folder_does_not_require_git_to_be_installed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -398,7 +560,7 @@ def test_local_folder_does_not_require_git_to_be_installed(
     manager = WorkspaceManager(tmp_path / "coding")
 
     inspection = manager.inspect(str(source))
-    prepared = manager.prepare("session-without-git", str(source), allow_direct_folder=True)
+    prepared = manager._prepare_local_copy("session-without-git", source)
 
     assert inspection.is_git is False
     assert prepared.kind == WorkspaceKind.local_copy
@@ -446,7 +608,7 @@ def test_a_local_copy_is_reviewable_and_applies_back_without_git(
     (source / "notes.txt").write_text("v1\n", encoding="utf-8")
     monkeypatch.setattr(subprocess, "run", missing_git)
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("session-review-without-git", str(source), allow_direct_folder=True)
+    prepared = manager._prepare_local_copy("session-review-without-git", source)
 
     (prepared.workspace_path / "notes.txt").write_text("v2\n", encoding="utf-8")
     (prepared.workspace_path / "added.txt").write_text("new\n", encoding="utf-8")
@@ -462,6 +624,68 @@ def test_a_local_copy_is_reviewable_and_applies_back_without_git(
     assert (source / "added.txt").read_text(encoding="utf-8") == "new\n"
 
 
+def prepared_copy(tmp_path: Path, key: str) -> tuple[Path, Path, WorkspaceManager]:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "notes.txt").write_text("v1\n", encoding="utf-8")
+    (source / "script.sh").write_text("echo hi\n", encoding="utf-8")
+    manager = WorkspaceManager(tmp_path / "coding")
+    prepared = manager._prepare_local_copy(key, source)
+    return source, prepared.workspace_path, manager
+
+
+def shift_mtime(path: Path) -> None:
+    # Force a distinct modification time so a test never depends on clock resolution.
+    info = path.stat()
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+
+
+def test_reviewing_an_untouched_local_copy_reads_no_file_content(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source, workspace, manager = prepared_copy(tmp_path, "stat-1")
+    monkeypatch.setattr(
+        local_copy_module.LocalCopyManager,
+        "_digest",
+        staticmethod(lambda path: pytest.fail(f"read {path}")),
+    )
+
+    assert manager.local_copies.diff(workspace) == []
+    assert manager.local_copies.preflight(source, workspace) == []
+
+
+def test_a_same_size_edit_is_reviewed_and_a_touch_alone_is_not(tmp_path: Path) -> None:
+    _source, workspace, manager = prepared_copy(tmp_path, "stat-2")
+    (workspace / "notes.txt").write_text("v2\n", encoding="utf-8")
+    shift_mtime(workspace / "notes.txt")
+    shift_mtime(workspace / "script.sh")
+
+    changed = manager.local_copies.diff(workspace)
+
+    assert [(item.path, item.status) for item in changed] == [("notes.txt", "M")]
+    assert "+v2" in changed[0].patch
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_a_mode_only_change_is_reviewed(tmp_path: Path) -> None:
+    _source, workspace, manager = prepared_copy(tmp_path, "stat-3")
+    (workspace / "script.sh").chmod(0o755)
+
+    assert [item.path for item in manager.local_copies.diff(workspace)] == ["script.sh"]
+
+
+def test_a_same_size_source_edit_still_stops_handoff(tmp_path: Path) -> None:
+    source, workspace, manager = prepared_copy(tmp_path, "stat-4")
+    (workspace / "notes.txt").write_text("v2\n", encoding="utf-8")
+    shift_mtime(workspace / "notes.txt")
+    (source / "notes.txt").write_text("v3\n", encoding="utf-8")
+    shift_mtime(source / "notes.txt")
+
+    with pytest.raises(LocalCopyError, match="changed outside the task: notes.txt"):
+        manager.local_copies.apply(source, workspace)
+    assert (source / "notes.txt").read_text(encoding="utf-8") == "v3\n"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="sockets and FIFOs are POSIX")
 def test_a_local_copy_skips_entries_a_copy_cannot_reproduce(tmp_path: Path) -> None:
     source = tmp_path / "plain"
@@ -472,7 +696,7 @@ def test_a_local_copy_skips_entries_a_copy_cannot_reproduce(tmp_path: Path) -> N
     os.mkfifo(data / "pipe.fifo")
     manager = WorkspaceManager(tmp_path / "coding")
 
-    prepared = manager.prepare("socket-1", str(source), allow_direct_folder=True)
+    prepared = manager._prepare_local_copy("socket-1", source)
     workspace = prepared.workspace_path
     baseline = manager.local_copies.baselines_root / managed_key("socket-1")
 
@@ -496,7 +720,7 @@ def test_fork_and_cleanup_survive_a_socket_made_inside_the_task(tmp_path: Path) 
     source.mkdir()
     (source / "notes.txt").write_text("v1\n", encoding="utf-8")
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("socket-2", str(source), allow_direct_folder=True)
+    prepared = manager._prepare_local_copy("socket-2", source)
     workspace = prepared.workspace_path
     # A task that runs a dev server leaves a socket in its own workspace.
     (workspace / "notes.txt").write_text("v2\n", encoding="utf-8")
@@ -517,6 +741,150 @@ def test_fork_and_cleanup_survive_a_socket_made_inside_the_task(tmp_path: Path) 
     assert not (recovery / "dev.sock").exists()
 
 
+def disable_clone(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, Path]]:
+    """Make every clone attempt report the filesystem as unable to clone."""
+    attempts: list[tuple[Path, Path]] = []
+
+    def unavailable(source: Path, target: Path) -> None:
+        attempts.append((source, target))
+        raise CloneUnavailable(45, "Operation not supported", str(source))
+
+    monkeypatch.setattr(local_copy_module, "_clone_tree", unavailable)
+    return attempts
+
+
+@pytest.mark.skipif(os.name == "nt", reason="sockets and FIFOs are POSIX")
+def test_a_local_copy_falls_back_to_a_byte_copy_when_the_filesystem_cannot_clone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = tmp_path / "plain"
+    (source / "nested").mkdir(parents=True)
+    (source / "nested" / "notes.txt").write_text("v1\n", encoding="utf-8")
+    (source / "link").symlink_to("nested/notes.txt")
+    bind_socket(source / "cli.sock")
+    attempts = disable_clone(monkeypatch)
+    manager = WorkspaceManager(tmp_path / "coding")
+
+    prepared = manager._prepare_local_copy("fallback-1", source)
+    workspace = prepared.workspace_path
+    baseline = manager.local_copies.baselines_root / managed_key("fallback-1")
+
+    assert len(attempts) == 2
+    for root in (workspace, baseline):
+        assert (root / "nested" / "notes.txt").read_text(encoding="utf-8") == "v1\n"
+        assert os.readlink(root / "link") == "nested/notes.txt"
+        assert not (root / "cli.sock").exists()
+    assert manager.local_copies.diff(workspace) == []
+
+
+def test_a_failed_clone_leaves_no_partial_tree_behind_the_byte_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = tmp_path / "plain"
+    source.mkdir()
+    (source / "notes.txt").write_text("v1\n", encoding="utf-8")
+
+    def partial_clone(_source: Path, target: Path) -> None:
+        target.mkdir()
+        (target / "stale.txt").write_text("half-cloned\n", encoding="utf-8")
+        raise CloneUnavailable(28, "No space left on device", str(_source))
+
+    monkeypatch.setattr(local_copy_module, "_clone_tree", partial_clone)
+    manager = WorkspaceManager(tmp_path / "coding")
+
+    prepared = manager._prepare_local_copy("partial-1", source)
+
+    assert sorted(path.name for path in prepared.workspace_path.iterdir()) == ["notes.txt"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="FIFOs and directory modes are POSIX")
+@pytest.mark.parametrize("clone", [True, False])
+def test_a_special_file_in_a_read_only_directory_is_skipped(
+    clone: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = tmp_path / "plain"
+    locked = source / "locked"
+    locked.mkdir(parents=True)
+    (locked / "notes.txt").write_text("v1\n", encoding="utf-8")
+    os.mkfifo(locked / "pipe.fifo")
+    locked.chmod(0o555)
+    if not clone:
+        disable_clone(monkeypatch)
+    manager = WorkspaceManager(tmp_path / "coding")
+    try:
+        prepared = manager._prepare_local_copy("locked-1", source)
+        baseline = manager.local_copies.baselines_root / managed_key("locked-1")
+        for root in (prepared.workspace_path, baseline):
+            assert (root / "locked" / "notes.txt").read_text(encoding="utf-8") == "v1\n"
+            assert not (root / "locked" / "pipe.fifo").exists()
+            # The copy keeps the source's directory mode.
+            assert stat.S_IMODE((root / "locked").stat().st_mode) == 0o555
+    finally:
+        for directory in tmp_path.rglob("locked"):
+            directory.chmod(0o755)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="directory modes are POSIX")
+def test_a_failed_copy_with_read_only_directories_can_be_retried(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = tmp_path / "plain"
+    locked = source / "locked"
+    locked.mkdir(parents=True)
+    (locked / "notes.txt").write_text("v1\n", encoding="utf-8")
+    locked.chmod(0o555)
+    manager = WorkspaceManager(tmp_path / "coding")
+    real_copy_tree = local_copy_module.LocalCopyManager._copy_tree.__func__
+    calls = 0
+
+    def fail_second_copy(cls, copy_source: Path, target: Path) -> None:
+        nonlocal calls
+        calls += 1
+        real_copy_tree(cls, copy_source, target)
+        if calls == 2:
+            raise OSError(28, "No space left on device", str(target))
+
+    try:
+        monkeypatch.setattr(local_copy_module.LocalCopyManager, "_copy_tree", classmethod(fail_second_copy))
+        with pytest.raises(WorkspaceError):
+            manager._prepare_local_copy("retry-1", source)
+        monkeypatch.undo()
+
+        # Both partial trees, read-only directories included, were removed.
+        prepared = manager._prepare_local_copy("retry-1", source)
+        assert (prepared.workspace_path / "locked" / "notes.txt").read_text(encoding="utf-8") == "v1\n"
+    finally:
+        for directory in tmp_path.rglob("locked"):
+            directory.chmod(0o755)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="clonefile is macOS only")
+def test_a_local_copy_on_apfs_is_a_copy_on_write_clone(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    source = tmp_path / "plain"
+    source.mkdir()
+    (source / "notes.txt").write_text("v1\n", encoding="utf-8")
+    real_clone = local_copy_module._clone_tree
+    cloned: list[Path] = []
+
+    def spy(clone_source: Path, target: Path) -> None:
+        real_clone(clone_source, target)
+        cloned.append(target)
+
+    monkeypatch.setattr(local_copy_module, "_clone_tree", spy)
+    monkeypatch.setattr(shutil, "copytree", lambda *_args, **_kwargs: pytest.fail("byte copy used on APFS"))
+    manager = WorkspaceManager(tmp_path / "coding")
+
+    prepared = manager._prepare_local_copy("clone-1", source)
+    baseline = manager.local_copies.baselines_root / managed_key("clone-1")
+    (prepared.workspace_path / "notes.txt").write_text("v2\n", encoding="utf-8")
+
+    assert cloned == [baseline, prepared.workspace_path]
+    # Copy-on-write: a task edit never reaches the source or the baseline.
+    assert (source / "notes.txt").read_text(encoding="utf-8") == "v1\n"
+    assert (baseline / "notes.txt").read_text(encoding="utf-8") == "v1\n"
+    assert [item.path for item in manager.local_copies.diff(prepared.workspace_path)] == ["notes.txt"]
+
+
 @pytest.mark.parametrize("failure", ["collected", "immediate"])
 def test_a_local_copy_that_fails_reports_the_path_it_failed_on(
     failure: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -534,10 +902,11 @@ def test_a_local_copy_that_fails_reports_the_path_it_failed_on(
             raise shutil.Error([(target, "managed-destination", "[Errno 28] No space left on device")])
         raise FileNotFoundError(2, "No such file or directory", target)
 
+    disable_clone(monkeypatch)
     monkeypatch.setattr(shutil, "copytree", failing_copytree)
 
     with pytest.raises(WorkspaceError, match="notes.txt") as raised:
-        manager.prepare("copy-fail-1", str(source), allow_direct_folder=True)
+        manager._prepare_local_copy("copy-fail-1", source)
 
     # The destination is a managed path under the coding root; a caller cannot
     # act on it, so it stays out of the message.
@@ -552,7 +921,7 @@ def test_handoff_refuses_to_replace_a_live_special_file_in_the_source(tmp_path: 
     bind_socket(data / "cli.sock")
     os.mkfifo(data / "pipe.fifo")
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("collide-1", str(source), allow_direct_folder=True)
+    prepared = manager._prepare_local_copy("collide-1", source)
 
     # Neither entry was copied, so a task file at the same path looks like a
     # clean addition to every manifest.
@@ -573,7 +942,7 @@ def test_handoff_refuses_a_source_entry_it_cannot_inspect(
     source.mkdir()
     (source / "notes.txt").write_text("v1\n", encoding="utf-8")
     manager = WorkspaceManager(tmp_path / "coding")
-    prepared = manager.prepare("inspect-1", str(source), allow_direct_folder=True)
+    prepared = manager._prepare_local_copy("inspect-1", source)
     (prepared.workspace_path / "notes.txt").write_text("v2\n", encoding="utf-8")
 
     blinded = source / "notes.txt"
@@ -605,10 +974,11 @@ def test_a_copy_error_with_shredded_arguments_still_becomes_a_task_error(
         # SameFileError shreds its message into a list of single characters.
         raise shutil.Error(list("'/a/notes.txt' and '/b/notes.txt' are the same file"))
 
+    disable_clone(monkeypatch)
     monkeypatch.setattr(shutil, "copytree", failing_copytree)
 
     with pytest.raises(WorkspaceError):
-        manager.prepare("shredded-1", str(source), allow_direct_folder=True)
+        manager._prepare_local_copy("shredded-1", source)
 
 
 def isolate_git_identity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:

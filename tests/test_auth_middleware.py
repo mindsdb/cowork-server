@@ -95,12 +95,38 @@ def test_options_preflight_is_allowed_without_token():
     assert res.headers.get("access-control-allow-origin") == ORIGIN
 
 
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"Access-Control-Request-Method": "GET"}, {"Origin": ORIGIN}],
+)
+def test_options_that_is_no_preflight_needs_the_token(headers):
+    """Only Origin and Access-Control-Request-Method together make a
+    preflight, which CORS answers before this layer; any other OPTIONS is an
+    ordinary request."""
+    assert _client().options("/api/v1/projects/", headers=headers).status_code == 401
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes only")
 def test_generated_token_file_is_private(tmp_path):
     env = tmp_path / ".env"
     token = ensure_auth_token(env)
     assert token and _read_token(env) == token
     assert stat.S_IMODE(env.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("empty_line", ["COWORK_AUTH_TOKEN=\n", "COWORK_AUTH_TOKEN = \t\n"], ids=["bare", "spaces"])
+def test_an_empty_token_line_never_reads_the_next_line(tmp_path, empty_line):
+    """An empty value is no token: the next line is never read as one, and the
+    token written in its place keeps that line."""
+    env = tmp_path / ".env"
+    env.write_text(f"{empty_line}ANTHROPIC_API_KEY=sk-example\n", encoding="utf-8")
+    assert _read_token(env) == ""
+
+    token = ensure_auth_token(env)
+
+    assert token and "ANTHROPIC_API_KEY" not in token
+    assert _read_token(env) == token
+    assert "ANTHROPIC_API_KEY=sk-example\n" in env.read_text(encoding="utf-8")
 
 
 def test_sync_auth_token_mirrors_and_is_idempotent(tmp_path):

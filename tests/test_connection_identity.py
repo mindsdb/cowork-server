@@ -8,9 +8,11 @@ while the app password is masked.
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
 from anton.core.datasources.data_vault import LocalDataVault
 
 from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings
+from cowork.db.scoped import LOCAL_SCOPE
 from cowork.services.connectors.connections import ConnectionsService
 from cowork.services.connectors.oauth import google as oauth_google
 from cowork.services.connectors.identity import (
@@ -23,6 +25,7 @@ from cowork.services.connectors.identity import (
     spec_secret_fields,
 )
 from cowork.services.connectors.persist import (
+    data_vault_at,
     persist_connection,
     set_connection_label,
 )
@@ -47,6 +50,13 @@ class TestDeriveConnectionName:
         assert (
             derive_connection_name("gmail", "service-account", creds)
             == "admin-acme-com"
+        )
+
+    def test_roam_research_uses_graph_name(self):
+        creds = {"api_token": "roam-graph-token-x", "graph_name": "MyGraph"}
+        assert (
+            derive_connection_name("roam_research", "graph-api-token", creds)
+            == "mygraph"
         )
 
     def test_oauth_method_has_no_name_from_returns_none(self):
@@ -245,8 +255,9 @@ class TestGetMaskingFallback:
     """The detail endpoint must mask secrets even for legacy records saved
     before secure_keys was persisted (via the name heuristic)."""
 
+    @pytest.mark.usefixtures("with_and_without_key_file")
     def test_legacy_record_without_secure_keys_is_masked(self, tmp_path, monkeypatch):
-        vault = LocalDataVault(tmp_path)
+        vault = data_vault_at(tmp_path)
         # Legacy save: no secure_keys written.
         vault.save(
             "gmail", "legacy",
@@ -257,6 +268,39 @@ class TestGetMaskingFallback:
         detail = svc.get("gmail", "legacy")
         assert detail.fields["email"] == "u@x.com"            # identity stays readable
         assert detail.fields["app_password"] == VAULT_KEEP_SENTINEL  # secret masked
+
+
+class TestNotionTileIdentity:
+    """A Notion connection's tile reads like HubSpot's: the workspace as the
+    title, the person's email as the subtitle."""
+
+    def _listed(self, tmp_path, monkeypatch, engine, fields):
+        vault = LocalDataVault(tmp_path)
+        vault.save(engine, "conn", {"_connector_id": engine, "_method": "mcp", **fields})
+        svc = ConnectionsService()
+        monkeypatch.setattr(svc, "_vault", lambda: vault)
+        [row] = [r for r in svc.list() if r.engine == engine]
+        return row
+
+    def test_notion_shows_the_workspace_and_the_email(self, tmp_path, monkeypatch):
+        row = self._listed(tmp_path, monkeypatch, "notion", {
+            "_user_label": "MindsDB", "account_name": "MindsDB",
+            "account_email": "user@example.com:4b08f533-211a-4df6-bc9e-13b4af1bf8a3",
+        })
+        assert row.user_label == "MindsDB"
+        assert row.display_name == "user@example.com"
+
+    def test_hubspot_reads_the_same_way(self, tmp_path, monkeypatch):
+        row = self._listed(tmp_path, monkeypatch, "hubspot", {
+            "_user_label": "MindsHub", "account_name": "MindsHub", "account_email": "user@example.com",
+        })
+        assert (row.user_label, row.display_name) == ("MindsHub", "user@example.com")
+
+    def test_notion_without_an_email_falls_back_to_the_workspace(self, tmp_path, monkeypatch):
+        row = self._listed(tmp_path, monkeypatch, "notion", {
+            "_user_label": "MindsDB", "account_name": "MindsDB", "account_email": "user-id-123:ws-1",
+        })
+        assert row.display_name == "MindsDB"
 
 
 class TestConnectionLabel:
@@ -338,6 +382,42 @@ class TestPersistConnectionSecretCarryForward:
 
         assert vault.read_record("google_ads", slug)["fields"]["developer_token"] == "NEW-TOKEN"
 
+    def test_another_account_under_the_same_name_does_not_get_the_first_accounts_secret(self, tmp_path):
+        vault = LocalDataVault(tmp_path)
+        first = {"account_email": "a@example.com", "access_token": "tok-a", "developer_token": "A-SECRET"}
+        first_slug = persist_connection("google_ads", "browser_oauth_builtin", "ads", first, vault=vault)
+
+        second = {"account_email": "b@example.com", "access_token": "tok-b"}
+        second_slug = persist_connection("google_ads", "browser_oauth_builtin", "ads", second, vault=vault)
+
+        assert second_slug != first_slug
+        second_fields = vault.read_record("google_ads", second_slug)["fields"]
+        assert "developer_token" not in second_fields
+        assert second_fields["access_token"] == "tok-b"
+        assert vault.read_record("google_ads", first_slug)["fields"]["developer_token"] == "A-SECRET"
+
+    def test_emails_that_derive_the_same_slug_do_not_share_a_secret(self, tmp_path):
+        vault = LocalDataVault(tmp_path)
+        first = {"account_email": "a.b@corp.com", "access_token": "tok-1", "developer_token": "FIRST-SECRET"}
+        first_slug = persist_connection("google_ads", "browser_oauth_builtin", "", first, vault=vault)
+
+        second = {"account_email": "a+b@corp.com", "access_token": "tok-2"}
+        second_slug = persist_connection("google_ads", "browser_oauth_builtin", "", second, vault=vault)
+
+        assert second_slug == f"{first_slug}-2"
+        assert "developer_token" not in vault.read_record("google_ads", second_slug)["fields"]
+
+    def test_a_form_save_under_a_colleagues_name_does_not_get_their_password(self, tmp_path):
+        vault = LocalDataVault(tmp_path)
+        first = {"host": "cache.internal", "port": "6379", "password": "first-password"}
+        first_slug = persist_connection("redis", "manual", "cache", first, vault=vault)
+
+        second = {"host": "cache.internal", "port": "6380"}
+        second_slug = persist_connection("redis", "manual", "cache", second, vault=vault)
+
+        assert second_slug != first_slug
+        assert "password" not in vault.read_record("redis", second_slug)["fields"]
+
 
 class TestDisplayName:
     """The card/detail display name: derived identity only (email/host) —
@@ -389,8 +469,9 @@ class TestDisplayName:
         assert by_name["a-x-com"] == "a@x.com"
         assert by_name["b-x-com"] == "b@x.com"
 
+    @pytest.mark.usefixtures("with_and_without_key_file")
     def test_get_surfaces_display_name_and_hides_label_field(self, tmp_path, monkeypatch):
-        vault = LocalDataVault(tmp_path)
+        vault = data_vault_at(tmp_path)
         persist_connection(
             "gmail", "app-password", "", {"email": "a@x.com", "app_password": "p"},
             label="Support", vault=vault,
@@ -401,11 +482,9 @@ class TestDisplayName:
         assert detail.display_name == "a@x.com"          # identity-only now
         assert "_label" not in detail.fields            # not rendered as a raw `_`-field row
         assert "label" not in detail.fields             # no longer echoed into fields
-        # persist_connection assigned a default user_label (the engine id) for
-        # this brand-new connection since only the legacy `label` was given,
-        # not `user_label` — the default takes precedence over the `_label`
-        # fallback because `_user_label` is present (non-empty) on the record.
-        assert detail.user_label == "gmail"
+        # No engine-id default is written, so the legacy `label` the caller
+        # gave is what titles the connection.
+        assert detail.user_label == "Support"
         assert detail.fields["app_password"] == VAULT_KEEP_SENTINEL  # still masked
 
 
@@ -428,6 +507,10 @@ class TestOAuthDefaultLabel:
 
     def test_returns_none_when_neither_present(self):
         assert oauth_default_label({}, "gmail") is None
+
+    def test_notion_label_stays_the_workspace(self):
+        fields = {"account_name": "MindsDB", "account_email": "user@example.com:ws-1"}
+        assert oauth_default_label(fields, "notion") == "MindsDB"
 
     def test_does_not_fall_back_to_synthetic_account_email_for_linear_supabase_posthog(self):
         # account_email is a synthetic composite placeholder for these three
@@ -522,7 +605,7 @@ class TestOAuthCallbackDedup:
             oauth_google._USERINFO_FETCHERS, "google_drive",
             lambda access_token: {"email": email, "name": "User"},
         )
-        svc.callback("google-drive", code="authcode", state=state, error="", settings=settings)
+        svc.callback("google-drive", code="authcode", state=state, error="", settings=settings, scope=LOCAL_SCOPE)
 
     def test_repeat_connection_same_account_dedups(self, monkeypatch, tmp_path):
         self._connect(monkeypatch, tmp_path, state="state-1", access_token="tok1", email="user@gmail.com")
@@ -634,18 +717,15 @@ class TestPersistConnectionUserLabel:
         suffix = slug.split("-", 1)[1]
         assert len(suffix) == 8
 
-    def test_new_connection_gets_default_label_when_none_passed(self, tmp_path):
-        # Without this, a connection saved via cowork with no explicit
-        # `user_label` in the request (the common case for a first-time
-        # "Connect Postgres" through the GUI) would end up with NO label at
-        # all — inconsistent with anton, where the CLI prompt always has a
-        # default and can never be skipped entirely.
+    def test_new_connection_without_a_label_stores_none(self, tmp_path):
+        # `_user_label` means "someone named this". Storing the engine id made
+        # new connections read "postgres", "postgres 2" as if a user chose it.
         vault = LocalDataVault(Path(tmp_path) / "vault")
         slug = persist_connection(
             "postgres", "host-port", "", {"host": "db.example.com"}, vault=vault,
         )
         record = vault.read_record("postgres", slug)
-        assert record["fields"]["_user_label"] == "postgres"
+        assert "_user_label" not in record["fields"]
 
     def test_editing_without_a_label_does_not_assign_one(self, tmp_path):
         # The `existing is None` guard on the default-label fix above: an

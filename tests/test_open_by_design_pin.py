@@ -1,10 +1,9 @@
-"""ENG-2094: the set of routes that answer with no credential at all, pinned.
+"""The set of routes that answer with no credential at all, pinned.
 
-Ported from auth's ``tests/unit/test_permission_declarations.py``
-(``_OPEN_BY_DESIGN_REASONS``, ENG-1563), which is the one mechanism of the
-three sibling front doors cowork-server did not have. The declaration in the
-route file says a route is open; nothing until now said the SET of open routes
-was reviewed. A pin closes that: route 13 cannot arrive without a diff that
+This is the open-by-design pin that MindsDB's sibling services already
+keep, the one mechanism of their front doors cowork-server did not have.
+The declaration in the route file says a route is open; nothing until now
+said the SET of open routes was reviewed. A pin closes that: route 13 cannot arrive without a diff that
 makes someone write down why, in the same commit, in a file whose only job is
 to be read.
 
@@ -19,17 +18,22 @@ that has stopped protecting anything, and a route with no entry is the case
 this exists for.
 
 Only ``OpenByDesign`` is pinned. The other non-identity declarations
-(``LoopbackOnly``, ``DesktopOnly``, ``LoopbackDesktopOnly``,
-``PlatformSignature``) each carry a check that refuses, so a route inheriting
-one of those from a router inherits a closed door. ``OpenByDesign`` is the
+(``DesktopOnly``, ``LoopbackDesktopOnly``, ``PlatformSignature``) each carry
+a check that refuses, so a route inheriting one of those from a router
+inherits a closed door. ``OpenByDesign`` is the
 only declaration where inheriting it is the hazard.
+
+A route that declares ``WindowProof`` and nothing else is pinned here too.
+Where no launch hand-off is held, the proof is a no-op and the route answers
+with no credential, and ``contradictory_routes`` keeps such a route from
+declaring ``OpenByDesign`` beside the proof.
 """
 from __future__ import annotations
 
 import pytest
 from fastapi.routing import APIRoute, APIWebSocketRoute
 
-from cowork.api.v1.permissions import OpenByDesign
+from cowork.api.v1.permissions import OpenByDesign, WindowProof
 from cowork.api.v1.route_walker import declared_permissions, route_key
 from cowork.server import create_app
 
@@ -41,19 +45,16 @@ from cowork.server import create_app
 #: that middleware were removed, it does not belong here.
 OPEN_BY_DESIGN_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/health/", ("GET",)): (
-        "the pre-auth readiness probe every client and the kubelet polls before "
-        "anything can authenticate"
+        "the pre-auth status probe every client polls before anything can "
+        "authenticate"
     ),
     ("/api/v1/health/live", ("GET",)): (
         "the kubelet's liveness probe, which has no identity headers to send "
         "and nowhere to get them; refusing it kills the pod"
     ),
-    ("/api/v1/connectors/specs/{connector_id}", ("GET",)): (
-        "a static connector-registry lookup; the same answer for every caller, "
-        "no tenant data and no secret"
-    ),
-    ("/api/v1/connectors/specs/match", ("POST",)): (
-        "a stateless token match against the same static registry"
+    ("/api/v1/health/ready", ("GET",)): (
+        "the kubelet's readiness probe, which has no identity headers to send "
+        "either; refusing it pulls every pod out of the service"
     ),
     ("/api/v1/connectors/oauth/{service}/callback", ("GET",)): (
         "the OAuth provider's own redirect target; the browser arrives with "
@@ -73,7 +74,8 @@ OPEN_BY_DESIGN_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/settings/logout", ("POST",)): (
         "a no-op in org mode; the desktop half is loopback-gated by "
-        "require_local_in_desktop_mode"
+        "require_local_in_desktop_mode and asks for the window proof while the "
+        "server holds the launch hand-off"
     ),
     ("/api/v1/settings/install-status", ("GET",)): "a hardcoded stub; there is nothing to expose",
     ("/api/v1/integrations", ("GET",)): "a hardcoded stub returning an empty list",
@@ -81,7 +83,47 @@ OPEN_BY_DESIGN_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "a hardcoded stub that ignores its input and answers 'not yet available'"
     ),
     ("/api/v1/scratchpad/cancel", ("POST",)): "a hardcoded stub",
-    ("/api/v1/browse/status", ("GET",)): "a hardcoded stub reporting the feature is off",
+    ("/api/v1/live-apps/{slot}/access", ("GET",)): (
+        "the credential is the visitor's viewer sign-in cookie, which the route "
+        "checks itself against the viewer sign-in and the slot's recorded launcher; "
+        "it answers only whether that visitor launched the app, and 404 with live "
+        "apps off"
+    ),
+    ("/api/v1/live-apps/{slot}/stopped-page", ("GET",)): (
+        "the credential is the visitor's viewer sign-in cookie, which the route "
+        "checks itself; it explains a stop only to the person who launched the "
+        "app, shows anyone else a plain refusal, and answers 404 with live apps off"
+    ),
+    ("/api/v1/live-apps/{slot}/stopped", ("POST",)): (
+        "a slot's report that its app ended, believed only from that slot's own "
+        "address and only for the boot id of the slot's running launch, which only "
+        "anton and the slot know; at most it marks that one launch stopped, and it "
+        "answers 404 with live apps off"
+    ),
+    ("/api/v1/live-apps/{slot}/preview/bootstrap", ("GET",)): (
+        "a trusted bootstrap document containing no credential or app data; "
+        "its parent must supply an owner-created intent before access can be checked"
+    ),
+    ("/api/v1/live-apps/{slot}/preview/authorize", ("GET",)): (
+        "a trusted sign-in bridge document containing no credential or app data; "
+        "only its separate POST can authorize a preview"
+    ),
+    ("/api/v1/live-apps/{slot}/preview/authorize", ("POST",)): (
+        "checks a secret owner-created intent, exact browser origin and viewer "
+        "cookie against the current launch before issuing a one-use grant"
+    ),
+    ("/api/v1/live-apps/{slot}/preview/exchange", ("POST",)): (
+        "requires the exact browser origin and a still-unused, unexpired "
+        "viewer-confirmed grant; consumption commits before a cookie is returned"
+    ),
+    ("/api/v1/live-apps/{slot}/preview/connect", ("POST",)): (
+        "requires the exact browser origin, matching secret intent and preview "
+        "cookie, then checks viewer identity, lease expiry and current launch"
+    ),
+    ("/api/v1/live-apps/{slot}/preview/revoke-viewer", ("GET",)): (
+        "can only revoke previews for the viewer identity independently verified "
+        "from the presented cookie; it grants no access or new credential"
+    ),
 }
 
 
@@ -92,7 +134,7 @@ def open_routes() -> set[tuple[str, tuple[str, ...]]]:
     for route in app.routes:
         if not isinstance(route, (APIRoute, APIWebSocketRoute)):
             continue
-        if {cls for cls in declared_permissions(route)} != {OpenByDesign}:
+        if {cls for cls in declared_permissions(route)} not in ({OpenByDesign}, {WindowProof}):
             continue
         path, methods = route_key(route)
         found.add((path, tuple(m for m in methods if m != "HEAD")))
@@ -138,11 +180,11 @@ def test_every_reason_stands_without_naming_a_layer_in_front(open_routes):
 def test_the_open_set_is_small_enough_to_read(open_routes):
     """A number someone notices moving.
 
-    mindshub_services pins its own route count for the same reason. The bound
+    Sibling services pin their own route counts for the same reason. The bound
     is deliberately loose — it is a tripwire for a bulk reclassification, not
     a budget to spend down.
     """
-    assert len(open_routes) <= 20, (
+    assert len(open_routes) <= 22, (
         f"{len(open_routes)} routes now answer with no credential. If that is "
         "right, raise the bound in the same commit that explains why."
     )

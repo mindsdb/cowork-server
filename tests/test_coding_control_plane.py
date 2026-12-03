@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
@@ -184,6 +185,21 @@ def project(local_computer_id: str) -> CodeProject:
     )
 
 
+def test_concurrent_first_starts_mint_one_local_computer(tmp_path: Path) -> None:
+    barrier = threading.Barrier(8)
+
+    def first_start(_: int) -> str:
+        barrier.wait()
+        return ControlPlaneService(tmp_path, capabilities()).local_computer.id
+
+    with ThreadPoolExecutor(8) as pool:
+        identifiers = set(pool.map(first_start, range(8)))
+
+    restarted = ControlPlaneService(tmp_path, capabilities())
+    assert identifiers == {restarted.local_computer.id}
+    assert [item.id for item in restarted.store.list_computers() if item.is_local] == [restarted.local_computer.id]
+
+
 def test_registration_is_one_use_and_computers_survive_restart(tmp_path: Path) -> None:
     service = ControlPlaneService(tmp_path, capabilities())
     registration_token = service.issue_registration_token()
@@ -363,6 +379,53 @@ def test_task_resource_snapshot_is_immutable_when_project_changes(tmp_path: Path
     assert task.execution_project is not None
     assert [(item.id, item.name) for item in task.execution_project.resources] == [("api", "API")]
     assert [item.id for item in service.runtime_project_for_task(task, remote.id).resources] == ["api"]
+
+
+def test_refreshing_task_commands_keeps_the_frozen_resource_scope(tmp_path: Path) -> None:
+    from cowork.coding.project_models import ProjectCommand
+
+    service = ControlPlaneService(tmp_path, capabilities())
+    remote, _ = register(service)
+    code_project = project(service.local_computer.id)
+    snapshot = service.create_task_run(
+        task_id="scoped-task",
+        title="Scoped task",
+        prompt="Only change the API",
+        project=code_project,
+        requested_resource_ids=["api"],
+        computer_id=remote.id,
+        engine_id="codex",
+    )
+
+    check = ProjectCommand(id="api-check", label="API check", argv=["npm", "test"], phase="validate")
+    serve = ProjectCommand(id="api-serve", label="API server", argv=["npm", "start"], phase="run")
+    code_project.resources[0].commands = [check, serve]
+    code_project.resources[0].name = "Renamed after task creation"
+    code_project.resources[0].source_url = "https://github.com/example/moved.git"
+    code_project.resources[1].commands = [ProjectCommand(id="notes-check", label="Notes", argv=["true"], phase="validate")]
+    code_project.resources.append(RepositoryResource(
+        id="web",
+        name="Web",
+        source_url="https://github.com/example/web.git",
+        commands=[ProjectCommand(id="web-check", label="Web", argv=["true"], phase="validate")],
+    ))
+
+    task = service.refresh_task_commands(snapshot.task.id, code_project)
+
+    assert task.execution_project is not None
+    # Commands arrive; every other frozen fact about the scope is untouched.
+    assert [(item.id, item.name) for item in task.execution_project.resources] == [("api", "API")]
+    assert task.execution_project.resources[0].source_url == "https://github.com/example/api.git"
+    assert [item.id for item in task.execution_project.resources[0].commands] == ["api-check", "api-serve"]
+    # Command execution reads the folders projection, so it must follow.
+    assert [item.id for item in task.execution_project.folders[0].commands] == ["api-check", "api-serve"]
+    assert task.resource_scope.resource_ids == ["api"]
+    stored = service.store.get_task(snapshot.task.id).execution_project
+    assert stored is not None
+    assert [[c.id for c in r.commands] for r in stored.resources] == [["api-check", "api-serve"]]
+
+    with pytest.raises(ValueError):
+        service.refresh_task_commands(snapshot.task.id, CodeProject(id="other", name="Other", resources=[]))
 
 
 def test_no_project_folder_task_is_kept_on_its_owning_computer(tmp_path: Path) -> None:
@@ -640,6 +703,31 @@ def test_cross_computer_recovery_recreates_only_portable_scoped_resources(tmp_pa
     assert migrated.computer_id == second_computer.id
     assert migrated.status == "pending"
     assert migrated.path == ""
+
+
+def test_restart_upgrades_the_local_run_limit_and_preserves_the_remote_limit(tmp_path: Path) -> None:
+    previous = ControlPlaneService(tmp_path, capabilities(max_runs=4))
+    remote, _ = register(previous, max_runs=1)
+
+    current = ControlPlaneService(tmp_path, ControlPlaneService.default_capabilities(["codex"], ["bash"]))
+    computers = {item.id: item for item in current.list_computers().items}
+
+    assert computers[previous.local_computer.id].capabilities.max_concurrent_runs is None
+    assert computers[remote.id].capabilities.max_concurrent_runs == 1
+
+
+def test_remote_worker_can_omit_its_run_limit(tmp_path: Path) -> None:
+    service = ControlPlaneService(tmp_path, capabilities())
+    worker = ComputerCapabilities(platform="linux", architecture="test", runtime_version="1", agent_engines=["codex"])
+    remote, _ = service.register_runtime(service.issue_registration_token(), "Worker", worker)
+    service.heartbeat(remote.id, active_run_count=4)
+
+    task = service.create_task_run(
+        task_id="next", title="Next", prompt="Continue", project=None,
+        requested_resource_ids=None, computer_id=remote.id, engine_id="codex",
+    )
+    assert task.run.computer_id == remote.id
+    assert task.run.status == RunStatus.queued
 
 
 def test_capacity_counts_only_computer_work_not_idle_task_history(tmp_path: Path) -> None:

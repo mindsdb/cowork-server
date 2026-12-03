@@ -1,11 +1,12 @@
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
-from typing import TYPE_CHECKING, Annotated, Any, Callable, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Callable, NamedTuple, get_args
 
 if TYPE_CHECKING:
     from cowork.db.scoped import TenantScope
@@ -13,16 +14,21 @@ if TYPE_CHECKING:
 from pydantic import Field, PrivateAttr, SecretStr, ValidationInfo, field_validator, model_validator
 
 from cowork.common.settings.app_settings import (
-    AGENT_ROLE_NAMES,
+    CATALOG_ROLE_NAMES,
     CODING_MODEL_DEFAULTS,
+    IMAGE_MODEL_DEFAULT,
+    IMAGE_ROLE,
     MINDS_FREE_MODEL,
     PLANNING_MODEL_DEFAULTS,
     ROLE_MODEL_DEFAULTS,
     ROUTER_MODEL_DEFAULTS,
+    LaunchEnvironmentSource,
     Settings,
     default_minds_url,
     get_app_settings,
 )
+from cowork.common.settings.runtime_credential import get_minds_credential
+from cowork.common.settings.secret_files import SecretFileSettingsSource
 
 
 class Provider(str, Enum):
@@ -219,6 +225,17 @@ def _enabled_aware_default(
             if served is not None:
                 return served
         return MINDS_FREE_MODEL
+    return _availability_adjusted(default, enabled_map)
+
+
+def _availability_adjusted(default: str | None, enabled_map: dict[str, bool]) -> str | None:
+    """``default``, moved off a model the availability map says cannot be used.
+
+    The desktop half of ``_enabled_aware_default``, and the whole rule for the
+    image role, which has no free model for org mode to fall back to: every
+    image alias bills the wallet, so a locked image default is kept (it is
+    refused with a top-up path) rather than swapped for a chat model.
+    """
     if not enabled_map:
         return default
     if default is None or enabled_map.get(default) is True:
@@ -374,6 +391,17 @@ class _OrgScoped:
 ORG = _OrgScoped()
 
 
+class _OperatorPinned:
+    """Annotated marker: the operator sets this for the whole deployment (the
+    model, its endpoint, memory and cost, and how the agent acts: act_first,
+    proactive_dashboards, inline_visuals), so a personal partition reads and
+    writes it on the global row and never keeps a row of its own. SecretStr
+    credentials are pinned regardless. Read by setting_is_operator_pinned."""
+
+
+PINNED = _OperatorPinned()
+
+
 def _harness_options() -> list[str]:
     from cowork.harnesses.base import available_harness_ids
     return available_harness_ids()
@@ -432,9 +460,9 @@ def _coding_engine_options() -> list[str]:
 # dashboards and publish_url), which is exactly the class of bug ENG-941/ENG-1125
 # retires.
 #
-# planning_model / coding_model are DELIBERATELY absent (ENG-739): a model in
-# .env is CLI-only and must never ride a bulk .env→DB sync, or a login /
-# token-refresh would re-pin a picker choice from a stale ``latest:`` line.
+# planning_model / coding_model / image_model are DELIBERATELY absent (ENG-739):
+# a model in .env is CLI-only and must never ride a bulk .env→DB sync, or a
+# login / token-refresh would re-pin a picker choice from a stale line.
 #
 # max_tool_rounds / max_continuations / max_turn_tokens are DELIBERATELY absent
 # too, for the
@@ -498,6 +526,10 @@ def normalize_provider_value(val: str, *, minds_key_present: bool) -> str:
 
 
 class UserSettings(Settings):
+    # A runtime token must disappear from a turn snapshot when the desktop
+    # clears it. Stored keys keep their normal snapshot semantics.
+    _runtime_minds_credential: bool = PrivateAttr(default=False)
+    _stored_minds_api_key: SecretStr | None = PrivateAttr(default=None)
     # The recommended-model catalog and per-provider model defaults are
     # global, application-level config and live in app_settings
     # (RECOMMENDED_MODELS / RECOMMENDED_PAIR / *_MODEL_DEFAULTS).
@@ -506,11 +538,20 @@ class UserSettings(Settings):
     def settings_customise_sources(
         cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
     ):
-        # Only local reads process env; a shared server's injected provider
-        # secrets would otherwise leak into every tenant's settings. Fail closed:
-        # anything not local is DB-only.
+        # Only local reads process env (live, then as captured at launch); a
+        # shared server's injected provider secrets would otherwise leak into
+        # every tenant's settings. Fail closed: anything not local is DB-only.
+        # A credential whose file the process environment names wins over the
+        # environment and every .env (cowork.common.settings.secret_files).
         if get_app_settings().tenancy_mode == "local":
-            return (init_settings, env_settings, dotenv_settings, file_secret_settings)
+            return (
+                init_settings,
+                SecretFileSettingsSource(settings_cls),
+                env_settings,
+                LaunchEnvironmentSource(settings_cls),
+                dotenv_settings,
+                file_secret_settings,
+            )
         return (init_settings,)
 
     # ── Provider / model settings ──
@@ -542,27 +583,27 @@ class UserSettings(Settings):
         title="MindsHub API Key",
         description="API key for MindsHub. Required if using MindsHub as a provider.",
     )
-    minds_url: Annotated[str, ORG] = Field(
+    minds_url: Annotated[str, ORG, PINNED] = Field(
         default_factory=default_minds_url,
         title="MindsHub URL",
         description="Base URL for the MindsHub API.",
     )
-    planning_provider: Annotated[Provider, ORG] = Field(
+    planning_provider: Annotated[Provider, ORG, PINNED] = Field(
         default_factory=_default_provider,
         title="Planning Provider",
         description="The provider to use for the reasoning/planning model.",
     )
-    planning_model: str | None = Field(
+    planning_model: Annotated[str | None, PINNED] = Field(
         default=None,
         title="Planning Model",
         description="The reasoning model used for planning. Defaults to the recommended model for the selected provider.",
     )
-    coding_provider: Annotated[Provider, ORG] = Field(
+    coding_provider: Annotated[Provider, ORG, PINNED] = Field(
         default_factory=_default_provider,
         title="Coding Provider",
         description="The provider to use for the coding model.",
     )
-    coding_model: str | None = Field(
+    coding_model: Annotated[str | None, PINNED] = Field(
         default=None,
         title="Coding Model",
         description="The coding model. Defaults to the recommended model for the selected provider.",
@@ -572,14 +613,14 @@ class UserSettings(Settings):
         title="Coding Agent",
         description="The agent engine used by the separate Code workspace.",
     )
-    coding_agent_model: str = Field(
+    coding_agent_model: Annotated[str, PINNED] = Field(
         default="gpt",
         min_length=1,
         max_length=256,
         title="Coding Agent Model",
         description="The MindsHub Inference model used by the selected coding agent.",
     )
-    planning_reasoning_effort: str | None = Field(
+    planning_reasoning_effort: Annotated[str | None, PINNED] = Field(
         default=None,
         title="Planning Reasoning Effort",
         description=(
@@ -588,7 +629,7 @@ class UserSettings(Settings):
             "models that advertise effort levels."
         ),
     )
-    coding_reasoning_effort: str | None = Field(
+    coding_reasoning_effort: Annotated[str | None, PINNED] = Field(
         default=None,
         title="Coding Reasoning Effort",
         description=(
@@ -596,17 +637,33 @@ class UserSettings(Settings):
             "model's default. Only meaningful for models that advertise effort levels."
         ),
     )
+    router_reasoning_effort: Annotated[str | None, PINNED] = Field(
+        default=None,
+        title="Routing & Summarization Reasoning Effort",
+        description=(
+            "Opaque reasoning-effort level for the router model, which runs "
+            "history summarization. The composer's per-task pick never applies "
+            "to it. None or empty sends no effort, which a model that doesn't "
+            "reason needs: it refuses any reasoning_effort. The route gate "
+            "shares the router's provider but runs resolved_gate_model, so the "
+            "effort is sent only while that is the router model: always on "
+            "openai-compatible, elsewhere only at the provider's default router "
+            "model. Choose an effort supported by the model and the deployment's "
+            "API. Some models require Responses for the gate's function tool, "
+            "and some reject 'none'. Cowork sends the configured effort unchanged."
+        ),
+    )
     # Router role: the cheap front-model that runs history summarization (and
     # later gates each turn, respond-vs-delegate). Selectable so a user can
     # point routing + summarization at a cheap model independently of the
     # coding (scratchpad) model. Falls back to the coding role in anton when
     # unset, so leaving these at defaults is behavior-preserving.
-    router_provider: Annotated[Provider, ORG] = Field(
+    router_provider: Annotated[Provider, ORG, PINNED] = Field(
         default_factory=_default_provider,
         title="Routing & Summarization Provider",
         description="The provider for the routing/summarization model.",
     )
-    router_model: str | None = Field(
+    router_model: Annotated[str | None, PINNED] = Field(
         default=None,
         title="Routing & Summarization Model",
         description=(
@@ -615,7 +672,22 @@ class UserSettings(Settings):
             "provider (see resolved_gate_model), except on openai-compatible, "
             "where this is the only model there is. Defaults to the recommended "
             "model for the selected provider (MindsHub → MindsHub Air; other "
-            "providers → their smallest model)."
+            "providers → their smallest model). Outside MindsHub mode it can be "
+            "set with the ROUTER_MODEL environment variable, meant for an own "
+            "inference provider: Settings hides the choice once turns are "
+            "routed by Jev or an own decision model."
+        ),
+    )
+    # Image role: the model the agent's generate_image tool and the scratchpad's
+    # image helper draw with. No provider of its own, because MindsHub is the
+    # only gateway that serves image models; Anton calls it with the MindsHub key
+    # and URL it already holds.
+    image_model: Annotated[str | None, PINNED] = Field(
+        default=None,
+        title="Image Model",
+        description=(
+            "The model used to generate and edit images. Defaults to the image model "
+            "MindsHub recommends."
         ),
     )
     harness: Annotated[str, _DynamicOptions(_harness_options), ORG] = Field(
@@ -656,6 +728,29 @@ class UserSettings(Settings):
         title="Show Counters",
         description="Show counters in the UI.",
     )
+    show_figure_sources: bool = Field(
+        default=True,
+        title="Show Figure Sources",
+        description="Mark each figure in an answer with the steps it came from, and flag figures with no source.",
+    )
+    schedule_keep_awake: bool = Field(
+        default=True,
+        title="Keep Awake For Scheduled Tasks",
+        description=(
+            "Keep the desktop from idle-sleeping while a scheduled task is running "
+            "or about to run."
+        ),
+    )
+    schedule_notify_failed: bool = Field(
+        default=True,
+        title="Notify On Failed Scheduled Runs",
+        description="Post a notice when one of your scheduled tasks fails or stops before finishing.",
+    )
+    schedule_notify_succeeded: bool = Field(
+        default=False,
+        title="Notify On Successful Scheduled Runs",
+        description="Post a notice when one of your scheduled tasks finishes successfully.",
+    )
     nav_title: str = Field(
         default="",
         title="Nav Title",
@@ -670,6 +765,11 @@ class UserSettings(Settings):
         default="",
         title="Nav Logo",
         description="Sidebar logo image as a data URI. Empty shows no logo.",
+    )
+    favicon: str = Field(
+        default="",
+        title="Browser Tab Icon",
+        description="Browser tab icon as a data URI. Empty uses the page's original icon.",
     )
     show_theme_toggle: bool = Field(
         default=True,
@@ -691,10 +791,52 @@ class UserSettings(Settings):
         title="Accent Variant",
         description="UI accent color variant.",
     )
-    memory_enabled: bool = Field(
+    memory_enabled: Annotated[bool, PINNED] = Field(
         default=True,
         title="Memory Enabled",
         description="Enable conversation memory.",
+    )
+    # The agent's browser. Untagged, so per-user in org mode and the single
+    # global row on desktop, like `hub_workspace_id`: whether the agent may use
+    # a browser is the person's own choice. Off by default while the browser
+    # is in beta; once on, it only does something where a browser is
+    # available, the browser router on the web or the desktop app's own
+    # browser (cowork.services.browser).
+    browser_enabled: bool = Field(
+        # Beta: off until the person turns it on in Settings.
+        default=False,
+        title="Browser Enabled",
+        description="Let the agent use a browser, shown beside the chat (beta).",
+    )
+    # Untagged like browser_enabled: the person's own choice. The app reads it
+    # (as browserApproveSteps) to decide whether a browser step waits for the
+    # person's approval. This server stores it, and a write of it as false
+    # stamps browser_approve_steps_off_at below.
+    browser_approve_steps: bool = Field(
+        default=True,
+        title="Approve Browser Steps",
+        description="Ask before the agent's browser steps run.",
+    )
+    # Untagged (user scope) like browser_approve_steps. SettingService
+    # (_stamp_approvals_off) stamps it, by this server's clock, on every write
+    # of browser_approve_steps as false, and the settings routes refuse a
+    # client's write of it. The app reads it as browserApproveStepsOffAt and
+    # approves for the person only a step held after it, by the `at_ms` this
+    # server puts on the step's event. "" until approvals first go off, and a
+    # string, not 0, so an unset stamp approves nothing.
+    browser_approve_steps_off_at: str = Field(
+        default="",
+        max_length=20,
+        title="Browser Approvals Off Since",
+        description="When the person last turned browser step approvals off, epoch milliseconds.",
+    )
+    # Untagged like browser_enabled. The app reads it (as
+    # browserOnlyWhenNeeded): on, the browser pane opens by itself only when
+    # it is the person's turn, and a turn's browser steps show as one row.
+    browser_only_when_needed: bool = Field(
+        default=True,
+        title="Show The Browser Only When Needed",
+        description="Show the agent's browser only when it needs the person.",
     )
     # `hub_workspace_id`, not `workspace_id`: in this repo `workspace` already
     # means a filesystem location (the per-conversation private directory, the
@@ -739,12 +881,12 @@ class UserSettings(Settings):
         title="Enable Claude Code in the Harness Picker",
         description="Offer Claude Code as a per-task harness choice in Coding Mode.",
     )
-    memory_mode: str = Field(
+    memory_mode: Annotated[str, PINNED] = Field(
         default="autopilot",
         title="Memory Mode",
         description="How memory is managed (autopilot or manual).",
     )
-    episodic_memory: bool = Field(
+    episodic_memory: Annotated[bool, PINNED] = Field(
         default=True,
         title="Episodic Memory",
         description="Enable episodic memory for conversations.",
@@ -754,12 +896,12 @@ class UserSettings(Settings):
         title="History Compaction",
         description="Replay anton's compacted summary + recent tail instead of full history each turn.",
     )
-    proactive_dashboards: bool = Field(
+    proactive_dashboards: Annotated[bool, PINNED] = Field(
         default=False,
         title="Proactive Dashboards",
         description="Enable proactive dashboard suggestions.",
     )
-    act_first: bool = Field(
+    act_first: Annotated[bool, PINNED] = Field(
         default=True,
         title="Act first, ask later",
         description=(
@@ -767,14 +909,101 @@ class UserSettings(Settings):
             "stopping to ask. Turn off for a more cautious, ask-first agent."
         ),
     )
+    # ENG-4904: anton teaches chart blocks, inline artifacts and widgets
+    # (ENG-4684) only where the host declares `inline_visuals`. The Cowork chat
+    # draws them, so on by default; off, none of it reaches the agent's loop.
+    inline_visuals: Annotated[bool, PINNED] = Field(
+        default=True,
+        title="Inline charts and widgets",
+        description=(
+            "Let the agent draw charts, diagrams and small interactive pages inside its "
+            "replies. Turn off to keep replies to text, tables and full artifacts."
+        ),
+    )
+    # One switch for every call to Jev on MindsHub: the route gate (jev_route)
+    # and anton's completion check (verifier_jev, overlaid in anton_harness).
+    # Off is the opt-out for organizations that cannot send conversation text
+    # to it; with no decision model of their own configured below, every turn
+    # on MindsHub then runs the full agent. Jev is billed like any MindsHub
+    # model; when MindsHub refuses a call (allowance spent, a restriction on the
+    # organization), the gate falls back to the LLM gate (jev_route.decide).
+    jev_decisions_enabled: Annotated[bool, ORG] = Field(
+        default=True,
+        title="Use Jev on MindsHub",
+        description=(
+            "Send each message and the recent conversation to Jev, MindsHub's decision model, "
+            "to decide whether your chosen model can answer it directly instead of running the "
+            "full agent. Jev also checks whether the agent finished its work. Turn off to have "
+            "every message run the full agent, unless you configure a decision model of your own."
+        ),
+    )
+    # Lets the agent's scratchpad label many texts at once with Jev through
+    # classify() and classify_yes_no(), instead of the chat model. Separate from
+    # jev_decisions_enabled. anton offers them only when its coding model runs on
+    # MindsHub, so on another provider this setting changes nothing.
+    jev_classify_enabled: Annotated[bool, ORG] = Field(
+        default=True,
+        title="Use Jev for classification",
+        description=(
+            "Let the agent sort many texts into categories, or answer a yes/no question about "
+            "each, with Jev, MindsHub's decision model, instead of your chosen model. Faster and "
+            "cheaper for large batches. Only available when the coding model runs on MindsHub."
+        ),
+    )
+    # A decision model of the organization's own, for teams that bring their
+    # own inference keys or cannot use Jev on MindsHub. Any endpoint taking
+    # TypeSafe's decision body works: TypeSafe's own (/v1/systemone), a
+    # gateway serving Jev (MindsHub's or Portkey's /v1/decisions), or a
+    # MindsHub account used only for decisions. Configured (URL and key both set), it
+    # routes every turn whatever the provider, and jev_decisions_enabled does
+    # not apply to it: setting it up is the opt-in.
+    decision_model_url: Annotated[str, ORG, PINNED] = Field(
+        default="",
+        title="Decision Model Endpoint",
+        description=(
+            "Full URL of your decision model's endpoint, which must take TypeSafe's decision "
+            "request (model, state, questions), for example https://api.typesafe.ai/v1/systemone."
+        ),
+    )
+    decision_model_api_key: SecretStr | None = Field(
+        default=None,
+        title="Decision Model API Key",
+        description="API key for your own decision model.",
+    )
+    decision_model: Annotated[str, ORG, PINNED] = Field(
+        default="jev",
+        title="Decision Model",
+        description="The model name your decision endpoint expects.",
+    )
+    first_take_enabled: bool = Field(
+        default=True,
+        title="Instant first take",
+        description=(
+            "While the agent works, show a quick reply on the fast model saying "
+            "what it is about to do, until the agent starts writing."
+        ),
+    )
+    # Off: turns run to the deployment defaults of the budgets below
+    # (``effective_turn_limits``), whatever is stored for them. A stored budget
+    # row is kept, so turning the switch back on restores it.
+    # ``enable_limits_for_saved_budgets`` turns it on wherever a budget row was
+    # saved before the switch existed.
+    limits_enabled: Annotated[bool, ORG, PINNED] = Field(
+        default=False,
+        title="Limit how much a task can do",
+        description=(
+            "Off: a task runs until it's done, up to a high safety limit where "
+            "it asks before going further. On: a task stops or asks at the "
+            "steps, auto-continues and tokens you set below."
+        ),
+    )
+
     # ── Advanced agent budgets ──
-    # Overlaid onto AntonSettings per conversation (anton_harness.harness);
-    # anton's own CLI defaults (25/3) are lower — Cowork deliberately runs
-    # with more headroom so long tasks finish without a mid-task check-in.
-    # Defaults come from app settings so hosted deployments (operator-paid
-    # inference, no Settings UI on web) can lower them via env without
-    # touching per-user rows.
-    max_tool_rounds: Annotated[int, ORG] = Field(
+    # Overlaid onto AntonSettings per conversation (anton_harness.harness).
+    # The defaults are safety limits that a normal task never reaches, the
+    # values anton's own defaults move to; they come from app settings so a
+    # deployment can change them via env without touching per-user rows.
+    max_tool_rounds: Annotated[int, ORG, PINNED] = Field(
         default_factory=lambda: get_app_settings().default_max_tool_rounds,
         ge=5,
         le=500,
@@ -788,7 +1017,7 @@ class UserSettings(Settings):
             "variable."
         ),
     )
-    max_continuations: Annotated[int, ORG] = Field(
+    max_continuations: Annotated[int, ORG, PINNED] = Field(
         default_factory=lambda: get_app_settings().default_max_continuations,
         ge=0,
         le=25,
@@ -802,24 +1031,21 @@ class UserSettings(Settings):
             "ANTON_MAX_CONTINUATIONS environment variable."
         ),
     )
-    max_turn_tokens: Annotated[int, ORG] = Field(
+    max_turn_tokens: Annotated[int, ORG, PINNED] = Field(
         default_factory=lambda: get_app_settings().default_max_turn_tokens,
         # Plain contiguous range. "No limit" in the UI is the TOP of it
         # (50_000_000), not a sentinel.
         #
-        # "No limit" is EFFECTIVELY, not literally, true — and the bound is
-        # closer than it looks. A turn makes about
-        # `max_tool_rounds x (max_continuations + 1)` LLM calls, which at THIS
-        # repo's defaults (50 x 6) is ~306 calls, so 50M is reached at ~163k per
-        # call — below the ~190k context a long conversation carries. At the
-        # maxima a user can set (500 x 25) it is ~13,000 calls and ~3.8k per
-        # call. So the step cap does NOT always land first; it merely always has
-        # so far. The largest turn in 30 days of production was 8.26M, because
-        # real turns end and compaction intervenes long before that shape.
+        # "No limit" is EFFECTIVELY, not literally, true. `max_tool_rounds`
+        # counts across the whole turn, continuations included, so a turn makes
+        # about `max_tool_rounds + max_continuations + 1` LLM calls: ~260 at
+        # the defaults, so 50M is reached at ~190k per call, the context a long
+        # conversation carries; ~530 at the maxima a user can set (500 + 26),
+        # so there the ceiling lands first on a long conversation. The largest
+        # turn in 30 days of production (2026-10-14) was 34.4M.
         # Do not restate this as "the ceiling can never fire at max" — an
         # earlier version of this comment did, using anton's own 25x3 defaults
-        # rather than Cowork's, which put the threshold at 480k per call and
-        # made it look unreachable.
+        # rather than Cowork's, which made it look unreachable.
         #
         # A 0-means-unlimited sentinel was built
         # and then removed — it needed a hole in the range, a validator to guard
@@ -843,8 +1069,8 @@ class UserSettings(Settings):
         description=(
             "The most tokens the agent may spend on one request before it "
             "pauses and checks in with you. On MindsHub, every token the agent "
-            "reads or writes counts against your credits or your free MindsHub "
-            "Air allowance, including tokens re-read from cache, so a task that "
+            "reads or writes counts against your credits or your "
+            "allowance, including tokens re-read from cache, so a task that "
             "gets stuck can use up a large share of either without finishing. "
             "Raise it if you routinely give the agent "
             "big jobs; lower it to cap what any single request can cost. "
@@ -852,7 +1078,7 @@ class UserSettings(Settings):
             "ANTON_MAX_TURN_TOKENS environment variable."
         ),
     )
-    publish_url: Annotated[str, ORG] = Field(
+    publish_url: Annotated[str, ORG, PINNED] = Field(
         default="",
         title="Publish URL",
         description="Base URL for publishing artifacts. When empty, derived from the MindsHub endpoint (api[.env].mindshub.ai → view[.env].mindshub.ai, else prod); set explicitly to override.",
@@ -886,37 +1112,37 @@ class UserSettings(Settings):
             "deployments skip entirely; see dev_setup._migrate_env_to_db_if_local.)"
         ),
     )
-    openai_base_url: Annotated[str, ORG] = Field(
+    openai_base_url: Annotated[str, ORG, PINNED] = Field(
         default="",
         title="OpenAI Base URL",
         description="Base URL for OpenAI-compatible providers.",
     )
-    model_mode: Annotated[str, ORG] = Field(
+    model_mode: Annotated[str, ORG, PINNED] = Field(
         default="default",
         title="Model Mode",
         description="Whether to use default or custom model assignments (default or custom).",
     )
-    model_overrides: Annotated[str, ORG] = Field(
+    model_overrides: Annotated[str, ORG, PINNED] = Field(
         default="{}",
         title="Model Overrides",
         description="JSON-encoded per-role provider/model overrides when model_mode is custom.",
     )
-    providers_json: Annotated[str, ORG] = Field(
+    providers_json: Annotated[str, ORG, PINNED] = Field(
         default="[]",
         title="Providers",
         description="JSON-encoded list of configured provider entries for the settings UI.",
     )
-    provider_status: Annotated[str, ORG] = Field(
+    provider_status: Annotated[str, ORG, PINNED] = Field(
         default="{}",
         title="Provider Status",
         description="JSON-encoded map of provider type → last connectivity-test status (ok|fail). Persisted so the Settings dots survive a reload.",
     )
-    provider_status_details: Annotated[str, ORG] = Field(
+    provider_status_details: Annotated[str, ORG, PINNED] = Field(
         default="{}",
         title="Provider Status Details",
         description="JSON-encoded map of provider type → last connectivity-test detail (e.g. an HTTP code).",
     )
-    minds_model_enabled: Annotated[str, ORG] = Field(
+    minds_model_enabled: Annotated[str, ORG, PINNED] = Field(
         default="{}",
         title="MindsHub Model Availability",
         description=(
@@ -932,10 +1158,11 @@ class UserSettings(Settings):
     # (org, user) scope in org mode. Auth resolves the org, workspace and team
     # model rules for each caller, so one member's restricted models are not
     # another's, and the org-wide `minds_model_enabled` above leaves them out.
-    # Only the org-mode listing writes it (`persist_org_model_availability`); a
-    # desktop install has one member and keeps its restrictions in
-    # `minds_model_enabled`.
-    minds_model_restricted: str = Field(
+    # A listing writes it in both modes (`persist_member_restrictions`). A
+    # desktop install has one member and also keeps its restrictions as `False`
+    # in `minds_model_enabled`; it stores the list so a failed listing can still
+    # say a model is restricted.
+    minds_model_restricted: Annotated[str, PINNED] = Field(
         default="[]",
         title="MindsHub Models Restricted For You",
         description=(
@@ -946,7 +1173,7 @@ class UserSettings(Settings):
         ),
     )
 
-    minds_role_defaults: Annotated[str, ORG] = Field(
+    minds_role_defaults: Annotated[str, ORG, PINNED] = Field(
         default="{}",
         title="MindsHub Role Defaults",
         description=(
@@ -958,9 +1185,27 @@ class UserSettings(Settings):
         ),
     )
 
+    # The image models' own availability map, apart from `minds_model_enabled`:
+    # the chat roles fall back to the first enabled entry of theirs, which must
+    # never be an image model, and the image role must never fall back to a chat
+    # model. Org-wide like that map, with the member's restricted ids laid over
+    # it the same way.
+    minds_image_model_enabled: Annotated[str, ORG, PINNED] = Field(
+        default="{}",
+        title="MindsHub Image Model Availability",
+        description=(
+            "JSON-encoded map of MindsHub image model id → enabled flag, cached "
+            "from /v1/models whenever recommended-models fetches it live. Lets the "
+            "image model resolve off a locked or retired model without a network "
+            "call in the turn path."
+        ),
+    )
+
     # Memoized parse of `minds_model_enabled` (see `_minds_enabled_map`). Not a
     # settings field — never validated or serialized.
     _enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
+    # Same, for `minds_image_model_enabled` (see `_minds_image_enabled_map`).
+    _image_enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
     # Same, for `minds_role_defaults` (see `_minds_role_default_map`).
     _role_default_cache: dict[str, str] | None = PrivateAttr(default=None)
 
@@ -1010,10 +1255,24 @@ class UserSettings(Settings):
         Parsed once per instance and memoized: this is called from
         ``apply_model_defaults`` and both ``resolved_*_model`` properties.
         """
-        if self._enabled_map_cache is not None:
-            return self._enabled_map_cache
+        if self._enabled_map_cache is None:
+            self._enabled_map_cache = self._parse_enabled_map(self.minds_model_enabled)
+        return self._enabled_map_cache
+
+    def _minds_image_enabled_map(self) -> dict[str, bool]:
+        """``_minds_enabled_map`` for the image models: id → enabled, or {}.
+
+        Sourced from ``minds_image_model_enabled``, refreshed the same way, with
+        this member's restricted ids laid over it the same way.
+        """
+        if self._image_enabled_map_cache is None:
+            self._image_enabled_map_cache = self._parse_enabled_map(self.minds_image_model_enabled)
+        return self._image_enabled_map_cache
+
+    def _parse_enabled_map(self, stored: str) -> dict[str, bool]:
+        """A stored availability map, with this member's restricted ids as ``False``."""
         try:
-            raw = json.loads(self.minds_model_enabled or "{}")
+            raw = json.loads(stored or "{}")
         except (ValueError, TypeError):
             raw = {}
         # Accept only real booleans. The map is written from real bools, but a
@@ -1031,16 +1290,15 @@ class UserSettings(Settings):
         restricted = self._minds_restricted_ids()
         if restricted:
             result = {k: (False if k in restricted else v) for k, v in result.items()}
-        self._enabled_map_cache = result
         return result
 
     def _minds_restricted_ids(self) -> frozenset[str]:
         """The model ids this member's model rules restrict, or an empty set.
 
-        Sourced from ``minds_model_restricted``, which only the org-mode listing
-        writes. A value that is not a JSON list of non-empty strings reads as
-        empty: an unreadable restriction list must not lock models it never
-        named.
+        Sourced from ``minds_model_restricted``, which a listing writes
+        (``persist_member_restrictions``). A value that is not a JSON list of
+        non-empty strings reads as empty: an unreadable restriction list must
+        not lock models it never named.
         """
         try:
             raw = json.loads(self.minds_model_restricted or "[]")
@@ -1076,7 +1334,7 @@ class UserSettings(Settings):
             {
                 k: v
                 for k, v in raw.items()
-                if isinstance(k, str) and isinstance(v, str) and k in AGENT_ROLE_NAMES and v
+                if isinstance(k, str) and isinstance(v, str) and k in CATALOG_ROLE_NAMES and v
             }
             if isinstance(raw, dict)
             else {}
@@ -1136,7 +1394,21 @@ class UserSettings(Settings):
                 self._defaults_for_role("router", ROUTER_MODEL_DEFAULTS),
                 enabled_map,
             )
+        if self.image_model is None:
+            self.image_model = self._image_model_default()
         return self
+
+    def _image_model_default(self) -> str:
+        """The model the image role starts on: the catalog's declared default, else
+        the compiled one, adjusted for the image models' availability.
+
+        Never a chat model, in either tenancy mode. The chat roles' org-mode
+        fallback is the free chat model, and no image model is free, so the image
+        role keeps the desktop rule (``_availability_adjusted``): a locked default
+        stays and is refused with a top-up path.
+        """
+        declared = self._minds_role_default_map().get(IMAGE_ROLE) or IMAGE_MODEL_DEFAULT
+        return _availability_adjusted(declared, self._minds_image_enabled_map()) or declared
 
     def _has_key(self, p: Provider) -> bool:
         # Org mode mints a per-turn key, so minds-cloud is usable with nothing
@@ -1248,6 +1520,68 @@ class UserSettings(Settings):
             self._minds_enabled_map(),
             wallet_aware=True,
         )
+
+    @property
+    def resolved_image_model(self) -> str:
+        """The image model Anton is handed (``ANTON_IMAGE_MODEL``).
+
+        wallet_aware for the coding role's reason (ENG-1632): the image model runs
+        inside a tool call, where a pin the wallet cannot pay for, an admin
+        restricted, or MindsHub no longer serves fails every image with nothing
+        in Settings to explain it. Checked against the image models' own map, so
+        the fallback is always another image model. There is no provider switch
+        to honour, and the pick is never empty (``apply_model_defaults`` fills
+        it), so resolution never reaches the chat roles' default path.
+        """
+        default = self._image_model_default()
+        return _resolved_model(
+            Provider.MINDS_CLOUD,
+            Provider.MINDS_CLOUD,
+            self.image_model or default,
+            {Provider.MINDS_CLOUD.value: default},
+            self._minds_image_enabled_map(),
+            wallet_aware=True,
+        ) or default
+
+    @property
+    def image_model_for_agent(self) -> str | None:
+        """The image model to hand Anton and its scratchpads, or None to hand none.
+
+        Every image model here is a MindsHub alias, so one goes over only when
+        Anton's images go to MindsHub (``_images_go_to_mindshub``) and the cached
+        catalog lists an image model this member is not restricted from. A pick
+        follows the same rule: on another provider it would fail every image
+        call. A wallet-locked model is still handed over, since a top-up lifts it.
+        """
+        if not self._images_go_to_mindshub():
+            return None
+        available = self._minds_image_enabled_map()
+        if not available:
+            return None
+        model = self.resolved_image_model
+        restricted = self._minds_restricted_ids()
+        if model in restricted:
+            # Only reached with nothing enabled: prefer a wallet-locked model, else none.
+            return next((m for m in available if m not in restricted), None)
+        return model
+
+    def _images_go_to_mindshub(self) -> bool:
+        """Whether Anton sends image calls to MindsHub.
+
+        Mirrors anton's ``LLMClient.image_provider``: a role on MindsHub wins,
+        else the first role on an OpenAI-API endpoint, so with no MindsHub role
+        the images go elsewhere. Org mode turns always run on MindsHub.
+        """
+        if get_app_settings().tenancy_mode == "org":
+            return True
+        from cowork.services.providers import is_minds_host
+
+        for p in (self.resolved_planning_provider, self.resolved_coding_provider, self.resolved_router_provider):
+            if p is Provider.MINDS_CLOUD:
+                return True
+            if p is Provider.OPENAI_COMPATIBLE and is_minds_host(self.openai_base_url):
+                return True
+        return False
 
     @property
     def resolved_gate_model(self) -> str | None:
@@ -1362,6 +1696,68 @@ def setting_is_org_scoped(key: str) -> bool:
     return any(isinstance(m, _OrgScoped) for m in field.metadata)
 
 
+def setting_is_operator_pinned(key: str) -> bool:
+    """True for a key the operator sets for the whole deployment: the model and
+    provider choices, their endpoints and credentials, memory, the per-turn
+    budgets and the switch that applies them, and how the agent acts
+    (act_first, proactive_dashboards, inline_visuals).
+    SecretStr credentials are pinned structurally; other fields iff
+    tagged with the PINNED marker. A personal partition resolves these from the
+    global row, then the environment, and ignores a row of its own
+    (SettingService). Org mode routes them as setting_is_org_scoped says."""
+    field = UserSettings.model_fields.get(key)
+    if field is None:
+        return False
+    if UserSettings.field_is_sensitive(key):
+        return True
+    return any(isinstance(m, _OperatorPinned) for m in field.metadata)
+
+
+#: The per-turn budgets the ``limits_enabled`` switch governs.
+BUDGET_SETTING_KEYS: tuple[str, ...] = ("max_turn_tokens", "max_tool_rounds", "max_continuations")
+
+#: What a renderer that predates the switch stores when a budget field is
+#: cleared, its way to reset it: the old defaults.
+_PRE_SWITCH_RESET_VALUES: dict[str, int] = {
+    "max_turn_tokens": 1_250_000, "max_tool_rounds": 50, "max_continuations": 5,
+}
+
+
+def is_chosen_budget(key: str, value: str) -> bool:
+    """Whether a stored budget is a limit the user chose, so it turns the
+    limits switch on. A value equal to the old default is most likely a
+    pre-switch reset, which meant "use the default", so it doesn't."""
+    try:
+        return int(value) != _PRE_SWITCH_RESET_VALUES[key]
+    except (KeyError, ValueError):
+        return True
+
+
+class TurnLimits(NamedTuple):
+    max_turn_tokens: int
+    max_tool_rounds: int
+    max_continuations: int
+
+
+def default_turn_limits() -> TurnLimits:
+    """The deployment defaults (``COWORK_DEFAULT_MAX_*``): the safety limits a
+    turn runs to while ``limits_enabled`` is off."""
+    app = get_app_settings()
+    return TurnLimits(app.default_max_turn_tokens, app.default_max_tool_rounds, app.default_max_continuations)
+
+
+def effective_turn_limits(settings: UserSettings) -> TurnLimits:
+    """The budgets a turn runs with.
+
+    With ``limits_enabled`` off these are ``default_turn_limits()``, and stored
+    budget values are ignored, not deleted. With it on, they are the resolved
+    settings.
+    """
+    if settings.limits_enabled:
+        return TurnLimits(settings.max_turn_tokens, settings.max_tool_rounds, settings.max_continuations)
+    return default_turn_limits()
+
+
 _current_scope: ContextVar["TenantScope | None"] = ContextVar("settings_scope", default=None)
 
 
@@ -1384,13 +1780,61 @@ def current_settings_scope() -> "TenantScope | None":
     return _current_scope.get()
 
 
+@dataclass(frozen=True)
+class _TurnSettings:
+    """The settings a turn loaded once, and the scope they were loaded for."""
+
+    scope: "TenantScope"
+    settings: UserSettings
+
+
+_turn_settings: ContextVar["_TurnSettings | None"] = ContextVar("turn_settings", default=None)
+
+
+@contextmanager
+def use_turn_settings(scope: "TenantScope", settings: UserSettings):
+    """Serve ``settings`` to get_user_settings() calls for ``scope`` made in
+    this context, instead of reading the database again.
+
+    A turn loads its settings once, in its first database unit, and binds them
+    on the event loop around its gate and its producer's creation.
+    asyncio.create_task copies the context, so the producer task and the
+    worker threads it starts read the same snapshot. Bind it on the loop: a
+    worker thread runs in a copy of the context, so whatever it binds is gone
+    when it returns.
+
+    The one value not frozen is the MindsHub credential the desktop app hands
+    over at runtime: it is a short-lived token the desktop refreshes while a
+    turn runs, so each read overlays the current one, as a load does
+    (SettingService._raw_data).
+    """
+    token = _turn_settings.set(_TurnSettings(scope=scope, settings=settings))
+    try:
+        yield
+    finally:
+        _turn_settings.reset(token)
+
+
 def get_user_settings(scope: "TenantScope | None" = None) -> UserSettings:
     """Resolved settings for a scope: explicit arg, else ambient
     (use_settings_scope), else LOCAL_SCOPE. Unscoped resolves global rows only,
-    never another org's data. Loads fresh every call — no process-global cache."""
+    never another org's data. Loads fresh every call, except inside
+    use_turn_settings, which answers for its own scope with a copy of the
+    turn's snapshot. There is no process-global cache."""
     from cowork.db.scoped import LOCAL_SCOPE
 
     scope = scope or _current_scope.get() or LOCAL_SCOPE
+    turn = _turn_settings.get()
+    if turn is not None and turn.scope == scope:
+        # A copy, as a fresh load would be: a caller that changes the object
+        # it gets must not change what the next caller reads.
+        settings = turn.settings.model_copy()
+        live_minds_key = get_minds_credential()
+        if live_minds_key:
+            settings.minds_api_key = SecretStr(live_minds_key)
+        elif turn.settings._runtime_minds_credential:
+            settings.minds_api_key = turn.settings._stored_minds_api_key
+        return settings
     return _load_from_db(scope)
 
 

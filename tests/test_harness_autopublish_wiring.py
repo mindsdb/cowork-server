@@ -10,16 +10,18 @@ in every other test.
 
 Both must satisfy the same two properties:
 
-  * indexing runs in the `finally`, so an artifact is recorded on every exit —
-    and therefore the finally must contain no `await`, because an await there is
-    skipped on cancellation;
-  * publishing and carding run AFTER the finally, in the normal-completion path.
+  * an artifact is recorded on every exit. The in-process harness waits for
+    its `finally` cleanup through run_to_completion, so cancellation cannot
+    abandon its database unit. The remote producer records in
+    the end-of-turn step every other exit runs (`end_turn`, which a cancel
+    waits for), and after the reply stream on a clean finish, each record a
+    database unit;
+  * publishing and carding run only in the normal-completion path: after the
+    `finally` in process, after the reply stream ends without a raise remotely.
 
-Neither property has an observable form (their whole point is what happens when
-a turn is cancelled), which is why these tests inspect the source rather than
-behavior. Assertions are normalized (whitespace collapsed) and check the smallest
-distinctive fragment, so an equivalent-but-differently-spaced implementation stays
-green.
+The database and cancellation behavior also have dynamic coverage in
+test_turn_pool_connections. These assertions check the wiring and order, with
+whitespace normalized so formatting does not change their result.
 """
 from __future__ import annotations
 
@@ -56,17 +58,16 @@ def _norm(obj) -> str:
     return re.sub(r"\s+", " ", "\n".join(lines))
 
 
-# `_produce_remote`'s source includes its nested `replies_as_stream_events`,
-# which is where the remote turn's artifact flow lives.
+# `_run_remote_turn`'s source includes its nested `replies_as_stream_events`
+# and `end_turn`, which is where the remote turn's artifact flow lives.
 PRODUCERS = [
     pytest.param(h.AntonHarness.stream_response, id="in-process"),
-    pytest.param(r.ResponsesHandler._produce_remote, id="remote"),
+    pytest.param(r.ResponsesHandler._run_remote_turn, id="remote"),
 ]
 
 
-@pytest.mark.parametrize("producer", PRODUCERS)
-def test_publish_is_called_outside_the_finally_block(producer):
-    src = _norm(producer)
+def test_publish_is_called_outside_the_finally_block():
+    src = _norm(h.AntonHarness.stream_response)
     finally_at = src.index("finally:")
     call_at = src.index("publish_and_card_turn_artifacts(")
     yield_at = src.index("ArtifactCreated(")
@@ -76,37 +77,57 @@ def test_publish_is_called_outside_the_finally_block(producer):
     assert finally_at < call_at < yield_at
 
 
-@pytest.mark.parametrize("producer", PRODUCERS)
-def test_finally_block_contains_no_await(producer):
-    src = _norm(producer)
+def test_finally_cleanup_is_protected_from_cancellation():
+    src = _norm(h.AntonHarness.stream_response)
     # Slice from the finally to the publish call's own `await`, which is the
-    # first post-finally statement on both paths. `rindex` for the await so the
-    # slice stops at the token immediately preceding the call rather than at
-    # some earlier one inside the finally — of which there must be none anyway,
-    # which is exactly what this asserts.
+    # first post-finally statement on this path.
     finally_body = src[src.index("finally:"):src.rindex("await publish_and_card_turn_artifacts(")]
-    assert "await " not in finally_body
+    assert "await run_to_completion(record_turn_cleanup())" in finally_body
 
 
-@pytest.mark.parametrize("producer", PRODUCERS)
-def test_indexing_runs_in_the_finally(producer):
-    src = _norm(producer)
-    assert src.index("finally:") < src.index("index_turn_artifacts(")
+def test_indexing_runs_in_the_finally():
+    src = _norm(h.AntonHarness.stream_response)
+    assert src.index("finally:") < src.index("record_turn_cleanup())")
+
+
+def test_remote_producer_publishes_only_after_the_reply_stream_ends_cleanly():
+    """The record and the publish follow the reply loop, so a raise inside it
+    (a failure, a Stop) skips both; the record comes first, because the
+    publish reads the owners it writes."""
+    src = _norm(r.ResponsesHandler._run_remote_turn)
+    loop_at = src.index("async for kind, data in stream_remote_replies(")
+    record_at = src.index("changes = await record_artifacts(completed_cleanly=completed_cleanly, touched=pod_touched)")
+    publish_at = src.index("await publish_and_card_turn_artifacts(")
+    assert loop_at < record_at < publish_at < src.index("ArtifactCreated(")
+
+
+def test_remote_producer_records_artifacts_on_every_other_exit():
+    """Every exit that is not a clean finish ends through end_turn, whose
+    save records the artifacts before it saves the answer, and saves the
+    answer even when the record is cut. A deleted turn still records them
+    before it drops the rest."""
+    src = _norm(r.ResponsesHandler._run_remote_turn)
+    assert (
+        "try: await record_artifacts(completed_cleanly=False) "
+        "finally: saved = await persist(clean=False) return saved"
+    ) in src
+    assert "await record_artifacts(completed_cleanly=False) return" in src
 
 
 @pytest.mark.parametrize("producer", PRODUCERS)
 def test_pre_turn_snapshot_captures_content_mtimes(producer):
     src = _norm(producer)
-    assert "snapshot_artifact_state(" in src
+    # On a file store thread (run_efs), so it's named in a partial, not called.
+    assert "partial(snapshot_artifact_state," in src
     assert "before_mtimes" in src
 
 
 def test_remote_producer_breaks_rather_than_returns_on_completion():
     """`turn_completed` used to `return`, which would skip the publish/card block
-    now sitting after the try. The distinction is invisible to every other test:
+    sitting after the reply loop. The distinction is invisible to every other test:
     a `return` still streams the answer correctly, it just silently never
     publishes."""
-    src = _norm(r.ResponsesHandler._produce_remote)
+    src = _norm(r.ResponsesHandler._run_remote_turn)
     completed_at = src.index('elif kind == "turn_completed":')
     tail = src[completed_at:completed_at + 200]
     assert "break" in tail
@@ -115,7 +136,7 @@ def test_remote_producer_breaks_rather_than_returns_on_completion():
 
 def test_cards_exclude_self_heal_publishes():
     src = _norm(t.publish_and_card_turn_artifacts)
-    assert "cards_for_slugs(" in src
+    assert "partial( cards_for_slugs," in src
     # An edited (not new) artifact must get a card so its URL reaches the UI
     # without waiting for the next list fetch — hence the union with
     # `republished`. But INTERSECTED with the touched set: `republished` also holds

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import importlib.util
+import logging
 import os
 import re
 import sys
@@ -25,7 +26,7 @@ from cowork.coding.contracts import (
     RuntimePlatformStatus,
     TerminalShellPreference,
 )
-from cowork.coding.control_errors import ModelDiscoveryAuthenticationError
+from cowork.coding.control_errors import ModelDiscoveryAuthenticationError, ModelDiscoveryUnavailableError
 from cowork.coding.engines import codex_config, codex_events
 from cowork.coding.engines.base import (
     ApprovalHandler,
@@ -37,6 +38,7 @@ from cowork.coding.engines.base import (
     TerminalOutputHandler,
 )
 from cowork.coding.engines.codex_extensions import add_extension_response
+from cowork.coding.engines.codex_models import model_catalog
 from cowork.coding.processes import (
     TERMINAL_ENV_MARKER,
     executable_name,
@@ -47,10 +49,14 @@ from cowork.coding.processes import (
 from cowork.coding.redaction import redact_text, sanitize
 from cowork.common.settings.app_settings import get_app_settings
 
+logger = logging.getLogger(__name__)
 ADAPTER_VERSION = "1"
 
 _EXPECTED_ACTIVE_TURN = re.compile(r"expected active turn id `([^`]+)`")
 _TERMINAL_NOT_READY = "no active command/exec for process id"
+_REVIEWER_UNAVAILABLE = (
+    "Approve for me couldn't reach its reviewer, so commands that leave the sandbox will ask you in this task."
+)
 _TERMINAL_WRITE_READY_TIMEOUT_SECONDS = 5.0
 _TERMINAL_WRITE_RETRY_SECONDS = 0.02
 _CANCEL_WATCHDOG_TIMEOUT_SECONDS = 5.0
@@ -151,12 +157,25 @@ class CodexEngine:
                         "or switch back to the environment you signed into."
                     ) from exc
                 raise
-            payload = response.json()
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                # A decode error names bytes, not a cause the user can act on.
+                # Keep the transport details for diagnosis instead.
+                logger.warning(
+                    "MindsHub model list was not JSON (status %s, content-type %r, content-encoding %r, first bytes %r)",
+                    response.status_code,
+                    response.headers.get("content-type"),
+                    response.headers.get("content-encoding"),
+                    response.content[:8],
+                )
+                raise ModelDiscoveryUnavailableError("Couldn't load models from MindsHub. Try again.") from exc
         models: list[str] = []
         for row in payload.get("data", []) if isinstance(payload, dict) else []:
             if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
-            if row.get("kind") == "decision" or row.get("embedding") is True:
+            # Image models share the listing too and cannot run a coding task.
+            if row.get("kind") in ("decision", "image") or row.get("embedding") is True:
                 continue
             # Discovery describes what the MindsHub Responses API can run, not
             # what the current wallet can start right now. Keep disabled rows
@@ -167,6 +186,9 @@ class CodexEngine:
 
 
 class CodexEngineSession:
+    # Set when Approve for me had to fall back to asking the person.
+    _reviewer_notice_pending = False
+
     def __init__(
         self,
         *,
@@ -177,6 +199,15 @@ class CodexEngineSession:
         existing_session_id: str | None,
         approval_handler: ApprovalHandler,
     ) -> None:
+        from cowork.code_sandbox import NO_CODE_MODE_DETAIL, code_sandbox_on
+
+        # Codex runs its app-server, terminals and MCP servers beside this
+        # server, outside the sandbox's launcher. The coding routes already
+        # refuse under the sandbox; this keeps the engine from starting even
+        # if a new caller skips them.
+        if code_sandbox_on():
+            raise RuntimeError(NO_CODE_MODE_DETAIL)
+
         from openai_codex.client import CodexClient, CodexConfig
 
         if not credentials.minds_api_key:
@@ -185,20 +216,21 @@ class CodexEngineSession:
         # home that owns their rollout files. Keep that home under Cowork's
         # persistent data root instead of inheriting the launching shell's
         # CODEX_HOME (or the user's unrelated Codex Desktop state).
-        codex_home = codex_config.persistent_home(cowork_root)
-        codex_home.mkdir(parents=True, exist_ok=True)
+        codex_home = codex_config.prepare_home(cowork_root=cowork_root)
         self._config_path = codex_home / "config.toml"
         self._config_path.touch(exist_ok=True)
         endpoint = config.inference_base_url or codex_config.local_inference_base_url(get_app_settings().port)
         launch = codex_config.prepare_launch(config, workspace, endpoint)
         client_config = CodexConfig(
             cwd=str(workspace),
-            # Codex talks only to Cowork's loopback inference proxy. Keep the
-            # real credential in the server process, outside agent commands.
+            # Codex talks only to Cowork's loopback inference proxy, with the
+            # session's own credential (RuntimeManager.open_locked mints it).
+            # The real credential stays in the server process, outside agent
+            # commands.
             env=codex_config.client_environment(
                 codex_home,
                 config.environment,
-                config.inference_api_key or codex_config.LOCAL_PROXY_TOKEN,
+                inference_api_key=config.inference_api_key,
             ),
             config_overrides=launch.config_overrides,
             client_name="mindshub_cowork",
@@ -219,8 +251,9 @@ class CodexEngineSession:
         self._service_tier = config.service_tier
         self._personality = config.personality
         self._approval_policy = launch.approval_policy
+        self._approvals_reviewer = launch.approvals_reviewer
         self._sandbox_policy = launch.sandbox_policy
-        self._secrets = tuple(value for value in (credentials.minds_api_key,) if value)
+        self._secrets = tuple(value for value in (credentials.minds_api_key, config.inference_api_key) if value)
         # The MCP servers Codex runs for this thread; they live under the
         # app-server next to the turn's commands and must outlive the turn.
         self._mcp_servers = tuple((server.command, tuple(server.args)) for server in (config.mcp_servers or ()))
@@ -233,16 +266,41 @@ class CodexEngineSession:
         # a turn-completion reap recognises terminal tabs by it.
         self._terminal_commands: set[tuple[str, ...]] = set()
         self._goal_states: dict[str, Any] = {}
-        self._client.start()
+        self._catalog_resources = contextlib.ExitStack()
         try:
+            catalog_path = self._catalog_resources.enter_context(model_catalog(
+                endpoint,
+                config.inference_api_key,
+                client_config.client_version,
+                config.model,
+            ))
+            if catalog_path:
+                client_config.config_overrides += (
+                    f"model_catalog_json={codex_config.toml_string(str(catalog_path))}",
+                )
+            elif self._approvals_reviewer == "auto_review":
+                # The catalog is what points the reviewer at a model MindsHub
+                # serves. Without it every review would fail and deny, so ask
+                # the person instead, and say so on the next turn.
+                logger.warning(
+                    "No Codex model catalog for %s; approvals go to the person, not the reviewer", config.model,
+                    extra={"event": "codex_reviewer_unavailable", "model": config.model},
+                )
+                self._approvals_reviewer = "user"
+                self._reviewer_notice_pending = True
+            thread_params = {**launch.thread_params, "approvalsReviewer": self._approvals_reviewer}
+            self._client.start()
             self._client.initialize()
             self._register_skill_roots()
             if existing_session_id:
-                response = self._client.thread_resume(existing_session_id, launch.thread_params)
+                response = self._client.thread_resume(existing_session_id, thread_params)
             else:
-                response = self._client.thread_start(launch.thread_params)
+                response = self._client.thread_start(thread_params)
         except Exception:
-            self._client.close()
+            try:
+                self._client.close()
+            finally:
+                self._catalog_resources.close()
             raise
         self._session_id = response.thread.id
         self._notification_thread = threading.Thread(
@@ -275,8 +333,8 @@ class CodexEngineSession:
                 "serviceTier": self._service_tier,
                 "personality": self._personality,
                 "approvalPolicy": self._approval_policy,
-                "approvalsReviewer": "user",
-                "sandboxPolicy": self._sandbox_policy,
+                "approvalsReviewer": self._approvals_reviewer,
+                **self._sandbox_params(self._sandbox_policy),
                 "summary": "concise",
                 "collaborationMode": {
                     "mode": "plan" if self._task_mode == "plan" else "default",
@@ -357,16 +415,31 @@ class CodexEngineSession:
         self._client.register_turn_notifications(response.turn.id)
         return response.turn.id
 
+    def _reviewer_notice(self, turn_id: str) -> Iterator[CodingEvent]:
+        if not self._reviewer_notice_pending:
+            return
+        self._reviewer_notice_pending = False
+        yield CodingEvent(
+            type=EventType.session,
+            title="Approvals will come to you",
+            text=_REVIEWER_UNAVAILABLE,
+            phase="completed",
+            turn_id=turn_id,
+            data={"reason": "reviewer_unavailable", "reviewer": "user", "requestedReviewer": "auto_review"},
+        )
+
     def events(self, turn_id: str) -> Iterator[CodingEvent]:
         goal_state = self._goal_states.get(turn_id)
         if goal_state is not None:
             try:
+                yield from self._reviewer_notice(turn_id)
                 yield from self._goal_events(turn_id, goal_state)
             finally:
                 self._finish_cancel_watchdog(turn_id)
                 self._reap_turn_commands()
             return
         try:
+            yield from self._reviewer_notice(turn_id)
             while True:
                 notification = self._client.next_turn_notification(turn_id)
                 event = codex_events.map_codex_notification(notification.method, notification.payload)
@@ -575,8 +648,8 @@ class CodexEngineSession:
         return inventory
 
     def fork(self, workspace: str, additional_dirs: tuple[str, ...] = ()) -> str:
-        sandbox_policy = dict(self._sandbox_policy)
-        if sandbox_policy.get("type") == "workspaceWrite":
+        sandbox_policy = self._sandbox_policy and dict(self._sandbox_policy)
+        if sandbox_policy and sandbox_policy.get("type") == "workspaceWrite":
             sandbox_policy["writableRoots"] = [workspace, *additional_dirs]
         response = self._client.thread_fork(
             self._session_id,
@@ -584,11 +657,17 @@ class CodexEngineSession:
                 "cwd": workspace,
                 "model": self._model,
                 "approvalPolicy": self._approval_policy,
-                "approvalsReviewer": "user",
-                "sandboxPolicy": sandbox_policy,
+                "approvalsReviewer": self._approvals_reviewer,
+                **self._sandbox_params(sandbox_policy),
             },
         )
         return response.thread.id
+
+    @staticmethod
+    def _sandbox_params(policy: dict | None) -> dict:
+        # With no policy the launch's permissions profile applies. Naming one
+        # here would replace the profile and what it denies.
+        return {"sandboxPolicy": policy} if policy is not None else {}
 
     def platform_status(self) -> RuntimePlatformStatus:
         if os.name != "nt":
@@ -724,7 +803,10 @@ class CodexEngineSession:
         try:
             terminate_descendants(self._app_server_pid())
         finally:
-            self._client.close()
+            try:
+                self._client.close()
+            finally:
+                self._catalog_resources.close()
 
     def _cancel_watchdog(self, watch: _CancelWatch) -> None:
         if not self._settled(watch.acknowledged, _CANCEL_WATCHDOG_TIMEOUT_SECONDS):

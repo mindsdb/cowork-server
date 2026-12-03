@@ -25,7 +25,7 @@ The Electron app (`cowork/`) manages the server lifecycle:
 The server API was restructured from the original for clarity, but the client wasn't updated in lockstep. To bridge the gap, a **compat layer** was introduced:
 
 - **CamelCase translation**: The original server used camelCase in JSON responses (matching the JS client). The new server uses snake_case internally. `CamelResponse`/`CamelRequest` base classes (`schemas/base.py`) apply `alias_generator = to_camel` so the wire format stays camelCase. Tagged `SHIM:client-compat` for future removal.
-- **Compat stubs** (`api/v1/endpoints/compat/stubs.py`): Placeholder endpoints for features not yet ported (integrations/OAuth, browse status). Return safe empty responses so the client doesn't 404.
+- **Compat stubs** (`api/v1/endpoints/compat/stubs.py`): Placeholder endpoints for features not yet ported (integrations/OAuth, attachments, scratchpad). Return safe empty responses so the client doesn't 404.
 - **Attachments bridge**: The design doc replaced attachments with a Files API + input_file content blocks in the Responses request. The compat layer maps old attachment endpoints to the new `FileService` so the current client still works.
 
 Key structural API changes from the design doc:
@@ -41,10 +41,10 @@ Key structural API changes from the design doc:
 - Artifacts service — still entirely filesystem-based (`<project>/.anton/artifacts/<slug>/`), reading `metadata.json` from disk. No DB table.
 - Publish service — same flow, same `state.json` on disk.
 - Scratchpad — only the cancel stub exists; the full scratchpad is still managed by the harness (Anton core).
-- Connectors/data vault — `LocalDataVault` from Anton core, filesystem-based encrypted credentials.
+- Connectors/data vault — `LocalDataVault` from Anton core, one JSON file per connection on the filesystem.
 
 **Rethought:**
-- **Conversations and messages** — previously stored as episodes on the filesystem by Anton's `HistoryStore`. Now first-class DB entities. Messages are persisted during streaming with a companion `message_events` table that stores the raw SSE event log for replay.
+- **Conversations and messages** — previously stored as episodes on the filesystem by Anton's `HistoryStore`. Now first-class DB entities. Messages are persisted during streaming with a companion `message_events` table that stores the SSE event log for replay, with each run of adjacent text deltas stored as one merged delta.
 - **Settings** — previously `~/.anton/.env` parsed by both Electron and the Python server. Now a DB `settings` table with encryption for sensitive values. A one-time migration reads the old `.env` and seeds the DB (read-only, non-destructive).
 - **Memory** — the design doc noted memory is harness-specific. `MemoryService` is a pass-through that delegates to whichever `HarnessProvider` is active. Anton uses its `Cortex`/`Hippocampus` system with files on disk; Hermes has its own implementation. No shared DB table.
 - **Skills** — canonical `SKILL.md` files (`~/.cowork/skills/<slug>/`) so they can be edited, uploaded, and distributed per project via symlinks. 
@@ -59,6 +59,8 @@ The migration from filesystem to SQLite is **additive and non-destructive** — 
 - **Everything else** (artifacts, memory, vault, project files): Remains on the filesystem by design. The DB tracks metadata only where needed (projects, files, pins).
 
 Recovery: `~/.cowork/cowork.db` can be deleted for a clean slate; settings will re-seed from `.env` on next startup. All original data remains at `~/.anton/`.
+
+Schema migrations: startup migrates `~/.cowork/cowork.db` in one transaction, so a migration that fails leaves the file as it was. Before it applies a revision to a database that has tables, it copies the file to `~/.cowork/cowork.db.pre-migration`, which the desktop app renames back over the database after a failed start. The README's [SQLite database](../README.md#sqlite-database) section says when the copy is taken and deleted, and how to restore it by hand.
 
 ## Path Rename: `.anton` to `.cowork`
 

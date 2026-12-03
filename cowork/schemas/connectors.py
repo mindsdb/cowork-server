@@ -1,7 +1,10 @@
 import re
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from cowork.services.connectors.custom_mcp import is_custom_mcp
 
 # Method ids are free-form per-connector strings (e.g. "personal-api-key",
 # "service-account", "browser_oauth_builtin") — over a hundred distinct
@@ -11,6 +14,50 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 # underscores (browser_oauth_builtin is the one underscore holdout among
 # otherwise-hyphenated ids), so both are allowed.
 _METHOD_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
+
+# A connector id names vault records on disk and prefixes DS_* env vars, and
+# a handcrafted one is model-chosen, so it is checked and rejected, never
+# rewritten. No hyphen: the vault joins "{engine}-{name}" into one file name.
+_ENGINE_ID_PATTERN = re.compile(r"[a-z][a-z0-9_]{1,63}")
+_SYNTHESIZED_FORM_ID_PATTERN = re.compile(r"fm_[0-9a-f]+")
+# Characters of a custom connection's trimmed name. Mirrors auth's ``MAX_NAME_LENGTH``
+# (``auth/datavault/custom_api_contract.py``); both change in one release.
+CUSTOM_CONNECTION_NAME_MAX = 128
+
+
+class InvalidConnectorIdError(ValueError):
+    """A connector id that cannot be used as a vault engine."""
+
+
+def validate_engine_id(value: Any) -> str:
+    """Return ``value`` when it is a usable connector id, else raise.
+
+    Args:
+        value: The candidate connector id, as sent by a client or the model.
+
+    Returns:
+        The same string, unchanged.
+
+    Raises:
+        InvalidConnectorIdError: when ``value`` is not a lowercase
+        ``[a-z][a-z0-9_]`` id of 2 to 64 characters, or is a synthesized
+        ``fm_<hex>`` form id.
+    """
+    if not isinstance(value, str) or not _ENGINE_ID_PATTERN.fullmatch(value):
+        raise InvalidConnectorIdError(
+            f"Invalid connector id {value!r}: use 2 to 64 lowercase letters, "
+            "digits and underscores, starting with a letter (e.g. 'linkedin')."
+        )
+    if _SYNTHESIZED_FORM_ID_PATTERN.fullmatch(value):
+        raise InvalidConnectorIdError(
+            f"Invalid connector id {value!r}: that is a generated form id, not a "
+            "connector. Set `engine` to the service's name (e.g. 'linkedin')."
+        )
+    if is_custom_mcp(value):
+        raise InvalidConnectorIdError(
+            f"Invalid connector id {value!r}: it is reserved for MCP servers the user adds in the app."
+        )
+    return value
 
 
 class ConnectorField(BaseModel):
@@ -23,6 +70,9 @@ class ConnectorField(BaseModel):
     description: str | None = None
     default: Any = None
     options: list[dict[str, Any]] | None = None
+    #: A checkbox reads as a sentence beside the box, which is longer than the
+    #: label the field is listed under. Only a boolean field uses it.
+    checkbox_label: str | None = None
 
 
 class OAuthConfig(BaseModel):
@@ -52,7 +102,27 @@ class OAuthConfig(BaseModel):
             raise ValueError("redirect_host must be a loopback hostname")
         return v
 
-    # Only set on the `browser_oauth_builtin` method — the service-id slug
+    # A provider that refuses http redirect URLs (Slack, once the app is
+    # distributed) gets an HTTPS one on the MindsHub auth host instead, which
+    # forwards the browser to the loopback listener on `redirect_port`. The
+    # desktop prefixes the auth host of its own environment, so this is a path.
+    redirect_relay_path: str | None = None
+
+    @field_validator("redirect_relay_path")
+    @classmethod
+    def _validate_redirect_relay_path(cls, v: str | None) -> str | None:
+        if v is not None and not re.fullmatch(r"/v1/oauth/[a-z0-9-]+/desktop-callback", v):
+            raise ValueError("redirect_relay_path must be /v1/oauth/<service>/desktop-callback")
+        return v
+
+    @model_validator(mode="after")
+    def _relay_needs_a_fixed_port(self) -> "OAuthConfig":
+        if self.redirect_relay_path and not self.redirect_port:
+            raise ValueError("redirect_relay_path needs redirect_port: the relay forwards to a fixed port")
+        return self
+
+    # Set on the zero-field OAuth method (`browser_oauth_builtin`, or `mcp`
+    # for HubSpot) — the service-id slug
     # (e.g. "google-drive") used in the /connectors/oauth/{service}/... web
     # fallback routes. The engine name and this slug have already diverged
     # historically (e.g. engine google_analytics_4 -> service
@@ -65,10 +135,80 @@ class OAuthConfig(BaseModel):
     # False means "skip this behavior silently," never a faked success.
     supports_refresh: bool = True
     supports_revoke: bool = True
+    # A refreshing provider whose code exchange may still omit the
+    # refresh_token (Notion, sometimes). The connect then saves anyway and
+    # the connection asks to reconnect once the access token expires.
+    refresh_token_optional: bool = False
     # Client authentication method at the token endpoint. Most providers
     # accept credentials in the form body; Supabase Management API OAuth uses
     # HTTP Basic authentication.
     token_auth_style: str = "body"
+
+
+class CloudMethod(BaseModel):
+    """What a method collects and whether it runs when the deployment is hosted.
+
+    A method without one of these is desktop-only. Clients render a method's
+    cloud form as submittable only when both flags hold: the connector's
+    `ConnectorMetadataResponse.cloud_available`, computed per request from
+    auth's catalogue, and this method's static `available`. Neither overrides
+    the other, and no server path enforces `available` yet.
+    """
+
+    # False while the hosted path can accept the form but not yet execute
+    # against it. An available form has never been proof of execution
+    # support, so this stays False until adapter tests establish the
+    # driver/server/method row it depends on.
+    available: bool = False
+    # Cloud copy, never inherited from the desktop method. The desktop text
+    # documents an SSL on/off toggle and CA fields the cloud form does not
+    # offer in that shape, and a localhost server the hosted path refuses, so
+    # rendering it to a cloud user would describe a form that cannot be submitted.
+    description: str | None = None
+    how_to: str | None = None
+    # The COMPLETE cloud field list, not a delta on the desktop `fields`.
+    # Two independent lists is what keeps the desktop form fixed while this
+    # one changes.
+    fields: list[ConnectorField] = []
+    # "connector:method" of the engine a managed service is underneath, such
+    # as "postgres:host-port". Its availability and the pair auth stores both
+    # come from that engine; None means the method is an engine itself.
+    engine: str | None = None
+
+
+class ConnectorTestStep(BaseModel):
+    """One HTTP request of a custom connector's connection test, as data.
+
+    ``{{name}}`` placeholders stand for the member's values; the server fills
+    them in when it runs the step (cowork/services/connectors/connector_test_run.py).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    method: Literal["GET", "POST"]
+    url: str
+    headers: dict[str, str] = {}
+    #: Two placeholders, user then password, sent as HTTP Basic auth.
+    basic_auth: list[str] | None = Field(default=None, min_length=2, max_length=2)
+    #: A form-encoded body. At most one of ``form`` and ``json_body``.
+    form: dict[str, str] | None = None
+    json_body: Any = None
+
+
+class ConnectorTokenStep(ConnectorTestStep):
+    """The step that fetches a token; ``token_field`` names it in the JSON answer."""
+
+    token_field: str = Field(min_length=1, max_length=64)
+
+
+class ConnectorTestRequest(BaseModel):
+    """How the server tests a custom connector: an optional token step, then
+    the data step whose answer the member is shown before anything is saved."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    token: ConnectorTokenStep | None = None
+    data: ConnectorTestStep
 
 
 class ConnectorMethod(BaseModel):
@@ -82,6 +222,11 @@ class ConnectorMethod(BaseModel):
     how_to: str | None = None
     help_url: str | None = None
     fields: list[ConnectorField] = []
+    cloud: CloudMethod | None = None
+    # Field(s) a saved connection is named after; read from the raw spec by
+    # cowork/services/connectors/identity.py.
+    name_from: str | list[str] | None = None
+    test_request: ConnectorTestRequest | None = None
 
     @field_validator("id")
     @classmethod
@@ -101,6 +246,8 @@ class ConnectorForm(BaseModel):
     logo_color: str | None = None
     methods: list[ConnectorMethod] | None = None
     fields: list[ConnectorField] | None = None
+    #: A single-method form's test request; a multi-method form puts one on each method.
+    test_request: ConnectorTestRequest | None = None
 
 
 class ConnectorMetadataResponse(BaseModel):
@@ -113,15 +260,121 @@ class ConnectorMetadataResponse(BaseModel):
     logo_color: str | None = None
     aliases: list[str] = []
     featured: bool = False
+    # A short caveat the directory shows as a badge + tooltip on the tile —
+    # something true about connecting that the user is better off knowing
+    # before they start, not a status field. Set only where there is one;
+    # None renders no badge at all.
+    notice: str | None = None
     # Org (cloud) mode only: False marks a connector the hosted build can't
     # run yet, so the directory can list it under a desktop-only group instead
     # of hiding it. Always True on desktop, where the whole registry works.
     cloud_available: bool = True
+    # Built in Cowork and stored per org (or per local install), not shipped
+    # in the static registry.
+    custom: bool = False
+    # A custom connector saved before connection tests existed, which cannot
+    # be connected until the agent builds it again.
+    needs_rebuild: bool = False
+    # Connects with a typed key or token, the kind a custom connector can
+    # stand in for: not a database, and not only a sign-in redirect.
+    api_key: bool = False
+
+
+class CustomConnectorUpdate(BaseModel):
+    """Changes to a custom connector; omitted fields stay as they are."""
+
+    label: str | None = Field(default=None, min_length=1, max_length=255)
+    description: str | None = None
+    category: str | None = Field(default=None, max_length=64)
+    featured: bool | None = None
+    spec: dict[str, Any] | None = None
+
+
+class ConnectorCheck(BaseModel):
+    """How a custom connector tests its credentials: a GET of ``path`` on the address the member types.
+
+    The template's auth section places the values. There is no host: the
+    member supplies it.
+    """
+
+    path: str
+
+
+class ConnectorAuthSummary(BaseModel):
+    """Where a custom connector puts the member's values: its auth type and the
+    header or query parameter names that carry one. Never a template's text."""
+
+    type: Literal["header", "basic", "query"]
+    names: list[str] = []
 
 
 class ConnectorSpecResponse(ConnectorMetadataResponse):
     keywords: list[str] = []
     form: ConnectorForm
+    # Custom connectors only; None for every built-in and for a template saved without one.
+    check: ConnectorCheck | None = None
+    # Custom connectors only, and only beside a usable check.
+    auth_summary: ConnectorAuthSummary | None = None
+    # Agent-facing notes on using this connector's API once connected: traps,
+    # efficient endpoints, auth quirks. The chat agent sees them only when a
+    # connection of this engine exists; the credential prober sees them while
+    # testing one. Declared so specs validate; excluded from API responses, read
+    # them via ConnectorSpecRegistry.usage_notes_for.
+    #
+    # Writing rules: English, imperative, only what the agent cannot guess. No
+    # #/##/### headings outside code fences (the text sits under a ### heading).
+    # Written for both readers: no references to one reader's tools (e.g.
+    # report_success), and never explain where credentials live or how env var
+    # names are built, since each reader's own prompt does that and they differ.
+    # Describe per-method differences by field name (`app_password`,
+    # `access_token`), not by env var name.
+    usage_notes: str | None = Field(default=None, exclude=True)
+
+
+class CustomConnectionResponse(BaseModel):
+    """A member's stored custom API connection, as auth lists it: never a value."""
+
+    id: int
+    connector_id: str
+    name: str
+    secure_keys: list[str] = []
+    status: str
+    credential_version: int
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    # The member deleted the template this connection was made from; it can
+    # still be deleted, but not connected again.
+    template_missing: bool = False
+
+
+class CustomConnectRequest(BaseModel):
+    """Connect a member's own custom connector: a name, the API address they type, and the field values."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    address: str = Field(min_length=1, max_length=300)
+    values: dict[str, Any] = Field(default_factory=dict, repr=False)
+
+    @field_validator("name")
+    @classmethod
+    def _name_trimmed(cls, value: str) -> str:
+        """Store the name trimmed: a chat's toggle and the producer match it exactly, and the form trims.
+
+        Measured after trimming, as auth measures it, so a name auth would refuse is refused here.
+        """
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("name must not be blank")
+        if len(trimmed) > CUSTOM_CONNECTION_NAME_MAX:
+            raise ValueError(f"name must be at most {CUSTOM_CONNECTION_NAME_MAX} characters")
+        return trimmed
+
+
+class CustomConnectorAvailability(BaseModel):
+    """Whether the caller can build a custom connector that is kept for reuse."""
+
+    can_build: bool
 
 
 class MatchRequest(BaseModel):
@@ -154,13 +407,26 @@ class SubmitFormRequest(BaseModel):
     form_spec: dict[str, Any] | None = None
 
     def resolve_connector_id(self) -> str:
-        if self.connector_id:
-            return self.connector_id
-        if self.form_spec and self.form_spec.get("_connector_id"):
-            return self.form_spec["_connector_id"]
-        if self.form_id:
-            return self.form_id.removesuffix("-connector")
-        raise ValueError("connector_id is required")
+        """Return the connector id this submission saves under.
+
+        Precedence: explicit ``connector_id``, the registry-stamped
+        ``form_spec._connector_id``, the spec's declared ``engine``, then the
+        legacy ``form_id`` fallthrough.
+
+        Raises:
+            InvalidConnectorIdError: when the resolved id is not a usable engine.
+            ValueError: when nothing names a connector.
+        """
+        spec = self.form_spec or {}
+        candidate = (
+            self.connector_id
+            or spec.get("_connector_id")
+            or spec.get("engine")
+            or (self.form_id.removesuffix("-connector") if self.form_id else None)
+        )
+        if not candidate:
+            raise ValueError("connector_id is required")
+        return validate_engine_id(candidate)
 
     def resolve_method(self) -> str | None:
         if self.method:
@@ -194,6 +460,24 @@ class ConnectionSummaryResponse(BaseModel):
     # when healthy. Lets the catalogue card show a warning without requiring
     # the client to fetch each connection's full detail first.
     status: str | None = None
+    # The connection's connector is a custom one built in Cowork.
+    custom: bool = False
+    # The caller can't change it: the operator's own, or one someone else
+    # shares (ConnectionsService.can_change).
+    managed: bool = False
+    # Shared with the caller rather than theirs to change: in the
+    # shared-connection registry (its creator sees it shared too), or, where
+    # connections are left shared, another person's base-vault entry the caller
+    # didn't create (LayeredDataVault.is_shared).
+    shared: bool = False
+    # A member's custom MCP server in org mode: the address auth stored, which
+    # the web panel shows. None for every other connection.
+    server_url: str | None = None
+    # How it was connected ("mcp", "browser_oauth_builtin", ...), and for an
+    # MCP connection its tool access ("read" | "write" | "none"), so the card
+    # can show the access without fetching each connection's detail.
+    method: str | None = None
+    access_mode: str | None = None
 
 
 class ConnectionDetailResponse(BaseModel):
@@ -211,6 +495,14 @@ class ConnectionDetailResponse(BaseModel):
     # Names of fields in `fields` that were masked with VAULT_KEEP_SENTINEL —
     # lets the client show a "saved" indicator instead of the raw sentinel.
     secure_keys: list[str] = Field(default_factory=list, serialization_alias="secureKeys")
+    # The caller can't change it: the operator's own, or one someone else
+    # shares (ConnectionsService.can_change).
+    managed: bool = False
+    # Shared with the caller rather than theirs to change: in the
+    # shared-connection registry (its creator sees it shared too), or, where
+    # connections are left shared, another person's base-vault entry the caller
+    # didn't create (LayeredDataVault.is_shared).
+    shared: bool = False
 
 
 class DirectSaveRequest(BaseModel):
@@ -287,3 +579,100 @@ class OAuthStartResponse(BaseModel):
 class DisabledConnection(BaseModel):
     engine: str
     name: str
+    # Hosted datasource names are editable. The schedule stores the credential's
+    # stable id, while other connectors use their immutable engine and slug.
+    datasource_id: int | None = Field(default=None, ge=1, strict=True, exclude_if=lambda value: value is None)
+
+
+class DatasourceTls(BaseModel):
+    """Transport security for a cloud datasource connection.
+
+    `system` and `custom_ca` verify the chain and the hostname and differ only
+    in which authorities they trust. `encrypted` encrypts without checking who
+    answered, `disabled` does neither, and `prefer` takes encryption where the
+    server offers it. The default is `prefer`, because a self-hosted server
+    usually has the certificate its installer generated for it, or none, and
+    a form left at its default asks for nothing more.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["system", "custom_ca", "encrypted", "disabled", "prefer"] = "prefer"
+    ca_pem: str | None = None
+
+
+class DatasourceCreateRequest(BaseModel):
+    """A cloud datasource connection as the client submits it.
+
+    Either structured fields or a DSN, never both; the normalizer in
+    services/connectors/datasources.py turns it into auth's payload.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    connector_id: str
+    method: str
+    name: str = Field(min_length=1, max_length=128)
+    input_mode: Literal["structured", "dsn"] = "structured"
+    dsn: str | None = None
+    host: str | None = None
+    port: int | None = None
+    database: str | None = None
+    # `schema` on the wire, since that is what the engine calls it; the field
+    # is renamed here only because the name shadows an attribute of BaseModel.
+    db_schema: str | None = Field(default=None, alias="schema")
+    username: str | None = None
+    password: str | None = None
+    tls: DatasourceTls | None = None
+
+
+class DatasourceEditRequest(DatasourceCreateRequest):
+    """An edit, guarded by the connection revision the client read.
+
+    Auth moves the revision on every edit, a rename included, so an edit made
+    from a stale read is refused; the credential version is not the guard.
+    """
+
+    expected_revision: int = Field(ge=1)
+
+
+class DatasourceConnectionResponse(BaseModel):
+    """Auth's connection metadata, allowlisted.
+
+    extra="ignore" so a field auth adds later is dropped here rather than
+    forwarded to a client this server never vetted it for.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: int
+    connector_id: str
+    method: str
+    name: str
+    status: str
+    credential_version: int
+    revision: int
+    host_masked: str
+    port: int | None = None
+    database: str
+    db_schema: str | None = Field(default=None, alias="schema")
+    username: str
+    tls_mode: str
+    validation_error: str | None = None
+    # The gateway's own word for a refusal, on the three routes that run a
+    # validation attempt. Auth stores a verdict and not a cause, so without
+    # this a failed connection can say nothing a caller could act on. Absent
+    # everywhere no attempt was made.
+    validation_code: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class ConnectorTestAnswer(BaseModel):
+    """The member's answer to a waiting custom connector test: the id of the
+    approval or confirmation it answers, exactly one of the two."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: str | None = Field(default=None, min_length=1, max_length=64)
+    confirm_id: str | None = Field(default=None, min_length=1, max_length=64)

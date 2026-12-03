@@ -1,49 +1,200 @@
+import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import partial
 import inspect
 import os
 from pathlib import Path
 import shutil
 import tempfile
+from typing import TYPE_CHECKING, NamedTuple
+from uuid import UUID
+
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.build_info import account_kwargs, supported_kwargs, surface_kwarg
-from cowork.common.chat_session import build_chat_session
+from cowork.code_sandbox import (
+    build_cell_sandbox,
+    code_sandbox_on,
+    live_apps_on,
+    refuse_a_linked_project,
+    refuse_planted_links,
+    shared_files_dir,
+)
+from cowork.common.chat_session import build_chat_session, close_session_scratchpads
 from cowork.common.history_scrub import scrub_credentials, scrubbed_openai_dump
-from cowork.common.logger import get_logger
-from cowork.common.paths import cowork_home, pod_local_only
+from cowork.common.logger import get_logger, log_context
+from cowork.common.paths import cowork_home, makedirs_below_nofollow, pod_local_only
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, register
-from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated, SkillCreated, TurnHistory, format_responses_stream
+from cowork.common.settings.user_settings import current_settings_scope, effective_turn_limits
+from cowork.deployment_identity import identity_for_turn, learned_memory_scope
+from cowork.db.personal_resources import PersonalResource
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
+from cowork.db.units import run_db, run_efs, run_on_unit_threads, run_to_completion, unit_session
+from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, prompt_text, register
+from cowork.harnesses.anton_harness.agent_files import AgentFiles, read_conversation_attachments
+from cowork.harnesses.anton_harness.preview_checker import build_preview_checker, preview_checker_kwargs
+from cowork.harnesses.memory.policy import memory_policy, memory_reads_off
+from cowork.harnesses.memory.turn_layout import (
+    TurnMemoryLayout,
+    empty_turn_memory,
+    person_turn_memory,
+)
+from cowork.harnesses.anton_harness.stream_formatter import (
+    ArtifactCreated,
+    SkillCreated,
+    TurnContext,
+    TurnHistory,
+    TurnMemoryRead,
+    format_responses_stream,
+)
+from cowork.managed import managed_folder
 from cowork.models.conversation import Conversation
-from cowork.models.skill import Skill
-from cowork.harnesses.anton_harness.scratchpad_cell_replay import extract_scratchpad_cells_from_message_events
+from cowork.harnesses.anton_harness.scratchpad_cell_replay import SCRATCHPAD_REPLAY_ROLES, extract_scratchpad_cells
 from cowork.harnesses.anton_harness.settings import AntonHarnessSettings
 from cowork.services.connectors.connections import service
-from cowork.services.projects import display_label
+from cowork.services.connectors.notion_pages import describe_project_pages
+from cowork.services.conversation_folders import ConversationFolderService, folder_refusal
+from cowork.services.conversations import read_earlier_answers
+from cowork.services.live_apps import (
+    TurnLiveApps,
+    current_live_app_launcher,
+    live_app_host_for_turn,
+    prompt_email,
+    release_stop_notices,
+    stop_time_text,
+    turn_live_apps,
+)
+from cowork.services.projects import display_label, is_comparison_sandbox
+from cowork.services.skill_links import links_apply_to, sync_turn_skill_links
+from cowork.services.skills import artifact_skill_dirs, link_turn_skills, reads_shared_skills
+from cowork.streaming.addons import AddonChannel, addons
+from cowork.streaming.liveness import ModelWaitTicker
+from cowork.streaming.preview_checks import preview_checks
+
+if TYPE_CHECKING:
+    from anton.core.browser.config import BrowserConfig
+    from anton.core.session import ChatSession
+
+    from cowork.schemas.artifact_card import ArtifactCard
+    from cowork.services.conversations import ReplayHistory
 
 
 logger = get_logger(__name__)
 
+# Anton stamps live input in UTC but older versions omit its offset. Keep this
+# interpretation cache-stable and shared by live turns and persisted history.
+_MESSAGE_TIME_CONTEXT = (
+    "\n\nMESSAGE TIMES: Message send-time prefixes are UTC, including live and "
+    "historical prefixes formatted as [YYYY-MM-DD HH:MM] without a timezone label. "
+    "Use the latest message timestamp as the current time, and convert that instant "
+    "to the user's timezone before reasoning about local dates or scheduling. "
+    "Never attach a local UTC offset to the unchanged UTC clock reading."
+)
+
+
+def _anton_mcp_wiring():
+    """anton's MCP wiring module, or ``None`` when the installed anton predates it.
+
+    Every anton this server can start with has the ``anton.core.mcp`` package
+    (the MCP client, ENG-1816): it predates the
+    ``anton.core.artifacts.internal_files`` constants the server imports at
+    startup. So the ``None`` branch serves only an anton too old to start this
+    server. Same shape as ``services/providers.py``'s ``router_provider`` gate:
+    a missing capability degrades the feature instead of raising.
+    """
+    try:
+        from anton.core.mcp import wiring
+    except ImportError:
+        logger.info(
+            "Installed anton has no anton.core.mcp — MCP-based connectors are "
+            "inactive for this build; every other connector is unaffected."
+        )
+        return None
+    return wiring
+
+
+#: Skills this harness ships for its own tools, read-only: the first of
+#: anton's extra skill roots on every turn.
+HOST_SKILLS_DIR = Path(__file__).parent / "skills"
+
 
 def _vault_scratch_dir() -> Path:
-    """Where the temporary filtered data-vault directory is staged when a
-    turn disables one or more connections (see ``_build_chat_session``).
+    """Where a turn's temporary folder is staged when it needs one: the
+    empty memory tiers of a turn with no person, and the links to the
+    operator's managed skills and to the skills others share with the asker
+    (see ``_new_turn_scratch_dir``).
 
     Local mode: cowork_home()/tmp, unchanged. Org mode: relocated off shared
     EFS storage by pod_local_only (see its docstring), because this directory
     carries no org_id segment: left on cowork_home() it would put every
-    organization's temporary vault contents under the same shared, readable
+    organization's temporary turn files under the same shared, readable
     location.
     """
     return pod_local_only(cowork_home() / "tmp", "tmp")
 
 
+def _new_turn_scratch_dir() -> Path:
+    """A fresh per-turn folder under ``_vault_scratch_dir()``.
+
+    ``_build_chat_session`` returns it, and ``stream_response`` removes it, with
+    everything under it, when the turn ends.
+    """
+    base = _vault_scratch_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="cowork-turn-", dir=base))
+
+
+class BuiltChatSession(NamedTuple):
+    """One in-process turn, as ``_build_chat_session`` builds it."""
+
+    session: "ChatSession"
+    # The turn's scratch folder (_new_turn_scratch_dir), which stream_response
+    # removes when the turn ends, or None when the turn made none.
+    turn_scratch_dir: Path | None
+    # What _persist_history_compaction needs to map this turn's compaction
+    # onto the saved messages (_seed_history); None with history compaction off.
+    seed_info: dict | None
+    # The turn's TurnMemoryLayout.learns: False when its tiers are two empty
+    # scratch folders, so it reads and writes nobody's learned memory.
+    learns: bool
+    # The launch records whose stop the turn's prompt tells, which the turn
+    # claimed (turn_live_apps) and hands back unless it finishes.
+    live_app_notices: tuple[UUID, ...] = ()
+
+
+def _turn_cortex(*, layout: TurnMemoryLayout, mode: str, llm_client):
+    """The turn's Cortex over its two learned tiers.
+
+    The one place an in-process turn builds its Cortex, so the operator's
+    read-only managed memory layer joins the turn here: every turn with a
+    managed folder gets its rules and lessons, a turn with no person included.
+    The argument is passed directly, never through supported_kwargs: create_app
+    refuses a managed folder on an anton without it (cortex_takes_managed_layer),
+    and a dropped layer would silently lose the operator's rules.
+    """
+    from anton.core.memory.cortex import Cortex
+    from anton.core.memory.hippocampus import Hippocampus
+
+    managed = managed_folder()
+    managed_layer = (
+        {} if managed is None else {"managed_hc": Hippocampus(managed.memory_dir)}
+    )
+    return Cortex(
+        global_hc=Hippocampus(layout.global_dir),
+        project_hc=Hippocampus(layout.project_dir),
+        mode=mode,
+        llm_client=llm_client,
+        **managed_layer,
+    )
+
+
 #: Settings copied from the Cowork DB onto anton's own settings object, in
 #: order. The last three are non-nullable ints with defaults — unlike the
 #: entries above them, ``db_val`` is never None, so they ALWAYS override anton's
-#: own 25/3 defaults (and any ANTON_* env value) for Cowork sessions.
-#: ``max_turn_tokens`` is the per-turn spend ceiling (ENG-1286); it overlays the
-#: SAME value anton defaults to rather than a looser one, because the
-#: distribution that sized it was measured on this traffic.
+#: own defaults (and any ANTON_* env value) for Cowork sessions.
+#: ``max_turn_tokens`` is the per-turn spend ceiling.
 _OVERLAID_SETTINGS: tuple[str, ...] = (
     "planning_provider", "planning_model",
     "coding_provider", "coding_model",
@@ -64,18 +215,34 @@ def _overlay_user_settings(anton_settings, user) -> list[str]:
 
     Returns the attrs actually applied, so a caller or test can assert on it.
 
-    **The skew guard is the load-bearing part.** anton is pinned as a git dep on
-    ``branch = "main"`` (see ``[tool.uv.sources]``), so cowork-server can ship a
-    setting whose field has only reached anton's ``staging`` — it arrives on
-    main at the weekly release, not when the anton PR merges. pydantic raises
+    The three budgets come from ``effective_turn_limits``, so the
+    ``limits_enabled`` switch decides them.
+
+    **The skew guard is the load-bearing part.** uv.lock pins anton to a
+    release, and a PyPI-channel install takes any release at or above the
+    floor in ``pyproject.toml``, so cowork-server can ship a setting whose
+    field has only reached anton's ``staging`` — it arrives on main at the
+    weekly release, not when the anton PR merges. pydantic raises
     ``ValueError: "AntonSettings" object has no field "x"`` on setattr of an
     unknown field, and this runs on EVERY session build, so an unguarded overlay
     turns a one-week ordering gap into a total agent outage rather than a
     missing setting.
     """
     applied: list[str] = []
-    for attr in _OVERLAID_SETTINGS:
-        db_val = getattr(user, attr, None)
+    limits = effective_turn_limits(user)._asdict()
+    values = [
+        (attr, limits[attr] if attr in limits else getattr(user, attr, None))
+        for attr in _OVERLAID_SETTINGS
+    ]
+    # anton's `image_model` (ANTON_IMAGE_MODEL), which its generate_image tool
+    # and scratchpad helper draw with. Resolved rather than raw: the planning and
+    # coding pins are corrected afterwards from the built client
+    # (_apply_client_models), and nothing corrects this one, so a pin MindsHub no
+    # longer serves or the wallet cannot pay for is swapped here (ENG-1632).
+    # None where no image model can be served, so anton offers no image tool
+    # (UserSettings.image_model_for_agent).
+    values.append(("image_model", getattr(user, "image_model_for_agent", None)))
+    for attr, db_val in values:
         if db_val is None:
             continue
         if not hasattr(anton_settings, attr):
@@ -92,7 +259,67 @@ def _overlay_user_settings(anton_settings, user) -> list[str]:
             db_val = db_val.value.replace("_", "-")
         setattr(anton_settings, attr, db_val)
         applied.append(attr)
+    # The Jev opt-out covers anton's completion check too, so an organization
+    # that turns Jev off sends it nothing. Only ever turns it off: on leaves
+    # anton's own setting alone. An organization MindsHub refuses Jev to needs
+    # no switch: anton stops asking after the first refusal.
+    if getattr(user, "jev_decisions_enabled", True) is False and hasattr(anton_settings, "verifier_jev"):
+        anton_settings.verifier_jev = "off"
+        applied.append("verifier_jev")
+    # The same pattern for classify(): only ever turns it off. An anton that
+    # predates the setting has no classify() to turn off.
+    if getattr(user, "jev_classify_enabled", True) is False and hasattr(anton_settings, "classify_jev"):
+        anton_settings.classify_jev = "off"
+        applied.append("classify_jev")
     return applied
+
+
+def _apply_user_credentials(anton_settings, user) -> None:
+    """Copy the caller's provider keys, URLs and router role onto anton's
+    settings, as every in-process turn does after ``_overlay_user_settings``.
+    Shared with the quick edit (``anton_settings_for_user``)."""
+    from pydantic import SecretStr
+
+    # API keys: UserSettings stores SecretStr, AntonSettings uses plain str
+    for attr in ("anthropic_api_key", "openai_api_key", "minds_api_key"):
+        db_val = getattr(user, attr, None)
+        if db_val is not None:
+            setattr(anton_settings, attr, db_val.get_secret_value() if isinstance(db_val, SecretStr) else db_val)
+
+    # URLs (skip empty strings so AntonSettings.model_post_init derivations
+    # and AntonSettings' own publish_url default are preserved)
+    for attr in ("minds_url", "openai_base_url", "publish_url"):
+        db_val = getattr(user, attr, None)
+        if db_val:
+            setattr(anton_settings, attr, db_val)
+
+    # Routing & summarization role → anton's router_* fields. The LLM
+    # client is actually built by build_llm_client (which reads the
+    # resolved router model directly), so this only keeps AntonSettings
+    # consistent for any path that reads it. Guarded so an anton build
+    # predating ENG-648 (no router_* fields) doesn't raise.
+    router_provider = getattr(user, "router_provider", None)
+    if router_provider is not None and hasattr(anton_settings, "router_provider"):
+        anton_settings.router_provider = (
+            router_provider.value.replace("_", "-")
+            if hasattr(router_provider, "value") else router_provider
+        )
+    router_model = getattr(user, "router_model", None)
+    if router_model is not None and hasattr(anton_settings, "router_model"):
+        anton_settings.router_model = router_model
+
+
+def anton_settings_for_user(user):
+    """``AntonSettings`` for *user* (their ``UserSettings``) the way a turn of
+    theirs builds them, minus the workspace paths: the DB overlay, then the
+    keys and URLs. For callers outside a turn that need anton's view of the
+    person's providers, such as the quick edit's decisions-model check."""
+    from anton.config.settings import AntonSettings
+
+    anton_settings = AntonSettings()
+    _overlay_user_settings(anton_settings, user)
+    _apply_user_credentials(anton_settings, user)
+    return anton_settings
 
 
 def _apply_client_models(anton_settings, llm_client) -> list[str]:
@@ -133,8 +360,11 @@ def _load_workspace_env_if_safe(workspace) -> dict[str, str]:
     """
     if get_app_settings().tenancy_mode == "org":
         return {}
-    # This server pins anton to a moving rev, so degrade rather than raise:
-    # an absent overlay costs the project's .env, raising costs every turn.
+    # Workspace.load_env predates the anton.core.artifacts.internal_files
+    # constants the server imports at startup, so every anton this server can
+    # start with has it, and this guard serves only an anton too old to start
+    # this server. It degrades rather than raises: an absent overlay costs the
+    # project's .env, raising costs every turn.
     loader = getattr(workspace, "load_env", None)
     if loader is None:
         logger.warning("installed anton has no Workspace.load_env; no project .env overlay")
@@ -147,32 +377,124 @@ def _load_workspace_env_if_safe(workspace) -> dict[str, str]:
 
 
 def _apply_overlay_fallback(workspace, overlay: dict[str, str], overlay_kwargs: dict) -> bool:
-    """Load the project .env the old way when the pinned anton cannot carry it.
+    """Load the project .env the old way when the installed anton cannot carry it.
 
     Returns whether it applied. Extracted so the fallback is testable without
     constructing a full ChatSession, like the org-mode guard above. Gated on a
     non-empty overlay, which org mode never produces, so the untrusted shared
-    .env is not reachable from here.
+    .env is not reachable from here. Refused under the code sandbox: the
+    project's .env is the agent's to write, and loading it into this
+    process's own environment would hand the agent's lines to the server.
     """
     if not (overlay and not overlay_kwargs):
         return False
+    if code_sandbox_on():
+        raise RuntimeError(
+            "The installed anton can't carry the project's .env to its scratchpad, "
+            "and loading it into the server's own environment is refused under "
+            "COWORK_CODE_SANDBOX=landlock."
+        )
     workspace.apply_env_to_process()
     return True
+
+
+def _make_project_folder(base: Path, folder: Path, *, sandboxed: bool) -> None:
+    """Create ``folder``, one of the server's own folders in the project at
+    ``base`` (its ``skills/`` and ``.anton/*``).
+
+    Under the code sandbox the project is the agent's to write and this
+    process isn't locked, so a link planted below ``base`` raises OSError
+    instead of being followed (makedirs_below_nofollow). Off, the folder is
+    made the plain way, as on the desktop, where a project may link these
+    folders on purpose.
+    """
+    if sandboxed:
+        makedirs_below_nofollow(base, target=folder)
+    else:
+        folder.mkdir(parents=True, exist_ok=True)
+
+
+def _inside_project(base: Path, *, folder: Path) -> Path:
+    """``folder``, the agent's context folder (anton's context_dir, which
+    ANTON_CONTEXT_DIR sets), written below the project at ``base`` so
+    _make_project_folder makes it without following links. anton resolves
+    the folder against the resolved project, so a folder below ``base``
+    resolved counts as inside too.
+
+    The harness calls it under the code sandbox, where the server makes no
+    folder of its own outside the project: a folder outside it raises
+    RuntimeError naming the setting.
+    """
+    folder = Path(os.path.abspath(folder))
+    for root in (Path(os.path.abspath(base)), Path(os.path.realpath(base))):
+        if folder.is_relative_to(root):
+            return base / folder.relative_to(root)
+    raise RuntimeError(
+        f"The agent's context folder {folder} is outside the project {base}, and under "
+        "COWORK_CODE_SANDBOX=landlock the server makes its folders only inside the "
+        "project. Unset ANTON_CONTEXT_DIR, or set it to a folder inside the project."
+    )
 
 
 settings = AntonHarnessSettings()
 
 
-def build_elicitor(conversation_id: str):
-    """The question strategy for this conversation, or None when disabled.
+def _anton_approval_kind() -> str | None:
+    """anton's approval capability, or None for an anton that predates it.
+    Such an anton's artifact brief reads any elicitor as someone who can
+    confirm it, so a scheduled run there gets no elicitor. Read with
+    getattr, so the anton floor doesn't move."""
+    from anton.core.interaction import elicit
 
-    Returning None is the kill switch: anton only registers `ask_user` when
-    an elicitor supports "choice", so the model reverts to asking in plain
-    text with no silent-failure window. This holds only as long as the
-    ChatSessionConfig built from this value is not also given a `console`:
-    with elicitor=None and a console present, anton constructs its own
-    CLIElicitor (which does support "choice"), silently reopening the
-    switch. See tests/test_ask_user_flag.py for the guard.
+    return getattr(elicit, "APPROVAL_KIND", None)
+
+
+def build_elicitor(
+    conversation_id: str, *, interactive: bool = True, write_approval: bool = False
+):
+    """The question strategy for this conversation's turn.
+
+    With questions off (COWORK_ASK_USER_ENABLED=false) it is None, the kill
+    switch: anton registers `ask_user` only when an elicitor supports
+    "choice", so the model reverts to asking in plain text with no
+    silent-failure window. No write waits on a card there either, because
+    check_write_approval_startup refuses to start the server with
+    ANTON_WRITE_APPROVAL on and questions off.
+
+    An interactive turn gets an elicitor that takes "choice": the model's
+    questions, the browser hand-over and the confirmation cards reach the
+    person watching the turn.
+
+    ``write_approval`` is the turn's own AntonSettings.write_approval, the
+    value anton's write gate reads, not this server's import-time settings.
+
+    A scheduled run (``interactive`` False) with ``write_approval`` on gets
+    an elicitor that takes only approval cards (anton's APPROVAL_KIND). A
+    person who opens the run can still approve a held write. A question, a
+    browser hand-over or a tool's own confirmation card (confirm_card) still
+    comes back at once, because the elicitor doesn't take "choice": nobody
+    waits to answer them, so they would only wait out their timeout. anton's
+    write gate remembers a card nobody answered (WriteGate.unanswered, which
+    ask_approval_choice sets and reads for every approval card) and refuses
+    the turn's later cards without asking, so the run waits out one card at
+    most.
+
+    On an anton that predates APPROVAL_KIND, a scheduled run gets no
+    elicitor even with ``write_approval`` on. That anton's artifact brief
+    reads any elicitor as someone who can confirm it, so an approvals-only
+    elicitor would stop a changed repeat brief at its confirmation. With no
+    elicitor, that anton refuses the held write at once.
+
+    A scheduled run with ``write_approval`` off gets None. With no write
+    gate, nothing remembers an unanswered card, so each approval card the run
+    raises, such as a browser step, would wait out its timeout with nobody
+    watching.
+
+    The kill switch holds only as long as the ChatSessionConfig built from
+    this value is not also given a `console`: with elicitor=None and a
+    console present, anton constructs its own CLIElicitor (which does
+    support "choice"), silently reopening the switch. See
+    tests/test_ask_user_flag.py for the guard.
     """
     if not get_app_settings().ask_user_enabled:
         return None
@@ -181,6 +503,11 @@ def build_elicitor(conversation_id: str):
 
     # timeout_s deliberately not passed: elicitor.DEFAULT_TIMEOUT_S is the one
     # place the number lives, so this call site does not restate it.
+    if not interactive:
+        approval_kind = _anton_approval_kind()
+        if not write_approval or approval_kind is None:
+            return None
+        return CoworkElicitor(conversation_id, broker, supported_kinds=(approval_kind,))
     return CoworkElicitor(conversation_id, broker)
 
 
@@ -192,9 +519,11 @@ def _split_turn_into_rows(history_slice: list) -> list[dict]:
     two must agree byte for byte. Desktop and SaaS read the same `messages`
     table, so a divergence would not fail here — it would surface as an invalid
     tool_use -> tool_result sequence many turns later, in whichever path did not
-    write the row. anton owns the implementation (ENG-1808); the slicing and the
-    compaction/cancel guards stay on this side, which is the only side that
-    knows whether a turn ended cleanly.
+    write the row. anton owns the implementation (ENG-1808) and the turn's
+    messages (`ChatSession.turn_messages`). The cancel guard stays on this
+    side, which is the only side that knows whether a turn ended cleanly, and
+    so does the choice to store no rows for a turn that compacted
+    (`_captured_turn_history`).
 
     Imported inside the function, like every other anton import in this file.
     `anton.cloud_turn.__init__` re-exports the pod entrypoint's contract and
@@ -208,14 +537,210 @@ def _split_turn_into_rows(history_slice: list) -> list[dict]:
     return split_turn_into_rows(history_slice)
 
 
-def _build_filtered_vault(source_vault, disabled_connections: list[dict], temp_dir: Path, LocalDataVault):
-    disabled_keys = {(d["engine"], d["name"]) for d in disabled_connections}
-    filtered = LocalDataVault(temp_dir)
-    for conn in source_vault.list_connections():
-        if (conn["engine"], conn["name"]) not in disabled_keys:
-            creds = source_vault.load(conn["engine"], conn["name"]) or {}
-            filtered.save(conn["engine"], conn["name"], creds)
-    return filtered
+def _narration(message: dict) -> list[str]:
+    content = message.get("content")
+    if message.get("role") != "assistant" or not isinstance(content, list):
+        return []
+    return [b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
+
+
+def _joined_rounds(texts: list[str]) -> str:
+    """The rounds' text as the stream formatter joins it into the answer."""
+    joined = ""
+    for text in texts:
+        if joined and not joined.endswith("\n\n"):
+            joined += "\n\n"
+        joined += text
+    return joined
+
+
+def _without_repeated_narration(history: list[dict]) -> list[dict]:
+    """Replay each turn as the model saw it live.
+
+    A turn's tool rows keep the text written beside each tool call, and its
+    answer row repeats all of that text before the final reply. When the answer
+    starts with exactly those rounds, only the final reply is replayed, which
+    makes the history byte-identical to the live one and keeps the prompt cache
+    valid across turns. Otherwise the text is dropped from the tool rows, so
+    they replay like rows saved before this change.
+    """
+    out: list[dict] = []
+    narrated_at: list[int] = []
+    for message in history:
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(b, dict) and b.get("type") in ("tool_use", "tool_result") for b in content
+        ):
+            if _narration(message):
+                narrated_at.append(len(out))
+            out.append(message)
+            continue
+        if message.get("role") == "assistant" and isinstance(content, str) and narrated_at:
+            lead = _joined_rounds([t for i in narrated_at for t in _narration(out[i])])
+            rest = content[len(lead):] if content.startswith(lead) else None
+            if rest is not None and lead and not lead.endswith("\n\n") and rest:
+                rest = rest[2:] if rest.startswith("\n\n") else None
+            # Live anton appends no empty reply, so an empty one cannot match.
+            if not rest:
+                for i in narrated_at:
+                    out[i] = {**out[i], "content": [
+                        b for b in out[i]["content"] if not (isinstance(b, dict) and b.get("type") == "text")
+                    ]}
+            else:
+                message = {**message, "content": rest}
+            narrated_at = []
+        elif message.get("role") == "user":
+            narrated_at = []
+        out.append(message)
+    return out
+
+
+def _captured_turn_history(*, session: "ChatSession", seed_len: int | None, compacted: bool) -> TurnHistory | None:
+    """The tool block-rows of a turn that completed cleanly, or None when it
+    has none.
+
+    They come from `ChatSession.turn_messages()`, which holds every message
+    the turn appended, those a mid-turn compaction or hard truncation folded
+    out of `session.history` included. A turn that compacted ran near or over
+    the model's context window, and rows this process captures have no size
+    cap (`reject_unreplayable_tool_rows` in cowork/handlers/_turn_history.py),
+    so its rows are read and not stored: the formatter finds the answer's
+    figures in them, and the next turn replays this one as text only. A turn
+    that did not compact stores its rows.
+
+    An anton without `turn_messages` (a local editable anton older than
+    mindsdb/anton#585) gets the slice of `session.history` past `seed_len`,
+    and no rows after a compaction: the compaction replaced the list, so the
+    slice could drop rows or keep a tool_result whose tool_use was folded
+    away. A session with neither
+    `turn_messages` nor `history` has no rows.
+    """
+    if hasattr(session, "turn_messages"):
+        turn_slice = session.turn_messages()
+    elif seed_len is not None and not compacted:
+        turn_slice = session.history[seed_len:]
+    else:
+        return None
+    # Drop this turn's user input (and anything before the first assistant
+    # message) so the slice starts where the model replied.
+    while turn_slice and (
+        not isinstance(turn_slice[0], dict)
+        or turn_slice[0].get("role") != "assistant"
+    ):
+        turn_slice = turn_slice[1:]
+    rows = _split_turn_into_rows(turn_slice)
+    if not rows:
+        return None
+    return TurnHistory(rows=[], read=rows) if compacted else TurnHistory(rows=rows)
+
+
+def _turn_revision_summaries(session, seed_len: int | None, request: str):
+    """What this turn says about the artifacts it changed, for their revision
+    labels (revision_summaries): the editor's summaries and the final reply
+    from the turn's part of session.history, and the request. None when the
+    history can't be read; the revisions then keep the generic label."""
+    from cowork.services.revision_summaries import summaries_from_messages
+
+    try:
+        history = list(getattr(session, "history", None) or [])
+        # A compaction mid-turn replaces the list; its tail is then the turn.
+        turn = history[seed_len:] if seed_len is not None and seed_len <= len(history) else history[-40:]
+        return summaries_from_messages(turn, request=request)
+    except Exception:
+        logger.warning("Could not read this turn's edits for the revision labels", exc_info=True)
+        return None
+
+
+def _turn_progress(*, session: "ChatSession", seed_len: int | None) -> list[str]:
+    """The running turn's last steps as Jev reads them when it decides where
+    a message sent mid-turn goes. Read from the same messages
+    `_captured_turn_history` stores."""
+    from cowork.handlers.response_routing import progress_lines
+
+    if hasattr(session, "turn_messages"):
+        return progress_lines(session.turn_messages())
+    if seed_len is not None:
+        return progress_lines(session.history[seed_len:])
+    return []
+
+
+def _turn_memory_read(*, session: "ChatSession", learns: bool) -> TurnMemoryRead | None:
+    """What the turn's prompt held from learned memory, or None before anton
+    has built the prompt (ChatSession.memory_read stays None until then) and
+    on an anton build, or a test double, without ChatSession.memory_read.
+
+    ``learns`` is the turn's memory layout's (BuiltChatSession.learns). A
+    layout that may not learn hands anton two empty scratch tiers, so the turn
+    read nobody's learned memory, whatever anton reports for them.
+    """
+    read = getattr(session, "memory_read", None)
+    if read is None:
+        return None
+    return TurnMemoryRead(read=read.learned and learns, entries=read.entries)
+
+
+def _left_out_connections_guidance(disabled_connections: list[dict]) -> str:
+    """Tell a scheduled run which connections its task leaves out, so a run
+    that needed one says which instead of failing vaguely."""
+    names = ", ".join(f"{d['name']} ({d['engine']})" for d in disabled_connections)
+    return (
+        "\n\n## Connections this task leaves out\n"
+        f"This scheduled task is set not to use: {names}. If the task needs one of them, "
+        "don't work around it: say which connection it needs, and that it can be turned back "
+        "on in the task's settings.\n"
+    )
+
+
+def _picked_files_guidance(picked_by_connection: dict[str, list[dict]]) -> str:
+    """Prompt text naming the Google-Picker-granted Drive files, or "".
+
+    A plain files.list()/files.search() call does NOT return these files (the
+    google_drive connector's drive.file scope only covers files the app
+    created itself, plus these specifically granted ones), so the agent has
+    to be told about them by name. The general Drive API rules
+    (supportsAllDrives, corpora) are not here: they apply to every Drive
+    connection and come from google_drive.json's usage_notes.
+    """
+    if not picked_by_connection:
+        return ""
+
+    def _describe(f: dict, conn_name: str) -> str:
+        line = f"- {f.get('name', 'untitled')} (id: {f.get('id')}, connection: {conn_name}"
+        resource_key = f.get("resourceKey") or f.get("resource_key")
+        if resource_key:
+            line += f", resourceKey: {resource_key}"
+        return line + ")"
+
+    picked_lines = [
+        _describe(f, conn_name)
+        for conn_name, files in picked_by_connection.items()
+        for f in files
+    ]
+    return (
+        "\n\nIMPORTANT — additional Google Drive files the user has explicitly granted "
+        "access to via the Google Picker, which a plain files.list()/files.search() call "
+        "will NOT return (the google_drive connector's scope only covers files this app "
+        "created itself, plus these specifically granted ones):\n"
+        + "\n".join(picked_lines)
+        + "\nWhenever you list, search, or enumerate Drive files for the user, you MUST "
+        "include every file above IN ADDITION to whatever files.list()/files.search() "
+        "returns — do not report only the API call's results. To read one of these "
+        "files' content, call files.get(fileId=...) directly with its id above; do not "
+        "expect it to appear in a files.list() response first. If a file above has a "
+        "resourceKey listed, you MUST send it or the call will fail with a 404 notFound "
+        "even though access was actually granted — either add header "
+        "'X-Goog-Drive-Resource-Keys: <id>/<resourceKey>' to the request, or pass "
+        "resourceKey=<resourceKey> as a query parameter."
+    )
+
+
+def _learns_this_turn(conversation, learns: bool) -> bool:
+    """Whether the turn may write memory: its layout's say, except on a
+    model-comparison side, which reads memory like any task but never writes
+    it, since two agents on the same task would each record the same lessons."""
+    if is_comparison_sandbox(getattr(getattr(conversation, "project", None), "name", None)):
+        return False
+    return learns
 
 
 def _turn_style_context(channel: ChannelContext | None) -> str:
@@ -223,20 +748,21 @@ def _turn_style_context(channel: ChannelContext | None) -> str:
     support-chat guidance for channel turns.
 
     Both branches name how a finished file reaches the user: the channel branch
-    says "I'm sending the file", the desktop branch points at the Live Artifacts
-    panel. Without the desktop half, anton pasted the artifact's local path as a
+    says "I'm sending the file", the UI branch points at the Live Artifacts
+    panel. Without the UI half, anton pasted the artifact's local path as a
     markdown link — inert in chat (ENG-1636).
 
-    The desktop branch is asserted byte-for-byte by test_channel_context.py
+    The UI branch is asserted byte-for-byte by test_channel_context.py
     (cache-stable prompt prefix) — change both together.
     """
     if channel is None:
         return (
-            "The Anton CoWork desktop UI displays progress, tool usage, and actions "
-            "as separate structured activity rows. Keep assistant text focused on the "
-            "user-facing answer; do not narrate internal work with status phrases like "
-            "\"I'll check\", \"let me query\", or \"I have access\" unless that wording "
-            "is itself the final answer the user needs. "
+            "The Cowork UI displays progress, tool usage, and actions "
+            "as separate structured activity rows, so do not narrate each step "
+            "(\"let me check\", \"now I'll query\"). When a request needs tool work, "
+            "open your reply with one short sentence telling the user what you are "
+            "about to do; after that, keep assistant text focused on the user-facing "
+            "answer. "
             "Files you create as artifacts appear automatically in the Live Artifacts "
             "panel beside the chat, where the user previews them and uses the Download "
             "control (and Open, on desktop). When a file is ready, tell the user it is "
@@ -284,6 +810,32 @@ def _turn_style_context(channel: ChannelContext | None) -> str:
     )
 
 
+_PROJECT_FILE_READ_RULE = (
+    "You can read, search, extract from and analyse any of these project files without asking. "
+)
+
+
+def _project_file_actions_rule(act_first: bool) -> str:
+    """When the agent must ask before acting on project files.
+
+    Follows the "Act first, ask later" setting: a blanket ask-first rule here
+    outweighs anton's act-first discipline, which sits earlier in the prompt,
+    and the agent then asks before writing a file the user asked it to create.
+    Reading never needs permission, whatever the setting.
+    """
+    if not act_first:
+        return (
+            _PROJECT_FILE_READ_RULE
+            + "Ask the user for permission before you create, change, move or delete any of these files. "
+        )
+    return (
+        _PROJECT_FILE_READ_RULE
+        + "Create the files the user asks for and change the files they ask you to change "
+        "without asking for permission first. "
+        "Ask the user before deleting files or overwriting files they did not ask you to change. "
+    )
+
+
 # How a file the agent cannot reach gets to it. Stated on EVERY turn, not
 # just turns that have attachments — the project context above tells the agent
 # what it may not access and used to say nothing about how access is granted,
@@ -301,8 +853,212 @@ _ATTACHMENT_AFFORDANCE = (
     "files that are neither in the project nor attached."
 )
 
+# The same rule under the code sandbox, where the shared folder every person's
+# agent reads and changes (cowork.code_sandbox.shared_files_dir) is a third
+# way in.
+_SANDBOXED_ATTACHMENT_AFFORDANCE = (
+    " Files reach you in exactly three ways: they are already in the project "
+    "directory above, the user attaches them to this conversation, or they are "
+    "in the shared folder at `{shared}`. If the user refers to a file you cannot "
+    "find in any of these places, ask them to attach it to the conversation, "
+    "which is how they grant you access. Do not ask them to type or paste a "
+    "filesystem path; you are not permitted to read files that are not in the "
+    "project, attached, or in the shared folder."
+)
 
-def _conversation_attachment_context(conversation) -> str:
+
+def _attachment_affordance() -> str:
+    """How a file the agent cannot reach gets to it: _ATTACHMENT_AFFORDANCE,
+    or under the code sandbox _SANDBOXED_ATTACHMENT_AFFORDANCE."""
+    if not code_sandbox_on():
+        return _ATTACHMENT_AFFORDANCE
+    return _SANDBOXED_ATTACHMENT_AFFORDANCE.format(shared=shared_files_dir())
+
+
+# What the agent may reach beside the project, in the project context.
+_OTHER_FILES_RULE = (
+    "The only other files that you are allowed to access are any items that are attached to the conversation. "
+    "Access to any files not attached to the conversation or located outside the project is strictly forbidden. "
+)
+
+
+def _other_files_rule(*, sandboxed: bool) -> str:
+    """_OTHER_FILES_RULE, or under the code sandbox the same rule with the
+    shared folder allowed, named, and said to be every person's agent's."""
+    if not sandboxed:
+        return _OTHER_FILES_RULE
+    return (
+        "The only other files that you are allowed to access are any items that are attached to the conversation, "
+        f"and the files in the shared folder at `{shared_files_dir()}`. "
+        "Every person's agent on this deployment can read and change the shared folder: use it to hand files "
+        "to other people, never put anything private there, and read and write it in the scratchpad. "
+        "Access to any other files outside the project is strictly forbidden. "
+    )
+
+
+# What the agent hears about long-running services under the code sandbox, in
+# place of the full-stack artifact and `launch_backend`, which anton refuses
+# there.
+_SANDBOXED_BACKENDS_RULE = (
+    "App backends are off on this deployment because your code runs in a sandbox, so never "
+    "build a full-stack artifact or call `launch_backend`; build static artifacts instead. "
+    "Never give the person a runtime-local address such as `127.0.0.1:<port>` or "
+    "`localhost:<port>`, which their browser can't open: point them to the artifact in Cowork, "
+    "or to the link `publish_or_preview` returns, even when that link is on a `.localhost` name."
+)
+
+# What the agent hears about long-running services with live apps on
+# (cowork.code_sandbox.live_apps_on): a full-stack artifact runs as a live app
+# in an app slot outside this server, which anton launches.
+_LIVE_APPS_RULE = (
+    "Live apps are on: a full-stack artifact runs as a live app in an app slot outside this server, "
+    "at its own address, and only the person who launched it can open it. Build a full-stack app "
+    "with `generate_artifact`, which launches it; start one you built by hand with `launch_backend`, "
+    "and call it again to relaunch a stopped app. A cell that changes a running app's files "
+    "relaunches it by itself. The person approves an app's first launch, and each relaunch after "
+    "its backend, its requirements or its connections change. Give the address from "
+    "the launch result as visible text in backticks, never a `127.0.0.1` or `localhost:<port>` "
+    "address. When a launch names a connection that is missing or not approved, ask the person to "
+    "add it or rename theirs to match, or their operator to approve it. When a launch is refused "
+    "because every app slot is taken, tell the person who holds each slot and since when, and that "
+    "they can wait or ask their operator for more slots. Before the first launch of an app someone "
+    "let the person duplicate, read its `backend.py` and tell the person what it reads and what it "
+    "writes. When the relay refuses a call that writes, say the connection is approved for reads "
+    "only, and that the operator can approve it for writes. "
+)
+
+
+def _live_apps_rule(apps: TurnLiveApps | None) -> str:
+    """_LIVE_APPS_RULE, then the turn's own live apps: the copies in its
+    project, the person's running apps, and each stop they haven't heard of."""
+    rule = _LIVE_APPS_RULE
+    if apps is None:
+        return rule
+    if apps.received:
+        copies = "; ".join(f"`{app.slug}`, from {prompt_email(app.owner_email)}" for app in apps.received)
+        rule += f"Apps someone let the person duplicate, copied into this project and not launched yet: {copies}. "
+    for app in apps.running:
+        rule += f"The person's live app `{app.slug}` is running at `{app.address}`. "
+    for app in apps.stopped:
+        stopped_at = stop_time_text(app.stopped_at or app.started_at)
+        rule += (
+            f"The person's live app `{app.slug}` stopped at {stopped_at} since their last "
+            f"message: {app.stop_text}. Tell them once, and offer to relaunch it. "
+        )
+    return rule
+
+
+def _units_scope() -> TenantScope:
+    """The scope a turn's own database units run under: the one its settings
+    resolve against (use_settings_scope). stream_response runs only in local
+    mode, where an unbound scope is LOCAL_SCOPE, as get_user_settings has it."""
+    return current_settings_scope() or LOCAL_SCOPE
+
+
+@dataclass(frozen=True)
+class _AttachedFile:
+    """An attachment's stored path and file name, as a database unit read them."""
+
+    path: str
+    filename: str
+
+
+def _attached_files(session: ScopedSession, *, conversation_id: UUID) -> list[_AttachedFile]:
+    from cowork.services.files import FileService, attachment_purpose
+
+    rows = FileService(session).list_file_rows(purpose=attachment_purpose(str(conversation_id)))
+    return [_AttachedFile(path=row.path or "", filename=row.filename) for row in rows]
+
+
+def _replay_history(session: ScopedSession, *, conversation_id: UUID) -> "ReplayHistory":
+    from cowork.services.conversations import ConversationService
+
+    return ConversationService(session).get_replay_history(
+        conversation_id, event_roles=SCRATCHPAD_REPLAY_ROLES,
+    )
+
+
+def _archived_messages(session: ScopedSession, *, conversation_id: UUID) -> list[dict]:
+    from cowork.services.conversations import ConversationService
+
+    return ConversationService(session).archived_messages(conversation_id)
+
+
+async def _turn_skills_off_for_me(scope: TenantScope | None) -> frozenset[str]:
+    """The skills the turn's person turned off for themselves
+    (cowork.services.skill_user_settings.off_for_me), in one database unit.
+
+    No scope on a partitioned deployment names no person, so nothing; the
+    desktop's no scope is LOCAL_SCOPE's one person. A failed read logs and
+    turns nothing off, rather than failing the turn over a preference. A wait
+    for a connection that runs out is the turn's failure, so it propagates.
+    """
+    from cowork.services.skill_user_settings import off_for_me
+
+    if scope is None:
+        if tenant_scope_required():
+            return frozenset()
+        scope = LOCAL_SCOPE
+    try:
+        return await run_db(off_for_me, scope=scope)
+    except PoolTimeoutError:
+        raise
+    except Exception:
+        logger.exception("turn skills: couldn't read the person's skill settings")
+        return frozenset()
+
+
+async def _read_attachments(conversation, *, scope: TenantScope | None) -> list[_AttachedFile] | None:
+    """The conversation's attachments, read in a database unit, or None when
+    they could not be looked up.
+
+    ``scope`` is the turn's bound scope (use_settings_scope), never one derived
+    from the row. No scope on a partitioned deployment (tenant_scope_required)
+    is an invariant violation, and so is a conversation of another org or
+    person, wherever the scope partitions conversations: both log and list
+    nothing. The check keys on conversations, not files: a conversation shared
+    across persons carries no org_id, while each person's attachments to it
+    are still filtered by the files partition in the read below. A failed read
+    logs too. A wait for a connection that runs out is the turn's failure, not
+    a missing listing, so it propagates.
+    """
+    try:
+        if scope is None:
+            if tenant_scope_required():
+                logger.warning(
+                    "attachments: no tenant scope is bound on a partitioned deployment; "
+                    "listing skipped (conversation %s)", conversation.id,
+                )
+                return None
+            scope = LOCAL_SCOPE
+        if (
+            scope.partitioned_for(PersonalResource.CONVERSATIONS)
+            and conversation.org_id != scope.org_id
+        ):
+            logger.warning(
+                "attachments: conversation %s org %r does not match scope org %r — listing skipped",
+                conversation.id, conversation.org_id, scope.org_id,
+            )
+            return None
+        return await run_db(partial(_attached_files, conversation_id=conversation.id), scope=scope)
+    except PoolTimeoutError:
+        raise
+    except Exception:
+        # Never crash a turn over attachment context — but don't fail
+        # silently either. A swallowed error here is indistinguishable from
+        # "no attachments", which is exactly how the agent ends up telling
+        # the user no files were uploaded (the Cyberdeck bug this helper
+        # exists to fix). Log it so the failure is diagnosable.
+        logger.warning(
+            "Failed to build conversation attachment context; "
+            "the agent will not see attached files this turn",
+            exc_info=True,
+            extra=log_context(conversation_id=getattr(conversation, "id", None)),
+        )
+        return None
+
+
+async def _conversation_attachment_context(conversation, *, scope: TenantScope | None) -> str:
     """Prompt fragment telling the agent which files are attached to this
     conversation, and how the user can attach more.
 
@@ -312,100 +1068,143 @@ def _conversation_attachment_context(conversation) -> str:
     files were uploaded (the Cyberdeck bug). Handing it the exact paths lets
     it read them on demand on any turn — not just the turn they arrived on.
 
-    Never returns "": every turn carries ``_ATTACHMENT_AFFORDANCE`` so the
+    Never returns "": every turn carries ``_attachment_affordance()`` so the
     agent always knows attaching is the route to a file it cannot reach
     (ENG-1357). Two distinct outcomes, and the distinction is load-bearing:
 
     * **Known-empty** (no rows, or none still on disk) — say so, and name
       attachment as the remedy.
-    * **Unknown** (detached session, no tenant scope, org mismatch, or a
-      swallowed exception) — emit the affordance ALONE. Asserting "no files
-      are attached" here would turn a failure to look into a confident false
-      negative, which is the Cyberdeck bug in the other direction: the user
-      attached a file and the agent flatly denies it exists.
+    * **Unknown** (no tenant scope in org mode, org mismatch, or a failed
+      read; see _read_attachments): emit the affordance ALONE. Asserting
+      "no files are attached" here would turn a failure to look into a
+      confident false negative, which is the Cyberdeck bug in the other
+      direction: the user attached a file and the agent flatly denies it
+      exists.
     """
-    try:
-        from sqlalchemy.orm import object_session
-        from cowork.common.settings.app_settings import get_app_settings
-        from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, scope_of_session
-        from cowork.services.files import FileService, attachment_purpose
+    return _attachment_context_for(
+        await _read_attachments(conversation, scope=scope), conversation=conversation,
+    )
 
-        db_session = object_session(conversation)
-        if db_session is None:
-            return _ATTACHMENT_AFFORDANCE
-        # Re-wrap with the ORIGINAL scope the conversation was loaded under —
-        # never derived from the row itself. No recorded scope in org mode is
-        # an invariant violation: log it and list nothing.
-        scope = scope_of_session(db_session)
-        if scope is None:
-            if get_app_settings().tenancy_mode == "org":
-                logger.warning(
-                    "attachments: session carries no tenant scope in org mode — "
-                    "listing skipped (conversation %s)", conversation.id,
-                )
-                return _ATTACHMENT_AFFORDANCE
-            scope = LOCAL_SCOPE
-        if scope.org_mode and conversation.org_id != scope.org_id:
-            logger.warning(
-                "attachments: conversation %s org %r does not match scope org %r — listing skipped",
-                conversation.id, conversation.org_id, scope.org_id,
-            )
-            return _ATTACHMENT_AFFORDANCE
-        rows = FileService(ScopedSession(db_session, scope)).list_file_rows(
-            purpose=attachment_purpose(str(conversation.id))
-        )
-        # Only list files that still exist on disk — a row whose file was
-        # deleted would otherwise hand the agent a dead path to chase.
-        # Resolve one row at a time: a single bad row (e.g. a path the OS
-        # rejects) must not abort the whole list and hide every OTHER
-        # attachment — skip the bad one and keep going.
-        attached: list[str] = []
-        for r in rows:
-            try:
-                path = getattr(r, "path", "")
-                if path and Path(path).exists():
-                    attached.append(f"  - {r.path}  ({r.filename})")
-            except Exception:
-                logger.warning(
-                    "Skipping unresolvable attachment row (file id=%s) while "
-                    "building context for conversation %s",
-                    getattr(r, "id", "<unknown>"),
-                    getattr(conversation, "id", "<unknown>"),
-                    exc_info=True,
-                )
-        if not attached:
-            return (
-                " No files are currently attached to this conversation."
-                + _ATTACHMENT_AFFORDANCE
-            )
-        return (
-            " The user has attached the following files to THIS conversation. "
-            "They live OUTSIDE the project directory, so a project-only scan will "
-            "miss them — read them directly from these absolute paths whenever the "
-            "user refers to uploaded or reference materials, and never report them "
-            "missing just because they aren't in the project folder:\n"
-            + "\n".join(attached)
-        )
-    except Exception:
-        # Never crash a turn over attachment context — but don't fail
-        # silently either. A swallowed error here is indistinguishable from
-        # "no attachments", which is exactly how the agent ends up telling
-        # the user no files were uploaded (the Cyberdeck bug this helper
-        # exists to fix). Log it so the failure is diagnosable; the agent
-        # still degrades gracefully to "".
+
+def _attachment_context_for(rows: list[_AttachedFile] | None, *, conversation) -> str:
+    """``_conversation_attachment_context`` for rows already read: None is a
+    listing that could not be read."""
+    if rows is None:
+        return _attachment_affordance()
+    # Only list files that still exist on disk — a row whose file was
+    # deleted would otherwise hand the agent a dead path to chase.
+    # Resolve one row at a time: a single bad row (e.g. a path the OS
+    # rejects) must not abort the whole list and hide every OTHER
+    # attachment — skip the bad one and keep going.
+    attached: list[str] = []
+    for row in rows:
         try:
-            # A broken session state can make even attribute access raise —
-            # the log line must never re-crash the handler it protects.
-            conv_id = getattr(conversation, "id", "<unknown>")
+            if row.path and Path(row.path).exists():
+                attached.append(f"  - {row.path}  ({row.filename})")
         except Exception:
-            conv_id = "<unknown>"
+            logger.warning(
+                "Skipping unresolvable attachment %r while building context for conversation %s",
+                row.filename, getattr(conversation, "id", "<unknown>"),
+                exc_info=True,
+            )
+    if not attached:
+        return (
+            " No files are currently attached to this conversation."
+            + _attachment_affordance()
+        )
+    return (
+        " The user has attached the following files to THIS conversation. "
+        "They live OUTSIDE the project directory, so a project-only scan will "
+        "miss them — read them directly from these absolute paths whenever the "
+        "user refers to uploaded or reference materials, and never report them "
+        "missing just because they aren't in the project folder:\n"
+        + "\n".join(attached)
+    )
+
+
+def _stored_folder_paths(session: ScopedSession, *, conversation_id: UUID) -> list[str]:
+    _conversation, rows = ConversationFolderService(session).list_folders(conversation_id)
+    return [row.path for row in rows]
+
+
+_FOLDER_CHECK_TIMEOUT_S = 5.0
+
+
+def _usable_folder_paths(paths: list[str], project_path: str | None) -> list[str]:
+    """The stored folder paths that still pass the working-folder rules. Touches the filesystem."""
+    return [path for path in paths if folder_refusal(path, project_path) is None]
+
+
+async def _working_folder_paths(conversation, channel_context: ChannelContext | None) -> list[str]:
+    """The chat's working folders the agent may use this turn, as absolute paths.
+
+    Read in a database unit of its own, since the harness gets the conversation
+    detached. Empty for a channel turn: the people in a Slack or Telegram chat
+    are not the desktop user who added the folders. Each folder is checked
+    again, so one that vanished or now resolves into Cowork's own data is left
+    out. Fails closed: an error offers no folders and is logged. A wait for a
+    connection that runs out is the turn's failure, so it propagates.
+    """
+    if channel_context is not None:
+        return []
+    try:
+        scope = _units_scope()
+        if scope.org_mode:
+            return []
+        paths = await run_db(
+            partial(_stored_folder_paths, conversation_id=conversation.id), scope=scope,
+        )
+        project_path = conversation.project.path if conversation.project else None
+        # Each check stats the folder, which can hang on a network share that stopped
+        # answering; a timeout offers no folders, through the handler below.
+        return await asyncio.wait_for(
+            asyncio.to_thread(_usable_folder_paths, paths, project_path),
+            timeout=_FOLDER_CHECK_TIMEOUT_S,
+        )
+    except PoolTimeoutError:
+        raise
+    except Exception:
         logger.warning(
-            "Failed to build conversation attachment context for conversation %s; "
-            "the agent will not see attached files this turn",
-            conv_id,
+            "Failed to load working folders for conversation %s; none are offered this turn",
+            getattr(conversation, "id", "<unknown>"),
             exc_info=True,
         )
-        return _ATTACHMENT_AFFORDANCE
+        return []
+
+
+def _file_access_rules(folder_paths: list[str], *, sandboxed: bool) -> str:
+    """The prompt sentences that say which files outside the project are allowed.
+
+    Without working folders this is _other_files_rule's text, so a chat that
+    never adds one sends an unchanged prompt.
+    """
+    if not folder_paths:
+        return _other_files_rule(sandboxed=sandboxed)
+    return (
+        "The only other files that you are allowed to access are any items that are attached to the conversation "
+        "and the files in the working folders below. "
+        "Access to any files not attached to the conversation and located outside both the project and the "
+        "working folders is strictly forbidden. "
+    )
+
+
+def _working_folders_context(paths: list[str]) -> str:
+    """Prompt fragment granting the agent the chat's working folders, or "" for none."""
+    if not paths:
+        return ""
+    listed = "\n".join(f"  - {path}" for path in paths)
+    return (
+        " The user has also added these working folders to THIS conversation:\n"
+        + listed
+        + "\nYou may read and write files in them through the scratchpad, using these absolute paths."
+        " Before you change, move or delete any file in a working folder, ask the user for permission first."
+        " Keep creating artifacts in the project as usual."
+        " Leave any .anton/ directory inside a working folder alone."
+        " To find or read a file in a working folder, list, search and read it in the scratchpad;"
+        " do not use read_text_file or select_path for it, because they cannot open working-folder files."
+        " When the user names a file without saying which folder, search the project and every working folder"
+        " before saying it is missing. If it is not found, say so and ask; never answer about a different file instead."
+    )
 
 
 @register
@@ -434,6 +1233,14 @@ class AntonHarness:
         trace_tags: list[str] | None = None,
         trace_metadata: dict[str, str] | None = None,
         channel_context: ChannelContext | None = None,
+        tool_messages: bool = False,
+        # Keeps the turn alive while a model call is quiet (see HarnessProvider).
+        model_wait: ModelWaitTicker | None = None,
+        interactive: bool = True,
+        ui_locale: str | None = None,
+        # The scheduler's own turn (see HarnessProvider).
+        schedule_id: str | None = None,
+        docs: bool = False,
     ) -> AsyncIterator[str]:
         if get_app_settings().tenancy_mode == "org":
             # Org-mode turns must run on the remote worker, never in this
@@ -455,7 +1262,7 @@ class AntonHarness:
                 "Turns must run on the remote worker in this deployment; "
                 "in-process execution is disabled."
             )
-        temp_vault_dir: Path | None = None
+        turn_scratch_dir: Path | None = None
         # Attribute + surface any artifact this turn created or edited. Anton's
         # artifact tools record what they touch as they run
         # (ChatSession.artifacts_touched), and that set — not a bare diff of the
@@ -466,7 +1273,8 @@ class AntonHarness:
         # still taken, to tell CREATED from EDITED within that set.
         from cowork.services.task_objects import (
             finalize_turn_skill_drafts,
-            index_turn_artifacts,
+            record_new_artifacts,
+            turn_artifact_changes,
             publish_and_card_turn_artifacts,
             snapshot_artifact_state,
             snapshot_skill_drafts,
@@ -476,16 +1284,22 @@ class AntonHarness:
         artifacts_base = project_path / ".anton" / "artifacts"
         # Names AND content mtimes: a name diff only reveals artifacts the turn
         # CREATED, and the reconciler must also see the ones it EDITED.
-        before_slugs, before_mtimes = snapshot_artifact_state(artifacts_base)
+        before_slugs, before_mtimes = await run_efs(
+            partial(snapshot_artifact_state, artifacts_base), scope=_units_scope(), deadline=False
+        )
         # Capture ids while the conversation is unambiguously attached — the
         # end-of-turn finally must not depend on the session still being live.
         conv_id = conversation.id
         conv_project_id = conversation.project_id
-        # Same reason: the card carries the project name to the client, and reading
-        # the relation after the turn could hit an expired session.
-        # The artifact card's label, sent beside project_id which carries the
-        # identity - so this is a display value (ENG-1676).
-        conv_project_name = display_label(conversation.project)
+        # Same reason: reading the relation after the turn could hit an expired
+        # session, so both of the card's project values are read now. The label
+        # is what the card shows, beside project_id which carries the identity
+        # (ENG-1676). The name addresses the card's serve URL, because
+        # serve_artifact_file (GET /api/v1/artifacts/serve/{project_name}/...)
+        # resolves that segment by name, through
+        # services.artifacts._project_artifacts_base.
+        conv_project_label = display_label(conversation.project)
+        conv_project_name = conversation.project.name
         # Skill drafts surface as cards (never auto-saved). Anton has no
         # skill-draft tool (it runs anton-core's own registry), so routing is
         # prompt + dir-diff only — consistent with its artifact flow. The
@@ -493,94 +1307,224 @@ class AntonHarness:
         skill_drafts_base = project_path / ".anton" / "skill_drafts"
         before_drafts = snapshot_skill_drafts(skill_drafts_base)
         before_strays = snapshot_stray_skills(project_path / "skills")
-        cards: list[dict] = []
+        cards: list[ArtifactCard] = []
         skill_drafts: list[dict] = []
         new_slugs: list[str] = []
         touched_slugs: set[str] = set()
+        # The revision the turn end captured per touched folder; the inline
+        # cards name it (ENG-4684).
+        turn_revisions: dict[str, str] = {}
         turn_scope = None
-        turn_rows: list[dict] | None = None
+        turn_history: TurnHistory | None = None
+        memory_read: TurnMemoryRead | None = None
         session = None
         seed_info: dict | None = None
+        # Messages the person adds while the turn runs (ENG-4194); None when
+        # the installed anton can't take them.
+        addon_channel: AddonChannel | None = None
+        # The live-app stops this turn's prompt tells (built.live_app_notices)
+        # go back unless the turn finishes, so the person's next turn tells them.
+        built: BuiltChatSession | None = None
+        turn_finished = False
+        # Where this turn's part of session.history starts, once known: the
+        # turn end reads its edits and reply there for the revision labels.
+        turn_seed_len: int | None = None
+
+        async def record_turn_cleanup():
+            nonlocal new_slugs, touched_slugs, turn_scope, skill_drafts, turn_revisions
+            # The live-app stops the turn's prompt told go back unless the
+            # turn finished, so the person's next turn tells them. Here, so
+            # the same shield covers it and its failure skips nothing.
+            if built is not None and built.live_app_notices and not turn_finished:
+                try:
+                    await release_stop_notices(built.live_app_notices)
+                except Exception:
+                    logger.warning(
+                        "Could not hand back this turn's live-app stop notices",
+                        exc_info=True,
+                        extra={"event": "live_app_notices_unreleased", **log_context(conversation_id=conv_id)},
+                    )
+            if session is not None and seed_info is not None and getattr(session, "last_compaction", None) is not None:
+                # Best-effort: a missing compaction does not lose the answer.
+                try:
+                    await run_db(
+                        lambda db: self._persist_history_compaction(
+                            conversation, session, seed_info, database_session=db,
+                        ),
+                        scope=_units_scope(),
+                    )
+                except Exception:
+                    logger.exception(
+                        "[anton_harness] failed to persist history compaction",
+                        extra=log_context(conversation_id=conv_id),
+                    )
+            try:
+                summaries = _turn_revision_summaries(session, turn_seed_len, prompt_text(input))
+                # It waits on each touched artifact's lock and parses its
+                # journal, so it runs off the event loop the server shares.
+                changes = await run_efs(
+                    partial(
+                        turn_artifact_changes,
+                        conversation_id=conv_id,
+                        artifacts_base=artifacts_base,
+                        before=before_slugs,
+                        before_mtimes=before_mtimes,
+                        tracked_new=getattr(session, "artifacts_touched", None),
+                        tracked_edits=getattr(session, "artifacts_touched", None),
+                        schedule_id=schedule_id,
+                        scope=_units_scope(),
+                        summaries=summaries,
+                    ),
+                    scope=_units_scope(),
+                    deadline=False,
+                )
+                new_slugs, touched_slugs, turn_scope = changes.created, changes.touched, _units_scope()
+                turn_revisions = changes.revisions
+                if new_slugs:
+                    await run_db(
+                        partial(
+                            record_new_artifacts,
+                            conversation_id=conv_id,
+                            project_id=conv_project_id,
+                            slugs=new_slugs,
+                            creator=getattr(conversation, "created_by", None),
+                            artifact_ids=changes.created_ids,
+                        ),
+                        scope=turn_scope,
+                    )
+            except Exception:
+                logger.warning(
+                    "Could not index artifacts created this turn",
+                    exc_info=True,
+                    extra=log_context(
+                        conversation_id=conv_id, project_id=conv_project_id, artifact_slugs=new_slugs or None,
+                    ),
+                )
+            skill_drafts = finalize_turn_skill_drafts(project_path, before_drafts, before_strays)
+
         try:
-            session, temp_vault_dir, seed_info = await self._build_chat_session(
+            built = await self._build_chat_session(
                 conversation,
                 model=model,
                 reasoning_effort=reasoning_effort,
                 disabled_connections=disabled_connections or [],
                 channel_context=channel_context,
+                tool_messages=tool_messages,
+                interactive=interactive,
+                ui_locale=ui_locale,
+                docs=docs,
+                **({"scheduled": True} if schedule_id is not None else {}),
             )
-            # Length of the seeded history — everything anton appends past this
-            # index is this turn's block-messages (tool_use / tool_result / text).
-            # Guarded: an anton build (or test double) without `.history` simply
-            # skips capture and falls back to text-only replay.
+            session, turn_scratch_dir, seed_info = built.session, built.turn_scratch_dir, built.seed_info
+            if model_wait is not None:
+                model_wait.attach(session=session)
+            # Length of the seeded history, for an anton without
+            # `turn_messages`: everything it appends past this index is this
+            # turn's block-messages (tool_use / tool_result / text) until a
+            # compaction replaces the list (_captured_turn_history). Guarded
+            # for that fallback slice only: an anton build (or test double)
+            # with neither `turn_messages` nor `.history` skips capture and
+            # falls back to text-only replay.
             seed_len = len(session.history) if hasattr(session, "history") else None
-            compacted = False  # set if anton summarizes history mid-turn
+            turn_seed_len = seed_len
+            compacted = False  # set if anton compacts or hard-truncates history mid-turn
+            addon_channel = addons.open(
+                str(conv_id), session,
+                task=prompt_text(input),
+                progress=partial(_turn_progress, session=session, seed_len=seed_len),
+            )
             # Forward trace annotations only if the installed anton's
-            # turn_stream accepts them. Deployed cowork-server resolves anton
-            # from PyPI/main, which may predate the trace-tags kwargs (anton
-            # #218); gating keeps those builds working — tags simply don't flow
-            # until the anton floor is bumped — instead of raising TypeError.
+            # turn_stream accepts them. Every anton this server can start with
+            # does (anton #218 predates the anton.core.artifacts.internal_files
+            # constants the server imports at startup), so the gate serves only
+            # an anton too old to start this server.
             turn_kwargs: dict = {}
             _turn_params = inspect.signature(session.turn_stream).parameters
             if "trace_tags" in _turn_params:
                 turn_kwargs["trace_tags"] = trace_tags
             if "trace_metadata" in _turn_params:
                 turn_kwargs["trace_metadata"] = trace_metadata
-            async for event in session.turn_stream(self._to_anton_input(input), **turn_kwargs):
-                # Under context pressure anton summarizes history mid-turn,
-                # reassigning session.history and invalidating seed_len.
-                if type(event).__name__ == "StreamContextCompacted":
-                    compacted = True
-                yield event
-            # Turn completed cleanly: capture its tool block-rows for
-            # persistence. Skipped on cancel/error (the block below never runs),
-            # so a partial turn falls back to text-only replay and anton's own
-            # dangling-tool_use sealing keeps its in-memory history valid.
-            #
-            # Also skipped after a mid-turn compaction: seed_len no longer marks
-            # this turn's start, so slicing could drop rows or surface an orphan
-            # tool_result (its tool_use summarized away) → invalid replay. Text-
-            # only replay stays valid, so degrade to it.
-            if seed_len is not None and not compacted:
-                turn_slice = session.history[seed_len:]
-                while turn_slice and (
-                    not isinstance(turn_slice[0], dict)
-                    or turn_slice[0].get("role") != "assistant"
-                ):
-                    turn_slice = turn_slice[1:]
-                turn_rows = _split_turn_into_rows(turn_slice) or None
+            yield TurnContext(
+                question=prompt_text(input),
+                files=AgentFiles.on_this_server(
+                    project_path,
+                    project_id=conv_project_id,
+                    attachments=await read_conversation_attachments(conversation_id=conv_id, scope=_units_scope()),
+                ),
+                # A copy: the session appends this turn to its own list.
+                history=list(getattr(session, "history", ())),
+                # Read from the saved answers, since the session's history is
+                # what anton seeds the model with, not the figures' events.
+                earlier_answers=await read_earlier_answers(conversation_id=conv_id, scope=_units_scope()),
+            )
+            # The turn's record of the learned memory it read goes out once,
+            # with the first event after anton builds the prompt, which it does
+            # before its first model call. A turn that fails or is stopped after
+            # anton builds its prompt carries it too.
+            try:
+                async for event in session.turn_stream(self._to_anton_input(input), **turn_kwargs):
+                    # Under context pressure anton summarizes or hard-truncates
+                    # history mid-turn, replacing session.history, and says so
+                    # with this event.
+                    if type(event).__name__ == "StreamContextCompacted":
+                        compacted = True
+                    yield event
+                    if memory_read is None:
+                        memory_read = _turn_memory_read(session=session, learns=built.learns)
+                        if memory_read is not None:
+                            yield memory_read
+                    if addon_channel is not None:
+                        for addon_event in addon_channel.drain():
+                            yield addon_event
+            except (Exception, asyncio.CancelledError):
+                # A turn that fails or is stopped after anton builds its prompt,
+                # before any event after it: the stop usually lands on the first
+                # model call. The yield doesn't absorb the cancel, since the
+                # bare raise sends it on once the consumer asks for the next
+                # event. GeneratorExit isn't caught: a yield during aclose()
+                # raises RuntimeError.
+                if memory_read is None:
+                    memory_read = _turn_memory_read(session=session, learns=built.learns)
+                    if memory_read is not None:
+                        yield memory_read
+                # Added messages the model never saw go back to the app, which
+                # runs them next, however the turn ended.
+                if addon_channel is not None:
+                    for addon_event in addon_channel.take_returned():
+                        yield addon_event
+                raise
+            # A turn that built its prompt and sent no event after it.
+            if memory_read is None:
+                memory_read = _turn_memory_read(session=session, learns=built.learns)
+                if memory_read is not None:
+                    yield memory_read
+            if addon_channel is not None:
+                for addon_event in addon_channel.take_returned():
+                    yield addon_event
+            # Turn completed cleanly: capture its tool block-rows. Skipped on
+            # cancel/error (this line never runs), so a partial turn falls
+            # back to text-only replay and anton's own dangling-tool_use
+            # sealing keeps its in-memory history valid. A turn that compacted
+            # hands its rows to the formatter and stores none.
+            turn_history = _captured_turn_history(session=session, seed_len=seed_len, compacted=compacted)
+            turn_finished = True
         finally:
-            if temp_vault_dir:
-                shutil.rmtree(temp_vault_dir, ignore_errors=True)
-            if session is not None and seed_info is not None:
-                # Best-effort — must never mask the turn's real outcome.
-                try:
-                    self._persist_history_compaction(conversation, session, seed_info)
-                except Exception:
-                    logger.exception(
-                        "[anton_harness] failed to persist history compaction for conversation %s",
-                        conv_id,
-                    )
-            # One dir diff → index the new artifacts and work out what this turn
-            # touched. Runs on every exit (success, error, cancel), so an artifact
-            # is always indexed. Synchronous by design: an `await` here would be
-            # skipped on cancellation, so anything awaited would silently not run.
-            new_slugs, touched_slugs, turn_scope = index_turn_artifacts(
-                conversation, conv_id, conv_project_id, artifacts_base,
-                before_slugs, before_mtimes,
-                # Anton reports both: `create_artifact` and `open_artifact`
-                # (the only way to get a path to write into) both record, so
-                # the same set bounds created AND edited. Read defensively —
-                # on an early failure `session` is None, and an anton build
-                # predating the field has no `artifacts_touched`; both degrade
-                # to the pre-existing diff-only behaviour rather than dropping
-                # the turn's cards entirely.
-                tracked_new=getattr(session, "artifacts_touched", None),
-                tracked_edits=getattr(session, "artifacts_touched", None),
-            )
-            skill_drafts = finalize_turn_skill_drafts(
-                project_path, before_drafts, before_strays,
-            )
+            if addon_channel is not None:
+                addons.close(str(conv_id), addon_channel)
+            # A preview check still open when the turn ends resolves to "no
+            # answer", and a late answer from the app is a 404.
+            preview_checks.close_conversation(str(conv_id))
+            if model_wait is not None:
+                model_wait.detach()
+            if turn_scratch_dir:
+                shutil.rmtree(turn_scratch_dir, ignore_errors=True)
+            if session is not None:
+                # Before the steps below, so none of them raising can skip it.
+                # Scheduled rather than awaited; see close_session_scratchpads.
+                close_session_scratchpads(session, owner=f"conversation {conv_id}")
+            # Every exit records its artifacts. Repeated Stop/shutdown cancels
+            # wait for this step, while each database wait runs off the loop.
+            await run_to_completion(record_turn_cleanup())
         # Autopublish and cards live in the normal-completion path, matching what
         # cards already did: on Stop/cancel neither runs, and the next turn in this
         # project heals it (if there is one — an abandoned conversation never does).
@@ -590,16 +1534,18 @@ class AntonHarness:
             artifacts_base,
             new_slugs=new_slugs,
             touched_slugs=touched_slugs,
+            revisions=turn_revisions,
             scope=turn_scope,
             project_id=str(conv_project_id) if conv_project_id else None,
             project_name=conv_project_name,
+            project_label=conv_project_label,
         )
         for card in cards:
             yield ArtifactCreated(card)
         for draft in skill_drafts:
             yield SkillCreated(draft)
-        if turn_rows:
-            yield TurnHistory(turn_rows)
+        if turn_history is not None:
+            yield turn_history
 
     @staticmethod
     def _stamp_message(m) -> dict:
@@ -630,7 +1576,15 @@ class AntonHarness:
         directly against fake messages, same reasoning as _seed_history.
         """
         om = scrubbed_openai_dump(m)
-        ts = m.created_at.strftime("%Y-%m-%d %H:%M") if getattr(m, "created_at", None) else None
+        created_at = getattr(m, "created_at", None)
+        # Naive database timestamps are UTC; aware timestamps must be converted.
+        if created_at is not None:
+            created_at = (
+                created_at.replace(tzinfo=timezone.utc)
+                if created_at.tzinfo is None else created_at.astimezone(timezone.utc)
+            )
+        # Same bytes as anton's live stamp, so the replayed message keeps the prompt cache.
+        ts = created_at.strftime("%Y-%m-%d %H:%M") if created_at else None
         if m.role == "user" and ts and isinstance(om.get("content"), str) and om["content"]:
             om["content"] = f"[{ts}] {om['content']}"
         return om
@@ -659,7 +1613,7 @@ class AntonHarness:
             else:
                 history_summary = None  # cutoff message is gone — stale
 
-        tail = [stamp(m) for m in ordered_messages[tail_start:]]
+        tail = _without_repeated_narration([stamp(m) for m in ordered_messages[tail_start:]])
         if history_summary:
             summary_msg = {"role": "user", "content": scrub_credentials(history_summary)}
             if tail and tail[0].get("role") == "user":
@@ -690,12 +1644,10 @@ class AntonHarness:
         """The archive-search tool for this turn, or None when there is nothing
         to search (ENG-735).
 
-        Withheld in three cases:
+        Withheld in two cases:
         - no summary saved yet — the whole history is still replayed, so the
           tool's description and prompt would be dead prompt weight
         - compaction switched off — nothing will ever be archived
-        - the conversation is detached from its DB session, so the archive
-          cannot be read at all
 
         The DB stays on this side of the boundary: the tool receives a callable
         that returns the archive, so its handler holds no session and the
@@ -706,22 +1658,18 @@ class AntonHarness:
         if not conversation.history_summary_cutoff_id:
             return None
 
-        from sqlalchemy.orm import object_session
-
-        from cowork.db.scoped import adopt_scoped_session
-        from cowork.services.conversations import ConversationService
-
         from .tools import build_cowork_recall_history_tool
 
-        db_session = object_session(conversation)
-        if db_session is None:
-            return None
+        conversation_id = conversation.id
+        scope = _units_scope()
+
         # Read per call, not here: most turns never call the tool, and the
-        # archive only changes when a compaction lands at turn end.
-        service = ConversationService(adopt_scoped_session(db_session))
-        return build_cowork_recall_history_tool(
-            lambda: service.archived_messages(conversation.id)
-        )
+        # archive only changes when a compaction lands at turn end. Each call
+        # is its own unit, so no connection is held while the agent works.
+        async def load_archive() -> list[dict]:
+            return await run_db(partial(_archived_messages, conversation_id=conversation_id), scope=scope)
+
+        return build_cowork_recall_history_tool(load_archive)
 
     @staticmethod
     def compaction_cutoff_index(seed_info: dict, covered_through: int, total: int) -> int | None:
@@ -744,7 +1692,10 @@ class AntonHarness:
         return idx if 0 <= idx < total else None
 
     @staticmethod
-    def _persist_history_compaction(conversation: Conversation, session, seed_info: dict) -> None:
+    def _persist_history_compaction(
+        conversation: Conversation, session, seed_info: dict,
+        *, database_session: ScopedSession | None = None,
+    ) -> None:
         """Save anton's compacted summary + cutoff if it compacted this turn.
 
         `getattr` (not `session.last_compaction` directly): an anton build
@@ -760,16 +1711,17 @@ class AntonHarness:
         )
         if idx is None:
             return
-        from sqlalchemy.orm import object_session
-        from cowork.db.scoped import adopt_scoped_session
         from cowork.services.conversations import ConversationService
 
-        db_session = object_session(conversation)
-        if db_session is None:
+        if database_session is not None:
+            ConversationService(database_session).update_history_compaction(
+                conversation.id, compaction["summary"], ordered_messages[idx].id,
+            )
             return
-        ConversationService(adopt_scoped_session(db_session)).update_history_compaction(
-            conversation.id, compaction["summary"], ordered_messages[idx].id,
-        )
+        with unit_session(scope=_units_scope()) as session:
+            ConversationService(session).update_history_compaction(
+                conversation.id, compaction["summary"], ordered_messages[idx].id,
+            )
 
     @staticmethod
     def _to_anton_input(input_blocks: list[dict]) -> str | list[dict]:
@@ -786,6 +1738,13 @@ class AntonHarness:
                     "type": "text",
                     "text": f"[Attached file '{block['filename']}' is at: {block['path']}]",
                 })
+        # Anton stamps plain strings, but leaves image/file block lists alone.
+        # Put the clock on this turn too, so a resumed chat cannot mistake the
+        # last historical message's timestamp for now. Keep it out of the
+        # system prompt so the settled prompt prefix remains cache-stable.
+        if anton_blocks:
+            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            anton_blocks.insert(0, {"type": "text", "text": f"[{stamp}]"})
         return anton_blocks
         
     async def _build_chat_session(
@@ -795,34 +1754,107 @@ class AntonHarness:
         reasoning_effort: str | None = None,
         disabled_connections: list[dict] | None = None,
         channel_context: ChannelContext | None = None,
-    ):
-        """Build the same core runtime the Anton CLI uses, scoped to one project."""
+        tool_messages: bool = False,
+        interactive: bool = True,
+        ui_locale: str | None = None,
+        docs: bool = False,
+        scheduled: bool = False,
+    ) -> BuiltChatSession:
+        """Build the same core runtime the Anton CLI uses, scoped to one project
+        (_build_turn_session). The live-app stops its prompt tells ride on the
+        result; a build that fails hands them back (release_stop_notices).
+
+        ``docs``: the client shows docs, so the doc tools are registered, with
+        the short docs section of the prompt (DOC_PROMPT, on ``list_docs``) and
+        the ``doc-tools`` skill that unlocks the rest. Without it the agent never
+        hears of docs and writes none the client can't show.
+        """
+        notices: list[UUID] = []
+        try:
+            built = await self._build_turn_session(
+                conversation,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                disabled_connections=disabled_connections,
+                channel_context=channel_context,
+                tool_messages=tool_messages,
+                interactive=interactive,
+                ui_locale=ui_locale,
+                live_app_notices=notices,
+                docs=docs,
+                scheduled=scheduled,
+            )
+        except BaseException:
+            if notices:
+                try:
+                    await run_to_completion(release_stop_notices(notices))
+                except Exception:
+                    logger.warning(
+                        "Could not hand back this turn's live-app stop notices",
+                        exc_info=True,
+                        extra={
+                            "event": "live_app_notices_unreleased",
+                            **log_context(conversation_id=getattr(conversation, "id", None)),
+                        },
+                    )
+            raise
+        return built._replace(live_app_notices=tuple(notices))
+
+    async def _build_turn_session(
+        self,
+        conversation: Conversation,
+        *,
+        model: str | None,
+        reasoning_effort: str | None,
+        disabled_connections: list[dict] | None,
+        channel_context: ChannelContext | None,
+        tool_messages: bool,
+        interactive: bool,
+        live_app_notices: list[UUID],
+        ui_locale: str | None = None,
+        docs: bool,
+        scheduled: bool = False,
+    ) -> BuiltChatSession:
+        """_build_chat_session's work. ``live_app_notices`` gets the launch
+        records whose stop the turn's prompt tells, which the turn claimed
+        (turn_live_apps)."""
         from anton.chat_session import build_runtime_context
         from anton.config.settings import AntonSettings
         from anton.context.self_awareness import SelfAwarenessContext
-        from anton.core.memory.cortex import Cortex
         # from anton.core.memory.episodes import EpisodicMemory
-        from anton.core.memory.hippocampus import Hippocampus
         from anton.core.session import ChatSessionConfig, SystemPromptContext
         # from anton.memory.history_store import HistoryStore
-        from anton.tools import CONNECT_DATASOURCE_TOOL
         from anton.workspace import Workspace
         # Cowork override — anton's stock PUBLISH_TOOL prints to a Rich
         # Console and pops a webbrowser, both of which die in the FastAPI
         # process. The wrapper exposes the same schema to the LLM but
         # routes through a server-aware handler.
         from .tools import (
+            build_cowork_connect_datasource_tool,
             build_cowork_publish_tool,
             build_cowork_lookup_connector_tool,
             build_cowork_label_connection_tool,
             build_cowork_request_credentials_tool,
             build_cowork_create_skill_draft_tool,
+            scope_usage_notes,
         )
+        from .schedule_connector_reporting import build_blocked_connector_tool
+        from .schedule_tools import build_schedule_tools
+        CONNECT_DATASOURCE_TOOL = build_cowork_connect_datasource_tool()
         PUBLISH_TOOL = build_cowork_publish_tool()
         LOOKUP_CONNECTOR_TOOL = build_cowork_lookup_connector_tool()
         REQUEST_CREDENTIALS_TOOL = build_cowork_request_credentials_tool()
         LABEL_CONNECTION_TOOL = build_cowork_label_connection_tool()
         CREATE_SKILL_DRAFT_TOOL = build_cowork_create_skill_draft_tool()
+        from .doc_tools import DocToolContext, build_doc_tools
+        doc_tool_ctx = DocToolContext(
+            artifacts_base=Path(conversation.project.path) / ".anton" / "artifacts",
+            conversation_id=str(conversation.id),
+            project_id=str(conversation.project_id) if conversation.project_id else None,
+            project_name=conversation.project.name,
+            project_label=display_label(conversation.project),
+        ) if docs else None
+        DOC_TOOLS = build_doc_tools(doc_tool_ctx) if doc_tool_ctx is not None else []
 
         try:
             from anton.core.datasources.data_vault import LocalDataVault
@@ -838,57 +1870,77 @@ class AntonHarness:
         # provider, model, memory flags, etc.) so the DB is the single
         # source of truth — no .env reload needed.
         from cowork.common.settings.user_settings import get_user_settings
+        from cowork.services.providers import web_tool_kwargs_for
         from pydantic import SecretStr
 
         anton_settings = AntonSettings()
         anton_settings.resolve_workspace(str(base))
 
+        # Under the code sandbox, a project reached through a link is refused
+        # before the server writes into it, and the server's own folders in
+        # it never follow a link (_make_project_folder).
+        sandboxed = code_sandbox_on()
+        if sandboxed:
+            refuse_a_linked_project(base)
+
         # Per-project skills
         project_skills_dir = base / "skills"
-        project_skills_dir.mkdir(parents=True, exist_ok=True)
+        _make_project_folder(base, project_skills_dir, sandboxed=sandboxed)
         anton_settings.skills_root = project_skills_dir
 
         # Host skills: read-only, they back
         # the deferred tool bundles (e.g. `connect-datasource` unlocks the
-        # interactive connection tools). Path relative to this module.
-        host_skills_dir = Path(__file__).parent / "skills"
-        anton_settings.skills_extra_roots = [host_skills_dir]
+        # interactive connection tools). The operator's managed skills follow
+        # them, so a host skill keeps its name, and a person's turn adds the
+        # skills others share with them after those (both linked into the
+        # turn's scratch folder below).
+        anton_settings.skills_extra_roots = [HOST_SKILLS_DIR]
+        if docs:
+            # The `doc-tools` skill unlocks the doc tools and holds the writing guide;
+            # a client without docs never hears of it.
+            from cowork.docs.prompt import DOC_SKILLS_ROOT
 
-        user = get_user_settings()
+            anton_settings.skills_extra_roots.append(DOC_SKILLS_ROOT)
+
+        user = await run_on_unit_threads(get_user_settings)
         _overlay_user_settings(anton_settings, user)
 
         RECALL_HISTORY_TOOL = self._recall_history_tool(conversation, user)
+        elicitor = build_elicitor(
+            str(conversation.id),
+            interactive=interactive,
+            write_approval=anton_settings.write_approval is True,
+        )
+        # Asks the user's open preview whether an edited artifact runs. Only
+        # where the cowork app tails the turn: a scheduled run or a channel
+        # bot has no preview to answer, and would only wait out the timeout.
+        preview_checker = (
+            build_preview_checker(str(conversation.id))
+            if interactive and channel_context is None
+            else None
+        )
+        # Every change to a scheduled task waits on a card the user confirms,
+        # so the tools exist only where someone can: not in a scheduled run
+        # (a task must not rewrite itself unattended), a channel bot, or a
+        # deployment with questions off.
+        schedule_tools = (
+            build_schedule_tools(project_id=conversation.project_id)
+            if interactive and elicitor is not None and channel_context is None
+            else []
+        )
+        if scheduled and not interactive and disabled_connections:
+            schedule_tools.append(build_blocked_connector_tool(disabled_connections))
 
-        # API keys: UserSettings stores SecretStr, AntonSettings uses plain str
-        for attr in ("anthropic_api_key", "openai_api_key", "minds_api_key"):
-            db_val = getattr(user, attr, None)
-            if db_val is not None:
-                setattr(anton_settings, attr, db_val.get_secret_value() if isinstance(db_val, SecretStr) else db_val)
-
-        # URLs (skip empty strings so AntonSettings.model_post_init derivations
-        # and AntonSettings' own publish_url default are preserved)
-        for attr in ("minds_url", "openai_base_url", "publish_url"):
-            db_val = getattr(user, attr, None)
-            if db_val:
-                setattr(anton_settings, attr, db_val)
-
-        # Routing & summarization role → anton's router_* fields. The LLM
-        # client is actually built by build_llm_client (which reads the
-        # resolved router model directly), so this only keeps AntonSettings
-        # consistent for any path that reads it. Guarded so an anton build
-        # predating ENG-648 (no router_* fields) doesn't raise.
-        router_provider = getattr(user, "router_provider", None)
-        if router_provider is not None and hasattr(anton_settings, "router_provider"):
-            anton_settings.router_provider = (
-                router_provider.value.replace("_", "-")
-                if hasattr(router_provider, "value") else router_provider
-            )
-        router_model = getattr(user, "router_model", None)
-        if router_model is not None and hasattr(anton_settings, "router_model"):
-            anton_settings.router_model = router_model
+        _apply_user_credentials(anton_settings, user)
 
         workspace = Workspace(base)
-        workspace.initialize()
+        if sandboxed:
+            # .anton, .anton/memory, anton.md and .env never follow a link.
+            # Passed directly, never through supported_kwargs: create_app
+            # refuses the sandbox on an anton without it (_anton_sandbox_gap).
+            workspace.initialize(refuse_links=True)
+        else:
+            workspace.initialize()
         workspace_env_overlay = _load_workspace_env_if_safe(workspace)
 
         overlay_kwargs = supported_kwargs(
@@ -906,80 +1958,133 @@ class AntonHarness:
             return path if path.is_absolute() else base / path
 
         artifacts_dir = anton_dir / "artifacts"
-        # Skills the agent builds stage here (sibling of artifacts, under the
-        # off-limits .anton/) — never the live skills store, so a built skill is
-        # surfaced as a draft card rather than auto-saved.
+        # Skills the agent builds stage here, a sibling of artifacts and the one
+        # .anton/ folder besides the artifacts the agent writes in. It is never
+        # the live skills store, so a built skill is surfaced as a draft card
+        # rather than auto-saved.
         skill_drafts_dir = anton_dir / "skill_drafts"
         context_dir = _settings_path(getattr(anton_settings, "context_dir", None), anton_dir / "context")
+        if sandboxed:
+            context_dir = _inside_project(base, folder=context_dir)
         episodes_dir = anton_dir / "episodes"
-        project_memory_dir = anton_dir / "memory"
-        for directory in (artifacts_dir, skill_drafts_dir, context_dir, episodes_dir, project_memory_dir):
-            directory.mkdir(parents=True, exist_ok=True)
+        # On a deployment that trusts identity headers the project's
+        # .anton/memory is never this turn's project tier (person_turn_memory);
+        # anton's Workspace above still creates it, empty.
+        for directory in (artifacts_dir, skill_drafts_dir, context_dir, episodes_dir):
+            _make_project_folder(base, directory, sandboxed=sandboxed)
 
-        llm_client = self._build_llm_client(effort=reasoning_effort, model=model)
+        llm_client = self._build_llm_client(effort=reasoning_effort, model=model, settings=user)
         _apply_client_models(anton_settings, llm_client)
         self_awareness = SelfAwarenessContext(context_dir)
 
-        from cowork.common.settings.app_settings import get_app_settings
         from cowork.common.settings.user_settings import current_settings_scope
-        from cowork.db.scoped import scoped_user_storage_root
 
-        # Per-(org, user) via the turn's ambient scope — the in-process harness
-        # must read/write the same global-scope memory the /memory API serves.
-        global_memory_dir = scoped_user_storage_root(
-            Path(get_app_settings().memory.root_dir).expanduser(),
-            current_settings_scope(),
-            store="memory",
-        )
-        global_memory_dir.mkdir(parents=True, exist_ok=True)
-        cortex = Cortex(
-            global_hc=Hippocampus(global_memory_dir),
-            project_hc=Hippocampus(project_memory_dir),
-            mode=anton_settings.memory_mode if anton_settings.memory_enabled else "off",
-            llm_client=llm_client,
-        )
         # TODO: Is episodic memory required given that we are handling history outside of the harness?
         # episodic = EpisodicMemory(episodes_dir, enabled=settings.episodic_memory)
         # episodic.resume_session(conversation_id)
         # history_store = HistoryStore(episodes_dir)
         # initial_history = history_store.load(conversation_id)
 
+        # What the conversation has stored, each read in a database unit of its
+        # own, before anything below opens a connector: no pooled connection is
+        # held past these reads, and the conversation may be detached.
+        #
         # Conversation-attached uploads land in the files dir
         # (.cowork/files/<uuid>/<name>), OUTSIDE the project directory — so
         # the agent must be told their exact paths or it scans only the
         # project root and wrongly reports "no files uploaded" (Cyberdeck bug).
-        attachment_context = _conversation_attachment_context(conversation)
+        # Read once: the prompt lists them, and the code sandbox grants their
+        # folders read-only.
+        attachment_rows = await _read_attachments(conversation, scope=current_settings_scope())
+        if doc_tool_ctx is not None:
+            # An attached image may go in a doc (copied beside it).
+            doc_tool_ctx.attached_files = frozenset(Path(a.path) for a in attachment_rows or [] if a.path)
+        attachment_context = _attachment_context_for(attachment_rows, conversation=conversation)
+        # Canonical order (ConversationService._MESSAGE_ORDER: seq, role, id);
+        # the bare `conversation.messages` relationship is unordered and would
+        # scramble a turn's tool_use/tool_result block-rows. The same unit
+        # reads the stored scratchpad events the cells below are rebuilt from,
+        # and only those.
+        history = await run_db(
+            partial(_replay_history, conversation_id=conversation.id), scope=_units_scope(),
+        )
+        ordered_messages = history.messages
+        # Landlock grants agent code no working folder, so a sandboxed turn offers none.
+        folder_paths = [] if sandboxed else await _working_folder_paths(conversation, channel_context)
 
+        # App backends are refused under the code sandbox (`sandboxed`), so
+        # the agent is never told to build one, unless live apps run them in
+        # app slots outside this server for a turn with a launcher, the only
+        # turn that gets a host (live_app_host_for_turn). A model-comparison
+        # side gets neither: a live app is shareable and holds a capped slot,
+        # and nothing leaves a comparison until the user continues with a side.
+        comparison_side = is_comparison_sandbox(conversation.project.name)
+        launcher = current_live_app_launcher() if live_apps_on() and not comparison_side else None
+        offers_live_apps = launcher is not None
+        turn_apps = (
+            await turn_live_apps(
+                launcher, project_id=conversation.project.id, artifacts_dir=artifacts_dir, claimed_into=live_app_notices
+            )
+            if launcher is not None
+            else None
+        )
+        if offers_live_apps:
+            backends_rule = _live_apps_rule(turn_apps)
+        elif sandboxed:
+            backends_rule = _SANDBOXED_BACKENDS_RULE
+        else:
+            backends_rule = "For a service that must keep running, build a full-stack artifact and start it with `launch_backend`."
+        # The desktop app's own browser, when it registered one and the
+        # person turned the browser on: anton registers its `browser` tool
+        # only then. Never for a channel turn.
+        turn_browser = await _browser_config(
+            user, channel_context=channel_context,
+            conversation_id=str(conversation.id), project_id=conversation.project_id,
+        )
         project_context = (
             # Conversational only. The next line hands the agent the real path,
             # so the name here never has to resolve to anything (ENG-1676).
-            f"You are operating in the project {display_label(conversation.project)}."
-            f"You have access to all of the files in the project at {str(base)} except for the .anton/ directory."
-            "They are off limits. Do not mention the .anton/ directory in your responses."
-            "You can perform operations on these files via the scratchpad."
-            "You can freely read any of these project files."
-            "If you need to perform any actions on these files, ask the user for permission first."
-            "The only other files that you are allowed to access are any items that are attached to the conversation."
-            "Access to any files not attached to the conversation or located outside the project is strictly forbidden."
-            "ALWAYS use the scratchpad to interact with files."
+            f"You are operating in the project {display_label(conversation.project)}. "
+            f"You have access to all of the files in the project at {str(base)} except for the .anton/ directory "
+            f"(the artifacts under `{str(artifacts_dir)}` and the skill drafts under `{str(skill_drafts_dir)}` "
+            "are the exceptions). "
+            "Everything else in .anton/ is off limits. Do not mention the .anton/ directory in your responses. "
+            "You can perform operations on these files via the scratchpad. "
+            + _project_file_actions_rule(anton_settings.act_first)
+            + _file_access_rules(folder_paths, sandboxed=sandboxed)
+            + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output stops at 10,000 characters. Use the scratchpad for everything else you do with files. "
             f"Your scratchpad's working directory is {str(base)} — bare relative paths like `open('data.csv')` resolve from the project root."
+            # Each turn's scratchpad processes are killed when the turn ends
+            # (close_session_scratchpads), with their whole process group.
+            " Processes and threads a scratchpad cell starts are stopped when your reply ends: "
+            "variables carry over to the next turn, running servers do not. "
+            + backends_rule
+            # Only a turn with a browser hears about it. Where no listed
+            # element fits, a step by position is the way in; whether a step
+            # waits for the person is the browser tool's own prompt's to say.
+            + (
+                " In the browser, when no listed element fits (a slider, a map, a date grid, a canvas, a drag "
+                "handle), click or drag by position (x, y) right away instead of reading the page again."
+                if turn_browser is not None
+                else ""
+            )
             + attachment_context
+            + _working_folders_context(folder_paths)
         )
         output_context = (
-            # Artifacts now live in their own visible folder at the
-            # project root (`<base>/artifacts/<slug>/...`), one folder
-            # per output. The agent never picks the folder name itself
+            # Artifacts live under `<base>/.anton/artifacts/<slug>/`, one
+            # folder per output. The agent never picks the folder name itself
             # — it calls `create_artifact` to claim one, then writes
             # files into the absolute path the tool returns. Provenance
             # (which conversation, which turns) is tracked server-side
             # and stamped into each folder's metadata.json + README.md
             # automatically.
-            f"User-facing artifacts (HTML dashboards, CSVs, PDFs, datasets, fullstack apps, etc.) live under `{str(artifacts_dir)}/`. "
+            f"User-facing artifacts (HTML dashboards, CSVs, PDFs, datasets, {'' if sandboxed and not offers_live_apps else 'fullstack apps, '}etc.) live under `{str(artifacts_dir)}/`. "
             "Workflow:\n"
             "  1. Call `create_artifact(name, description, type)` BEFORE writing any output. "
             "It returns `{slug, path, ...}` — write your files into the returned `path`.\n"
-            "  2. To MODIFY an existing artifact, call `list_artifacts()` to find its slug, "
-            "then `open_artifact(slug)` to get the path again.\n"
+            "  2. To MODIFY an existing artifact, call `list_artifacts()` to find it; its folder is `<root>/<slug>`. "
+            "Read the files you will change with `read_text_file`.\n"
             "  3. Use absolute paths from a scratchpad cell so the file always lands in the right place: "
             "`with open(f\"{path}/dashboard.html\", \"w\") as f: ...`\n"
             "Never write to the legacy `.anton/output/` directory — it's no longer scanned by the artifacts view."
@@ -1002,192 +2107,477 @@ class AntonHarness:
             "The staged skill surfaces as a card the user explicitly saves or downloads; it is not saved until they do."
         )
 
-        from cowork.common.settings.app_settings import get_app_settings
-
-        # When connections are disabled, a temporary data vault is created because within Anton,
-        # the vault is used to inject a prompt related to the connected data sources.
+        # When connections are disabled, the turn reads its vault through a
+        # FilteredDataVault that hides them, because anton lists the vault's
+        # connections in the prompt and in the agent's environment.
         data_vault = None
-        temp_vault_dir: Path | None = None
+        turn_scratch_dir: Path | None = None
         if LocalDataVault is not None:
-            source_vault = LocalDataVault(Path(get_app_settings().connector.vault_dir))
+            from cowork.services.connectors import app_held
+            from cowork.services.connectors.layered_vault import FilteredDataVault
+            from cowork.services.connectors.persist import own_vault_root, turn_vault_for_scope
+
+            # The asker's own connections, with the operator's managed ones
+            # over them and the ones others share with the asker after them,
+            # from the turn's bound scope (use_settings_scope), never the
+            # operator view _units_scope falls back to: an unbound turn on a
+            # partitioned deployment is refused here rather than handed the
+            # base vault. A connection the agent saves through it lands in
+            # the asker's own vault, stamped with its creator.
+            source_vault = turn_vault_for_scope(current_settings_scope())
             if disabled_connections:
-                _tmp_base = _vault_scratch_dir()
-                _tmp_base.mkdir(parents=True, exist_ok=True)
-                temp_vault_dir = Path(tempfile.mkdtemp(prefix="cowork-vault-", dir=_tmp_base))
-                data_vault = _build_filtered_vault(source_vault, disabled_connections, temp_vault_dir, LocalDataVault)
+                data_vault = FilteredDataVault(
+                    source=source_vault,
+                    hidden=frozenset((d["engine"], d["name"]) for d in disabled_connections),
+                )
             else:
                 data_vault = source_vault
+            data_vault = app_held.turn_vault(
+                data_vault, source_vault=source_vault, root=own_vault_root(current_settings_scope())
+            )
+            # anton builds the cell's DS_* environment one connection at a
+            # time and leaves out one that fails, so a sealed connection that
+            # won't open stops the turn here, naming it, instead.
+            from cowork.common.encryption import sealing_keys
+
+            if sealing_keys() is not None:
+                from cowork.services.connectors.sealed_vault import (
+                    SealedRecordError,
+                    refuse_unopenable_connections,
+                )
+
+                try:
+                    refuse_unopenable_connections(vault=data_vault)
+                except SealedRecordError as error:
+                    logger.error(
+                        "A saved connection can't be opened, so the turn stops",
+                        extra={
+                            "event": "sealed_connection_unopenable",
+                            "connection": error.connection,
+                            "reason": error.cause,
+                        },
+                    )
+                    raise
             # Registers this turn's DS_* names and values for scrubbing, and
             # touches no process state, so a concurrent turn's are left alone.
             from anton.utils.datasources import restore_namespaced_env
 
             restore_namespaced_env(data_vault)
 
-        # TODO: Add guidance for integrations
-
-        # Google Drive's google_drive connector uses the drive.file OAuth
-        # scope, which only covers files the app created itself, plus files
-        # the user explicitly granted access to via the Google Picker
-        # (persisted as a `_picked_files` vault field — see
-        # cowork/services/connectors/connections.py). A plain
-        # files.list()/files.search() call does NOT return the latter, so
-        # without calling them out by name here the agent has no way to
-        # know they're reachable at all — the scratchpad's env carries only the
-        # raw JSON, which isn't enough for the agent to notice or act on.
+        # HubSpot's MCP connector (ENG-487) and any future MCP-based one:
+        # discover tools BEFORE ChatSessionConfig/ChatSession exist — see
+        # anton/core/mcp/wiring.py's module docstring for why this can't
+        # happen after construction. Uses whichever data_vault was resolved
+        # above (filtered or source), so a connection disabled for this turn
+        # via `disabled_connections` is excluded here the same way its env
+        # vars already are. discover_mcp_tools_async itself skips every
+        # connection whose `_method` isn't "mcp" — safe to pass the full,
+        # unfiltered connection list for every other connector.
         #
-        # Parsing `_picked_files` and applying the project-scoping rule is
-        # connector logic, not agent logic, so it lives in
-        # ConnectionsService.picked_files_by_project().
-        integration_guidance = ""
-        picked_by_connection: dict[str, list[dict]] = {}
-        if data_vault is not None:
-            picked_by_connection = service.picked_files_by_project(data_vault, conversation.project.name)
+        # Capability-gated on the installed anton, the same way
+        # services/providers.py gates ENG-648's router kwargs. Every anton
+        # this server can start with ships the MCP client (ENG-1816): it
+        # predates the anton.core.artifacts.internal_files constants the
+        # server imports at startup. So the gate serves only an anton too old
+        # to start this server.
+        # This turn's connections, listed once for MCP discovery and the usage notes.
+        vault_connections = data_vault.list_connections() if data_vault is not None else []
+        mcp_tool_defs: list = []
+        mcp_sessions: list = []
+        mcp_wiring = _anton_mcp_wiring() if data_vault is not None else None
+        if mcp_wiring is not None:
+            mcp_tool_defs, mcp_sessions = await mcp_wiring.discover_mcp_tools_async(
+                data_vault, vault_connections
+            )
 
-            if picked_by_connection:
-                def _describe(f: dict, conn_name: str) -> str:
-                    line = f"- {f.get('name', 'untitled')} (id: {f.get('id')}, connection: {conn_name}"
-                    resource_key = f.get("resourceKey") or f.get("resource_key")
-                    if resource_key:
-                        line += f", resourceKey: {resource_key}"
-                    return line + ")"
-
-                picked_lines = [
-                    _describe(f, conn_name)
-                    for conn_name, files in picked_by_connection.items()
-                    for f in files
-                ]
-                integration_guidance = (
-                    "\n\nIMPORTANT — additional Google Drive files the user has explicitly granted "
-                    "access to via the Google Picker, which a plain files.list()/files.search() call "
-                    "will NOT return (the google_drive connector's scope only covers files this app "
-                    "created itself, plus these specifically granted ones):\n"
-                    + "\n".join(picked_lines)
-                    + "\nWhenever you list, search, or enumerate Drive files for the user, you MUST "
-                    "include every file above IN ADDITION to whatever files.list()/files.search() "
-                    "returns — do not report only the API call's results. To read one of these "
-                    "files' content, call files.get(fileId=...) directly with its id above; do not "
-                    "expect it to appear in a files.list() response first. If a file above has a "
-                    "resourceKey listed, you MUST send it or the call will fail with a 404 notFound "
-                    "even though access was actually granted — either add header "
-                    "'X-Goog-Drive-Resource-Keys: <id>/<resourceKey>' to the request, or pass "
-                    "resourceKey=<resourceKey> as a query parameter. Some of these files may live in "
-                    "a Shared Drive rather than the user's My Drive — Drive API calls silently return "
-                    "404 notFound for Shared Drive items unless you pass supportsAllDrives=true (and, "
-                    "for files.list()/files.search(), also includeItemsFromAllDrives=true). Always "
-                    "include both params on any Drive API call touching these files; they're no-ops "
-                    "for regular files, so there's no downside to always sending them. CRITICAL: when "
-                    "calling files.list()/files.search(), do NOT pass corpora='allDrives' — unlike "
-                    "supportsAllDrives/includeItemsFromAllDrives, that parameter is NOT properly scoped "
-                    "by this connector's restricted OAuth grant and will return files across the user's "
-                    "entire Google account that this app was never actually given access to. Omit "
-                    "corpora entirely (or use corpora='user') — combined with "
-                    "includeItemsFromAllDrives=true and supportsAllDrives=true, that already correctly "
-                    "surfaces every file this app can legitimately see, Shared Drive items included."
+        try:
+            # Google Drive: Picker-granted files are per-project connection data
+            # (ConnectionsService.picked_files_by_project), so they are rendered
+            # here rather than from the connector spec.
+            integration_guidance = ""
+            connector_usage_notes: dict[str, str] = {}
+            if data_vault is not None:
+                integration_guidance = _picked_files_guidance(
+                    service.picked_files_by_project(data_vault, conversation.project.name)
+                )
+                # Agent-facing API notes for this turn's connected engines.
+                # `data_vault` is already filtered by `disabled_connections`.
+                connector_usage_notes = await scope_usage_notes(
+                    c["engine"] for c in vault_connections
                 )
 
-        # Canonical order (ConversationService._MESSAGE_ORDER: seq, role, id);
-        # the bare `conversation.messages`
-        # relationship is unordered and would scramble a turn's tool_use/tool_result
-        # block-rows. Ordering needs the DB session, so the conversation must be
-        # attached — callers always pass an attached instance; fail fast rather
-        # than silently fall back to a scrambled, replay-breaking history.
-        from sqlalchemy.orm import object_session
-        from cowork.db.scoped import adopt_scoped_session
-        from cowork.services.conversations import ConversationService
+                integration_guidance += describe_project_pages(
+                    service.picked_files_by_project(data_vault, conversation.project.name, engine="notion")
+                )
+            if not interactive and disabled_connections:
+                # A scheduled task left these out, so they're hidden from the
+                # turn; without a word the agent would just say it can't.
+                integration_guidance += _left_out_connections_guidance(disabled_connections)
 
-        db_session = object_session(conversation)
-        if db_session is None:
-            raise RuntimeError(
-                f"Conversation {conversation.id} is detached from its Session; "
-                "cannot resolve ordered history for replay."
+            cells = extract_scratchpad_cells(history.events)
+            os.environ["ANTON_SCRATCHPAD_PERSIST_SESSION"] = "true"
+
+            replayable = [m for m in ordered_messages if m.role in {"user", "assistant"}]
+            # Replay [summary] + [messages after cutoff] instead of full history
+            # when a saved compaction is still valid (ENG-664). Disabled → plain
+            # full history and `seed_info = None`, which skips persistence too.
+            if user.history_compaction_enabled:
+                initial_history, seed_info = self._seed_history(
+                    replayable,
+                    conversation.history_summary,
+                    conversation.history_summary_cutoff_id,
+                    self._stamp_message,
+                )
+            else:
+                initial_history = _without_repeated_narration([self._stamp_message(m) for m in replayable])
+                seed_info = None
+
+            # The memory of the person who asked: their own tiers, or the
+            # deployment's shared ones, read through the same resolvers as the
+            # /memory API. A turn with no person on a trusted-identity
+            # deployment, every turn there while memory is off, and a turn
+            # whose own settings (desktop, hosted org mode) say memory is
+            # off, gets two empty tiers in its scratch folder, memory off and
+            # no background passes, so it reads and writes nobody's memory.
+            # The layout is picked before any real tier's folder is made or
+            # read.
+            memory_state = memory_policy(memory_enabled=anton_settings.memory_enabled)
+            memory_off = memory_state.off or memory_reads_off(
+                memory_enabled=anton_settings.memory_enabled,
+                memory_mode=anton_settings.memory_mode,
             )
-        ordered_messages = ConversationService(
-            adopt_scoped_session(db_session)
-        ).get_ordered_messages(conversation.id)
-
-        cells = extract_scratchpad_cells_from_message_events(ordered_messages)
-        os.environ["ANTON_SCRATCHPAD_PERSIST_SESSION"] = "true"
-
-        replayable = [m for m in ordered_messages if m.role in {"user", "assistant"}]
-        # Replay [summary] + [messages after cutoff] instead of full history
-        # when a saved compaction is still valid (ENG-664). Disabled → plain
-        # full history and `seed_info = None`, which skips persistence too.
-        if user.history_compaction_enabled:
-            initial_history, seed_info = self._seed_history(
-                replayable,
-                conversation.history_summary,
-                conversation.history_summary_cutoff_id,
-                self._stamp_message,
-            )
-        else:
-            initial_history = [self._stamp_message(m) for m in replayable]
-            seed_info = None
-
-        config = ChatSessionConfig(
-            llm_client=llm_client,
-            settings=anton_settings,
-            self_awareness=self_awareness,
-            cortex=cortex,
-            # episodic=episodic,
-            system_prompt_context=SystemPromptContext(
-                runtime_context=build_runtime_context(anton_settings),
-                suffix=(
-                    _turn_style_context(channel_context)
-                    + f"{project_context}"
-                    + f"{output_context}"
-                    + f"{skill_output_context}"
-                    + f"{integration_guidance}"
+            memory_layout: TurnMemoryLayout | None = None
+            if not memory_off:
+                memory_layout = person_turn_memory(
+                    scope=current_settings_scope(),
+                    project_path=base,
+                    project_id=conversation.project_id,
+                )
+                if memory_layout is None:
+                    logger.warning(
+                        "memory: conversation %s has no person; the turn reads no "
+                        "learned memory and writes none",
+                        conversation.id,
+                    )
+            if memory_layout is None:
+                if turn_scratch_dir is None:
+                    turn_scratch_dir = _new_turn_scratch_dir()
+                memory_layout = empty_turn_memory(turn_scratch_dir / "memory")
+            if not memory_off:
+                # anton's Hippocampus writes the tiers by path, so under the code
+                # sandbox a link or hard-linked file that agent code left in one,
+                # the person's own or the shared store, fails the turn instead of
+                # being written through. With memory off the turn has only the
+                # empty tiers in its scratch folder and uses no stored tier.
+                for tier in (memory_layout.global_dir, memory_layout.project_dir):
+                    refuse_planted_links(tier)
+            memory_layout.global_dir.mkdir(parents=True, exist_ok=True)
+            memory_layout.project_dir.mkdir(parents=True, exist_ok=True)
+            cortex = _turn_cortex(
+                layout=memory_layout,
+                mode=(
+                    anton_settings.memory_mode
+                    if anton_settings.memory_enabled
+                    and _learns_this_turn(conversation, memory_layout.learns)
+                    else "off"
                 ),
-            ),
-            workspace=workspace,
-            data_vault=data_vault,
-            **overlay_kwargs,
-            initial_history=initial_history,
-            # history_store=history_store,
-            session_id=str(conversation.id),
-            elicitor=build_elicitor(str(conversation.id)),
-            # Surfaced on langfuse traces (Langfuse-Tags / metadata) so calls
-            # are attributed to the active harness. self.id == "anton".
-            harness=self.id,
-            # WHERE the user is, which `harness` cannot say: this one server
-            # serves both the desktop sidecar and the multi-tenant web build,
-            # and both report harness="anton" (ENG-1459). Only the deployment
-            # knows which, so it is resolved here rather than by anton.
-            **surface_kwarg(ChatSessionConfig),
-            # WHO the user is, so anton keys `turn_completed` on the account
-            # rather than the machine (ENG-2121). Opaque ids from the held
-            # MindsHub JWT only; {} when there is none or the pinned anton
-            # predates the fields.
-            **account_kwargs(ChatSessionConfig),
-            proactive_dashboards=anton_settings.proactive_dashboards,
-            act_first=anton_settings.act_first,
-            # "Conversation started" stamp for the cache-stable prompt prefix
-            # (anton 2a). The live current time is rendered separately in the
-            # volatile tail, so resuming days later still reports the real "now".
-            started_at=conversation.created_at,
-            tools=[
-                CONNECT_DATASOURCE_TOOL,
-                PUBLISH_TOOL,
-                LOOKUP_CONNECTOR_TOOL,
-                REQUEST_CREDENTIALS_TOOL,
-                LABEL_CONNECTION_TOOL,
-                CREATE_SKILL_DRAFT_TOOL,
-                # FETCH_SUBMISSION_TOOL,
-                # UPDATE_FORM_TOOL,
-                *([RECALL_HISTORY_TOOL] if RECALL_HISTORY_TOOL else []),
-            ],
-            cells=cells
-        )
-        # Not `ChatSession(config)` directly: every construction of anton's
-        # executor inside cowork-server goes through build_chat_session, which
-        # refuses in org mode. stream_response already refuses earlier on this
-        # path, so this is the second of two gates rather than the only one,
-        # but keeping the construction uniform is what lets the static test
-        # (tests/test_no_subprocess_static.py) treat any other ChatSession(...)
-        # call under cowork/ as a new, unreviewed execution site.
-        return build_chat_session(config), temp_vault_dir, seed_info
+                llm_client=llm_client,
+            )
+
+            # The operator's managed skills: each readable folder
+            # (ManagedFolder.skill_dirs) linked into the turn's scratch folder,
+            # which anton reads as the read-only root after the host skills.
+            # anton drops a whole root's skills when it can't stat one folder
+            # in it, so the turn never hands it the managed folder itself: a
+            # managed skill the server can't read is left out alone, and the
+            # asker's own, the host's and the shared skills still load. The
+            # turn's own skills folder, which anton ranks above every
+            # read-only root, never links a slug the managed folder reserves
+            # (linked_turn_skills), and neither do the fan-outs into projects
+            # (reconcile_skill_links, reconcile_project).
+            # The skills the asker turned off for themselves, read once for
+            # the whole turn: none of them is linked or followed by an
+            # artifact build, whichever root holds it.
+            off_for_me = await _turn_skills_off_for_me(current_settings_scope())
+            managed = managed_folder()
+            managed_skill_dirs: dict[str, Path] = {}
+            if managed is not None:
+                if turn_scratch_dir is None:
+                    turn_scratch_dir = _new_turn_scratch_dir()
+                managed_skills_dir = turn_scratch_dir / "managed-skills"
+                managed_skill_dirs = {
+                    slug: path
+                    for slug, path in managed.skill_dirs().items()
+                    if slug not in off_for_me
+                }
+                sync_turn_skill_links(skills_dir=managed_skills_dir, wanted=managed_skill_dirs)
+                anton_settings.skills_extra_roots = [
+                    *anton_settings.skills_extra_roots,
+                    managed_skills_dir,
+                ]
+
+            # Skills. Where nothing fans links into this turn's project
+            # (skill_links.links_apply_to), the turn links its own from the
+            # asker's store, builtins seeded first. A project that is the
+            # asker's alone takes them in its skills folder; a shared project's
+            # folder is every person's at once, so the turn's scratch folder
+            # takes them instead. The skills others share with the asker are
+            # linked into the scratch folder too, which anton reads as its last
+            # host root: read-only, after the managed skills.
+            turn_scope = current_settings_scope()
+            # The folders a sandboxed cell reads beside its project: every
+            # read-only skill root, each linked skill's own folder (the
+            # managed ones included, since Landlock checks where a link
+            # resolves), and each attachment's folder.
+            read_only_dirs: list[Path] = list(managed_skill_dirs.values())
+            if links_apply_to(turn_scope):
+                # The project's skills/ holds links into the one shared store.
+                read_only_dirs.append(Path(get_app_settings().skill.root_dir))
+            else:
+                if turn_scope is not None and turn_scope.partitioned_for(
+                    PersonalResource.PROJECTS
+                ):
+                    turn_skills_dir = project_skills_dir
+                else:
+                    if turn_scratch_dir is None:
+                        turn_scratch_dir = _new_turn_scratch_dir()
+                    turn_skills_dir = turn_scratch_dir / "skills"
+                shared_skills_dir = None
+                if reads_shared_skills(turn_scope):
+                    if turn_scratch_dir is None:
+                        turn_scratch_dir = _new_turn_scratch_dir()
+                    shared_skills_dir = turn_scratch_dir / "shared-skills"
+                    anton_settings.skills_extra_roots = [
+                        *anton_settings.skills_extra_roots,
+                        shared_skills_dir,
+                    ]
+                read_only_dirs += link_turn_skills(
+                    scope=turn_scope,
+                    project_name=conversation.project.name,
+                    skills_dir=turn_skills_dir,
+                    shared_skills_dir=shared_skills_dir,
+                    off_for_me=off_for_me,
+                )
+                if turn_skills_dir != project_skills_dir:
+                    read_only_dirs.append(turn_skills_dir)
+                anton_settings.skills_root = turn_skills_dir
+            # The skills an artifact build follows without a recall (anton's
+            # SkillStore.list_for_artifacts): the host's, the managed folder's
+            # and the asker's own, never one another person shares, whose text
+            # would otherwise steer every build the asker runs.
+            anton_settings.skills_artifact_roots = [
+                HOST_SKILLS_DIR,
+                *managed_skill_dirs.values(),
+                *artifact_skill_dirs(
+                    scope=turn_scope,
+                    project_name=conversation.project.name,
+                    off_for_me=off_for_me,
+                ),
+            ]
+            read_only_dirs += anton_settings.skills_extra_roots
+            read_only_dirs += [Path(row.path).parent for row in attachment_rows or () if row.path]
+            # None with the sandbox off, and then not passed at all. Built in a
+            # worker thread: it lists every person's partition and opens the
+            # session's folders, file work that would otherwise hold the event
+            # loop and every request on it. to_thread copies the context, so
+            # the settings scope still applies there.
+            cell_sandbox = await asyncio.to_thread(
+                build_cell_sandbox, scope=turn_scope, project_dir=base, read_only_dirs=read_only_dirs,
+            )
+            # None with live apps off, for a turn that names nobody with an
+            # email, or on a comparison side, and then not passed at all.
+            live_app_host = (
+                None if comparison_side else live_app_host_for_turn(project_id=conversation.project.id)
+            )
+
+            deployment = identity_for_turn()
+            deployment_kwargs = {} if deployment is None else {
+                "deployment_identity": deployment,
+                "learned_memory_scope": learned_memory_scope(
+                    off=memory_off,
+                    learns=memory_layout.learns,
+                    shared=memory_state.shared,
+                ),
+            }
+
+            config = ChatSessionConfig(
+                llm_client=llm_client,
+                **deployment_kwargs,
+                settings=anton_settings,
+                self_awareness=self_awareness,
+                cortex=cortex,
+                # A turn that may not learn runs no end-of-turn memory pass
+                # either. Passed directly, as _turn_cortex passes managed_hc:
+                # every anton the floor admits has the field, and a dropped
+                # one would silently bring the memory passes back.
+                background_memory=_learns_this_turn(conversation, memory_layout.learns),
+                # episodic=episodic,
+                system_prompt_context=SystemPromptContext(
+                    runtime_context=build_runtime_context(anton_settings),
+                    suffix=(
+                        _turn_style_context(channel_context)
+                        + _MESSAGE_TIME_CONTEXT
+                        + f"{project_context}"
+                        + f"{output_context}"
+                        + f"{skill_output_context}"
+                        + f"{integration_guidance}"
+                    ),
+                ),
+                workspace=workspace,
+                data_vault=data_vault,
+                # Dropped, not raised, on an anton that predates the field: the
+                # uv.lock pin and the anton-agent floor must include it, or the
+                # Drive API rules are lost.
+                **supported_kwargs(ChatSessionConfig, connector_usage_notes=connector_usage_notes),
+                **overlay_kwargs,
+                initial_history=initial_history,
+                # history_store=history_store,
+                session_id=str(conversation.id),
+                elicitor=elicitor,
+                # Surfaced on langfuse traces (Langfuse-Tags / metadata) so calls
+                # are attributed to the active harness. self.id == "anton".
+                harness=self.id,
+                # WHERE the user is, which `harness` cannot say: this one server
+                # serves both the desktop sidecar and the multi-tenant web build,
+                # and both report harness="anton" (ENG-1459). Only the deployment
+                # knows which, so it is resolved here rather than by anton.
+                **surface_kwarg(ChatSessionConfig),
+                # WHO the user is, so anton keys `turn_completed` on the account
+                # rather than the machine (ENG-2121). Opaque ids from the held
+                # MindsHub JWT only; {} when there is none or the installed
+                # anton predates the fields.
+                **account_kwargs(ChatSessionConfig),
+                # This harness rebuilds the session every message, so the verifier
+                # latch has to outlive it or a persistent failure diagnoses each time.
+                **supported_kwargs(ChatSessionConfig, shared_verifier_latch=True),
+                # Whether the client renders a tool's message to the user (the
+                # brief when the agent acts first); without it the tool hands
+                # the content to the agent. Dropped by an anton without the field.
+                **supported_kwargs(ChatSessionConfig, tool_messages=tool_messages),
+                # Chart blocks, inline artifacts and widgets (ENG-4684), which
+                # this chat draws: on unless the agent setting turned them off
+                # (ENG-4904). Dropped by an anton without the field, which
+                # still decides from `surface`.
+                **supported_kwargs(ChatSessionConfig, inline_visuals=user.inline_visuals is not False),
+                # The app's language (ENG-4149): one line in anton's prompt.
+                # Dropped by an anton without the field, which then answers
+                # in the user's language as it always has.
+                **supported_kwargs(ChatSessionConfig, ui_locale=ui_locale),
+                # The artifact editor's "does it run in the open preview?"
+                # check (ENG-4207). Dropped by an anton without the field,
+                # whose editor then has no preview check at all.
+                **preview_checker_kwargs(ChatSessionConfig, preview_checker),
+                # Read above, with the prompt line it brings. Passed directly:
+                # every anton the floor admits has the field.
+                browser=turn_browser,
+                proactive_dashboards=anton_settings.proactive_dashboards,
+                act_first=anton_settings.act_first,
+                # Hosted web search stays off when COWORK_OPENAI_COMPATIBLE_API
+                # puts planning on the Responses API. The client above uses
+                # this same settings snapshot, even if settings change mid-build.
+                **web_tool_kwargs_for(user.resolved_planning_provider),
+                # "Conversation started" stamp for the cache-stable prompt prefix
+                # (anton 2a). The live current time is rendered separately in the
+                # volatile tail, so resuming days later still reports the real "now".
+                started_at=conversation.created_at,
+                tools=[
+                    CONNECT_DATASOURCE_TOOL,
+                    PUBLISH_TOOL,
+                    LOOKUP_CONNECTOR_TOOL,
+                    REQUEST_CREDENTIALS_TOOL,
+                    LABEL_CONNECTION_TOOL,
+                    CREATE_SKILL_DRAFT_TOOL,
+                    *DOC_TOOLS,
+                    # FETCH_SUBMISSION_TOOL,
+                    # UPDATE_FORM_TOOL,
+                    *([RECALL_HISTORY_TOOL] if RECALL_HISTORY_TOOL else []),
+                    *schedule_tools,
+                    *mcp_tool_defs,
+                ],
+                # Same gate as the discovery call above, not a second one:
+                # `ChatSessionConfig.mcp_sessions` and `anton.core.mcp` ship
+                # together (anton#478), so an anton without the wiring module
+                # also rejects this kwarg — passing it there is a TypeError
+                # that takes down every turn.
+                **({"mcp_sessions": mcp_sessions} if mcp_wiring is not None else {}),
+                # Passed directly, never through supported_kwargs: create_app
+                # refuses the sandbox on an anton without the field, and a
+                # dropped policy would run every cell unlocked.
+                **({"cell_sandbox": cell_sandbox} if cell_sandbox is not None else {}),
+                # Passed directly as well: create_app refuses live apps on an
+                # anton whose ChatSessionConfig takes no live_app_host.
+                **({"live_app_host": live_app_host} if live_app_host is not None else {}),
+                cells=cells
+            )
+            # Not `ChatSession(config)` directly: every construction of anton's
+            # executor inside cowork-server goes through build_chat_session, which
+            # refuses in org mode. stream_response already refuses earlier on this
+            # path, so this is the second of two gates rather than the only one,
+            # but keeping the construction uniform is what lets the static test
+            # (tests/test_no_subprocess_static.py) treat any other ChatSession(...)
+            # call under cowork/ as a new, unreviewed execution site.
+            session = build_chat_session(config)
+            return BuiltChatSession(
+                session=session,
+                turn_scratch_dir=turn_scratch_dir,
+                seed_info=seed_info,
+                learns=memory_layout.learns,
+            )
+        except Exception:
+            # The turn never starts, so nothing else removes its scratch folder.
+            if turn_scratch_dir is not None:
+                shutil.rmtree(turn_scratch_dir, ignore_errors=True)
+            # Mirrors anton's own build_cloud_chat_session fix (ENG-1816
+            # code review): ChatSession.close() is what closes mcp_sessions,
+            # so a failure ANYWHERE below MCP discovery — not just
+            # build_chat_session's own construction — would otherwise leak
+            # every MCP transport this turn opened (found in review: the
+            # original narrower try/except here missed _seed_history() raising
+            # before build_chat_session is ever called).
+            # A non-empty mcp_sessions implies mcp_wiring resolved above, so
+            # no second import and no second capability check is needed here.
+            if mcp_sessions:
+                await mcp_wiring.close_mcp_sessions(mcp_sessions)
+            raise
 
     @staticmethod
-    def _build_llm_client(effort: str | None = None, *, model: str | None = None):
+    def _build_llm_client(effort: str | None = None, *, model: str | None = None, settings=None):
         from cowork.services.providers import build_llm_client
-        return build_llm_client(effort_override=effort, model_override=model)
+        return build_llm_client(effort_override=effort, model_override=model, settings=settings)
+
+
+async def _browser_config(
+    user, *, channel_context: ChannelContext | None, conversation_id: str, project_id,
+) -> "BrowserConfig | None":
+    """anton's browser for an in-process turn: the desktop app's own browser,
+    with the task's own session, or None.
+
+    None for a channel turn: it comes from a chat where people other than the
+    desktop's owner can write, and the browser holds the owner's sign-ins.
+    None when the person turned the browser off or there is no decisions
+    model to pick its steps (cowork.services.browser.browser_runs), when the
+    app registered no browser, which is always the case where more than one
+    person shares this process
+    (cowork.common.settings.runtime_credential.get_browser_host), and when a
+    signed-in desktop's organization turned the browser off, read before each
+    turn (cowork.services.browser.desktop_organization_off).
+    The web's browser never reaches an in-process turn: web turns run
+    remotely, and the producer gives them the router.
+
+    The organization's own decision model, when it set one up, goes with the
+    config: anton then asks it for the browser's steps rather than Jev on
+    MindsHub, as the route gate does (jev_route.gate_mode).
+    """
+    from cowork.services.browser import browser_runs, desktop_browser_config, desktop_organization_off
+
+    if channel_context is not None or not browser_runs(user):
+        return None
+    from cowork.common.settings.app_settings import TurnQueueSettings
+    from cowork.handlers.jev_route import own_decision_target
+
+    target = own_decision_target(user)
+    decisions = (target, user.decision_model or TurnQueueSettings().jev_route_model) if target else None
+    config = desktop_browser_config(conversation_id=conversation_id, project_id=project_id, decisions=decisions)
+    if config is None or await desktop_organization_off():
+        return None
+    return config

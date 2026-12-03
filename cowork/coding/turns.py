@@ -37,6 +37,10 @@ class RunningTurn:
     thread: threading.Thread
     cancel_requested: bool = False
     interruption_requested: bool = False
+    # Reserves a new task while its workspace prepares, before any engine exists.
+    preparing: bool = False
+    # The task was deleted while preparing; its thread releases what it made.
+    delete_requested: threading.Event = field(default_factory=threading.Event)
     pending_steers: list[tuple[str, tuple[EngineInputReference, ...]]] = field(default_factory=list)
 
     def route_steer(
@@ -347,7 +351,10 @@ class TurnExecutor:
             running = self._running.get(session_id)
             cancelled = bool(running and running.cancel_requested)
             interrupted = bool(running and running.interruption_requested)
-        if interrupted and not cancelled:
+        # The app's shutdown sets both flags (CodingService.prepare_shutdown),
+        # and closing the runtime makes the stream raise; the task is
+        # interrupted, as on the normal return path, not stopped by its user.
+        if interrupted:
             self._store.update_session(session_id, interrupt_turn)
             return
         self._emit(

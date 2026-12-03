@@ -6,10 +6,12 @@ import shutil
 import socket
 import subprocess
 import threading
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from cowork.coding.contracts import DiffFile, GitState, TaskWorkspace, WorkspaceKind
+from cowork.coding.contracts import DiffFile, GitState, TaskWorkspace, WorkspaceKind, WorkspaceReasonCode
 from cowork.coding.control_models import ExecutionWorkspace, WorkspaceStatus
 from cowork.coding.git_transport import validate_git_source
 from cowork.coding.project_models import (
@@ -29,6 +31,11 @@ from cowork.coding.workspace import (
     _org_mode,
 )
 from cowork.coding.workspace_key import managed_key
+from cowork.coding.repository_setup_models import TaskRepositorySetup
+from cowork.coding.repository_setup import inspect_repository_checkout
+
+if TYPE_CHECKING:
+    from cowork.coding.integrations import GitPushCredentials
 
 
 @dataclass(frozen=True)
@@ -91,6 +98,17 @@ class PortAllocator:
             return False
 
 
+def is_git_workspace(workspace: TaskWorkspace) -> bool:
+    """Whether review, branch and commit actions can run in this task folder.
+
+    An in-place folder is the user's own repository, recorded with the commit
+    the task started from.
+    """
+    return workspace.workspace_kind == WorkspaceKind.git_worktree or (
+        workspace.workspace_kind == WorkspaceKind.direct_folder and workspace.base_revision is not None
+    )
+
+
 class ProjectCommandRunner:
     """Execute structured project commands without platform shell parsing."""
 
@@ -100,7 +118,15 @@ class ProjectCommandRunner:
         workspaces: tuple[TaskWorkspace, ...],
         phase: str,
         ports: dict[str, int],
+        on_start: Callable[[ProjectCommand, TaskWorkspace], None] | None = None,
+        on_result: Callable[[CommandResult], None] | None = None,
+        stop: Callable[[], bool] | None = None,
     ) -> list[CommandResult]:
+        """Run a phase's commands in order, reporting each as it starts and ends.
+
+        ``stop`` is checked before each command, so a cancelled task skips the
+        rest of its commands.
+        """
         if _org_mode():
             raise WorkspaceError("Local Code Project commands are not available on this deployment")
         by_id = {workspace.folder_id: workspace for workspace in workspaces}
@@ -111,7 +137,14 @@ class ProjectCommandRunner:
         for folder in project.folders:
             workspace = by_id[folder.id]
             for command in (item for item in folder.commands if item.phase == phase):
-                results.append(self._run_one(command, workspace, environment))
+                if stop is not None and stop():
+                    return results
+                if on_start is not None:
+                    on_start(command, workspace)
+                result = self._run_one(command, workspace, environment)
+                results.append(result)
+                if on_result is not None:
+                    on_result(result)
         return results
 
     @staticmethod
@@ -157,28 +190,164 @@ class ProjectWorkspaceManager:
         workspaces: WorkspaceManager,
         ports: PortAllocator | None = None,
         commands: ProjectCommandRunner | None = None,
+        repository_credentials: Callable[[CodeProject, RepositoryResource], GitPushCredentials] | None = None,
+        computer_id: str | None = None,
     ) -> None:
         self.workspaces = workspaces
         self.ports = ports or PortAllocator()
         self.commands = commands or ProjectCommandRunner()
+        self.repository_credentials = repository_credentials
+        self.computer_id = computer_id
         self._lock = threading.RLock()
 
-    def prepare(self, session_id: str, project: CodeProject) -> PreparedProjectWorkspace:
+    def prepare(
+        self, session_id: str, project: CodeProject, setup: TaskRepositorySetup | None = None,
+        *, deleted: Callable[[], bool] = lambda: False,
+    ) -> PreparedProjectWorkspace:
         with self._lock:
             prepared: list[TaskWorkspace] = []
             try:
                 for resource in project.resources:
-                    folder = self._runtime_folder(resource)
+                    include_local_changes = bool(
+                        setup and setup.include_local_changes and isinstance(resource, RepositoryResource)
+                        and resource.local_path
+                    )
+                    folder = self._runtime_folder(resource, project, require_local=include_local_changes)
                     key = self._key(session_id, folder.id)
-                    item = self.workspaces.prepare(key, folder.path, True, folder.base_branch)
-                    prepared.append(self._task_workspace(session_id, project.name, folder, item))
+                    if setup is not None and isinstance(resource, RepositoryResource):
+                        inspection = inspect_repository_checkout(self.workspaces, Path(folder.path))
+                        if not inspection.revision and (setup.branch or not setup.include_local_changes):
+                            raise WorkspaceError(f"{resource.name} has no commits. Make an initial commit, or leave the task branch blank and include local changes")
+                    try:
+                        item = self.workspaces.prepare(
+                            key, folder.path, folder.base_branch,
+                            include_local_changes=include_local_changes,
+                        )
+                    except WorkspaceError as exc:
+                        raise WorkspaceError(f"{folder.name}: {exc}") from exc
+                    prepared.append(self._task_workspace(
+                        session_id, project.name, folder, item, task_branch=setup.branch if setup else None,
+                        deleted=deleted,
+                    ))
                 ports = self.ports.allocate(session_id, project.environment.port_names)
                 return PreparedProjectWorkspace(primary=prepared[0], workspaces=tuple(prepared), ports=ports)
             except Exception:
                 for workspace in reversed(prepared):
-                    self._cleanup_one(session_id, workspace)
+                    self._cleanup_one(session_id, workspace, keep_recovery=not deleted())
+                    if setup and setup.branch and workspace.task_branch == setup.branch:
+                        # Only branches successfully created by this preparation.
+                        self.rollback_task_branch(workspace)
                 self.ports.release(session_id)
                 raise
+
+    def _local_worktree_folders(self, project: CodeProject) -> Iterator[ProjectFolder]:
+        for resource in project.resources:
+            if isinstance(resource, LocalFolderResource):
+                yield resource_folder(resource)
+            elif (
+                not _org_mode() and resource.local_path and resource.computer_id in {None, self.computer_id}
+                and (Path(resource.local_path).expanduser() / ".git").exists()
+            ):
+                # Only an actual checkout on this computer is eligible for setup.
+                # A missing or replaced checkout follows the normal reconnect/clone path.
+                yield resource_folder(resource)
+
+    def worktree_problem(self, project: CodeProject) -> WorkspaceError | None:
+        """Why a worktree task cannot use this project's folders, if it cannot.
+
+        A local checkout needs a commit or staged files for the worktree baseline.
+        A remote-only repository is cloned when the task starts.
+        """
+        for folder in self._local_worktree_folders(project):
+            try:
+                self.workspaces.check_source(folder.path)
+            except WorkspaceError as exc:
+                return WorkspaceError.in_folder(folder.name, exc)
+        return None
+
+    def folders_to_initialize(self, project: CodeProject) -> list[str] | None:
+        """The local folders Initialize Git would make ready for a worktree.
+
+        None when Initialize Git cannot clear every folder's problem, so the
+        action is only offered when it unblocks the whole project.
+        """
+        paths: list[str] = []
+        for folder in self._local_worktree_folders(project):
+            path = folder.path
+            try:
+                self.workspaces.check_source(path)
+            except WorkspaceError as exc:
+                fixable = exc.reason in {WorkspaceReasonCode.not_a_repository, WorkspaceReasonCode.no_commits}
+                if not fixable or not self.workspaces.ready_after_initialize_git(path):
+                    return None
+                paths.append(path)
+        return paths or None
+
+    def initialize_git(self, project: CodeProject) -> None:
+        """Run Initialize Git on each project folder that needs it."""
+        for path in self.folders_to_initialize(project) or []:
+            self.workspaces.initialize_git(path)
+
+    def in_place_roots(self, project: CodeProject) -> list[tuple[ProjectFolder, Path]]:
+        """Each project folder and the repository an in-place task would work in.
+
+        In place means the user's own checkouts, so every resource needs one
+        on this computer, in a Git repository with a commit; nothing is cloned.
+        """
+        roots: list[tuple[ProjectFolder, Path]] = []
+        for resource in project.resources:
+            if isinstance(resource, RepositoryResource) and not (
+                resource.local_path and Path(resource.local_path).expanduser().is_dir()
+            ):
+                raise WorkspaceError(
+                    f"{resource.name} has no checkout on this computer to work in; choose Worktree",
+                    reason=WorkspaceReasonCode.no_local_checkout,
+                    folder=resource.name,
+                )
+            folder = resource_folder(resource)
+            try:
+                root = self.workspaces.in_place_root(folder.path)
+            except WorkspaceError as exc:
+                raise WorkspaceError.in_folder(folder.name, exc) from exc
+            roots.append((folder, root))
+        if len({root for _, root in roots}) != len(roots):
+            raise WorkspaceError(
+                "Two project folders are in the same repository, so they cannot both work in place; choose Worktree",
+                reason=WorkspaceReasonCode.shared_repository,
+            )
+        return roots
+
+    def prepare_in_place(self, session_id: str, project: CodeProject) -> PreparedProjectWorkspace:
+        """Point every project folder at the user's own repository.
+
+        No worktree, copy or task branch is made: the task works on whatever
+        branch each checkout is on, and review compares against where it was.
+        """
+        with self._lock:
+            prepared: list[TaskWorkspace] = []
+            for folder, root in self.in_place_roots(project):
+                item = self.workspaces.prepare_in_place(str(root))
+                prepared.append(TaskWorkspace(
+                    folder_id=folder.id,
+                    folder_name=folder.name,
+                    source_path=str(item.source_path),
+                    workspace_path=str(item.workspace_path),
+                    workspace_kind=item.kind,
+                    repository_root=str(item.repository_root) if item.repository_root else None,
+                    base_revision=item.base_revision,
+                    base_branch=self.workspaces.inspect(str(root)).branch,
+                    source_dirty=item.source_dirty,
+                ))
+            ports = self.ports.allocate(session_id, project.environment.port_names)
+            return PreparedProjectWorkspace(primary=prepared[0], workspaces=tuple(prepared), ports=ports)
+
+    def rollback_task_branch(self, workspace: TaskWorkspace) -> None:
+        """Delete only our still-unmodified branch after failed preparation."""
+        if workspace.task_branch and workspace.base_revision:
+            self.workspaces.git.run(
+                Path(workspace.source_path), "update-ref", "-d", f"refs/heads/{workspace.task_branch}",
+                workspace.base_revision, check=False,
+            )
 
     def restore(
         self,
@@ -197,7 +366,7 @@ class ProjectWorkspaceManager:
                 record = by_resource[resource.id]
                 if record.status != WorkspaceStatus.ready or not record.path:
                     raise WorkspaceError(f"The workspace for {resource.name} is no longer available")
-                folder = self._runtime_folder(resource)
+                folder = self._runtime_folder(resource, project)
                 expected = (self.workspaces.worktrees_root / managed_key(self._key(session_id, folder.id))).resolve()
                 actual = Path(record.path).expanduser().resolve()
                 if actual != expected or not actual.is_dir():
@@ -224,26 +393,47 @@ class ProjectWorkspaceManager:
             ports = self.ports.allocate(session_id, project.environment.port_names)
             return PreparedProjectWorkspace(primary=restored[0], workspaces=tuple(restored), ports=ports)
 
-    def _runtime_folder(self, resource: ProjectResource) -> ProjectFolder:
+    def _runtime_folder(
+        self, resource: ProjectResource, project: CodeProject, *, require_local: bool = False,
+    ) -> ProjectFolder:
         if isinstance(resource, LocalFolderResource):
             return resource_folder(resource)
         path = Path(resource.local_path).expanduser() if resource.local_path else None
         if path is None or not path.is_dir():
+            if require_local:
+                raise WorkspaceError(
+                    f"The local checkout for {resource.name} is unavailable. Reconnect it or choose Start from committed code"
+                )
             if not resource.source_url:
                 raise WorkspaceError(f"Repository is unavailable on this computer: {resource.name}")
-            path = self._repository_cache(resource)
+            credentials = None
+            if resource.use_connector_for_clone and self.repository_credentials:
+                credentials = self.repository_credentials(project, resource)
+            path = self._repository_cache(resource, credentials)
         return resource_folder(resource.model_copy(update={"local_path": str(path)}))
 
-    def _repository_cache(self, resource: RepositoryResource) -> Path:
+    def _repository_cache(self, resource: RepositoryResource, credentials: GitPushCredentials | None = None) -> Path:
         assert resource.source_url is not None
         try:
             source_url = validate_git_source(resource.source_url)
         except ValueError as exc:
             raise WorkspaceError(str(exc)) from exc
         key = hashlib.sha256(source_url.encode()).hexdigest()[:24]
+        environment = None
+        if credentials:
+            source_url = validate_git_source(credentials.remote_url)
+            # Auth is process-local and URL-scoped. Do not forward it through
+            # redirects or save it in the repository's config.
+            config_count = int(credentials.environment.get("GIT_CONFIG_COUNT", "0"))
+            environment = {
+                **credentials.environment,
+                "GIT_CONFIG_COUNT": str(config_count + 1),
+                f"GIT_CONFIG_KEY_{config_count}": "http.followRedirects",
+                f"GIT_CONFIG_VALUE_{config_count}": "false",
+            }
         root = self.workspaces.root / "repositories" / key
         if root.is_dir():
-            self._refresh_repository_cache(root, resource)
+            self._refresh_repository_cache(root, resource, environment)
             return root
         root.parent.mkdir(parents=True, exist_ok=True)
         temporary = root.with_name(f".{root.name}.tmp")
@@ -257,6 +447,7 @@ class ProjectWorkspaceManager:
                 source_url,
                 str(temporary),
                 check=False,
+                environment=environment,
             )
             if result.returncode != 0:
                 detail = (result.stderr or result.stdout or "Git clone failed").strip()
@@ -267,7 +458,9 @@ class ProjectWorkspaceManager:
                 shutil.rmtree(temporary)
         return root
 
-    def _refresh_repository_cache(self, root: Path, resource: RepositoryResource) -> None:
+    def _refresh_repository_cache(
+        self, root: Path, resource: RepositoryResource, environment: dict[str, str] | None = None,
+    ) -> None:
         fetched = self.workspaces.git.run(
             root,
             "fetch",
@@ -275,6 +468,7 @@ class ProjectWorkspaceManager:
             "--prune",
             "origin",
             check=False,
+            environment=environment,
         )
         if fetched.returncode != 0:
             detail = (fetched.stderr or fetched.stdout or "Git fetch failed").strip()
@@ -378,8 +572,11 @@ class ProjectWorkspaceManager:
         workspaces: list[TaskWorkspace],
         phase: str,
         ports: dict[str, int],
+        on_start: Callable[[ProjectCommand, TaskWorkspace], None] | None = None,
+        on_result: Callable[[CommandResult], None] | None = None,
+        stop: Callable[[], bool] | None = None,
     ) -> list[CommandResult]:
-        return self.commands.run(project, tuple(workspaces), phase, ports)
+        return self.commands.run(project, tuple(workspaces), phase, ports, on_start, on_result, stop)
 
     def diff(self, workspaces: list[TaskWorkspace]) -> list[DiffFile]:
         files: list[DiffFile] = []
@@ -400,7 +597,7 @@ class ProjectWorkspaceManager:
         ]
 
     def commit(self, workspaces: list[TaskWorkspace], message: str) -> list[GitState]:
-        repositories = [workspace for workspace in workspaces if workspace.workspace_kind == WorkspaceKind.git_worktree]
+        repositories = [workspace for workspace in workspaces if is_git_workspace(workspace)]
         # A missing author identity would fail every repository; ask for it
         # before touching any of them rather than after a rolled-back attempt.
         for workspace in repositories:
@@ -408,9 +605,7 @@ class ProjectWorkspaceManager:
         states: list[GitState] = []
         checkpoints: list[tuple[TaskWorkspace, str]] = []
         try:
-            for workspace in workspaces:
-                if workspace.workspace_kind != WorkspaceKind.git_worktree:
-                    continue
+            for workspace in repositories:
                 state = self.workspaces.git_state(workspace.source_path, workspace.workspace_path)
                 if state.dirty:
                     checkpoint = self.workspaces.commit_checkpoint(workspace.workspace_path)
@@ -471,12 +666,12 @@ class ProjectWorkspaceManager:
                     "Handoff failed before completion. Every source folder was restored; the task changes remain available to retry."
                 ) from exc
 
-    def cleanup(self, session_id: str, workspaces: list[TaskWorkspace]) -> None:
+    def cleanup(self, session_id: str, workspaces: list[TaskWorkspace], *, keep_recovery: bool = True) -> None:
         with self._lock:
             failures: list[str] = []
             for workspace in reversed(workspaces):
                 try:
-                    self._cleanup_one(session_id, workspace)
+                    self._cleanup_one(session_id, workspace, keep_recovery=keep_recovery)
                 except WorkspaceError as exc:
                     failures.append(f"{workspace.folder_name}: {exc}")
             self.ports.release(session_id)
@@ -484,13 +679,14 @@ class ProjectWorkspaceManager:
                 raise WorkspaceError("; ".join(failures))
             self.workspaces.prune_task_root(session_id)
 
-    def _cleanup_one(self, session_id: str, workspace: TaskWorkspace) -> None:
+    def _cleanup_one(self, session_id: str, workspace: TaskWorkspace, *, keep_recovery: bool = True) -> None:
         self.workspaces.cleanup(
             self._key(session_id, workspace.folder_id),
             workspace.source_path,
             workspace.workspace_path,
             workspace.workspace_kind,
             workspace.base_revision,
+            keep_recovery=keep_recovery,
         )
 
     def _rollback_commits(self, checkpoints: list[tuple[TaskWorkspace, str]]) -> list[str]:
@@ -522,12 +718,16 @@ class ProjectWorkspaceManager:
         folder: ProjectFolder,
         prepared: PreparedWorkspace,
         base_branch: str | None = None,
+        task_branch: str | None = None,
+        *, deleted: Callable[[], bool] = lambda: False,
     ) -> TaskWorkspace:
         branch = None
+        branch_created = False
         try:
             if prepared.kind == WorkspaceKind.git_worktree:
-                branch = self._task_branch(project_name, session_id)
+                branch = task_branch or self._task_branch(project_name, session_id)
                 self.workspaces.create_branch(str(prepared.workspace_path), branch)
+                branch_created = True
             resolved_base_branch = base_branch or folder.base_branch
             if prepared.kind == WorkspaceKind.git_worktree and not resolved_base_branch:
                 resolved_base_branch = self.workspaces.inspect(str(prepared.source_path)).branch
@@ -550,7 +750,13 @@ class ProjectWorkspaceManager:
                 str(prepared.workspace_path),
                 prepared.kind,
                 prepared.base_revision,
+                keep_recovery=not deleted(),
             )
+            if task_branch and branch_created and prepared.base_revision:
+                self.workspaces.git.run(
+                    prepared.source_path, "update-ref", "-d", f"refs/heads/{task_branch}",
+                    prepared.base_revision, check=False,
+                )
             raise
 
     @staticmethod

@@ -87,6 +87,60 @@ async def test_every_write_refreshes_the_ttl(fake_redis):
 
 
 @pytest.mark.asyncio
+async def test_each_write_is_one_transaction(fake_redis, monkeypatch):
+    """A frame's write and its TTL refresh go in one MULTI round trip, never
+    as separate calls on the client."""
+    opened = []
+    pipeline = fake_redis.pipeline
+
+    def recorded_pipeline(transaction=True, shard_hint=None):
+        opened.append(transaction)
+        return pipeline(transaction=transaction, shard_hint=shard_hint)
+
+    async def bare(*_args, **_kwargs):
+        raise AssertionError("a buffer write must not call the client directly")
+
+    monkeypatch.setattr(fake_redis, "pipeline", recorded_pipeline)
+    monkeypatch.setattr(fake_redis, "xadd", bare)
+    monkeypatch.setattr(fake_redis, "expire", bare)
+    buf = RedisStreamBuffer(conversation_id="c1", turn_id=1)
+
+    await buf.append("Delta", {"text": "a"})
+    await buf.close("completed")
+
+    assert opened == [True, True]
+    entries = await fake_redis.xrange(stream_key("c1", 1))
+    assert [fields["type"] for _id, fields in entries] == ["Delta", "Done"]
+    assert 0 < await fake_redis.ttl(stream_key("c1", 1)) <= REDIS_BUFFER_TTL_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_a_failed_terminal_write_raises_and_leaves_the_buffer_open(fake_redis, monkeypatch):
+    """The seal backstop trusts is_closed as proof a terminal exists, so a
+    Redis error on the terminal write must reach close()'s caller."""
+    import redis.exceptions
+
+    pipeline = fake_redis.pipeline
+
+    def failing_pipeline(transaction=True, shard_hint=None):
+        pipe = pipeline(transaction=transaction, shard_hint=shard_hint)
+
+        async def lost(*_args, **_kwargs):
+            raise redis.exceptions.ConnectionError("connection lost")
+
+        pipe.execute = lost
+        return pipe
+
+    buf = RedisStreamBuffer(conversation_id="c1", turn_id=1)
+    await buf.append("Delta", {"text": "a"})
+    monkeypatch.setattr(fake_redis, "pipeline", failing_pipeline)
+
+    with pytest.raises(redis.exceptions.ConnectionError):
+        await buf.close("completed")
+    assert buf.is_closed is False
+
+
+@pytest.mark.asyncio
 async def test_tail_replays_then_stops_at_the_terminal(fake_redis):
     writer = RedisStreamBuffer(conversation_id="c2", turn_id=1)
     await writer.append("Delta", {"text": "a"})
@@ -238,3 +292,125 @@ async def test_a_live_turn_is_not_ended_by_a_quiet_stretch(fake_redis, monkeypat
     await asyncio.wait_for(task, timeout=5)
 
     assert [r.type for r in seen] == ["sse", "Done"]
+
+
+def _held_claim(conversation_id: str, turn_id: int) -> str:
+    from cowork.streaming.turn_claim import TurnClaim
+
+    return TurnClaim(
+        run_id="run-live", turn_id=turn_id, correlation_id="corr-live", pod="pod-a", started_at=1.0,
+    ).model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_a_quiet_turn_whose_claim_is_held_is_not_ended_by_its_readers(fake_redis, monkeypatch):
+    """A live run renews its turn claim while it waits, for instance on an
+    ask_user question nobody has answered. Its readers keep waiting through
+    the idle cut instead of ending the turn under it."""
+    from cowork.streaming.turn_claim import claim_key
+
+    monkeypatch.setattr(buffer_mod, "REDIS_TAIL_IDLE_TIMEOUT_SECONDS", 0.001)
+    monkeypatch.setattr(RedisStreamBuffer, "_BLOCK_MS", 20)
+    await fake_redis.set(claim_key("asking"), _held_claim("asking", 1))
+    writer = RedisStreamBuffer(conversation_id="asking", turn_id=1)
+    await writer.append("sse", {"sse": "event: response.ask_user\ndata: {}\n\n"})
+    reader = RedisStreamBuffer(conversation_id="asking", turn_id=1)
+    seen = []
+
+    async def read():
+        async for rec in reader.tail(from_seq=0):
+            seen.append(rec)
+
+    task = asyncio.create_task(read())
+    await asyncio.sleep(0.3)   # many idle windows
+    assert not task.done()
+    await writer.close("completed")
+    await asyncio.wait_for(task, timeout=5)
+
+    assert [r.type for r in seen] == ["sse", "Done"]
+    entries = await fake_redis.xrange(stream_key("asking", 1))
+    assert [f["type"] for _id, f in entries] == ["sse", "Done"]
+
+
+@pytest.mark.asyncio
+async def test_a_claim_another_turn_number_holds_does_not_keep_a_dead_turn_open(fake_redis, monkeypatch):
+    """The conversation's next turn holds the claim; the turn before it,
+    whose replica died, is still ended by its reader."""
+    from cowork.streaming.turn_claim import claim_key
+
+    monkeypatch.setattr(buffer_mod, "REDIS_TAIL_IDLE_TIMEOUT_SECONDS", 0.001)
+    monkeypatch.setattr(RedisStreamBuffer, "_BLOCK_MS", 20)
+    await fake_redis.set(claim_key("moved-on"), _held_claim("moved-on", 3))
+    writer = RedisStreamBuffer(conversation_id="moved-on", turn_id=1)
+    await writer.append("sse", {"sse": "event: a\ndata: {}\n\n"})
+
+    reader = RedisStreamBuffer(conversation_id="moved-on", turn_id=1)
+    seen = await asyncio.wait_for(_drain(reader.tail(from_seq=0)), timeout=5)
+
+    assert seen[-1].type == "Interrupted"
+
+
+@pytest.mark.asyncio
+async def test_a_claim_that_cannot_be_read_keeps_the_readers_waiting(fake_redis, monkeypatch):
+    """Could not read is not absent: ending the turn on a guess would cut a
+    live answer."""
+    from cowork.streaming import turn_claim
+
+    monkeypatch.setattr(buffer_mod, "REDIS_TAIL_IDLE_TIMEOUT_SECONDS", 0.001)
+    monkeypatch.setattr(RedisStreamBuffer, "_BLOCK_MS", 20)
+
+    async def unreadable(**_kwargs):
+        raise ConnectionError("Redis is unreachable")
+
+    monkeypatch.setattr(turn_claim, "claim_held_for_turn", unreadable)
+    writer = RedisStreamBuffer(conversation_id="blind", turn_id=1)
+    await writer.append("sse", {"sse": "event: a\ndata: {}\n\n"})
+    reader = RedisStreamBuffer(conversation_id="blind", turn_id=1)
+    task = asyncio.create_task(_drain(reader.tail(from_seq=0)))
+
+    await asyncio.sleep(0.2)
+    assert not task.done()
+    await writer.close("completed")
+    assert [r.type for r in await asyncio.wait_for(task, timeout=5)] == ["sse", "Done"]
+
+
+@pytest.mark.asyncio
+async def test_a_reader_never_closes_the_buffer_object_its_writer_holds(fake_redis, monkeypatch):
+    """On the replica running a turn, the POST stream and /tail read the
+    producer's own buffer object. When the idle cut does end the turn (its
+    claim gone), the terminal record goes to the stream, and the producer's
+    object stays open, so the registry still sees the turn answering and
+    refuses a second question until the producer ends."""
+    monkeypatch.setattr(buffer_mod, "REDIS_TAIL_IDLE_TIMEOUT_SECONDS", 0.001)
+    monkeypatch.setattr(RedisStreamBuffer, "_BLOCK_MS", 20)
+    writer = RedisStreamBuffer(conversation_id="own", turn_id=1)
+    await writer.append("sse", {"sse": "event: a\ndata: {}\n\n"})
+
+    seen = [rec async for rec in writer.tail(from_seq=0)]
+
+    assert seen[-1].type == "Interrupted"
+    assert writer.is_closed is False
+    assert writer.latest_seq == 1
+
+
+@pytest.mark.asyncio
+async def test_every_write_keeps_the_turn_index_alive(fake_redis):
+    """A time-limited turn runs past the index's hour; reconnect, Stop and the
+    in-flight list find the turn through it, so writes keep it alive."""
+    from cowork.streaming.turn_index import TURN_INDEX_TTL_SECONDS, turn_key
+
+    await fake_redis.hset(turn_key("c1"), mapping={"turn_id": "1"})
+    await fake_redis.expire(turn_key("c1"), 5)
+    buf = RedisStreamBuffer(conversation_id="c1", turn_id=1)
+    await buf.append("Delta", {"text": "a"})
+    assert await fake_redis.ttl(turn_key("c1")) > 5
+    assert await fake_redis.ttl(turn_key("c1")) <= TURN_INDEX_TTL_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_a_write_does_not_create_a_turn_index(fake_redis):
+    from cowork.streaming.turn_index import turn_key
+
+    buf = RedisStreamBuffer(conversation_id="c1", turn_id=1)
+    await buf.append("Delta", {"text": "a"})
+    assert not await fake_redis.exists(turn_key("c1"))
