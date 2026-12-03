@@ -1458,9 +1458,9 @@ class ResponsesHandler:
         # MindsHub mode (ENG-4943): a conversation in a project its owner
         # stopped sharing with this person takes no more turns there. Their
         # next project listing gives it back to their own personal-<project>.
-        from cowork.services.project_access import has_lost_access
+        from cowork.services.project_access import has_lost_access, visibility_applies
 
-        if has_lost_access(session, conversation.project_id):
+        if visibility_applies(session.scope) and has_lost_access(session, conversation.project_id):
             raise HTTPException(
                 status_code=404,
                 detail="This conversation's project is no longer shared with you",
