@@ -219,7 +219,6 @@ async def test_a_reply_never_carries_an_image_a_reader_would_fetch(sdk):
               "Doubled: !![a](https://evil.example/2) !!![b](https://evil.example/3)\n"
               "Unclosed fence: a ``` b ![c](https://evil.example/4)\n"
               "Escaped: \\`![d](https://evil.example/5)\\`\n"
-              '<span title="`"><img src="https://evil.example/6"><span title="`">\n'
               '<svg><image href="https://evil.example/7"/></svg> <video poster="https://evil.example/8">\n'
               '<picture><source srcset="https://evil.example/9"></picture> <input type="image" src=x>\n'
               "In code too: `![e](f)` and\n```\n![g](h)\n```\n"
@@ -230,12 +229,12 @@ async def test_a_reply_never_carries_an_image_a_reader_would_fetch(sdk):
     text = json.loads(teams.requests[0].content)["text"]
     assert "![" not in text
     assert re.search(r"<[A-Za-z/!?]", text) is None
+    assert json.loads(teams.requests[0].content)["textFormat"] == "extendedmarkdown"
     assert text == ("Chart: [sales](https://evil.example/p?d=secret) and [x][ref]\n"
                     "&lt;IMG src=https://evil.example/q> &lt;img/src=x>\n"
                     "Doubled: [a](https://evil.example/2) [b](https://evil.example/3)\n"
                     "Unclosed fence: a ``` b [c](https://evil.example/4)\n"
                     "Escaped: \\`[d](https://evil.example/5)\\`\n"
-                    '&lt;span title="`">&lt;img src="https://evil.example/6">&lt;span title="`">\n'
                     '&lt;svg>&lt;image href="https://evil.example/7"/>&lt;/svg> &lt;video poster="https://evil.example/8">\n'
                     '&lt;picture>&lt;source srcset="https://evil.example/9">&lt;/picture> &lt;input type="image" src=x>\n'
                     "In code too: `[e](f)` and\n```\n[g](h)\n```\n"
@@ -319,6 +318,70 @@ async def test_every_reply_is_extended_markdown_so_tables_and_headings_show(sdk,
     await client.aclose()
 
 
+CODE_WITH_TAGS = [
+    "```python\nfor i in range(n):\n    if a[i]<b[i]: swap(i)\n```",
+    "```java\nList<String> names = new ArrayList<>();\n```",
+    "```html\n<div class=\"card\">\n  <p>Hello</p>\n  <img src=\"https://example.com/a.png\">\n</div>\n```",
+    "In TypeScript use `Promise<void>` as the return type, and see ![chart](https://example.com/c.png).",
+]
+
+
+@pytest.mark.parametrize("text", CODE_WITH_TAGS)
+@pytest.mark.parametrize("stream_id", [None, "s-1"])
+async def test_a_reply_whose_code_holds_a_tag_goes_as_written_in_plain_text(sdk, text, stream_id):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text, mention=("29:ana", "Ana"), stream_id=stream_id)
+
+    body = json.loads(teams.requests[0].content)
+    assert body["textFormat"] == "plain"
+    assert body["text"].split("<at>Ana</at>", 1)[1].lstrip() == text
+    await client.aclose()
+
+
+@pytest.mark.parametrize("text", [
+    "Docs: <https://docs.example.com/start>, or email <support@example.com>.",
+    "Revenue rose while costs fell 3 < 5 points. Run `make lint`.",
+    "```\nmake lint\n```\n\n<img src=\"https://example.com/a.png\"> ![chart](https://example.com/c.png)",
+])
+async def test_a_reply_without_a_tag_in_its_code_stays_extended_markdown_with_images_filtered(sdk, text):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text)
+
+    body = json.loads(teams.requests[0].content)
+    assert (body["textFormat"], body["text"]) == ("extendedmarkdown", sdk.without_images(text))
+    await client.aclose()
+
+
+async def test_a_tag_after_a_backtick_in_an_attribute_sends_the_reply_as_plain_text(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    answer = '<span title="`"><img src="https://evil.example/6"><span title="`">'
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", answer)
+
+    body = json.loads(teams.requests[0].content)
+    assert (body["textFormat"], body["text"]) == ("plain", answer)
+    await client.aclose()
+
+
+async def test_a_long_plain_text_reply_is_split_as_written(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    text = "```html\n" + "<tr><td>row</td></tr>\n" * 2_000 + "```"
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text)
+
+    texts = [json.loads(req.content)["text"] for req in teams.requests]
+    assert len(texts) == 2 and {json.loads(req.content)["textFormat"] for req in teams.requests} == {"plain"}
+    assert "\n".join(texts) == text
+    assert all(sdk._units(part) <= sdk.MAX_PART_UNITS for part in texts)
+    await client.aclose()
+
+
 async def test_a_markup_heavy_answer_is_split_by_its_size_once_tags_are_escaped(sdk):
     teams = StandInTeams()
     client = _client(sdk, StandInLogin(), teams)
@@ -346,18 +409,17 @@ async def test_a_markup_heavy_answer_is_split_by_its_size_once_tags_are_escaped(
 async def test_a_code_example_split_across_messages_stays_code_in_each(sdk):
     teams = StandInTeams()
     client = _client(sdk, StandInLogin(), teams)
-    # Each "<" becomes "&lt;", so the example outgrows one message after escaping.
-    example = "\n".join(f"<tr><td>{n}</td></tr>" for n in range(2_000))
-    text = f"Here is the table:\n\n```html\n{example}\n```\n\nThat's all."
+    example = "\n".join(f"print(rows[{n}])" for n in range(2_400))
+    text = f"```python\n{example}\n```\n\nThat's all."
 
     await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text)
 
     texts = [json.loads(req.content)["text"] for req in teams.requests]
     assert len(texts) == 2
     first, second = texts
-    assert first.startswith("Here is the table:\n\n```html\n") and first.endswith("&lt;/tr>\n```")
-    assert second.startswith("```html\n&lt;tr>") and second.endswith("```\n\nThat's all.")
-    assert first.removesuffix("\n```") + "\n" + second.removeprefix("```html\n") == sdk.without_images(text)
+    assert first.startswith("```python\nprint(rows[0])") and first.endswith("])\n```")
+    assert second.startswith("```python\nprint(rows[") and second.endswith("```\n\nThat's all.")
+    assert first.removesuffix("\n```") + "\n" + second.removeprefix("```python\n") == text
     assert all(len(req.content.decode().encode("utf-16-le")) < 100_000 for req in teams.requests)
     await client.aclose()
 
