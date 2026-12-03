@@ -65,3 +65,12 @@ def test_a_base_that_is_not_the_projects_root_lists_nothing(monkeypatch):
 
     assert _read(("theirs-2",)) == []
     assert calls == []
+
+
+def test_the_switch_is_on_by_default_and_reads_its_env(monkeypatch):
+    from cowork.common.settings.app_settings import AppSettings
+
+    monkeypatch.delenv("COWORK_FOREIGN_ARTIFACTS", raising=False)
+    assert AppSettings().foreign_artifacts is True
+    monkeypatch.setenv("COWORK_FOREIGN_ARTIFACTS", "false")
+    assert AppSettings().foreign_artifacts is False
