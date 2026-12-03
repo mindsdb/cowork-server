@@ -14,7 +14,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from fastapi import HTTPException, Request
 
-from cowork.harnesses.anton_harness.harness import _left_out_connections_guidance
+from cowork.harnesses.anton_harness.harness import _left_out_connections_guidance, _unattended_run_context
 from cowork.api.v1.endpoints import schedules as schedules_api
 from cowork.db.scoped import TenantScope
 from cowork.harnesses.anton_harness.schedule_connector_reporting import build_blocked_connector_tool
@@ -207,6 +207,17 @@ def test_a_scheduled_run_is_told_which_connections_its_task_leaves_out():
     guidance = _left_out_connections_guidance([GMAIL, {"engine": "hubspot", "name": "CRM"}])
     assert "Work mail (gmail), CRM (hubspot)" in guidance
     assert "say which connection it needs" in guidance
+
+
+def test_a_scheduled_run_is_told_to_act_without_asking(monkeypatch):
+    """ENG-5065: with nobody there to confirm, a run that asks first sends nothing."""
+    from anton.core.llm import prompts
+
+    monkeypatch.setattr(prompts, "UNATTENDED_RUN_CONTEXT", "THIS RUN IS UNATTENDED.", raising=False)
+    assert _unattended_run_context() == "\n\nTHIS RUN IS UNATTENDED."
+    # An anton that predates the text adds nothing.
+    monkeypatch.delattr(prompts, "UNATTENDED_RUN_CONTEXT")
+    assert _unattended_run_context() == ""
 
 
 async def test_a_task_can_leave_out_connections_from_the_start():

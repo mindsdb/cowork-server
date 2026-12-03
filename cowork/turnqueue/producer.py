@@ -1662,6 +1662,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               **({"scheduled_excluded_connectors": [
                   {"engine": connection["engine"], "name": connection["name"]} for connection in disabled
               ]} if scheduled and disabled and not interactive else {}),
+              # Tells the agent nobody can confirm, so it acts on the prompt
+              # instead of asking (ENG-5065). An older pod ignores the key.
+              **({"scheduled": True} if scheduled and not interactive else {}),
               # The cowork UI renders a tool's message to the user as an
               # agent message; without this the pod hands it to the agent.
               "tool_messages": tool_messages,

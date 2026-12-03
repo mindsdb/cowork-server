@@ -3256,6 +3256,8 @@ async def test_only_a_scheduled_job_carries_excluded_labels(monkeypatch, schedul
     ))
     params = json.loads(fake.added[0][1]["payload"])["params"]
     assert params.get("scheduled_excluded_connectors") == expected
+    # Only a run nobody watches tells the pod to act without asking (ENG-5065).
+    assert params.get("scheduled") is (True if scheduled and not interactive else None)
 
 
 @pytest.mark.asyncio

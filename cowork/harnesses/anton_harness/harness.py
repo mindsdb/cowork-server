@@ -691,6 +691,15 @@ def _left_out_connections_guidance(disabled_connections: list[dict]) -> str:
     )
 
 
+def _unattended_run_context() -> str:
+    """anton's instruction that a scheduled run acts on its prompt without
+    asking, or "" on an anton that predates it (ENG-5065)."""
+    from anton.core.llm import prompts
+
+    text = getattr(prompts, "UNATTENDED_RUN_CONTEXT", "")
+    return f"\n\n{text}" if text else ""
+
+
 def _picked_files_guidance(picked_by_connection: dict[str, list[dict]]) -> str:
     """Prompt text naming the Google-Picker-granted Drive files, or "".
 
@@ -2213,6 +2222,9 @@ class AntonHarness:
                 # A scheduled task left these out, so they're hidden from the
                 # turn; without a word the agent would just say it can't.
                 integration_guidance += _left_out_connections_guidance(disabled_connections)
+            if scheduled and not interactive:
+                # Nobody can confirm a send, so a run that asks first sends nothing.
+                integration_guidance += _unattended_run_context()
 
             cells = extract_scratchpad_cells(history.events)
             os.environ["ANTON_SCRATCHPAD_PERSIST_SESSION"] = "true"
