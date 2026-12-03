@@ -259,6 +259,7 @@ jobs:
           tests/test_fixed_name_writes.py::test_a_desktop_turn_buffer_refuses_a_junction_at_its_conversation_folder_on_windows
           tests/test_fixed_name_writes.py::test_a_turn_buffer_is_refused_and_removed_where_its_held_folder_became_a_junction_on_windows
           tests/test_fixed_name_writes.py::test_no_other_open_may_rename_or_delete_a_folder_the_server_holds_on_windows
+          tests/test_fixed_name_writes.py::test_a_desktop_master_key_already_there_is_read_on_every_platform
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"
           --junitxml="$TEST_REPORT_DIR/junit.xml"

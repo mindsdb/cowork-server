@@ -1743,6 +1743,70 @@ def test_a_desktop_master_key_is_read_from_the_very_file_its_check_judged(tmp_pa
     assert shown_from_home(key_path) in str(refused.value)
 
 
+@pytest.mark.usefixtures("desktop")
+def test_a_desktop_master_key_already_there_is_read_on_every_platform(tmp_path, monkeypatch):
+    # The desktop reads an existing key from the very file its check judged
+    # (read_the_judged_file), which on Windows compares the owner read from
+    # the opened key's own handle with the owners the check accepts. This
+    # case runs on Windows too, in the desktop-export job, so a start that
+    # finds the key it made before reads it there.
+    from cryptography.fernet import Fernet
+
+    from cowork.common.encryption import _load_or_create_master_key
+
+    key_path = tmp_path / "home" / ".master_key"
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    key = Fernet.generate_key()
+    key_path.write_bytes(key + b"\n")
+    key_path.chmod(0o600)
+    _master_key_at(key_path, monkeypatch)
+
+    assert _load_or_create_master_key() == key
+    assert key_path.read_bytes() == key + b"\n"
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_a_desktop_master_key_another_start_made_and_removed_before_the_read_makes_no_second_key(
+    tmp_path, monkeypatch
+):
+    # Another start makes the key between the server's check and its
+    # exclusive create, so the create fails, and the key is gone again by
+    # the time the server reads the one that start made. The server then
+    # stops with nothing at the name, rather than use no key or make a
+    # second one beside the start that made the first.
+    from cryptography.fernet import Fernet
+
+    from cowork.common import encryption, private_project
+    from cowork.common.encryption import _load_or_create_master_key
+
+    key_path = tmp_path / "home" / ".master_key"
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    _master_key_at(key_path, monkeypatch)
+    checked_the_folders_mount = private_project.refuse_writing_on_others_fuse
+    check = encryption._refuse_a_key_that_isnt_the_users
+    made: list[bytes] = []
+
+    def another_start_makes_the_key(folder, *, path: Path) -> None:
+        checked_the_folders_mount(folder, path=path)
+        made.append(Fernet.generate_key())
+        path.write_bytes(made[0])
+
+    def the_key_is_gone_again_when_it_is_read(path: Path):
+        if made:
+            path.unlink()
+        return check(path)
+
+    monkeypatch.setattr(private_project, "refuse_writing_on_others_fuse", another_start_makes_the_key)
+    monkeypatch.setattr(encryption, "_refuse_a_key_that_isnt_the_users", the_key_is_gone_again_when_it_is_read)
+
+    with pytest.raises(FileNotFoundError) as missing:
+        _load_or_create_master_key()
+
+    assert missing.value.filename == str(key_path)
+    assert made and not os.path.lexists(key_path)
+
+
 @posix_only
 @pytest.mark.usefixtures("desktop")
 def test_a_desktop_master_key_is_read_through_the_users_own_link_as_before(tmp_path, monkeypatch):
