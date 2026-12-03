@@ -88,7 +88,7 @@ On every pull request and every push to `staging`, `.github/workflows/tests-serv
 
 A run that requires every prerequisite (`COWORK_REQUIRE_INTEGRATION=true` or `COWORK_REQUIRE_SERVICES=true`) fails when a test skips, or is left out with `--deselect`, unless `tests/skip_allowlist.yaml` names it with a reason (`tests/skip_guard.py`). Any run that sets either flag lists what it left out at the end of its report and in the GitHub job summary. The allowlist names two tests: the remote-worker disconnect check, an operator-run proof described under [Streaming & scheduling](#streaming--scheduling), and the post-deploy cancel check, which skips when the model ends its turn before the turn can be seen running, so there is nothing to cancel.
 
-Post-deploy integration runs use the target cluster's self-hosted runner. Dev and staging obtain the fixed `cowork` test suite through MindsHub's cluster-only service URL. Production must not mutate that shared `@emailsink.dev` identity while the fixed password remains committed. The production test path therefore accepts a dedicated `COWORK_TEST_API_KEY` secret, a reviewed `COWORK_TEST_USER_EMAIL` variable on the non-staff `@mindshub.ai` domain, and the immutable dedicated organization id in `COWORK_TEST_ORG_ID`. The suite resolves and matches that principal and organization through production MindsHub, and refuses an employee-classified or MindsHub-admin identity before testing. A missing or mismatched identity fails the required prod run instead of falling back to provisioning or reporting skipped tests. Standing-identity mode also requires the test target to be exactly `https://cowork.mindshub.ai` before the first network call, so a changed environment file or workflow cannot send the production key to another origin.
+Post-deploy integration runs use a GitHub-hosted runner. Dev and staging obtain the fixed `cowork` test suite from MindsHub's provisioning endpoint on its public host. Production must not mutate that shared `@emailsink.dev` identity while the fixed password remains committed. The production test path therefore accepts a dedicated `COWORK_TEST_API_KEY` secret, a reviewed `COWORK_TEST_USER_EMAIL` variable on the non-staff `@mindshub.ai` domain, and the immutable dedicated organization id in `COWORK_TEST_ORG_ID`. The suite resolves and matches that principal and organization through production MindsHub, and refuses an employee-classified or MindsHub-admin identity before testing. A missing or mismatched identity fails the required prod run instead of falling back to provisioning or reporting skipped tests. Standing-identity mode also requires the test target to be exactly `https://cowork.mindshub.ai` before the first network call, so a changed environment file or workflow cannot send the production key to another origin.
 
 Do not store or use `COWORK_TEST_API_KEY` yet, or configure its paired email and
 organization id for a production run. The live `prod` GitHub Environment has no
@@ -116,7 +116,7 @@ The first command must show `can_admins_bypass: false`, `protected_branches: fal
 
 #### Nightly production read-only smoke
 
-The production nightly reads production on `mdb-prod` at `43 7 * * *` once its
+The production nightly reads production at `43 7 * * *` once its
 schedule is live. It is held today; the Environment prerequisites below say what
 turns it on. It uses the same guarded standing identity, but selects only
 `tests/integration/test_production_read_only.py`. That selection is GET-only:
@@ -248,7 +248,7 @@ filename and does not support reusable workflows.
 The cowork-server maintainers own the deployed integration signal and its
 staging prerequisites. [`nightly-staging-integration.yml`](.github/workflows/nightly-staging-integration.yml)
 runs every day at 06:41 UTC and can also be dispatched by hand. It calls the
-same `tests-integration.yml` reusable workflow as a deployment on `mdb-dev`,
+same `tests-integration.yml` reusable workflow as a deployment,
 then reports a failure or the first recovery through the shared
 engineering-channel notifier. It is a standalone monitor and never gates a
 publish, release, or deployment.
@@ -262,8 +262,9 @@ publish, release, or deployment.
 The suite may create and delete test conversations, schedules, files, and agent
 turns in staging. The fixed test tenant is reserved for the `cowork` suite, and
 the workflow sets `COWORK_REQUIRE_INTEGRATION=true` for staging so a missing
-target, identity source, replica, or port-forward fails instead of becoming a
-green skip.
+target or identity source fails instead of becoming a green skip. The
+cross-replica test is the exception: it needs two pods reached directly, so it
+skips in CI and runs only by hand.
 
 In the packaged Electron app, a background updater checks PyPI on every launch and upgrades automatically (with rollback on failure). See [`server-updater.ts`](https://github.com/mindsdb/cowork/blob/main/src/main/server-updater.ts) in the frontend repo.
 
