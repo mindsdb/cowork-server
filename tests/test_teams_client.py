@@ -371,6 +371,19 @@ def test_a_code_block_closed_before_the_cut_isnt_carried(sdk):
     assert rest and not any(part.startswith("```") or part.endswith("```") for part in rest)
 
 
+@pytest.mark.parametrize("fence", ["`" * 120, "~" * 200 + " python"])
+def test_a_long_fence_carried_across_parts_keeps_every_part_within_the_limit(sdk, fence):
+    marker = fence.split(" ")[0]
+    text = f"{fence}\n" + "line of code\n" * 6_000 + marker
+
+    parts = sdk.split_text(text, limit=30_000)
+
+    assert len(parts) == 3
+    assert all(sdk._units(part) <= 30_000 for part in parts)
+    assert all(part.endswith(f"\n{marker}") for part in parts)
+    assert all(part.startswith(marker) for part in parts)
+
+
 async def test_a_later_part_that_fails_says_the_first_went_out(sdk):
     answers = iter([httpx.Response(201, json={"id": "reply-1"}), httpx.Response(400)])
     client = _client(sdk, StandInLogin())
