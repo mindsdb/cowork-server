@@ -9856,8 +9856,10 @@ def test_another_spelling_of_the_folder_that_holds_another_accounts_fuse_mount_r
     # folder's path reaches that folder by another spelling of SHARE, which
     # the disk finds as SHARE's folder: a case variant such as /X/share, or
     # an 8.3 short name such as /X/SHARED~1 for /X/SharedFolder. The gate
-    # knows the folder that holds the mount by its device and inode, not by
-    # the spelling of its path, so a data folder at /X/share/x, or one at
+    # compares the walk's path with the table's a name at a time, and where
+    # the listing of /X doesn't show the walk's spelling, it compares the
+    # two folders by device and inode, whatever the spelling of their paths,
+    # so a data folder at /X/share/x, or one at
     # /X/share with the mount inside it, refuses the start, naming the mount,
     # with no lookup at or below it. So does a mount further down, at
     # /X/SHARE/sub/x, with the data folder at /X/share/sub/x or at /X/share,
@@ -9872,6 +9874,50 @@ def test_another_spelling_of_the_folder_that_holds_another_accounts_fuse_mount_r
     top.mkdir(parents=True)
     data_folder = base.joinpath(other, *below, "x", "vault") if where.startswith("at") else base / other
     _no_look_at_or_below(monkeypatch, top)
+    _lookups_find(monkeypatch, base / other, base / own)
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(top)})).refuse([data_folder])
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code.startswith(
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {top} sits at, above or inside "
+        f"{private_project.shown_from_home(data_folder)}, which Cowork keeps private to you."
+    )
+
+
+#: Folders a filesystem finds by a spelling of their name that their own
+#: folder doesn't list, each as the folder's own name and that spelling,
+#: neither of which folds to the other: an 8.3 short name on vfat, and a
+#: name with a dot at its end, which vfat and exFAT drop.
+_UNLISTED_SPELLINGS_OF_A_FOLDER = {"short-name": ("SharedFolder", "SHARED~1"), "trailing-dot": ("share", "share.")}
+
+
+@posix_only
+@pytest.mark.parametrize("where", ["at", "inside"])
+@pytest.mark.parametrize(
+    "spelling", _UNLISTED_SPELLINGS_OF_A_FOLDER.values(), ids=_UNLISTED_SPELLINGS_OF_A_FOLDER.keys()
+)
+def test_a_table_that_names_a_folder_by_a_spelling_its_folder_doesnt_list_leaves_that_folder_to_the_start_gates_look(
+    tmp_path, monkeypatch, spelling, where
+):
+    # On vfat, /X lists SharedFolder, while the table may name another
+    # account's mount at /X/SHARED~1/x, its 8.3 short name, which finds
+    # SharedFolder's folder. The data folder's path spells the folder as the
+    # listing does, /X/SharedFolder/x/vault, or /X/SharedFolder with the
+    # mount inside it. The listing shows the walk's name but not the
+    # table's, so it can't tell that the two names are two entries, and the
+    # gate compares the two folders by device and inode, which refuses the
+    # start, naming the mount, with no lookup at or below it. A check that
+    # asked only that the listing show the walk's own name would take the
+    # two names for two entries, look x up through the mount, or let the
+    # start go on with the mount inside the data folder.
+    own, other = spelling
+    base = Path(os.path.realpath(tmp_path))
+    (base / own / "x").mkdir(parents=True)
+    top = base / other / "x"
+    data_folder = base / own / "x" / "vault" if where == "at" else base / own
+    _no_look_at_or_below(monkeypatch, top, base / own / "x")
     _lookups_find(monkeypatch, base / other, base / own)
 
     with pytest.raises(private_project.StartRefused) as refused:
@@ -9955,9 +10001,9 @@ def test_a_folder_the_user_may_search_but_not_list_lets_the_start_go_on_where_an
     # holds no other account's mount as an entry of its own, so the gate
     # walks through it by name, and the start goes on. Its listing fails, so
     # the gate looks once at the other account's home folder to tell that
-    # the user's walk doesn't stand in it. Before 1cebe0481, the gate listed
-    # every folder on the way where such a mount sat below another name,
-    # and refused this start on every launch.
+    # the user's walk doesn't stand in it. A gate that listed every folder
+    # on the way where such a mount sat below another name would refuse
+    # this start on every launch.
     homes = start_gate_desktop.cowork_home.parent.parent
     top = homes / "someone-else" / "remote"
     top.mkdir(parents=True)
@@ -9974,10 +10020,12 @@ def test_another_accounts_fuse_mount_in_a_folder_the_user_may_not_search_lets_th
     start_gate_desktop, monkeypatch
 ):
     # Another account's sshfs mount at ~/mnt/remote in that account's own
-    # home folder, which the user may not search. The gate's look at the
-    # folder that holds the mount ends there, as every lookup of the user's
-    # does, so no walk of the user's stands in that folder, and the start
-    # goes on.
+    # home folder, which the user may not search. The folder that holds both
+    # home folders lists both names byte for byte, so the gate looks at
+    # nothing of that account's, and the start goes on. Where the gate must
+    # look at such a folder, a look that ends as every lookup of the user's
+    # ends there, EACCES included, lets the start go on too
+    # (test_a_look_at_a_folder_that_holds_another_accounts_fuse_mount_that_ends_as_a_lookup_ends_lets_the_start_go_on).
     other_home = start_gate_desktop.cowork_home.parent.parent / "someone-else"
     top = other_home / "mnt" / "remote"
     top.mkdir(parents=True)
@@ -10126,9 +10174,12 @@ def test_a_listed_name_that_folds_to_another_accounts_fuse_mounts_own_name_refus
 @posix_only
 def test_a_top_inside_another_accounts_top_is_passed_over_and_the_outer_top_refuses_the_start(tmp_path, monkeypatch):
     # The table names another account's mount inside another account's
-    # mount. The gate finds the folder that holds each top by an lstat of
-    # its path, which for the inner top would be a look on the outer mount,
-    # so it passes the inner top over, and the outer top refuses the start.
+    # mount. The gate may look at a folder above a top, where the walk's way
+    # and the top's way part in a folder whose listing can't tell the two
+    # names apart (StartGate.same_entry), and for the inner top such a look
+    # would be a look on the outer mount, so the gate compares its walk with
+    # no top inside another (_placed_tops), and the outer top refuses the
+    # start.
     base = Path(os.path.realpath(tmp_path))
     outer = base / "outer"
     inner = outer / "inner"
@@ -10229,8 +10280,8 @@ def test_a_folder_on_the_way_that_lists_two_names_that_fold_to_one_name_leaves_t
     # another account's mount at /X/SHARE/x, the folder /X listing both
     # names and a lookup of /X/share finding SHARE's folder, a data folder
     # at /X/share/x/vault refuses the start, naming the mount, with no
-    # lookup at or below it. Before, the gate took the two listed names for
-    # two folders and looked x up, which reached that account's program.
+    # lookup at or below it. A gate that took the two listed names for two
+    # folders would look x up, which reaches that account's program.
     own, other = spelling
     base = Path(os.path.realpath(tmp_path))
     top = base / own / "x"
