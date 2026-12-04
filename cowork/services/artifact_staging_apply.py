@@ -54,6 +54,7 @@ from cowork.services.artifact_staging_read import (
     StagedBase,
     StagedFile,
     StagingRefused,
+    UNREADABLE_PATH_ERRNOS,
     TargetRefused,
     hash_file,
     open_chain,
@@ -138,13 +139,13 @@ def _bad_path(slug: str, relpath: object) -> None:
 
 def _staged_stat(staged: PinnedDir, parts: tuple[str, ...]) -> os.stat_result | str | None:
     """The stat of a regular file in the staged folder; "dir" for a folder;
-    "special" for a link, a special file, or a path below a link; None when
-    missing. A shared file whose path is missing or a folder in staging may
-    be deleted; one whose path is "special" may not."""
+    "special" for a link, a special file, a path below a link, or one that
+    can't be read; None when missing. A shared file whose path is missing or
+    a folder in staging may be deleted; one whose path is "special" may not."""
     try:
         parent = open_chain(staged, parts[:-1])
     except OSError as exc:
-        if exc.errno in LINK_ERRNOS:
+        if exc.errno in UNREADABLE_PATH_ERRNOS:
             return "special"
         raise
     if parent is None:
@@ -154,6 +155,10 @@ def _staged_stat(staged: PinnedDir, parts: tuple[str, ...]) -> os.stat_result | 
             found = dir_lstat(parent, parts[-1])
         except FileNotFoundError:
             return None
+        except OSError as exc:
+            if exc.errno in UNREADABLE_PATH_ERRNOS:
+                return "special"
+            raise
         if stat.S_ISREG(found.st_mode):
             return found
         return "dir" if stat.S_ISDIR(found.st_mode) else "special"
@@ -180,10 +185,15 @@ def _plan(slug: str, staged: PinnedDir, reference: CommitState, lists: PathLists
                 continue
             if reference.files.get(relpath) != found[0]:
                 plan.write.append((relpath, parts))
-        present = set(listing.files) | set(listing.skipped)
+        skipped = set(listing.skipped)
         for relpath in reference.files:
-            if relpath != METADATA and relpath not in present:
-                plan.delete.append((relpath, tuple(relpath.split("/"))))
+            parts = tuple(relpath.split("/"))
+            if relpath == METADATA or relpath in listing.files:
+                continue
+            # A skipped folder (a link, unreadable) hides what it holds: nothing below it is deleted.
+            if any("/".join(parts[:depth]) in skipped for depth in range(1, len(parts) + 1)):
+                continue
+            plan.delete.append((relpath, parts))
         return plan
     total = 0
     for relpath in dict.fromkeys(lists.changed):
@@ -387,11 +397,12 @@ def _drop_stale(tmp_root: PinnedDir) -> None:
 def _copy_in(staged: PinnedDir, parts: tuple[str, ...], tmp: PinnedDir, name: str):
     """Copy one staged file into ``tmp/<name>`` from a descriptor opened
     without following a link, with the file's permission bits. Returns
-    (sha256, stat at the copy), "special", or None when it is gone."""
+    (sha256, stat at the copy), "special" (also for a file that can't be
+    read), or None when it is gone."""
     try:
         parent = open_chain(staged, parts[:-1])
     except OSError as exc:
-        if exc.errno in LINK_ERRNOS:
+        if exc.errno in UNREADABLE_PATH_ERRNOS:
             return "special"
         raise
     if parent is None:
@@ -402,7 +413,7 @@ def _copy_in(staged: PinnedDir, parts: tuple[str, ...], tmp: PinnedDir, name: st
         except FileNotFoundError:
             return None
         except OSError as exc:
-            if exc.errno in LINK_ERRNOS:
+            if exc.errno in UNREADABLE_PATH_ERRNOS:
                 return "special"
             raise
         try:

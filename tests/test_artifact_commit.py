@@ -404,3 +404,22 @@ async def test_an_unreadable_marker_fails_its_slug(tmp_path, org_id, users):
     by_slug = {result.slug: result.status for result in results}
     assert by_slug == {"chart": "failed", "report": "saved"}
     assert (shared["chart"] / "index.html").read_bytes() == b"v1"
+
+
+async def test_an_unreadable_staged_file_is_reported_and_the_rest_saved(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    shared = shared_artifact(path, "report", {"index.html": b"v1"})
+    _own(project, org_id, "report", users[0])
+    conversation = uuid4()
+    staged = checkout(path, conversation, "report")
+    (staged / "index.html").write_bytes(b"v2")
+    (staged / "secret.csv").write_bytes(b"1,2")
+    (staged / "secret.csv").chmod(0)
+    try:
+        [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+    finally:
+        (staged / "secret.csv").chmod(0o644)
+
+    assert (result.status, result.skipped) == ("saved", ("secret.csv",))
+    assert (shared / "index.html").read_bytes() == b"v2"

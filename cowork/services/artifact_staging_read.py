@@ -47,6 +47,10 @@ _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 _MARKER_MAX_BYTES = 64
 _RELPATH_MAX_CHARS = 4096
 LINK_ERRNOS = frozenset({errno.ELOOP, errno.ENOTDIR})
+#: Errors that make one staged path unreadable: the path is skipped, the rest
+#: of the artifact is saved. ENXIO is a socket opened for reading; a link
+#: error here is a path whose type changed after it was listed.
+UNREADABLE_PATH_ERRNOS = LINK_ERRNOS | {errno.EACCES, errno.EPERM, errno.ENXIO}
 
 
 class StagingRefused(Exception):
@@ -370,8 +374,8 @@ def write_state(staging: PinnedDir, slug: str, state: CommitState) -> None:
 
 def walk_staged(folder: PinnedDir) -> StagedListing:
     """Every regular file of a staged folder by relative path, with the paths
-    that are links or special files in ``skipped``. Protected names are left
-    out. Raises StagingRefused past a commit limit."""
+    that are links, special files or unreadable in ``skipped``. Protected
+    names are left out. Raises StagingRefused past a commit limit."""
     listing = StagedListing()
     total = 0
 
@@ -396,10 +400,15 @@ def walk_staged(folder: PinnedDir) -> StagedListing:
                 continue
             try:
                 found = dir_lstat(directory, name)
+                child = open_pinned_child(directory, name) if stat.S_ISDIR(found.st_mode) else None
             except FileNotFoundError:
                 continue
-            if stat.S_ISDIR(found.st_mode):
-                child = open_pinned_child(directory, name)
+            except OSError as exc:
+                if exc.errno not in UNREADABLE_PATH_ERRNOS:
+                    raise
+                listing.skipped.append(relpath)
+                continue
+            if child is not None:
                 try:
                     visit(child, parts)
                 finally:
@@ -421,11 +430,11 @@ def walk_staged(folder: PinnedDir) -> StagedListing:
 def hash_file(root: PinnedDir, parts: Sequence[str]) -> tuple[str, StagedFile] | None:
     """sha256 and stat of the regular file ``root/<parts...>``, read through
     one descriptor opened without following a link; None when it is missing,
-    a link, a special file, or below a link."""
+    a link, a special file, below a link, or unreadable."""
     try:
         parent = open_chain(root, parts[:-1])
     except OSError as exc:
-        if exc.errno in LINK_ERRNOS:
+        if exc.errno in UNREADABLE_PATH_ERRNOS:
             return None
         raise
     if parent is None:
@@ -436,7 +445,7 @@ def hash_file(root: PinnedDir, parts: Sequence[str]) -> tuple[str, StagedFile] |
         except FileNotFoundError:
             return None
         except OSError as exc:
-            if exc.errno in LINK_ERRNOS:
+            if exc.errno in UNREADABLE_PATH_ERRNOS:
                 return None
             raise
         try:

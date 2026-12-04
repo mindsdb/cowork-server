@@ -242,6 +242,97 @@ def test_links_and_special_files_are_skipped_and_the_rest_saved(owned, tmp_path)
     assert outside.read_bytes() == b"outside"
 
 
+@pytest.fixture
+def unreadable():
+    """chmod a staged path; its mode comes back after the test so it can be cleaned up."""
+    changed = []
+
+    def make(path: Path, mode: int = 0) -> Path:
+        changed.append((path, stat.S_IMODE(path.lstat().st_mode)))
+        path.chmod(mode)
+        return path
+
+    yield make
+    for path, mode in reversed(changed):
+        path.chmod(mode)
+
+
+@pytest.mark.parametrize("lists", [None, PathLists(changed=("index.html", "secret.csv"), deleted=())])
+def test_an_unreadable_file_is_skipped_and_the_rest_saved(owned, unreadable, lists):
+    project, conversation, shared, staged = owned
+    (staged / "index.html").write_bytes(b"v2")
+    (staged / "secret.csv").write_bytes(b"1,2")
+    unreadable(staged / "secret.csv")
+
+    applied = _apply(project, conversation, lists=lists)
+
+    assert (applied.status, applied.skipped) == ("saved", ("secret.csv",))
+    assert (shared / "index.html").read_bytes() == b"v2"
+    assert not (shared / "secret.csv").exists()
+
+
+def test_an_unreadable_file_the_shared_root_holds_is_not_deleted(owned, unreadable):
+    project, conversation, shared, staged = owned
+    unreadable(staged / "keep.css")
+
+    applied = _apply(project, conversation)
+
+    assert applied.skipped == ("keep.css",)
+    assert (shared / "keep.css").read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("mode,skipped", [(0, ("assets",)), (0o400, ("assets/a.css",))])
+def test_an_unreadable_folder_is_skipped_and_its_shared_files_kept(tmp_path, unreadable, mode, skipped):
+    conversation = uuid4()
+    shared = shared_artifact(tmp_path, "report", {"index.html": b"v1", "assets/a.css": b"a"})
+    staged = checkout(tmp_path, conversation, "report")
+    (staged / "index.html").write_bytes(b"v2")
+    unreadable(staged / "assets", mode)
+
+    applied = _apply(tmp_path, conversation)
+
+    assert (applied.status, applied.skipped) == ("saved", skipped)
+    assert (shared / "index.html").read_bytes() == b"v2"
+    assert (shared / "assets" / "a.css").read_bytes() == b"a"
+
+
+def test_an_unreadable_file_of_a_new_artifact_is_skipped(tmp_path, unreadable):
+    conversation = uuid4()
+    slug = "fresh-1a2b3c4d"
+    staged = stage(tmp_path, conversation, slug, {"index.html": b"new", "secret.csv": b"1,2"},
+                   kind=sc.BASE_KIND_CREATE, meta=metadata(slug))
+    unreadable(staged / "secret.csv")
+
+    applied = _apply(tmp_path, conversation, slug, expect_existing=False)
+
+    assert (applied.status, applied.skipped) == ("saved", ("secret.csv",))
+    assert (shared_root(tmp_path) / slug / "index.html").read_bytes() == b"new"
+
+
+def test_a_socket_that_replaced_a_file_after_the_listing_is_skipped(owned, monkeypatch):
+    import socket
+
+    from cowork.services.artifact_staging_read import hash_file
+
+    project, conversation, shared, staged = owned
+    (staged / "index.html").unlink()
+    # A relative name: the full temporary path is past the socket path limit.
+    monkeypatch.chdir(staged)
+    server = socket.socket(socket.AF_UNIX)
+    try:
+        server.bind("index.html")
+        staging = open_staging(project, conversation)
+        folder = apply_mod.open_pinned_child(staging, "report")
+        try:
+            assert hash_file(folder, ("index.html",)) is None
+            assert apply_mod._copy_in(folder, ("index.html",), folder, "copy") == "special"
+        finally:
+            folder.close()
+            staging.close()
+    finally:
+        server.close()
+
+
 def test_a_link_where_a_file_was_does_not_delete_the_shared_file(owned, tmp_path):
     project, conversation, shared, staged = owned
     (staged / "keep.css").unlink()
