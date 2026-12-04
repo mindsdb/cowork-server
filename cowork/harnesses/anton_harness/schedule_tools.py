@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any
@@ -39,7 +40,9 @@ from cowork.schemas.schedules import (
     ScheduleUpdateRequest,
 )
 from cowork.schedule_timing import WEEKDAY_NAMES
-from cowork.services.schedules import _INFERRED_DAY, InvalidSchedule, ScheduleService, edited_timing, settled_timing
+from cowork.services.schedules import (
+    _INFERRED_DAY, InvalidSchedule, ScheduleConflict, ScheduleService, edited_timing, settled_timing,
+)
 
 logger = get_logger(__name__)
 
@@ -124,8 +127,7 @@ connections, tables, files, artifact names or paths, filters, recipients, and wh
 where to put it. Express dates relative to the run ("the previous 7 days"), not as today's dates. \
 Never refer back to the chat ("as discussed", "the report above", "same as before").
 - next_run_at is the first run, in the future, ISO 8601 with a UTC offset; recurring tasks repeat \
-at that time. timezone is an IANA name. This device's timezone is {device_tz}: use it unless the user \
-names another.
+at that time. timezone is an IANA name. {timezone_rule}
 - Unless the user specifies a later start, choose the next occurrence of the requested cadence \
 in their timezone. For example, hourly at 11:48 starts at 12:00 that day. Convert the UTC message \
 time to that timezone first; never reuse a UTC clock reading with a local offset. For a daily, \
@@ -164,6 +166,7 @@ def _summary(schedule) -> dict:
         "disabled_connections": [entry.model_dump() for entry in schedule.disabled_connections or []],
         "state": schedule.state.value,
         "paused": schedule.state in {ScheduleState.paused, ScheduleState.auto_paused},
+        "actions": schedule.actions,
     }
 
 
@@ -227,8 +230,12 @@ def _if_unchanged(session: ScopedSession, *, schedule_id: UUID, shown: dict, app
     that is gone is left to `apply`, which reports it.
     """
     current = ScheduleService(session).lock_schedule(schedule_id)
-    if current is not None and _summary(current) != shown:
-        raise _ChangedSinceCard(_summary(current))
+    if current is not None:
+        summary = _summary(current)
+        # Actions can expire while the card is open. The service checks
+        # eligibility when it applies the confirmed action.
+        if any(value != shown[key] for key, value in summary.items() if key != "actions"):
+            raise _ChangedSinceCard(summary)
     return apply(session)
 
 
@@ -507,13 +514,9 @@ async def confirm(session: Any, action: str, prompt: str) -> str:
     """
     from anton.core.interaction.elicit import AskOption, AskRequest, elicit
 
-    label, detail = _CONFIRM_LABELS[action]
     request = AskRequest(
         prompt=prompt,
-        options=(
-            AskOption(value="confirm", label=label, detail=detail),
-            AskOption(value="cancel", label="Cancel", detail="Leave scheduled tasks as they are"),
-        ),
+        options=tuple(AskOption(value=v, label=label, detail=detail) for v, label, detail in confirm_options(action)),
         allow_custom=False,
         timeout_s=getattr(getattr(session, "elicitor", None), "timeout_s", None),
     )
@@ -530,6 +533,9 @@ async def confirm(session: Any, action: str, prompt: str) -> str:
         return answer.status
     return "error"
 
+
+#: Shows an action's card with this prompt and returns one of confirm()'s words.
+AskCard = Callable[[str, str], Awaitable[str]]
 
 _NOT_CONFIRMED = {
     "cancelled": (
@@ -570,7 +576,11 @@ async def _list_tasks(_session: Any, _tc_input: dict) -> str:
     return json.dumps({"tasks": [_shown(task) for task in tasks]})
 
 
-async def _manage_task(session: Any, tc_input: dict, *, project_id: UUID | None) -> str:
+async def _manage_task(
+    session: Any, tc_input: dict, *, project_id: UUID | None, ask: AskCard | None = None,
+) -> str:
+    """Check the change, ask its card through ``ask`` (the session's own
+    card when None), and make it only on "confirmed"."""
     action = str(tc_input.get("action") or "").strip()
     if action not in _ACTIONS:
         return _result(f"`action` must be one of {', '.join(_ACTIONS)}.")
@@ -619,14 +629,14 @@ async def _manage_task(session: Any, tc_input: dict, *, project_id: UUID | None)
             elif action == "pause":
                 if before["paused"]:
                     return _result("This task is already paused.", before)
+                if "pause" not in before["actions"]:
+                    return _result("This task has no upcoming run to pause.", before)
                 apply = partial(_pause_unit, schedule_id=schedule_id)
             elif action == "resume":
                 if not before["paused"]:
                     return _result("This task isn't paused.", before)
-                if before["cadence"] == Cadence.once.value and (
-                    datetime.fromisoformat(before["next_run_at"]) <= datetime.now(timezone.utc)
-                ):
-                    # The scheduler disables an overdue one-off again without running it.
+                if "resume" not in before["actions"]:
+                    # A one-off whose time has passed can't be resumed.
                     return _result(
                         "This one-off task's run time has passed. Update `next_run_at` to a future "
                         "time first, then resume it.", before,
@@ -642,7 +652,8 @@ async def _manage_task(session: Any, tc_input: dict, *, project_id: UUID | None)
     except ValueError:
         return _result(f"No scheduled task with that id. Call `{LIST_TOOL_NAME}` to find it.")
 
-    decision = await confirm(session, action, card_prompt(action, preview, before=before))
+    prompt = card_prompt(action, preview, before=before)
+    decision = await (ask(action, prompt) if ask is not None else confirm(session, action, prompt))
     if decision != "confirmed":
         return _result(_NOT_CONFIRMED[decision])
 
@@ -654,9 +665,10 @@ async def _manage_task(session: Any, tc_input: dict, *, project_id: UUID | None)
             "Tell the user what it is now, and ask again if they still want the change.",
             changed.current,
         )
-    except ValueError as exc:
-        # The task was deleted, or its project went away, while the card waited.
-        return _result(f"Nothing was changed: {exc}.")
+    except (ValueError, ScheduleConflict) as exc:
+        # The task was deleted, its project went away, or its state stopped
+        # allowing the change, while the card waited.
+        return _result(f"Nothing was changed: {exc}")
     if action == "delete":
         if not outcome:
             return _result("Nothing was deleted: the task was already gone.")
@@ -671,6 +683,16 @@ async def _manage_task(session: Any, tc_input: dict, *, project_id: UUID | None)
     return _result(f"{verb} “{outcome['title']}”. It's on the Scheduled Tasks page.", outcome)
 
 
+_LIST_DESCRIPTION = (
+    "List the user's scheduled tasks with their IDs, prompts, timing, state, and excluded connectors."
+)
+_MANAGE_DESCRIPTION = (
+    "Create, change, pause, resume or delete one of the user's scheduled tasks. The user "
+    "sees a confirmation card with what will run, how often and when it starts, and the "
+    "change happens only if they confirm. Returns what happened."
+)
+
+
 def build_schedule_tools(*, project_id: UUID | None) -> list:
     """The two tools, with new tasks landing in `project_id` (the chat's own)."""
     from anton.core.tools.tool_defs import ToolDef
@@ -678,26 +700,56 @@ def build_schedule_tools(*, project_id: UUID | None) -> list:
     async def manage(session: Any, tc_input: dict) -> str:
         return await _manage_task(session, tc_input, project_id=project_id)
 
-    prompt = _PROMPT.format(list_tool=LIST_TOOL_NAME, manage_tool=MANAGE_TOOL_NAME, device_tz=_device_timezone())
+    prompt = _PROMPT.format(
+        list_tool=LIST_TOOL_NAME, manage_tool=MANAGE_TOOL_NAME,
+        timezone_rule=f"This device's timezone is {_device_timezone()}: use it unless the user names another.",
+    )
     return [
-        ToolDef(
-            name=LIST_TOOL_NAME,
-            description=(
-                "List the user's scheduled tasks with their IDs, prompts, timing, state, "
-                "and excluded connectors."
-            ),
-            input_schema=_LIST_SCHEMA,
-            handler=_list_tasks,
-        ),
-        ToolDef(
-            name=MANAGE_TOOL_NAME,
-            description=(
-                "Create, change, pause, resume or delete one of the user's scheduled tasks. The user "
-                "sees a confirmation card with what will run, how often and when it starts, and the "
-                "change happens only if they confirm. Returns what happened."
-            ),
-            input_schema=_MANAGE_SCHEMA,
-            handler=manage,
-            prompt=prompt,
-        ),
+        ToolDef(name=LIST_TOOL_NAME, description=_LIST_DESCRIPTION, input_schema=_LIST_SCHEMA, handler=_list_tasks),
+        ToolDef(name=MANAGE_TOOL_NAME, description=_MANAGE_DESCRIPTION, input_schema=_MANAGE_SCHEMA,
+                handler=manage, prompt=prompt),
     ]
+
+
+# ---------------------------------------------------------------------------
+# A remote (pod) turn: the same two tools, run on this server for the pod.
+# ---------------------------------------------------------------------------
+
+#: The pod waits at most 120 s for a host tool (anton's MAX_HOST_TOOL_TIMEOUT_S).
+REMOTE_TOOL_TIMEOUT_S = 120
+#: The card's wait, short of the pod's so the check before it and the save
+#: after it still answer in time.
+REMOTE_CARD_TIMEOUT_S = 100
+
+# This server's clock is not the user's, and a web turn carries no timezone.
+_REMOTE_TIMEZONE_RULE = (
+    "The user's timezone isn't known here. Use the one they name, or the one their existing "
+    "tasks use; otherwise ask which timezone they mean before you call the tool."
+)
+
+
+def remote_schedule_tool_specs() -> list[dict[str, Any]]:
+    """The two tools as a remote turn's ``host_tools`` entries."""
+    prompt = _PROMPT.format(
+        list_tool=LIST_TOOL_NAME, manage_tool=MANAGE_TOOL_NAME, timezone_rule=_REMOTE_TIMEZONE_RULE,
+    )
+    return [
+        {"name": LIST_TOOL_NAME, "description": _LIST_DESCRIPTION, "input_schema": _LIST_SCHEMA,
+         "timeout_s": REMOTE_TOOL_TIMEOUT_S},
+        {"name": MANAGE_TOOL_NAME, "description": _MANAGE_DESCRIPTION, "input_schema": _MANAGE_SCHEMA,
+         "timeout_s": REMOTE_TOOL_TIMEOUT_S, "prompt": prompt},
+    ]
+
+
+def confirm_options(action: str) -> list[tuple[str, str, str]]:
+    """The card's two buttons as (value, label, detail)."""
+    label, detail = _CONFIRM_LABELS[action]
+    return [("confirm", label, detail), ("cancel", "Cancel", "Leave scheduled tasks as they are")]
+
+
+async def run_remote_schedule_tool(tool: str, tc_input: dict, *, project_id: UUID | None, ask: AskCard) -> str:
+    """One call from a pod. The caller has set the turn's settings scope, so
+    the reads and writes are the turn's member's."""
+    if tool == LIST_TOOL_NAME:
+        return await _list_tasks(None, tc_input)
+    return await _manage_task(None, tc_input, project_id=project_id, ask=ask)

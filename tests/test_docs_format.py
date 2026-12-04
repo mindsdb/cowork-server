@@ -208,12 +208,13 @@ def test_a_malformed_doc_on_disk_is_refused_as_bad(raw):
     assert err.value.code == "bad_doc"
 
 def test_a_pasted_table_with_many_distinct_values_parses_quickly():
-    import time
+    import timeit
 
-    rows = "".join(f"| row {i} | {i} |\n" for i in range(2000))
-    start = time.perf_counter()
-    blocks = parse_markdown("| Name | N |\n| --- | --- |\n" + rows)
-    assert time.perf_counter() - start < 1.0
+    text = "| Name | N |\n| --- | --- |\n" + "".join(f"| row {i} | {i} |\n" for i in range(2000))
+    # Best of three, timed with the collector off, so one stall on a shared
+    # runner doesn't fail a parse that takes about 30 ms.
+    assert min(timeit.repeat(lambda: parse_markdown(text), number=1, repeat=3)) < 1.0
+    blocks = parse_markdown(text)
     assert [c["kind"] for c in blocks[0]["columns"]] == ["text", "number"]
 
 def test_inline_markup_leaves_link_addresses_whole():

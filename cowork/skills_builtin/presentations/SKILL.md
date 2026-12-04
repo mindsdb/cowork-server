@@ -1,17 +1,44 @@
 ---
 name: presentations
 description: >
-  Use this skill when the user wants to create, edit, review, or polish
-  presentation decks such as PowerPoint or slide-based presentations. Use it
-  for new decks, slide rewrites, source-deck adaptation, template following,
-  visual cleanup, storytelling improvements, speaker support, charts,
-  diagrams, and final deck quality checks.
+  Use this skill when the user wants to create, edit, review, or polish a
+  presentation, deck, or slides. By default a new presentation is a web
+  presentation: one self-contained page the user opens, presents full screen,
+  and shares. Make a PowerPoint (.pptx) file only when the user asks for
+  PowerPoint or .pptx, wants a file to open in PowerPoint or Keynote, or gives
+  a .pptx to edit. Use it for new decks, slide rewrites, source-deck
+  adaptation, template following, visual cleanup, storytelling improvements,
+  speaker support, charts, diagrams, and final deck quality checks.
 ---
 
 # Presentations
 
 Use this skill for creating and editing slide decks that are coherent,
 readable, polished, and useful for the intended audience.
+
+## Choose the output format first
+
+A new presentation is a **web presentation** unless the user asks for a file:
+
+- **Web presentation (the default).** Asked for "a presentation", "a deck",
+  "slides", "a pitch deck" or "a talk", with no format named: register an
+  `html-app` artifact with `create_artifact`, then build it with
+  `generate_artifact`. Say in the request that it is a slide presentation
+  and what it needs:
+  - one slide per view, filling the screen at 16:9
+  - next and previous with the arrow keys, Page Up and Page Down, the space
+    bar, and on-screen buttons; a slide counter ("3 / 12")
+  - a full-screen button
+  - a print stylesheet, so printing or saving as PDF gives one slide per page
+  - speaker notes, if any, hidden unless the presenter opens them
+- **PowerPoint (.pptx).** Only when the user names PowerPoint or .pptx, wants
+  a file to open in PowerPoint or Keynote, or gives a .pptx to edit or follow
+  as a template. Write the file yourself into a `document` artifact.
+- **Google Slides.** When the user asks for Google Slides, use the
+  google-slides skill.
+
+Everything below applies to every format: a web presentation follows the same
+story, slide and visual rules as a file.
 
 ## Start by classifying the request
 

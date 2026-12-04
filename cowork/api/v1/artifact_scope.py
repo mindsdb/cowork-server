@@ -512,16 +512,41 @@ async def _record(
         logger.warning("could not record an artifact's location", exc_info=True)
 
 
+def _visible_lookup(
+    session: ScopedSession, *, project_ref: str, artifact_id: str, hide_owner_only: bool
+) -> _Lookup:
+    """_lookup_for_request, refused as not found when the artifact's owner
+    kept it to themselves ("Only me") and the caller is someone else
+    (ENG-4943), in the same database unit."""
+    lookup = _lookup_for_request(session, project_ref=project_ref, artifact_id=artifact_id)
+    if hide_owner_only:
+        from cowork.services.artifact_owner_choice import owner_only_hidden
+
+        if owner_only_hidden(session, [artifact_id]):
+            raise _not_found()
+    return lookup
+
+
 async def _review(
-    scope: TenantScope, *, project_ref: str, artifact_id: str, read: Callable[[ResolvedArtifact], T],
+    scope: TenantScope,
+    *,
+    project_ref: str,
+    artifact_id: str,
+    read: Callable[[ResolvedArtifact], T],
+    hide_owner_only: bool = True,
 ) -> ReviewedRead[T]:
     """The lookup behind review_artifact_for_request and
     review_artifact_and_read: the location row's folder when the row answers
     the request, else a scan of the project's roots, whose folders are then
-    recorded unless they leave the row as it is."""
+    recorded unless they leave the row as it is. ``hide_owner_only`` off
+    finds an artifact its owner kept to themselves too, for the project
+    owner's removal of it."""
     artifact_id = _canonical_or_400(artifact_id)
     lookup = await run_db(
-        partial(_lookup_for_request, project_ref=project_ref, artifact_id=artifact_id), scope=scope
+        partial(
+            _visible_lookup, project_ref=project_ref, artifact_id=artifact_id, hide_owner_only=hide_owner_only
+        ),
+        scope=scope,
     )
     keeps_rows = keeps_locations(scope)
     found = await run_efs(
@@ -563,7 +588,7 @@ async def _review(
 
 
 async def review_artifact_for_request(
-    scope: TenantScope, project_ref: str, artifact_id: str
+    scope: TenantScope, project_ref: str, artifact_id: str, *, hide_owner_only: bool = True
 ) -> ResolvedArtifact:
     """Resolve an artifact the caller may at least review, and say which it is.
 
@@ -593,7 +618,15 @@ async def review_artifact_for_request(
     folders can change the row records them in another database unit after
     that call.
     """
-    return (await _review(scope, project_ref=project_ref, artifact_id=artifact_id, read=_read_nothing)).artifact
+    return (
+        await _review(
+            scope,
+            project_ref=project_ref,
+            artifact_id=artifact_id,
+            read=_read_nothing,
+            hide_owner_only=hide_owner_only,
+        )
+    ).artifact
 
 
 async def review_artifact_and_read(

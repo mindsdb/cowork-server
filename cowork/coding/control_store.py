@@ -312,7 +312,9 @@ class LocalControlPlaneStore:
             # temporary file.
             temp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
             try:
-                temp.write_text(document.model_dump_json(indent=2) + "\n", encoding="utf-8")
+                # Older servers apply their own limit when the saved computer omits it.
+                payload = document.model_dump_json(indent=2, exclude_none=collection == "computers")
+                temp.write_text(payload + "\n", encoding="utf-8")
                 os.replace(temp, target)
                 self._index_document(collection, document)
             finally:

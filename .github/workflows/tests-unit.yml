@@ -199,7 +199,10 @@ jobs:
     # watch and wall clock are the limits there. These tests prove, on each
     # desktop OS, that export reads only the artifact's own files, fetches
     # nothing, and that a conversion past its limits is killed and leaves no
-    # process behind.
+    # process behind. The job also runs the migration backup tests: on
+    # Windows, the copy a SQLite migration takes first goes through a pinned
+    # folder with no directory descriptor and through Windows' rename and
+    # fsync, which Linux never runs.
     strategy:
       fail-fast: false
       matrix:
@@ -225,10 +228,10 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
-      - name: Run export tests
+      - name: Run export, migration backup, and skill upload boundary tests
         # -rs names every skipped test and its reason in the log. The export
-        # service tests place files through Windows' rename, which runs only
-        # here.
+        # service tests and the migration backup tests place files through
+        # Windows' rename, which runs only here.
         run: >-
           uv run python -m pytest -rs
           tests/test_artifact_files.py
@@ -241,6 +244,10 @@ jobs:
           tests/test_artifact_export_service.py
           tests/test_export_child.py
           tests/test_publish_markdown.py
+          tests/test_migration_backup.py
+          tests/test_skill_upload_limits.py::test_an_md_upload_past_the_skill_md_bound_answers_413_and_one_at_it_imports
+          tests/test_skill_upload_limits.py::test_a_zip_whose_skill_md_is_at_the_bound_imports
+          tests/test_skill_upload_limits.py::test_plain_upload_stages_the_original_bytes_at_the_limit
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"
           --junitxml="$TEST_REPORT_DIR/junit.xml"

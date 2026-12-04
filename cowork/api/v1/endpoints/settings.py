@@ -22,6 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlmodel import Session
 
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.api.v1.endpoints.guards import require_local_in_desktop_mode
 from cowork.api.v1.permissions import (
     AuthenticatedInOrgMode,
@@ -52,6 +53,7 @@ from cowork.services.providers import (
     check_config_status,
     fetch_minds_models,
     fetch_org_model_catalog,
+    matches_desktop_origin,
     model_value_rejection,
     persist_enabled_model_map,
     persist_image_model_map,
@@ -627,8 +629,16 @@ async def test_providers(
 
     pingable: list[ProviderProbeCard] = []
     refused: dict[str, str] = {}
+    origin = desktop_minds_api_origin()
     for card in providers:
-        if card.api_key in ("***", ""):
+        use_stored_key = card.api_key in ("***", "")
+        if origin is not None and card.type.replace("_", "-") == "minds-cloud":
+            if card.minds_url and not matches_desktop_origin(url=card.minds_url, origin=origin):
+                refused[card.type] = "The MindsHub URL does not match the active desktop deployment."
+                continue
+            # New and stored keys use the same launch origin. The probe appends its own path.
+            card = card.model_copy(update={"minds_url": origin})
+        elif use_stored_key:
             field = _foreign_ping_url_field(s, card)
             if field is not None:
                 # Refusing the request outright would blank every other
@@ -640,6 +650,7 @@ async def test_providers(
                     f"cannot test a stored key against a {field} this deployment has not saved"
                 )
                 continue
+        if use_stored_key:
             card = card.model_copy(update={"api_key": resolve_stored_key(s, card.type)})
         pingable.append(card)
 

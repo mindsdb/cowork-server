@@ -20,6 +20,7 @@ get_mindshub_reply.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 from contextlib import contextmanager
@@ -351,7 +352,7 @@ def test_a_new_skill_is_only_its_creators(org):
     assert created["access"] == NOTHING_SHARED
     assert "sharing" not in created
     assert created["canEdit"] is True
-    assert created["owner"] == {"id": ALICE, "email": "alice@x.com"}
+    assert created["owner"] == {"id": ALICE, "email": "alice@x.com", "isOwner": True}
     row = _row(org, "alice-notes")
     assert (row.owner_user_id, row.org_allowed, row.allowed_team_ids, row.allowed_user_ids) == (UUID(ALICE), False, [], [])
     # Nothing about access or ownership is in SKILL.md: the owner is the
@@ -369,8 +370,12 @@ def test_an_upload_gets_a_row_shared_with_nobody_whatever_its_file_claims(org):
         name="uploaded", description="u", instructions="x",
         metadata={"share_org": "true", META_CREATED_BY: DAVE, "share_teams": TEAM_OPS, "always_on": "true"},
     )
-    uploaded = skills_ep._upload_skill_bytes(
-        dump_skill(skill).encode(), "SKILL.md", org.as_(ALICE), _principal(ALICE), viewer=_viewer(ALICE),
+    uploaded = skills_ep._upload_skill_file(
+        org.as_(ALICE),
+        source=io.BytesIO(dump_skill(skill).encode()),
+        filename="SKILL.md",
+        principal=_principal(ALICE),
+        viewer=_viewer(ALICE),
     )
     assert (uploaded["section"], uploaded["access"]) == ("mine", NOTHING_SHARED)
     # The file's claimed creator is dropped, not kept as a second owner.
@@ -461,6 +466,8 @@ def test_an_uploaded_skill_from_before_sharing_stays_shared_with_everyone_and_it
     alice = _viewer(ALICE)
 
     carol = _listed(org, CAROL, _viewer(CAROL))["uploaded-guide"]
+    # Someone else's: listed by its owner's id, not as Carol's own (ENG-5106).
+    assert carol["owner"]["isOwner"] is False
     assert (carol["section"], carol["access"]["orgAllowed"], carol["owner"]["id"], carol["canEdit"]) == (
         "org", True, ALICE, False,
     )
