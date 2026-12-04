@@ -225,9 +225,10 @@ def _open_dir(staging: PinnedDir, name: str) -> PinnedDir | None:
         raise
 
 
-def read_manifest(staging: PinnedDir) -> dict[str, str]:
+def read_manifest(staging: PinnedDir) -> dict[str, str | None]:
     """slug -> marker text ("" or "saved"). A name that is not a slug, and
-    anything that is not a regular file, is left out."""
+    anything that is not a regular file, is left out. A marker that could not
+    be read (an I/O error) maps to None: its slug fails and stays staged."""
     try:
         folder = _open_dir(staging, sc.MANIFEST_DIRNAME)
     except StagingRefused:
@@ -241,7 +242,7 @@ def read_manifest(staging: PinnedDir) -> dict[str, str]:
     try:
         with dir_scandir(folder) as entries:
             names = sorted(entry.name for entry in entries)
-        markers: dict[str, str] = {}
+        markers: dict[str, str | None] = {}
         for name in names:
             if not is_staged_slug(name):
                 continue
@@ -251,9 +252,10 @@ def read_manifest(staging: PinnedDir) -> dict[str, str]:
                 continue
             except OSError:
                 logger.warning(
-                    "artifact staging marker could not be read; its slug is left out",
+                    "artifact staging marker could not be read; its slug stays staged",
                     exc_info=True, extra={"event": "artifact_staging_bad_path", **log_context(artifact_slug=name)},
                 )
+                markers[name] = None
                 continue
             if raw is not None:
                 markers[name] = raw.decode("utf-8", "replace").strip()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -252,3 +253,38 @@ async def test_the_turn_end_waits_for_a_mid_turn_commit_still_running(tmp_path, 
 
     assert outcome.kept == {"report"}
     assert (shared / "index.html").read_bytes() == b"v2"
+
+
+async def test_a_transient_survey_error_keeps_the_staged_copy_for_the_second_try(tmp_path, org_id, user, monkeypatch):
+    from cowork.services import artifact_commit
+
+    turn, shared = _staged_turn(tmp_path, org_id, user)
+    read_base = artifact_commit.read_base
+    calls = []
+
+    def flaky(staging, slug):
+        calls.append(slug)
+        if len(calls) == 1:
+            raise OSError(errno.EIO, "Input/output error")
+        return read_base(staging, slug)
+
+    monkeypatch.setattr(artifact_commit, "read_base", flaky)
+    outcome = await commit_turn_staging(turn)
+
+    assert outcome.kept == {"report"}
+    assert (shared / "index.html").read_bytes() == b"v2"
+
+
+async def test_an_unreadable_marker_keeps_the_staging_folder(tmp_path, org_id, user):
+    turn, shared = _staged_turn(tmp_path, org_id, user)
+    root = staging_root(turn.project_path, turn.conversation_id)
+    marker = root / sc.MANIFEST_DIRNAME / "report"
+    marker.chmod(0)
+    try:
+        outcome = await commit_turn_staging(turn)
+    finally:
+        marker.chmod(0o644)
+
+    assert [r.status for r in outcome.results] == ["failed"] and not outcome.emptied
+    assert (root / "report" / "index.html").read_bytes() == b"v2"
+    assert (shared / "index.html").read_bytes() == b"v1"

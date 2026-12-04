@@ -33,6 +33,7 @@ from cowork.services.artifact_ownership import (
 )
 from cowork.services.artifact_staging_apply import ArtifactGone, PathLists, apply_staged
 from cowork.services.artifact_staging_read import (
+    LINK_ERRNOS,
     METADATA,
     StagingRefused,
     TargetRefused,
@@ -141,13 +142,15 @@ class CommitUnavailable(Exception):
 @dataclass(frozen=True)
 class _Survey:
     slug: str
-    marker: str
+    marker: str | None
     kind: str | None
     refusal: str | None
     target_refused: bool
     shared_exists: bool
     staged_exists: bool
     name: str
+    #: An I/O error hid what the slug holds: it fails and stays staged for a retry.
+    unreadable: bool = False
 
 
 def _name_in(parent: PinnedDir, slug: str) -> str | None:
@@ -174,6 +177,16 @@ def _is_folder(parent: PinnedDir, name: str) -> bool | None:
         return None
 
 
+def _unread_survey(slug: str, marker: str | None, *, link: bool) -> _Survey:
+    """A slug the survey could not read: refused for a link on the way;
+    otherwise failed, since the error may pass and the staged copy must stay
+    for a retry."""
+    return _Survey(
+        slug=slug, marker=marker, kind=None, refusal=_UNREADABLE_DETAIL if link else None,
+        target_refused=False, shared_exists=False, staged_exists=False, name=slug, unreadable=not link,
+    )
+
+
 def survey_staging(turn: StagingTurn, wanted: Collection[str] | None) -> list[_Survey]:
     """What the staging folder and the shared root hold for each slug of the
     manifest (or of ``wanted`` in it). Runs on the file store's threads."""
@@ -190,6 +203,9 @@ def survey_staging(turn: StagingTurn, wanted: Collection[str] | None) -> list[_S
         with opened_artifacts_root(turn.project_path) as root:
             for slug in slugs:
                 refusal, kind = None, None
+                if markers[slug] is None:
+                    surveys.append(_unread_survey(slug, None, link=False))
+                    continue
                 try:
                     try:
                         kind = read_base(staging, slug).kind
@@ -197,16 +213,13 @@ def survey_staging(turn: StagingTurn, wanted: Collection[str] | None) -> list[_S
                         refusal = exc.detail
                     staged = _is_folder(staging, slug)
                     shared = _is_folder(root, slug)
-                except OSError:
+                except OSError as exc:
                     # One unreadable slug must not fail the others' commit.
                     logger.warning(
                         "artifact staging survey error", exc_info=True,
                         extra=log_context(conversation_id=turn.conversation_id, artifact_slug=slug),
                     )
-                    surveys.append(_Survey(
-                        slug=slug, marker=markers[slug], kind=None, refusal=_UNREADABLE_DETAIL,
-                        target_refused=False, shared_exists=False, staged_exists=False, name=slug,
-                    ))
+                    surveys.append(_unread_survey(slug, markers[slug], link=exc.errno in LINK_ERRNOS))
                     continue
                 name = (_name_in(root, slug) if shared else None) or (_name_in(staging, slug) if staged else None)
                 if staged is False and refusal is None:
@@ -229,7 +242,7 @@ def decide(session, *, turn: StagingTurn, surveys: Sequence[_Survey]) -> dict[st
     code can rewrite, plays no part."""
     existing = [
         s.slug for s in surveys
-        if s.refusal is None and not s.target_refused and s.staged_exists and s.shared_exists
+        if not s.unreadable and s.refusal is None and not s.target_refused and s.staged_exists and s.shared_exists
     ]
     access = effective_source_access(
         session, project_id=turn.project_id, artifacts_base=turn.artifacts_base, slugs=existing, user_id=turn.user_id,
@@ -237,7 +250,9 @@ def decide(session, *, turn: StagingTurn, surveys: Sequence[_Survey]) -> dict[st
     decided: dict[str, str | SlugCommit] = {}
     for s in surveys:
         refused = partial(SlugCommit, s.slug, "refused", name=s.name)
-        if s.refusal is not None:
+        if s.unreadable:
+            decided[s.slug] = SlugCommit(s.slug, "failed", name=s.name)
+        elif s.refusal is not None:
             decided[s.slug] = refused(reason="invalid_staging", detail=s.refusal)
         elif s.target_refused:
             decided[s.slug] = refused(reason="invalid_target", detail=_TARGET_DETAIL)

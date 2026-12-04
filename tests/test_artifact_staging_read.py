@@ -81,6 +81,19 @@ def test_the_manifest_lists_only_regular_files_named_like_slugs(tmp_path):
         staging.close()
 
 
+def test_an_unreadable_marker_stays_in_the_manifest(tmp_path):
+    conversation = uuid4()
+    stage(tmp_path, conversation, "report", {"index.html": b"x"})
+    marker = staging_root(tmp_path, conversation) / sc.MANIFEST_DIRNAME / "report"
+    marker.chmod(0)
+    staging = open_staging(tmp_path, conversation)
+    try:
+        assert read_manifest(staging) == {"report": None}
+    finally:
+        staging.close()
+        marker.chmod(0o644)
+
+
 def test_a_slug_too_long_for_its_base_file_name_is_not_staged(tmp_path):
     conversation = uuid4()
     longest, too_long = "a" * 250, "b" * 251

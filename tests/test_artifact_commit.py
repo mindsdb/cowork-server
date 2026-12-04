@@ -1,6 +1,7 @@
 """The artifact commit service: who may change an artifact, and commit_staged end to end."""
 from __future__ import annotations
 
+import errno
 import json
 import shutil
 from pathlib import Path
@@ -333,21 +334,20 @@ def _two_owned_edits(tmp_path, org_id, user):
     return project, conversation, shared
 
 
-async def test_an_unreadable_base_refuses_its_slug_only(tmp_path, org_id, users, monkeypatch):
+async def test_an_io_error_while_surveying_fails_its_slug_only(tmp_path, org_id, users, monkeypatch):
     project, conversation, shared = _two_owned_edits(tmp_path, org_id, users[0])
     read_base = artifact_commit.read_base
 
-    def denied(staging, slug):
+    def broken(staging, slug):
         if slug == "chart":
-            raise PermissionError(13, "Permission denied")
+            raise OSError(errno.EIO, "Input/output error")
         return read_base(staging, slug)
 
-    monkeypatch.setattr(artifact_commit, "read_base", denied)
+    monkeypatch.setattr(artifact_commit, "read_base", broken)
     results = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
 
     by_slug = {result.slug: result for result in results}
-    assert (by_slug["chart"].status, by_slug["chart"].reason) == ("refused", "invalid_staging")
-    assert by_slug["chart"].detail
+    assert (by_slug["chart"].status, by_slug["chart"].reason) == ("failed", None)
     assert by_slug["report"].status == "saved"
     assert (shared["chart"] / "index.html").read_bytes() == b"v1"
     assert (shared["report"] / "index.html").read_bytes() == b"v2"
@@ -374,3 +374,33 @@ async def test_an_unexpected_error_fails_its_slug_only(tmp_path, org_id, users, 
         getattr(r, "event", None) == "artifact_commit_failed" and getattr(r, "artifact_slug", None) == "chart"
         for r in caplog.records
     )
+
+
+async def test_a_link_error_while_surveying_refuses_its_slug(tmp_path, org_id, users, monkeypatch):
+    project, conversation, shared = _two_owned_edits(tmp_path, org_id, users[0])
+    read_base = artifact_commit.read_base
+
+    def looped(staging, slug):
+        if slug == "chart":
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+        return read_base(staging, slug)
+
+    monkeypatch.setattr(artifact_commit, "read_base", looped)
+    results = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    by_slug = {result.slug: result for result in results}
+    assert (by_slug["chart"].status, by_slug["chart"].reason) == ("refused", "invalid_staging")
+
+
+async def test_an_unreadable_marker_fails_its_slug(tmp_path, org_id, users):
+    project, conversation, shared = _two_owned_edits(tmp_path, org_id, users[0])
+    marker = staging_root(Path(project.path), conversation) / sc.MANIFEST_DIRNAME / "chart"
+    marker.chmod(0)
+    try:
+        results = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+    finally:
+        marker.chmod(0o644)
+
+    by_slug = {result.slug: result.status for result in results}
+    assert by_slug == {"chart": "failed", "report": "saved"}
+    assert (shared["chart"] / "index.html").read_bytes() == b"v1"
