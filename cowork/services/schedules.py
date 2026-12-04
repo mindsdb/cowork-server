@@ -454,6 +454,37 @@ def settle_run(
         run.slot_at = None
 
 
+def settle_answered_run(session: ScopedSession, *, conversation_id: UUID) -> bool:
+    """Record that a run which ended waiting on its owner got its answer: a
+    later turn in its conversation completed. The run reads as completed from
+    then on, and its schedule drops the error if no newer run has ended since.
+    A database unit: run it with SYSTEM_SCOPE."""
+    raw = unsafe_unscoped_session(session)
+    runs = raw.execute(
+        sa.select(ScheduleRun)
+        .where(ScheduleRun.conversation_id == conversation_id)
+        .where(ScheduleRun.outcome == AttemptOutcome.waiting_for_user)
+        .with_for_update()
+    ).scalars().all()
+    for run in runs:
+        schedule = raw.get(Schedule, run.schedule_id)
+        newer = raw.execute(
+            sa.select(ScheduleRun.id)
+            .where(ScheduleRun.schedule_id == run.schedule_id)
+            .where(ScheduleRun.started_at > run.started_at)
+            .where(ScheduleRun.finished_at.is_not(None))  # type: ignore[union-attr]
+        ).first()
+        if schedule is not None and newer is None:
+            schedule.last_error = None
+            schedule.last_result_conversation_id = conversation_id
+            raw.add(schedule)
+        run.outcome, run.status, run.error = AttemptOutcome.completed, RunStatus.success, None
+        raw.add(run)
+    if runs:
+        raw.commit()
+    return bool(runs)
+
+
 def _lost_outcome(run: ScheduleRun) -> AttemptOutcome:
     """What is known of a run whose process died. One that never claimed
     execution never started its turn; one that did may have acted. The claim

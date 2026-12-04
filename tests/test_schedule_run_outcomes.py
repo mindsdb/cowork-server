@@ -194,6 +194,81 @@ async def test_run_waiting_for_an_answer_keeps_its_conversation(schedule_id, tur
         assert notice.target["outcome"] == "waiting_for_user"
         assert notice.target["conversationId"] == str(run.conversation_id)
     assert _poll(schedule_id) == []
+    # Waiting on its owner is not the task failing: it never pauses the task.
+    assert _schedule(schedule_id).consecutive_failures == 0
+
+
+async def test_a_completed_reply_settles_the_run_it_answered(schedule_id, turns):
+    from cowork.services.schedules import settle_answered_run
+
+    turns.ending.stopped_by = "question_unanswered"
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    (run,) = _runs(schedule_id)
+
+    def settle(conversation_id):
+        with get_open_session() as session:
+            return settle_answered_run(ScopedSession(session, SYSTEM_SCOPE), conversation_id=conversation_id)
+
+    assert settle(uuid4()) is False
+    assert settle(run.conversation_id) is True
+    (run,) = _runs(schedule_id)
+    assert (run.status, run.outcome, run.error) == (RunStatus.success, AttemptOutcome.completed, None)
+    assert _schedule(schedule_id).last_error is None
+    assert settle(run.conversation_id) is False
+
+
+@pytest.mark.parametrize(("reason", "settled"), [("completed", True), ("cancelled", False), ("error", False)])
+async def test_only_a_reply_that_completes_settles_the_run(schedule_id, turns, monkeypatch, reason, settled):
+    from cowork.services.push import hooks
+
+    turns.ending.stopped_by = "question_unanswered"
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    (run,) = _runs(schedule_id)
+
+    async def terminal_reason(_handle):
+        return reason
+
+    monkeypatch.setattr(hooks, "_terminal_reason", terminal_reason)
+    await scheduler._settle_answered_run(SimpleNamespace(conversation_id=str(run.conversation_id)))
+    (run,) = _runs(schedule_id)
+    assert (run.outcome == AttemptOutcome.completed) is settled
+
+
+def test_a_scheduled_turn_never_settles_a_run(monkeypatch):
+    spawned = []
+    monkeypatch.setattr("cowork.services.push.dispatch.spawn", lambda coro: (spawned.append(coro), coro.close()))
+    lifecycle = SimpleNamespace(interactive=False, discarded=False, shutting_down=False)
+    scheduler.turn_ended(SimpleNamespace(lifecycle=lifecycle, conversation_id=str(uuid4())))
+    assert spawned == []
+    lifecycle.interactive = True
+    scheduler.turn_ended(SimpleNamespace(lifecycle=lifecycle, conversation_id=str(uuid4())))
+    assert len(spawned) == 1
+
+
+async def test_a_reply_to_an_older_run_leaves_a_newer_error(schedule_id, turns):
+    from cowork.services.schedules import settle_answered_run
+
+    turns.ending.stopped_by = "question_unanswered"
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    (waiting,) = _runs(schedule_id)
+    turns.ending.stopped_by = "round_cap"
+    with get_open_session() as session:
+        schedule = session.get(Schedule, schedule_id)
+        schedule.next_run_at = SLOT + timedelta(seconds=30)
+        session.add(schedule)
+        session.commit()
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    newer_error = _schedule(schedule_id).last_error
+    assert "Max Steps" in newer_error
+
+    with get_open_session() as session:
+        assert settle_answered_run(ScopedSession(session, SYSTEM_SCOPE), conversation_id=waiting.conversation_id)
+    assert _runs(schedule_id)[0].outcome == AttemptOutcome.completed
+    assert _schedule(schedule_id).last_error == newer_error
 
 
 async def test_a_task_that_keeps_stopping_at_a_limit_pauses_itself(schedule_id, turns):

@@ -31,6 +31,7 @@ from cowork.schedule_lifecycle import ScheduleEvent, apply
 from cowork.schedule_timing import missed_slots, next_future_occurrence
 from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus, RunTrigger, resolve_schedule_model
 from cowork.services.schedules import (
+    settle_answered_run,
     AbandonedTurn,
     ScheduleBusy,
     ScheduleGone,
@@ -734,7 +735,9 @@ def _record_turn_outcome(
             _advance_next_run_at(schedule, session)
             if (
                 outcome.status == RunStatus.failed
-                and end.outcome != AttemptOutcome.uncertain
+                # A run waiting on its owner says nothing about whether the
+                # task works: they are told each time and can answer.
+                and end.outcome not in {AttemptOutcome.uncertain, AttemptOutcome.waiting_for_user}
                 and not shutdown_interrupted
             ):
                 count_settled_slot(session, schedule_id, failed=True)
@@ -1254,6 +1257,33 @@ async def _execute_schedule(
                     _push_run_ending(scheduled, conversation_id=conversation_id, succeeded=push_succeeded)
                 if push_succeeded is not None or shutdown_failed:
                     await _post_run_notice(run_id, schedule_id=schedule_id)
+
+
+def turn_ended(handle) -> None:
+    """Called once when a turn's task is done (RunRegistry.start). A turn a
+    person started may be their answer to a run that ended waiting on them."""
+    lifecycle = handle.lifecycle
+    if not lifecycle.interactive or lifecycle.discarded or lifecycle.shutting_down:
+        return
+    from cowork.services.push.dispatch import spawn
+
+    spawn(_settle_answered_run(handle))
+
+
+async def _settle_answered_run(handle) -> None:
+    """Never raises: the reply's own turn is already saved."""
+    try:
+        from cowork.services.push.hooks import _terminal_reason
+
+        if await _terminal_reason(handle) != "completed":
+            return
+        unit = partial(settle_answered_run, conversation_id=UUID(handle.conversation_id))
+        await run_db(unit, scope=SYSTEM_SCOPE)
+    except Exception:
+        logger.warning(
+            "Could not settle a scheduled run after its reply", exc_info=True,
+            extra=log_context(conversation_id=handle.conversation_id),
+        )
 
 
 def _push_run_ending(
