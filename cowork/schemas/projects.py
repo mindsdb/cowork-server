@@ -68,8 +68,8 @@ class ProjectResponse(BaseModel):
     # Who the project is shared with (ENG-4943). Snake_case like every other
     # key of this payload.
     access: "ProjectAccessView | None" = None
-    # What the person reads: `org-<name>` for an org-wide project (the org's
-    # General reads `org-general`), else the project's label.
+    # What the person reads: the project's label. Who it is shared with is
+    # `access` (the app shows "Everyone at <org>" for an org-wide one).
     display_label: str | None = None
     # The caller's own General.
     is_default: bool = False
