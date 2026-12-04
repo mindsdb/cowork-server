@@ -104,6 +104,10 @@ from cowork.turnqueue.redis_client import (
 from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_block
 from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
+from anton.core.artifacts.staging_contract import COMMIT_TOOL_NAME, STAGING_ACK_PHASE
+from cowork.services.artifact_commit import StagingTurn
+from cowork.services.artifact_staging_turn_end import StagingOutcome
+from cowork.turnqueue.commit_tool import CommitTool, start_commit_tool
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
 from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
 from cowork.schemas.responses import (
@@ -710,6 +714,8 @@ class _RemoteArtifactsDir:
     # The conversation's creator, recorded in org mode as the owner of each
     # artifact the turn creates.
     creator: str | None
+    # The project's folder, where the conversation's staging folder lives.
+    project_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -782,6 +788,11 @@ class _RemoteTurnArtifacts:
     repairs: QueuedRepairs | None = None
     writes_allowed: bool = False
     recorded: bool = False
+    # The turn's staging folder when it stages artifacts (COWORK_ARTIFACT_STAGING),
+    # what its end committed, and whether the pod confirmed it stages.
+    staging: StagingTurn | None = None
+    staging_outcome: StagingOutcome | None = None
+    staging_acked: bool = False
 
 
 async def write_turn_end(
@@ -2917,6 +2928,7 @@ class ResponsesHandler:
                 project_id=str(conversation.project_id) if conversation.project_id else None,
                 project_name=conversation.project.name,
                 creator=conversation.created_by,
+                project_path=Path(conversation.project.path),
             )
         except Exception:
             logger.exception(
@@ -3207,6 +3219,8 @@ class ResponsesHandler:
         failure: dict = {}
         # The pod's doc tools, run here, when the request's remote_docs gives them.
         doc_tools: RemoteDocTools | None = None
+        # Answers the pod's commit_artifacts calls when the turn stages artifacts.
+        commit_tool: CommitTool | None = None
         # Resolved once, up front — not left for stream_remote_replies to mint
         # internally on a None — so every failure branch below (classified or
         # not) can attach the SAME id a support/log lookup would use. Each of
@@ -3456,7 +3470,7 @@ class ResponsesHandler:
                 await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
 
         async def replies_as_stream_events():
-            nonlocal turn_artifacts, doc_tools
+            nonlocal turn_artifacts, doc_tools, commit_tool
             from anton.core.llm.provider import StreamTaskProgress, StreamTextDelta
             from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
             from cowork.services.task_objects import (
@@ -3525,6 +3539,14 @@ class ResponsesHandler:
                     directory=artifacts, before_slugs=before_slugs, before_mtimes=before_mtimes,
                     repairs=await queued_repair_folders(conversation_id=conv_id, scope=scope),
                 )
+                if (
+                    scope.org_mode and artifacts.project_id and artifacts.project_path is not None
+                    and scope.user_id and TurnQueueSettings().artifact_staging
+                ):
+                    turn_artifacts.staging = StagingTurn(
+                        scope=scope, conversation_id=conv_id, project_id=artifacts.project_id,
+                        project_path=artifacts.project_path, artifacts_base=artifacts.base, user_id=scope.user_id,
+                    )
                 if scope.org_mode and artifacts.project_id and get_app_settings().foreign_artifacts:
                     try:
                         foreign_artifacts = await run_db(
@@ -3534,6 +3556,7 @@ class ResponsesHandler:
                                 artifacts_base=artifacts.base,
                                 slugs=tuple(sorted(before_slugs)),
                                 user_id=scope.user_id,
+                                include_ownerless=turn_artifacts.staging is not None,
                             ),
                             scope=scope,
                         )
@@ -3566,6 +3589,14 @@ class ResponsesHandler:
                     project_name=artifacts.project_name,
                     creator=artifacts.creator,
                     files=seed.files,
+                )
+            interactive = self.interactive and get_app_settings().ask_user_enabled
+            staging = turn_artifacts.staging if turn_artifacts is not None else None
+            if staging is not None and interactive:
+                commit_tool = start_commit_tool(
+                    turn=staging, correlation_id=corr,
+                    writes_allowed=lambda: turn_artifacts.writes_allowed,
+                    bearer_token=self.mindshub_bearer,
                 )
             # A pod left without its doc tools gets what a turn without docs gets:
             # the typed text, without the doc blocks that tell it to call them.
@@ -3612,7 +3643,7 @@ class ResponsesHandler:
                 disabled=disabled,
                 # Questions need someone to answer them: this path serves
                 # the web UI, which renders the card and posts /answer.
-                interactive=self.interactive and get_app_settings().ask_user_enabled,
+                interactive=interactive,
                 scheduled=self.schedule_id is not None,
                 # The web app answers response.artifact_check from the open
                 # viewer (ENG-4227); the producer sends it only with
@@ -3622,6 +3653,10 @@ class ResponsesHandler:
                 host_tools=doc_tools.specs if doc_tools is not None else None,
                 # Other members' artifacts in this project (read_foreign_artifacts).
                 foreign_artifacts=foreign_artifacts,
+                # The pod writes artifacts into the conversation's staging folder
+                # (cowork/services/artifact_commit.py commits them).
+                artifact_staging=staging is not None,
+                artifact_commit=commit_tool is not None,
                 # This handler serves the cowork UI (scheduled turns show
                 # there too), which renders a tool's message whether or
                 # not it can answer questions. Channel turns build their
@@ -3653,6 +3688,11 @@ class ResponsesHandler:
                     open_questions.clear()
                     yield StreamTextDelta(text=data.get("text", ""))
                 elif kind == "turn_step":
+                    if data.get("step") == "progress" and data.get("phase") == STAGING_ACK_PHASE:
+                        # The pod confirms it stages artifacts; there is nothing to show.
+                        if turn_artifacts is not None:
+                            turn_artifacts.staging_acked = True
+                        continue
                     if data.get("step") == "compacted":
                         compacted = True
                     step = data.get("step")
@@ -3671,6 +3711,9 @@ class ResponsesHandler:
                         open_questions.clear()
                     if step == HOST_TOOL_CALL_STEP:
                         # Runs as a task of its own, so this loop goes on reading Stop and liveness.
+                        if commit_tool is not None and data.get("tool") == COMMIT_TOOL_NAME:
+                            commit_tool.runner.start(data)
+                            continue
                         if doc_tools is not None:
                             # The turn end records nothing for a workspace that is not
                             # persistent, so a write would go unclaimed: refuse it at once
@@ -3971,6 +4014,8 @@ class ResponsesHandler:
             if doc_tools is not None:
                 # Whichever way the turn ended, nothing more goes to its pod.
                 doc_tools.runner.close()
+            if commit_tool is not None:
+                commit_tool.runner.close()
             await _seal_unterminated_buffer(
                 buffer, lifecycle, conv_id, request_id=corr
             )
