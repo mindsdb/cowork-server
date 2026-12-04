@@ -143,6 +143,9 @@ dependencies = [
     # The http2 extra (h2) is for APNs, which only speaks HTTP/2
     # (cowork/services/push/apns.py).
     "httpx[http2]>=0.27",
+    # cowork.cli.main makes every TLS client in the server trust the operating
+    # system's root store with it. anton-agent and httpx2 depend on it too.
+    "truststore>=0.10.4",
     # Structured app-server integration with a pinned, bundled Codex runtime;
     # users do not need to install a separate CLI.
     "openai-codex==0.147.0",

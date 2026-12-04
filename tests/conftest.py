@@ -329,11 +329,28 @@ def launch_environment_restored(monkeypatch):
     environment conftest built. The ignored .env lines and dropped names the
     launch records (cowork.launch_switches) are put back too. cowork.cli.main
     parses sys.argv, which holds pytest's own arguments, so this sets it to a
-    bare cowork-server, as the desktop runs it."""
+    bare cowork-server, as the desktop runs it. The launch also puts
+    truststore's SSLContext in the ssl module, urllib3 and requests, which it
+    imports to do so; afterwards this puts Python's own back, so a later
+    test's TLS context checks what it checked before."""
+    import importlib
+    import ssl
+
     from cowork import launch_switches
     from cowork.common import launch_environment
 
     monkeypatch.setattr(sys, "argv", ["cowork-server"])
+    monkeypatch.setattr(ssl, "SSLContext", ssl.SSLContext)
+    for module_name, attribute in (
+        ("urllib3.util.ssl_", "SSLContext"),
+        ("requests.adapters", "_preloaded_ssl_context"),
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        if hasattr(module, attribute):
+            monkeypatch.setattr(module, attribute, getattr(module, attribute))
     monkeypatch.setattr(launch_environment, "_captured", launch_environment._captured)
     monkeypatch.setattr(launch_switches, "_ignored", launch_switches._ignored)
     monkeypatch.setattr(launch_switches, "_launch_only", launch_switches._launch_only)

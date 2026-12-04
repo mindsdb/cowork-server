@@ -14,6 +14,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import NoReturn
 
+import truststore
 import uvicorn
 from dotenv import find_dotenv, load_dotenv
 from uvicorn.main import STARTUP_FAILURE
@@ -76,6 +77,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     """Run the server. ``argv`` defaults to ``sys.argv[1:]``, as the
     ``cowork-server`` console script runs it."""
     _parse_arguments(argv)
+    # Every TLS client in this process trusts the operating system's root
+    # store, as well as any roots the client loads itself. IT installs a
+    # corporate root there, and on macOS and Windows nothing adds one without
+    # the user's or an admin's consent. A packaged desktop drops the CA names
+    # it inherited (SCRUBBED_LAUNCH_ENV, src/main/launch-guard.ts in the
+    # cowork repository), because agent code can set them for the app's next
+    # launch, so its server reaches MindsHub through a network that inspects
+    # TLS with the store alone. This comes before anything below builds a TLS
+    # context: a context built earlier keeps Python's own roots.
+    truststore.inject_into_ssl()
     # The environment the server was started with, before the .env file below
     # joins it: settings read it above every .env file, so a .env line for a
     # name set here has no effect.
