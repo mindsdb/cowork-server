@@ -9793,9 +9793,9 @@ class _Spelling(NamedTuple):
     listed: str
     #: The other spelling, which the folder doesn't list.
     other: str
-    #: Whether the two are one name once NFC-normalized and case-folded, so
-    #: that the start gate takes ``other`` on the way for the listed
-    #: mount's own name, rather than for a name not made yet.
+    #: Whether the two fold to one name (_folded_name), so that the start
+    #: gate takes ``other`` on the way for the listed mount's own name,
+    #: rather than for a name not made yet.
     folds: bool
 
 
@@ -10124,9 +10124,7 @@ def test_the_listing_refusal_says_to_make_the_scratch_links_target_a_reboot_remo
 
 @posix_only
 @pytest.mark.parametrize(
-    ("name", "variant"),
-    [(".anton", ".anton."), (".anton", ".anton "), ("mine", "m\u0131ne")],
-    ids=["trailing-dot", "trailing-space", "dotless-i"],
+    ("name", "variant"), [(".anton", ".anton."), (".anton", ".anton ")], ids=["trailing-dot", "trailing-space"]
 )
 def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_from_another_accounts_mount(
     start_gate_desktop, monkeypatch, name, variant
@@ -10134,13 +10132,9 @@ def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_fro
     # A folder that lists both .anton and .anton. byte for byte keeps the
     # dots at a name's end, and one that lists both .anton and ".anton "
     # keeps the spaces there, so another account's mount on its own .anton.
-    # or ".anton " lets the user's ~/.anton start. Two listed names that are
-    # one name once NFC-normalized and case-folded refuse the start instead
+    # or ".anton " lets the user's ~/.anton start. Two listed names that
+    # fold to one name refuse the start instead
     # (test_a_listed_name_that_folds_to_another_accounts_fuse_mounts_own_name_refuses_the_start).
-    # That fold is NFC, then Python's str.casefold, which keeps a dotless i
-    # (U+0131) apart from i, so another account's mount on mine spelled with
-    # a dotless i lets the user's mine start too, though both names are MINE
-    # in upper case.
     folder = start_gate_desktop.anton_home.parent / name
     folder.mkdir(exist_ok=True)
     _listing_of(monkeypatch, folder.parent, sorted({*os.listdir(folder.parent), variant}))
@@ -10149,13 +10143,15 @@ def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_fro
 
 
 #: A name on the way and another account's FUSE mount's own name beside it
-#: in one folder that lists both byte for byte, though they are one name
-#: once NFC-normalized and case-folded: case variants, and café with its é
-#: as one code point (NFC) and as e and a combining acute accent (NFD).
+#: in one folder that lists both byte for byte, though they fold to one
+#: name: case variants, café with its é as one code point (NFC) and as e
+#: and a combining acute accent (NFD), and mine beside mine spelled with a
+#: dotless i (U+0131), which is MINE in upper case too.
 _NAMES_THAT_FOLD_TO_ONE = {
     "case": ("THEIRMOUNT", "theirmount"),
     "case-of-anton": (".anton", ".Anton"),
     "unicode-form": ("caf\u00e9", "cafe\u0301"),
+    "dotless-i": ("mine", "m\u0131ne"),
 }
 
 
@@ -10168,12 +10164,14 @@ def test_a_listed_name_that_folds_to_another_accounts_fuse_mounts_own_name_refus
     # ntfs3 disk mounted with nocase, lists both THEIRMOUNT and theirmount
     # byte for byte, yet a lookup of THEIRMOUNT can find the entry another
     # account's FUSE mount sits on at theirmount. So in a folder that holds
-    # such a mount as an entry, a name the folder lists that is the mount's
-    # own name once both are NFC-normalized and case-folded refuses the
-    # start, naming the mount, with no lookup of that name. The folder lists
-    # the name, so the refusal says nothing of making it. Before, the gate
-    # took the listed name for an entry of its own and read it as a link,
-    # which can cross onto that account's mount.
+    # such a mount as an entry, a name the folder lists that folds to the
+    # mount's own name (_folded_name) refuses the start, naming the mount,
+    # with no lookup of that name. The folder lists the name, so the
+    # refusal says nothing of making it. Before, the gate took the listed
+    # name for an entry of its own and read it as a link, which can cross
+    # onto that account's mount, and until the fold took lower, upper and
+    # lower case in turn, it kept mine apart from mine spelled with a
+    # dotless i, as str.casefold does.
     name, mounts_name = names
     share = Path(os.path.realpath(tmp_path)) / "share"
     top = share / mounts_name
@@ -10187,6 +10185,60 @@ def test_a_listed_name_that_folds_to_another_accounts_fuse_mounts_own_name_refus
 
     assert refused.value.reason == "others_fuse"
     assert refused.value.code == _refused_by_the_listing(top, home)
+
+
+#: The fold of every code point a Unicode database assigns, made with Python
+#: (tests/fixtures/fold_to_one_name.json): the ranges it assigns, and each
+#: code point whose fold isn't itself, by its number in hex.
+_FOLD_FIXTURE = Path(__file__).parent / "fixtures" / "fold_to_one_name.json"
+
+
+def test_the_start_gate_folds_every_assigned_code_point_as_the_fold_fixture_does():
+    # The fixture holds the fold of every code point that Python 3.12's
+    # Unicode 15.0 database assigns: NFC, then lower, upper and lower case,
+    # then NFC again. TypeScript's toLowerCase and toUpperCase give the same
+    # fold for each of them, so the desktop app's start gate, which folds a
+    # name that way, takes the same names for one name as this one. The
+    # gate's fold must give the fixture's fold for every code point the
+    # fixture's database and this Python's both assign.
+    fixture = json.loads(_FOLD_FIXTURE.read_text(encoding="utf-8"))
+    folds = fixture["folds"]
+
+    differ = [
+        f"{number:04X}"
+        for start, end in fixture["assigned"]
+        for number in range(start, end + 1)
+        if unicodedata.category(chr(number)) != "Cn"
+        and private_project._folded_name(chr(number)) != folds.get(f"{number:04X}", chr(number))
+    ]
+
+    assert differ == []
+    assert len(folds) > 2000
+
+
+def test_the_start_gates_fold_joins_every_two_names_str_casefold_joins():
+    # The fold joins every two code points that NFC and str.casefold take as
+    # one name, and each code point with the string str.casefold gives it,
+    # such as the capital sharp s (U+1E9E) with ss. It joins more besides,
+    # such as a dotless i (U+0131) with i, so the start gate refuses more
+    # than a comparison by str.casefold would, and never less.
+    folds_by_casefold: dict[str, set[str]] = {}
+    apart: list[str] = []
+    for number in range(0x110000):
+        character = chr(number)
+        if unicodedata.category(character) in ("Cn", "Cs", "Co"):
+            continue
+        casefolded = unicodedata.normalize("NFC", character).casefold()
+        folds_by_casefold.setdefault(casefolded, set()).add(private_project._folded_name(character))
+        if not private_project._fold_to_one_name(character, casefolded):
+            apart.append(f"{number:04X}")
+
+    assert apart == []
+    assert [casefolded for casefolded, folds in folds_by_casefold.items() if len(folds) > 1] == []
+    assert private_project._fold_to_one_name("\u0131", "i")
+    assert private_project._fold_to_one_name("\u017f", "s")
+    assert private_project._fold_to_one_name("\u1e9e", "ss")
+    assert not private_project._fold_to_one_name(".anton.", ".anton")
 
 
 @posix_only
@@ -10290,8 +10342,8 @@ def test_a_folder_on_the_way_that_lists_two_names_that_fold_to_one_name_leaves_t
 ):
     # A CIFS share mounted with nocase over a server that keeps case, or an
     # ntfs3 disk mounted with nocase, can list both SHARE and share and
-    # still find SHARE's folder by a lookup of share. So two names that are
-    # one name once NFC-normalized and case-folded, such as SHARE and share,
+    # still find SHARE's folder by a lookup of share. So two names that
+    # fold to one name (_folded_name), such as SHARE and share,
     # or café with its é as e and a combining acute accent (NFD) and as one
     # code point (NFC), may find one folder though the folder above lists
     # both, and the gate compares the two folders by device and inode. With

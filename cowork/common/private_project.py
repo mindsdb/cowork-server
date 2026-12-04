@@ -2121,12 +2121,31 @@ def _listed_apart(mine: tuple[str, ...], theirs: tuple[str, ...], listings: _Lis
 
 
 def _fold_to_one_name(one: str, other: str) -> bool:
-    """Whether the names ``one`` and ``other`` are one name once NFC-normalized and case-folded, as a disk that ignores case and Unicode's form compares names; a name that isn't valid UTF-8 is compared byte for byte only."""
+    """Whether the names ``one`` and ``other`` are one name once folded (_folded_name), as a disk that ignores case and Unicode's form may compare names; a name that isn't valid UTF-8 is compared byte for byte only.
+
+    anton's ``_fold_to_one_name`` and cowork's ``foldToOneName`` fold two
+    names the same way.
+    """
     try:
-        folded = [unicodedata.normalize("NFC", os.fsencode(name).decode("utf-8")).casefold() for name in (one, other)]
+        texts = [os.fsencode(name).decode("utf-8") for name in (one, other)]
     except UnicodeDecodeError:
         return one == other
-    return folded[0] == folded[1]
+    return _folded_name(texts[0]) == _folded_name(texts[1])
+
+
+def _folded_name(name: str) -> str:
+    """``name`` NFC-normalized, then in lower case, upper case and lower case again, with no locale, then NFC-normalized again.
+
+    Two names that ``str.casefold`` takes as one name fold to one name
+    here too, and so do some that it keeps apart, such as a dotless i
+    (U+0131) and i, a long s (U+017F) and s, or a capital sharp s (U+1E9E)
+    and ss, so the start gate refuses a little more, and never less, than a
+    comparison by ``str.casefold`` would. TypeScript's ``toLowerCase`` and
+    ``toUpperCase`` give the same fold with no table of their own, so the
+    desktop app's start gate folds each name as this one does
+    (tests/fixtures/fold_to_one_name.json).
+    """
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).lower().upper().lower())
 
 
 def _shown_in_one_line(path: str) -> str:
