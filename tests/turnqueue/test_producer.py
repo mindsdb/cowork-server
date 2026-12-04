@@ -3365,3 +3365,154 @@ async def test_the_job_carries_the_inline_visuals_setting(monkeypatch, enabled, 
         conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
 
     assert json.loads(fake.added[0][1]["payload"])["params"]["inline_visuals"] is expected
+
+
+@pytest.fixture
+def staging_org_scope(monkeypatch):
+    """An org-mode scope for the producer, with permissions granted: staging is org-mode only."""
+    from cowork.db.scoped import TenantScope
+
+    monkeypatch.setattr(prod, "scope_for_identity",
+                        lambda *, org_id, user_id: TenantScope(org_mode=True, org_id="org-1", user_id=user_id))
+    monkeypatch.setattr(prod, "require_product_permission", AsyncMock())
+    monkeypatch.setattr(prod.product_permissions, "has_product_permission", AsyncMock(return_value=True))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("staging_org_scope")
+@pytest.mark.parametrize("setting,asked,interactive,expected", [
+    ("true", True, True, {"artifact_staging": True, "artifact_commit": True}),
+    ("true", True, False, {"artifact_staging": True}),
+    ("false", True, True, {}),
+    ("true", False, True, {}),
+])
+async def test_staging_reaches_the_job_only_when_asked_and_switched_on(
+    monkeypatch, setting, asked, interactive, expected,
+):
+    monkeypatch.setenv("COWORK_ARTIFACT_STAGING", setting)
+    monkeypatch.setattr(prod, "record_pending_staging", AsyncMock(return_value=True))
+    # A project to record the pending row against (Task 13a drops staging without one).
+    workspace = prod.RemoteWorkspace(project_id="p1", workspace_rel_path="projects/p1")
+
+    params = await _enqueued_params(
+        monkeypatch, None, artifact_staging=asked, artifact_commit=asked, interactive=interactive,
+        workspace=workspace,
+    )
+
+    assert {key: params[key] for key in ("artifact_staging", "artifact_commit") if key in params} == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("staging_org_scope")
+async def test_staging_does_not_reach_a_turn_without_a_writable_workspace(monkeypatch):
+    monkeypatch.setenv("COWORK_ARTIFACT_STAGING", "true")
+    monkeypatch.setattr(prod, "record_pending_staging", AsyncMock())
+    monkeypatch.setattr(prod.product_permissions, "has_product_permission", AsyncMock(return_value=False))
+
+    params = await _enqueued_params(monkeypatch, None, artifact_staging=True, artifact_commit=True, interactive=True)
+
+    assert params["workspace_mode"] == "ephemeral"
+    assert "artifact_staging" not in params and "artifact_commit" not in params
+
+
+@pytest.mark.asyncio
+async def test_staging_does_not_reach_a_turn_outside_org_mode(monkeypatch):
+    monkeypatch.setenv("COWORK_ARTIFACT_STAGING", "true")
+    monkeypatch.setattr(prod, "record_pending_staging", AsyncMock())
+
+    params = await _enqueued_params(monkeypatch, None, artifact_staging=True, artifact_commit=True, interactive=True)
+
+    assert "artifact_staging" not in params
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("staging_org_scope")
+async def test_staging_does_not_reach_a_turn_without_a_user(monkeypatch):
+    monkeypatch.setenv("COWORK_ARTIFACT_STAGING", "true")
+    monkeypatch.setattr(prod, "record_pending_staging", AsyncMock())
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+
+    await _drain(prod.stream_remote_replies(conversation_id="conv-1", org_id=None, user_id=None,
+                                            input_text="hi", model="m", artifact_staging=True))
+
+    assert "artifact_staging" not in json.loads(fake.added[0][1]["payload"])["params"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("staging_org_scope")
+async def test_a_staging_job_records_its_pending_row_before_it_is_queued(monkeypatch):
+    monkeypatch.setenv("COWORK_ARTIFACT_STAGING", "true")
+    recorded = AsyncMock()
+    monkeypatch.setattr(prod, "record_pending_staging", recorded)
+    workspace = prod.RemoteWorkspace(project_id="p1", workspace_rel_path="projects/p1")
+
+    await _enqueued_params(monkeypatch, None, artifact_staging=True, workspace=workspace)
+
+    recorded.assert_awaited_once()
+    assert recorded.await_args.kwargs | {"scope": None} == {
+        "scope": None, "conversation_id": "conv-1", "project_id": "p1", "user_id": "u1", "correlation_id": "r",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("staging_org_scope")
+async def test_a_job_without_staging_records_no_row(monkeypatch):
+    monkeypatch.setenv("COWORK_ARTIFACT_STAGING", "true")
+    recorded = AsyncMock()
+    monkeypatch.setattr(prod, "record_pending_staging", recorded)
+    workspace = prod.RemoteWorkspace(project_id="p1", workspace_rel_path="projects/p1")
+
+    await _enqueued_params(monkeypatch, None, workspace=workspace)
+
+    recorded.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("staging_org_scope")
+async def test_a_job_whose_row_was_not_written_does_not_stage_and_says_so(monkeypatch):
+    monkeypatch.setenv("COWORK_ARTIFACT_STAGING", "true")
+    monkeypatch.setattr(prod, "record_pending_staging", AsyncMock(return_value=False))
+    workspace = prod.RemoteWorkspace(project_id="p1", workspace_rel_path="projects/p1")
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    monkeypatch.setattr(prod, "_mint_oauth_block", AsyncMock(return_value=None))
+
+    items = await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id="u1", input_text="hi", model="m",
+        artifact_staging=True, artifact_commit=True, interactive=True, workspace=workspace,
+    ), include_policy=True)
+
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert "artifact_staging" not in params and "artifact_commit" not in params
+    assert ("progress", {"phase": prod.STAGING_DROPPED_PHASE}) in items
+
+
+@pytest.mark.asyncio
+async def test_the_controllers_permission_refusal_says_the_controller_ended_the_turn(monkeypatch):
+    fake = FakeRedis([("scratchpad:reply:conv-1", _reply(
+        "turn_failed", {"code": "permission_unavailable", "error": "detail"},
+    ))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+
+    items = await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m",
+    ))
+
+    assert items[-1][0] == "turn_failed" and items[-1][1]["ended_by_controller"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_producers_own_permission_refusal_carries_no_mark(monkeypatch):
+    fake = FakeRedis([("scratchpad:reply:conv-1", _reply("turn_completed", {}))], workspace_mode=None)
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+
+    items = await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m",
+    ), include_policy=True)
+
+    assert items[-1][0] == "turn_failed" and "ended_by_controller" not in items[-1][1]

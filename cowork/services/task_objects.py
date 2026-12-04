@@ -772,6 +772,9 @@ def turn_artifact_changes(
     schedule_id: str | None = None,
     scope: TenantScope | None = None,
     summaries: "TurnRevisionSummaries | None" = None,
+    content_edits: Mapping[str, bool] | None = None,
+    author_id: str | None = None,
+    turn_index: int | None = None,
 ) -> ArtifactChanges:
     """What the turn created and touched, from the directory as it stands now
     against ``before``, with an agent revision captured for every touched
@@ -840,6 +843,14 @@ def turn_artifact_changes(
 
     `summaries` labels each touched artifact's revision with what changed
     (revision_summaries: the editor's summary, the reply, the request).
+
+    `content_edits` judges a staging turn's committed slugs by content: True
+    when the content the commit left differs from the content the turn
+    started from (artifact_commit.SlugCommit.content_changed). A slug in it
+    is touched exactly when its value is true, whatever its time says; a
+    slug not in it (a doc tool's write, a turn without staging) is judged by
+    its content time as before. `author_id` and `turn_index` go on each
+    revision.
     """
     from cowork.services.artifacts import content_mtime_ns
     from cowork.services.artifact_identity import (
@@ -910,6 +921,10 @@ def turn_artifact_changes(
         previous = (before_mtimes or {}).get(slug)
         if previous is None:
             continue  # appeared this turn — `new` above already ruled on it
+        if content_edits is not None and slug in content_edits:
+            if content_edits[slug]:
+                touched.add(slug)
+            continue
         try:
             if content_mtime_ns(base / slug) > previous:
                 touched.add(slug)
@@ -920,6 +935,7 @@ def turn_artifact_changes(
         captured = capture_agent_revision(
             base / slug, conversation_id=conversation_key, schedule_id=schedule_id, scope=scope,
             summary=summaries.summary_for(slug) if summaries is not None else None,
+            author_id=author_id, turn_index=turn_index,
         )
         if captured and captured.get("id"):
             revisions[slug] = captured["id"]

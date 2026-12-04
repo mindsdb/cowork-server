@@ -176,6 +176,10 @@ class TurnLifecycle:
     ``interactive`` is False for a turn no person started in the app (a
     scheduled run). Such a turn gets no "task finished" push from the
     registry; the scheduler sends its own.
+
+    ``cancel_flag_unwritten`` means the cancel was requested but the
+    controller's cancel flag could not be written. The producer then does not
+    take ``cancel_requested`` for a flag the controller saw.
     """
 
     discarded: bool = False
@@ -188,6 +192,7 @@ class TurnLifecycle:
     question_id: UUID | None = None
     stalled: bool = False
     cancel_requested: bool = False
+    cancel_flag_unwritten: bool = False
     interactive: bool = True
     identity: RunIdentity = field(default_factory=RunIdentity)
 

@@ -1426,6 +1426,7 @@ async def _stop_scheduled_turn(conversation_id: str, *, why: str) -> None:
         try:
             await request_cancel(handle.lifecycle.identity.correlation_id)
         except Exception:
+            handle.lifecycle.cancel_flag_unwritten = True
             logger.warning(
                 "Could not flag a %s scheduled turn for cancellation", why,
                 exc_info=True,
@@ -1978,6 +1979,7 @@ def _poll(
 async def _scheduler_loop() -> None:
     from cowork.services.artifact_autopublish import start_due_self_heals
     from cowork.services.artifact_heal_sweep import start_heal_sweep
+    from cowork.services.artifact_staging_sweep import start_staging_sweep
 
     logger.info("Scheduler loop started")
     # Replicas a rollout starts together would otherwise poll in step, and two
@@ -2022,6 +2024,9 @@ async def _scheduler_loop() -> None:
         # no request: one replica of the cluster claims it once per
         # self-heal interval, in a task of its own.
         start_heal_sweep()
+        # Staging remainders no next turn will retry (a scheduled run's, a
+        # server stopped mid-turn): every replica, every five minutes.
+        start_staging_sweep()
 
 
 def start_scheduler() -> None:

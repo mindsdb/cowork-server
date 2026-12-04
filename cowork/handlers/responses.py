@@ -5,7 +5,7 @@ import base64
 import json
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -88,6 +88,9 @@ from cowork.turnqueue.addons import ADDON_STEP, relay_addon_step
 from cowork.turnqueue.host_tools import HOST_TOOL_CALL_STEP
 from cowork.turnqueue.preview_checks import ARTIFACT_CHECK_STEP, register_remote_check
 from cowork.turnqueue.producer import (
+    SECOND_RUN_ERROR,
+    STAGING_DROPPED_PHASE,
+    UNRESPONSIVE_WORKER_ERROR,
     RemoteWorkspace,
     TurnLlm,
     revoke_turn_key_quietly,
@@ -104,6 +107,21 @@ from cowork.turnqueue.redis_client import (
 from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_block
 from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
+from anton.core.artifacts.staging_contract import COMMIT_TOOL_NAME, STAGING_ACK_PHASE
+from cowork.services.artifact_commit import StagingTurn
+from cowork.services.artifact_staging_messages import not_saved_lines, owner_names
+from cowork.services.artifact_staging_pending import hold_pending
+from cowork.services.artifact_staging_retry import (
+    BUSY_CODE as STAGING_BUSY_CODE,
+    BUSY_MESSAGE as STAGING_BUSY_MESSAGE,
+    RETRY_MESSAGE as STAGING_RETRY_MESSAGE,
+    RETRY_PHASE as STAGING_RETRY_PHASE,
+    StagingRemainderBusy,
+    retry_staging_before_turn,
+    staging_has_remainder,
+)
+from cowork.services.artifact_staging_turn_end import StagingOutcome, commit_turn_staging, controller_stopped
+from cowork.turnqueue.commit_tool import CommitTool, start_commit_tool
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
 from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
 from cowork.schemas.responses import (
@@ -710,6 +728,8 @@ class _RemoteArtifactsDir:
     # The conversation's creator, recorded in org mode as the owner of each
     # artifact the turn creates.
     creator: str | None
+    # The project's folder, where the conversation's staging folder lives.
+    project_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -782,6 +802,248 @@ class _RemoteTurnArtifacts:
     repairs: QueuedRepairs | None = None
     writes_allowed: bool = False
     recorded: bool = False
+    # The turn's staging folder when it stages artifacts (COWORK_ARTIFACT_STAGING),
+    # what its end committed, and whether the pod confirmed it stages.
+    staging: StagingTurn | None = None
+    staging_outcome: StagingOutcome | None = None
+    staging_acked: bool = False
+
+
+async def write_turn_end(
+    *,
+    scope: TenantScope,
+    conversation_id: UUID,
+    directory: _RemoteArtifactsDir,
+    before_slugs: set[str],
+    before_mtimes: dict[str, int],
+    touched: set[str] | None,
+    completed_cleanly: bool,
+    repair_slugs: set[str] | None,
+    schedule_id: str | None,
+    summaries,
+    request_id: str | None,
+    content_edits: Mapping[str, bool] | None = None,
+    author_id: str | None = None,
+    turn_index: int | None = None,
+) -> ArtifactChanges | None:
+    """A remote turn's artifact bookkeeping after the pod is done: the diff
+    with a revision of each touched folder (turn_artifact_changes) and the
+    record of the folders the turn created (record_new_artifacts). The turn
+    end (record_artifacts) and the retry of a staging folder's remainder
+    (artifact_staging_retry) both run it, so both index new artifacts the
+    same way. None when the diff failed. Lives here because the turn's tests
+    replace this module's run_db and run_efs."""
+    from cowork.services.artifact_autopublish import (
+        request_self_heal_for_unread_folders,
+        request_self_heal_for_untimed_folders,
+        request_turn_end_self_heal,
+    )
+    from cowork.services.task_objects import (
+        ListedLocationsUnchecked,
+        record_new_artifacts,
+        turn_artifact_changes,
+    )
+
+    try:
+        # It waits on each touched artifact's lock and parses its journal, so
+        # it runs off the event loop the server shares. Waits for a file
+        # store slot rather than failing: in org mode nothing reconciles a
+        # turn whose diff was refused.
+        changes = await run_efs(
+            partial(
+                turn_artifact_changes,
+                conversation_id=conversation_id,
+                artifacts_base=directory.base,
+                before=before_slugs,
+                before_mtimes=before_mtimes,
+                # The project base is shared, so a folder whose provenance
+                # names another conversation is never this turn's, even one
+                # the pod named: anton also names a sibling's folder that
+                # changed during one of this turn's cells. Without the pod's
+                # list, only a folder whose provenance names this
+                # conversation is its own.
+                attribute_by_provenance=True,
+                tracked_new=touched,
+                tracked_edits=touched,
+                completed_cleanly=completed_cleanly,
+                repair_slugs=repair_slugs,
+                schedule_id=schedule_id,
+                scope=scope,
+                summaries=summaries,
+                content_edits=content_edits,
+                author_id=author_id,
+                turn_index=turn_index,
+            ),
+            scope=scope,
+            deadline=False,
+        )
+    except Exception:
+        logger.warning(
+            "[responses] could not diff the artifacts of remote turn %s", conversation_id,
+            exc_info=True, extra={"request_id": request_id},
+        )
+        if touched is None:
+            # This listing was the project's location check, so its
+            # self-heal checks instead. With the pod's list it was asked for
+            # before the diff.
+            request_turn_end_self_heal(
+                artifacts_base=directory.base, scope=scope, project_id=directory.project_id,
+            )
+        return None
+    # Even when the listing found no id: the self-heal lists the
+    # folders it could not read again, and reads again the times
+    # it could not read.
+    request_self_heal_for_unread_folders(
+        listing=changes.listed_ids, artifacts_base=directory.base, scope=scope,
+        project_id=directory.project_id,
+    )
+    request_self_heal_for_untimed_folders(
+        folders=changes.untimed, artifacts_base=directory.base, scope=scope,
+        project_id=directory.project_id,
+    )
+    if not changes.needs_record:
+        return changes
+    note_turn_end_slugs(slugs=changes.created)
+    try:
+        await run_db(
+            partial(
+                record_new_artifacts,
+                conversation_id=conversation_id,
+                project_id=UUID(directory.project_id) if directory.project_id else None,
+                slugs=changes.created,
+                creator=directory.creator,
+                artifact_ids=changes.created_ids,
+                listed_ids=changes.listed_ids,
+                sort_times=changes.sort_times,
+                untimed=changes.untimed,
+            ),
+            scope=scope,
+        )
+    except Exception as exc:
+        # record_new_artifacts logs each write that fails itself;
+        # this covers the unit's own refusal (a busy pool), a
+        # failed commit, or ListedLocationsUnchecked, which it
+        # raises once its other writes have committed when a
+        # write the project's self-heal makes again failed: the
+        # check of the folders the diff listed, the hold of
+        # their root, or their sort times. The self-heal's
+        # listing writes those three again
+        # (artifact_autopublish._record_listing), but nothing
+        # writes a created folder's index row or owner later:
+        # reconcile_conversation skips org roots and the owner
+        # backfill runs once, at startup. So after a failed unit
+        # those folders keep no index row and their owner stays
+        # unknown, which the line then says. Otherwise the turn
+        # lost only what the self-heal writes again, and the
+        # line names it: the location check only when the diff
+        # listed the whole folder, so an edit-only turn never
+        # claims a check it did not make. Without the pod's list
+        # nothing has asked for the project's self-heal yet, so
+        # it is asked for here; with the list, it was asked for
+        # before the diff.
+        if touched is None:
+            request_turn_end_self_heal(
+                artifacts_base=directory.base, scope=scope, project_id=directory.project_id,
+            )
+        if changes.created and not isinstance(exc, ListedLocationsUnchecked):
+            unrecorded = "[responses] could not record the artifacts a remote turn created"
+        elif changes.listed_ids.ids:
+            unrecorded = (
+                "[responses] could not check the locations of the artifacts a remote turn found,"
+                " or record the folder that holds them or their sort times"
+            )
+        else:
+            unrecorded = (
+                "[responses] could not record the sort times of the artifacts a remote turn made"
+                " or changed, or the folder that holds them"
+            )
+        logger.error(
+            unrecorded,
+            exc_info=True,
+            extra=log_context(
+                request_id=request_id,
+                project_id=directory.project_id,
+                conversation_id=conversation_id,
+                artifact_slugs=changes.created,
+            ),
+        )
+    return changes
+
+
+#: How long an unconfirmed Stop keeps every retry away from the turn's staging folder.
+STOP_HOLD_S = 120.0
+_PRODUCER_FAILURE_PREFIXES = (UNRESPONSIVE_WORKER_ERROR, SECOND_RUN_ERROR, "WorkspacePermissionUnavailable")
+#: The suffix scratchpad-controller puts on a turn_failed when the pod did not
+#: go away in time (its POD_NOT_STOPPED_SUFFIX).
+_POD_NOT_STOPPED_SUFFIX = "; the pod may still be running"
+
+
+def _pod_ended_turn(kind: str, data: Mapping, *, flag_present: bool) -> bool:
+    """Whether the turn's pod is gone or ended the turn itself, so nothing
+    writes into staging any more. The controller deletes the pod before it
+    sends a failure and says so when it could not; a Stop's ``cancelled``
+    comes after it cleared the cancel flag, so ``flag_present`` (the flag as
+    read when the reply arrived) still set means the pod may run. A failure
+    from before the job was queued (turn setup) also counts as an end: no pod
+    ran. The one place that decides it."""
+    if kind == "turn_completed":
+        return True
+    if kind == "turn_failed" and data.get("ended_by_controller") is True:
+        # The controller refused the turn before any pod ran.
+        return True
+    error = data.get("error") if kind == "turn_failed" else None
+    if not isinstance(error, str):
+        return False
+    if error.startswith(_PRODUCER_FAILURE_PREFIXES) or error.endswith(_POD_NOT_STOPPED_SUFFIX):
+        return False
+    # TurnWorkerLost: another controller replica's orphan sweep, which does not delete the pod.
+    if error == REMOTE_CANCEL_VIA_FAIL_JOB or error.startswith(("TurnInterrupted: ", "TurnWorkerLost: ")):
+        return False
+    if error == REMOTE_CANCEL_LITERAL:
+        return not flag_present
+    return True
+
+
+def _controller_replied(kind: str, data: Mapping) -> bool:
+    """Whether the controller sent this terminal reply (a producer-made
+    failure is not one): after it the server asks for no stop of its own."""
+    if kind == "turn_completed":
+        return True
+    if kind == "turn_failed" and data.get("ended_by_controller") is True:
+        return True
+    error = data.get("error")
+    return kind == "turn_failed" and not (isinstance(error, str) and error.startswith(_PRODUCER_FAILURE_PREFIXES))
+
+
+_REDIS_CALL_S = 5.0
+
+
+async def _cancel_flag_present(correlation_id: str, *, unanswered: bool) -> bool:
+    """Whether the turn's cancel flag is set; ``unanswered`` when Redis does
+    not answer in time. A caller that reads a set flag as "the pod may still
+    run" passes True; one that reads it as "a Stop was asked for" passes
+    False, so the Stop goes without confirmation, to the retry."""
+    try:
+        async with asyncio.timeout(_REDIS_CALL_S):
+            return bool(await get_redis().exists(cancel_flag_key(correlation_id)))
+    except Exception:
+        return unanswered
+
+
+async def hold_staging_for_pod(turn: StagingTurn) -> None:
+    """Keep the background pass away from a staging folder whose pod may
+    still write: the turn's Stop was not confirmed."""
+    try:
+        await run_db(
+            partial(hold_pending, conversation_id=turn.conversation_id,
+                    now=datetime.now(timezone.utc), hold_s=STOP_HOLD_S),
+            scope=turn.scope,
+        )
+    except Exception:
+        logger.warning(
+            "[responses] could not hold the staging folder of an unconfirmed Stop", exc_info=True,
+            extra=log_context(conversation_id=turn.conversation_id),
+        )
 
 
 def _save_remote_question(
@@ -2768,6 +3030,7 @@ class ResponsesHandler:
                 project_id=str(conversation.project_id) if conversation.project_id else None,
                 project_name=conversation.project.name,
                 creator=conversation.created_by,
+                project_path=Path(conversation.project.path),
             )
         except Exception:
             logger.exception(
@@ -3058,6 +3321,12 @@ class ResponsesHandler:
         failure: dict = {}
         # The pod's doc tools, run here, when the request's remote_docs gives them.
         doc_tools: RemoteDocTools | None = None
+        # Answers the pod's commit_artifacts calls when the turn stages artifacts.
+        commit_tool: CommitTool | None = None
+        # How the turn learned that its pod is gone, for the end-of-turn commit.
+        pod_ended = False
+        controller_replied = False
+        cancel_seen = False
         # Resolved once, up front — not left for stream_remote_replies to mint
         # internally on a None — so every failure branch below (classified or
         # not) can attach the SAME id a support/log lookup would use. Each of
@@ -3114,17 +3383,8 @@ class ResponsesHandler:
             time again. The caller drops the rows of the repair folders the
             diff checked once the turn's cards are out
             (forget_checked_repairs)."""
-            from cowork.services.artifact_autopublish import (
-                request_self_heal_for_unread_folders,
-                request_self_heal_for_untimed_folders,
-                request_turn_end_self_heal,
-            )
+            from cowork.services.artifact_autopublish import request_turn_end_self_heal
             from cowork.services.revision_summaries import summaries_from_messages
-            from cowork.services.task_objects import (
-                ListedLocationsUnchecked,
-                record_new_artifacts,
-                turn_artifact_changes,
-            )
 
             if doc_tools is not None:
                 # Never cancelled: a call's worker thread writes on regardless,
@@ -3153,132 +3413,68 @@ class ResponsesHandler:
             repairs = turn_artifacts.repairs if touched is not None else None
 
             async def record() -> ArtifactChanges | None:
-                try:
-                    # It waits on each touched artifact's lock and parses its
-                    # journal, so it runs off the event loop the server shares.
-                    # Waits for a file store slot rather than failing: in org
-                    # mode nothing reconciles a turn whose diff was refused.
-                    changes = await run_efs(
-                        partial(
-                            turn_artifact_changes,
-                            conversation_id=conv_id,
-                            artifacts_base=directory.base,
-                            before=turn_artifacts.before_slugs,
-                            before_mtimes=turn_artifacts.before_mtimes,
-                            # The project base is shared, so a folder whose
-                            # provenance names another conversation is never
-                            # this turn's, even one the pod named: anton also
-                            # names a sibling's folder that changed during one
-                            # of this turn's cells. Without the pod's list, only
-                            # a folder whose provenance names this conversation
-                            # is its own.
-                            attribute_by_provenance=True,
-                            tracked_new=touched,
-                            tracked_edits=touched,
-                            completed_cleanly=completed_cleanly,
-                            repair_slugs=repairs.slugs if repairs is not None else None,
-                            schedule_id=self.schedule_id,
-                            scope=scope,
-                            # Each revision's label: the editor's summary in
-                            # the pod's tool rows, the reply, or the request.
-                            summaries=summaries_from_messages(
-                                turn_rows, reply="".join(collected_text), request=question,
-                            ),
-                        ),
-                        scope=scope,
-                        deadline=False,
-                    )
-                except Exception:
-                    logger.warning(
-                        "[responses] could not diff the artifacts of remote turn %s", conv_id,
-                        exc_info=True, extra={"request_id": corr},
-                    )
-                    if touched is None:
-                        # This listing was the project's location check, so
-                        # its self-heal checks instead. With the pod's list
-                        # it was asked for before the diff.
-                        request_turn_end_self_heal(
-                            artifacts_base=directory.base, scope=scope, project_id=directory.project_id,
-                        )
-                    return None
-                # Even when the listing found no id: the self-heal lists the
-                # folders it could not read again, and reads again the times
-                # it could not read.
-                request_self_heal_for_unread_folders(
-                    listing=changes.listed_ids, artifacts_base=directory.base, scope=scope,
-                    project_id=directory.project_id,
+                tracked = touched
+                content_edits = None
+                staging = turn_artifacts.staging
+                if staging is not None:
+                    tracked, content_edits = await commit_staged_turn_end(staging)
+                return await write_turn_end(
+                    scope=scope,
+                    conversation_id=conv_id,
+                    directory=directory,
+                    before_slugs=turn_artifacts.before_slugs,
+                    before_mtimes=turn_artifacts.before_mtimes,
+                    touched=tracked,
+                    completed_cleanly=completed_cleanly,
+                    repair_slugs=repairs.slugs if repairs is not None else None,
+                    schedule_id=self.schedule_id,
+                    # Each revision's label: the editor's summary in the pod's
+                    # tool rows, the reply, or the request.
+                    summaries=summaries_from_messages(
+                        turn_rows, reply="".join(collected_text), request=question,
+                    ),
+                    request_id=corr,
+                    content_edits=content_edits,
+                    author_id=scope.user_id if staging is not None else None,
+                    turn_index=turn_id + 1 if staging is not None else None,
                 )
-                request_self_heal_for_untimed_folders(
-                    folders=changes.untimed, artifacts_base=directory.base, scope=scope,
-                    project_id=directory.project_id,
-                )
-                if not changes.needs_record:
-                    return changes
-                note_turn_end_slugs(slugs=changes.created)
-                try:
-                    await run_db(
-                        partial(
-                            record_new_artifacts,
-                            conversation_id=conv_id,
-                            project_id=UUID(directory.project_id) if directory.project_id else None,
-                            slugs=changes.created,
-                            creator=directory.creator,
-                            artifact_ids=changes.created_ids,
-                            listed_ids=changes.listed_ids,
-                            sort_times=changes.sort_times,
-                            untimed=changes.untimed,
-                        ),
-                        scope=scope,
-                    )
-                except Exception as exc:
-                    # record_new_artifacts logs each write that fails itself;
-                    # this covers the unit's own refusal (a busy pool), a
-                    # failed commit, or ListedLocationsUnchecked, which it
-                    # raises once its other writes have committed when a
-                    # write the project's self-heal makes again failed: the
-                    # check of the folders the diff listed, the hold of
-                    # their root, or their sort times. The self-heal's
-                    # listing writes those three again
-                    # (artifact_autopublish._record_listing), but nothing
-                    # writes a created folder's index row or owner later:
-                    # reconcile_conversation skips org roots and the owner
-                    # backfill runs once, at startup. So after a failed unit
-                    # those folders keep no index row and their owner stays
-                    # unknown, which the line then says. Otherwise the turn
-                    # lost only what the self-heal writes again, and the
-                    # line names it: the location check only when the diff
-                    # listed the whole folder, so an edit-only turn never
-                    # claims a check it did not make. Without the pod's list
-                    # nothing has asked for the project's self-heal yet, so
-                    # it is asked for here; with the list, it was asked for
-                    # before the diff.
-                    if touched is None:
-                        request_turn_end_self_heal(
-                            artifacts_base=directory.base, scope=scope, project_id=directory.project_id,
-                        )
-                    if changes.created and not isinstance(exc, ListedLocationsUnchecked):
-                        unrecorded = "[responses] could not record the artifacts a remote turn created"
-                    elif changes.listed_ids.ids:
-                        unrecorded = (
-                            "[responses] could not check the locations of the artifacts a remote turn found,"
-                            " or record the folder that holds them or their sort times"
-                        )
-                    else:
-                        unrecorded = (
-                            "[responses] could not record the sort times of the artifacts a remote turn made"
-                            " or changed, or the folder that holds them"
-                        )
+
+            async def commit_staged_turn_end(staging: StagingTurn) -> tuple[set[str], dict[str, bool]]:
+                """Commit what the pod staged once the pod can no longer write,
+                and name what the diff may claim: the committed slugs that
+                passed the owner check and the doc tools' slugs. The pod's own
+                list is written by untrusted code and plays no part. Runs
+                inside record(), so a Stop that lands here waits for it."""
+                if commit_tool is not None:
+                    await commit_tool.runner.finish()
+                if controller_replied and not turn_artifacts.staging_acked:
                     logger.error(
-                        unrecorded,
-                        exc_info=True,
-                        extra=log_context(
-                            request_id=corr,
-                            project_id=directory.project_id,
-                            conversation_id=conv_id,
-                            artifact_slugs=changes.created,
-                        ),
+                        "[responses] the pod never confirmed it stages artifacts; its anton may be too old",
+                        extra={"event": "artifact_staging_not_acknowledged",
+                               **log_context(request_id=corr, conversation_id=conv_id)},
                     )
-                return changes
+                if pod_ended:
+                    confirmed = True
+                elif lifecycle.shutting_down or lifecycle.discarded:
+                    confirmed = False
+                else:
+                    confirmed = await controller_stopped(
+                        corr, flag_seen=cancel_seen, request=not controller_replied,
+                    )
+                if confirmed:
+                    turn_artifacts.staging_outcome = await commit_turn_staging(staging)
+                else:
+                    logger.warning(
+                        "[responses] the pod may still write; its staged artifacts wait for the next turn "
+                        "or the background pass",
+                        extra={"event": "artifact_staging_left_for_retry",
+                               **log_context(request_id=corr, conversation_id=conv_id)},
+                    )
+                    await hold_staging_for_pod(staging)
+                outcome = turn_artifacts.staging_outcome
+                kept = set(outcome.kept) if outcome is not None else set()
+                docs = doc_tools.writes.slugs() if doc_tools is not None else set()
+                return kept | docs, dict(outcome.content_edits) if outcome is not None else {}
 
             # The turn is marked recorded before the diff, so its cancel
             # branches never record again. A Stop that lands while the diff
@@ -3423,7 +3619,7 @@ class ResponsesHandler:
                 await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
 
         async def replies_as_stream_events():
-            nonlocal turn_artifacts, doc_tools
+            nonlocal turn_artifacts, doc_tools, commit_tool, pod_ended, controller_replied, cancel_seen
             from anton.core.llm.provider import StreamTaskProgress, StreamTextDelta
             from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
             from cowork.services.task_objects import (
@@ -3474,6 +3670,26 @@ class ResponsesHandler:
                             "folder; its pod gets no doc tools",
                             extra=log_context(request_id=corr, conversation_id=conv_id),
                         )
+            # Off, the turn does not look: the background pass still commits a
+            # remainder left from before the setting went off.
+            if (
+                artifacts is not None and scope.org_mode and artifacts.project_id
+                and artifacts.project_path is not None and scope.user_id
+                and TurnQueueSettings().artifact_staging
+                and await run_efs(
+                    partial(staging_has_remainder, artifacts.project_path, conv_id), scope=scope, deadline=False,
+                )
+            ):
+                # An earlier turn left staged changes; they land before this turn's snapshot.
+                yield StreamTaskProgress(phase=STAGING_RETRY_PHASE, message=STAGING_RETRY_MESSAGE)
+                try:
+                    await retry_staging_before_turn(StagingTurn(
+                        scope=scope, conversation_id=conv_id, project_id=artifacts.project_id,
+                        project_path=artifacts.project_path, artifacts_base=artifacts.base, user_id=scope.user_id,
+                    ))
+                except StagingRemainderBusy:
+                    failure.update({"message": STAGING_BUSY_MESSAGE, "code": STAGING_BUSY_CODE})
+                    raise _RemoteTurnFailed()
             # The slugs of other members' artifacts, for the pod's agent to refuse.
             foreign_artifacts: list[str] | None = None
             if artifacts is not None:
@@ -3492,6 +3708,14 @@ class ResponsesHandler:
                     directory=artifacts, before_slugs=before_slugs, before_mtimes=before_mtimes,
                     repairs=await queued_repair_folders(conversation_id=conv_id, scope=scope),
                 )
+                if (
+                    scope.org_mode and artifacts.project_id and artifacts.project_path is not None
+                    and scope.user_id and TurnQueueSettings().artifact_staging
+                ):
+                    turn_artifacts.staging = StagingTurn(
+                        scope=scope, conversation_id=conv_id, project_id=artifacts.project_id,
+                        project_path=artifacts.project_path, artifacts_base=artifacts.base, user_id=scope.user_id,
+                    )
                 if scope.org_mode and artifacts.project_id and get_app_settings().foreign_artifacts:
                     try:
                         foreign_artifacts = await run_db(
@@ -3501,6 +3725,7 @@ class ResponsesHandler:
                                 artifacts_base=artifacts.base,
                                 slugs=tuple(sorted(before_slugs)),
                                 user_id=scope.user_id,
+                                include_ownerless=turn_artifacts.staging is not None,
                             ),
                             scope=scope,
                         )
@@ -3533,6 +3758,14 @@ class ResponsesHandler:
                     project_name=artifacts.project_name,
                     creator=artifacts.creator,
                     files=seed.files,
+                )
+            interactive = self.interactive and get_app_settings().ask_user_enabled
+            staging = turn_artifacts.staging if turn_artifacts is not None else None
+            if staging is not None and interactive:
+                commit_tool = start_commit_tool(
+                    turn=staging, correlation_id=corr,
+                    writes_allowed=lambda: turn_artifacts.writes_allowed,
+                    bearer_token=self.mindshub_bearer,
                 )
             # A pod left without its doc tools gets what a turn without docs gets:
             # the typed text, without the doc blocks that tell it to call them.
@@ -3579,7 +3812,7 @@ class ResponsesHandler:
                 disabled=disabled,
                 # Questions need someone to answer them: this path serves
                 # the web UI, which renders the card and posts /answer.
-                interactive=self.interactive and get_app_settings().ask_user_enabled,
+                interactive=interactive,
                 scheduled=self.schedule_id is not None,
                 # The web app answers response.artifact_check from the open
                 # viewer (ENG-4227); the producer sends it only with
@@ -3589,6 +3822,10 @@ class ResponsesHandler:
                 host_tools=doc_tools.specs if doc_tools is not None else None,
                 # Other members' artifacts in this project (read_foreign_artifacts).
                 foreign_artifacts=foreign_artifacts,
+                # The pod writes artifacts into the conversation's staging folder
+                # (cowork/services/artifact_commit.py commits them).
+                artifact_staging=staging is not None,
+                artifact_commit=commit_tool is not None,
                 # This handler serves the cowork UI (scheduled turns show
                 # there too), which renders a tool's message whether or
                 # not it can answer questions. Channel turns build their
@@ -3614,12 +3851,25 @@ class ResponsesHandler:
                 if kind == "progress" and data.get("phase") == "workspace_authorized":
                     if turn_artifacts is not None:
                         turn_artifacts.writes_allowed = data.get("workspace_mode") == "persistent"
+                elif kind == "progress" and data.get("phase") == STAGING_DROPPED_PHASE:
+                    # The producer queued this turn without staging (its pending row
+                    # was not written): the pod writes the shared root as before, sends
+                    # no staging confirmation, and the turn end records it the old way.
+                    # foreign_artifacts was read with ownerless slugs for a staging turn,
+                    # so the pod still refuses those; no data is at stake.
+                    if turn_artifacts is not None:
+                        turn_artifacts.staging = None
                 elif kind == "turn_delta":
                     # The pod writes nothing while a question waits, so text
                     # means it's answered, even if that reply was lost.
                     open_questions.clear()
                     yield StreamTextDelta(text=data.get("text", ""))
                 elif kind == "turn_step":
+                    if data.get("step") == "progress" and data.get("phase") == STAGING_ACK_PHASE:
+                        # The pod confirms it stages artifacts; there is nothing to show.
+                        if turn_artifacts is not None:
+                            turn_artifacts.staging_acked = True
+                        continue
                     if data.get("step") == "compacted":
                         compacted = True
                     step = data.get("step")
@@ -3638,6 +3888,9 @@ class ResponsesHandler:
                         open_questions.clear()
                     if step == HOST_TOOL_CALL_STEP:
                         # Runs as a task of its own, so this loop goes on reading Stop and liveness.
+                        if commit_tool is not None and data.get("tool") == COMMIT_TOOL_NAME:
+                            commit_tool.runner.start(data)
+                            continue
                         if doc_tools is not None:
                             # The turn end records nothing for a workspace that is not
                             # persistent, so a write would go unclaimed: refuse it at once
@@ -3723,8 +3976,21 @@ class ResponsesHandler:
                     # below must still run on a clean finish.
                     completed_cleanly = True
                     pod_touched = tracked_artifacts_from_reply(data)
+                    pod_ended = controller_replied = True
                     break
                 elif kind == "turn_failed":
+                    cancelled = data.get("error") in (REMOTE_CANCEL_LITERAL, REMOTE_CANCEL_VIA_FAIL_JOB)
+                    # A Stop's reply comes after the controller cleared the flag
+                    # for a deleted pod; a flag still set says the pod may run.
+                    stages = turn_artifacts is not None and turn_artifacts.staging is not None
+                    flag_present = (
+                        await _cancel_flag_present(corr, unanswered=True) if cancelled and stages else False
+                    )
+                    pod_ended = _pod_ended_turn(kind, data, flag_present=flag_present)
+                    controller_replied = _controller_replied(kind, data)
+                    # Only the controller's own Stop reply says it saw the request:
+                    # "RuntimeError: cancelled" also ends a turn whose pod may run.
+                    cancel_seen = cancel_seen or data.get("error") == REMOTE_CANCEL_LITERAL
                     if await _remote_cancel_confirmed(data.get("error"), corr):
                         cause = await _remote_cancel_cause(corr)
                         if cause == STALLED_CANCEL_REASON:
@@ -3752,6 +4018,15 @@ class ResponsesHandler:
             # the in-process path, where Stop/error produce no cards. Outside
             # org mode the next turn in the project reconciles the publish.
             changes = await record_artifacts(completed_cleanly=completed_cleanly, touched=pod_touched)
+            outcome = turn_artifacts.staging_outcome if turn_artifacts is not None else None
+            if outcome is not None:
+                told = commit_tool.told if commit_tool is not None else {}
+                # Only what the model has not been told already, as it was told it.
+                shown = [r for r in outcome.reported if told.get(r.slug) != (r.status, r.reason, r.skipped)]
+                if shown:
+                    names = await owner_names(bearer_token=self.mindshub_bearer, owner_ids=outcome.owner_ids)
+                    # One delta, so the saved answer (collected_text) carries the lines too.
+                    yield StreamTextDelta(text="\n\n" + "\n".join(not_saved_lines(shown, names)))
             if changes is not None:
                 for card in await publish_and_card_turn_artifacts(
                     turn_artifacts.directory.base,
@@ -3879,6 +4154,15 @@ class ResponsesHandler:
 
             await run_to_completion(fail())
         except asyncio.CancelledError:
+            # Seen before the turn end waits for its host tool calls: by then the
+            # controller may have deleted the pod and cleared the flag.
+            # Only a staging turn's Stop reads the flag; a shutdown or a
+            # discard never uses it.
+            cancel_seen = cancel_seen or (lifecycle.cancel_requested and not lifecycle.cancel_flag_unwritten) or (
+                turn_artifacts is not None and turn_artifacts.staging is not None
+                and not lifecycle.shutting_down and not lifecycle.discarded
+                and await _cancel_flag_present(corr, unanswered=False)
+            )
             if lifecycle.discarded:
                 # Same reasoning as _run_turn's discarded branch — see there.
                 # The artifacts the pod wrote are still recorded, as the
@@ -3938,6 +4222,8 @@ class ResponsesHandler:
             if doc_tools is not None:
                 # Whichever way the turn ended, nothing more goes to its pod.
                 doc_tools.runner.close()
+            if commit_tool is not None:
+                commit_tool.runner.close()
             await _seal_unterminated_buffer(
                 buffer, lifecycle, conv_id, request_id=corr
             )

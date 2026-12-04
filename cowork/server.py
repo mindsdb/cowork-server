@@ -91,6 +91,7 @@ from cowork.dev_setup import run_dev_setup
 from cowork.scheduler import start_scheduler, stop_scheduler, wait_for_scheduled_notices, wait_for_scheduled_runs
 from cowork.services.artifact_autopublish import cancel_self_heals
 from cowork.services.artifact_heal_sweep import cancel_heal_sweep
+from cowork.services.artifact_staging_sweep import cancel_staging_sweep
 from cowork.services.pending_credential_clear import consume_pending_credential_clear
 
 
@@ -273,8 +274,9 @@ async def _end_remote_turns() -> None:
     poll_loop = stop_scheduler()
     self_heals = cancel_self_heals()
     heal_sweep = cancel_heal_sweep()
+    staging_sweep = cancel_staging_sweep()
     _log_cancelled_turns(await registry.shutdown(timeout_seconds=remaining()))
-    stopping = [task for task in (poll_loop, heal_sweep, *self_heals) if task is not None]
+    stopping = [task for task in (poll_loop, heal_sweep, staging_sweep, *self_heals) if task is not None]
     if stopping:
         await asyncio.wait(stopping, timeout=remaining())
     unfinished = await wait_for_scheduled_runs(timeout_seconds=remaining())

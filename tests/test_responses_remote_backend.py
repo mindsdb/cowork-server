@@ -13,6 +13,7 @@ from tests._logging_assertions import assert_log_fields
 from tests.turnqueue.test_producer import turn_key_details_from
 
 import asyncio
+import contextlib
 import itertools
 import json
 from contextlib import contextmanager
@@ -20,6 +21,7 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -28,7 +30,7 @@ from anton.core.tools.connector_draft import ConnectorDraftBox, connector_draft_
 
 import cowork.handlers.responses as responses_mod
 from cowork.common import event_clock
-from cowork.handlers.responses import ResponsesHandler, _RemoteArtifactsDir
+from cowork.handlers.responses import ResponsesHandler, _RemoteArtifactsDir, _cancel_flag_present
 from cowork.handlers.turn_errors import ALLOWANCE_EXHAUSTED_USER_MESSAGE, FREE_SERVING_PAUSED_USER_MESSAGE
 from cowork.services.artifact_identity import ListedIds
 from cowork.services.connectors.custom_connectors import CustomConnectorService
@@ -37,6 +39,12 @@ from cowork.turnqueue import producer as prod
 from cowork.turnqueue.producer import RemoteWorkspace
 
 from _fakes import QueuedPipeline, inline_run_db, opens
+
+
+@pytest.fixture(autouse=True)
+def no_cancel_flag(monkeypatch):
+    """No test here has a Redis: the cancel flag reads as unset unless a test says otherwise."""
+    monkeypatch.setattr(responses_mod, "_cancel_flag_present", AsyncMock(return_value=False), raising=False)
 
 
 class _FakeScope:
@@ -1197,7 +1205,7 @@ async def test_a_stop_while_the_artifact_record_times_out_still_logs_the_unrecor
     # record attributes, which the console line renders.
     record = errors[0]
     assert record.getMessage().startswith(
-        "Database operation failed: error_type=DatabaseBusy sqlstate=unknown site=responses.record:"
+        "Database operation failed: error_type=DatabaseBusy sqlstate=unknown site=responses.write_turn_end:"
     )
     assert (record.project_id, record.conversation_id, record.artifact_slugs) == (
         str(project.id), str(conversation_id), (slug,),
@@ -2862,6 +2870,7 @@ def test_remote_artifacts_context_diffs_the_project_base(monkeypatch, tmp_path):
         project_id=str(conversation.project_id),
         project_name="proj",
         creator=conversation.created_by,
+        project_path=project_dir,
     )
 
 
@@ -3295,7 +3304,7 @@ async def test_a_remote_artifact_record_that_fails_logs_the_unrecorded_slugs_as_
     # record attributes, which the console line renders.
     record = errors[0]
     assert record.getMessage().startswith(
-        "Database operation failed: error_type=DatabaseBusy sqlstate=unknown site=responses.record:"
+        "Database operation failed: error_type=DatabaseBusy sqlstate=unknown site=responses.write_turn_end:"
     )
     assert (record.project_id, record.conversation_id, record.artifact_slugs) == (
         str(project_id), str(conv_id), ("sales-report",),
@@ -4869,3 +4878,465 @@ async def test_a_failed_owner_read_sends_no_list_and_the_turn_runs(monkeypatch, 
 
     assert sent is None
     assert len(asked) == 1
+
+
+async def _staging_turn(
+    monkeypatch, tmp_path, replies, *, outcome=None, stopped=True, staging="true",
+    remote_docs=False, doc_slugs=(), stop_during_commit=False, flag=False, told=None, remainder=False, busy=False,
+    lifecycle=None,
+):
+    """Run a remote turn with artifact staging, every collaborator faked.
+    Names later tasks add are patched with raising=False."""
+    from cowork.db.scoped import TenantScope
+    from cowork.services import task_objects
+    from cowork.services.artifact_staging_turn_end import StagingOutcome
+
+    monkeypatch.setenv("COWORK_ARTIFACT_STAGING", staging)
+    saved: dict = {}
+    handler = _remote_handler(monkeypatch, saved)
+    handler.mindshub_bearer = "bearer"
+    scope = TenantScope(org_mode=True, org_id="org-123", user_id="user-456")
+    monkeypatch.setattr(responses_mod, "scope_from_principal", lambda p: scope)
+    project = tmp_path / "proj"
+    artifacts_base = project / ".anton" / "artifacts"
+    artifacts_base.mkdir(parents=True)
+    _no_workspace_or_memory_units(monkeypatch)
+    monkeypatch.setattr(
+        ResponsesHandler, "_remote_artifacts_context",
+        staticmethod(lambda session, conv_id: _RemoteArtifactsDir(
+            base=artifacts_base, project_id=str(uuid4()), project_name="proj", creator="user-456",
+            project_path=project,
+        )),
+    )
+    monkeypatch.setattr(task_objects, "record_new_artifacts", lambda session, **kwargs: None)
+
+    async def no_publish(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(task_objects, "publish_and_card_turn_artifacts", no_publish)
+    monkeypatch.setattr(responses_mod, "read_foreign_artifacts", lambda session, **kwargs: [])
+    monkeypatch.setattr(responses_mod, "_remote_cancel_cause", AsyncMock(return_value=None))
+
+    async def fake_cancel_confirmed(error, correlation_id):
+        # The flag a Stop set: `cancelled` is proof itself, the keepalive's reply needs the flag.
+        return error == "cancelled" or (error == "RuntimeError: cancelled" and flag)
+
+    monkeypatch.setattr(responses_mod, "_remote_cancel_confirmed", fake_cancel_confirmed)
+    commits, written, waits, started, holds, flag_reads = [], [], [], [], [], []
+    producing = None
+
+    async def fake_commit(turn, **kwargs):
+        commits.append(turn)
+        if stop_during_commit:
+            # A Stop lands while the end-of-turn commit runs.
+            producing.cancel()
+            await asyncio.sleep(0.05)
+        return outcome or StagingOutcome()
+
+    async def fake_stopped(correlation_id, **kwargs):
+        waits.append(kwargs)
+        return stopped
+
+    async def fake_names(*, bearer_token, owner_ids):
+        return {owner: "Ann" for owner in owner_ids}
+
+    async def fake_write(**kwargs):
+        written.append(kwargs)
+        return None
+
+    async def fake_hold(turn):
+        holds.append(turn)
+
+    async def fake_flag(correlation_id, *, unanswered):
+        flag_reads.append(correlation_id)
+        # flag=None stands for a Redis that does not answer.
+        return unanswered if flag is None else flag
+
+    class FakeRunner:
+        def start(self, data, *, refusal=None):
+            started.append(data)
+
+        async def finish(self, *, timeout=None):
+            return []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(responses_mod, "commit_turn_staging", fake_commit, raising=False)
+    monkeypatch.setattr(responses_mod, "controller_stopped", fake_stopped, raising=False)
+    monkeypatch.setattr(responses_mod, "owner_names", fake_names, raising=False)
+    monkeypatch.setattr(responses_mod, "write_turn_end", fake_write)
+    monkeypatch.setattr(responses_mod, "hold_staging_for_pod", fake_hold, raising=False)
+    monkeypatch.setattr(responses_mod, "_cancel_flag_present", fake_flag, raising=False)
+    monkeypatch.setattr(
+        responses_mod, "start_commit_tool",
+        lambda **kwargs: SimpleNamespace(runner=FakeRunner(), told=dict(told or {})),
+    )
+    if remote_docs:
+        monkeypatch.setattr(responses_mod, "start_remote_doc_tools", lambda **kwargs: SimpleNamespace(
+            runner=FakeRunner(), specs=[],
+            writes=SimpleNamespace(slugs=lambda: set(doc_slugs), slug_for=lambda call_id: None),
+        ))
+    captured: dict = {}
+
+    async def fake_replies(**kwargs):
+        captured.update(kwargs)
+        for item in replies:
+            if item == "STOP":
+                raise asyncio.CancelledError()
+            yield item
+
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
+    from cowork.services.artifact_staging_retry import StagingRemainderBusy
+
+    retried = []
+
+    async def fake_retry(turn):
+        if busy:
+            raise StagingRemainderBusy(str(turn.conversation_id))
+        retried.append(turn)
+
+    if remainder:
+        monkeypatch.setattr(responses_mod, "staging_has_remainder", lambda *args: True)
+        monkeypatch.setattr(responses_mod, "retry_staging_before_turn", fake_retry)
+    buffer = _RecBuffer()
+    producing = asyncio.ensure_future(handler._produce_remote(
+        conv_id=uuid4(), input_text="hi", original_content="hi",
+        model="anton", harness_id="anton", buffer=buffer, remote_docs=remote_docs, lifecycle=lifecycle,
+    ))
+    with contextlib.suppress(asyncio.CancelledError):
+        await producing
+    return SimpleNamespace(
+        saved=saved, captured=captured, commits=commits, written=written, waits=waits, started=started,
+        holds=holds, buffer=buffer, retried=retried, flag_reads=flag_reads,
+    )
+
+
+_AUTHORIZED = ("progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"})
+_ACK = ("turn_step", {"step": "progress", "phase": "artifact_staging", "message": ""})
+_DONE = ("turn_completed", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_staging_turn_asks_the_pod_to_stage(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, _DONE])
+
+    assert run.captured["artifact_staging"] is True
+    assert run.captured["artifact_commit"] is run.captured["interactive"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_without_the_setting_nothing_stages(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _DONE], staging="false")
+
+    assert run.captured["artifact_staging"] is False and run.captured["artifact_commit"] is False
+    assert run.commits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_the_staging_ack_is_not_shown(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, _DONE])
+
+    assert "artifact_staging" not in json.dumps(run.saved["events"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_commit_artifacts_calls_go_to_the_commit_tool(monkeypatch, tmp_path):
+    call = ("turn_step", {"step": "host_tool_call", "call_id": "htool:" + "ab" * 16, "tool": "commit_artifacts",
+                          "input": {"artifacts": [{"slug": "report", "changed": ["index.html"]}]}})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, call, _DONE])
+
+    assert [data["tool"] for data in run.started] == ["commit_artifacts"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_staging_turn_commits_at_its_end(monkeypatch, tmp_path):
+    from cowork.services.artifact_commit import SlugCommit
+    from cowork.services.artifact_staging_turn_end import StagingOutcome
+
+    outcome = StagingOutcome(results=(
+        SlugCommit("report", "saved", content_changed=True), SlugCommit("chart", "unchanged"),
+    ))
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, _DONE], outcome=outcome)
+
+    [turn] = run.commits
+    assert (turn.user_id, turn.project_path) == ("user-456", tmp_path / "proj")
+    [write] = run.written
+    assert write["touched"] == {"report", "chart"}
+    assert write["content_edits"] == {"report": True, "chart": False}
+    assert write["author_id"] == "user-456" and write["turn_index"] == 1
+    assert run.waits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_not_saved_lines_reach_the_stream_and_the_saved_answer(monkeypatch, tmp_path):
+    from cowork.services.artifact_commit import SlugCommit
+    from cowork.services.artifact_staging_turn_end import StagingOutcome
+
+    outcome = StagingOutcome(results=(
+        SlugCommit("sales", "refused", reason="not_owner", owner_id="u2", name="Sales"),
+        SlugCommit("data", "saved", name="Data", skipped=("latest.csv",)),
+    ))
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, ("turn_delta", {"text": "Done."}), _DONE],
+                              outcome=outcome)
+
+    line = "Not saved: 'Sales' belongs to Ann. Nothing in it was changed."
+    assert line in run.saved["assistant"]
+    assert "latest.csv" in run.saved["assistant"]
+    assert any(line in frame for frame in run.buffer.frames if isinstance(frame, str))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_what_the_model_already_saw_mid_turn_is_not_repeated(monkeypatch, tmp_path):
+    from cowork.services.artifact_commit import SlugCommit
+    from cowork.services.artifact_staging_turn_end import StagingOutcome
+
+    outcome = StagingOutcome(results=(
+        SlugCommit("odd", "refused", reason="invalid_target", detail="a link", name="Odd"),
+        SlugCommit("data", "saved", name="Data", skipped=("latest.csv",)),
+        SlugCommit("busy", "failed", name="Busy"),
+    ))
+    told = {"odd": ("refused", "invalid_target", ()), "data": ("saved", None, ("latest.csv",))}
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, _DONE], outcome=outcome, told=told)
+
+    assert "Odd" not in run.saved["assistant"] and "latest.csv" not in run.saved["assistant"]
+    assert "Not saved yet: 'Busy' could not be saved." in run.saved["assistant"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_missing_ack_is_logged_after_a_terminal_reply_only(monkeypatch, tmp_path, caplog):
+    with caplog.at_level(logging.ERROR, logger="cowork.handlers.responses"):
+        await _staging_turn(monkeypatch, tmp_path / "a", [_AUTHORIZED, _DONE])
+        await _staging_turn(monkeypatch, tmp_path / "b", [_AUTHORIZED, "STOP"])
+
+    events = [getattr(r, "event", None) for r in caplog.records]
+    assert events.count("artifact_staging_not_acknowledged") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+@pytest.mark.parametrize("stopped,commits,holds", [(True, 1, 0), (False, 0, 1)])
+async def test_a_stop_commits_only_once_the_controller_confirms(monkeypatch, tmp_path, stopped, commits, holds):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, "STOP"], stopped=stopped, flag=True)
+
+    assert run.waits == [{"flag_seen": True, "request": True}]
+    assert (len(run.commits), len(run.holds)) == (commits, holds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+@pytest.mark.parametrize("written,flag_seen", [(True, True), (False, False)])
+async def test_a_local_cancel_counts_as_a_seen_flag_only_once_the_flag_was_written(
+    monkeypatch, tmp_path, written, flag_seen,
+):
+    from cowork.streaming.registry import RunIdentity, TurnLifecycle
+
+    lifecycle = TurnLifecycle(identity=RunIdentity(correlation_id=str(uuid4()), remote=True))
+    lifecycle.cancel_requested = True
+    lifecycle.cancel_flag_unwritten = not written
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, "STOP"], lifecycle=lifecycle)
+
+    assert run.waits == [{"flag_seen": flag_seen, "request": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_without_the_setting_a_turn_never_looks_at_staging(monkeypatch, tmp_path):
+    looked = []
+    monkeypatch.setattr(responses_mod, "staging_has_remainder", lambda *args: looked.append(args) or True)
+    cancelled = ("turn_failed", {"error": "cancelled"})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, cancelled], staging="false", flag=True)
+
+    assert looked == [] and run.retried == []
+    assert run.flag_reads == [] and run.commits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_stop_of_a_turn_without_staging_never_reads_the_cancel_flag(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, "STOP"], staging="false", flag=True)
+
+    assert run.flag_reads == [] and run.commits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+@pytest.mark.parametrize("error", [
+    "RuntimeError: boom",
+    "turn aborted: TurnTimeout: the turn ran past its time limit",
+    "pod stream ended without a terminal event; stderr tail: killed",
+    "RuntimeError: lock_lost",
+])
+async def test_a_failure_after_the_pod_is_gone_commits_without_waiting(monkeypatch, tmp_path, error):
+    failed = ("turn_failed", {"error": error, "code": "anton_error", "message": "Something failed."})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, failed])
+
+    assert len(run.commits) == 1 and run.waits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_turn_the_producer_queued_without_staging_runs_the_old_way(monkeypatch, tmp_path, caplog):
+    dropped = ("progress", {"phase": "artifact_staging_dropped"})
+
+    with caplog.at_level(logging.ERROR, logger="cowork.handlers.responses"):
+        run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, dropped, _DONE])
+
+    assert run.commits == [] and run.waits == []
+    assert run.written[0]["content_edits"] is None and run.written[0]["author_id"] is None
+    assert not any(getattr(r, "event", None) == "artifact_staging_not_acknowledged" for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_the_controllers_permission_refusal_ends_the_turn_without_a_stop(monkeypatch, tmp_path):
+    from cowork.turnqueue.producer import _workspace_permission_failure
+
+    refused = ("turn_failed", {**_workspace_permission_failure(), "ended_by_controller": True})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, refused])
+
+    assert run.waits == [] and run.holds == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+@pytest.mark.parametrize("flag,ended", [(False, True), (True, False)])
+async def test_a_stops_cancelled_reply_ends_the_pod_only_once_the_flag_is_cleared(monkeypatch, tmp_path, flag, ended):
+    cancelled = ("turn_failed", {"error": "cancelled"})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, cancelled], flag=flag)
+
+    assert len(run.commits) == 1
+    assert run.waits == ([] if ended else [{"flag_seen": True, "request": False}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+@pytest.mark.parametrize("error,flag_seen,request_stop", [
+    ("unresponsive", False, True),
+    ("second_run", False, True),
+    ("turn aborted: TurnStalled; the pod may still be running", False, False),
+    ("RuntimeError: boom; the pod may still be running", False, False),
+    ("TurnInterrupted: The turn ended unexpectedly. Please try again.", False, False),
+    ("TurnWorkerLost: the worker running this turn stopped before it finished; the turn was not retried", False, False),
+    ("RuntimeError: cancelled", True, False),
+])
+async def test_a_failure_while_the_pod_may_run_waits_for_its_stop(
+    monkeypatch, tmp_path, error, flag_seen, request_stop,
+):
+    from cowork.turnqueue.producer import SECOND_RUN_ERROR, UNRESPONSIVE_WORKER_ERROR
+
+    text = {"unresponsive": UNRESPONSIVE_WORKER_ERROR, "second_run": SECOND_RUN_ERROR}.get(error, error)
+    failed = ("turn_failed", {"error": text, "code": "anton_error", "message": "x"})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, failed], flag=flag_seen)
+
+    assert run.waits == [{"flag_seen": flag_seen, "request": request_stop}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_fail_job_cancel_without_the_flag_is_not_a_seen_stop(monkeypatch, tmp_path):
+    # A controller cancelled without a shutdown drain sends this reply while
+    # its pod may still run; no Stop was asked for, so no flag was seen.
+    failed = ("turn_failed", {"error": "RuntimeError: cancelled"})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, failed], flag=False)
+
+    assert run.waits == [{"flag_seen": False, "request": False}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_cancelled_reply_whose_flag_cannot_be_read_keeps_the_pod_running(monkeypatch, tmp_path):
+    cancelled = ("turn_failed", {"error": "cancelled"})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, cancelled], flag=None)
+
+    assert run.waits == [{"flag_seen": True, "request": False}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_stop_whose_flag_cannot_be_read_is_not_a_seen_flag(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, "STOP"], flag=None)
+
+    assert run.waits == [{"flag_seen": False, "request": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unanswered", [True, False])
+async def test_an_unanswered_cancel_flag_read_gives_the_callers_default(monkeypatch, unanswered):
+    class DownRedis:
+        async def exists(self, key):
+            raise ConnectionError("redis down")
+
+    monkeypatch.setattr(responses_mod, "get_redis", lambda: DownRedis())
+
+    # The module-level name is the real reader; the autouse fixture replaced the attribute.
+    assert await _cancel_flag_present("corr", unanswered=unanswered) is unanswered
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_stop_during_the_end_of_turn_commit_still_records_the_turn(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, _DONE], stop_during_commit=True)
+
+    assert len(run.commits) == 1
+    assert len(run.written) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_an_ephemeral_turn_commits_nothing(monkeypatch, tmp_path):
+    ephemeral = ("progress", {"phase": "workspace_authorized", "workspace_mode": "ephemeral"})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [ephemeral, _DONE])
+
+    assert run.commits == [] and run.written == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_doc_tool_slugs_join_the_committed_ones(monkeypatch, tmp_path):
+    from cowork.services.artifact_commit import SlugCommit
+    from cowork.services.artifact_staging_turn_end import StagingOutcome
+
+    outcome = StagingOutcome(results=(SlugCommit("report", "saved"), SlugCommit("theirs", "refused", reason="no_owner")))
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, _DONE], outcome=outcome,
+                              remote_docs=True, doc_slugs=("plan-doc",))
+
+    assert run.written[0]["touched"] == {"report", "plan-doc"}
+    assert "plan-doc" not in run.written[0]["content_edits"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_the_next_turn_retries_the_remainder_before_the_pod_runs(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, _DONE], remainder=True)
+
+    assert len(run.retried) == 1
+    assert "Saving changes from the previous turn" in json.dumps(run.saved["events"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_busy_remainder_refuses_the_turn(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _DONE], remainder=True, busy=True)
+
+    assert run.captured == {}
+    assert any("Changes from the previous turn are still being saved" in frame
+               for frame in run.buffer.frames if isinstance(frame, str))

@@ -74,3 +74,27 @@ def test_the_switch_is_on_by_default_and_reads_its_env(monkeypatch):
     assert AppSettings().foreign_artifacts is True
     monkeypatch.setenv("COWORK_FOREIGN_ARTIFACTS", "false")
     assert AppSettings().foreign_artifacts is False
+
+
+def test_with_staging_an_artifact_without_an_owner_is_foreign_too(monkeypatch):
+    _stub(monkeypatch, {
+        "mine-1": OwnerResolution("user-1", "recorded"),
+        "theirs-2": OwnerResolution("user-2", "recorded"),
+        "nobody-3": OwnerResolution(None, "unknown"),
+    })
+
+    listed = read_foreign_artifacts(
+        object(), project_id="proj-1", artifacts_base=_BASE, slugs=("mine-1", "theirs-2", "nobody-3"),
+        user_id="user-1", include_ownerless=True,
+    )
+
+    assert listed == ["nobody-3", "theirs-2"]
+
+
+def test_staging_is_off_by_default_and_reads_its_env(monkeypatch):
+    from cowork.common.settings.app_settings import TurnQueueSettings
+
+    monkeypatch.delenv("COWORK_ARTIFACT_STAGING", raising=False)
+    assert TurnQueueSettings().artifact_staging is False
+    monkeypatch.setenv("COWORK_ARTIFACT_STAGING", "true")
+    assert TurnQueueSettings().artifact_staging is True

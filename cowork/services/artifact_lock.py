@@ -5,6 +5,7 @@ import os
 import time
 import uuid
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 
 from cowork.common.paths import (
@@ -29,6 +30,18 @@ def _holds(journal: PinnedDir, token: bytes) -> bool:
         os.close(fd)
 
 
+def _refresh(journal: PinnedDir) -> None:
+    """Move the lock file's time to now, so a holder that works longer than
+    the 30-second stale limit is not taken for a crashed one."""
+    try:
+        if journal.fd is not None:
+            os.utime(_LOCK_NAME, dir_fd=journal.fd, follow_symlinks=False)
+        else:
+            os.utime(journal.path / _LOCK_NAME)
+    except OSError:
+        pass
+
+
 @contextmanager
 def artifact_lock(folder: Path, *, timeout: float = 5.0):
     """Serialize source, revision, repair, and local-comment mutations.
@@ -41,6 +54,9 @@ def artifact_lock(folder: Path, *, timeout: float = 5.0):
     The lock lives in the journal, opened without following links, so a
     `.revisions` that is a link is replaced by a real folder here rather than
     locking another artifact's journal.
+
+    Yields a function that refreshes the lock; a holder that works longer than
+    30 seconds calls it every few seconds.
     """
     deadline = time.monotonic() + timeout
     token = f"{os.getpid()}:{uuid.uuid4().hex}\n".encode("ascii")
@@ -69,7 +85,7 @@ def artifact_lock(folder: Path, *, timeout: float = 5.0):
                     raise TimeoutError("Artifact is busy; try again")
                 time.sleep(0.05)
         try:
-            yield
+            yield partial(_refresh, journal)
         finally:
             try:
                 # A long-paused process must not remove a successor's lock after

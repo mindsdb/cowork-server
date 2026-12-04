@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12, <3.14"
 resolution-markers = [
     "python_full_version >= '3.13' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
@@ -142,8 +142,8 @@ wheels = [
 
 [[package]]
 name = "anton-agent"
-version = "2.26.12.2.1rc4"
-source = { registry = "https://pypi.org/simple" }
+version = "2.26.12.3.1rc4.dev7+g8a167b964"
+source = { git = "https://github.com/mindsdb/anton?branch=feat%2FENG-4315-2#8a167b9643c4e33999708a34fc936a7fabd9e592" }
 dependencies = [
     { name = "anthropic" },
     { name = "anyio" },
@@ -163,10 +163,6 @@ dependencies = [
     { name = "structlog" },
     { name = "truststore" },
     { name = "typer" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/bc/78/a3d4b4426fd5152597ab16bc483de1cc1466e750ddf5fdcdfd60c4dadcb9/anton_agent-2.26.12.2.1rc4.tar.gz", hash = "sha256:6af1bc2ec5f0a222b6c2de28c10b19d4982b155a2a664384db50dbde8fd9ba94", size = 8001604, upload-time = "2026-12-02T23:55:14.88Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/0b/8a/a405cb5781c51274040e41eac2810c424d59edb12c905f51bdcd56d2fcf8/anton_agent-2.26.12.2.1rc4-py3-none-any.whl", hash = "sha256:37a2911b981797cbf90ef47909a96bab56f1a4280479246b8c6069170610735a", size = 4704584, upload-time = "2026-12-02T23:55:12.712Z" },
 ]
 
 [[package]]
@@ -461,7 +457,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.4" },
     { name = "aiohttp", marker = "extra == 'channels'", specifier = ">=3.9.0" },
     { name = "alembic", specifier = ">=1.17.0" },
-    { name = "anton-agent", specifier = ">=2.26.12.2.1rc4,<3" },
+    { name = "anton-agent", git = "https://github.com/mindsdb/anton?branch=feat%2FENG-4315-2" },
     { name = "anyio", specifier = ">=4.14.2" },
     { name = "beautifulsoup4", specifier = "==4.15.0" },
     { name = "cryptography", specifier = ">=48.0.0,<51" },
