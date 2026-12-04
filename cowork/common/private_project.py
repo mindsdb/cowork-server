@@ -1560,7 +1560,12 @@ def _is_fuse_of_another_account(mount: _MountLine) -> bool:
     counts as another account's: a gap in the reading never reads as the
     user's own mount. anton's ``_is_fuse_of_another_account`` and cowork's
     ``isFuseMountOfAnotherAccount`` take the same rule for a line that names
-    its maker.
+    its maker. The user is the effective uid here, as at every owner check
+    in this module, since the files the server makes are that uid's, and a
+    mount of the account that owns the data folders is the user's own.
+    anton and cowork, which judge owners by the real uid, compare a maker
+    with the real uid, and the two uids are one for every launch but a
+    setuid one.
     """
     if not (mount.fs_type in ("fuse", "fuseblk") or mount.fs_type.startswith("fuse.")):
         return False
