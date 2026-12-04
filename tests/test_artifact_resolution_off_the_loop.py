@@ -247,7 +247,7 @@ async def test_every_artifact_route_checks_and_walks_an_older_desktop_anton_off_
 
     monkeypatch.setattr(private_project, "_check_tree_once", walk)
     transport = httpx.ASGITransport(app=create_app(), raise_app_exceptions=False)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         await client.request(method, path, json=body)
 
     assert checked_on, "the route never checked the project's .anton"
