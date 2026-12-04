@@ -88,7 +88,7 @@ def turns(monkeypatch):
     release = asyncio.Event()
 
     class CountingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -316,7 +316,7 @@ async def test_a_paused_schedule_whose_run_failed_runs_the_slot_it_left_due_once
     started: list[str] = []
 
     class PausedThenFailingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -355,7 +355,7 @@ async def test_a_resumed_schedule_uses_up_a_left_due_slot_whose_run_may_have_act
     import cowork.handlers.responses as responses_mod
 
     class PausedThenFailingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):

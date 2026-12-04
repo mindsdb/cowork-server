@@ -28,6 +28,15 @@ CALL = "htool:" + "ef" * 16
 PERSISTENT = ("progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"})
 
 
+
+def _doc_tools_offered(sent: dict) -> list[str]:
+    """The doc tools among the host tools the pod was offered; the turn's other
+    host tools (scheduled tasks) come and go by their own rule."""
+    from cowork.docs.tools import DOC_TOOL_NAMES as names
+
+    return [spec["name"] for spec in sent.get("host_tools") or [] if spec["name"] in names]
+
+
 @pytest.fixture
 def redis(monkeypatch):
     client = fakeredis.aioredis.FakeRedis(decode_responses=True)
@@ -100,7 +109,7 @@ async def test_a_pods_create_doc_call_writes_the_doc_answers_it_and_the_turn_end
     monkeypatch.setattr(responses_mod, "stream_remote_replies", pod)
     await _produce(handler, conv_id)
 
-    assert [spec["name"] for spec in sent.get("host_tools") or []] == list(DOC_TOOL_NAMES)
+    assert _doc_tools_offered(sent) == list(DOC_TOOL_NAMES)
     progress = [e for e in sent["entries"] if e["kind"] == "host_tool_progress"]
     (result,) = [e for e in sent["entries"] if e["kind"] == "host_tool_result"]
     assert [p["text"] for p in progress] == ["Creating doc “Plan”"]
@@ -121,7 +130,7 @@ async def test_the_pod_is_offered_the_doc_tools_only_with_remote_docs(monkeypatc
 
     monkeypatch.setattr(responses_mod, "stream_remote_replies", pod)
     await _produce(handler, uuid4(), remote_docs=remote_docs)
-    assert (sent.get("host_tools") is not None) is remote_docs
+    assert bool(_doc_tools_offered(sent)) is remote_docs
 
 
 async def test_a_failed_artifacts_read_is_retried_so_the_pod_still_gets_the_doc_tools(monkeypatch, tmp_path, redis):
@@ -147,7 +156,7 @@ async def test_a_failed_artifacts_read_is_retried_so_the_pod_still_gets_the_doc_
     monkeypatch.setattr(responses_mod, "stream_remote_replies", pod)
     await _produce(handler, uuid4())
     assert len(reads) == 2
-    assert [spec["name"] for spec in sent.get("host_tools") or []] == list(DOC_TOOL_NAMES)
+    assert _doc_tools_offered(sent) == list(DOC_TOOL_NAMES)
     assert find_doc_folder(base, "Plan").is_dir()
 
 
@@ -163,7 +172,7 @@ async def test_no_artifacts_folder_means_no_doc_tools_and_a_warning(monkeypatch,
     monkeypatch.setattr(responses_mod, "stream_remote_replies", pod)
     with caplog.at_level(logging.WARNING, logger=responses_mod.logger.name):
         await _produce(handler, uuid4())
-    assert sent.get("host_tools") is None
+    assert _doc_tools_offered(sent) == []
     assert any("found no artifacts folder" in r.getMessage() for r in caplog.records)
 
 
@@ -327,7 +336,7 @@ async def test_a_failing_artifacts_re_read_leaves_the_turn_running_without_doc_t
     with caplog.at_level(logging.WARNING, logger=responses_mod.logger.name):
         await _produce(handler, uuid4())
     assert len(reads) == 2
-    assert sent.get("host_tools") is None
+    assert _doc_tools_offered(sent) == []
     assert any("could not read the artifacts folder" in r.getMessage() for r in caplog.records)
 
 

@@ -1,8 +1,8 @@
 """Contract tests for the `deploy-to-dev` rollout in build-deploy.yml.
 
 The shared `dev` namespace serves cowork.dev.mindshub.ai. Only a PR labeled
-`deploy-to-dev` rolls into it, through `deploy-argocd`: `deploy` takes
-production builds with Helm, and `deploy-pr-env` gives each PR a namespace of
+`deploy-to-dev` rolls into it, through `deploy-argocd`, which also takes
+staging and production builds; `deploy-pr-env` gives each PR a namespace of
 its own.
 """
 
@@ -47,7 +47,6 @@ def test_a_fork_pr_never_rolls_into_dev():
     assert "github.event.pull_request.head.repo.full_name == github.repository" in condition
     assert caller["build-deploy"]["needs"] == ["gate"]
     assert caller["build-deploy"]["if"] == "needs.gate.outputs.run == 'true'"
-    assert caller["build-deploy"]["with"]["deploy-through-argocd"] is True
     assert 'if [ "$HEAD_REPO" != "$THIS_REPO" ]; then\n  echo "run=false"' in gate_script
 
 
@@ -55,7 +54,9 @@ def test_the_rollout_records_the_dev_environment_for_argo_cd():
     job = _jobs()["deploy-argocd"]
     write = _write_step(job)["with"]
 
-    assert job["env"]["DEPLOY_ENV"] == "${{ inputs.pr-environment && 'dev' || 'staging' }}"
+    assert job["env"]["DEPLOY_ENV"] == (
+        "${{ inputs.pr-environment && 'dev' || inputs.build-environment == 'production' && 'prod' || 'staging' }}"
+    )
     assert write["env"] == "${{ env.DEPLOY_ENV }}"
     assert write["service"] == "cowork-server"
     assert DEV_VALUES.is_file()
@@ -87,11 +88,12 @@ def test_adding_the_label_starts_a_run():
     assert "labeled" in triggers
 
 
-def test_the_helm_rollout_is_left_to_production():
+def test_production_rolls_out_through_argo_cd_and_no_job_runs_helm():
     jobs = _jobs()
-    condition = jobs["deploy"]["if"]
+    condition = jobs["deploy-argocd"]["if"]
 
+    assert "deploy" not in jobs
     assert "deploy-dev" not in jobs
-    assert "!inputs.deploy-through-argocd" in condition
     assert "inputs.build-environment == 'production'" in condition
-    assert "development" not in condition
+    assert "aws-helm-multi-deploy" not in BUILD_DEPLOY.read_text(encoding="utf-8")
+    assert jobs["integration-tests"]["needs"] == ["deploy-argocd"]

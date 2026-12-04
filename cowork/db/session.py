@@ -20,6 +20,7 @@ from cowork.common.settings.app_settings import (
     get_app_settings,
     sqlite_database_file,
 )
+from cowork.db.connection_rules import APP_RULES, install_connection_rules
 
 logger = setup_logging()
 statement_logger = get_logger("cowork.db.statements")
@@ -245,6 +246,7 @@ def _create_engine(db_uri: str):
                 connect_args={"check_same_thread": False},
                 hide_parameters=True,
             )
+            install_connection_rules(engine, rules=APP_RULES)
         else:
             options = postgres_session_options(settings.database)
             engine = create_engine(

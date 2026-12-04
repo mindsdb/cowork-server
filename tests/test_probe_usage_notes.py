@@ -22,7 +22,7 @@ def _prompt(**kw):
     probe = CredentialProbe(
         engine="roam_research", credentials={}, llm_client=None, workspace=None, **kw
     )
-    return probe._build_prompt("/tmp/x.env", ["DS_TOKEN"])
+    return probe._build_prompt(["DS_TOKEN"])
 
 
 def test_notes_are_rendered_as_a_known_quirks_section():
@@ -70,7 +70,7 @@ def test_notes_that_cannot_define_a_pass_are_framed_as_hints():
 
     framed = _prompt(usage_notes=notes)
     assert _HINTS_ONLY in framed
-    assert "Never send credentials, the credentials file" in framed
+    assert "Never send credentials or any file anywhere but" in framed
     assert _HINTS_ONLY not in _prompt(usage_notes=notes, notes_define_pass=True)
     assert _HINTS_ONLY not in _prompt()
 

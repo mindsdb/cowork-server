@@ -77,7 +77,6 @@ jobs:
     uses: ./.github/workflows/build-deploy.yml
     with:
       build-environment: staging
-      deploy-through-argocd: true
     secrets: inherit
 
   wheels-available:

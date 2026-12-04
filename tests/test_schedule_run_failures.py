@@ -84,7 +84,7 @@ def turns(monkeypatch):
     ending = SimpleNamespace(reason="completed", acted=True, failure=None)
 
     class RecordingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -135,7 +135,7 @@ async def _run(slot: scheduler.DueSlot) -> None:
 def _client() -> httpx.AsyncClient:
     from cowork.server import create_app
 
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver")
 
 
 # --- Failure reasons ---------------------------------------------------------

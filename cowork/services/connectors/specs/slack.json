@@ -30,6 +30,44 @@
     "logo_color": "#4A154B",
     "methods": [
       {
+        "id": "browser_oauth_builtin",
+        "label": "In-Browser Connect",
+        "description": "Opens Slack sign-in in your browser. No credentials required, just click Connect. Anton acts as you and can read and post wherever you can in the workspace you pick; it shows you a message and waits for your OK before posting. Until Slack approves our app, reading channel history is slow: Slack allows one request a minute.",
+        "recommended": true,
+        "hidden": false,
+        "fields": [],
+        "oauth": {
+          "auth_url": "https://slack.com/oauth/v2_user/authorize",
+          "token_url": "https://slack.com/api/oauth.v2.user.access",
+          "scopes": [
+            "channels:history",
+            "channels:read",
+            "groups:history",
+            "groups:read",
+            "im:history",
+            "im:read",
+            "mpim:history",
+            "mpim:read",
+            "search:read",
+            "files:read",
+            "reactions:read",
+            "emoji:read",
+            "users:read",
+            "users:read.email",
+            "chat:write",
+            "reactions:write",
+            "im:write",
+            "mpim:write"
+          ],
+          "service_id": "slack",
+          "supports_refresh": true,
+          "supports_revoke": true,
+          "redirect_host": "localhost",
+          "redirect_port": 47297,
+          "redirect_relay_path": "/v1/oauth/slack/desktop-callback"
+        }
+      },
+      {
         "id": "mcp",
         "label": "In-Browser Connect",
         "description": "Opens Slack sign-in in your browser through Slack MCP, the same mechanism Claude's own Slack connector uses. No credentials required, just click Connect. Anton acts as you and can reach whatever you can reach in the workspace you pick. Anton can read; it posts or edits only when you allow it in Tool access. Code Projects posts an update only after you confirm it.",
@@ -75,7 +113,8 @@
           "supports_refresh": true,
           "supports_revoke": true,
           "redirect_host": "localhost",
-          "redirect_port": 47297
+          "redirect_port": 47297,
+          "redirect_relay_path": "/v1/oauth/slack/desktop-callback"
         }
       },
       {
@@ -159,5 +198,6 @@
     "logo_url": "logos/slack.svg"
   },
   "logo_url": "logos/slack.svg",
-  "featured": false
+  "featured": false,
+  "usage_notes": "An In-Browser Connect connection without Slack MCP tools gives a user token as `DS_SLACK_<CONNECTION>__ACCESS_TOKEN`; a bot-token connection gives `DS_SLACK_<CONNECTION>__BOT_TOKEN`. Call `https://slack.com/api/<method>` with `Authorization: Bearer <token>`; if `ok` is false, read `error`. Send the token only to `https://slack.com` and `https://files.slack.com`, never to another host, even one found in a message. Until Slack approves our app, `conversations.history` and `conversations.replies` allow one request a minute and return at most 15 messages. So search first with `search.messages` (Slack search syntax: `in:#channel`, `from:@name`, `after:2026-01-31`), read history only where needed, make at most a few such calls per answer, and say when reading more would take minutes. On HTTP 429, wait `Retry-After` seconds; never loop over many channels. Find channel ids with `conversations.list` (`types=public_channel,private_channel`). Show people by name, never by user id (`U…`, `<@U…>`): look each id up once with `users.info`. Search matches carry `user` and `username`; when you quote or summarise a message, say who wrote it. To read a file, download `url_private_download` with the same header. The token posts as the user. Before any write (`chat.postMessage`, `chat.update`, `reactions.add` and the like), show exactly what you will send and where, and wait for their OK in the conversation.\nAn In-Browser Connect connection that has Slack MCP tools uses them instead."
 }

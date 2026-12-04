@@ -14,11 +14,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ArgumentError, IntegrityError
+from sqlalchemy.exc import IntegrityError
 
 from cowork.common.logger import get_logger
 from cowork.common.paths import cowork_home
+from cowork.common.private_stores import private_stores
 from cowork.common.settings.app_settings import TurnQueueSettings, get_app_settings
 from cowork.db.scoped import ScopedSession
 from cowork.models.conversation import Conversation
@@ -82,40 +82,8 @@ def _comparable_location(raw: str | Path) -> Path:
         return _comparable(path.absolute())
 
 
-def _sqlite_file(uri: str) -> str | None:
-    """The database file a SQLite URI names, or None for any other database."""
-    try:
-        url = make_url(uri)
-    except ArgumentError:
-        return None
-    if not url.drivername.startswith("sqlite") or not url.database or url.database == ":memory:":
-        return None
-    return url.database
-
-
 def _store_roots() -> list[Path]:
-    """Every location Cowork keeps its own state or credentials in.
-
-    Each store can be moved on its own, so `COWORK_HOME` alone does not cover
-    the vault or the projects root. The database and master key files count
-    too, so a folder holding either is refused, as does the legacy `~/.anton`
-    home whose `.env` the server still reads on a default install.
-    """
-    settings = get_app_settings()
-    raw: list[str | Path] = [
-        cowork_home(),
-        settings.project.root_dir,
-        settings.file.root_dir,
-        settings.skill.root_dir,
-        settings.connector.vault_dir,
-        settings.memory.root_dir,
-        settings.coding.root_dir,
-        settings.master_key_path,
-        Path.home() / ".anton",
-    ]
-    database = _sqlite_file(settings.database.uri)
-    if database is not None:
-        raw.append(database)
+    raw = [cowork_home(), get_app_settings().coding.root_dir, Path.home() / ".anton", *private_stores()]
     return [_comparable_location(item) for item in raw]
 
 

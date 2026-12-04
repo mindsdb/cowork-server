@@ -10,7 +10,7 @@ from cowork.channels.registry import PluginRegistry, get_registry
 from cowork.db.scoped import ScopedSession, unsafe_unscoped_session
 from cowork.models.channel import ChannelBinding, ChannelSession
 from cowork.models.conversation import Conversation
-from cowork.models.project import Project
+from cowork.services.project_access import visible_project_or_none
 from cowork.schemas.channels import (
     BindingCreateRequest,
     BindingResponse,
@@ -241,7 +241,7 @@ class ChannelBindingService:
         """Refuse links the caller may not make. `pinning` is False when the
         conversation is the binding's existing one, not newly asked for."""
         # Scoped get: another org's project/conversation reads as nonexistent.
-        if project_id is not None and self.session.get(Project, project_id) is None:
+        if project_id is not None and visible_project_or_none(self.session, project_id) is None:
             raise ValueError(f"project not found: {project_id}")
         # In org mode a route is never pinned to a conversation: the runtime
         # keeps each route's conversation itself, so nobody can steer a DM into

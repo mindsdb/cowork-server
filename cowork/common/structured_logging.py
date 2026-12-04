@@ -50,6 +50,9 @@ EVENT_FIELDS = frozenset(
         "trace_id",
         "method",
         "route",
+        # The host an outbound fetch went to, never its full URL, which can
+        # carry credentials (cowork.services.providers.fetch_minds_models).
+        "host",
         "duration_ms",
         "user_id",
         "organization_id",
@@ -91,11 +94,32 @@ EVENT_FIELDS = frozenset(
         "share",
         "step",
         "steps",
+        # A desktop turn key's client-side id, desktop-<uuid>; not a secret
+        # (cowork.services.inference_key).
+        "instance_id",
         # A turn key mint's purpose and the lifetimes it asked for and got
         # (cowork.turnqueue.auth_keys._request_turn_key).
         "purpose",
         "requested_ttl_seconds",
+        # The revisions a SQLite migration starts from and goes to, and the
+        # size of the copy it took first (cowork.db.migrations._migrate_sqlite_file).
+        "from_revision",
+        "to_revision",
+        "backup_bytes",
+        # A table the orphan repair changed and how many of its rows it
+        # deleted or nulled (cowork.db.foreign_keys.repair_orphans).
+        "table",
+        "deleted_rows",
+        "nulled_rows",
         "ttl_seconds",
+        # A .env line the launch environment overrides: its file, the name as
+        # the line spells it, and its value (cowork.server.lifespan).
+        "env_file",
+        "env_name",
+        "env_value",
+        # The .env names cowork.cli.main dropped because they spell a launch
+        # environment name in another case, names only.
+        "env_names",
     ]
 )
 HEALTH_PATHS = frozenset(
@@ -220,7 +244,7 @@ def _event_schema(logger, method_name, event_dict):
     for field in EVENT_FIELDS:
         value = event_dict.get(field)
         if (
-            field in ("artifact_slugs", "touched")
+            field in ("artifact_slugs", "touched", "env_names")
             and isinstance(value, (list, tuple))
             and all(type(slug) is str for slug in value)
         ):

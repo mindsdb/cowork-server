@@ -1472,14 +1472,23 @@ def test_the_env_fallback_still_applies_with_the_sandbox_off(monkeypatch):
 # ── the credential probe ─────────────────────────────────────────────────────
 
 
+def _cowork_home_files(home: Path) -> list[Path]:
+    return sorted(path for path in home.rglob("*") if path.is_file()) if home.exists() else []
+
+
 class _PromptRecordingSession:
-    """A probe session whose turn records the prompt it is given and ends."""
+    """A probe session whose turn records the prompt it is given, and the
+    files under Cowork's home while the turn runs, and ends."""
 
     def __init__(self) -> None:
         self.prompts: list[str] = []
+        self.home_files_during_turn: list[Path] = []
 
     async def turn_stream(self, prompt: str, *, trace_tags: list[str]):
+        from cowork.common.paths import cowork_home
+
         self.prompts.append(prompt)
+        self.home_files_during_turn = _cowork_home_files(cowork_home())
         return
         yield
 
@@ -1508,49 +1517,52 @@ async def _run_probe(
     return probe, calls[-1], events
 
 
-async def test_a_sandboxed_probe_hands_the_credentials_to_the_pad(stack, monkeypatch, tmp_path):
+@pytest.mark.parametrize("sandboxed", [True, False], ids=["sandboxed", "sandbox-off"])
+async def test_a_probe_hands_the_credentials_to_the_pad_without_a_file(
+    stack, monkeypatch, tmp_path, sandboxed
+):
     """The probe's prompt names the flat DS_<KEY> variables, and anton's
     connection listing in its system prompt the namespaced ones: the pad
-    holds every name either one gives, and neither holds a value."""
+    holds every name either one gives, and neither holds a value. With the
+    sandbox on or off, nothing holding the credentials lands under Cowork's
+    home, which a sandbox denies to the pad."""
     import re
 
     from anton.core.backends.manager import ScratchpadManager
     from anton.utils.datasources import build_datasource_context
 
-    from cowork.services.connectors.probe import (
-        CandidateCredentialsVault,
-        CredentialProbe,
-        _probe_tmp_dir,
+    from cowork.common.paths import cowork_home
+    from cowork.services.connectors.probe import CandidateCredentialsVault
+
+    policy = (
+        build_cell_sandbox(
+            scope=ALICE, project_dir=_project(tmp_path / "home", PARTITION_A, "sandbox", "probes", "p")
+        )
+        if sandboxed
+        else None
     )
-
-    written: list[str] = []
-    real_write = CredentialProbe._write_credentials_env
-
-    def recording_write(self):
-        path, names = real_write(self)
-        written.append(path)
-        return path, names
-
-    monkeypatch.setattr(CredentialProbe, "_write_credentials_env", recording_write)
-    policy = build_cell_sandbox(
-        scope=ALICE, project_dir=_project(tmp_path / "home", PARTITION_A, "sandbox", "probes", "p")
-    )
+    home = cowork_home()
+    before = _cowork_home_files(home)
     session = _PromptRecordingSession()
     _, kwargs, events = await _run_probe(
         monkeypatch, cell_sandbox=policy, credentials={"host": "db", "password": "hunter2"},
         session=session,
     )
 
-    # No plaintext credentials file, and a prompt that names none.
-    assert written == []
+    assert session.home_files_during_turn == before
+    assert _cowork_home_files(home) == before
+    for path in before:
+        assert b"hunter2" not in path.read_bytes()
     (prompt,) = session.prompts
-    assert "Path: `" not in prompt and "dotenv_values" not in prompt
-    assert str(_probe_tmp_dir()) not in prompt
+    assert "Path: `" not in prompt and "dotenv_values" not in prompt and ".env file" not in prompt
     assert "Variable names: DS_HOST, DS_PASSWORD\n" in prompt
     assert "read them from `os.environ` by the variable names above." in prompt
     assert "hunter2" not in prompt
+    if sandboxed:
+        assert kwargs["cell_sandbox"] is policy
+    else:
+        assert "cell_sandbox" not in kwargs
     # The pad gets them as its DS_*: anton's own manager derives them.
-    assert kwargs["cell_sandbox"] is policy
     vault = kwargs["data_vault"]
     assert isinstance(vault, CandidateCredentialsVault)
     manager = ScratchpadManager(
@@ -1568,50 +1580,17 @@ async def test_a_sandboxed_probe_hands_the_credentials_to_the_pad(stack, monkeyp
     assert listed <= pad_env.keys() and {"DS_HOST", "DS_PASSWORD"} <= pad_env.keys()
     assert "hunter2" not in listing and "Host: db" not in listing
     assert vault.load("postgres", "probe") is None
-    tmp = _probe_tmp_dir()
-    assert not tmp.exists() or list(tmp.iterdir()) == []
     assert events[-1][0] == "verdict"
 
 
-async def test_a_probe_off_writes_its_file_and_passes_no_policy(monkeypatch, tmp_path):
-    from anton.core.datasources.data_vault import LocalDataVault
-
-    from cowork.services.connectors.probe import _probe_tmp_dir
-
-    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("COWORK_CODE_SANDBOX", raising=False)
-    get_app_settings.cache_clear()
-    written: list[str] = []
-    from cowork.services.connectors.probe import CredentialProbe
-
-    real_write = CredentialProbe._write_credentials_env
-
-    def recording_write(self):
-        path, names = real_write(self)
-        written.append(Path(path).read_text(encoding="utf-8"))
-        return path, names
-
-    monkeypatch.setattr(CredentialProbe, "_write_credentials_env", recording_write)
-    _, kwargs, _ = await _run_probe(monkeypatch, cell_sandbox=None, credentials={"password": "hunter2"})
-
-    assert "cell_sandbox" not in kwargs
-    assert isinstance(kwargs["data_vault"], LocalDataVault)
-    assert kwargs["data_vault"]._dir == _probe_tmp_dir() / "empty-vault"
-    assert written == ['DS_PASSWORD="hunter2"\n']
-    assert list(_probe_tmp_dir().glob("cowork-vault-*.env")) == []
-
-
-def test_a_sandboxed_probe_prompt_names_the_environment_not_a_file():
+def test_the_probe_prompt_names_the_environment_not_a_file():
     from cowork.services.connectors.probe import CredentialProbe
 
     probe = CredentialProbe(engine="postgres", credentials={}, llm_client=None, workspace=None)
-    sandboxed = probe._build_prompt(None, ["DS_HOST"])
-    assert "Path: `" not in sandboxed and "dotenv_values" not in sandboxed
-    assert "The user-submitted credentials are in the scratchpad's environment:\n  Variable names: DS_HOST\n" in sandboxed
-    assert "read them from `os.environ` by the variable names above." in sandboxed
-    off = probe._build_prompt("/x/c.env", ["DS_HOST"])
-    assert "The user-submitted credentials are in a temporary `.env` file:\n  Path: `/x/c.env`\n" in off
-    assert "2. In the scratchpad, parse the .env file (e.g. `dotenv_values('/x/c.env')`). NEVER print" in off
+    prompt = probe._build_prompt(["DS_HOST"])
+    assert "Path: `" not in prompt and "dotenv_values" not in prompt
+    assert "The user-submitted credentials are in the scratchpad's environment:\n  Variable names: DS_HOST\n" in prompt
+    assert "2. In the scratchpad, read them from `os.environ` by the variable names above. NEVER print" in prompt
 
 
 def _run_probe_handler(monkeypatch, *, scope: TenantScope) -> list[dict]:
@@ -1971,6 +1950,34 @@ async def _launch_on_port(monkeypatch, *, project: Path, folder: Path, port: int
     monkeypatch.setattr("anton.core.artifacts.backend_launcher.launch_artifact_backend", fake_launch)
     monkeypatch.setattr(artifacts, "_LAUNCHED_BACKENDS", {})
     return await artifacts._launch_backend_locked(folder, project_root=project.resolve(), scope=LOCAL_SCOPE)
+
+
+async def test_a_preview_launch_reuses_a_running_backend(monkeypatch, tmp_path):
+    """The preview only needs the backend up, so it asks anton to hand back the
+    folder's running backend: one the agent has just started must not be
+    stopped and replaced."""
+    from cowork.services import artifacts
+
+    project = _project(tmp_path, "project")
+    folder = _project(project, ".anton", "artifacts", "app")
+    (folder / "metadata.json").write_text(json.dumps({"slug": "app", "port": 1}), encoding="utf-8")
+    seen: dict = {}
+
+    async def fake_launch(
+        *, slug, artifact_folder, scratchpad_pool, tracked_backends, ds_env, health_timeout,
+        reuse_running=False,
+    ):
+        seen["reuse_running"] = reuse_running
+        return {"port": 4242, "pid": 1, "proc": None, "reused": True}
+
+    monkeypatch.setattr("anton.core.artifacts.backend_launcher.launch_artifact_backend", fake_launch)
+    monkeypatch.setattr(artifacts, "_LAUNCHED_BACKENDS", {})
+
+    status = await artifacts._launch_backend_locked(folder, project_root=project.resolve(), scope=LOCAL_SCOPE)
+
+    assert seen == {"reuse_running": True}
+    assert status == (True, "already_running", 4242)
+    assert json.loads((folder / "metadata.json").read_text(encoding="utf-8"))["port"] == 4242
 
 
 async def test_a_launch_writes_its_port_into_metadata(monkeypatch, tmp_path):

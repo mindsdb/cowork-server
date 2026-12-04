@@ -78,6 +78,8 @@ def _launch(permission_mode: PermissionMode, *, writes_allowed: bool, task_mode:
         ),
         Path("/workspace"),
         "http://127.0.0.1:1/api/v1/coding/inference",
+        # The built-in sandbox policies; macOS's permissions profile has its own tests.
+        platform="linux",
     )
 
 

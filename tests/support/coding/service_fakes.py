@@ -184,7 +184,10 @@ class FakeSession:
         if self.engine.events_error:
             raise RuntimeError(self.engine.events_error_message)
         if self.engine.block_until_release:
-            self.engine.release_events.wait(timeout=2)
+            self.engine.release_events.wait(timeout=self.engine.release_timeout)
+        if self.engine.events_error_when_closed and self.engine.is_closed:
+            # As the Codex SDK's stream does once its client closes.
+            raise RuntimeError("transport closed")
         if self.engine.block_until_cancel:
             self.cancelled.wait(timeout=2)
             yield CodingEvent(type=EventType.session, data={"status": "interrupted"})
@@ -257,8 +260,11 @@ class FakeEngine:
         self.block_open = block_open
         self.block_until_cancel = block_until_cancel
         self.block_until_release = False
+        # How long a blocked turn waits for release_events before it goes on.
+        self.release_timeout = 2.0
         self.events_error = False
         self.events_error_message = "adapter stream disconnected"
+        self.events_error_when_closed = False
         self.turn_failure_message = ""
         self.block_compact = False
         self.compact_started = threading.Event()

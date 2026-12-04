@@ -351,7 +351,10 @@ class TurnExecutor:
             running = self._running.get(session_id)
             cancelled = bool(running and running.cancel_requested)
             interrupted = bool(running and running.interruption_requested)
-        if interrupted and not cancelled:
+        # The app's shutdown sets both flags (CodingService.prepare_shutdown),
+        # and closing the runtime makes the stream raise; the task is
+        # interrupted, as on the normal return path, not stopped by its user.
+        if interrupted:
             self._store.update_session(session_id, interrupt_turn)
             return
         self._emit(

@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 
 def copy_source_changes(
-    manager: WorkspaceManager, source: Path, target: Path, revision: str
+    manager: WorkspaceManager, source: Path, target: Path, revision: str, *, source_head: str | None
 ) -> None:
     """Copy through a private index and object store; never stage the user's files."""
     from cowork.coding.workspace import MAX_TOTAL_DIFF_BYTES, WorkspaceError
@@ -74,7 +74,7 @@ def copy_source_changes(
             "--",
             environment=environment,
         )
-        if manager.git.run(source, "rev-parse", "HEAD").stdout.strip() != revision:
+        if manager._head_revision(source) != source_head:
             raise WorkspaceError(
                 "The source branch changed. Refresh repositories and try again"
             )

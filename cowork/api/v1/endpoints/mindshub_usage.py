@@ -26,9 +26,11 @@ ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 # wallet, usage-summary) rejecting an absent or invalid MindsHub credential
 # (cowork/services/mindshub_usage.py), same shape as mindshub_workspaces.py.
 @router.get("/", response_model=MindsHubUsageView, dependencies=[Depends(require(AuthenticatedInOrgMode))])
-async def get_mindshub_usage(request: Request, scope: ScopeDep) -> MindsHubUsageView:
+async def get_mindshub_usage(request: Request, scope: ScopeDep, refresh: bool = False) -> MindsHubUsageView:
+    """``?refresh=true`` skips the cache; the desktop sends it when a turn ends."""
     return await fetch_mindshub_usage(
         bearer_token=mindshub_credential(request),
         org_id=scope.org_id or "",
         user_id=scope.user_id or "",
+        refresh=refresh,
     )

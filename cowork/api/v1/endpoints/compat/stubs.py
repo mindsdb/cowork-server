@@ -18,6 +18,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from cowork.api.body_limits import UploadFormRoute
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, OpenByDesign, require
 from cowork.common.logger import log_context
 from cowork.db.scoped import MissingTenantScopeError, ScopedSession, ScopedSessionDep, TenantScopeDep
@@ -56,7 +57,7 @@ def oauth_start(service: str, body: dict[str, Any] | None = None):
 # whenever org mode has no org in scope. Declaring it too makes the
 # requirement visible to a route walker instead of something only
 # discoverable by reading scoped.py.
-attachments_router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
+attachments_router = APIRouter(route_class=UploadFormRoute, dependencies=[Depends(require(AuthenticatedInOrgMode))])
 
 
 def _attachment_purpose(project_name: str, session_id: str) -> str:

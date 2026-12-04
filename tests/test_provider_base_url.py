@@ -50,6 +50,10 @@ class TestProviderBaseUrl:
             provider_base_url("minds-cloud", minds_url="https://mdb.ai")
             == "https://mdb.ai/api/v1"
         )
+        assert (
+            provider_base_url("minds-cloud", minds_url="https://mdb.ai.private.example")
+            == "https://mdb.ai.private.example/v1"
+        )
 
     def test_underscore_enum_values_normalized(self):
         # Provider enum values use underscores (e.g. "minds_cloud").

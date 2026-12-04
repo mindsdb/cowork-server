@@ -4,6 +4,7 @@ from __future__ import annotations
 import random
 import re
 import time
+import timeit
 
 import pytest
 
@@ -101,7 +102,8 @@ def test_a_summary_of_a_table_with_long_names_is_quick():
     columns = [f"{n} " + "a" * 20_000 for n in range(40)]
     old = _table_doc(columns, [[f"Row {r}"] + ["1"] * 39 for r in range(250)])
     new = _table_doc(columns, [[f"Row {r}"] + ["2"] * 39 for r in range(250)])
-    start = time.perf_counter()
+    # Best of three, timed with the collector off: a shared runner can stall
+    # one call for a second, while the slow version took 4 s every time.
+    assert min(timeit.repeat(lambda: describe(old, new), number=1, repeat=3)) < 1.0
     summary = describe(old, new)
-    assert time.perf_counter() - start < 1.0
     assert summary.endswith(f", and {250 * 39 - 1} more cells")

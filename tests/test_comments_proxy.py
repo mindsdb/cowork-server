@@ -178,6 +178,26 @@ def test_resolve_inference_endpoint_normalizes_minds_url(minds_url, expected_bas
     assert base == expected_base
 
 
+@pytest.mark.parametrize(("provider_url", "expected_key"), [
+    ("https://inference.example.test:8443/v1", "example-provider-key"),
+    ("https://api.dev.mindshub.ai", "example-account-key"),
+    ("https://third-party.example.test", "example-account-key"),
+    ("https://inference.example.test:65536", "example-account-key"),
+    ("https://inference.example.test:bad", "example-account-key"),
+])
+def test_desktop_comments_use_launch_origin_and_its_key(private_inference_launch, monkeypatch, provider_url, expected_key):
+    from cowork.models.setting import Setting
+    from cowork.services.settings import SettingService
+
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "example-provider-key")
+    monkeypatch.setenv("MINDS_API_KEY", "example-account-key")
+    settings = SettingService._load([
+        Setting(key="minds_url", value="https://previous.example.test"),
+        Setting(key="openai_base_url", value=provider_url),
+    ])
+    assert _resolve_inference_endpoint(settings) == (f"{private_inference_launch}/v1", expected_key)
+
+
 def test_route_forwards_bare_minds_url_under_v1(monkeypatch):
     # The real resolver end to end: stored settings -> route -> upstream URL.
     monkeypatch.setattr(cp, "resolve_inference_endpoint", _resolve_inference_endpoint)

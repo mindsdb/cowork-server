@@ -26,6 +26,7 @@ from pydantic import SecretStr
 from cowork.common.http_client import get_proxy_client
 from cowork.common.settings.user_settings import Provider, get_user_settings, provider_api_key
 from cowork.principal import caller_bearer
+from cowork.services.providers import desktop_minds_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,10 @@ def resolve_inference_endpoint(settings=None) -> tuple[str, str]:
     minds_url (prod). Either base is returned ending in `/v1`.
     """
     settings = settings or get_user_settings()
+    desktop = desktop_minds_credentials(settings=settings)
+    if desktop is not None:
+        origin, key = desktop
+        return f"{origin}/v1", key
     oai = settings.openai_base_url or ""
     host = (urlparse(oai).hostname or "").lower()
     # Any MindsHub host counts — dev/staging use hyphenated subdomains

@@ -44,9 +44,9 @@ _TOKEN_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens", "cache_
 
 
 def _usage_url(conversation_id: str) -> str:
-    from cowork.common.settings.app_settings import default_turn_minds_api_host
+    from cowork.common.settings.app_settings import caller_inference_origin
 
-    return f"{default_turn_minds_api_host().rstrip('/')}/v1/usage/sessions/{quote(conversation_id, safe='')}"
+    return f"{caller_inference_origin()}/v1/usage/sessions/{quote(conversation_id, safe='')}"
 
 
 def _clock_offset(response: httpx.Response, received_at: datetime) -> Optional[timedelta]:

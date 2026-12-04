@@ -3576,3 +3576,17 @@ def test_the_failure_frame_carries_the_plan_fields_only_when_set():
     assert payload["required_tier"] == "pro"
     assert "window" not in payload
     assert "window" not in te.response_failed_payload("x", te.TOKEN_LIMIT_CODE)
+
+
+def test_gateway_error_attribution_uses_the_launch_origin_when_settings_are_unavailable(
+    private_inference_launch, monkeypatch,
+):
+    from urllib.parse import urlsplit
+
+    from cowork.common.settings import user_settings
+
+    def unavailable():
+        raise RuntimeError("settings unavailable")
+
+    monkeypatch.setattr(user_settings, "get_user_settings", unavailable)
+    assert te._configured_minds_host() == urlsplit(private_inference_launch).hostname

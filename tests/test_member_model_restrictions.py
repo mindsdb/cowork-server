@@ -11,7 +11,8 @@ In org mode ``recommended_models`` now writes the member-invariant facts to the
 org map and the caller's ``model_restricted`` ids to the caller's own
 ``minds_model_restricted`` row, which ``UserSettings._minds_enabled_map`` lays
 over the map. A desktop install has one member and keeps restrictions in the
-map, unchanged.
+map as before. It also stores them in its own ``minds_model_restricted`` row, so
+a failed listing can still say a model is restricted.
 
 These drive the real endpoint and the real settings service on a private
 in-memory database, so each member's resolution reads exactly the rows the
@@ -31,6 +32,7 @@ from cowork.common.settings import user_settings as us
 from cowork.common.settings.app_settings import MINDS_FREE_MODEL
 from cowork.common.settings.user_settings import setting_is_org_scoped
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
+from cowork.services import providers
 from cowork.services.providers import MindsModelListing
 from cowork.services.settings import SettingService
 from _fakes import FakeRequest, units_on_engine
@@ -162,7 +164,7 @@ def test_the_restriction_list_is_per_member_and_the_map_per_org():
     assert setting_is_org_scoped("minds_model_enabled") is True
 
 
-def test_desktop_keeps_restrictions_in_the_map(session, monkeypatch):
+def test_desktop_keeps_restrictions_in_the_map_and_its_own_list(session, monkeypatch):
     _mode(monkeypatch, "local")
 
     async def fake_fetch(base_url, api_key, force_refresh=False, tenant_key=None, **_kw):
@@ -178,8 +180,35 @@ def test_desktop_keeps_restrictions_in_the_map(session, monkeypatch):
 
         settings = SettingService(session, LOCAL_SCOPE).load()
         assert json.loads(settings.minds_model_enabled) == {MINDS_FREE_MODEL: True, PINNED: False}
-        assert SettingService(session, LOCAL_SCOPE)._fetch_row("minds_model_restricted") is None
+        assert json.loads(settings.minds_model_restricted) == [PINNED]
         assert settings.resolved_planning_model == MINDS_FREE_MODEL
+    finally:
+        us.get_app_settings.cache_clear()
+
+
+def test_the_desktop_warm_lifts_a_restriction_the_listing_lifted(session, monkeypatch):
+    # The warm writes the map before any picker loads, and the stored list lays
+    # over that map, so the warm has to refresh the list too.
+    _mode(monkeypatch, "local")
+
+    async def fake_fetch(*_args, **_kw):
+        return _listing(restricted=False)
+
+    monkeypatch.setattr(providers, "fetch_minds_models", fake_fetch)
+    service = SettingService(session, LOCAL_SCOPE)
+    service.upsert_setting("minds_api_key", "mdb_desktop")
+    service.upsert_setting("minds_url", "https://api.mindshub.ai")
+    service.upsert_setting("minds_model_enabled", json.dumps({MINDS_FREE_MODEL: True, PINNED: False}))
+    service.upsert_setting("minds_model_restricted", json.dumps([PINNED]))
+    service.upsert_setting("planning_provider", "minds_cloud")
+    service.upsert_setting("planning_model", PINNED)
+    try:
+        assert asyncio.run(providers.warm_enabled_model_map(session)) is True
+
+        settings = SettingService(session, LOCAL_SCOPE).load()
+        assert json.loads(settings.minds_model_restricted) == []
+        assert settings._minds_enabled_map() == {MINDS_FREE_MODEL: True, PINNED: True}
+        assert settings.resolved_planning_model == PINNED
     finally:
         us.get_app_settings.cache_clear()
 

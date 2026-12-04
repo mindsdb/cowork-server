@@ -58,3 +58,12 @@ def test_only_the_ui_turn_opts_in():
 def test_the_session_builder_degrades_on_an_older_anton():
     source = inspect.getsource(harness.AntonHarness._build_turn_session)
     assert "**supported_kwargs(ChatSessionConfig, tool_messages=tool_messages)" in source
+
+
+def test_the_session_builder_passes_the_inline_visuals_setting():
+    """ENG-4904: the agent setting decides; an older anton drops the field."""
+    from cowork.common.settings.user_settings import UserSettings
+
+    source = inspect.getsource(harness.AntonHarness._build_turn_session)
+    assert "**supported_kwargs(ChatSessionConfig, inline_visuals=user.inline_visuals is not False)" in source
+    assert UserSettings.model_fields["inline_visuals"].default is True

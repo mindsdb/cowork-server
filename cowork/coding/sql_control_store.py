@@ -338,7 +338,7 @@ class SqlControlPlaneStore:
             if row is None:
                 session.add(self._record(collection, document))
             else:
-                row.payload = document.model_dump(mode="json")
+                row.payload = self._payload(collection, document)
                 self._apply_projection(row, collection, document)
                 row.revision += 1
                 row.updated_at = utc_now()
@@ -392,10 +392,15 @@ class SqlControlPlaneStore:
             namespace_id=self.namespace_id,
             collection=collection,
             document_id=str(document.id),
-            payload=document.model_dump(mode="json"),
+            payload=self._payload(collection, document),
         )
         self._apply_projection(record, collection, document)
         return record
+
+    @staticmethod
+    def _payload(collection: str, document: BaseModel) -> dict[str, object]:
+        # Keep saved computers readable by servers that used a numeric default.
+        return document.model_dump(mode="json", exclude_none=collection == "computers")
 
     @staticmethod
     def _apply_projection(

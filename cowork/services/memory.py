@@ -779,7 +779,11 @@ class MemoryService:
         ]
         items.extend(_managed_responses())
 
-        projects = list(self.session.exec(self.session.select(Project)).all())
+        # Only the projects the caller can see: in MindsHub mode a project is
+        # private until shared (ENG-4943), and so is its memory.
+        from cowork.services.project_access import visible_projects
+
+        projects = visible_projects(self.session, self.session.exec(self.session.select(Project)).all())
         visible = {project.id for project in projects}
         stores: dict[UUID, ProjectMemoryStore]
         if policy.shared:
@@ -1043,7 +1047,10 @@ class MemoryService:
     def _resolve_project(self, project_id: UUID | None) -> Project:
         if project_id is None:
             raise ValueError("project_id is required for project-scoped memory.")
-        project = self.session.get(Project, project_id)
+        # A project the caller can't see is not found (ENG-4943).
+        from cowork.services.project_access import visible_project_or_none
+
+        project = visible_project_or_none(self.session, project_id)
         if project is None:
             raise ValueError(f"Project {project_id} not found.")
         return project

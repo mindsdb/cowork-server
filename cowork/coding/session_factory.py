@@ -7,6 +7,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from cowork.common.settings import runtime_credential
 from cowork.coding.context import message_attachments, validate_directories
 from cowork.coding.contracts import (
     CodingEvent,
@@ -25,7 +26,8 @@ from cowork.coding.control_service import ControlPlaneService
 from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.playbooks import PlaybookService
-from cowork.coding.project_models import CodeProject, ProjectCommand, canonical_model_id
+from cowork.coding.integrations import code_provider_mcp_url
+from cowork.coding.project_models import CodeProject, ProjectCommand, ProjectConnection, canonical_model_id
 from cowork.coding.project_service import CodeProjectService
 from cowork.coding.project_workspaces import CommandResult, ProjectWorkspaceManager
 from cowork.coding.repository_setup import task_project
@@ -67,6 +69,22 @@ class LocalSessionPreparation:
     guidance: str
     playbook_summary: str | None
     environment: dict[str, str]
+
+
+@dataclass(frozen=True)
+class RemoteSessionSettings:
+    environment: dict[str, str]
+    instructions: str
+    guidance_summary: str | None
+    skills: SkillResolution
+
+    def apply(self, session: CodingSession) -> None:
+        session.environment = self.environment
+        session.developer_instructions = self.instructions
+        session.guidance_summary = self.guidance_summary
+        session.resolved_skills = self.skills.items
+        session.skill_roots = self.skills.roots
+        session.skill_instructions = self.skills.developer_instructions
 
 
 @dataclass(frozen=True)
@@ -127,6 +145,14 @@ def task_title(prompt: str) -> str:
     return f"{compact[: TASK_TITLE_MAX_LENGTH - 1].rstrip()}…"
 
 
+def _connection_line(connection: ProjectConnection, *, local: bool) -> str:
+    line = f"- {connection.provider}: {connection.label or connection.name}"
+    # Only the local plane forwards a provider's own server; remote grants are per resource.
+    if local and code_provider_mcp_url(connection.provider):
+        return line + f" — {connection.provider}'s own read-only tools on the mindshub_code server, named {connection.provider}__*"
+    return line + " — read one item by URL with mindshub_read_developer_context"
+
+
 def _project_setup_instructions(
     project: CodeProject,
     workspaces: list[TaskWorkspace],
@@ -151,7 +177,7 @@ def _project_setup_instructions(
     if project.connections:
         sections.append(
             "Connected developer tools available to the project:\n"
-            + "\n".join(f"- {item.provider}: {item.label or item.name}" for item in project.connections)
+            + "\n".join(_connection_line(item, local=bool(workspaces)) for item in project.connections)
             + "\nExternal writes require an explicit user action in MindsHub Code. Do not post or publish merely because work completed."
         )
     return sections
@@ -247,7 +273,7 @@ class CodingSessionFactory:
         if not capabilities.available:
             raise RuntimeError(capabilities.reason or f"{capabilities.label} is unavailable")
         if not credentials.minds_api_key:
-            raise RuntimeError("MindsHub is not connected. Sign in or configure a MindsHub API key first.")
+            raise RuntimeError(runtime_credential.missing_minds_key_message())
 
         session_id = str(uuid.uuid4())
         if request.task_mode == "plan" and request.computer_id not in {None, self.control.local_computer.id}:
@@ -737,6 +763,19 @@ class CodingSessionFactory:
             source_contexts=contexts,
         )
 
+    def remote_settings(
+        self, session_id: str, project: CodeProject, contexts: list[SourceContext], code_skills: CodeSkillService | None,
+    ) -> RemoteSessionSettings:
+        guidance, summary = self.playbooks.guidance(project) if project.playbook else ("", None)
+        skills = self.skills.resolve(session_id, project, code_skills)
+        instructions = project_instructions(project, [], contexts, guidance)
+        if skills.developer_instructions:
+            instructions = f"{instructions}\n\n{skills.developer_instructions}".strip()
+        return RemoteSessionSettings(
+            environment=project.environment.variables, instructions=instructions, skills=skills,
+            guidance_summary=" · ".join(part for part in (summary, skills.summary) if part) or None,
+        )
+
     def _create_remote_session(
         self,
         session_id: str,
@@ -758,16 +797,6 @@ class CodingSessionFactory:
             **project.model_dump(mode="python"),
             "resources": selected_resources,
         })
-        guidance, playbook_summary = self.playbooks.guidance(project.id) if project.playbook else ("", None)
-        skill_resolution = self.skills.resolve(session_id, selected_project, code_skills)
-        instructions = project_instructions(
-            selected_project,
-            [],
-            list(request.source_contexts),
-            guidance,
-        )
-        if skill_resolution.developer_instructions:
-            instructions = f"{instructions}\n\n{skill_resolution.developer_instructions}".strip()
         primary = selected_resources[0]
         source_path = getattr(primary, "local_path", None) or getattr(primary, "source_url", None) or ""
         permission_mode = (
@@ -800,17 +829,10 @@ class CodingSessionFactory:
             workspace_kind=WorkspaceKind.local_copy,
             workspace_mode=workspace_mode,
             workspace_warning=f"Waiting for {control_snapshot.computer.name}",
-            guidance_summary=" · ".join(
-                part for part in (playbook_summary, skill_resolution.summary) if part
-            ) or None,
-            developer_instructions=instructions,
-            resolved_skills=skill_resolution.items,
-            skill_roots=skill_resolution.roots,
-            skill_instructions=skill_resolution.developer_instructions,
-            environment=project.environment.variables,
             source_contexts=list(request.source_contexts),
         )
         try:
+            self.remote_settings(session.id, selected_project, session.source_contexts, code_skills).apply(session)
             self.store.save_session(session)
             task = self.control.store.get_task(control_snapshot.task.id)
             task.source_contexts = list(request.source_contexts)

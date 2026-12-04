@@ -24,7 +24,7 @@ def validate_git_source(value: str) -> str:
     if re.match(r"^[A-Za-z0-9+.-]+::", source):
         raise ValueError("repository URL uses an unsupported Git transport")
 
-    if source.startswith("/") or _WINDOWS_ABSOLUTE.match(source):
+    if is_absolute_machine_path(source):
         return source
     if source.startswith("\\\\"):
         raise ValueError("network filesystem repository URLs are not supported")
@@ -39,6 +39,11 @@ def validate_git_source(value: str) -> str:
     return source
 
 
+def is_absolute_machine_path(value: str) -> bool:
+    """Whether ``value`` is an absolute path on some computer: rooted at ``/``,
+    or a Windows drive path such as ``C:\\work``."""
+    return value.startswith("/") or bool(_WINDOWS_ABSOLUTE.match(value))
+
+
 def is_local_git_source(value: str) -> bool:
-    source = value.strip()
-    return source.startswith("/") or bool(_WINDOWS_ABSOLUTE.match(source))
+    return is_absolute_machine_path(value.strip())
