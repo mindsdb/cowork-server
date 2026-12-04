@@ -5199,6 +5199,7 @@ async def test_a_stops_cancelled_reply_ends_the_pod_only_once_the_flag_is_cleare
     ("turn aborted: TurnStalled; the pod may still be running", False, False),
     ("RuntimeError: boom; the pod may still be running", False, False),
     ("TurnInterrupted: The turn ended unexpectedly. Please try again.", False, False),
+    ("TurnWorkerLost: the worker running this turn stopped before it finished; the turn was not retried", False, False),
     ("RuntimeError: cancelled", True, False),
 ])
 async def test_a_failure_while_the_pod_may_run_waits_for_its_stop(

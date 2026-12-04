@@ -996,7 +996,8 @@ def _pod_ended_turn(kind: str, data: Mapping, *, flag_present: bool) -> bool:
         return False
     if error.startswith(_PRODUCER_FAILURE_PREFIXES) or error.endswith(_POD_NOT_STOPPED_SUFFIX):
         return False
-    if error == REMOTE_CANCEL_VIA_FAIL_JOB or error.startswith("TurnInterrupted: "):
+    # TurnWorkerLost: another controller replica's orphan sweep, which does not delete the pod.
+    if error == REMOTE_CANCEL_VIA_FAIL_JOB or error.startswith(("TurnInterrupted: ", "TurnWorkerLost: ")):
         return False
     if error == REMOTE_CANCEL_LITERAL:
         return not flag_present
