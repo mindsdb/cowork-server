@@ -956,6 +956,68 @@ def test_an_artifact_path_cannot_climb_or_link_out_of_the_artifacts_folder(tmp_p
         assert generated_images(result, files) == [], result
 
 
+def _staged_image_result(conversation_id):
+    """generate_image's result on a staging turn: the pod wrote the image into
+    the conversation's staging copy of the artifact."""
+    from anton.core.artifacts import staging_contract as sc
+
+    return _anton_result(".anton/artifacts/cat/cat.png", f"/workspace/{sc.STAGING_RELPATH}/cat/cat.png")
+
+
+def test_a_staged_image_names_its_committed_path_before_the_commit(tmp_path):
+    from anton.core.artifacts import staging_contract as sc
+
+    from cowork.harnesses.anton_harness.stream_formatter import generated_images
+
+    conversation_id = uuid.uuid4()
+    _image(tmp_path / "conversations" / str(conversation_id), f"{sc.STAGING_RELPATH}/cat/cat.png")
+
+    result = _staged_image_result(conversation_id)
+    assert generated_images(result, _pod(tmp_path, conversation_id)) == [{"path": ".anton/artifacts/cat/cat.png"}]
+
+
+def test_a_staged_image_names_its_committed_path_after_the_commit(tmp_path):
+    """Turn end deleted the staged copy; the shared copy is the one shown."""
+    from cowork.harnesses.anton_harness.stream_formatter import generated_images
+
+    conversation_id = uuid.uuid4()
+    _artifact_image(tmp_path)
+
+    result = _staged_image_result(conversation_id)
+    assert generated_images(result, _pod(tmp_path, conversation_id)) == [{"path": ".anton/artifacts/cat/cat.png"}]
+
+
+def test_a_staging_path_is_never_named(tmp_path):
+    from anton.core.artifacts import staging_contract as sc
+
+    from cowork.harnesses.anton_harness.stream_formatter import generated_images
+
+    conversation_id = uuid.uuid4()
+    files = _pod(tmp_path, conversation_id)
+    folder = tmp_path / "conversations" / str(conversation_id)
+    _image(folder, f"{sc.STAGING_RELPATH}/.manifest/cat.png")
+
+    assert generated_images(_staged_image_result(conversation_id), files) == []
+    # The staging folder's own files are never named, by any path.
+    own = f"{sc.STAGING_RELPATH}/.manifest/cat.png"
+    result = _anton_result(own, f"/workspace/{own}")
+    assert generated_images(result, files) == []
+
+
+def test_without_staging_a_pods_images_are_named_as_before(tmp_path):
+    from cowork.harnesses.anton_harness.stream_formatter import generated_images
+
+    conversation_id = uuid.uuid4()
+    _artifact_image(tmp_path)
+    _image(tmp_path / "conversations" / str(conversation_id))
+    files = _pod(tmp_path, conversation_id)
+
+    artifact = _anton_result(".anton/artifacts/cat/cat.png", "/project-artifacts/cat/cat.png")
+    workspace = _anton_result("images/cat.png", "/workspace/images/cat.png")
+    assert generated_images(artifact, files) == [{"path": ".anton/artifacts/cat/cat.png"}]
+    assert generated_images(workspace, files) == [{"path": f"conversations/{conversation_id}/images/cat.png"}]
+
+
 def test_a_refusal_names_no_image(tmp_path):
     from cowork.harnesses.anton_harness.agent_files import AgentFiles
     from cowork.harnesses.anton_harness.stream_formatter import generated_images

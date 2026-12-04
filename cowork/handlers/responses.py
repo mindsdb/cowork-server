@@ -4133,7 +4133,13 @@ class ResponsesHandler:
         except asyncio.CancelledError:
             # Seen before the turn end waits for its host tool calls: by then the
             # controller may have deleted the pod and cleared the flag.
-            cancel_seen = cancel_seen or lifecycle.cancel_requested or await _cancel_flag_present(corr)
+            # Only a staging turn's Stop reads the flag; a shutdown or a
+            # discard never uses it.
+            cancel_seen = cancel_seen or lifecycle.cancel_requested or (
+                turn_artifacts is not None and turn_artifacts.staging is not None
+                and not lifecycle.shutting_down and not lifecycle.discarded
+                and await _cancel_flag_present(corr)
+            )
             if lifecycle.discarded:
                 # Same reasoning as _run_turn's discarded branch — see there.
                 # The artifacts the pod wrote are still recorded, as the

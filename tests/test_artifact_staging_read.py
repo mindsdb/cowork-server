@@ -13,6 +13,7 @@ from cowork.services.artifact_staging_read import (
     CommitState,
     StagingRefused,
     hash_file,
+    is_staged_slug,
     open_staging,
     read_base,
     read_manifest,
@@ -76,6 +77,21 @@ def test_the_manifest_lists_only_regular_files_named_like_slugs(tmp_path):
     staging = open_staging(tmp_path, conversation)
     try:
         assert read_manifest(staging) == {"report": "saved"}
+    finally:
+        staging.close()
+
+
+def test_a_slug_too_long_for_its_base_file_name_is_not_staged(tmp_path):
+    conversation = uuid4()
+    longest, too_long = "a" * 250, "b" * 251
+    stage(tmp_path, conversation, longest, {"index.html": b"x"})
+    manifest = staging_root(tmp_path, conversation) / sc.MANIFEST_DIRNAME
+    (manifest / too_long).write_text("")
+
+    assert is_staged_slug(longest) and not is_staged_slug(too_long)
+    staging = open_staging(tmp_path, conversation)
+    try:
+        assert read_manifest(staging) == {longest: ""}
     finally:
         staging.close()
 

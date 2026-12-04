@@ -145,6 +145,9 @@ async def claimed_remainder(turn: StagingTurn, *, wait_s: float) -> AsyncIterato
     the expired claim over."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait_s
+    # The token take() got, kept apart from run_db's result, which a cancel
+    # discards after take() already ran.
+    taken: list[str] = []
 
     def take(session) -> tuple[str | None, str | None]:
         record_pending(
@@ -152,6 +155,8 @@ async def claimed_remainder(turn: StagingTurn, *, wait_s: float) -> AsyncIterato
         )
         session.flush()
         token = claim_pending(session, conversation_id=turn.conversation_id, now=_now())
+        if token is not None:
+            taken.append(token)
         row = session.exec(
             session.select(ArtifactStagingPending)
             .where(ArtifactStagingPending.conversation_id == turn.conversation_id)
@@ -159,8 +164,20 @@ async def claimed_remainder(turn: StagingTurn, *, wait_s: float) -> AsyncIterato
         return token, row.correlation_id if row is not None else None
 
     while True:
-        token, correlation_id = await run_db(take, scope=turn.scope)
-        if token is not None and not await controller_running(correlation_id):
+        taken.clear()
+        try:
+            token, correlation_id = await run_to_completion(run_db(take, scope=turn.scope))
+            running = token is not None and await controller_running(correlation_id)
+        except BaseException:
+            # A Stop here must not leave the row claimed until the claim expires.
+            if taken:
+                with suppress(Exception):
+                    await run_to_completion(run_db(
+                        partial(release_claim, conversation_id=turn.conversation_id, token=taken[0]),
+                        scope=turn.scope,
+                    ))
+            raise
+        if token is not None and not running:
             break
         if token is not None:
             # The controller still runs the turn that staged this: its pod may write.

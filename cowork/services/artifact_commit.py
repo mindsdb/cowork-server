@@ -128,6 +128,7 @@ class SlugCommit:
 
 
 _TARGET_DETAIL = "a link or a file stands where the artifact's folder is"
+_UNREADABLE_DETAIL = "the staged files could not be read"
 #: How long a commit in the middle of a turn waits for a database connection.
 MID_TURN_DB_WAIT_S = 2.0
 _NAME_MAX_CHARS = 200
@@ -190,11 +191,23 @@ def survey_staging(turn: StagingTurn, wanted: Collection[str] | None) -> list[_S
             for slug in slugs:
                 refusal, kind = None, None
                 try:
-                    kind = read_base(staging, slug).kind
-                except StagingRefused as exc:
-                    refusal = exc.detail
-                staged = _is_folder(staging, slug)
-                shared = _is_folder(root, slug)
+                    try:
+                        kind = read_base(staging, slug).kind
+                    except StagingRefused as exc:
+                        refusal = exc.detail
+                    staged = _is_folder(staging, slug)
+                    shared = _is_folder(root, slug)
+                except OSError:
+                    # One unreadable slug must not fail the others' commit.
+                    logger.warning(
+                        "artifact staging survey error", exc_info=True,
+                        extra=log_context(conversation_id=turn.conversation_id, artifact_slug=slug),
+                    )
+                    surveys.append(_Survey(
+                        slug=slug, marker=markers[slug], kind=None, refusal=_UNREADABLE_DETAIL,
+                        target_refused=False, shared_exists=False, staged_exists=False, name=slug,
+                    ))
+                    continue
                 name = (_name_in(root, slug) if shared else None) or (_name_in(staging, slug) if staged else None)
                 if staged is False and refusal is None:
                     refusal = "the staged copy is not a folder"
@@ -277,8 +290,9 @@ def _apply_one(
         return SlugCommit(slug, "refused", reason="invalid_target", detail=_TARGET_DETAIL, name=name)
     except ArtifactGone:
         return SlugCommit(slug, "refused", reason="deleted", name=name)
-    except (TimeoutError, OSError):
-        # The artifact_commit_failed event follows in _log; this line keeps the traceback.
+    except Exception:
+        # Any error of one slug fails that slug only. The artifact_commit_failed
+        # event follows in _log; this line keeps the traceback.
         logger.warning(
             "artifact commit error", exc_info=True,
             extra=log_context(conversation_id=turn.conversation_id, artifact_slug=slug),

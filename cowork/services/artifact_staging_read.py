@@ -95,10 +95,14 @@ class StagedListing:
     skipped: list[str] = field(default_factory=list)
 
 
+# Leaves room for the ".json" of `.base/<slug>.json` in a 255-byte file name.
+_SLUG_MAX_CHARS = 250
+
+
 def is_staged_slug(name: object) -> bool:
     """A slug as the staging folder may name one: one path component that is
     not a dot name, which the staging folder keeps for itself."""
-    return isinstance(name, str) and is_child_name(name) and not name.startswith(".") and len(name) <= 255
+    return isinstance(name, str) and is_child_name(name) and not name.startswith(".") and len(name) <= _SLUG_MAX_CHARS
 
 
 def split_relpath(relpath: object) -> tuple[str, ...] | None:
@@ -244,6 +248,12 @@ def read_manifest(staging: PinnedDir) -> dict[str, str]:
             try:
                 raw = read_small_file(folder, name, _MARKER_MAX_BYTES)
             except StagingRefused:
+                continue
+            except OSError:
+                logger.warning(
+                    "artifact staging marker could not be read; its slug is left out",
+                    exc_info=True, extra={"event": "artifact_staging_bad_path", **log_context(artifact_slug=name)},
+                )
                 continue
             if raw is not None:
                 markers[name] = raw.decode("utf-8", "replace").strip()

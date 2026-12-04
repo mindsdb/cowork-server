@@ -236,6 +236,30 @@ async def test_a_stop_during_the_retry_still_records_it_and_frees_the_row(tmp_pa
     assert _claim(org_id, turn.conversation_id) is None
 
 
+async def test_a_stop_while_asking_the_controller_frees_the_row(tmp_path, org_id, user, monkeypatch):
+    turn, shared = _remainder(tmp_path, org_id, user)
+    asking = asyncio.Event()
+
+    async def slow_running(correlation_id):
+        asking.set()
+        await asyncio.sleep(10)
+        return False
+
+    monkeypatch.setattr(retry, "controller_running", slow_running)
+
+    async def hold():
+        async with retry.claimed_remainder(turn, wait_s=0):
+            pytest.fail("the claim must not be taken")
+
+    holding = asyncio.ensure_future(hold())
+    await asyncio.wait_for(asking.wait(), 5)
+    holding.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await holding
+
+    assert _claim(org_id, turn.conversation_id) is not None
+
+
 async def test_an_error_inside_the_retry_frees_the_row(tmp_path, org_id, user, monkeypatch):
     monkeypatch.setattr(product_permissions, "has_product_permission",
                         AsyncMock(side_effect=product_permissions.ProductPermissionUnavailable()))

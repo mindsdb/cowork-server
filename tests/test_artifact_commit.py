@@ -319,3 +319,58 @@ async def test_a_slug_outside_the_manifest_is_ignored(tmp_path, org_id, users):
     )
 
     assert results == []
+
+
+def _two_owned_edits(tmp_path, org_id, user):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    conversation = uuid4()
+    shared = {}
+    for slug in ("chart", "report"):
+        shared[slug] = shared_artifact(path, slug, {"index.html": b"v1"})
+        _own(project, org_id, slug, user)
+        (checkout(path, conversation, slug) / "index.html").write_bytes(b"v2")
+    return project, conversation, shared
+
+
+async def test_an_unreadable_base_refuses_its_slug_only(tmp_path, org_id, users, monkeypatch):
+    project, conversation, shared = _two_owned_edits(tmp_path, org_id, users[0])
+    read_base = artifact_commit.read_base
+
+    def denied(staging, slug):
+        if slug == "chart":
+            raise PermissionError(13, "Permission denied")
+        return read_base(staging, slug)
+
+    monkeypatch.setattr(artifact_commit, "read_base", denied)
+    results = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    by_slug = {result.slug: result for result in results}
+    assert (by_slug["chart"].status, by_slug["chart"].reason) == ("refused", "invalid_staging")
+    assert by_slug["chart"].detail
+    assert by_slug["report"].status == "saved"
+    assert (shared["chart"] / "index.html").read_bytes() == b"v1"
+    assert (shared["report"] / "index.html").read_bytes() == b"v2"
+
+
+async def test_an_unexpected_error_fails_its_slug_only(tmp_path, org_id, users, monkeypatch, caplog):
+    project, conversation, shared = _two_owned_edits(tmp_path, org_id, users[0])
+    apply = artifact_commit.apply_staged
+
+    def broken(**kwargs):
+        if kwargs["slug"] == "chart":
+            raise RuntimeError("boom")
+        return apply(**kwargs)
+
+    monkeypatch.setattr(artifact_commit, "apply_staged", broken)
+    with caplog.at_level("WARNING", logger="cowork.services.artifact_commit"):
+        results = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    by_slug = {result.slug: result.status for result in results}
+    assert by_slug == {"chart": "failed", "report": "saved"}
+    assert (shared["report"] / "index.html").read_bytes() == b"v2"
+    assert any(r.exc_info for r in caplog.records)
+    assert any(
+        getattr(r, "event", None) == "artifact_commit_failed" and getattr(r, "artifact_slug", None) == "chart"
+        for r in caplog.records
+    )

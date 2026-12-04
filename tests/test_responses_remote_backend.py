@@ -4921,7 +4921,7 @@ async def _staging_turn(
         return error == "cancelled" or (error == "RuntimeError: cancelled" and flag)
 
     monkeypatch.setattr(responses_mod, "_remote_cancel_confirmed", fake_cancel_confirmed)
-    commits, written, waits, started, holds = [], [], [], [], []
+    commits, written, waits, started, holds, flag_reads = [], [], [], [], [], []
     producing = None
 
     async def fake_commit(turn, **kwargs):
@@ -4947,6 +4947,7 @@ async def _staging_turn(
         holds.append(turn)
 
     async def fake_flag(correlation_id):
+        flag_reads.append(correlation_id)
         return flag
 
     class FakeRunner:
@@ -5005,7 +5006,7 @@ async def _staging_turn(
         await producing
     return SimpleNamespace(
         saved=saved, captured=captured, commits=commits, written=written, waits=waits, started=started,
-        holds=holds, buffer=buffer, retried=retried,
+        holds=holds, buffer=buffer, retried=retried, flag_reads=flag_reads,
     )
 
 
@@ -5127,6 +5128,14 @@ async def test_a_stop_commits_only_once_the_controller_confirms(monkeypatch, tmp
 
     assert run.waits == [{"flag_seen": True, "request": True}]
     assert (len(run.commits), len(run.holds)) == (commits, holds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_stop_of_a_turn_without_staging_never_reads_the_cancel_flag(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, "STOP"], staging="false", flag=True)
+
+    assert run.flag_reads == [] and run.commits == []
 
 
 @pytest.mark.asyncio
