@@ -17,7 +17,6 @@ import json
 import logging
 from functools import partial
 from typing import Annotated, Any, Literal, Optional
-from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlmodel import Session
@@ -32,6 +31,7 @@ from cowork.api.v1.permissions import (
     require,
 )
 from cowork.common.paths import cowork_home
+from cowork.common.urls import url_origin
 from cowork.db.scoped import ScopedSession, TenantScope, get_tenant_scope, unsafe_unscoped_session
 from cowork.db.session import get_session
 from cowork.db.units import run_db
@@ -496,45 +496,17 @@ class _TestProvidersBody(BaseModel):
 _BODY_SUPPLIED_URL_FIELD = {"openai-compatible": "baseUrl", "minds-cloud": "mindsUrl"}
 
 
-def _origin(url: object) -> str:
-    """``scheme://host[:port]`` for ``url``, or ``""`` when it names no host.
-
-    The guard below compares origins rather than whole URL strings, because
-    the question it asks is which party receives the key, and that is the
-    host. Comparing whole strings refused hosts this deployment does reach:
-    a stored URL may carry a path where the body sends the host alone, which
-    is what ``minds_url`` does whenever no row was written and
-    ``default_minds_url`` supplies ``<host>/v1``. ``minds_chat_base_url``
-    (cowork/services/providers.py) resolves both spellings to the same
-    request, so they were never two targets. Parsing also defeats a userinfo
-    prefix, where ``https://api.mindshub.ai@evil.test`` reads as host
-    ``evil.test``; ``is_minds_host`` in the same module parses for that
-    reason.
-
-    Answers ``""`` for anything it cannot parse, because both callers hand it
-    untrusted text and neither can absorb an exception. The body field is
-    whatever the caller sent; a ``providers_json`` card holds whatever was
-    stored. Four shapes reach here that ``urlsplit`` will not take: a
-    non-string, an unbalanced ``[``, a port that is not an integer in range,
-    and a netloc that NFKC-normalizes into a delimiter. Each has to read as
-    "no origin", which refuses a caller's URL and drops a stored one from the
-    allowlist instead of 500-ing the whole batch. ``is_minds_host`` guards the
-    same call for the same reason and says so.
-    """
-    if not isinstance(url, str):
-        return ""
-    try:
-        parts = urlsplit(url.strip())
-        hostname = parts.hostname
-        port = parts.port
-    except ValueError:
-        return ""
-    if not hostname:
-        return ""
-    # `is not None`, not truthiness: port 0 names a different listener from a
-    # URL that carries no port at all.
-    suffix = f":{port}" if port is not None else ""
-    return f"{parts.scheme.lower()}://{hostname}{suffix}"
+# The guard below compares origins (url_origin) rather than whole URL strings,
+# because the question it asks is which party receives the key, and that is
+# the host. Comparing whole strings refused hosts this deployment does reach:
+# a stored URL may carry a path where the body sends the host alone, which is
+# what ``minds_url`` does whenever no row was written and ``default_minds_url``
+# supplies ``<host>/v1``. ``minds_chat_base_url`` (cowork/services/providers.py)
+# resolves both spellings to the same request, so they were never two targets.
+# The body field is whatever the caller sent, and a ``providers_json`` card
+# holds whatever was stored, so a URL url_origin can't parse reads as "no
+# origin": that refuses a caller's URL and drops a stored one from the
+# allowlist instead of 500-ing the whole batch.
 
 
 def _stored_origins_for(settings: UserSettings, ptype: str) -> set[str]:
@@ -568,15 +540,15 @@ def _stored_origins_for(settings: UserSettings, ptype: str) -> set[str]:
             continue
         # Parse on the way in, not on the way out: a card's URL is whatever
         # was stored, and an unhashable one never even reaches a set.
-        origins.add(_origin(card.get(field)))
+        origins.add(url_origin(card.get(field)))
     if ptype == "openai-compatible":
-        origins.add(_origin(settings.openai_base_url))
+        origins.add(url_origin(settings.openai_base_url))
     if ptype == "minds-cloud":
-        origins.add(_origin(settings.minds_url))
+        origins.add(url_origin(settings.minds_url))
         # A minds-cloud ping that omits mindsUrl goes here (``ping_provider``,
         # cowork/services/providers.py), so naming this host is a destination
         # the caller already reaches, not a new one.
-        origins.add(_origin(default_minds_api_host()))
+        origins.add(url_origin(default_minds_api_host()))
     return {o for o in origins if o}
 
 
@@ -696,7 +668,7 @@ def _foreign_ping_url_field(settings: UserSettings, provider: ProviderProbeCard)
     supplied = provider.model_dump(by_alias=True)[field]
     if supplied is None or supplied == "":
         return None
-    if _origin(supplied) in _stored_origins_for(settings, ptype):
+    if url_origin(supplied) in _stored_origins_for(settings, ptype):
         return None
     return field
 

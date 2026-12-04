@@ -30,6 +30,38 @@ def test_server_shutdown_is_bounded(monkeypatch: pytest.MonkeyPatch, uvicorn_stu
     assert (config.app, config.reload, config.workers) == ("cowork.server:app", False, 1)
 
 
+def test_the_start_trusts_the_system_root_store_before_it_reads_anything(monkeypatch, uvicorn_stubbed) -> None:
+    """A packaged desktop drops the CA names it inherited, so its server
+    reaches a network that inspects TLS through the operating system's root
+    store alone. Every TLS context the start builds, from the settings read
+    on, is truststore's."""
+    import ssl
+
+    import truststore
+
+    seen: list[type] = []
+
+    def settings():
+        seen.append(ssl.SSLContext)
+        return SimpleNamespace(port=27966, host="127.0.0.1")
+
+    monkeypatch.setattr(cli, "get_app_settings", settings)
+
+    cli.main()
+
+    assert seen == [truststore.SSLContext]
+    assert isinstance(ssl.create_default_context(), truststore.SSLContext)
+
+
+def test_help_leaves_the_ssl_module_alone(monkeypatch, nothing_may_start, capsys) -> None:
+    import ssl
+
+    before = ssl.SSLContext
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    assert ssl.SSLContext is before
+
+
 def test_a_server_that_never_started_exits_as_uvicorn_run_does(monkeypatch, uvicorn_stubbed) -> None:
     """A failed lifespan startup leaves Server.started False; uvicorn.run
     exits with STARTUP_FAILURE then, and so does cli.main."""

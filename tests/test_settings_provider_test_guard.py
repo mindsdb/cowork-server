@@ -16,7 +16,7 @@ Settings UI sends the same host without it, and both callers send every
 configured provider in one request, so raising would blank the other
 providers' status dots.
 
-``_origin`` answering ``""`` instead of raising is the third such choice.
+``url_origin`` answering ``""`` instead of raising is the third such choice.
 ``urlsplit`` rejects several URLs a caller can send and an operator can store,
 and this endpoint has no ``except`` to catch one, so each of those was a 500
 until the parse was guarded.
@@ -144,7 +144,7 @@ def test_a_stored_url_matches_the_same_host_without_its_path(monkeypatch, pinged
 
     This is what comparing whole URL strings got wrong, independently of the
     MindsHub default: an operator who stores a private endpoint with a path
-    gets its own host refused. ``_origin`` is the line under test here, so
+    gets its own host refused. ``url_origin`` is the line under test here, so
     nothing in this deployment carries the bare host on its own.
     """
     _deployment(monkeypatch, minds_api_key=STORED_KEY, minds_url="https://minds.internal/v1")
@@ -253,6 +253,27 @@ def test_a_provider_card_url_counts_as_stored(monkeypatch, pinged):
     )
 
     assert [p["apiKey"] for p in pinged] == [STORED_KEY]
+
+
+@pytest.mark.parametrize(
+    ("supplied", "allowed"),
+    [
+        ("https://[2001:db8::1:8080]/", True),  # the stored host, spelled with a path
+        ("https://[2001:db8::1]:8080", False),  # another host, on port 8080
+    ],
+)
+def test_an_ipv6_host_keeps_its_brackets(monkeypatch, pinged, supplied, allowed):
+    # Without the brackets both URLs read as https://2001:db8::1:8080, though
+    # the second sends the key to another address and port.
+    _deployment(
+        monkeypatch,
+        minds_api_key=STORED_KEY,
+        providers_json='[{"type": "openai-compatible", "baseUrl": "https://[2001:db8::1:8080]"}]',
+    )
+
+    _test_providers([{"type": "openai-compatible", "apiKey": "***", "baseUrl": supplied}])
+
+    assert [p["apiKey"] for p in pinged] == ([STORED_KEY] if allowed else [])
 
 
 @pytest.mark.parametrize(
@@ -372,7 +393,7 @@ def test_a_url_the_parser_rejects_is_refused_rather_than_raised(stored, pinged, 
 def test_a_stored_url_the_parser_rejects_still_answers(monkeypatch, pinged, poisoned):
     """The same crash fires on the allowlist side, with no hostile request.
 
-    ``_stored_origins_for`` maps ``_origin`` over every saved URL before it
+    ``_stored_origins_for`` maps ``url_origin`` over every saved URL before it
     compares anything, so one typo in ``minds_url`` took the Settings screen
     down for every member until somebody rewrote the row. Nothing validates
     these fields on write.
