@@ -3278,6 +3278,35 @@ async def test_host_tools_reach_the_job_only_for_an_interactive_turn(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("foreign,expected", [
+    (["theirs-2"], ["theirs-2"]),
+    ([], None),
+    (None, None),
+])
+async def test_foreign_artifacts_reach_the_job_only_when_there_are_any(monkeypatch, foreign, expected):
+    """The pod's agent refuses to change the artifacts the list names."""
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(conversation_id="conv-1", org_id=None, user_id=None,
+                                            input_text="hi", model="m", foreign_artifacts=foreign))
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params.get("foreign_artifacts") == expected
+
+
+@pytest.mark.asyncio
+async def test_foreign_artifacts_do_not_reach_a_turn_without_a_writable_workspace(monkeypatch):
+    """A member without artifact.manage gets an ephemeral workspace and changes no artifact."""
+    monkeypatch.setattr(prod, "require_product_permission", AsyncMock())
+    monkeypatch.setattr(prod.product_permissions, "has_product_permission", AsyncMock(return_value=False))
+
+    params = await _enqueued_params(monkeypatch, None, foreign_artifacts=["theirs-2"])
+
+    assert params["workspace_mode"] == "ephemeral"
+    assert "foreign_artifacts" not in params
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("interactive", [True, False])
 async def test_a_skill_only_dropped_host_tools_wait_for_is_dropped_with_them(monkeypatch, interactive):
     """It would unlock nothing in the pod; the caller's other skills stay."""

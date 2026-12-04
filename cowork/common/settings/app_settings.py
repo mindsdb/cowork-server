@@ -1332,6 +1332,16 @@ class AppSettings(Settings):
             "the agent to call doc tools its pod does not have."
         ),
     )
+    foreign_artifacts: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("COWORK_FOREIGN_ARTIFACTS"),
+        description=(
+            "Org mode: whether a remote (pod) turn is told which of the project's "
+            "artifacts belong to other members, so its agent refuses to change them. "
+            "On by default. Turning it off lets agents change other members' artifacts "
+            "again without redeploying anton or scratchpad-controller."
+        ),
+    )
     quick_edit_enabled: bool = Field(
         default=True,
         validation_alias=AliasChoices("COWORK_QUICK_EDIT_ENABLED"),

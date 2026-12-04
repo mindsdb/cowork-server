@@ -167,6 +167,7 @@ from cowork.db.scoped import (
 from cowork.principal import Principal, identity_trace_metadata
 from cowork.services.connectors.custom_connectors import turn_connector_cards
 from cowork.schemas.connectors import DisabledConnection
+from cowork.services.artifact_ownership import read_foreign_artifacts
 from cowork.services.comparisons import (
     COMPARISON_HARNESS,
     ComparisonService,
@@ -3473,6 +3474,8 @@ class ResponsesHandler:
                             "folder; its pod gets no doc tools",
                             extra=log_context(request_id=corr, conversation_id=conv_id),
                         )
+            # The slugs of other members' artifacts, for the pod's agent to refuse.
+            foreign_artifacts: list[str] | None = None
             if artifacts is not None:
                 # The worker writes artifacts into the shared tree while this
                 # turn runs, so cowork-server does the same before/after diff
@@ -3489,6 +3492,33 @@ class ResponsesHandler:
                     directory=artifacts, before_slugs=before_slugs, before_mtimes=before_mtimes,
                     repairs=await queued_repair_folders(conversation_id=conv_id, scope=scope),
                 )
+                if scope.org_mode and artifacts.project_id and get_app_settings().foreign_artifacts:
+                    try:
+                        foreign_artifacts = await run_db(
+                            partial(
+                                read_foreign_artifacts,
+                                project_id=artifacts.project_id,
+                                artifacts_base=artifacts.base,
+                                slugs=tuple(sorted(before_slugs)),
+                                user_id=scope.user_id,
+                            ),
+                            scope=scope,
+                        )
+                    except Exception:
+                        # The turn runs without the list: the agent then refuses nothing.
+                        logger.warning(
+                            "[responses] could not read which artifacts belong to other members; "
+                            "the pod gets no list", exc_info=True,
+                            extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
+                    else:
+                        # The count only: slugs carry artifact names. Debug aid: the
+                        # deployed log level hides it.
+                        logger.info(
+                            "[responses] a remote turn names %d artifacts of other members",
+                            len(foreign_artifacts),
+                            extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
             if remote_docs and artifacts is not None:
                 # On the folder the pod writes, with this turn's owner and provenance.
                 doc_tools = start_remote_doc_tools(
@@ -3557,6 +3587,8 @@ class ResponsesHandler:
                 preview_checks=self.interactive and self.schedule_id is None,
                 # The doc tools this server runs for the pod (cowork/docs/remote.py).
                 host_tools=doc_tools.specs if doc_tools is not None else None,
+                # Other members' artifacts in this project (read_foreign_artifacts).
+                foreign_artifacts=foreign_artifacts,
                 # This handler serves the cowork UI (scheduled turns show
                 # there too), which renders a tool's message whether or
                 # not it can answer questions. Channel turns build their
