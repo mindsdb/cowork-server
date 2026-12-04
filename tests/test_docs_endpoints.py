@@ -288,7 +288,10 @@ def test_a_shared_doc_republishes_itself_after_edits_settle(client, doc, monkeyp
 
     (page.parent / ".published.json").write_text(json.dumps(
         {"doc.html": {"url": "https://view.example/abc", "report_id": "abc", "published": True}}))
-    for text in ("One", "Two", "Three"):  # a burst of typing is one republish
+    # A burst of typing is one republish. Only the last edit gets the short
+    # delay, so a runner stall between edits can't let an earlier one fire.
+    for text, delay in (("One", 60), ("Two", 60), ("Three", 0.2)):
+        monkeypatch.setattr(republish._republishes, "delay", delay)
         assert edit(text).status_code == 200
     assert _wait_for(lambda: calls)
     assert _wait_for(lambda: not waiting())
