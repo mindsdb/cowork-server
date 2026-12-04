@@ -109,6 +109,7 @@ from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
 from anton.core.artifacts.staging_contract import COMMIT_TOOL_NAME, STAGING_ACK_PHASE
 from cowork.services.artifact_commit import StagingTurn
+from cowork.services.artifact_staging_messages import not_saved_lines, owner_names
 from cowork.services.artifact_staging_pending import hold_pending
 from cowork.services.artifact_staging_turn_end import StagingOutcome, commit_turn_staging, controller_stopped
 from cowork.turnqueue.commit_tool import CommitTool, start_commit_tool
@@ -3968,6 +3969,15 @@ class ResponsesHandler:
             # the in-process path, where Stop/error produce no cards. Outside
             # org mode the next turn in the project reconciles the publish.
             changes = await record_artifacts(completed_cleanly=completed_cleanly, touched=pod_touched)
+            outcome = turn_artifacts.staging_outcome if turn_artifacts is not None else None
+            if outcome is not None:
+                told = commit_tool.told if commit_tool is not None else {}
+                # Only what the model has not been told already, as it was told it.
+                shown = [r for r in outcome.reported if told.get(r.slug) != (r.status, r.reason, r.skipped)]
+                if shown:
+                    names = await owner_names(bearer_token=self.mindshub_bearer, owner_ids=outcome.owner_ids)
+                    # One delta, so the saved answer (collected_text) carries the lines too.
+                    yield StreamTextDelta(text="\n\n" + "\n".join(not_saved_lines(shown, names)))
             if changes is not None:
                 for card in await publish_and_card_turn_artifacts(
                     turn_artifacts.directory.base,

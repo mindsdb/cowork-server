@@ -5061,6 +5061,43 @@ async def test_a_staging_turn_commits_at_its_end(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_not_saved_lines_reach_the_stream_and_the_saved_answer(monkeypatch, tmp_path):
+    from cowork.services.artifact_commit import SlugCommit
+    from cowork.services.artifact_staging_turn_end import StagingOutcome
+
+    outcome = StagingOutcome(results=(
+        SlugCommit("sales", "refused", reason="not_owner", owner_id="u2", name="Sales"),
+        SlugCommit("data", "saved", name="Data", skipped=("latest.csv",)),
+    ))
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, ("turn_delta", {"text": "Done."}), _DONE],
+                              outcome=outcome)
+
+    line = "Not saved: 'Sales' belongs to Ann. Nothing in it was changed."
+    assert line in run.saved["assistant"]
+    assert "latest.csv" in run.saved["assistant"]
+    assert any(line in frame for frame in run.buffer.frames if isinstance(frame, str))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_what_the_model_already_saw_mid_turn_is_not_repeated(monkeypatch, tmp_path):
+    from cowork.services.artifact_commit import SlugCommit
+    from cowork.services.artifact_staging_turn_end import StagingOutcome
+
+    outcome = StagingOutcome(results=(
+        SlugCommit("odd", "refused", reason="invalid_target", detail="a link", name="Odd"),
+        SlugCommit("data", "saved", name="Data", skipped=("latest.csv",)),
+        SlugCommit("busy", "failed", name="Busy"),
+    ))
+    told = {"odd": ("refused", "invalid_target", ()), "data": ("saved", None, ("latest.csv",))}
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, _DONE], outcome=outcome, told=told)
+
+    assert "Odd" not in run.saved["assistant"] and "latest.csv" not in run.saved["assistant"]
+    assert "Not saved yet: 'Busy' could not be saved." in run.saved["assistant"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
 async def test_a_missing_ack_is_logged_after_a_terminal_reply_only(monkeypatch, tmp_path, caplog):
     with caplog.at_level(logging.ERROR, logger="cowork.handlers.responses"):
         await _staging_turn(monkeypatch, tmp_path / "a", [_AUTHORIZED, _DONE])
