@@ -143,6 +143,10 @@ class RevisionEntry(JournalRecord):
     comment_thread_ids: list[str | int | float | bool | None] = []
     #: The schedule whose run made an agent revision; absent otherwise.
     schedule_id: str | None = None
+    #: The member whose remote turn made an agent revision, and that turn's
+    #: number; absent on every other revision.
+    author_id: str | None = None
+    turn_index: int | None = None
 
 
 def _entry_or_none(raw: object) -> RevisionEntry | None:

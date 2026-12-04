@@ -614,10 +614,16 @@ def _new_revision(
     conversation_id: str | None = None,
     comment_thread_ids: list[str] | None = None,
     schedule_id: str | None = None,
+    author_id: str | None = None,
+    turn_index: int | None = None,
 ) -> RevisionEntry:
     revisions = manifest.revisions
-    # Set only when present, so other revisions keep writing no scheduleId.
-    extra = {"schedule_id": schedule_id} if schedule_id else {}
+    # Set only when present, so other revisions keep their shape.
+    extra = {
+        key: value
+        for key, value in (("schedule_id", schedule_id), ("author_id", author_id), ("turn_index", turn_index))
+        if value is not None and value != ""
+    }
     return RevisionEntry(
         id=str(uuid.uuid4()),
         number=revisions[-1].number + 1 if revisions else 1,
@@ -1334,12 +1340,15 @@ def revision_content(folder: Path, revision_id: str) -> RevisionContent:
 def capture_agent_revision(
     folder: Path, *, conversation_id: str | None = None, schedule_id: str | None = None,
     scope: TenantScope | None = None, summary: str | None = None,
+    author_id: str | None = None, turn_index: int | None = None,
 ) -> dict | None:
     """Record an agent edit and finish repair handoffs attributed to this turn.
 
     `summary` is the revision's label for a chat turn's edit
     (``revision_summaries``: "Agent: Added a pricing section"); without one
     it reads "Agent updated artifact". A scheduled refresh keeps its own.
+
+    `author_id` and `turn_index` name the member and the number of a remote turn that staged its artifacts.
 
     `schedule_id` is set only for a turn the scheduler started. Its edit is
     recorded against that schedule, and replaces the schedule's own previous
@@ -1388,6 +1397,10 @@ def capture_agent_revision(
                     latest.schedule_id = schedule_id
                     latest.conversation_id = conversation_id
                     latest.summary = "Scheduled task updated artifact"
+                    if author_id:
+                        latest.author_id = author_id
+                    if turn_index is not None:
+                        latest.turn_index = turn_index
                     if (
                         not queued
                         and previous is not None
@@ -1412,6 +1425,10 @@ def capture_agent_revision(
                     latest.actor = RevisionActor(kind="agent", id=None)
                     latest.conversation_id = conversation_id
                     latest.summary = summary.strip()[:240]
+                    if author_id:
+                        latest.author_id = author_id
+                    if turn_index is not None:
+                        latest.turn_index = turn_index
                     _write_manifest(folder, manifest)
                 _finish_queued_repairs(
                     folder,
@@ -1437,6 +1454,8 @@ def capture_agent_revision(
                     if repair.comment_thread_id
                 ],
                 schedule_id=schedule_id,
+                author_id=author_id,
+                turn_index=turn_index,
             )
             if not queued and _refresh_replaces_head(folder, latest, relative, schedule_id, scope):
                 return _replace_head_revision(folder, manifest, latest, entry, content).to_json()
