@@ -505,10 +505,29 @@ def _put(folder: PinnedDir, tmp: PinnedDir, item: _Copied, done: _Done) -> None:
     done.written[item.relpath] = item.digest
 
 
+def _metadata_missing(folder: PinnedDir) -> bool:
+    try:
+        dir_lstat(folder, METADATA)
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _write_first_metadata(
+    root: PinnedDir, folder: PinnedDir, slug: str, staged_metadata: dict, content: bytes,
+) -> None:
+    """Write metadata.json into a shared folder that has none, under the id
+    lock, as a new artifact's commit does."""
+    with _id_lock(root, staged_metadata["id"][:8]):
+        if _id_taken(root, slug, staged_metadata["id"]):
+            raise StagingRefused("another artifact already has this id")
+        dir_atomic_write(folder, METADATA, content=content, mode=0o644)
+
+
 def _replace(
-    *, staging: PinnedDir, staged: PinnedDir, folder: PinnedDir, folder_path: Path, slug: str,
+    *, staging: PinnedDir, staged: PinnedDir, root: PinnedDir, folder: PinnedDir, folder_path: Path, slug: str,
     plan: _Plan, copied: list[_Copied], tmp: PinnedDir, staged_metadata: dict, reference: CommitState,
-    done: _Done,
+    first_metadata: bytes | None, done: _Done,
 ) -> None:
     with artifact_lock(folder_path) as refresh:
         last = time.monotonic()
@@ -534,7 +553,10 @@ def _replace(
                 # Changed after it was copied: the next commit takes the new version.
                 continue
             _put(folder, tmp, item, done)
-        if plan.take_metadata:
+        if first_metadata is not None and _metadata_missing(folder):
+            _write_first_metadata(root, folder, slug, staged_metadata, first_metadata)
+            done.metadata_written = done.metadata_saved = True
+        elif plan.take_metadata:
             done.metadata_written, done.metadata_saved = _write_metadata(
                 folder, staged_metadata, reference.metadata, slug=slug,
             )
@@ -551,7 +573,17 @@ def _commit_existing(
             raise TargetRefused(slug) from exc
         raise
     try:
-        if plan.take_metadata:
+        first_metadata = None
+        if _metadata_missing(folder):
+            # No artifact yet: a new artifact's commit stopped after its rename,
+            # or an empty folder stands at the slug. It gets a new artifact's id
+            # checks, before any file moves, and its metadata.json.
+            _check_new_id(slug, staged_metadata)
+            if _id_taken(root, slug, staged_metadata["id"]):
+                raise StagingRefused("another artifact already has this id")
+            first_metadata = _encoded_metadata(merge_metadata(None, staged_metadata, {}, new=True))
+            plan.take_metadata = True
+        elif plan.take_metadata:
             # A merged file past the size limit is refused before any file moves;
             # under the lock it is checked again and then only logged.
             _merged_metadata(folder, staged_metadata, reference.metadata)
@@ -563,9 +595,9 @@ def _commit_existing(
             try:
                 copied, done = _prepare(slug, staged, folder, plan, tmp)
                 _replace(
-                    staging=staging, staged=staged, folder=folder, folder_path=folder_path, slug=slug,
+                    staging=staging, staged=staged, root=root, folder=folder, folder_path=folder_path, slug=slug,
                     plan=plan, copied=copied, tmp=tmp, staged_metadata=staged_metadata, reference=reference,
-                    done=done,
+                    first_metadata=first_metadata, done=done,
                 )
             finally:
                 tmp.close()
@@ -658,9 +690,8 @@ def _check_new_id(slug: str, staged_metadata: dict) -> None:
     put on its slug, `<name>-<id[:8]>`, or `<name>-<id[:8]>-<n>` after a
     name collision: the pod must not give it another artifact's id."""
     artifact_id = staged_metadata.get("id")
-    if not (isinstance(artifact_id, str) and _CANONICAL_ID.fullmatch(artifact_id)):
-        raise StagingRefused("the new artifact's id does not match its folder name")
-    if not _named_for(slug, artifact_id[:8]):
+    canonical = isinstance(artifact_id, str) and _CANONICAL_ID.fullmatch(artifact_id)
+    if not (canonical and _named_for(slug, artifact_id[:8])):
         raise StagingRefused("the new artifact's id does not match its folder name")
 
 

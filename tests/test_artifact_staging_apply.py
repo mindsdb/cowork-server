@@ -13,6 +13,7 @@ import pytest
 from anton.core.artifacts import staging_contract as sc
 
 from cowork.services import artifact_staging_apply as apply_mod
+from cowork.services.artifact_identity import artifact_folders_below
 from cowork.services.artifact_staging_apply import ArtifactGone, PathLists, apply_staged
 from cowork.services.artifact_staging_read import StagingRefused, TargetRefused, open_staging, read_base
 from tests._staging import checkout, metadata, shared_artifact, shared_root, stage, staging_root
@@ -759,3 +760,68 @@ def test_two_creates_of_one_id_save_only_the_first(tmp_path, monkeypatch):
     with pytest.raises(StagingRefused):
         _apply(tmp_path, second, "copy-1a2b3c4d", expect_existing=False)
     assert not (shared_root(tmp_path) / "copy-1a2b3c4d").exists()
+
+
+@pytest.mark.parametrize("lists", [None, PathLists(changed=("index.html",), deleted=())])
+def test_a_new_artifact_whose_metadata_write_failed_is_completed_by_the_next_commit(tmp_path, monkeypatch, lists):
+    conversation = uuid4()
+    stage(tmp_path, conversation, "fresh-1a2b3c4d", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE)
+    atomic_write = apply_mod.dir_atomic_write
+
+    def fail_once(d, name, **kwargs):
+        monkeypatch.setattr(apply_mod, "dir_atomic_write", atomic_write)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(apply_mod, "dir_atomic_write", fail_once)
+    with pytest.raises(OSError):
+        _apply(tmp_path, conversation, "fresh-1a2b3c4d", expect_existing=False)
+    folder = shared_root(tmp_path) / "fresh-1a2b3c4d"
+    assert (folder / "index.html").exists() and not (folder / "metadata.json").exists()
+    assert "fresh-1a2b3c4d" not in artifact_folders_below(base=shared_root(tmp_path)).found
+
+    assert _apply(tmp_path, conversation, "fresh-1a2b3c4d", lists=lists, expect_existing=False).status == "saved"
+
+    written = json.loads((folder / "metadata.json").read_text())
+    assert written["id"] == "1a2b3c4d" + "0" * 24
+    assert "fresh-1a2b3c4d" in artifact_folders_below(base=shared_root(tmp_path)).found
+    assert _leftovers(tmp_path) == []
+
+
+def test_an_empty_folder_at_the_slug_becomes_the_new_artifact(tmp_path):
+    conversation = uuid4()
+    (shared_root(tmp_path) / "fresh-1a2b3c4d").mkdir()
+    stage(tmp_path, conversation, "fresh-1a2b3c4d", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE)
+
+    assert _apply(tmp_path, conversation, "fresh-1a2b3c4d", expect_existing=False).status == "saved"
+
+    folder = shared_root(tmp_path) / "fresh-1a2b3c4d"
+    assert (folder / "index.html").read_bytes() == b"new"
+    assert json.loads((folder / "metadata.json").read_text())["id"] == "1a2b3c4d" + "0" * 24
+
+
+def test_a_folder_without_metadata_is_not_completed_with_an_id_of_another_name(tmp_path):
+    conversation = uuid4()
+    folder = shared_root(tmp_path) / "fresh-1a2b3c4d"
+    folder.mkdir()
+    meta = metadata("fresh-1a2b3c4d")
+    meta["id"] = "deadbeef" + "0" * 24
+    stage(tmp_path, conversation, "fresh-1a2b3c4d", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE, meta=meta)
+
+    with pytest.raises(StagingRefused, match="the new artifact's id does not match its folder name"):
+        _apply(tmp_path, conversation, "fresh-1a2b3c4d", expect_existing=False)
+
+    assert list(folder.iterdir()) == []
+
+
+def test_a_folder_without_metadata_is_not_completed_with_an_id_another_folder_holds(tmp_path):
+    conversation = uuid4()
+    shared_artifact(tmp_path, "report-1a2b3c4d", {"index.html": b"v1"})
+    folder = shared_root(tmp_path) / "copy-1a2b3c4d"
+    folder.mkdir()
+    stage(tmp_path, conversation, "copy-1a2b3c4d", {"index.html": b"copy"}, kind=sc.BASE_KIND_CREATE)
+
+    with pytest.raises(StagingRefused, match="another artifact already has this id"):
+        _apply(tmp_path, conversation, "copy-1a2b3c4d", expect_existing=False)
+
+    assert list(folder.iterdir()) == []
+    assert _leftovers(tmp_path) == []
