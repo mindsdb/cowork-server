@@ -11080,7 +11080,7 @@ def test_a_walked_folders_entries_check_names_a_top_it_holds_with_no_look_before
 
 @posix_only
 @pytest.mark.parametrize("past", ["a-link", "a-mount"])
-def test_a_data_folders_path_with_a_dotdot_gives_a_failed_looks_words_rather_than_a_mount_its_names_only_seem_to_reach(
+def test_a_data_folders_path_with_a_dotdot_takes_no_mount_by_its_names_in_place_of_a_failed_look(
     tmp_path, monkeypatch, past
 ):
     # The data folder's path <base>/user/.cowork/<name>/../tmp holds a ..
@@ -11091,11 +11091,12 @@ def test_a_data_folders_path_with_a_dotdot_gives_a_failed_looks_words_rather_tha
     # to <base>/data/tmp, so another account's mount at
     # <base>/user/.cowork/tmp/x, inside the path as joined, isn't on the way,
     # and the gate takes no mount by the joined names (StartGate.first_held).
-    # Where <name> is another account's mount (a-mount), the path as given
-    # reads as below it, and the gate takes no mount by a path as given that
-    # holds a .. either (_top_on_the_path_as_spelled). Each refuses the
-    # start with the failed look's words, which name what the gate could
-    # not tell.
+    # Where <name> is another account's mount (a-mount), the kernel's lookup
+    # of the path does pass that mount, but the gate takes no mount by a
+    # path as given that holds a .. either (_top_on_the_path_as_spelled), as
+    # anton's and the desktop app's gates take none, so the three refuse
+    # such a path with the same words. Each case refuses the start with the
+    # failed look's words, which name what the gate could not tell.
     base, home, _top, _looked = _beside_another_accounts_home_behind_an_unlisted_folder(
         tmp_path, monkeypatch, top_name="x", users_folder_lists=[], error=errno.EIO
     )

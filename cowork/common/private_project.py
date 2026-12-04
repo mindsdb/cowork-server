@@ -1873,8 +1873,9 @@ class StartGate:
     part there and the folder's listing can't tell the two names apart, at
     most once per start (same_entry), and only for a top that would change
     the verdict if that folder held it, where no such top is held with no
-    look at all and no top sits at, above or inside the path the walk is
-    walking by the table's own path (first_held). The checks each reader
+    look at all and, where no ``..`` is left on the path the walk is
+    walking, no top sits at, above or inside that path by the table's own
+    path (first_held). The checks each reader
     and writer makes stay, as a second line, for a mount made after the
     gate read the table. cowork.common.settings.app_settings runs it
     (_start_gate). anton's
@@ -1917,8 +1918,9 @@ class StartGate:
         folder of the call is walked and none is refused by a top, since
         that refusal names what to unmount, where a failed look can only say
         to start Cowork again. A top at, above or inside the folder by its
-        path as given, which needs no look, refuses it in place of a failed
-        look on its walk (_top_on_the_path_as_spelled).
+        path as given, where that path holds no ``..``, which needs no look,
+        refuses it in place of a failed look on its walk
+        (_top_on_the_path_as_spelled).
 
         Another account names a mount it makes inside a data folder, so the
         refusal shows each path in one line (_shown_in_one_line), and quotes
@@ -2488,9 +2490,16 @@ def _top_on_the_path_as_spelled(path: Path, tops: frozenset[str]) -> str | None:
     folder rather than a link, so a top whose path starts with ``path``,
     name for name, sits inside the folder ``path`` names, with no look at
     all. StartGate.refuse takes it in place of a look that failed on the
-    walk of ``path`` (_HolderUnseen). A ``..`` would take the path up from
-    where a link led, which the spelling doesn't show. anton's
-    ``_top_on_the_path_as_spelled`` does the same.
+    walk of ``path`` (_HolderUnseen). A path that holds a ``..`` gives
+    None, as anton's ``_top_on_the_path_as_spelled`` and cowork's
+    ``topOnThePathAsSpelled`` give, so the three start gates refuse such a
+    path with the same words. cowork's normalizes the path, and that would
+    take a ``..`` up from where a link led, which the spelling doesn't
+    show. This one compares the names as they are, so the only top it
+    would take there is one at or above a folder the path names before its
+    first ``..``, which the kernel's lookup of the path passes. The start is
+    refused either way, with the failed look's words in place of the words
+    that name that top.
     """
     if not path.is_absolute() or ".." in path.parts:
         return None
