@@ -12427,6 +12427,53 @@ def test_a_desktop_task_move_lands_only_in_a_private_anton_of_the_users(tmp_path
 
 
 @posix_only
+@pytest.mark.usefixtures("desktop", "cleanup_tmp_projects")
+@pytest.mark.parametrize("case", ["no-anton", "another-accounts-anton", "another-accounts-entry-in-the-source"])
+def test_a_desktop_give_back_of_an_artifact_lands_only_in_a_private_anton_of_the_users(tmp_path, monkeypatch, case):
+    # Giving an artifact back to its owner's own project moves its folder
+    # from one project's .anton into another's, as a task's move does, so it
+    # takes the same checks: the source's .anton is checked first, and the
+    # destination's is made private and checked before anything lands in it.
+    from sqlmodel import Session
+
+    from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+    from cowork.db.session import get_engine
+    from cowork.services.task_objects import TaskObjectService
+    from tests.test_artifact_ownership import make_project, write_artifact
+
+    source, target = make_project(tmp_path, None), make_project(tmp_path, None)
+    folder = write_artifact(Path(source.path) / ".anton" / "artifacts", "report")
+    target_anton = Path(target.path) / ".anton"
+    if case == "another-accounts-anton":
+        target_anton.mkdir()
+        theirs = target_anton.stat()
+        real_fstat = os.fstat
+
+        def fstat(fd):
+            st = real_fstat(fd)
+            return with_uid(st, OTHER_UID) if (st.st_dev, st.st_ino) == (theirs.st_dev, theirs.st_ino) else st
+
+        monkeypatch.setattr(os, "fstat", fstat)
+    elif case == "another-accounts-entry-in-the-source":
+        report_entries_as_another_accounts(monkeypatch, "index.html")
+    umask = os.umask(0o022)
+    try:
+        with Session(get_engine(get_app_settings().database.uri)) as raw:
+            moved_to = TaskObjectService(ScopedSession(raw, LOCAL_SCOPE)).give_back_artifact(source, target, "report")
+    finally:
+        os.umask(umask)
+
+    if case == "no-anton":
+        assert moved_to == "report"
+        assert _mode(target_anton) == 0o700
+        assert (target_anton / "artifacts" / "report" / "index.html").is_file()
+    else:
+        assert moved_to is None
+        assert (folder / "index.html").is_file()
+        assert not (target_anton / "artifacts").exists()
+
+
+@posix_only
 @pytest.mark.usefixtures("desktop")
 def test_a_desktop_comparison_side_gets_a_private_anton(project, tmp_path):
     from cowork.services.comparisons import copy_project_files

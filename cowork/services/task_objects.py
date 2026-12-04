@@ -339,43 +339,67 @@ class TaskObjectService:
         index rows and the published page's link. The caller checked who
         owns it. Returns its slug in ``dest``, or None when there was no
         folder to move.
+
+        On the desktop both sides are checked as a task's move checks them
+        (_relocate_artifacts): the source's `.anton` first
+        (check_before_reading), then the destination's, which is made
+        private and held through the move (_destination_artifacts). Either
+        side's refusal leaves the folder in the source, logged with the
+        refusal's case, and returns None.
         """
         from cowork.common.paths import is_child_name
 
         if not is_child_name(slug):
             return None
+        try:
+            check_before_reading(Path(source.path))
+        except PrivateFolderRefused as refused:
+            logger.warning(
+                "Left an artifact in its project: Cowork won't use that project's .anton",
+                extra={"event": "artifact_folder_refused", "reason": refused.reason},
+            )
+            return None
+        except OSError:
+            # A source folder that is gone or can't be read holds nothing to move.
+            return None
         src_folder = _artifacts_base(source) / slug
         if not src_folder.is_dir() or src_folder.is_symlink():
             return None
-        dest_base = _artifacts_base(dest)
-        dest_base.mkdir(parents=True, exist_ok=True)
-        dest_slug = self._move_artifact_folder(source, dest, slug, suffix_id=dest.id)
-        for row in self.session.exec(
-            self.session.select(TaskObject).where(
-                TaskObject.project_id == source.id,
-                TaskObject.kind == KIND_ARTIFACT,
-                TaskObject.ref == slug,
-            )
-        ).all():
-            row.project_id = dest.id
-            row.ref = dest_slug
-            self.session.add(row)
-        self.session.commit()
-        src_root = None
-        if self._org_mode:
-            from cowork.services.artifact_ownership import project_root_source
+        try:
+            with _destination_artifacts(dest) as dest_base:
+                dest_slug = self._move_artifact_folder(source, dest, slug, suffix_id=dest.id)
+                for row in self.session.exec(
+                    self.session.select(TaskObject).where(
+                        TaskObject.project_id == source.id,
+                        TaskObject.kind == KIND_ARTIFACT,
+                        TaskObject.ref == slug,
+                    )
+                ).all():
+                    row.project_id = dest.id
+                    row.ref = dest_slug
+                    self.session.add(row)
+                self.session.commit()
+                src_root = None
+                if self._org_mode:
+                    from cowork.services.artifact_ownership import project_root_source
 
-            src_root = project_root_source(source)
-        self._follow_moved_folders(
-            source,
-            dest,
-            src_root=src_root,
-            rekeys=[(slug, dest_slug)] if self._org_mode else [],
-            moved_folders=[(src_folder, dest_base / dest_slug)],
-            actor=str(self.session.scope.user_id),
-            conversation_id=None,
-        )
-        return dest_slug
+                    src_root = project_root_source(source)
+                self._follow_moved_folders(
+                    source,
+                    dest,
+                    src_root=src_root,
+                    rekeys=[(slug, dest_slug)] if self._org_mode else [],
+                    moved_folders=[(src_folder, dest_base / dest_slug)],
+                    actor=str(self.session.scope.user_id),
+                    conversation_id=None,
+                )
+                return dest_slug
+        except PrivateFolderRefused as refused:
+            logger.warning(
+                "Left an artifact in its project: Cowork won't use the destination project's .anton",
+                extra={"event": "artifact_folder_refused", "reason": refused.reason},
+            )
+            return None
 
     def _move_artifact_folder(self, source: Project, dest: Project, slug: str, *, suffix_id: UUID) -> str:
         """Move ``slug``'s folder from ``source``'s artifacts into ``dest``'s
