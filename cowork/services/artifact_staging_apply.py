@@ -16,14 +16,18 @@ import hashlib
 import json
 import logging
 import os
+import re
 import stat
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
 from anton.core.artifacts import staging_contract as sc
+from anton.core.artifacts.models import canonical_artifact_id
 
 from cowork.common.logger import log_context
 from cowork.common.paths import (
@@ -66,6 +70,14 @@ logger = logging.getLogger(__name__)
 TMP_DIRNAME = "commit-tmp"
 #: A temporary folder this old belongs to no running commit.
 TMP_MAX_AGE_S = 600
+#: A new artifact is built under this hidden name in the shared root, then renamed into place.
+NEW_PREFIX = ".commit-new-"
+#: `<artifacts>/.commit-id-<id[:8]>.lock`: held while a new artifact's id is
+#: checked and the artifact moved into place, so two creates of one id take turns.
+ID_LOCK_PREFIX = ".commit-id-"
+ID_LOCK_WAIT_S = 5.0
+#: The lock is held for milliseconds; one this old was left by a stopped server.
+ID_LOCK_STALE_S = 60.0
 #: artifact_lock takes a lock older than 30 s for a crashed holder's.
 LOCK_REFRESH_S = 5.0
 
@@ -619,6 +631,174 @@ def _shared_folder_exists(root: PinnedDir, slug: str) -> bool:
     return True
 
 
+def _drop_stale_new(root: PinnedDir) -> None:
+    """Remove hidden folders of new artifacts older than TMP_MAX_AGE_S, left
+    by a server that stopped while it built one."""
+    now = time.time()
+    with dir_scandir(root) as entries:
+        names = [entry.name for entry in entries if entry.name.startswith(NEW_PREFIX)]
+    for name in names:
+        try:
+            found = dir_lstat(root, name)
+            if now - found.st_mtime <= TMP_MAX_AGE_S:
+                continue
+            if stat.S_ISDIR(found.st_mode):
+                dir_rmtree(root, name)
+            else:
+                dir_unlink(root, name)
+        except OSError:
+            continue
+
+
+_CANONICAL_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _check_new_id(slug: str, staged_metadata: dict) -> None:
+    """A new artifact's id must be canonical and match the id suffix anton
+    put on its slug, `<name>-<id[:8]>`, or `<name>-<id[:8]>-<n>` after a
+    name collision: the pod must not give it another artifact's id."""
+    artifact_id = staged_metadata.get("id")
+    if not (isinstance(artifact_id, str) and _CANONICAL_ID.fullmatch(artifact_id)):
+        raise StagingRefused("the new artifact's id does not match its folder name")
+    if not _named_for(slug, artifact_id[:8]):
+        raise StagingRefused("the new artifact's id does not match its folder name")
+
+
+def _named_for(name: str, prefix: str) -> bool:
+    """Whether ``name`` carries the id suffix ``prefix`` the way anton names
+    a folder: `<name>-<prefix>` or `<name>-<prefix>-<n>`."""
+    parts = name.split("-")
+    # An id prefix of digits only looks like a counter: compare it as it stands first.
+    plain = len(parts) > 1 and parts[-1] == prefix
+    counted = len(parts) > 2 and parts[-1].isdigit() and parts[-2] == prefix
+    return plain or counted
+
+
+@contextmanager
+def _id_lock(root: PinnedDir, prefix: str) -> Iterator[None]:
+    """Hold `.commit-id-<prefix>.lock` in the shared root. Raises
+    TimeoutError (the commit answers failed) when another commit holds it
+    past ID_LOCK_WAIT_S; takes over a lock older than ID_LOCK_STALE_S."""
+    name = f"{ID_LOCK_PREFIX}{prefix}.lock"
+    deadline = time.monotonic() + ID_LOCK_WAIT_S
+    while True:
+        try:
+            fd = dir_open(root, name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            try:
+                if time.time() - dir_lstat(root, name).st_mtime > ID_LOCK_STALE_S:
+                    dir_unlink(root, name)
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(name) from None
+            time.sleep(0.05)
+            continue
+        os.close(fd)
+        break
+    try:
+        yield
+    finally:
+        try:
+            dir_unlink(root, name)
+        except OSError:
+            pass
+
+
+def _id_taken(root: PinnedDir, slug: str, artifact_id: str) -> bool:
+    """Whether another folder of the shared root holds ``artifact_id``. Only
+    folders named for that id are read: a commit names every new folder so,
+    and a folder named otherwise (made before staging) is not checked. A
+    candidate that is a link, whose metadata.json can't be read, or whose id
+    is not a full one counts as holding it; a folder without metadata.json
+    holds no artifact."""
+    prefix = artifact_id[:8]
+    with dir_scandir(root) as entries:
+        names = sorted(entry.name for entry in entries if entry.name != slug and _named_for(entry.name, prefix))
+    for name in names:
+        try:
+            found = dir_lstat(root, name)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(found.st_mode):
+            return True
+        if not stat.S_ISDIR(found.st_mode):
+            continue
+        folder = open_pinned_child(root, name)
+        try:
+            held = read_json_object(folder, METADATA, sc.STATE_FILE_MAX_BYTES)
+        except StagingRefused:
+            return True
+        finally:
+            folder.close()
+        if held is None:
+            continue
+        try:
+            if canonical_artifact_id(str(held.get("id"))) == artifact_id:
+                return True
+        except ValueError:
+            # No id, or a short legacy one that anton widens from the same eight characters.
+            return True
+    return False
+
+
+def _commit_new(*, staged: PinnedDir, root: PinnedDir, slug: str, plan: _Plan, staged_metadata: dict) -> _Done:
+    """Build a new artifact under a hidden name and move it into place in one
+    rename. Listings take a folder for an artifact only once it holds
+    metadata.json, which goes in last. The rename replaces an empty folder
+    that stands at the slug, as expected: it holds nothing to lose."""
+    _check_new_id(slug, staged_metadata)
+    # Checked before anything is built: a refusal after the rename would leave
+    # a folder under the slug without its metadata.json.
+    metadata = _encoded_metadata(merge_metadata(None, staged_metadata, {}, new=True))
+    _drop_stale_new(root)
+    hidden = f"{NEW_PREFIX}{uuid.uuid4().hex}"
+    os.mkdir(hidden, 0o755, dir_fd=root.fd)
+    done = _Done()
+    moved = False
+    try:
+        building = open_pinned_child(root, hidden)
+        try:
+            for relpath, parts in plan.write:
+                parent = open_chain(building, parts[:-1], create=True)
+                try:
+                    result = _copy_in(staged, parts, parent, parts[-1])
+                finally:
+                    parent.close()
+                # A build that writes only into subfolders still looks alive to _drop_stale_new.
+                os.utime(hidden, dir_fd=root.fd, follow_symlinks=False)
+                if result is None:
+                    continue
+                if result == "special":
+                    done.skipped.append(relpath)
+                    continue
+                done.written[relpath] = result[0]
+        finally:
+            building.close()
+        # Built before the lock, so the lock covers only the check, the rename
+        # and metadata.json: a folder without metadata.json is not read as
+        # holding the id by a create that checks meanwhile.
+        with _id_lock(root, staged_metadata["id"][:8]):
+            if _id_taken(root, slug, staged_metadata["id"]):
+                raise StagingRefused("another artifact already has this id")
+            dir_rename(root, hidden, root, slug)
+            moved = True
+            folder = open_pinned_child(root, slug)
+            try:
+                dir_atomic_write(folder, METADATA, content=metadata, mode=0o644)
+            finally:
+                folder.close()
+    finally:
+        if not moved:
+            try:
+                dir_rmtree(root, hidden)
+            except OSError:
+                pass
+    done.metadata_written = done.metadata_saved = True
+    return done
+
+
 def apply_staged(
     *, staging: PinnedDir, project_path: Path, slug: str, base: StagedBase,
     lists: PathLists | None, expect_existing: bool,
@@ -637,14 +817,19 @@ def apply_staged(
             files=dict(base.files), metadata=dict(base.metadata), base_sha256=base.digest,
         )
         with opened_artifacts_root(project_path) as root:
-            if not _shared_folder_exists(root, slug):
+            exists = _shared_folder_exists(root, slug)
+            if expect_existing and not exists:
                 raise ArtifactGone(slug)
             plan = _plan(slug, staged, reference, lists)
-            done = _commit_existing(
-                staging=staging, staged=staged, root=root,
-                folder_path=Path(project_path) / ".anton" / "artifacts" / slug,
-                slug=slug, plan=plan, reference=reference, staged_metadata=staged_metadata,
-            )
+            if exists:
+                done = _commit_existing(
+                    staging=staging, staged=staged, root=root,
+                    folder_path=Path(project_path) / ".anton" / "artifacts" / slug,
+                    slug=slug, plan=plan, reference=reference, staged_metadata=staged_metadata,
+                )
+            else:
+                plan.take_metadata = True
+                done = _commit_new(staged=staged, root=root, slug=slug, plan=plan, staged_metadata=staged_metadata)
     finally:
         staged.close()
     return _finish(

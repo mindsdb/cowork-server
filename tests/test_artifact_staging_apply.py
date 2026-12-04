@@ -523,3 +523,239 @@ def test_stale_temporary_folders_are_removed_and_fresh_ones_kept(owned):
     _apply(project, conversation)
 
     assert sorted(path.name for path in tmp_root.iterdir()) == ["other-conversation"]
+
+
+def test_a_new_artifact_appears_whole_in_one_rename(tmp_path, monkeypatch):
+    conversation = uuid4()
+    stage(tmp_path, conversation, "fresh-1a2b3c4d", {"index.html": b"new", "README.md": b"# Fresh", "data/x.csv": b"1"},
+          kind=sc.BASE_KIND_CREATE)
+    seen = []
+    copy_in = apply_mod._copy_in
+
+    def watch(*args, **kwargs):
+        seen.append((shared_root(tmp_path) / "fresh-1a2b3c4d").exists())
+        return copy_in(*args, **kwargs)
+
+    monkeypatch.setattr(apply_mod, "_copy_in", watch)
+    applied = _apply(tmp_path, conversation, "fresh-1a2b3c4d", expect_existing=False,
+                     lists=PathLists(changed=("index.html", "README.md", "data/x.csv", "metadata.json"), deleted=()))
+
+    folder = shared_root(tmp_path) / "fresh-1a2b3c4d"
+    assert seen and not any(seen)
+    assert (applied.status, applied.content_changed) == ("saved", True)
+    assert (folder / "index.html").read_bytes() == b"new"
+    assert (folder / "data" / "x.csv").read_bytes() == b"1"
+    assert json.loads((folder / "metadata.json").read_text())["slug"] == "fresh-1a2b3c4d"
+    assert [p.name for p in shared_root(tmp_path).iterdir() if p.name.startswith(".commit-new-")] == []
+
+
+def test_a_failed_new_artifact_leaves_no_folder(tmp_path, monkeypatch):
+    conversation = uuid4()
+    stage(tmp_path, conversation, "fresh-1a2b3c4d", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE)
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(apply_mod, "_copy_in", fail)
+    with pytest.raises(OSError):
+        _apply(tmp_path, conversation, "fresh-1a2b3c4d", expect_existing=False)
+
+    assert list(shared_root(tmp_path).iterdir()) == []
+
+
+def test_an_unwritable_commit_state_keeps_the_saved_artifact(tmp_path):
+    conversation = uuid4()
+    stage(tmp_path, conversation, "fresh-1a2b3c4d", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE)
+    (staging_root(tmp_path, conversation) / sc.COMMITTED_DIRNAME).symlink_to(tmp_path)
+
+    applied = _apply(tmp_path, conversation, "fresh-1a2b3c4d", expect_existing=False)
+
+    assert applied.status == "saved"
+    assert (shared_root(tmp_path) / "fresh-1a2b3c4d" / "index.html").read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("bad_id", ["deadbeef" + "0" * 24, "1a2b3c4d", "1A2B3C4D" + "0" * 24, 7])
+def test_a_new_artifact_needs_the_canonical_id_of_its_folder_name(tmp_path, bad_id):
+    conversation = uuid4()
+    meta = metadata("fresh-1a2b3c4d")
+    meta["id"] = bad_id
+    stage(tmp_path, conversation, "fresh-1a2b3c4d", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE, meta=meta)
+
+    with pytest.raises(StagingRefused):
+        _apply(tmp_path, conversation, "fresh-1a2b3c4d", expect_existing=False)
+
+    assert list(shared_root(tmp_path).iterdir()) == []
+
+
+def test_a_new_artifact_whose_slug_got_a_collision_counter_is_accepted(tmp_path):
+    conversation = uuid4()
+    stage(tmp_path, conversation, "fresh-1a2b3c4d-2", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE)
+
+    applied = _apply(tmp_path, conversation, "fresh-1a2b3c4d-2", expect_existing=False)
+
+    assert applied.status == "saved"
+    assert json.loads((shared_root(tmp_path) / "fresh-1a2b3c4d-2" / "metadata.json").read_text())["id"] == (
+        "1a2b3c4d" + "0" * 24
+    )
+
+
+@pytest.mark.parametrize("slug", ["sales-report-12345678", "sales-report-12345678-3", "untitled-artifact-90210345"])
+def test_an_id_prefix_of_digits_only_is_not_taken_for_a_counter(tmp_path, slug):
+    conversation = uuid4()
+    stage(tmp_path, conversation, slug, {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE)
+
+    applied = _apply(tmp_path, conversation, slug, expect_existing=False)
+
+    assert applied.status == "saved"
+    assert (shared_root(tmp_path) / slug / "index.html").exists()
+
+
+def test_a_new_artifact_never_takes_title_or_stable_id_from_staging(tmp_path):
+    conversation = uuid4()
+    meta = metadata("fresh-1a2b3c4d", title="forged", stableId="someone-elses")
+    stage(tmp_path, conversation, "fresh-1a2b3c4d", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE, meta=meta)
+
+    _apply(tmp_path, conversation, "fresh-1a2b3c4d", expect_existing=False)
+
+    written = json.loads((shared_root(tmp_path) / "fresh-1a2b3c4d" / "metadata.json").read_text())
+    assert "title" not in written and "stableId" not in written
+    assert written["id"] == "1a2b3c4d" + "0" * 24
+
+
+def test_a_new_artifacts_metadata_past_the_limit_is_refused_before_anything_is_built(tmp_path, monkeypatch):
+    conversation = uuid4()
+    slug = "fresh-1a2b3c4d"
+    meta = metadata(slug)
+    meta["tags"] = ["a"] * 100
+    # Fits as written by the pod (compact), not once indented for the shared root.
+    monkeypatch.setattr(sc, "STATE_FILE_MAX_BYTES", len(json.dumps(meta)) + 200)
+    stage(tmp_path, conversation, slug, {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE, meta=meta)
+
+    with pytest.raises(StagingRefused):
+        _apply(tmp_path, conversation, slug, expect_existing=False)
+
+    assert list(shared_root(tmp_path).iterdir()) == []
+
+
+def test_stale_hidden_folders_of_new_artifacts_are_removed(tmp_path):
+    conversation = uuid4()
+    hidden = shared_root(tmp_path) / ".commit-new-old"
+    hidden.mkdir()
+    os.utime(hidden, (time.time() - 3600, time.time() - 3600))
+    fresh_hidden = shared_root(tmp_path) / ".commit-new-running"
+    fresh_hidden.mkdir()
+    stage(tmp_path, conversation, "fresh-1a2b3c4d", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE)
+
+    _apply(tmp_path, conversation, "fresh-1a2b3c4d", expect_existing=False)
+
+    assert not hidden.exists() and fresh_hidden.exists()
+
+
+def _leftovers(project) -> list[str]:
+    return [p.name for p in shared_root(project).iterdir() if p.name.startswith((".commit-new-", ".commit-id-"))]
+
+
+def test_a_new_artifact_with_an_id_another_folder_holds_is_refused(tmp_path):
+    conversation = uuid4()
+    shared_artifact(tmp_path, "report-1a2b3c4d", {"index.html": b"v1"})
+    stage(tmp_path, conversation, "copy-1a2b3c4d", {"index.html": b"copy"}, kind=sc.BASE_KIND_CREATE)
+
+    with pytest.raises(StagingRefused, match="another artifact already has this id"):
+        _apply(tmp_path, conversation, "copy-1a2b3c4d", expect_existing=False)
+
+    assert not (shared_root(tmp_path) / "copy-1a2b3c4d").exists()
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_new_artifact_next_to_a_folder_with_its_suffix_but_another_id_is_saved(tmp_path):
+    conversation = uuid4()
+    other = metadata("report-1a2b3c4d")
+    other["id"] = "1a2b3c4d" + "f" * 24
+    shared_artifact(tmp_path, "report-1a2b3c4d", {"index.html": b"v1"}, meta=other)
+    stage(tmp_path, conversation, "copy-1a2b3c4d", {"index.html": b"copy"}, kind=sc.BASE_KIND_CREATE)
+
+    applied = _apply(tmp_path, conversation, "copy-1a2b3c4d", expect_existing=False)
+
+    assert applied.status == "saved"
+    assert _leftovers(tmp_path) == []
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "short_id", "link"])
+def test_a_folder_named_for_the_id_that_cant_be_read_counts_as_holding_it(tmp_path, damage):
+    conversation = uuid4()
+    if damage == "link":
+        (shared_root(tmp_path)).mkdir(parents=True, exist_ok=True)
+        (shared_root(tmp_path) / "report-1a2b3c4d").symlink_to(tmp_path)
+    else:
+        folder = shared_artifact(tmp_path, "report-1a2b3c4d", {"index.html": b"v1"})
+        if damage == "corrupt":
+            (folder / "metadata.json").write_text("{not json")
+        else:
+            meta = json.loads((folder / "metadata.json").read_text())
+            meta["id"] = "1a2b3c4d"
+            (folder / "metadata.json").write_text(json.dumps(meta))
+    stage(tmp_path, conversation, "copy-1a2b3c4d", {"index.html": b"copy"}, kind=sc.BASE_KIND_CREATE)
+
+    with pytest.raises(StagingRefused):
+        _apply(tmp_path, conversation, "copy-1a2b3c4d", expect_existing=False)
+
+    assert not (shared_root(tmp_path) / "copy-1a2b3c4d").exists()
+
+
+def test_a_folder_named_for_the_id_without_metadata_is_not_an_artifact(tmp_path):
+    conversation = uuid4()
+    (shared_root(tmp_path) / "report-1a2b3c4d").mkdir(parents=True)
+    stage(tmp_path, conversation, "copy-1a2b3c4d", {"index.html": b"copy"}, kind=sc.BASE_KIND_CREATE)
+
+    assert _apply(tmp_path, conversation, "copy-1a2b3c4d", expect_existing=False).status == "saved"
+
+
+def test_a_held_id_lock_makes_the_create_fail_and_leaves_nothing(tmp_path, monkeypatch):
+    conversation = uuid4()
+    monkeypatch.setattr(apply_mod, "ID_LOCK_WAIT_S", 0.1)
+    shared_root(tmp_path).mkdir(parents=True, exist_ok=True)
+    (shared_root(tmp_path) / ".commit-id-1a2b3c4d.lock").write_text("other replica")
+    stage(tmp_path, conversation, "fresh-1a2b3c4d", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE)
+
+    with pytest.raises(TimeoutError):
+        _apply(tmp_path, conversation, "fresh-1a2b3c4d", expect_existing=False)
+
+    assert not (shared_root(tmp_path) / "fresh-1a2b3c4d").exists()
+    assert _leftovers(tmp_path) == [".commit-id-1a2b3c4d.lock"]
+
+
+def test_a_stale_id_lock_is_taken_over_and_released(tmp_path):
+    conversation = uuid4()
+    shared_root(tmp_path).mkdir(parents=True, exist_ok=True)
+    stale = shared_root(tmp_path) / ".commit-id-1a2b3c4d.lock"
+    stale.write_text("crashed replica")
+    os.utime(stale, (time.time() - 3600, time.time() - 3600))
+    stage(tmp_path, conversation, "fresh-1a2b3c4d", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE)
+
+    assert _apply(tmp_path, conversation, "fresh-1a2b3c4d", expect_existing=False).status == "saved"
+    assert _leftovers(tmp_path) == []
+
+
+def test_two_creates_of_one_id_save_only_the_first(tmp_path, monkeypatch):
+    first, second = uuid4(), uuid4()
+    monkeypatch.setattr(apply_mod, "ID_LOCK_WAIT_S", 0.1)
+    stage(tmp_path, first, "report-1a2b3c4d", {"index.html": b"one"}, kind=sc.BASE_KIND_CREATE)
+    stage(tmp_path, second, "copy-1a2b3c4d", {"index.html": b"two"}, kind=sc.BASE_KIND_CREATE)
+    taken = apply_mod._id_taken
+    inside = []
+
+    def checked_twice(root, slug, artifact_id):
+        # The second create runs while the first holds the lock: it must wait, not pass.
+        if not inside:
+            inside.append(slug)
+            with pytest.raises(TimeoutError):
+                _apply(tmp_path, second, "copy-1a2b3c4d", expect_existing=False)
+        return taken(root, slug, artifact_id)
+
+    monkeypatch.setattr(apply_mod, "_id_taken", checked_twice)
+    assert _apply(tmp_path, first, "report-1a2b3c4d", expect_existing=False).status == "saved"
+    monkeypatch.setattr(apply_mod, "_id_taken", taken)
+
+    with pytest.raises(StagingRefused):
+        _apply(tmp_path, second, "copy-1a2b3c4d", expect_existing=False)
+    assert not (shared_root(tmp_path) / "copy-1a2b3c4d").exists()
