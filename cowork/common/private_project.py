@@ -1911,7 +1911,12 @@ class StartGate:
         get_app_settings in cowork.common.settings.app_settings), and the
         gate looks at each folder above a top, and at each folder of the
         walk's way it compares with one, at most once in all of them
-        (same_entry).
+        (same_entry). A look that failed refuses the start only once every
+        folder of the call is walked and none is refused by a top, since
+        that refusal names what to unmount, where a failed look can only say
+        to start Cowork again. A top at, above or inside the folder by its
+        path as given, which needs no look, refuses it in place of a failed
+        look on its walk (_top_on_the_path_as_spelled).
 
         Another account names a mount it makes inside a data folder, so the
         refusal shows each path in one line (_shown_in_one_line), and quotes
@@ -1923,19 +1928,17 @@ class StartGate:
         make it, quoted the same way in the ``mkdir`` command it gives
         (_START_REFUSED_MAKE_IT_INSTEAD).
         """
+        unseen: tuple[_HolderUnseen, str] | None = None
         for folder in folders:
             shown_folder = _shown_in_one_line(shown_from_home(folder))
             try:
                 reach = _resolve_beside_others_fuse(folder, self)
-            except _HolderUnseen as unseen:
-                raise StartRefused(
-                    _START_REFUSED_HOLDER_UNSEEN.format(
-                        holder=_shown_in_one_line(unseen.holder),
-                        top=_shown_in_one_line(unseen.top),
-                        folder=shown_folder,
-                    ),
-                    reason=UsersFile.MOUNT_UNCHECKED.value,
-                ) from unseen.__cause__
+            except _HolderUnseen as exc:
+                spelled = _top_on_the_path_as_spelled(folder, self.tops)
+                if spelled is None:
+                    unseen = unseen or (exc, shown_folder)
+                    continue
+                reach = _GateReach(real=os.path.join(*folder.parts), top=spelled)
             except OSError as exc:
                 raise StartRefused(
                     _START_REFUSED_FOLDER_UNRESOLVED.format(folder=shown_folder),
@@ -1952,6 +1955,16 @@ class StartGate:
                         missing=shown_missing, mkdir_missing=shlex.quote(shown_missing)
                     )
                 raise StartRefused(message, reason=UsersFile.OTHERS_FUSE.value)
+        if unseen is not None:
+            holder_unseen, shown_folder = unseen
+            raise StartRefused(
+                _START_REFUSED_HOLDER_UNSEEN.format(
+                    holder=_shown_in_one_line(holder_unseen.holder),
+                    top=_shown_in_one_line(holder_unseen.top),
+                    folder=shown_folder,
+                ),
+                reason=UsersFile.MOUNT_UNCHECKED.value,
+            ) from holder_unseen.__cause__
 
     def first_held(self, at: str, candidates: list[_PlacedTop], listings: _Listings) -> _PlacedTop | None:
         """The first of ``candidates`` that the folder the walk stands in at the path ``at`` holds (holds), taking one held with no look first; None when it holds none.
@@ -2411,6 +2424,22 @@ def _at_above_or_inside(top: str, real: str) -> bool:
 def _top_at_above_or_inside(real: str, tops: frozenset[str]) -> str | None:
     """The first of ``tops``, in order, that is the path ``real``, a folder above it or an entry inside it; None when none is."""
     return next((top for top in sorted(tops) if _at_above_or_inside(top, real)), None)
+
+
+def _top_on_the_path_as_spelled(path: Path, tops: frozenset[str]) -> str | None:
+    """The first of ``tops``, in order, at, above or inside the absolute path ``path`` as it is spelled; None when none is, or when the path holds a ``..``.
+
+    The table names each top by the kernel's own path, every name of it a
+    folder rather than a link, so a top whose path starts with ``path``,
+    name for name, sits inside the folder ``path`` names, with no look at
+    all. StartGate.refuse takes it in place of a look that failed on the
+    walk of ``path`` (_HolderUnseen). A ``..`` would take the path up from
+    where a link led, which the spelling doesn't show. anton's
+    ``_top_on_the_path_as_spelled`` does the same.
+    """
+    if not path.is_absolute() or ".." in path.parts:
+        return None
+    return _top_at_above_or_inside(os.path.join(*path.parts), tops)
 
 
 def _top_held_at_above_or_inside(at: str, real: str, gate: StartGate, listings: _Listings) -> str | None:

@@ -10757,6 +10757,68 @@ def test_a_full_walks_end_refuses_by_a_top_it_holds_with_no_look_whatever_the_or
 
 
 @posix_only
+def test_a_failed_look_on_one_folders_walk_gives_way_to_another_accounts_mount_at_a_later_folder(tmp_path, monkeypatch):
+    # The walk to the Cowork home <base>/homes/user/.cowork, behind a
+    # <base>/homes the user may search but not list, needs a look at another
+    # account's home folder <base>/homes/someone-else, which fails with EIO.
+    # The data vault, judged in the same call, sits at another account's
+    # mount at <base>/data/vault. The start is refused by that mount, with
+    # the words that say to unmount it, since a refusal for the failed look
+    # could only say to start Cowork again, and the next start would meet
+    # the mount. Before, the failed look refused the start at once, before
+    # the gate judged the vault.
+    base = Path(os.path.realpath(tmp_path))
+    monkeypatch.setenv("HOME", str(base / "elsewhere"))
+    home = base / "homes" / "user" / ".cowork"
+    home.mkdir(parents=True)
+    (base / "homes" / "someone-else" / "x").mkdir(parents=True)
+    vault = base / "data" / "vault"
+    vault.mkdir(parents=True)
+    _listing_of(monkeypatch, base / "homes", PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, base / "homes" / "someone-else", errno.EIO)
+    gate = private_project.StartGate(tops=frozenset({str(base / "homes" / "someone-else" / "x"), str(vault)}))
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        gate.refuse([home, vault])
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code.startswith(
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {vault} sits at, above or "
+        f"inside {vault}, which Cowork keeps private to you."
+    )
+
+
+@posix_only
+def test_a_failed_look_on_a_folders_walk_gives_way_to_another_accounts_mount_its_own_path_shows_inside_it(
+    tmp_path, monkeypatch
+):
+    # The walk to the Cowork home <base>/user/.cowork, behind a <base> the
+    # user may search but not list, needs a look at another account's home
+    # folder <base>/someone-else, whose mount at <base>/someone-else/x may
+    # sit at an entry of <base>/user, and that look fails with EIO before
+    # the walk reaches the Cowork home. Another account's mount at
+    # <base>/user/.cowork/sub sits inside the Cowork home by the path the
+    # gate was given, which the table's own paths show with no look, so
+    # that mount refuses the start, with the words that say to unmount it.
+    # Before, the failed look refused the start with words that said only
+    # to start Cowork again.
+    base, home, _top, _looked = _beside_another_accounts_home_behind_an_unlisted_folder(
+        tmp_path, monkeypatch, top_name="x", users_folder_lists=[], error=errno.EIO
+    )
+    inside = home / "sub"
+    inside.mkdir()
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(base / "someone-else" / "x"), str(inside)})).refuse([home])
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code.startswith(
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {inside} sits at, above or "
+        f"inside {home}, which Cowork keeps private to you."
+    )
+
+
+@posix_only
 def test_the_start_gate_keeps_a_failed_look_for_the_rest_of_the_start(tmp_path, monkeypatch):
     # Two of another account's mounts at <base>/someone-else/x and
     # <base>/someone-else/y may each sit at an entry of the user's
