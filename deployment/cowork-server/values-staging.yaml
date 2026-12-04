@@ -76,7 +76,7 @@ deployment:
     # Shows the organization picker. The expected-organization boundary refuses
     # a mismatched tab whatever this says; see README.md.
     - name: COWORK_ORGANIZATION_SWITCH_ENABLED
-      value: "true"
+      value: "false"
 
     # Lets an artifact's owner publish it as a public website from the Share
     # panel. mindshub_services needs ArtifactWebsites=on too; see README.md.
