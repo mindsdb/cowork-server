@@ -16,6 +16,7 @@ from cowork.schemas.schedules import AttemptOutcome, RunStatus
 from cowork.services.projects import GENERAL_PROJECT_ID
 from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession
 from cowork.services.schedules import ScheduleRunService, ScheduleService
+from tests.support.db_rows import delete_projects
 
 #: The member a schedule in an organization belongs to (_execute_with_terminal).
 ORG_SCHEDULE_OWNER = "u-schedule-owner"
@@ -1429,10 +1430,9 @@ def test_execute_schedule_derives_service_principal_in_org_mode(monkeypatch, gra
         s = get_open_session()
         scoped_s = ScopedSession(s, SYSTEM_SCOPE)
         ScheduleService(scoped_s).delete_schedule(schedule_id)
-        project_row = scoped_s.get(Project, project.id)
-        if project_row is not None:
-            scoped_s.delete(project_row)
-            s.commit()
+        # With the conversation the run made under it.
+        delete_projects(s, project_ids=[project.id])
+        s.commit()
         s.close()
         monkeypatch.delenv("COWORK_TENANCY_MODE", raising=False)
         get_app_settings.cache_clear()

@@ -470,6 +470,9 @@ class ConnectionSummaryResponse(BaseModel):
     # connections are left shared, another person's base-vault entry the caller
     # didn't create (LayeredDataVault.is_shared).
     shared: bool = False
+    # A member's custom MCP server in org mode: the address auth stored, which
+    # the web panel shows. None for every other connection.
+    server_url: str | None = None
     # How it was connected ("mcp", "browser_oauth_builtin", ...), and for an
     # MCP connection its tool access ("read" | "write" | "none"), so the card
     # can show the access without fetching each connection's detail.
@@ -562,6 +565,18 @@ class OAuthStartRequest(BaseModel):
     client_id: str = ""
     client_secret: str = ""
     extra_fields: dict[str, str] = Field(default_factory=dict)
+
+
+class OAuthFinishRequest(BaseModel):
+    """The one-time completion id auth put in the finish page's address fragment.
+
+    Only bounded here: auth decides whether it is a valid id and answers any
+    other with 410 ``expired``, so the finish page shows one message for both.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    completion: str = Field(max_length=256)
 
 
 class OAuthStartResponse(BaseModel):

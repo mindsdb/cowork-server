@@ -33,7 +33,6 @@ from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import quote
 
 from cowork.code_sandbox import backends_off_message, build_cell_sandbox, code_sandbox_on
-from cowork.common.minds_tls import minds_ssl_verify
 from cowork.docs.store import DOC_HTML, is_doc_primary
 from cowork.common.paths import (
     O_NOFOLLOW,
@@ -1142,37 +1141,9 @@ def _unpublish_identifier(
     identifier: str, entry: dict, *, api_key: str, publish_url: str
 ) -> None:
     """Revoke one known remote identifier without reopening a local path."""
-    if not api_key:
-        raise ValueError("Unpublishing requires an API key")
-    try:
-        from anton.publisher import unpublish
-    except Exception as exc:
-        from cowork.services.publish import PublisherUnavailable
+    from cowork.services.publish import unpublish_identifier
 
-        raise PublisherUnavailable("Anton publisher is unavailable") from exc
-
-    ssl_verify = minds_ssl_verify()
-    try:
-        unpublish(
-            identifier,
-            api_key=api_key,
-            publish_url=publish_url,
-            ssl_verify=ssl_verify,
-        )
-    except Exception as exc:
-        from cowork.services.publish import classify_upload_error
-
-        classify_upload_error(exc)
-        message = str(exc) or "Unpublishing failed."
-        if "404" in message or "not found" in message.lower():
-            logger.warning(
-                "orphaned_publish identifier=%s url=%s reason=unpublish_404",
-                identifier,
-                entry.get("url", ""),
-            )
-            return
-        logger.exception("Unpublishing failed (identifier=%s)", identifier)
-        raise RuntimeError(f"Unpublishing failed: {message}") from exc
+    unpublish_identifier(identifier, entry, api_key=api_key, publish_url=publish_url)
 
 
 class _PageToTakeDown(NamedTuple):

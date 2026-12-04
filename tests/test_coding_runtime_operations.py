@@ -160,7 +160,7 @@ def test_control_plane_refuses_to_fall_back_to_an_older_worker(name: str) -> Non
     control = Mock()
     control.store.get_run.return_value.status = RunStatus.ready
     control.wait_for_command.return_value.error = "The selected computer does not support that operation"
-    remote = RemoteExecutionCoordinator(control, Mock(), Mock(), Mock())
+    remote = RemoteExecutionCoordinator(control, Mock(), Mock(), Mock(), Mock())
     session = SimpleNamespace(run_id="run-ops", effective_permission_mode=PermissionMode.read_only, network_access=False)
 
     with pytest.raises(RuntimeError, match="Update Cowork on the selected execution computer"):

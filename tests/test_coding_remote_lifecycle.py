@@ -8,8 +8,8 @@ import pytest
 
 from tests.support.coding.service_fakes import CREDS, FakeEngine, repository, service_with
 
-from cowork.coding.contracts import PermissionMode, SessionCreateRequest, SessionStatus, TaskCapability
-from cowork.coding.control_models import ComputerCapabilities, RuntimeCommand, RuntimeEvent
+from cowork.coding.contracts import SessionCreateRequest, SessionStatus, TaskCapability
+from cowork.coding.control_models import ComputerCapabilities, RunStatus, RuntimeCommand, RuntimeEvent
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.project_models import ProjectCreateRequest, RepositoryResource
 from cowork.coding.runtime_client import RuntimeIdentity
@@ -203,14 +203,20 @@ def test_worker_redelivery_applies_a_workspace_event_whose_first_application_fai
     assert session.run_status == "completed"
 
 
-def test_remote_plan_lease_has_the_effective_read_only_permission(tmp_path: Path) -> None:
+def test_a_queued_remote_plan_run_gets_no_lease(tmp_path: Path) -> None:
+    """Plan mode never runs on another computer, so a Plan run queued for a
+    worker closes instead of handing the worker an engine lease."""
     service, computer, task = connected_task(tmp_path, FakeEngine())
     service.store.update_session(task.id, lambda session: setattr(session, "task_mode", "plan"))
+    run_id = service.store.load_session(task.id).run_id
+    assert run_id
 
     lease = service.remote.acquire_lease(computer.id)
 
-    assert lease is not None
-    assert lease.execution.permission_mode == PermissionMode.read_only
+    assert lease is None
+    run = service.control.store.get_run(run_id)
+    assert run.status == RunStatus.failed
+    assert run.last_error == "Plan mode requires a workspace on this computer."
 
 
 def test_redelivery_after_a_crash_between_event_and_sequence_writes_appends_once(tmp_path: Path) -> None:
