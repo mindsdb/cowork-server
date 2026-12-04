@@ -111,6 +111,15 @@ from anton.core.artifacts.staging_contract import COMMIT_TOOL_NAME, STAGING_ACK_
 from cowork.services.artifact_commit import StagingTurn
 from cowork.services.artifact_staging_messages import not_saved_lines, owner_names
 from cowork.services.artifact_staging_pending import hold_pending
+from cowork.services.artifact_staging_retry import (
+    BUSY_CODE as STAGING_BUSY_CODE,
+    BUSY_MESSAGE as STAGING_BUSY_MESSAGE,
+    RETRY_MESSAGE as STAGING_RETRY_MESSAGE,
+    RETRY_PHASE as STAGING_RETRY_PHASE,
+    StagingRemainderBusy,
+    retry_staging_before_turn,
+    staging_has_remainder,
+)
 from cowork.services.artifact_staging_turn_end import StagingOutcome, commit_turn_staging, controller_stopped
 from cowork.turnqueue.commit_tool import CommitTool, start_commit_tool
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
@@ -3646,6 +3655,23 @@ class ResponsesHandler:
                             "folder; its pod gets no doc tools",
                             extra=log_context(request_id=corr, conversation_id=conv_id),
                         )
+            if (
+                artifacts is not None and scope.org_mode and artifacts.project_id
+                and artifacts.project_path is not None and scope.user_id
+                and await run_efs(
+                    partial(staging_has_remainder, artifacts.project_path, conv_id), scope=scope, deadline=False,
+                )
+            ):
+                # An earlier turn left staged changes; they land before this turn's snapshot.
+                yield StreamTaskProgress(phase=STAGING_RETRY_PHASE, message=STAGING_RETRY_MESSAGE)
+                try:
+                    await retry_staging_before_turn(StagingTurn(
+                        scope=scope, conversation_id=conv_id, project_id=artifacts.project_id,
+                        project_path=artifacts.project_path, artifacts_base=artifacts.base, user_id=scope.user_id,
+                    ))
+                except StagingRemainderBusy:
+                    failure.update({"message": STAGING_BUSY_MESSAGE, "code": STAGING_BUSY_CODE})
+                    raise _RemoteTurnFailed()
             # The slugs of other members' artifacts, for the pod's agent to refuse.
             foreign_artifacts: list[str] | None = None
             if artifacts is not None:

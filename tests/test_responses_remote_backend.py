@@ -4882,7 +4882,7 @@ async def test_a_failed_owner_read_sends_no_list_and_the_turn_runs(monkeypatch, 
 
 async def _staging_turn(
     monkeypatch, tmp_path, replies, *, outcome=None, stopped=True, staging="true",
-    remote_docs=False, doc_slugs=(), stop_during_commit=False, flag=False, told=None,
+    remote_docs=False, doc_slugs=(), stop_during_commit=False, flag=False, told=None, remainder=False, busy=False,
 ):
     """Run a remote turn with artifact staging, every collaborator faked.
     Names later tasks add are patched with raising=False."""
@@ -4984,6 +4984,18 @@ async def _staging_turn(
             yield item
 
     monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
+    from cowork.services.artifact_staging_retry import StagingRemainderBusy
+
+    retried = []
+
+    async def fake_retry(turn):
+        if busy:
+            raise StagingRemainderBusy(str(turn.conversation_id))
+        retried.append(turn)
+
+    if remainder:
+        monkeypatch.setattr(responses_mod, "staging_has_remainder", lambda *args: True)
+        monkeypatch.setattr(responses_mod, "retry_staging_before_turn", fake_retry)
     buffer = _RecBuffer()
     producing = asyncio.ensure_future(handler._produce_remote(
         conv_id=uuid4(), input_text="hi", original_content="hi",
@@ -4993,7 +5005,7 @@ async def _staging_turn(
         await producing
     return SimpleNamespace(
         saved=saved, captured=captured, commits=commits, written=written, waits=waits, started=started,
-        holds=holds, buffer=buffer,
+        holds=holds, buffer=buffer, retried=retried,
     )
 
 
@@ -5224,3 +5236,22 @@ async def test_doc_tool_slugs_join_the_committed_ones(monkeypatch, tmp_path):
 
     assert run.written[0]["touched"] == {"report", "plan-doc"}
     assert "plan-doc" not in run.written[0]["content_edits"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_the_next_turn_retries_the_remainder_before_the_pod_runs(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, _DONE], remainder=True)
+
+    assert len(run.retried) == 1
+    assert "Saving changes from the previous turn" in json.dumps(run.saved["events"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_busy_remainder_refuses_the_turn(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _DONE], remainder=True, busy=True)
+
+    assert run.captured == {}
+    assert any("Changes from the previous turn are still being saved" in frame
+               for frame in run.buffer.frames if isinstance(frame, str))
