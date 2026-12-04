@@ -17,6 +17,7 @@ nothing here.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 from collections.abc import Mapping, Sequence
@@ -28,7 +29,7 @@ from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic.fields import FieldInfo
 
-from cowork.common.settings.app_settings import AppSettings
+from cowork.common.settings.app_settings import AppSettings, read_settings_text
 
 # The desktop app sets these four names in the server's launch environment,
 # in serverSecuritySwitches (src/shared/server-launch.ts in the cowork
@@ -111,6 +112,12 @@ def find_ignored_lines(*, environ: Mapping[str, str], files: Sequence[str | Path
     K, counts too. A switch ``environ`` leaves unset is never ignored: the
     ``.env`` file decides it. A value that settings read as the launched one,
     such as ``True`` for ``true``, is no line.
+
+    Each file is read as every other reader of the home's ``.env`` reads it
+    (read_settings_text): on the desktop it is read checked, so a file
+    another account planted, or a link to one, which the settings leave out
+    too, is never read, and none of its lines or values reaches the log.
+    Elsewhere each file is read by name, as before.
     """
     at = datetime.now(UTC)
     seen: set[Path] = set()
@@ -118,11 +125,15 @@ def find_ignored_lines(*, environ: Mapping[str, str], files: Sequence[str | Path
     for file in files:
         # os.path.realpath, not Path.resolve: a link loop at a .env path is
         # skipped, as settings skip it, rather than stopping the start.
-        path = Path(os.path.realpath(Path(file).expanduser()))
+        named = Path(file).expanduser()
+        path = Path(os.path.realpath(named))
         if path in seen or not path.is_file():
             continue
         seen.add(path)
-        for name, value in dotenv_values(path, encoding="utf-8").items():
+        text = read_settings_text(named)
+        if text is None:
+            continue
+        for name, value in dotenv_values(stream=io.StringIO(text)).items():
             switch = _SWITCHES_BY_FOLDED_NAME.get(name.lower())
             if switch is None or value is None:
                 continue

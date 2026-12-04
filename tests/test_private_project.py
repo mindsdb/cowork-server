@@ -5978,6 +5978,61 @@ def _settings_left_out(caplog) -> list[tuple[str, str, str]]:
 
 
 @posix_only
+@pytest.mark.parametrize("planted", ["another-accounts-file", "link-to-another-accounts-file"])
+def test_a_desktop_starts_check_of_ignored_env_lines_never_reads_an_env_another_account_planted(
+    legacy_home, monkeypatch, caplog, planted
+):
+    # cowork.cli.main lists each .env line that sets a security switch the
+    # launch sets too, with its value, and the lifespan logs that value. On
+    # the desktop the check reads each file checked, as the settings do, so a
+    # file another account planted at the home's .env never reaches that log.
+    from cowork.launch_switches import find_ignored_lines
+
+    env = legacy_home / ".cowork" / ".env"
+    env.parent.mkdir()
+    if planted == "another-accounts-file":
+        env.write_text("COWORK_REQUIRE_AUTH=planted\n", encoding="utf-8")
+        report_identities_as(monkeypatch, env, uid=OTHER_UID)
+    else:
+        elsewhere = legacy_home.parent / "elsewhere.env"
+        elsewhere.write_text("COWORK_REQUIRE_AUTH=planted\n", encoding="utf-8")
+        env.symlink_to(elsewhere)
+        report_identities_as(monkeypatch, elsewhere, uid=OTHER_UID)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[env])
+
+    assert lines == []
+    assert _settings_left_out(caplog) == [
+        (
+            "not_the_users",
+            "~/.cowork/.env",
+            "Left ~/.cowork/.env out of the settings: another account owns it, or it is a link to a file that isn't "
+            "yours. Remove it, or ask an administrator to, and restart Cowork",
+        )
+    ]
+
+
+@posix_only
+def test_a_desktop_starts_check_of_ignored_env_lines_reads_the_users_own_env(legacy_home, monkeypatch, caplog):
+    # The user's own file at the home's .env is read, so its line for a
+    # switch the launch sets is still named.
+    from cowork.launch_switches import find_ignored_lines
+
+    env = legacy_home / ".cowork" / ".env"
+    env.parent.mkdir()
+    env.write_text("COWORK_REQUIRE_AUTH=false\n", encoding="utf-8")
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[env])
+
+    assert [(line.file, line.name, line.value) for line in lines] == [
+        (str(env.resolve()), "COWORK_REQUIRE_AUTH", "false")
+    ]
+    assert _settings_left_out(caplog) == []
+
+
+@posix_only
 @pytest.mark.parametrize(
     "case", ["read-by-others", "read-by-the-users-group", "a-one-name-link-to-the-users-file"]
 )
