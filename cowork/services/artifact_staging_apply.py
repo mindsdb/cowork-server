@@ -13,6 +13,7 @@ new; the next commit of the same slug completes the rest.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import stat
@@ -29,16 +30,19 @@ from cowork.common.paths import (
     O_NOFOLLOW,
     O_NONBLOCK,
     PinnedDir,
+    dir_atomic_write,
     dir_lstat,
     dir_open,
     dir_rename,
     dir_rmtree,
+    dir_scandir,
     dir_unlink,
     open_pinned_child,
     read_bounded,
 )
 from cowork.services.artifact_journal import opened_journal
 from cowork.services.artifact_lock import artifact_lock
+from cowork.services.artifact_staging_metadata import merge_metadata
 from cowork.services.artifact_staging_read import (
     LINK_ERRNOS,
     METADATA,
@@ -211,6 +215,163 @@ def _target_parent(folder: PinnedDir, parts: tuple[str, ...], *, create: bool) -
         raise
 
 
+def _shared_kind(folder: PinnedDir, parts: tuple[str, ...]) -> str:
+    """"missing", "dir" or "other" (a file, a link, a special file) for one
+    path of the shared artifact folder."""
+    parent = _target_parent(folder, parts, create=False)
+    if parent is None:
+        return "missing"
+    try:
+        try:
+            found = dir_lstat(parent, parts[-1])
+        except FileNotFoundError:
+            return "missing"
+        return "dir" if stat.S_ISDIR(found.st_mode) else "other"
+    finally:
+        parent.close()
+
+
+def _blocked(folder: PinnedDir, parts: tuple[str, ...], deleted: set[str]) -> bool:
+    """Whether a link or a file stands where a folder of ``parts`` goes, other
+    than a file this commit deletes first."""
+    for depth in range(1, len(parts)):
+        prefix = parts[:depth]
+        kind = _shared_kind(folder, prefix)
+        if kind == "missing":
+            return False
+        if kind == "other":
+            return "/".join(prefix) not in deleted
+    return False
+
+
+def _check_targets(folder: PinnedDir, plan: _Plan) -> None:
+    """Before anything moves: refuse the artifact when a write would go below
+    a link or a file, and drop a deletion below one (nothing there is the
+    artifact's to delete)."""
+    deleted = {relpath for relpath, _parts in plan.delete}
+    for relpath, parts in plan.write:
+        try:
+            blocked = _blocked(folder, parts, deleted)
+        except TargetRefused:
+            blocked = True
+        if blocked:
+            raise TargetRefused(relpath)
+    kept = []
+    for relpath, parts in plan.delete:
+        try:
+            blocked = _blocked(folder, parts, set())
+        except TargetRefused:
+            blocked = True
+        if not blocked:
+            kept.append((relpath, parts))
+    plan.delete[:] = kept
+
+
+def _unchanged_since(staged: PinnedDir, parts: tuple[str, ...], info: StagedFile) -> bool:
+    found = _staged_stat(staged, parts)
+    return isinstance(found, os.stat_result) and found.st_size == info.size and found.st_mtime_ns == info.mtime_ns
+
+
+def _still_staged(staging: PinnedDir, slug: str) -> bool:
+    """The staged folder and its manifest marker are both still there: a
+    deletion never runs for a slug anton already dropped."""
+    try:
+        if not stat.S_ISDIR(dir_lstat(staging, slug).st_mode):
+            return False
+        manifest = open_pinned_child(staging, sc.MANIFEST_DIRNAME)
+        try:
+            return stat.S_ISREG(dir_lstat(manifest, slug).st_mode)
+        finally:
+            manifest.close()
+    except OSError:
+        return False
+
+
+#: _merged_metadata's answer for a shared metadata.json it can't read.
+_UNREADABLE = "unreadable"
+
+
+def _encoded_metadata(merged: dict) -> bytes:
+    """metadata.json's bytes. Raises StagingRefused for a document that can't
+    be written or would pass sc.STATE_FILE_MAX_BYTES: past that size the next
+    commit could no longer read it."""
+    try:
+        content = (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    except (UnicodeEncodeError, ValueError, RecursionError) as exc:
+        raise StagingRefused("metadata.json can't be written") from exc
+    if len(content) > sc.STATE_FILE_MAX_BYTES:
+        raise StagingRefused(f"metadata.json would be larger than {sc.STATE_FILE_MAX_BYTES} bytes")
+    return content
+
+
+def _merged_metadata(folder: PinnedDir, staged: dict, reference: dict) -> bytes | str | None:
+    """The bytes a commit would write to an existing artifact's
+    metadata.json; None when nothing changes; _UNREADABLE when the shared
+    file is corrupt, a link or too large (the server keys can't be read, and
+    the pod's base and state never stand in for them). Raises
+    StagingRefused when the merged file would be too large."""
+    try:
+        current = read_json_object(folder, METADATA, sc.STATE_FILE_MAX_BYTES)
+    except StagingRefused:
+        current = None
+    if current is None:
+        return _UNREADABLE
+    merged = merge_metadata(current, staged, reference)
+    if merged == current:
+        return None
+    return _encoded_metadata(merged)
+
+
+def _write_metadata(folder: PinnedDir, staged: dict, reference: dict, *, slug: str) -> tuple[bool, bool]:
+    """Write the merged metadata.json under the artifact's lock: (written,
+    saved). A file that can't be read, or one another conversation grew past
+    the limit since the check before the files moved, is left alone and
+    logged once; the files of the turn are already in place."""
+    try:
+        content = _merged_metadata(folder, staged, reference)
+    except StagingRefused as exc:
+        content, why = _UNREADABLE, exc.detail
+    else:
+        why = "the shared file can't be read"
+    if content == _UNREADABLE:
+        logger.warning(
+            "artifact metadata.json left alone: %s", why,
+            extra={"event": "artifact_metadata_unreadable", **log_context(artifact_slug=slug)},
+        )
+        return False, False
+    if content is None:
+        return False, True
+    mode = 0o644
+    try:
+        found = dir_lstat(folder, METADATA)
+        if stat.S_ISREG(found.st_mode):
+            mode = stat.S_IMODE(found.st_mode) or 0o644
+    except OSError:
+        pass
+    dir_atomic_write(folder, METADATA, content=content, mode=mode)
+    return True, True
+
+
+def _drop_stale(tmp_root: PinnedDir) -> None:
+    """Remove temporary folders older than TMP_MAX_AGE_S. A younger one may
+    belong to a commit of the same artifact from another conversation or
+    another replica."""
+    now = time.time()
+    with dir_scandir(tmp_root) as entries:
+        names = [entry.name for entry in entries]
+    for name in names:
+        try:
+            found = dir_lstat(tmp_root, name)
+            if now - found.st_mtime <= TMP_MAX_AGE_S:
+                continue
+            if stat.S_ISDIR(found.st_mode):
+                dir_rmtree(tmp_root, name)
+            else:
+                dir_unlink(tmp_root, name)
+        except OSError:
+            continue
+
+
 def _copy_in(staged: PinnedDir, parts: tuple[str, ...], tmp: PinnedDir, name: str):
     """Copy one staged file into ``tmp/<name>`` from a descriptor opened
     without following a link, with the file's permission bits. Returns
@@ -257,6 +418,7 @@ def _prepare(slug: str, staged: PinnedDir, folder: PinnedDir, plan: _Plan, tmp: 
     """Copy the chosen files into ``tmp``. A file whose content the shared
     root already holds is dropped here. Nothing in the shared root changes.
     Returns (copied, done so far)."""
+    _check_targets(folder, plan)
     copied: list[_Copied] = []
     done = _Done()
     for index, (relpath, parts) in enumerate(plan.write):
@@ -347,13 +509,23 @@ def _replace(
 
         for relpath, parts in plan.delete:
             keep_lock()
-            if not _may_delete(_staged_stat(staged, parts)):
+            if not _still_staged(staging, slug) or not _may_delete(_staged_stat(staged, parts)):
                 continue
-            if _remove_target(folder, parts):
-                done.removed.append(relpath)
+            try:
+                if _remove_target(folder, parts):
+                    done.removed.append(relpath)
+            except TargetRefused:
+                continue
         for item in copied:
             keep_lock()
+            if not _unchanged_since(staged, item.parts, item.staged):
+                # Changed after it was copied: the next commit takes the new version.
+                continue
             _put(folder, tmp, item, done)
+        if plan.take_metadata:
+            done.metadata_written, done.metadata_saved = _write_metadata(
+                folder, staged_metadata, reference.metadata, slug=slug,
+            )
 
 
 def _commit_existing(
@@ -367,7 +539,12 @@ def _commit_existing(
             raise TargetRefused(slug) from exc
         raise
     try:
+        if plan.take_metadata:
+            # A merged file past the size limit is refused before any file moves;
+            # under the lock it is checked again and then only logged.
+            _merged_metadata(folder, staged_metadata, reference.metadata)
         with opened_journal(folder_path, TMP_DIRNAME, create=True) as tmp_root:
+            _drop_stale(tmp_root)
             tmp_name = uuid.uuid4().hex
             os.mkdir(tmp_name, 0o700, dir_fd=tmp_root.fd)
             tmp = open_pinned_child(tmp_root, tmp_name)

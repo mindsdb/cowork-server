@@ -331,3 +331,195 @@ def test_list_mode_limits_refuse_the_whole_artifact(owned, monkeypatch):
     with pytest.raises(StagingRefused):
         _apply(project, conversation, lists=PathLists(changed=("a.txt", "b.txt"), deleted=()))
     assert not (shared / "a.txt").exists()
+
+
+def test_a_forged_id_in_the_staged_metadata_never_reaches_the_shared_root(owned):
+    project, conversation, shared, staged = owned
+    meta = json.loads((staged / "metadata.json").read_text())
+    meta["id"] = "forged"
+    meta["description"] = "new"
+    (staged / "metadata.json").write_text(json.dumps(meta))
+
+    _apply(project, conversation)
+
+    written = json.loads((shared / "metadata.json").read_text())
+    assert written["id"] == "a1b2c3d4"
+    assert written["description"] == "new"
+
+
+def test_list_mode_merges_metadata_only_when_listed(owned):
+    project, conversation, shared, staged = owned
+    meta = json.loads((staged / "metadata.json").read_text())
+    meta["description"] = "new"
+    (staged / "metadata.json").write_text(json.dumps(meta))
+
+    _apply(project, conversation, lists=PathLists(changed=("index.html",), deleted=()))
+    assert "description" not in json.loads((shared / "metadata.json").read_text())
+
+    _apply(project, conversation, lists=PathLists(changed=("metadata.json",), deleted=()))
+    assert json.loads((shared / "metadata.json").read_text())["description"] == "new"
+
+
+def test_a_file_changed_after_preparation_waits_for_the_next_commit(owned, monkeypatch):
+    project, conversation, shared, staged = owned
+    (staged / "index.html").write_bytes(b"v2")
+    prepare = apply_mod._prepare
+
+    def prepare_then_change(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        (staged / "index.html").write_bytes(b"v3-longer")
+        return prepared
+
+    monkeypatch.setattr(apply_mod, "_prepare", prepare_then_change)
+    _apply(project, conversation)
+    assert (shared / "index.html").read_bytes() == b"v1"
+
+    monkeypatch.setattr(apply_mod, "_prepare", prepare)
+    _apply(project, conversation)
+    assert (shared / "index.html").read_bytes() == b"v3-longer"
+
+
+@pytest.mark.parametrize("where", ["folder", "subfolder"])
+def test_a_link_in_place_of_an_artifact_folder_is_refused_before_anything_moves(owned, tmp_path, where):
+    project, conversation, shared, staged = owned
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    if where == "folder":
+        os.rename(shared, tmp_path / "moved")
+        shared.symlink_to(elsewhere)
+    else:
+        (shared / "assets").symlink_to(elsewhere)
+    (staged / "index.html").write_bytes(b"v2")
+    (staged / "assets").mkdir()
+    (staged / "assets" / "a.css").write_bytes(b"a")
+
+    with pytest.raises(TargetRefused):
+        _apply(project, conversation)
+    assert list(elsewhere.iterdir()) == []
+    if where == "subfolder":
+        assert (shared / "index.html").read_bytes() == b"v1"
+
+
+def test_a_deletion_below_a_link_is_dropped_not_refused(owned, tmp_path):
+    project, conversation, shared, staged = owned
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "a.css").parent.mkdir(parents=True)
+    (elsewhere / "a.css").write_bytes(b"theirs")
+    (shared / "assets").symlink_to(elsewhere)
+    (staged / "index.html").write_bytes(b"v2")
+
+    applied = _apply(project, conversation, lists=PathLists(changed=("index.html",), deleted=("assets/a.css",)))
+
+    assert applied.status == "saved"
+    assert (elsewhere / "a.css").read_bytes() == b"theirs"
+
+
+def test_a_link_in_the_shared_root_at_a_file_is_replaced_not_written_through(owned, tmp_path):
+    project, conversation, shared, staged = owned
+    victim = tmp_path / "victim.html"
+    victim.write_bytes(b"victim")
+    (shared / "index.html").unlink()
+    (shared / "index.html").symlink_to(victim)
+    (staged / "index.html").write_bytes(b"v2")
+
+    _apply(project, conversation)
+
+    assert victim.read_bytes() == b"victim"
+    assert not (shared / "index.html").is_symlink()
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "link", "too_large"])
+def test_an_unreadable_shared_metadata_file_is_left_alone_and_the_rest_saved(owned, tmp_path, monkeypatch, caplog, damage):
+    project, conversation, shared, staged = owned
+    # A forged id in the pod-written base must never reach the shared folder.
+    base_file = staging_root(project, conversation) / sc.BASE_DIRNAME / "report.json"
+    base = json.loads(base_file.read_text())
+    base["metadata"]["id"] = "forged-in-base"
+    base_file.write_text(json.dumps(base))
+    victim = tmp_path / "victim.json"
+    victim.write_text("{}")
+    if damage == "corrupt":
+        (shared / "metadata.json").write_text("{not json")
+    elif damage == "link":
+        (shared / "metadata.json").unlink()
+        (shared / "metadata.json").symlink_to(victim)
+    else:
+        monkeypatch.setattr(sc, "STATE_FILE_MAX_BYTES", 4000)
+        (shared / "metadata.json").write_text(json.dumps({"id": "a1b2c3d4", "pad": "x" * 5000}))
+    before = (shared / "metadata.json").read_bytes() if damage != "link" else None
+    (staged / "index.html").write_bytes(b"v2")
+    staged_meta = json.loads((staged / "metadata.json").read_text())
+    staged_meta["description"] = "the turn's"
+    (staged / "metadata.json").write_text(json.dumps(staged_meta))
+
+    applied = _apply(project, conversation)
+
+    assert applied.status == "saved"
+    assert (shared / "index.html").read_bytes() == b"v2"
+    if damage == "link":
+        assert (shared / "metadata.json").is_symlink() and victim.read_text() == "{}"
+    else:
+        assert (shared / "metadata.json").read_bytes() == before
+    assert all(b"forged-in-base" not in path.read_bytes()
+               for path in shared.rglob("*") if path.is_file() and not path.is_symlink())
+    events = [r for r in caplog.records if getattr(r, "event", None) == "artifact_metadata_unreadable"]
+    assert [getattr(r, "artifact_slug", None) for r in events] == ["report"]
+    # The state does not take the turn's metadata.json for saved: the next commit tries again.
+    state = json.loads((staging_root(project, conversation) / sc.COMMITTED_DIRNAME / "report.json").read_text())
+    assert "description" not in state["metadata"]
+
+
+def test_a_metadata_file_that_would_grow_past_the_limit_is_refused_before_anything_moves(owned, monkeypatch):
+    project, conversation, shared, staged = owned
+    monkeypatch.setattr(sc, "STATE_FILE_MAX_BYTES", 2000)
+    shared_meta = json.loads((shared / "metadata.json").read_text())
+    shared_meta["owner_note"] = "o" * 1000
+    (shared / "metadata.json").write_text(json.dumps(shared_meta))
+    staged_meta = json.loads((staged / "metadata.json").read_text())
+    staged_meta["turn_note"] = "t" * 1000
+    (staged / "metadata.json").write_text(json.dumps(staged_meta))
+    (staged / "index.html").write_bytes(b"v2")
+
+    with pytest.raises(StagingRefused):
+        _apply(project, conversation)
+
+    assert (shared / "index.html").read_bytes() == b"v1"
+    assert "turn_note" not in json.loads((shared / "metadata.json").read_text())
+
+
+def test_a_metadata_file_grown_meanwhile_is_left_alone_and_the_files_saved(owned, monkeypatch, caplog):
+    project, conversation, shared, staged = owned
+    merged = apply_mod._merged_metadata
+    calls = []
+
+    def grows_under_the_lock(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise StagingRefused("metadata.json would be larger than 4194304 bytes")
+        return merged(*args, **kwargs)
+
+    monkeypatch.setattr(apply_mod, "_merged_metadata", grows_under_the_lock)
+    staged_meta = json.loads((staged / "metadata.json").read_text())
+    staged_meta["description"] = "new"
+    (staged / "metadata.json").write_text(json.dumps(staged_meta))
+    (staged / "index.html").write_bytes(b"v2")
+
+    applied = _apply(project, conversation)
+
+    assert applied.status == "saved"
+    assert (shared / "index.html").read_bytes() == b"v2"
+    assert "description" not in json.loads((shared / "metadata.json").read_text())
+
+
+def test_stale_temporary_folders_are_removed_and_fresh_ones_kept(owned):
+    project, conversation, shared, staged = owned
+    tmp_root = shared / ".revisions" / "commit-tmp"
+    (tmp_root / "stale").mkdir(parents=True)
+    (tmp_root / "stale" / "0").write_bytes(b"x")
+    os.utime(tmp_root / "stale", (time.time() - 3600, time.time() - 3600))
+    (tmp_root / "other-conversation").mkdir()
+    (staged / "index.html").write_bytes(b"v2")
+
+    _apply(project, conversation)
+
+    assert sorted(path.name for path in tmp_root.iterdir()) == ["other-conversation"]
