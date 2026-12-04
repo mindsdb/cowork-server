@@ -563,12 +563,16 @@ async def _efs_task(
 
 async def _run_on_efs(
     fn: Callable[[], T], *, scope: TenantScope, deadline: bool, unit_slots: tuple[anyio.CapacityLimiter, ...],
+    slot_wait_s: float | None = None,
 ) -> T:
     """``run_efs`` for both of its callers: ``unit_slots`` is what a database
     unit (``run_efs_unit``) takes after its file store slot, in order, or
     nothing."""
     loop = asyncio.get_running_loop()
-    until = loop.time() + db_session.settings.database.pool_timeout if deadline else math.inf
+    if slot_wait_s is not None:
+        until = loop.time() + slot_wait_s
+    else:
+        until = loop.time() + db_session.settings.database.pool_timeout if deadline else math.inf
     start = _EfsStart()
     work = asyncio.ensure_future(
         _efs_task(
@@ -586,19 +590,23 @@ async def _run_on_efs(
         raise
 
 
-async def run_efs(fn: Callable[[], T], *, scope: TenantScope, deadline: bool = True) -> T:
+async def run_efs(
+    fn: Callable[[], T], *, scope: TenantScope, deadline: bool = True, slot_wait_s: float | None = None
+) -> T:
     """Run ``fn``, which works on the shared file store, in a worker thread and
     return its result.
 
     The wait for a slot gives up POOL_TIMEOUT after the call with
     ``FilesystemBusy``. ``deadline=False`` waits for a slot as long as it
     takes, for bookkeeping nothing would redo if it were refused, such as a
-    turn's artifact diff. A caller cancelled before ``fn`` starts leaves at
+    turn's artifact diff. ``slot_wait_s``, when given, replaces the wait for a
+    slot: a caller that must not queue, such as a commit in the middle of a
+    turn, gives up after it with ``FilesystemBusy``. A caller cancelled before ``fn`` starts leaves at
     once and ``fn`` never runs. Once ``fn`` runs, a cancel of the caller waits
     for it to return before it propagates, as ``run_db`` does, so a lock it
     holds is released before the caller unwinds.
     """
-    return await _run_on_efs(fn, scope=scope, deadline=deadline, unit_slots=())
+    return await _run_on_efs(fn, scope=scope, deadline=deadline, unit_slots=(), slot_wait_s=slot_wait_s)
 
 
 async def run_efs_cleanup(fn: Callable[[], T], *, scope: TenantScope) -> T:
