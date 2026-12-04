@@ -10327,6 +10327,35 @@ def test_the_start_gates_fold_joins_each_character_with_what_nfc_and_str_casefol
 
 
 @posix_only
+def test_the_start_gates_fold_compares_a_name_that_isnt_valid_utf8_byte_for_byte():
+    # A name that isn't valid UTF-8 has no case or Unicode form the fold can
+    # read, so the gate compares it byte for byte (_fold_to_one_name), as
+    # anton's and the desktop app's gates compare it. So the fold joins it
+    # with no other spelling, not even one that differs from it only in an
+    # ASCII letter's case, nor a Latin-1 E with an acute accent (0xC9) with
+    # its small letter (0xE9). A folder on the way that lists two such names
+    # byte for byte, beside another account's mount on one of them, leaves
+    # that mount to no lookup of the other (_tops_the_listing_leaves_open),
+    # and the walk goes on by it, where two valid UTF-8 names that differ
+    # only in case leave the mount open.
+    folder = "/srv/share"
+
+    def left_open(mine: bytes, theirs: bytes) -> list[str]:
+        listings = {folder: frozenset({mine, theirs})}
+        tops = [f"{folder}/{os.fsdecode(theirs)}"]
+        return [
+            left.top
+            for left in private_project._tops_the_listing_leaves_open(folder, os.fsdecode(mine), tops, listings)
+        ]
+
+    assert left_open(b"THEIRMOUNT", b"theirmount") == [f"{folder}/theirmount"]
+    assert left_open(b"THEIRMOUNT\xe9", b"theirmount\xe9") == []
+    assert left_open(b"\xc9tude", b"\xe9tude") == []
+    assert not private_project._fold_to_one_name(os.fsdecode(b"THEIRMOUNT\xe9"), os.fsdecode(b"theirmount\xe9"))
+    assert private_project._fold_to_one_name(os.fsdecode(b"theirmount\xe9"), os.fsdecode(b"theirmount\xe9"))
+
+
+@posix_only
 def test_a_top_inside_another_accounts_top_is_passed_over_and_the_outer_top_refuses_the_start(tmp_path, monkeypatch):
     # The table names another account's mount inside another account's
     # mount. The gate may look at a folder above a top, where the walk's way
