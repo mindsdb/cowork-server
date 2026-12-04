@@ -27,6 +27,7 @@ from cowork.common.settings.app_settings import (
     get_app_settings,
     get_export_pdf_settings,
     load_env_file,
+    settings_env_files,
 )
 from cowork.dev_setup import run_dev_setup
 
@@ -112,8 +113,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         else:
             os.environ[name] = value
     settings = get_app_settings()
-    # The files settings read, and the one load_dotenv loaded.
-    env_files = list(AppSettings.model_config.get("env_file") or ())
+    # The files settings read, those a desktop server reads checked included
+    # (settings_env_files), and the one load_env_file loaded.
+    env_files = settings_env_files(AppSettings)
     if dotenv_path:
         env_files.append(dotenv_path)
     launch_switches.record_ignored_lines(

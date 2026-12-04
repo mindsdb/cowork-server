@@ -446,12 +446,16 @@ print("RESULT" + json.dumps({
 """
 
 
-def _start_in_real_order(*, tmp_path: Path, launched_with: dict[str, str], dotenv: str) -> dict:
+def _start_in_real_order(
+    *, tmp_path: Path, launched_with: dict[str, str], dotenv: str, home_dotenv: str | None = None
+) -> dict:
     """Run _REAL_ORDER_CLI in tmp_path, whose .env holds ``dotenv``: that is
     the file load_dotenv finds, as <COWORK_HOME>/.env is on a packaged
     desktop. HOME is tmp_path too, so no file of the person running the tests
-    joins the chain."""
+    joins the chain. With ``home_dotenv``, COWORK_HOME's own .env holds it."""
     (tmp_path / "home").mkdir()
+    if home_dotenv is not None:
+        (tmp_path / "home" / ".env").write_text(home_dotenv, encoding="utf-8")
     (tmp_path / ".env").write_text(dotenv, encoding="utf-8")
     env = {
         name: value
@@ -510,3 +514,24 @@ def test_a_malformed_origins_line_does_not_stop_a_real_start(tmp_path):
 
     assert started["served"] is True
     assert started["ignored"] == [["COWORK_ALLOWED_ORIGINS", "not-json"]]
+
+
+def test_a_desktop_start_names_a_line_in_the_env_its_settings_read_checked(tmp_path):
+    """On the desktop the settings read <COWORK_HOME>/.env checked
+    (settings_env_files), so AppSettings.model_config's env_file names only
+    the local .env. The start's check still names the line in the home's
+    file, as it does off the desktop."""
+    started = _start_in_real_order(
+        tmp_path=tmp_path,
+        launched_with={
+            "COWORK_PRIVATE_PROJECT_DIRS": "true",
+            "COWORK_TENANCY_MODE": "local",
+            "COWORK_TRUST_IDENTITY_HEADERS": "false",
+            "COWORK_REQUIRE_AUTH": "true",
+        },
+        dotenv="",
+        home_dotenv="COWORK_REQUIRE_AUTH=false\n",
+    )
+
+    assert started["served"] is True
+    assert started["ignored"] == [["COWORK_REQUIRE_AUTH", "false"]]
