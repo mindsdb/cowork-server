@@ -376,7 +376,10 @@ class TurnExecutor:
 
     def _continue_queue(self, session_id: str, credentials: EngineCredentials) -> None:
         try:
-            self._run_next_queued(session_id, credentials)
+            # An approval answered during a fork can finish the parent turn
+            # before the fork releases its maintenance reservation.
+            with self._runtimes.session_lock(session_id):
+                self._run_next_queued(session_id, credentials)
         except Exception as exc:  # noqa: BLE001 - queued work must fail visibly without killing the worker.
             self._emit(
                 session_id,

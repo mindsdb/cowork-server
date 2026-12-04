@@ -48,6 +48,7 @@ from cowork.coding.processes import (
     terminate_descendants,
 )
 from cowork.coding.redaction import redact_text, sanitize
+from cowork.coding.service_questions import LocalEngineRequests
 from cowork.common.settings.app_settings import get_app_settings
 
 logger = logging.getLogger(__name__)
@@ -237,7 +238,12 @@ class CodexEngineSession:
             client_name="mindshub_cowork",
             client_title="MindsHub Cowork",
         )
-        self._client = CodexClient(config=client_config, approval_handler=approval_handler)
+        if isinstance(approval_handler, LocalEngineRequests):
+            from cowork.coding.engines.codex_client import LocalCodexClient
+
+            self._client = LocalCodexClient(config=client_config, requests=approval_handler)
+        else:
+            self._client = CodexClient(config=client_config, approval_handler=approval_handler)
         self._workspace = workspace
         self._terminal_workspace = codex_config.terminal_workspace(
             cowork_root,
@@ -293,7 +299,11 @@ class CodexEngineSession:
             self._client.start()
             self._client.initialize()
             self._register_skill_roots()
-            if existing_session_id:
+            if config.fork_from_thread_id:
+                response = self._client.thread_fork(config.fork_from_thread_id, {
+                    **thread_params, "deferGoalContinuation": True,
+                })
+            elif existing_session_id:
                 response = self._client.thread_resume(existing_session_id, thread_params)
             else:
                 response = self._client.thread_start(thread_params)
@@ -663,6 +673,11 @@ class CodexEngineSession:
             },
         )
         return response.thread.id
+
+    def discard_unpublished_fork(self) -> None:
+        from openai_codex.generated.v2_all import ThreadDeleteResponse
+
+        self._client.request("thread/delete", {"threadId": self._session_id}, response_model=ThreadDeleteResponse)
 
     @staticmethod
     def _sandbox_params(policy: dict | None) -> dict:

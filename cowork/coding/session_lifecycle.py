@@ -21,7 +21,7 @@ from cowork.coding.control_models import RunStatus
 from cowork.coding.control_service import ControlPlaneService
 from cowork.coding.operation_types import EventEmitter, GetExecutionProject, MaintenanceSession
 from cowork.coding.project_workspaces import ProjectWorkspaceManager
-from cowork.coding.runtime import RuntimeManager, engine_workspace_path
+from cowork.coding.runtime import RuntimeManager
 from cowork.coding.skill_runtime import SkillRuntimeResolver
 from cowork.coding.store import CodingStore
 from cowork.coding.turns import RunningTurn
@@ -111,9 +111,18 @@ class SessionLifecycleOperations:
             with self.maintenance_session(
                 session_id,
                 "Wait for the active turn to finish before forking this coding task",
+                fork_while_awaiting_approval=True,
             ) as parent:
                 if self.runtimes.terminal_is_running(parent.id):
                     raise StateConflict("Stop running terminals before forking this coding task")
+                if parent.pending_approval and any(
+                    item.workspace_kind == WorkspaceKind.direct_folder and not item.base_revision
+                    for item in parent.workspaces or [parent]
+                ):
+                    raise StateConflict(
+                        "Finish the active turn before forking a folder with no starting commit. "
+                        "Its fork shares the original folder."
+                    )
                 return self._fork_reserved(parent, credentials)
 
     def _fork_reserved(self, parent: CodingSession, credentials: EngineCredentials) -> CodingSession:
@@ -196,7 +205,6 @@ class SessionLifecycleOperations:
         ]
         try:
             child_skill_roots = self.skill_runtime.clone(parent.id, new_id)
-            parent_runtime = self.runtimes.open_locked(parent, credentials)
             child = self.store.load_session(parent.id).model_copy(
                 update={
                     "id": new_id,
@@ -245,34 +253,25 @@ class SessionLifecycleOperations:
                     "updated_at": utc_now(),
                 }
             )
-            child.engine_session_id = parent_runtime.fork(
-                engine_workspace_path(child),
-                tuple(child.additional_dirs),
-            )
-            # Codex keeps the forked thread under the app-server process that
-            # created it. Release that process before the child is opened so a
-            # second app server can resume the fork without an active-writer
-            # conflict. The parent is durable and reopens on its next action.
-            self.runtimes.close_locked(parent.id)
-            self.store.save_session(child)
-            self.control.attach_prepared_workspaces(
-                control_snapshot.run.id,
-                control_workspaces,
-            )
-            self.control.set_run_status(control_snapshot.run.id, RunStatus.ready)
-            self.control.set_run_status(control_snapshot.run.id, RunStatus.completed)
-            self.store.copy_event_history(parent.id, child)
-            self.emit(
-                child.id,
-                CodingEvent(
-                    type=EventType.session,
-                    title="Task forked",
-                    text=f"Forked from {parent.title} with its conversation and working changes.",
-                    phase="completed",
-                    data={"parentSessionId": parent.id},
-                ),
-            )
-            return self.store.load_session(child.id)
+            with self.runtimes.fork_thread(parent=parent, child=child, credentials=credentials) as thread_id:
+                child.engine_session_id = thread_id
+                # If the parent progressed during workspace preparation or thread/fork,
+                # its latest timeline no longer describes the state the child copied.
+                self.store.copy_event_history(parent.id, child, waiting_parent=parent if parent.pending_approval else None)
+                self.control.attach_prepared_workspaces(control_snapshot.run.id, control_workspaces)
+                self.control.set_run_status(control_snapshot.run.id, RunStatus.ready)
+                self.control.set_run_status(control_snapshot.run.id, RunStatus.completed)
+                self.emit(
+                    child.id,
+                    CodingEvent(
+                        type=EventType.session,
+                        title="Task forked",
+                        text=f"Forked from {parent.title} with its conversation and working changes.",
+                        phase="completed",
+                        data={"parentSessionId": parent.id},
+                    ),
+                )
+                return self.store.load_session(child.id)
         except Exception:
             self.skill_runtime.cleanup(new_id)
             if child_workspaces:

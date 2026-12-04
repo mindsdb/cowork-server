@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
-from cowork.coding.contracts import CodingEvent, CodingSession, utc_now
+from cowork.coding.contracts import CodingEvent, CodingSession, EventType, utc_now
+from cowork.coding.control_errors import StateConflict
 
 logger = logging.getLogger(__name__)
 
@@ -178,19 +179,33 @@ class CodingStore:
                     del self._states[session_id]
         self._notify(state.watcher_snapshot())
 
-    def copy_event_history(self, source_id: str, target: CodingSession) -> None:
+    def copy_event_history(
+        self, source_id: str, target: CodingSession, *, waiting_parent: CodingSession | None = None,
+    ) -> None:
         """Copy a task's visible history into a newly persisted fork.
 
         The copy runs under the source's lock and the save under the
         target's, one after the other.
         """
         with self._locked(source_id):
+            parent = self.load_session(source_id)
+            if waiting_parent is not None:
+                # Token-usage reports can keep arriving while the agent waits.
+                # They change neither the workspace nor the conversation that Codex forks.
+                added_count = parent.event_count - waiting_parent.event_count
+                newer = self.events_after(source_id, waiting_parent.event_count) if added_count else []
+                if (
+                    parent.pending_approval != waiting_parent.pending_approval
+                    or len(newer) != added_count
+                    or any(event.type != EventType.usage for event in newer)
+                ):
+                    raise StateConflict("The approval or task history changed during the fork. Try the fork again.")
             source = self._events_path(source_id)
             destination = self._events_path(target.id)
             destination.parent.mkdir(parents=True, exist_ok=True)
             if source.exists():
                 shutil.copyfile(source, destination)
-            target.event_count = self.load_session(source_id).event_count
+            target.event_count = parent.event_count
         with self._locked(target.id) as state:
             self.save_session(target)
             state.forget_events()

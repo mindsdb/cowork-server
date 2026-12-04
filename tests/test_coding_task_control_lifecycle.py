@@ -215,7 +215,7 @@ def test_mode_turn_validates_the_target_mode_before_changing_state(tmp_path):
 def test_question_after_turn_ends_does_not_strand_a_reader(tmp_path):
     service, _, created = task(tmp_path)
     with pytest.raises(RuntimeError, match='no longer accepting'):
-        service._engine_request(created.id, 'item/tool/requestUserInput', PARAMS)
+        service._requests_for_session(created.id)('item/tool/requestUserInput', PARAMS)
     assert service.get_session(created.id).pending_question is None
 
 
@@ -226,7 +226,8 @@ def test_private_answers_never_enter_history(tmp_path):
     engine.block_until_release = True
     service.submit_turn(created.id, 'Ask privately', CREDS)
     result = []
-    reader = threading.Thread(target=lambda: result.append(service._engine_request(created.id, 'item/tool/requestUserInput', private)))
+    handler = service._requests_for_session(created.id)
+    reader = threading.Thread(target=lambda: result.append(handler('item/tool/requestUserInput', private)))
     reader.start()
     wait_for_status(service, created.id, SessionStatus.awaiting_approval)
     pending = service.get_session(created.id).pending_question

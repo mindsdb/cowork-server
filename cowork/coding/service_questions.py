@@ -1,18 +1,37 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
+from cowork.coding.approvals import ApprovalBroker
+from cowork.coding.input_request import InputRequest
 from cowork.coding.contracts import CodingEvent, CodingSession, EventType, SessionStatus
-from cowork.coding.questions import PendingQuestion, QuestionResponse
+from cowork.coding.questions import PendingQuestion, QuestionBroker, QuestionResponse
 
 USER_INPUT_METHOD = "item/tool/requestUserInput"
+
+
+@dataclass(frozen=True)
+class LocalEngineRequests:
+    """Route one local task's user input and security approvals."""
+
+    session_id: str
+    approvals: ApprovalBroker
+    questions: QuestionBroker
+
+    def begin(self, method: str, params: dict | None) -> InputRequest[dict]:
+        if method == USER_INPUT_METHOD:
+            return self.questions.begin_request(self.session_id, params or {})
+        return self.approvals.begin_request(self.session_id, method, params)
+
+    def __call__(self, method: str, params: dict | None) -> dict:
+        return self.begin(method, params).future.result()
 
 
 class CodingQuestionOperations:
     """Route input requests separately from security approvals."""
 
-    def _engine_request(self, session_id: str, method: str, params: dict | None) -> dict:
-        if method == USER_INPUT_METHOD:
-            return self.questions.request(session_id, params or {})
-        return self.approvals.request(session_id, method, params)
+    def _requests_for_session(self, session_id: str) -> LocalEngineRequests:
+        return LocalEngineRequests(session_id=session_id, approvals=self.approvals, questions=self.questions)
 
     def answer_question(self, session_id: str, question_id: str, response: QuestionResponse) -> CodingSession:
         session = self.get_session(session_id)
@@ -42,7 +61,7 @@ class CodingQuestionOperations:
         def update(current: CodingSession) -> None:
             if current.pending_question and current.pending_question.id == pending.id:
                 current.pending_question = None
-                if current.status == SessionStatus.awaiting_approval:
+                if current.status == SessionStatus.awaiting_approval and current.pending_approval is None:
                     current.status = SessionStatus.running
 
         # Secret values go only to the engine. They never enter task history,

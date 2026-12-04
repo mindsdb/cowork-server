@@ -161,7 +161,7 @@ def _manager(*, tmp_path, engine: FakeEngine) -> RuntimeManager:
     runtimes these tests open and close."""
     registry = CodingEngineRegistry()
     registry.register(engine)
-    return RuntimeManager(tmp_path / "coding", registry, lambda *_args: {})
+    return RuntimeManager(tmp_path / "coding", registry, lambda _session_id: lambda *_args: {})
 
 
 def _session(*, tmp_path) -> CodingSession:
@@ -179,6 +179,39 @@ def _session(*, tmp_path) -> CodingSession:
 
 
 class TestRuntimeManagerRevokes:
+    @pytest.mark.parametrize("returned_id,discard_fails", [("new-child", False), ("new-child", True), ("parent", False)])
+    def test_shutdown_discards_only_the_unpublished_fork(self, tmp_path, monkeypatch, returned_id, discard_fails):
+        engine = FakeEngine()
+        manager = _manager(tmp_path=tmp_path, engine=engine)
+        original_open = engine.open_session
+        discarded = []
+
+        def open_while_shutting_down(**kwargs):
+            opened = original_open(**kwargs)
+            opened._session_id = returned_id
+
+            def discard():
+                assert not opened.is_closed
+                assert _live(engine.configs[-1].inference_api_key) is not None
+                discarded.append(opened.session_id)
+                if discard_fails:
+                    raise OSError("discard interrupted")
+
+            opened.discard_unpublished_fork = discard
+            manager.close_all()
+            return opened
+
+        monkeypatch.setattr(engine, "open_session", open_while_shutting_down)
+        child = _session(tmp_path=tmp_path)
+        error = pytest.raises(OSError, match="discard interrupted") if discard_fails else pytest.raises(RuntimeError, match="shutting down")
+        with manager.session_lock(child.id), error:
+            manager.open_locked(child, CREDS, fork_from_thread_id="parent")
+
+        assert discarded == (["new-child"] if returned_id == "new-child" else [])
+        assert engine.closed == 1
+        assert _live(engine.configs[-1].inference_api_key) is None
+        assert child.id not in manager._runtimes
+
     def test_reopening_a_runtime_that_closed_itself_revokes_its_token(self, tmp_path):
         """A runtime whose app-server exited stays in the manager until the
         next open replaces it. That open revokes the old runtime's token."""

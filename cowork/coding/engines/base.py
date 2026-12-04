@@ -66,6 +66,8 @@ class EngineSessionConfig:
     mcp_servers: tuple[EngineMcpServer, ...] = ()
     # The connected worker keeps its identity and run credentials beside its coding tree.
     worker_storage_root: str | None = None
+    # Fork this source thread in the new runtime, which owns the resulting child.
+    fork_from_thread_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -161,6 +163,8 @@ class EngineSession(Protocol):
     def extension_inventory(self) -> ExtensionInventory: ...
 
     def fork(self, workspace: str, additional_dirs: tuple[str, ...] = ()) -> str: ...
+
+    def discard_unpublished_fork(self) -> None: ...
 
     def platform_status(self) -> RuntimePlatformStatus: ...
 

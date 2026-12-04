@@ -20,6 +20,7 @@ class EventEmitter(Protocol):
 class MaintenanceSession(Protocol):
     def __call__(
         self, session_id: str, active_turn_error: str, *, touches_source: bool = False,
+        fork_while_awaiting_approval: bool = False,
     ) -> AbstractContextManager[CodingSession]: ...
 
 
