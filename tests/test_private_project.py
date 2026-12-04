@@ -10337,7 +10337,14 @@ def test_the_start_gates_fold_compares_a_name_that_isnt_valid_utf8_byte_for_byte
     # byte for byte, beside another account's mount on one of them, leaves
     # that mount to no lookup of the other (_tops_the_listing_leaves_open),
     # and the walk goes on by it, where two valid UTF-8 names that differ
-    # only in case leave the mount open.
+    # only in case leave the mount open. The name that isn't valid UTF-8
+    # may be the mount's own beside a valid UTF-8 name on the way: a disk
+    # that reads names as Latin-1 and ignores case takes "Données", whose
+    # e with an acute accent is the bytes C3 A9 (Latin-1's capital A with a
+    # tilde, then the copyright sign), and the same name with E3 A9 (the
+    # small a with a tilde), which isn't valid UTF-8, for one name. The
+    # fold compares those two byte for byte too, while it joins "Données"
+    # with "DONNÉES".
     folder = "/srv/share"
 
     def left_open(mine: bytes, theirs: bytes) -> list[str]:
@@ -10353,6 +10360,10 @@ def test_the_start_gates_fold_compares_a_name_that_isnt_valid_utf8_byte_for_byte
     assert left_open(b"\xc9tude", b"\xe9tude") == []
     assert not private_project._fold_to_one_name(os.fsdecode(b"THEIRMOUNT\xe9"), os.fsdecode(b"theirmount\xe9"))
     assert private_project._fold_to_one_name(os.fsdecode(b"theirmount\xe9"), os.fsdecode(b"theirmount\xe9"))
+    assert left_open(b"Donn\xc3\xa9es", b"DONN\xc3\x89ES") == [f"{folder}/DONNÉES"]
+    assert left_open(b"Donn\xc3\xa9es", b"Donn\xe3\xa9es") == []
+    assert not private_project._fold_to_one_name(os.fsdecode(b"Donn\xc3\xa9es"), os.fsdecode(b"Donn\xe3\xa9es"))
+    assert not private_project._fold_to_one_name(os.fsdecode(b"Donn\xe3\xa9es"), os.fsdecode(b"Donn\xc3\xa9es"))
 
 
 @posix_only
