@@ -3668,9 +3668,12 @@ class ResponsesHandler:
                             "folder; its pod gets no doc tools",
                             extra=log_context(request_id=corr, conversation_id=conv_id),
                         )
+            # Off, the turn does not look: the background pass still commits a
+            # remainder left from before the setting went off.
             if (
                 artifacts is not None and scope.org_mode and artifacts.project_id
                 and artifacts.project_path is not None and scope.user_id
+                and TurnQueueSettings().artifact_staging
                 and await run_efs(
                     partial(staging_has_remainder, artifacts.project_path, conv_id), scope=scope, deadline=False,
                 )
@@ -3977,7 +3980,8 @@ class ResponsesHandler:
                     cancelled = data.get("error") in (REMOTE_CANCEL_LITERAL, REMOTE_CANCEL_VIA_FAIL_JOB)
                     # A Stop's reply comes after the controller cleared the flag
                     # for a deleted pod; a flag still set says the pod may run.
-                    flag_present = await _cancel_flag_present(corr) if cancelled else False
+                    stages = turn_artifacts is not None and turn_artifacts.staging is not None
+                    flag_present = await _cancel_flag_present(corr) if cancelled and stages else False
                     pod_ended = _pod_ended_turn(kind, data, flag_present=flag_present)
                     controller_replied = _controller_replied(kind, data)
                     cancel_seen = cancel_seen or cancelled

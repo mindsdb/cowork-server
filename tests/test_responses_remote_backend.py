@@ -5150,6 +5150,19 @@ async def test_a_local_cancel_counts_as_a_seen_flag_only_once_the_flag_was_writt
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_without_the_setting_a_turn_never_looks_at_staging(monkeypatch, tmp_path):
+    looked = []
+    monkeypatch.setattr(responses_mod, "staging_has_remainder", lambda *args: looked.append(args) or True)
+    cancelled = ("turn_failed", {"error": "cancelled"})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, cancelled], staging="false", flag=True)
+
+    assert looked == [] and run.retried == []
+    assert run.flag_reads == [] and run.commits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
 async def test_a_stop_of_a_turn_without_staging_never_reads_the_cancel_flag(monkeypatch, tmp_path):
     run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, "STOP"], staging="false", flag=True)
 
