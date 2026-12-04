@@ -266,41 +266,54 @@ def _wait_for(pred, timeout=3.0):
 def test_a_shared_doc_republishes_itself_after_edits_settle(client, doc, monkeypatch):
     """Like a shared Google Doc: the link shows the latest, with no Update step."""
     import json
+    import threading
     from pathlib import Path
+    from unittest.mock import Mock
 
-    from cowork.docs import republish
+    from cowork.docs import debounce, republish
+
+    # Hold real timers until the edits finish. Starting them with zero delay
+    # preserves cancellation and the debouncer's timer-thread identity check.
+    timers = []
+
+    class DeferredTimer(threading.Timer):
+        def start(self):
+            timers.append(self)
+
+    def settle():
+        for timer in timers:
+            timer.interval = 0
+            threading.Thread.start(timer)
+            timer.join()
+        timers.clear()
+
+    monkeypatch.setattr(debounce, "threading", Mock(wraps=threading, Timer=DeferredTimer))
 
     calls = []
     monkeypatch.setattr(republish, "update_artifact", lambda path, *, scope: calls.append(path) or {})
     monkeypatch.setattr(republish, "desktop_publish_credential", lambda: ("key", "https://publish.test"))
-    monkeypatch.setattr(republish._republishes, "delay", 0.2)
 
     page = Path(client.get(_url(doc)).json()["card"]["htmlPath"])
     lead = doc["doc"]["tabs"][0]["blocks"][0]
     edit = lambda text: client.post(_url(doc, "/ops"), json={"ops": [  # noqa: E731
         {"op": "update", "id": lead["id"], "set": {"text": text}}]})
 
-    # Other tests' docs may still be waiting in the shared debouncer: watch this page's key.
-    waiting = lambda: str(page) in republish.pending()  # noqa: E731
-    edit("Not shared yet.")
-    assert not _wait_for(lambda: calls, timeout=0.4)
-    assert _wait_for(lambda: not waiting())
+    assert edit("Not shared yet.").status_code == 200
+    settle()
+    assert str(page) not in calls
 
     (page.parent / ".published.json").write_text(json.dumps(
         {"doc.html": {"url": "https://view.example/abc", "report_id": "abc", "published": True}}))
-    # A burst of typing is one republish. Only the last edit gets the short
-    # delay, so a runner stall between edits can't let an earlier one fire.
-    for text, delay in (("One", 60), ("Two", 60), ("Three", 0.2)):
-        monkeypatch.setattr(republish._republishes, "delay", delay)
+    for text in ("One", "Two", "Three"):
         assert edit(text).status_code == 200
-    assert _wait_for(lambda: calls)
-    assert _wait_for(lambda: not waiting())
-    assert calls == [str(page)]
+    settle()
+    assert calls.count(str(page)) == 1
 
     (page.parent / ".published.json").write_text(json.dumps(
         {"doc.html": {"url": "https://view.example/abc", "report_id": "abc", "published": False}}))
-    edit("Stopped sharing.")
-    assert not _wait_for(lambda: len(calls) > 1, timeout=0.5)
+    assert edit("Stopped sharing.").status_code == 200
+    settle()
+    assert calls.count(str(page)) == 1
 
 
 def test_a_republish_waiting_when_sharing_stops_does_not_put_the_page_back(tmp_path, monkeypatch):
