@@ -105,6 +105,7 @@ from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_bl
 from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
+from cowork.turnqueue.schedule_tools import RemoteScheduleTools, start_remote_schedule_tools
 from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
 from cowork.schemas.responses import (
     Content,
@@ -3057,6 +3058,7 @@ class ResponsesHandler:
         failure: dict = {}
         # The pod's doc tools, run here, when the request's remote_docs gives them.
         doc_tools: RemoteDocTools | None = None
+        schedule_tools: RemoteScheduleTools | None = None
         # Resolved once, up front — not left for stream_remote_replies to mint
         # internally on a None — so every failure branch below (classified or
         # not) can attach the SAME id a support/log lookup would use. Each of
@@ -3422,7 +3424,7 @@ class ResponsesHandler:
                 await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
 
         async def replies_as_stream_events():
-            nonlocal turn_artifacts, doc_tools
+            nonlocal turn_artifacts, doc_tools, schedule_tools
             from anton.core.llm.provider import StreamTaskProgress, StreamTextDelta
             from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
             from cowork.services.task_objects import (
@@ -3504,6 +3506,21 @@ class ResponsesHandler:
                     creator=artifacts.creator,
                     files=seed.files,
                 )
+            # Every change to a scheduled task waits on a card the user confirms,
+            # so the tools exist only where someone can: not in a scheduled run
+            # (a task must not rewrite itself unattended) or with questions off.
+            # Channel turns never come through this handler.
+            if self.interactive and self.schedule_id is None and get_app_settings().ask_user_enabled:
+                schedule_tools = start_remote_schedule_tools(
+                    scope=scope,
+                    correlation_id=corr,
+                    conversation_id=str(conv_id),
+                    project_id=UUID(seed.workspace.project_id) if seed.workspace is not None else None,
+                )
+            host_tools = [
+                *(doc_tools.specs if doc_tools is not None else ()),
+                *(schedule_tools.specs if schedule_tools is not None else ()),
+            ]
             # A pod left without its doc tools gets what a turn without docs gets:
             # the typed text, without the doc blocks that tell it to call them.
             pod_input = question if remote_docs and doc_tools is None and question else input_text
@@ -3555,8 +3572,9 @@ class ResponsesHandler:
                 # viewer (ENG-4227); the producer sends it only with
                 # interactive, whose stdin the answer comes back on.
                 preview_checks=self.interactive and self.schedule_id is None,
-                # The doc tools this server runs for the pod (cowork/docs/remote.py).
-                host_tools=doc_tools.specs if doc_tools is not None else None,
+                # The tools this server runs for the pod: docs (cowork/docs/remote.py)
+                # and scheduled tasks (cowork/turnqueue/schedule_tools.py).
+                host_tools=host_tools or None,
                 # This handler serves the cowork UI (scheduled turns show
                 # there too), which renders a tool's message whether or
                 # not it can answer questions. Channel turns build their
@@ -3606,7 +3624,9 @@ class ResponsesHandler:
                         open_questions.clear()
                     if step == HOST_TOOL_CALL_STEP:
                         # Runs as a task of its own, so this loop goes on reading Stop and liveness.
-                        if doc_tools is not None:
+                        if schedule_tools is not None and data.get("tool") in schedule_tools.names:
+                            schedule_tools.runner.start(data)
+                        elif doc_tools is not None:
                             # The turn end records nothing for a workspace that is not
                             # persistent, so a write would go unclaimed: refuse it at once
                             # rather than let the pod wait out its timeout. Reads still run.
@@ -3689,10 +3709,14 @@ class ResponsesHandler:
                 elif kind == "turn_completed":
                     # `break`, not `return`: the record/publish/card block
                     # below must still run on a clean finish.
+                    if schedule_tools is not None:
+                        schedule_tools.close()
                     completed_cleanly = True
                     pod_touched = tracked_artifacts_from_reply(data)
                     break
                 elif kind == "turn_failed":
+                    if schedule_tools is not None:
+                        schedule_tools.close()
                     if await _remote_cancel_confirmed(data.get("error"), corr):
                         cause = await _remote_cancel_cause(corr)
                         if cause == STALLED_CANCEL_REASON:
@@ -3847,6 +3871,8 @@ class ResponsesHandler:
 
             await run_to_completion(fail())
         except asyncio.CancelledError:
+            if schedule_tools is not None:
+                schedule_tools.close()
             if lifecycle.discarded:
                 # Same reasoning as _run_turn's discarded branch — see there.
                 # The artifacts the pod wrote are still recorded, as the
@@ -3906,6 +3932,9 @@ class ResponsesHandler:
             if doc_tools is not None:
                 # Whichever way the turn ended, nothing more goes to its pod.
                 doc_tools.runner.close()
+            if schedule_tools is not None:
+                # An open confirmation card stops waiting: nothing unconfirmed is saved.
+                schedule_tools.close()
             await _seal_unterminated_buffer(
                 buffer, lifecycle, conv_id, request_id=corr
             )
