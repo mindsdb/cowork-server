@@ -24,6 +24,7 @@ from __future__ import annotations
 import builtins
 import errno
 import fnmatch
+import functools
 import io
 import json
 import logging
@@ -10223,9 +10224,18 @@ class _NameFoldFixture(BaseModel):
     casefold_joins: list[list[str]] = Field(alias="casefoldJoins")
 
 
-_NAME_FOLD_FIXTURE = _NameFoldFixture.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "name-fold.json").read_text(encoding="utf-8")
-)
+@functools.cache
+def _name_fold_fixture() -> _NameFoldFixture:
+    """The fold fixture (tests/fixtures/name-fold.json), read once, at the first test that asks for it.
+
+    It is read in the tests that compare with it, not as this module
+    imports, so a fixture that is missing or no longer matches
+    _NameFoldFixture fails only those tests, and every other case here
+    still runs.
+    """
+    return _NameFoldFixture.model_validate_json(
+        (Path(__file__).parent / "fixtures" / "name-fold.json").read_text(encoding="utf-8")
+    )
 
 
 def _assigned_here(name: str) -> bool:
@@ -10242,10 +10252,11 @@ def test_the_start_gate_folds_every_assigned_code_point_as_the_fold_fixture_does
     # one Unicode version leaves unassigned may fold another way in it, so
     # the gate's fold must give the fixture's fold for every code point the
     # fixture's Unicode version and this Python's both assign.
-    folds = dict(_NAME_FOLD_FIXTURE.folded)
+    fixture = _name_fold_fixture()
+    folds = dict(fixture.folded)
     compared = [
         chr(number)
-        for start, end in _NAME_FOLD_FIXTURE.assigned
+        for start, end in fixture.assigned
         for number in range(start, end + 1)
         if _assigned_here(chr(number))
     ]
@@ -10267,7 +10278,7 @@ def test_the_start_gate_folds_to_one_name_each_set_of_characters_the_fold_fixtur
     # capital sharp s (U+1E9E) with ss. The gate's
     # fold must join each set whose code points this Python's Unicode
     # version assigns too.
-    sets = [names for names in _NAME_FOLD_FIXTURE.casefold_joins if all(_assigned_here(name) for name in names)]
+    sets = [names for names in _name_fold_fixture().casefold_joins if all(_assigned_here(name) for name in names)]
 
     apart = [names for names in sets if not all(private_project._fold_to_one_name(names[0], name) for name in names)]
 
