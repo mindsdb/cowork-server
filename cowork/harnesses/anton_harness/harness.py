@@ -2450,6 +2450,7 @@ class AntonHarness:
                 # This harness rebuilds the session every message, so the verifier
                 # latch has to outlive it or a persistent failure diagnoses each time.
                 **supported_kwargs(ChatSessionConfig, shared_verifier_latch=True),
+                **supported_kwargs(ChatSessionConfig, scheduled_run=scheduled and not interactive),
                 # Whether the client renders a tool's message to the user (the
                 # brief when the agent acts first); without it the tool hands
                 # the content to the agent. Dropped by an anton without the field.
