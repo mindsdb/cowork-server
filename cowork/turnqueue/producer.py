@@ -45,6 +45,7 @@ from cowork.services import decisions_proxy, product_permissions
 from cowork.services.connectors.custom_connectors import MemberTurnTemplate, member_turn_templates
 from cowork.services.connectors.notion_pages import describe_project_pages
 from cowork.services.connectors.specs._registry import registry
+from cowork.services.artifact_staging_pending import record_pending_staging
 from cowork.services.product_permissions import require_product_permission
 from cowork.turnqueue.auth_keys import (
     CUSTOM_GRANTS_ROUTE,
@@ -95,8 +96,8 @@ from cowork.turnqueue.redis_client import (
 from cowork.common.settings.app_settings import TurnQueueSettings, default_turn_minds_api_host
 
 
-async def record_pending_staging(**_kwargs) -> None:
-    """Placeholder until the pending-row service lands; replaced by its import."""
+#: The progress phase that tells the caller a turn it asked to stage runs without staging.
+STAGING_DROPPED_PHASE = "artifact_staging_dropped"
 
 if TYPE_CHECKING:
     from cowork.common.settings.user_settings import UserSettings
@@ -1768,6 +1769,25 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               "trace": _trace_block(user_id=user_id, org_id=org_id)}
     params = _fit_request(params, conversation_id)
 
+    staging_dropped = False
+    if stages_artifacts:
+        # Written before the job is queued: a server stopped mid-turn leaves the
+        # row, and the background pass then commits what the turn staged. A
+        # turn whose row was not written does not stage: an older row would
+        # name another turn, and a retry could commit while this pod writes.
+        recorded = workspace is not None and await record_pending_staging(
+            scope=scope, conversation_id=conversation_id, project_id=workspace.project_id, user_id=user_id,
+            correlation_id=corr,
+        )
+        if not recorded:
+            logger.warning(
+                "a staging turn runs without staging: its pending row was not written",
+                extra={"event": "artifact_staging_pending_not_recorded", "correlation_id": corr},
+            )
+            params.pop("artifact_staging", None)
+            params.pop("artifact_commit", None)
+            staging_dropped = True
+
     job = TurnJob(
         # An older controller rejects this operation instead of silently
         # ignoring workspace_mode and granting a writable persistent mount.
@@ -1808,6 +1828,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     # new stream has no consumer group, so the script never retires it, and
     # the controller creates the group when it next reads.
     await r.sadd(registry_key, conversation_id)
+    if staging_dropped:
+        # The caller set up staging for this turn; it now runs the old way.
+        yield "progress", {"phase": STAGING_DROPPED_PHASE}
     # Any replica can now find this turn: its turn_id to open the buffer, its
     # correlation_id to cancel it, its org to authorize the caller. Recorded
     # here rather than after the first buffer record, because this generator
@@ -1929,7 +1952,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                     if kind == "turn_failed":
                         if data.get("code") == "permission_unavailable":
                             ended = True
-                            yield "turn_failed", _workspace_permission_failure()
+                            # The controller refused before any pod ran; the
+                            # producer's own refusals above carry no such mark.
+                            yield "turn_failed", {**_workspace_permission_failure(), "ended_by_controller": True}
                             return
                         # Classify once; the SSE frame and the persisted events
                         # log must carry the same (code, message), and the same
