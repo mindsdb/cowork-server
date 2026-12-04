@@ -9944,35 +9944,50 @@ def test_a_table_that_names_a_folder_by_a_spelling_its_folder_doesnt_list_leaves
     )
 
 
+#: Where another account's mount sits, by its path below the last folder an
+#: early-ended walk stood in, joined to the walk's spelling of that folder:
+#: above the rest of the path, at it, inside it or beside it.
+_TOPS_BY_THE_REST = {
+    "above-the-rest": ("home", "user"),
+    "at-the-rest": ("home", "user", ".cowork"),
+    "inside-the-rest": ("home", "user", ".cowork", "sub"),
+    "beside-the-rest": ("home", "other", "sub"),
+}
+
+
 @posix_only
-@pytest.mark.parametrize("top_at", ["inside-the-rest", "beside-the-rest"])
+@pytest.mark.parametrize("below", _TOPS_BY_THE_REST.values(), ids=_TOPS_BY_THE_REST.keys())
 def test_a_walk_that_ends_early_in_a_folder_spelled_another_way_counts_the_tops_that_folder_holds_below_it(
-    tmp_path, monkeypatch, top_at
+    tmp_path, monkeypatch, below
 ):
-    # The Cowork home is <base>/SHARE/locked/home, where the disk finds
-    # share's folder by SHARE and the user may not search locked, and the
-    # table names another account's mount at <base>/share/locked/home/sub,
-    # inside the home. The walk ends early at home, as every lookup of the
-    # user's ends there, and judges the rest of the path by its names. It
-    # now counts each top that <base>/SHARE/locked, the last folder it
-    # stood in, holds, by the names of the top's path below that folder
-    # joined to the walk's own spelling, <base>/SHARE/locked/home/sub, which
-    # sits inside the home, so the start is refused, naming the mount. A
-    # mount at <base>/share/locked/other/sub sits beside the home, and the
-    # start goes on. Before, the walk matched the rest by the table's path
-    # alone, took <base>/SHARE/locked/home for no folder that holds
-    # <base>/share/..., and let the start go on with the mount inside the
-    # home.
+    # The Cowork home is <base>/SHARE/locked/home/user/.cowork, where the
+    # disk finds share's folder by SHARE and the user may not search
+    # locked, and the table names another account's mount below
+    # <base>/share/locked. The walk ends early at home, as every lookup of
+    # the user's ends there, and judges the rest of the path by its names.
+    # It counts each top that <base>/SHARE/locked, the last folder it stood
+    # in, holds, by the names of the top's path below that folder joined to
+    # the walk's own spelling. A mount at <base>/share/locked/home/user,
+    # above the Cowork home, at <base>/share/locked/home/user/.cowork, or
+    # inside it, then sits at, above or inside the Cowork home, so the start
+    # is refused, naming the mount. A mount at
+    # <base>/share/locked/home/other/sub sits beside the Cowork home, and the
+    # start goes on. A walk that matched the rest by the table's path
+    # alone would take <base>/SHARE/locked/home for no folder that holds
+    # <base>/share/..., and let the start go on with the mount at, above or
+    # inside the home. Each mount sits two names or more below the folder
+    # the walk ended in, so the check of that folder's entries, which meets
+    # a mount at the next name, never sees it.
     base = Path(os.path.realpath(tmp_path))
-    top = base / "share" / "locked" / ("home" if top_at == "inside-the-rest" else "other") / "sub"
+    top = base.joinpath("share", "locked", *below)
     top.mkdir(parents=True)
-    home = base / "SHARE" / "locked" / "home"
+    home = base / "SHARE" / "locked" / "home" / "user" / ".cowork"
     _no_look_at_or_below(monkeypatch, top)
     _lookups_find(monkeypatch, base / "SHARE", base / "share")
-    _readlink_failing_at(monkeypatch, home, errno.EACCES)
+    _readlink_failing_at(monkeypatch, base / "SHARE" / "locked" / "home", errno.EACCES)
     gate = private_project.StartGate(tops=frozenset({str(top)}))
 
-    if top_at == "beside-the-rest":
+    if "other" in below:
         gate.refuse([home])
         return
     with pytest.raises(private_project.StartRefused) as refused:
