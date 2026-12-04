@@ -1075,6 +1075,26 @@ def test_a_failed_cancel_flag_still_stops_the_local_turn(monkeypatch):
     asyncio.run(scheduler_mod._stop_timed_out_turn("c1"))
 
     assert handle.cancelled_after_timed_out is True
+    # The turn must not take its own cancel for the controller's flag.
+    assert handle.lifecycle.cancel_flag_unwritten is True
+
+
+def test_a_written_cancel_flag_is_not_marked_unwritten(monkeypatch):
+    import asyncio
+
+    import cowork.scheduler as scheduler_mod
+
+    handle = _FakeRunHandle(remote=True)
+    monkeypatch.setattr(scheduler_mod.registry, "get", lambda cid: handle)
+
+    async def _request_cancel(correlation_id, **_):
+        return None
+
+    monkeypatch.setattr(scheduler_mod, "request_cancel", _request_cancel)
+
+    asyncio.run(scheduler_mod._stop_timed_out_turn("c1"))
+
+    assert handle.lifecycle.cancel_flag_unwritten is False
 
 
 def test_a_turn_that_already_ended_is_left_alone(monkeypatch):

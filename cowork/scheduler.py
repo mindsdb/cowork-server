@@ -1426,6 +1426,7 @@ async def _stop_scheduled_turn(conversation_id: str, *, why: str) -> None:
         try:
             await request_cancel(handle.lifecycle.identity.correlation_id)
         except Exception:
+            handle.lifecycle.cancel_flag_unwritten = True
             logger.warning(
                 "Could not flag a %s scheduled turn for cancellation", why,
                 exc_info=True,

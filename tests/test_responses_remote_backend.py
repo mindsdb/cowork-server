@@ -4883,6 +4883,7 @@ async def test_a_failed_owner_read_sends_no_list_and_the_turn_runs(monkeypatch, 
 async def _staging_turn(
     monkeypatch, tmp_path, replies, *, outcome=None, stopped=True, staging="true",
     remote_docs=False, doc_slugs=(), stop_during_commit=False, flag=False, told=None, remainder=False, busy=False,
+    lifecycle=None,
 ):
     """Run a remote turn with artifact staging, every collaborator faked.
     Names later tasks add are patched with raising=False."""
@@ -5000,7 +5001,7 @@ async def _staging_turn(
     buffer = _RecBuffer()
     producing = asyncio.ensure_future(handler._produce_remote(
         conv_id=uuid4(), input_text="hi", original_content="hi",
-        model="anton", harness_id="anton", buffer=buffer, remote_docs=remote_docs,
+        model="anton", harness_id="anton", buffer=buffer, remote_docs=remote_docs, lifecycle=lifecycle,
     ))
     with contextlib.suppress(asyncio.CancelledError):
         await producing
@@ -5128,6 +5129,23 @@ async def test_a_stop_commits_only_once_the_controller_confirms(monkeypatch, tmp
 
     assert run.waits == [{"flag_seen": True, "request": True}]
     assert (len(run.commits), len(run.holds)) == (commits, holds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+@pytest.mark.parametrize("written,flag_seen", [(True, True), (False, False)])
+async def test_a_local_cancel_counts_as_a_seen_flag_only_once_the_flag_was_written(
+    monkeypatch, tmp_path, written, flag_seen,
+):
+    from cowork.streaming.registry import RunIdentity, TurnLifecycle
+
+    lifecycle = TurnLifecycle(identity=RunIdentity(correlation_id=str(uuid4()), remote=True))
+    lifecycle.cancel_requested = True
+    lifecycle.cancel_flag_unwritten = not written
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, "STOP"], lifecycle=lifecycle)
+
+    assert run.waits == [{"flag_seen": flag_seen, "request": True}]
 
 
 @pytest.mark.asyncio

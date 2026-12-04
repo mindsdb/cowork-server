@@ -4148,7 +4148,7 @@ class ResponsesHandler:
             # controller may have deleted the pod and cleared the flag.
             # Only a staging turn's Stop reads the flag; a shutdown or a
             # discard never uses it.
-            cancel_seen = cancel_seen or lifecycle.cancel_requested or (
+            cancel_seen = cancel_seen or (lifecycle.cancel_requested and not lifecycle.cancel_flag_unwritten) or (
                 turn_artifacts is not None and turn_artifacts.staging is not None
                 and not lifecycle.shutting_down and not lifecycle.discarded
                 and await _cancel_flag_present(corr)
