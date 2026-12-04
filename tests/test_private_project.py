@@ -10860,16 +10860,18 @@ def test_a_failed_look_on_a_folders_walk_gives_way_to_another_accounts_mount_its
     tmp_path, monkeypatch
 ):
     # The walk to the Cowork home <base>/user/.cowork, behind a <base> the
-    # user may search but not list, needs a look at another account's home
-    # folder <base>/someone-else, whose mount at <base>/someone-else/x may
-    # sit at an entry of <base>/user, and that look fails with EIO before
-    # the walk reaches the Cowork home. Another account's mount at
+    # user may search but not list, would need a look at another account's
+    # home folder <base>/someone-else, whose mount at <base>/someone-else/x
+    # may sit at an entry of <base>/user, and that look would fail with EIO
+    # before the walk reaches the Cowork home. Another account's mount at
     # <base>/user/.cowork/sub sits inside the Cowork home by the path the
-    # gate was given, which the table's own paths show with no look, so
-    # that mount refuses the start, with the words that say to unmount it.
-    # Before, the failed look refused the start with words that said only
-    # to start Cowork again.
-    base, home, _top, _looked = _beside_another_accounts_home_behind_an_unlisted_folder(
+    # walk is walking, which the table's own paths show with no look, so
+    # that mount refuses the start, with the words that say to unmount it,
+    # and the gate makes no look at <base>/someone-else. Before a3251eb8c,
+    # the failed look refused the start with words that said only to start
+    # Cowork again, and until the gate took such a mount before any look,
+    # it made that look first.
+    base, home, _top, looked = _beside_another_accounts_home_behind_an_unlisted_folder(
         tmp_path, monkeypatch, top_name="x", users_folder_lists=[], error=errno.EIO
     )
     inside = home / "sub"
@@ -10883,6 +10885,92 @@ def test_a_failed_look_on_a_folders_walk_gives_way_to_another_accounts_mount_its
         f"cowork-server: Cowork won't start, because another account's FUSE mount at {inside} sits at, above or "
         f"inside {home}, which Cowork keeps private to you."
     )
+    assert looked == []
+
+
+@posix_only
+@pytest.mark.parametrize("error", [None, errno.EIO], ids=["look-works", "look-fails"])
+def test_another_accounts_mount_inside_where_the_users_link_leads_refuses_the_start_before_any_look_off_the_way(
+    tmp_path, monkeypatch, error
+):
+    # The scratch folder <base>/user/.cowork/tmp is the user's own link to
+    # <base>/user/scratch/cw, behind a <base> the user may search but not
+    # list, as a /home of mode 0711. Another account's mount sits at
+    # <base>/user/scratch/cw/sub, inside where the link leads. A second
+    # account's mount at <base>/someone-else/scratch/q would sit at an entry
+    # of <base>/user/scratch were <base>/user that account's folder by
+    # another spelling, and <base>/user/scratch doesn't list q. Once the walk
+    # follows the link, the path it walks holds the first mount by the
+    # table's own path, which refuses the start whatever <base>/someone-else
+    # is. So the gate refuses, naming that mount, with the words that say to
+    # unmount it, and makes no look at <base>/someone-else, whose EIO, as at
+    # a stale NFS home, would otherwise refuse the start with words that say
+    # only to start Cowork again. Before, the gate made that look first:
+    # where it worked it still refused by the mount, and where it failed it
+    # refused with those words, since the path as given runs through the
+    # link and shows no mount.
+    base = Path(os.path.realpath(tmp_path))
+    monkeypatch.setenv("HOME", str(base / "elsewhere"))
+    home = base / "user" / ".cowork"
+    home.mkdir(parents=True)
+    scratch = base / "user" / "scratch" / "cw"
+    inside = scratch / "sub"
+    inside.mkdir(parents=True)
+    (home / "tmp").symlink_to(scratch)
+    theirs = base / "someone-else" / "scratch" / "q"
+    theirs.mkdir(parents=True)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    if error is not None:
+        _lstat_failing_at(monkeypatch, base / "someone-else", error)
+    looked = _looks_at_or_below(monkeypatch, base / "someone-else")
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(inside), str(theirs)})).refuse([home / "tmp"])
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code.startswith(
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {inside} sits at, above or "
+        f"inside {home / 'tmp'}, which Cowork keeps private to you."
+    )
+    assert looked == []
+
+
+@posix_only
+@pytest.mark.parametrize("past", ["a-link", "a-mount"])
+def test_a_data_folders_path_with_a_dotdot_gives_a_failed_looks_words_rather_than_a_mount_its_names_only_seem_to_reach(
+    tmp_path, monkeypatch, past
+):
+    # The data folder's path <base>/user/.cowork/<name>/../tmp holds a ..
+    # past the walk's failed look at another account's home folder
+    # <base>/someone-else (EIO), which the walk to <base>/user/.cowork needs.
+    # Joined by name, the path reads as <base>/user/.cowork/tmp. Where
+    # <name> is the user's link to <base>/data/deep (a-link), the .. leads
+    # to <base>/data/tmp, so another account's mount at
+    # <base>/user/.cowork/tmp/x, inside the path as joined, isn't on the way,
+    # and the gate takes no mount by the joined names (StartGate.first_held).
+    # Where <name> is another account's mount (a-mount), the path as given
+    # reads as below it, and the gate takes no mount by a path as given that
+    # holds a .. either (_top_on_the_path_as_spelled). Each refuses the
+    # start with the failed look's words, which name what the gate could
+    # not tell.
+    base, home, _top, _looked = _beside_another_accounts_home_behind_an_unlisted_folder(
+        tmp_path, monkeypatch, top_name="x", users_folder_lists=[], error=errno.EIO
+    )
+    (home / "tmp" / "x").mkdir(parents=True)
+    if past == "a-link":
+        (base / "data" / "deep").mkdir(parents=True)
+        (home / "past").symlink_to(base / "data" / "deep")
+        mount = home / "tmp" / "x"
+    else:
+        mount = home / "past"
+        mount.mkdir()
+    folder = Path(f"{home}/past/../tmp")
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(base / "someone-else" / "x"), str(mount)})).refuse([folder])
+
+    assert refused.value.reason == "mount_unchecked"
+    assert refused.value.code == _refused_unseen(base / "someone-else", base / "someone-else" / "x", folder)
 
 
 @posix_only
