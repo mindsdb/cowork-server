@@ -25,10 +25,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import redis.asyncio as aioredis
-from redis.exceptions import RedisError
+from redis.exceptions import RedisError, WatchError
 
 from cowork.turnqueue.answers import RemoteAnswerResult
-from cowork.turnqueue.redis_client import get_redis, reply_stream_key
+from cowork.turnqueue.redis_client import cancel_flag_key, get_redis, reply_stream_key
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +96,8 @@ async def ask_card(
         # the way.
         if popped is None and not await r.set(f"{key}:claimed", "1", nx=True, ex=_KEY_GRACE_S):
             popped = await r.blpop([f"{key}:answer"], timeout=_LATE_ANSWER_WAIT_S)
+        if closed():
+            return "error", None
         if popped is None:
             status = "timeout"
         else:
@@ -130,10 +132,29 @@ async def submit_card_answer(
         # One of the buttons, and nothing typed: the card offers no text box.
         if len(values) != 1 or values[0] not in json.loads(offered) or payload.get("text"):
             return RemoteAnswerResult.INVALID_OPTION
-    if not await r.set(f"{key}:claimed", "1", nx=True, ex=_KEY_GRACE_S + 60):
-        return RemoteAnswerResult.ALREADY_ANSWERED
+    claimed = f"{key}:claimed"
+    cancel = cancel_flag_key(correlation_id)
     async with r.pipeline(transaction=True) as pipe:
-        pipe.rpush(f"{key}:answer", json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
-        pipe.expire(f"{key}:answer", _KEY_GRACE_S + 60)
-        await pipe.execute()
+        try:
+            await pipe.watch(key, claimed, cancel)
+            remaining_ms = await pipe.pttl(key)
+            if remaining_ms <= 0 or await pipe.exists(cancel):
+                return RemoteAnswerResult.NOT_FOUND
+            if await pipe.exists(claimed):
+                return RemoteAnswerResult.ALREADY_ANSWERED
+            pipe.multi()
+            # Keep the claim at least as long as the card can still be answered.
+            pipe.set(claimed, "1", px=remaining_ms)
+            pipe.rpush(f"{key}:answer", json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+            pipe.pexpire(f"{key}:answer", remaining_ms)
+            await pipe.execute()
+        except WatchError:
+            # A competing submission, timeout, Stop or expiry changed a watched key.
+            if await r.exists(claimed):
+                return RemoteAnswerResult.ALREADY_ANSWERED
+            if not await r.exists(key) or await r.exists(cancel):
+                return RemoteAnswerResult.NOT_FOUND
+            # A connection failure while watching is also a WatchError. Let the
+            # caller retry instead of acknowledging a choice we did not queue.
+            raise
     return RemoteAnswerResult.ACCEPTED

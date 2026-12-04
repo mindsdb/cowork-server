@@ -21,6 +21,7 @@ from cowork.harnesses.anton_harness.schedule_tools import (
     run_remote_schedule_tool,
 )
 from cowork.turnqueue.host_cards import CardOption, ask_card
+from cowork.turnqueue.redis_client import cancel_flag_key, get_redis
 from cowork.turnqueue.host_tools import EmitStep, HostCall, HostToolOutcome, HostToolRunner
 
 if TYPE_CHECKING:
@@ -58,8 +59,14 @@ def start_remote_schedule_tools(
             options=[CardOption(*option) for option in confirm_options(action)],
             timeout_s=REMOTE_CARD_TIMEOUT_S, closed=lambda: tools.ended, r=r,
         )
+        if status == "answered" and value == "confirm":
+            # Stop on another replica sets this flag before the relay sees the
+            # pod end. Local close can also land during either Redis wait.
+            if await (r or get_redis()).exists(cancel_flag_key(correlation_id)) or tools.ended:
+                return "error"
+            return "confirmed"
         if status == "answered":
-            return "confirmed" if value == "confirm" else "cancelled"
+            return "cancelled"
         return status
 
     async def execute(call: HostCall, _emit_step: EmitStep) -> HostToolOutcome:

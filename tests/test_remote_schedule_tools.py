@@ -147,3 +147,33 @@ async def test_a_scheduled_run_cannot_change_scheduled_tasks(monkeypatch, tmp_pa
 
 async def test_with_questions_off_no_card_can_be_shown_so_the_tools_are_not_offered(monkeypatch, tmp_path):
     assert await _offered(monkeypatch, tmp_path, ask_user=False) == []
+
+
+@pytest.mark.parametrize("other_replica", [False, True], ids=["local-stop", "remote-stop"])
+async def test_stop_after_answer_delivery_prevents_the_write(tools, redis, monkeypatch, other_replica):
+    from cowork.turnqueue.redis_client import cancel_flag_key
+
+    delivered = asyncio.Event()
+    release = asyncio.Event()
+    original = redis.blpop
+
+    async def hold_answer(*args, **kwargs):
+        answer = await original(*args, **kwargs)
+        if answer:
+            delivered.set()
+            await release.wait()
+        return answer
+
+    monkeypatch.setattr(redis, "blpop", hold_answer)
+    _call(tools, MANAGE_TOOL_NAME, desktop._create_input())
+    card = await _card(redis)
+    await submit_card_answer(correlation_id=CORR, question_id=card["id"], payload={"values": ["confirm"]}, r=redis)
+    await asyncio.wait_for(delivered.wait(), 5)
+    if other_replica:
+        await redis.set(cancel_flag_key(CORR), "1")
+    else:
+        tools.close()
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tools.runner.pending_tasks()), 5)
+
+    assert await desktop._page_schedules() == []

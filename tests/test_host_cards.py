@@ -117,3 +117,36 @@ async def test_a_card_stops_waiting_when_its_turn_ends(redis, monkeypatch):
     await _shown_card(redis)
     ended = True
     assert await asyncio.wait_for(asking, 2) == ("error", None)
+
+
+async def test_an_answer_can_be_retried_if_delivery_fails_before_commit(redis, monkeypatch):
+    from redis.exceptions import ConnectionError
+
+    asking = _ask(redis)
+    card = await _shown_card(redis)
+    submission = dict(correlation_id=CORR, question_id=card["id"], payload={"values": ["confirm"]}, r=redis)
+
+    async def fail_delivery(*args, **kwargs):
+        raise ConnectionError("connection lost before EXEC")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(redis.pipeline()), "execute", fail_delivery)
+        with pytest.raises(ConnectionError):
+            await submit_card_answer(**submission)
+
+    assert await submit_card_answer(**submission) is RemoteAnswerResult.ACCEPTED
+    assert await asking == ("answered", "confirm")
+
+
+async def test_a_finished_card_rejects_duplicates_for_its_full_lifetime(redis, monkeypatch):
+    import time
+
+    asking = _ask(redis, timeout_s=100)
+    card = await _shown_card(redis)
+    submission = dict(correlation_id=CORR, question_id=card["id"], payload={"values": ["confirm"]}, r=redis)
+    assert await submit_card_answer(**submission) is RemoteAnswerResult.ACCEPTED
+    assert await asking == ("answered", "confirm")
+
+    later = time.time() + 95
+    monkeypatch.setattr(time, "time", lambda: later)
+    assert await submit_card_answer(**submission) is RemoteAnswerResult.ALREADY_ANSWERED
