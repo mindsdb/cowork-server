@@ -281,6 +281,18 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
     _RawRead("cowork/common/settings/app_settings.py", "get_export_pdf_settings", _WHOLE_ENVIRONMENT): (
         "reads the two PDF variables once: lru_cache holds the result, and cli.main calls it before the scrub"
     ),
+    _RawRead("cowork/coding/project_workspaces.py", "ProjectCommandRunner.run", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
+    ),
+    _RawRead("cowork/coding/workspace.py", "GitRunner.run", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
+    ),
+    _RawRead("cowork/coding/workspace.py", "WorkspaceManager._run_sandboxed_git_step", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
+    ),
+    _RawRead("cowork/coding/workspace.py", "WorkspaceManager._status_lines", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
+    ),
     _RawRead("cowork/coding/runtime_worker.py", "main", "COWORK_RUNTIME_SERVER"): (
         "the cowork-code-runtime command's own process, which never scrubs"
     ),
