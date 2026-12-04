@@ -2158,8 +2158,11 @@ def _folded_name(name: str) -> str:
     and ss, so the start gate refuses a little more, and never less, than a
     comparison by ``str.casefold`` would. TypeScript's ``toLowerCase`` and
     ``toUpperCase`` give the same fold with no table of their own, so the
-    desktop app's start gate folds each name as this one does
-    (tests/fixtures/fold_to_one_name.json).
+    desktop app's start gate folds a name as this one does where both
+    runtimes' Unicode versions assign each of its code points
+    (tests/fixtures/name-fold.json). A code point only the newer version
+    assigns may fold to something else in it, as U+A7DC does to U+019B in
+    Unicode 16.0, which Python 3.12's Unicode 15.0 leaves apart.
     """
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).lower().upper().lower())
 
