@@ -1,0 +1,333 @@
+"""Committing one staged artifact into the shared root."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from anton.core.artifacts import staging_contract as sc
+
+from cowork.services import artifact_staging_apply as apply_mod
+from cowork.services.artifact_staging_apply import ArtifactGone, PathLists, apply_staged
+from cowork.services.artifact_staging_read import StagingRefused, TargetRefused, open_staging, read_base
+from tests._staging import checkout, metadata, shared_artifact, shared_root, stage, staging_root
+
+
+def _apply(project: Path, conversation, slug="report", *, lists=None, expect_existing=True):
+    staging = open_staging(project, conversation)
+    try:
+        return apply_staged(
+            staging=staging, project_path=project, slug=slug,
+            base=read_base(staging, slug), lists=lists, expect_existing=expect_existing,
+        )
+    finally:
+        staging.close()
+
+
+@pytest.fixture
+def owned(tmp_path):
+    """The user's artifact in the shared root and its checkout in staging."""
+    conversation = uuid4()
+    shared = shared_artifact(tmp_path, "report", {
+        "index.html": b"v1", "keep.css": b"keep", "old.css": b"old",
+        ".published.json": b'{"v": 1}', ".revisions/manifest.json": b"{}",
+    })
+    staged = checkout(tmp_path, conversation, "report")
+    return tmp_path, conversation, shared, staged
+
+
+def test_full_verification_writes_changes_and_deletes_only_what_the_turn_removed(owned):
+    project, conversation, shared, staged = owned
+    (staged / "index.html").write_bytes(b"v2")
+    (staged / "data.csv").write_bytes(b"1,2")
+    (staged / "old.css").unlink()
+    (shared / "added-by-owner.txt").write_bytes(b"owner")
+
+    applied = _apply(project, conversation)
+
+    assert (applied.status, applied.content_changed) == ("saved", True)
+    assert (shared / "index.html").read_bytes() == b"v2"
+    assert (shared / "data.csv").read_bytes() == b"1,2"
+    assert not (shared / "old.css").exists()
+    assert (shared / "keep.css").read_bytes() == b"keep"
+    assert (shared / "added-by-owner.txt").read_bytes() == b"owner"
+
+
+def test_protected_names_are_never_taken_from_staging_or_touched(owned):
+    project, conversation, shared, staged = owned
+    (staged / ".published.json").write_bytes(b'{"forged": true}')
+    (staged / ".revisions").mkdir()
+    (staged / ".revisions" / "manifest.json").write_bytes(b"forged")
+
+    _apply(project, conversation)
+
+    assert (shared / ".published.json").read_bytes() == b'{"v": 1}'
+    assert (shared / ".revisions" / "manifest.json").read_bytes() == b"{}"
+
+
+def test_a_second_commit_changes_nothing(owned):
+    project, conversation, shared, staged = owned
+    (staged / "index.html").write_bytes(b"v2")
+    _apply(project, conversation)
+    before = (shared / "index.html").stat().st_mtime_ns
+
+    assert _apply(project, conversation).status == "unchanged"
+    assert (shared / "index.html").stat().st_mtime_ns == before
+
+
+def test_a_checkout_without_an_edit_has_no_content_change(owned):
+    project, conversation, shared, staged = owned
+
+    applied = _apply(project, conversation)
+
+    assert (applied.status, applied.content_changed) == ("unchanged", False)
+
+
+def test_files_restored_after_a_mid_turn_commit_are_no_content_change(owned):
+    project, conversation, shared, staged = owned
+    (staged / "index.html").write_bytes(b"edit")
+    _apply(project, conversation, lists=PathLists(changed=("index.html",), deleted=()))
+    (staged / "index.html").write_bytes(b"v1")
+
+    applied = _apply(project, conversation)
+
+    assert (shared / "index.html").read_bytes() == b"v1"
+    assert (applied.status, applied.content_changed) == ("saved", False)
+
+
+def test_list_mode_reads_only_the_listed_paths(owned):
+    project, conversation, shared, staged = owned
+    (staged / "index.html").write_bytes(b"v2")
+    (staged / "keep.css").write_bytes(b"changed but not listed")
+
+    applied = _apply(project, conversation, lists=PathLists(changed=("index.html", "gone.txt"), deleted=()))
+
+    assert applied.status == "saved"
+    assert (shared / "index.html").read_bytes() == b"v2"
+    assert (shared / "keep.css").read_bytes() == b"keep"
+
+
+def test_list_mode_keeps_a_file_that_is_back_in_staging(owned):
+    project, conversation, shared, staged = owned
+
+    _apply(project, conversation, lists=PathLists(changed=(), deleted=("keep.css",)))
+
+    assert (shared / "keep.css").exists()
+
+
+@pytest.mark.parametrize("path", ["../neighbour/index.html", "sub/../../neighbour/index.html"])
+def test_a_path_escaping_the_artifact_changes_no_neighbour(owned, path):
+    project, conversation, shared, staged = owned
+    neighbour = shared_artifact(project, "neighbour", {"index.html": b"theirs"})
+
+    _apply(project, conversation, lists=PathLists(changed=(path,), deleted=(path,)))
+
+    assert (neighbour / "index.html").read_bytes() == b"theirs"
+
+
+def test_turn_end_after_a_mid_turn_commit_keeps_the_owners_later_edit(owned):
+    project, conversation, shared, staged = owned
+    (staged / "index.html").write_bytes(b"turn")
+    _apply(project, conversation, lists=PathLists(changed=("index.html",), deleted=()))
+    (shared / "index.html").write_bytes(b"owner, later")
+
+    applied = _apply(project, conversation)
+
+    assert applied.status == "unchanged"
+    assert (shared / "index.html").read_bytes() == b"owner, later"
+
+
+def test_a_state_of_a_dropped_copy_is_not_used_after_a_new_checkout(owned):
+    project, conversation, shared, staged = owned
+    (staged / "index.html").write_bytes(b"v2")
+    _apply(project, conversation, lists=PathLists(changed=("index.html",), deleted=()))
+    (shared / "keep.css").write_bytes(b"owner 1")
+    # The cell drops the copy; anton discards it and checks the artifact out again.
+    root = staging_root(project, conversation)
+    shutil.rmtree(staged)
+    (root / sc.BASE_DIRNAME / "report.json").unlink()
+    (root / sc.MANIFEST_DIRNAME / "report").unlink()
+    checkout(project, conversation, "report")
+    (shared / "keep.css").write_bytes(b"owner 2")
+
+    _apply(project, conversation)
+
+    assert (shared / "keep.css").read_bytes() == b"owner 2"
+
+
+def test_a_file_both_sides_changed_since_the_last_commit_is_the_turns(owned):
+    project, conversation, shared, staged = owned
+    (shared / "index.html").write_bytes(b"owner")
+    (staged / "index.html").write_bytes(b"turn")
+
+    _apply(project, conversation)
+
+    assert (shared / "index.html").read_bytes() == b"turn"
+
+
+def test_a_damaged_commit_state_falls_back_to_the_base(owned):
+    project, conversation, shared, staged = owned
+    committed = staging_root(project, conversation) / sc.COMMITTED_DIRNAME
+    committed.mkdir()
+    (committed / "report.json").write_text("{not json")
+    (staged / "index.html").write_bytes(b"v2")
+
+    assert _apply(project, conversation).status == "saved"
+    assert (shared / "index.html").read_bytes() == b"v2"
+
+
+@pytest.mark.parametrize("second", ["list", "full"])
+def test_a_file_the_turn_created_saved_and_deleted_is_deleted(owned, second):
+    project, conversation, shared, staged = owned
+    (staged / "draft.txt").write_bytes(b"draft")
+    _apply(project, conversation, lists=PathLists(changed=("draft.txt",), deleted=()))
+    assert (shared / "draft.txt").exists()
+    (staged / "draft.txt").unlink()
+
+    lists = PathLists(changed=(), deleted=("draft.txt",)) if second == "list" else None
+    _apply(project, conversation, lists=lists)
+
+    assert not (shared / "draft.txt").exists()
+
+
+@pytest.mark.parametrize("mode", ["list", "full"])
+def test_a_file_the_turn_turned_into_a_folder_is_saved_with_the_rest(owned, mode):
+    project, conversation, shared, staged = owned
+    (staged / "index.html").write_bytes(b"v2")
+    (staged / "old.css").unlink()
+    (staged / "old.css").mkdir()
+    (staged / "old.css" / "a.css").write_bytes(b"a")
+    lists = PathLists(changed=("index.html", "old.css/a.css"), deleted=("old.css",)) if mode == "list" else None
+
+    applied = _apply(project, conversation, lists=lists)
+
+    assert applied.status == "saved"
+    assert (shared / "index.html").read_bytes() == b"v2"
+    assert (shared / "old.css" / "a.css").read_bytes() == b"a"
+
+
+def test_a_same_size_edit_with_its_old_time_restored_is_found_at_the_turn_end(owned):
+    project, conversation, shared, staged = owned
+    page = staged / "index.html"
+    old = page.stat()
+    page.write_bytes(b"v9")
+    os.utime(page, ns=(old.st_atime_ns, old.st_mtime_ns))
+
+    applied = _apply(project, conversation)
+
+    assert (shared / "index.html").read_bytes() == b"v9"
+    assert applied.content_changed is True
+
+
+def test_links_and_special_files_are_skipped_and_the_rest_saved(owned, tmp_path):
+    project, conversation, shared, staged = owned
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"outside")
+    (staged / "latest.csv").symlink_to(outside)
+    (staged / "linked-dir").symlink_to(tmp_path)
+    os.mkfifo(staged / "pipe")
+    (staged / "index.html").write_bytes(b"v2")
+
+    applied = _apply(project, conversation)
+
+    assert sorted(applied.skipped) == ["latest.csv", "linked-dir", "pipe"]
+    assert (shared / "index.html").read_bytes() == b"v2"
+    assert not (shared / "latest.csv").exists() and not (shared / "pipe").exists()
+    assert outside.read_bytes() == b"outside"
+
+
+def test_a_link_where_a_file_was_does_not_delete_the_shared_file(owned, tmp_path):
+    project, conversation, shared, staged = owned
+    (staged / "keep.css").unlink()
+    (staged / "keep.css").symlink_to(tmp_path)
+
+    _apply(project, conversation, lists=PathLists(changed=(), deleted=("keep.css",)))
+
+    assert (shared / "keep.css").read_bytes() == b"keep"
+
+
+def test_a_hard_linked_file_is_saved_as_a_new_file(owned, tmp_path):
+    project, conversation, shared, staged = owned
+    outside = tmp_path / "outside.csv"
+    outside.write_bytes(b"1,2")
+    os.link(outside, staged / "data.csv")
+    planted = tmp_path / "planted.html"
+    os.link(shared / "index.html", planted)
+    (staged / "index.html").write_bytes(b"v2")
+
+    _apply(project, conversation)
+
+    assert (shared / "data.csv").read_bytes() == b"1,2"
+    assert (shared / "data.csv").stat().st_ino != outside.stat().st_ino
+    assert planted.read_bytes() == b"v1"
+
+
+def test_an_executable_keeps_its_x_bit(owned):
+    project, conversation, shared, staged = owned
+    script = staged / "run.sh"
+    script.write_bytes(b"#!/bin/sh\n")
+    script.chmod(0o755)
+
+    _apply(project, conversation)
+
+    assert stat.S_IMODE((shared / "run.sh").stat().st_mode) == 0o755
+
+
+def test_a_failed_preparation_leaves_the_shared_root_alone(owned, monkeypatch):
+    project, conversation, shared, staged = owned
+    (staged / "index.html").write_bytes(b"v2")
+    (staged / "data.csv").write_bytes(b"1,2")
+    copy_in = apply_mod._copy_in
+    calls = []
+
+    def fail_second(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        return copy_in(*args, **kwargs)
+
+    monkeypatch.setattr(apply_mod, "_copy_in", fail_second)
+    with pytest.raises(OSError):
+        _apply(project, conversation)
+
+    assert (shared / "index.html").read_bytes() == b"v1"
+    assert not (shared / "data.csv").exists()
+    assert list((shared / ".revisions" / "commit-tmp").iterdir()) == []
+
+
+def test_an_artifact_deleted_during_the_turn_is_not_made_again(owned):
+    project, conversation, shared, staged = owned
+    os.rename(shared, project / "trash")
+
+    with pytest.raises(ArtifactGone):
+        _apply(project, conversation)
+    assert not (shared_root(project) / "report").exists()
+
+
+@pytest.mark.parametrize("damage", ["folder", "metadata"])
+def test_a_staged_copy_without_its_folder_or_metadata_deletes_nothing(owned, damage):
+    project, conversation, shared, staged = owned
+    if damage == "folder":
+        shutil.rmtree(staged)
+    else:
+        (staged / "metadata.json").unlink()
+
+    with pytest.raises(StagingRefused):
+        _apply(project, conversation)
+    assert (shared / "keep.css").exists() and (shared / "index.html").exists()
+
+
+def test_list_mode_limits_refuse_the_whole_artifact(owned, monkeypatch):
+    project, conversation, shared, staged = owned
+    monkeypatch.setattr(sc, "COMMIT_MAX_FILES", 1)
+    (staged / "a.txt").write_bytes(b"a")
+    (staged / "b.txt").write_bytes(b"b")
+
+    with pytest.raises(StagingRefused):
+        _apply(project, conversation, lists=PathLists(changed=("a.txt", "b.txt"), deleted=()))
+    assert not (shared / "a.txt").exists()
