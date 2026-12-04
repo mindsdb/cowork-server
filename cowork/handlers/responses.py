@@ -27,8 +27,8 @@ from cowork.common.settings.user_settings import (
     Provider,
     UserSettings,
     get_user_settings,
+    inference_api_key_str,
     provider_api_key,
-    provider_api_key_str,
     use_settings_scope,
     use_turn_settings,
 )
@@ -1468,6 +1468,17 @@ class ResponsesHandler:
                 reasoning_effort=request.reasoning_effort,
             )
 
+        # MindsHub mode (ENG-4943): a conversation in a project its owner
+        # stopped sharing with this person takes no more turns there. Their
+        # next project listing gives it back to their own personal-<project>.
+        from cowork.services.project_access import has_lost_access, visibility_applies
+
+        if visibility_applies(session.scope) and has_lost_access(session, conversation.project_id):
+            raise HTTPException(
+                status_code=404,
+                detail="This conversation's project is no longer shared with you",
+            )
+
         conversation_id = conversation.id
         side = ComparisonService(session).contained_side(conversation)
         comparison_pin = _ComparisonPin(side.model, side.reasoning_effort) if side is not None else None
@@ -1856,7 +1867,8 @@ class ResponsesHandler:
             if block.get("base_url") and block.get("api_key"):
                 target = jev_route.JevTarget.mindshub(block["base_url"], block["api_key"])
             else:
-                key = provider_api_key_str(settings, Provider.MINDS_CLOUD)
+                # The key turns bill with, so a desktop's decision bills its pinned organization.
+                key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
                 if not key:
                     return None
                 target = jev_route.JevTarget.mindshub(minds_chat_base_url(settings.minds_url), key)

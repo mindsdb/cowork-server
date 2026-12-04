@@ -13,7 +13,7 @@ from cowork.common.logger import get_logger, log_context
 from cowork.db.foreign_keys import refused_by_foreign_key
 from cowork.db.scoped import ScopedSession, unsafe_unscoped_session
 from cowork.models.conversation import Conversation
-from cowork.models.project import Project
+from cowork.services.project_access import visible_project_or_none
 from cowork.models.schedule import Schedule, ScheduleRun
 from cowork.schedule_lifecycle import (
     PASSED, ScheduleConflict, ScheduleEvent, ScheduleState, apply, state_of, time_left,
@@ -174,7 +174,7 @@ class ScheduleService:
         # Anchor the parent (same as conversations): the target project must be
         # visible in scope, or a foreign org's project id could be attached.
         target_project_id = project_id or self._default_project_id()
-        if self.session.get(Project, target_project_id) is None:
+        if visible_project_or_none(self.session, target_project_id) is None:
             raise ValueError("Project not found")
         schedule = Schedule(
             title=title,
@@ -206,7 +206,7 @@ class ScheduleService:
             # No project: the caller's default, as at create.
             kwargs["project_id"] = self._default_project_id()
         new_project_id = kwargs.get("project_id")
-        if new_project_id is not None and self.session.get(Project, new_project_id) is None:
+        if new_project_id is not None and visible_project_or_none(self.session, new_project_id) is None:
             raise ValueError("Project not found")
         enabled = kwargs.pop("enabled", None)
         # Compared with the state before the edit: a new time below can turn a

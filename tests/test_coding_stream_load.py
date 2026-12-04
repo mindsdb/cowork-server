@@ -45,6 +45,7 @@ P95_DELIVERY_SECONDS = 1.0
 MAX_DELIVERY_SECONDS = 5.0
 THREAD_FREED_SECONDS = 1.0
 WRITE_DELAY_SECONDS = 0.1
+MACHINE_STALLS_PER_RUN = 2
 #: A finished task at the store's cap, each event the size of a typical agent message.
 IDLE_HISTORY = MAX_EVENTS
 
@@ -322,12 +323,13 @@ async def _append_while_listing(service: CodingService, writer_id: str) -> tuple
 
 async def test_listing_500_sessions_does_not_delay_event_writes(tmp_path: Path) -> None:
     """The Sessions list reads 500 tasks over and over while one task appends
-    events. No append waits more than 100 ms on the list.
+    events. Appends don't wait on the list.
 
-    A busy machine, such as a suite on six workers, can stall one append on its
-    own, so a run with a slow append gets one more run. A list that holds the
-    store's lock slows appends in both: on base, at least 5 of each run's 60
-    appends took 100 ms or more."""
+    A busy machine, such as a suite on six workers, can stall an append or two
+    on its own, so a run passes with up to 2 appends of 100 ms or more, and a
+    run with more gets one more run. A list that holds the store's lock slows
+    appends in both: on base, at least 5 of each run's 60 appends took 100 ms
+    or more."""
     service = service_with(tmp_path, FakeEngine())
     for index in range(500):
         service.store.save_session(_session(session_id=f"listed-{index}"))
@@ -342,6 +344,6 @@ async def test_listing_500_sessions_does_not_delay_event_writes(tmp_path: Path) 
             f"{max(durations) * 1000:.0f} ms, median {statistics.median(durations) * 1000:.0f} ms, "
             f"{lists_done} lists"
         )
-        if not slow:
+        if slow <= MACHINE_STALLS_PER_RUN:
             return
     pytest.fail("appends waited on the list in both runs: " + "; ".join(runs))

@@ -39,6 +39,7 @@ from cowork.services import shared_resources as shared_resource_module
 from cowork.harnesses.memory.store import ProjectMemoryStore
 from cowork.services.conversations import ConversationService
 from _fakes import stored_file
+from _project_sharing import projects_shared_with_the_org  # noqa: F401
 from cowork.services.files import FileService, attachment_purpose
 from cowork.services.projects import GENERAL_PROJECT, ProjectService
 from cowork.services.shared_resources import (
@@ -64,6 +65,11 @@ OTHER_ORG = "7ca7b810-9dad-11d1-80b4-00c04fd430c8"
 ALICE = "11111111-1111-4111-8111-111111111111"
 BOB = "22222222-2222-4222-8222-222222222222"
 ADMIN = "33333333-3333-4333-8333-333333333333"
+
+
+# These tests cover what members may do in a project shared with the whole
+# org; new projects are private until shared (ENG-4943).
+pytestmark = pytest.mark.usefixtures("projects_shared_with_the_org")
 
 
 def _principal(user_id: str, *, admin: bool = False) -> Principal:
@@ -158,6 +164,7 @@ def test_pending_claims_hide_attribution_and_fail_capabilities_closed(org_engine
         "canRun": True,
         "canWriteFiles": True,
         "directoryIsExternal": False,
+        "canShare": False,
     }
 
     instruction_claim, instruction_token = access.reserve_claim(
@@ -368,6 +375,7 @@ def test_project_creator_admin_and_general_policy(org_engine):
         "canRun",
         "canWriteFiles",
         "directoryIsExternal",
+        "canShare",
     }
     assert encoded_project["capabilities"]["canRun"] is True
     assert encoded_project["capabilities"]["canWriteFiles"] is True
@@ -1169,11 +1177,15 @@ def test_project_delete_and_general_matrix(org_engine):
         body=ProjectCreateRequest(name="admin-delete"),
         principal=_principal(ALICE),
     )
-    projects._delete_project(
-        admin,
-        project_id=admin_target["id"],
-        principal=_principal(ADMIN, admin=True),
-    )
+    # MindsHub mode (ENG-4943): a project is its owner's; an admin gets no
+    # extra rights over one someone owns.
+    with pytest.raises(HTTPException) as admin_denied:
+        projects._delete_project(
+            admin,
+            project_id=admin_target["id"],
+            principal=_principal(ADMIN, admin=True),
+        )
+    assert admin_denied.value.status_code == 403
 
     foreign = ScopedSession(
         Session(org_engine),
@@ -1213,7 +1225,8 @@ def test_project_delete_and_general_matrix(org_engine):
     assert selected_general["name"] == GENERAL_PROJECT
 
     events = alice.exec(alice.select(SharedResourceMutation)).all()
-    assert [event.action for event in events].count("delete") == 2
+    # The creator's delete; the admin's was refused.
+    assert [event.action for event in events].count("delete") == 1
 
 
 @pytest.mark.asyncio
@@ -3269,7 +3282,8 @@ def test_project_delete_cleans_a_legacy_memory_identity_cleared_before_lock(
         clear_after_identity,
     )
     admin = _scoped(org_engine, ADMIN)
-    projects._delete_project(admin, project_id=project_id, principal=_principal(ADMIN, admin=True))
+    # The project's owner deletes it (ENG-4943: an admin may not).
+    projects._delete_project(_scoped(org_engine, ALICE), project_id=project_id, principal=_principal(ALICE))
 
     assert (
         SharedResourceAccess(admin, _principal(ADMIN, admin=True))._find(
