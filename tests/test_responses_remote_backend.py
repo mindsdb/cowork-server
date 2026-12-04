@@ -2938,7 +2938,7 @@ def test_remote_workspace_is_none_when_the_project_cannot_be_read(monkeypatch):
 
 def test_a_remote_turns_inputs_look_up_the_workspace_once(monkeypatch):
     """The turn's inputs read the workspace once and place the pod's files by it."""
-    workspace = RemoteWorkspace(project_id="proj-1", workspace_rel_path="projects/proj")
+    workspace = RemoteWorkspace(project_id=str(uuid4()), workspace_rel_path="projects/proj")
     looked_up: list[object] = []
     placed: list[RemoteWorkspace | None] = []
 
@@ -2968,7 +2968,7 @@ async def test_a_web_turns_job_runs_in_the_workspace_it_looked_up(monkeypatch):
     """The job gets the workspace the turn's inputs looked up, so it runs in the
     conversation's project rather than the org's default one."""
     handler = _remote_handler(monkeypatch, {})
-    workspace = RemoteWorkspace(project_id="proj-1", workspace_rel_path="projects/proj")
+    workspace = RemoteWorkspace(project_id=str(uuid4()), workspace_rel_path="projects/proj")
     looked_up: list[object] = []
 
     def remote_workspace(session, conv_id):
