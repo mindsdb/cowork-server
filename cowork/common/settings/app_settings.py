@@ -1000,6 +1000,16 @@ class TurnQueueSettings(Settings):
             "the Helm chart turns it on in every environment (connectorDraftsEnabled)."
         ),
     )  # COWORK_TURN_CONNECTOR_DRAFTS_ENABLED
+    artifact_staging: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_ARTIFACT_STAGING"),
+        description=(
+            "Ask cloud turns with a persistent workspace to write artifacts into the "
+            "conversation's staging folder, which this server commits to the project's "
+            "shared root after checking the owner. Needs an anton in the pod image that "
+            "knows artifact_staging, and the commit table's migration."
+        ),
+    )
     custom_api_enabled: bool = Field(
         default=False,
         description=(

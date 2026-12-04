@@ -94,6 +94,10 @@ from cowork.turnqueue.redis_client import (
 )
 from cowork.common.settings.app_settings import TurnQueueSettings, default_turn_minds_api_host
 
+
+async def record_pending_staging(**_kwargs) -> None:
+    """Placeholder until the pending-row service lands; replaced by its import."""
+
 if TYPE_CHECKING:
     from cowork.common.settings.user_settings import UserSettings
 
@@ -1419,6 +1423,8 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                                 preview_checks: bool = False,
                                 host_tools: list[dict] | None = None,
                                 foreign_artifacts: list[str] | None = None,
+                                artifact_staging: bool = False,
+                                artifact_commit: bool = False,
                                 ui_locale: str | None = None,
                                 reasoning_effort: str | None = None,
                                 memory_off: bool = False):
@@ -1451,6 +1457,14 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     `foreign_artifacts` are the slugs of the project's artifacts that belong
     to other members. The pod's agent refuses to change them. Sent only to a
     turn with a writable workspace: no other turn changes artifacts.
+    `artifact_staging` asks the pod to write artifacts into the conversation's
+    staging folder, which this server commits after checking the owner. It
+    reaches the job only with COWORK_ARTIFACT_STAGING on, for a persistent
+    workspace and a turn with a user: an ephemeral workspace is an emptyDir
+    this server never sees, and a turn without a user owns nothing.
+    `artifact_commit` tells the pod this server answers the commit_artifacts
+    host tool mid-turn; only with staging and `interactive`, whose stdin the
+    answer comes back on.
     `ui_locale` is the app's language (cowork.common.ui_locale), which the
     pod's anton replies in when the user's message does not say; None for a
     turn with no request behind it.
@@ -1655,6 +1669,10 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
         connector_drafts and settings.connector_drafts_enabled and scope.org_mode and user_id
     )
     offered_host_tools = host_tools if host_tools and interactive and workspace_mode == "persistent" else None
+    stages_artifacts = bool(
+        artifact_staging and settings.artifact_staging and scope.org_mode
+        and workspace_mode == "persistent" and user_id
+    )
     params = {"input": input_text, "workspace_path": workspace_rel_path.lstrip("/"),
               "workspace_mode": workspace_mode,
               "model": model, "history": history or [], "llm": llm_block,
@@ -1684,6 +1702,10 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # An older controller or pod drops the key and nothing is refused.
               **({"foreign_artifacts": foreign_artifacts}
                  if foreign_artifacts and workspace_mode == "persistent" else {}),
+              # The pod writes artifacts into the conversation's staging folder;
+              # this server commits them (cowork/services/artifact_commit.py).
+              **({"artifact_staging": True} if stages_artifacts else {}),
+              **({"artifact_commit": True} if stages_artifacts and artifact_commit and interactive else {}),
               # False when the organization opted out of Jev: the pod's
               # completion check then never asks it. A controller that
               # predates the field drops it, and the pod keeps Jev on.
