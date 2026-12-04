@@ -497,6 +497,11 @@ def _classify(evidence: _TurnEvidence) -> _AttemptEnd:
         limit_error = _LIMIT_ERRORS.get(evidence.stopped_by or "")
         if limit_error:
             return _AttemptEnd(outcome=AttemptOutcome.stopped_at_limit, error=limit_error)
+        if evidence.stopped_by == "question_unanswered":
+            return _AttemptEnd(
+                outcome=AttemptOutcome.waiting_for_user,
+                error="Open the run’s conversation to reply and continue the task.",
+            )
         return _AttemptEnd(outcome=AttemptOutcome.completed)
     if reason == "cancelled":
         return _AttemptEnd(outcome=AttemptOutcome.cancelled)

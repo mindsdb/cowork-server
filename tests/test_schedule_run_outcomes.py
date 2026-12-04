@@ -179,6 +179,23 @@ async def test_a_turn_that_stops_at_a_limit_is_not_a_success(schedule_id, turns,
     assert (schedule.consecutive_failures, schedule.auto_paused_at) == (1, None)
 
 
+async def test_run_waiting_for_an_answer_keeps_its_conversation(schedule_id, turns):
+    from cowork.models.notice import Notice
+    from sqlmodel import select
+
+    turns.ending.stopped_by = "question_unanswered"
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    (run,) = _runs(schedule_id)
+    assert (run.status, run.outcome) == (RunStatus.failed, AttemptOutcome.waiting_for_user)
+    assert str(run.conversation_id) == turns.started[0]
+    with get_open_session() as session:
+        notice = session.exec(select(Notice).where(Notice.source_id == str(run.id))).one()
+        assert notice.target["outcome"] == "waiting_for_user"
+        assert notice.target["conversationId"] == str(run.conversation_id)
+    assert _poll(schedule_id) == []
+
+
 async def test_a_task_that_keeps_stopping_at_a_limit_pauses_itself(schedule_id, turns):
     session = get_open_session()
     try:
