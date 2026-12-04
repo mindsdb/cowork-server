@@ -10204,7 +10204,7 @@ def test_a_listed_name_that_folds_to_another_accounts_fuse_mounts_own_name_refus
 
 
 class _NameFoldFixture(BaseModel):
-    """What Python gave for the start gate's fold of each code point its Unicode version assigns, and the names ``str.casefold`` takes as one name (tests/fixtures/name-fold.json, which tests/fixtures/make-name-fold.py writes).
+    """What Python gave for the start gate's fold of each code point its Unicode version assigns, and each set of characters that NFC and ``str.casefold`` take as one name (tests/fixtures/name-fold.json, which tests/fixtures/make-name-fold.py writes).
 
     anton's and cowork's repositories hold the same fixture, written by the
     same script, and the desktop app's test checks its TypeScript fold
@@ -10219,7 +10219,7 @@ class _NameFoldFixture(BaseModel):
     assigned: list[tuple[int, int]]
     #: Each code point whose fold isn't the code point itself, with its fold.
     folded: list[tuple[int, str]]
-    #: Each set of names ``str.casefold`` takes as one name, after NFC.
+    #: Each set of characters that NFC and ``str.casefold`` take as one name, with the string they give.
     casefold_joins: list[list[str]] = Field(alias="casefoldJoins")
 
 
@@ -10261,9 +10261,10 @@ def test_the_start_gate_folds_every_assigned_code_point_as_the_fold_fixture_does
     assert len(folds) > 2000
 
 
-def test_the_start_gate_folds_to_one_name_each_set_of_names_the_fold_fixtures_str_casefold_joins():
-    # The fixture's Python took each of these sets for one name by NFC and
-    # str.casefold, such as the capital sharp s (U+1E9E) with ss. The gate's
+def test_the_start_gate_folds_to_one_name_each_set_of_characters_the_fold_fixtures_nfc_and_str_casefold_join():
+    # The fixture's Python took each of these sets of characters, with the
+    # string they give, for one name by NFC and str.casefold, such as the
+    # capital sharp s (U+1E9E) with ss. The gate's
     # fold must join each set whose code points this Python's Unicode
     # version assigns too.
     sets = [names for names in _NAME_FOLD_FIXTURE.casefold_joins if all(_assigned_here(name) for name in names)]
@@ -10282,16 +10283,19 @@ def test_the_start_gates_fold_takes_a_names_canonical_form_first_so_marks_in_ano
     # upper case turns the ypogegrammeni into an iota, so both spellings fold
     # to the same name. With no NFC first, the iota would come before the
     # accent in one and after it in the other, and the two would stay apart.
-    assert private_project._folded_name("ᾴ") == "άι"
-    assert private_project._fold_to_one_name("ᾴ", "ᾴ")
+    assert private_project._folded_name("\u03b1\u0345\u0301") == "\u03ac\u03b9"
+    assert private_project._fold_to_one_name("\u03b1\u0345\u0301", "\u1fb4")
 
 
-def test_the_start_gates_fold_joins_every_two_names_str_casefold_joins():
-    # The fold joins every two code points that NFC and str.casefold take as
-    # one name, and each code point with the string str.casefold gives it,
-    # such as the capital sharp s (U+1E9E) with ss. It joins more besides,
-    # such as a dotless i (U+0131) with i, so the start gate refuses more
-    # than a comparison by str.casefold would, and never less.
+def test_the_start_gates_fold_joins_each_character_with_what_nfc_and_str_casefold_give_it():
+    # The fold joins each code point with the string NFC and str.casefold
+    # give it, such as the capital sharp s (U+1E9E) with ss, and so every
+    # two code points that NFC and str.casefold take as one name. It joins
+    # more besides, such as a dotless i (U+0131) with i. It doesn't join
+    # every two longer names str.casefold alone takes as one, such as x
+    # with an iota and a grave accent and x with a ypogegrammeni and a
+    # grave accent, since its first NFC puts the accent before the
+    # ypogegrammeni.
     folds_by_casefold: dict[str, set[str]] = {}
     apart: list[str] = []
     for number in range(0x110000):
