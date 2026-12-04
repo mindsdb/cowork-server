@@ -11037,6 +11037,37 @@ def test_another_accounts_mount_inside_where_the_users_link_leads_refuses_the_st
 
 
 @posix_only
+def test_a_walked_folders_entries_check_names_a_top_it_holds_with_no_look_before_one_inside_the_path_it_is_walking(
+    tmp_path, monkeypatch
+):
+    # The walk to the Cowork home <base>/user/.cowork stands in <base>,
+    # which the user may search but not list, as a /home of mode 0711.
+    # Another account's mount at <base>/bob, as on its own home folder, sits
+    # at an entry of <base> by the walk's own spelling, which needs no look,
+    # and the listing can't tell user apart from it. A second mount of that
+    # account's at <base>/user/.cowork/sub sits inside the path the walk is
+    # walking by the table's own path, which needs no look either. The gate
+    # takes the mount it holds with no look first (StartGate.first_held), so
+    # it refuses naming <base>/bob, with the words that say the folder's
+    # listing could not tell the way apart from it. Taking the mount on the
+    # walked path first would name the other mount, with other words.
+    base = Path(os.path.realpath(tmp_path))
+    monkeypatch.setenv("HOME", str(base / "elsewhere"))
+    home = base / "user" / ".cowork"
+    inside = home / "sub"
+    inside.mkdir(parents=True)
+    beside = base / "bob"
+    beside.mkdir()
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(beside), str(inside)})).refuse([home])
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code == _refused_by_the_listing(beside, home)
+
+
+@posix_only
 @pytest.mark.parametrize("past", ["a-link", "a-mount"])
 def test_a_data_folders_path_with_a_dotdot_gives_a_failed_looks_words_rather_than_a_mount_its_names_only_seem_to_reach(
     tmp_path, monkeypatch, past
