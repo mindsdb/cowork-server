@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 import httpx
 from pydantic import BaseModel, Field
 import pytest
+from _project_sharing import share_with_org
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 import yaml
@@ -353,6 +354,8 @@ def owned_artifact(tmp_path, monkeypatch, scope, local_id):
         )
         session.add(project)
         session.commit()
+        # Shared with the org, so a peer reaches it (ENG-4943).
+        share_with_org(session, project)
         conversation = Conversation(
             topic="Owner task",
             project_id=project.id,
@@ -700,6 +703,7 @@ def project_root_artifact(tmp_path, monkeypatch, scope, local_id):
         project = Project(name="Shared project", path=str(tmp_path / "shared"), org_id=scope.org_id)
         session.add(project)
         session.commit()
+        share_with_org(session, project)
         folder = Path(project.path) / ".anton" / "artifacts" / "demo"
         folder.mkdir(parents=True)
         (folder / "metadata.json").write_text(
@@ -2127,8 +2131,8 @@ def test_two_saves_racing_to_record_an_artifacts_first_choice_both_succeed(scope
     stage = choices._stage_choice
     raced: list = []
 
-    def stage_then_race(session, *, key, choice):
-        stage(session, key=key, choice=choice)
+    def stage_then_race(session, *, key, choice, owner_only=None):
+        stage(session, key=key, choice=choice, owner_only=owner_only)
         if not raced:
             # The other save found no row either, and commits its own first.
             raced.append(choice)
