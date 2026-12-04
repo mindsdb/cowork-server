@@ -427,6 +427,9 @@ deployment:
     # from which a per-request principal is built.
     - name: COWORK_TENANCY_MODE
       value: "org"
+    # TEMPORARY, PR environment only: revert before merge.
+    - name: COWORK_ARTIFACT_STAGING
+      value: "true"
 
     # All cowork state moves onto the shared tree so the agent's pod can read
     # and write the same files. noexec is set on the PV's mountOptions.
