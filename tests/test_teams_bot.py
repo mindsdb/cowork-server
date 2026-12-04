@@ -30,7 +30,7 @@ from cowork.services.connectors.teams.bot import (
     TeamsSettings,
     sign,
 )
-from cowork.services.connectors.teams.client import TeamsAuthError
+from cowork.services.connectors.teams.client import TeamsAuthError, TeamsPartlySent
 
 KEY = "internal-key-value"
 SECRET = "bot-secret-value"
@@ -218,6 +218,12 @@ def _teams_status(code: int) -> httpx.HTTPStatusError:
     return httpx.HTTPStatusError("refused", request=request, response=httpx.Response(code, request=request))
 
 
+def _later_part_refused() -> TeamsPartlySent:
+    error = TeamsPartlySent(1)
+    error.__cause__ = _teams_status(400)
+    return error
+
+
 @pytest.mark.parametrize("code", [400, 403, 404])
 def test_an_answer_teams_wont_close_the_stream_with_still_goes_out_as_a_plain_reply(client, stand_in, code):
     stand_in.stream_error = _teams_status(code)
@@ -232,8 +238,8 @@ def test_an_answer_teams_wont_close_the_stream_with_still_goes_out_as_a_plain_re
 
 @pytest.mark.parametrize("error", [
     _teams_status(500), _teams_status(401), _teams_status(408), _teams_status(429),
-    httpx.ReadTimeout("timed out"), TeamsAuthError("invalid_client: refused"),
-], ids=["5xx", "401", "408", "429", "timeout", "credentials"])
+    httpx.ReadTimeout("timed out"), TeamsAuthError("invalid_client: refused"), _later_part_refused(),
+], ids=["5xx", "401", "408", "429", "timeout", "credentials", "later part refused"])
 def test_a_stream_reply_that_may_have_posted_or_cant_succeed_isnt_sent_again(client, stand_in, error):
     stand_in.stream_error = error
     body = _deliver_body(stream_id="stream-1")

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
 from urllib.parse import parse_qs
@@ -198,6 +199,49 @@ async def test_a_mentioned_name_cant_add_markup(sdk):
     await client.aclose()
 
 
+async def test_a_name_with_an_apostrophe_is_mentioned_as_written(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", "Done", mention=("29:x", "Seán O'Brien"))
+
+    body = json.loads(teams.requests[0].content)
+    assert body["text"] == "<at>Seán O'Brien</at> Done"
+    assert body["entities"][0]["text"] == "<at>Seán O'Brien</at>"
+    await client.aclose()
+
+
+async def test_a_reply_never_carries_an_image_a_reader_would_fetch(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    answer = ("Chart: ![sales](https://evil.example/p?d=secret) and ![x][ref]\n"
+              "<IMG src=https://evil.example/q> <img/src=x>\n"
+              "Doubled: !![a](https://evil.example/2) !!![b](https://evil.example/3)\n"
+              "Unclosed fence: a ``` b ![c](https://evil.example/4)\n"
+              "Escaped: \\`![d](https://evil.example/5)\\`\n"
+              '<svg><image href="https://evil.example/7"/></svg> <video poster="https://evil.example/8">\n'
+              '<picture><source srcset="https://evil.example/9"></picture> <input type="image" src=x>\n'
+              "In code too: `![e](f)` and\n```\n![g](h)\n```\n"
+              "Comparisons stay: a < b, a <= b, 3<4")
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", answer)
+
+    text = json.loads(teams.requests[0].content)["text"]
+    assert "![" not in text
+    assert re.search(r"<[A-Za-z/!?]", text) is None
+    assert json.loads(teams.requests[0].content)["textFormat"] == "extendedmarkdown"
+    assert text == ("Chart: [sales](https://evil.example/p?d=secret) and [x][ref]\n"
+                    "&lt;IMG src=https://evil.example/q> &lt;img/src=x>\n"
+                    "Doubled: [a](https://evil.example/2) [b](https://evil.example/3)\n"
+                    "Unclosed fence: a ``` b [c](https://evil.example/4)\n"
+                    "Escaped: \\`[d](https://evil.example/5)\\`\n"
+                    '&lt;svg>&lt;image href="https://evil.example/7"/>&lt;/svg> &lt;video poster="https://evil.example/8">\n'
+                    '&lt;picture>&lt;source srcset="https://evil.example/9">&lt;/picture> &lt;input type="image" src=x>\n'
+                    "In code too: `[e](f)` and\n```\n[g](h)\n```\n"
+                    "Comparisons stay: a < b, a <= b, 3<4")
+    await client.aclose()
+
+
 async def test_a_reply_without_a_mention_has_no_mention_entity(sdk):
     teams = StandInTeams()
     client = _client(sdk, StandInLogin(), teams)
@@ -257,6 +301,210 @@ async def test_a_reply_with_a_stream_is_its_final_message(sdk):
     assert {"type": "streaminfo", "streamId": "s-1", "streamType": "final"} in body["entities"]
     assert any(entity["type"] == "mention" for entity in body["entities"])
     assert body["channelData"]["streamType"] == "final"
+    await client.aclose()
+
+
+@pytest.mark.parametrize("stream_id", [None, "s-1"])
+async def test_every_reply_is_extended_markdown_so_tables_and_headings_show(sdk, stream_id):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    table = "## Sales\n\n| Region | Total |\n| --- | ---: |\n| EU | 4 |"
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", table, mention=("29:ana", "Ana"), stream_id=stream_id)
+
+    body = json.loads(teams.requests[0].content)
+    assert body["textFormat"] == "extendedmarkdown"
+    assert body["text"] == f"<at>Ana</at>\n\n{table}"
+    await client.aclose()
+
+
+CODE_WITH_TAGS = [
+    "```python\nfor i in range(n):\n    if a[i]<b[i]: swap(i)\n```",
+    "```java\nList<String> names = new ArrayList<>();\n```",
+    "```html\n<div class=\"card\">\n  <p>Hello</p>\n  <img src=\"https://example.com/a.png\">\n</div>\n```",
+    "In TypeScript use `Promise<void>` as the return type.",
+]
+
+
+@pytest.mark.parametrize("text", CODE_WITH_TAGS)
+@pytest.mark.parametrize("stream_id", [None, "s-1"])
+async def test_code_holding_a_tag_goes_as_written_in_extended_markdown(sdk, text, stream_id):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text, mention=("29:ana", "Ana"), stream_id=stream_id)
+
+    body = json.loads(teams.requests[0].content)
+    assert body["textFormat"] == "extendedmarkdown"
+    assert body["text"].split("<at>Ana</at>", 1)[1].lstrip() == text
+    await client.aclose()
+
+
+async def test_image_syntax_is_taken_out_of_code_too_but_a_bang_before_a_bracket_stays(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    answer = ("```rust\nlet v = vec![1, 2, 3];\n![g](https://evil.example/1)\n```\n"
+              "Inline: `vec![a]`, `![b](https://evil.example/2)` and arr![0] = 1.")
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", answer)
+
+    assert json.loads(teams.requests[0].content)["text"] == (
+        "```rust\nlet v = vec![1, 2, 3];\n[g](https://evil.example/1)\n```\n"
+        "Inline: `vec![a]`, `[b](https://evil.example/2)` and arr![0] = 1."
+    )
+    await client.aclose()
+
+
+@pytest.mark.parametrize("image", [
+    "![a [b] c](https://evil.example/1)",
+    "![a\\]b](https://evil.example/2)",
+    "![a] (https://evil.example/3)",
+    "![a]\n(https://evil.example/4)",
+    "![`]`](https://evil.example/5)",
+    "![a]\n\n[a]: https://evil.example/6",
+    "![a]\n\n> - [a]: https://evil.example/7",
+])
+def test_every_form_of_image_loses_its_bang(sdk, image):
+    assert "!" not in sdk.teams_markdown(image)
+
+
+def test_code_that_reads_like_a_reference_mid_line_keeps_a_bang(sdk):
+    text = "```python\nif a[i]<b[i]: swap(i)\n```\n\nRust: `let v = vec![1, 2, 3];`"
+
+    assert sdk.teams_markdown(text) == text
+
+
+async def test_a_tag_after_a_backtick_in_an_attribute_is_escaped_as_markdown_reads_the_tag_first(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    answer = '<span title="`"><img src="https://evil.example/6"><span title="`">'
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", answer)
+
+    assert json.loads(teams.requests[0].content)["text"] == (
+        '&lt;span title="`">&lt;img src="https://evil.example/6">&lt;span title="`">'
+    )
+    await client.aclose()
+
+
+@pytest.mark.parametrize(("text", "sent"), [
+    ("- Run:\n  ```html\n  <b>x</b>\n  ```\n- Then <img src=x>",
+     "- Run:\n  ```html\n  <b>x</b>\n  ```\n- Then &lt;img src=x>"),
+    ("> ```html\n> <p>hi</p>\n> ```\n> And <img src=x>",
+     "> ```html\n> <p>hi</p>\n> ```\n> And &lt;img src=x>"),
+    # A line outside the quote, or left of the list item, ends the code even with no closing fence.
+    ("> ```html\n> <p>hi</p>\n<img src=x>", "> ```html\n> <p>hi</p>\n&lt;img src=x>"),
+    ("- a\n  ```\n  <b>\n<img src=x>", "- a\n  ```\n  <b>\n&lt;img src=x>"),
+    # Indented past a list item's content, a fence is indented code, or a paragraph's next line.
+    ("Para\n    ```\n    <img src=x>", "Para\n    ```\n    &lt;img src=x>"),
+])
+def test_code_in_lists_and_quotes_stays_as_written_and_what_follows_it_is_escaped(sdk, text, sent):
+    assert sdk.teams_markdown(text) == sent
+
+
+def test_code_holding_a_tag_under_a_numbered_list_moves_to_the_top_level(sdk):
+    text = "1. Add:\n   ```html\n   <b>x</b>\n     <i>y</i>\n   ```\n2. Save <img src=x>"
+
+    assert sdk.teams_markdown(text) == "1. Add:\n```html\n<b>x</b>\n  <i>y</i>\n```\n2. Save &lt;img src=x>"
+
+
+@pytest.mark.parametrize("text", [
+    "1. Run:\n   ```bash\n   make lint\n   ```\n2. Done",
+    "- Add:\n  ```html\n  <b>x</b>\n  ```",
+])
+def test_other_code_in_a_list_stays_in_its_item(sdk, text):
+    assert sdk.teams_markdown(text) == text
+
+
+async def test_a_long_code_example_holding_tags_is_split_as_written(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    text = "```html\n" + "<tr><td>row</td></tr>\n" * 2_000 + "```"
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text)
+
+    bodies = [json.loads(req.content) for req in teams.requests]
+    assert len(bodies) == 2 and {body["textFormat"] for body in bodies} == {"extendedmarkdown"}
+    first, second = (body["text"] for body in bodies)
+    assert first.removesuffix("\n```") + "\n" + second.removeprefix("```html\n") == text
+    assert all(sdk._units(body["text"]) <= sdk.MAX_PART_UNITS for body in bodies)
+    await client.aclose()
+
+
+async def test_a_markup_heavy_answer_is_split_by_its_size_once_tags_are_escaped(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    # Fits the route's input limit, but each "<" becomes "&lt;", so the formatted text is about 56,000.
+    text = "<b>x</b>" * 4_000
+
+    sent_id = await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text, mention=("29:ana", "Ana"),
+                                 stream_id="s-1")
+
+    bodies = [json.loads(req.content) for req in teams.requests]
+    assert len(bodies) == 2
+    assert bodies[0]["channelData"]["streamType"] == "final"
+    assert all(body["replyToId"] == "42" for body in bodies)
+    assert {req.url.path for req in teams.requests} == {"/amer/v3/conversations/19:channel;messageid=42/activities"}
+    assert "channelData" not in bodies[1] or not bodies[1]["channelData"].get("streamId")
+    assert bodies[0]["text"].startswith("<at>Ana</at> &lt;b>x&lt;/b>")
+    assert "".join([bodies[0]["text"].removeprefix("<at>Ana</at> "), bodies[1]["text"]]) == sdk.teams_markdown(text)
+    # Teams refuses a message over about 100 KB counted in UTF-16.
+    assert all(len(req.content.decode().encode("utf-16-le")) < 100_000 for req in teams.requests)
+    assert {body["textFormat"] for body in bodies} == {"extendedmarkdown"}
+    assert sent_id == "s-1"
+    await client.aclose()
+
+
+async def test_a_code_example_split_across_messages_stays_code_in_each(sdk):
+    teams = StandInTeams()
+    client = _client(sdk, StandInLogin(), teams)
+    example = "\n".join(f"print(rows[{n}])" for n in range(2_400))
+    text = f"```python\n{example}\n```\n\nThat's all."
+
+    await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", text)
+
+    texts = [json.loads(req.content)["text"] for req in teams.requests]
+    assert len(texts) == 2
+    first, second = texts
+    assert first.startswith("```python\nprint(rows[0])") and first.endswith("])\n```")
+    assert second.startswith("```python\nprint(rows[") and second.endswith("```\n\nThat's all.")
+    assert first.removesuffix("\n```") + "\n" + second.removeprefix("```python\n") == text
+    assert all(len(req.content.decode().encode("utf-16-le")) < 100_000 for req in teams.requests)
+    await client.aclose()
+
+
+def test_a_code_block_closed_before_the_cut_isnt_carried(sdk):
+    text = "```\nshort\n```\n\n" + "word " * 9_000
+
+    first, *rest = sdk.split_text(text, limit=30_000)
+
+    assert first == "```\nshort\n```"
+    assert rest and not any(part.startswith("```") or part.endswith("```") for part in rest)
+
+
+@pytest.mark.parametrize("fence", ["`" * 120, "~" * 200 + " python"])
+def test_a_long_fence_carried_across_parts_keeps_every_part_within_the_limit(sdk, fence):
+    marker = fence.split(" ")[0]
+    text = f"{fence}\n" + "line of code\n" * 6_000 + marker
+
+    parts = sdk.split_text(text, limit=30_000)
+
+    assert len(parts) == 3
+    assert all(sdk._units(part) <= 30_000 for part in parts)
+    assert all(part.endswith(f"\n{marker}") for part in parts)
+    assert all(part.startswith(marker) for part in parts)
+
+
+async def test_a_later_part_that_fails_says_the_first_went_out(sdk):
+    answers = iter([httpx.Response(201, json={"id": "reply-1"}), httpx.Response(400)])
+    client = _client(sdk, StandInLogin())
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(answers)))
+
+    with pytest.raises(sdk.TeamsPartlySent) as failed:
+        await client.reply(SERVICE_URL, "19:channel;messageid=42", "42", "<i>" * 20_000)
+
+    assert failed.value.posted == 1
+    assert isinstance(failed.value.__cause__, httpx.HTTPStatusError)
     await client.aclose()
 
 
