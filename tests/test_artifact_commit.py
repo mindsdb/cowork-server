@@ -1,12 +1,27 @@
 """The artifact commit service: who may change an artifact, and commit_staged end to end."""
 from __future__ import annotations
 
+import json
+import shutil
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from anton.core.artifacts import staging_contract as sc
 
-from cowork.services.artifact_commit import SlugCommit, SourceAccess, effective_source_access
-from cowork.services.artifact_ownership import record_artifact_owner
+from cowork.db.scoped import TenantScope
+from cowork.services import artifact_commit
+from cowork.services.artifact_commit import (
+    SlugCommit,
+    SourceAccess,
+    StagingTurn,
+    commit_staged,
+    effective_source_access,
+)
+from cowork.services.artifact_commit_locks import held_slug
+from cowork.services.artifact_ownership import record_artifact_owner, resolve_artifact_owner
+from cowork.services.artifact_staging_apply import PathLists
+from tests._staging import checkout, metadata, shared_artifact, shared_root, stage, staging_root
 from tests.test_artifact_ownership import make_project, project_root, scoped
 
 pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
@@ -71,3 +86,236 @@ def test_the_wire_form_names_the_owner_only_for_not_owner():
 
 def test_a_silent_result_goes_on_the_wire_as_unchanged():
     assert SlugCommit("draft", "unchanged", silent=True).wire(None)["status"] == "unchanged"
+
+
+def _turn(project, org_id, user, conversation) -> StagingTurn:
+    return StagingTurn(
+        scope=TenantScope(org_mode=True, org_id=org_id, user_id=user), conversation_id=conversation,
+        project_id=str(project.id), project_path=Path(project.path), artifacts_base=shared_root(Path(project.path)),
+        user_id=user,
+    )
+
+
+def _own(project, org_id, slug, user):
+    with scoped(org_id) as session:
+        record_artifact_owner(session, project.id, slug, user, action="create")
+        session.commit()
+
+
+async def test_the_owner_saves_an_existing_artifact(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    shared = shared_artifact(path, "report", {"index.html": b"v1"})
+    _own(project, org_id, "report", users[0])
+    conversation = uuid4()
+    (checkout(path, conversation, "report") / "index.html").write_bytes(b"v2")
+
+    [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    assert (result.slug, result.status, result.name) == ("report", "saved", "Report")
+    assert (shared / "index.html").read_bytes() == b"v2"
+
+
+async def test_another_members_artifact_is_refused_and_untouched(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    shared = shared_artifact(path, "report", {"index.html": b"v1"})
+    _own(project, org_id, "report", users[1])
+    conversation = uuid4()
+    (checkout(path, conversation, "report") / "index.html").write_bytes(b"v2")
+
+    [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    assert (result.status, result.reason, result.owner_id) == ("refused", "not_owner", users[1])
+    assert (shared / "index.html").read_bytes() == b"v1"
+
+
+async def test_an_artifact_without_an_owner_is_refused(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    shared_artifact(path, "report", {"index.html": b"v1"})
+    conversation = uuid4()
+    checkout(path, conversation, "report")
+
+    [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    assert (result.status, result.reason) == ("refused", "no_owner")
+
+
+async def test_a_new_artifact_is_owned_before_its_folder_exists(tmp_path, org_id, users, monkeypatch):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    conversation = uuid4()
+    stage(path, conversation, "fresh-1a2b3c4d", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE,
+          meta=metadata("fresh-1a2b3c4d", name="Fresh"))
+    seen = []
+    apply = artifact_commit.apply_staged
+
+    def spy(**kwargs):
+        with scoped(org_id) as session:
+            seen.append(resolve_artifact_owner(session, project_root(project), kwargs["slug"]).owner_user_id)
+        seen.append((shared_root(path) / kwargs["slug"]).exists())
+        return apply(**kwargs)
+
+    monkeypatch.setattr(artifact_commit, "apply_staged", spy)
+    [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    assert result.status == "saved"
+    assert seen == [users[0], False]
+    assert (shared_root(path) / "fresh-1a2b3c4d" / "index.html").read_bytes() == b"new"
+
+
+async def test_a_new_artifact_with_another_artifacts_id_is_refused(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    conversation = uuid4()
+    shared_artifact(path, "report-1a2b3c4d", {"index.html": b"theirs"})
+    stage(path, conversation, "copy-1a2b3c4d", {"index.html": b"copy"}, kind=sc.BASE_KIND_CREATE)
+
+    [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    assert (result.status, result.reason, result.detail) == (
+        "refused", "invalid_staging", "another artifact already has this id",
+    )
+    assert not (shared_root(path) / "copy-1a2b3c4d").exists()
+    assert (shared_root(path) / "report-1a2b3c4d" / "index.html").read_bytes() == b"theirs"
+
+
+@pytest.mark.parametrize("kind,marker", [(sc.BASE_KIND_CHECKOUT, ""), (sc.BASE_KIND_CREATE, sc.MARKER_SAVED)])
+async def test_an_artifact_deleted_during_the_turn_is_not_made_again(tmp_path, org_id, users, kind, marker):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    conversation = uuid4()
+    stage(path, conversation, "report", {"index.html": b"x"}, kind=kind, marker=marker)
+
+    [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    assert (result.status, result.reason) == ("refused", "deleted")
+    assert not (shared_root(path) / "report").exists()
+
+
+async def test_a_create_the_pod_undid_is_skipped_silently(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    conversation = uuid4()
+    shutil.rmtree(stage(path, conversation, "fresh", {}, kind=sc.BASE_KIND_CREATE))
+
+    [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    assert (result.status, result.silent) == ("unchanged", True)
+
+
+async def test_a_link_in_place_of_a_new_artifacts_staged_folder_is_refused(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    conversation = uuid4()
+    staged = stage(path, conversation, "fresh", {"index.html": b"x"}, kind=sc.BASE_KIND_CREATE)
+    shutil.rmtree(staged)
+    staged.symlink_to(tmp_path)
+
+    [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    assert (result.status, result.reason, result.silent) == ("refused", "invalid_staging", False)
+
+
+async def test_a_database_that_does_not_answer_makes_the_commit_unavailable(tmp_path, org_id, users, monkeypatch):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    conversation = uuid4()
+    stage(path, conversation, "fresh", {"index.html": b"x"}, kind=sc.BASE_KIND_CREATE)
+
+    def busy(session, **kwargs):
+        raise artifact_commit.DatabaseBusy("no connection")
+
+    monkeypatch.setattr(artifact_commit, "decide", busy)
+    with pytest.raises(artifact_commit.CommitUnavailable):
+        await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+
+async def test_a_link_in_place_of_the_manifest_commits_nothing(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    conversation = uuid4()
+    stage(path, conversation, "fresh", {"index.html": b"x"}, kind=sc.BASE_KIND_CREATE)
+    manifest = staging_root(path, conversation) / sc.MANIFEST_DIRNAME
+    shutil.rmtree(manifest)
+    manifest.symlink_to(tmp_path)
+
+    assert await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0) == []
+    assert not (shared_root(path) / "fresh").exists()
+
+
+async def test_a_link_in_place_of_the_commit_state_falls_back_to_the_base(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    shared = shared_artifact(path, "report", {"index.html": b"v1"})
+    _own(project, org_id, "report", users[0])
+    conversation = uuid4()
+    (checkout(path, conversation, "report") / "index.html").write_bytes(b"v2")
+    (staging_root(path, conversation) / sc.COMMITTED_DIRNAME).symlink_to(tmp_path)
+
+    [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    assert result.status == "saved"
+    assert (shared / "index.html").read_bytes() == b"v2"
+    assert list(tmp_path.glob("report.json")) == []
+
+
+async def test_a_marker_without_its_staged_folder_deletes_nothing(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    shared = shared_artifact(path, "report", {"index.html": b"v1"})
+    _own(project, org_id, "report", users[0])
+    conversation = uuid4()
+    shutil.rmtree(checkout(path, conversation, "report"))
+
+    [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    assert (result.status, result.reason) == ("refused", "invalid_staging")
+    assert (shared / "index.html").read_bytes() == b"v1"
+
+
+async def test_a_forged_id_does_not_change_the_decision(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    shared_artifact(path, "theirs", {"index.html": b"v1"})
+    _own(project, org_id, "theirs", users[1])
+    conversation = uuid4()
+    staged = checkout(path, conversation, "theirs")
+    meta = json.loads((staged / "metadata.json").read_text())
+    meta["id"] = "id-of-an-artifact-the-user-owns"
+    (staged / "metadata.json").write_text(json.dumps(meta))
+
+    [result] = await commit_staged(_turn(project, org_id, users[0], conversation), lock_wait_s=0)
+
+    assert result.reason == "not_owner"
+
+
+async def test_a_mid_turn_commit_does_not_wait_for_a_running_one(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    shared_artifact(path, "report", {"index.html": b"v1"})
+    _own(project, org_id, "report", users[0])
+    conversation = uuid4()
+    checkout(path, conversation, "report")
+
+    with held_slug(conversation, "report", wait_s=0):
+        [result] = await commit_staged(
+            _turn(project, org_id, users[0], conversation),
+            requests={"report": PathLists(changed=("index.html",), deleted=())}, lock_wait_s=0,
+        )
+
+    assert result.status == "failed"
+
+
+async def test_a_slug_outside_the_manifest_is_ignored(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    path = Path(project.path)
+    conversation = uuid4()
+    stage(path, conversation, "fresh", {"index.html": b"new"}, kind=sc.BASE_KIND_CREATE)
+
+    results = await commit_staged(
+        _turn(project, org_id, users[0], conversation), requests={"elsewhere": None}, lock_wait_s=0,
+    )
+
+    assert results == []
