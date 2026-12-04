@@ -1,7 +1,7 @@
 """artifact_staging_pending: conversations whose artifact staging still waits for a commit
 
 Revision ID: b8e4f2a6c9d1
-Revises: 27ad57520236
+Revises: d8e4a1f6c2b9
 Create Date: 2026-12-03 12:00:00.000000
 
 """
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 
 
 revision: str = "b8e4f2a6c9d1"
-down_revision: Union[str, Sequence[str], None] = "27ad57520236"
+down_revision: Union[str, Sequence[str], None] = "d8e4a1f6c2b9"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
