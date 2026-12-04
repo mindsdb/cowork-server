@@ -10824,6 +10824,48 @@ def test_a_full_walks_end_refuses_by_a_top_it_holds_with_no_look_whatever_the_or
 
 
 @posix_only
+@pytest.mark.parametrize("place", ["full-end", "entries"])
+def test_a_failed_look_gives_way_to_a_later_top_that_a_look_that_works_finds_held(tmp_path, monkeypatch, place):
+    # <base> can't be listed, as a /home of mode 0711. Another account's
+    # mount under <base>/aaa sorts first, and whether the folder the walk
+    # stands in holds it needs a look at <base>/aaa, which fails with EIO. A
+    # second account's mount under <base>/zzz needs a look at <base>/zzz,
+    # which finds the user's own <base>/user, as another spelling of it
+    # would, so the folder holds that mount, and the start is refused,
+    # naming it, with the words that say to unmount it. At the full end
+    # both mounts sit at <name>/.cowork/sub, inside the Cowork home were
+    # <name> the user's folder; at the entries check of <base>/user, which
+    # lists neither, both sit at an entry of <base>/<name>. The failed look
+    # is kept aside (StartGate.first_held) and raised only where no later
+    # top is held.
+    base = Path(os.path.realpath(tmp_path))
+    monkeypatch.setenv("HOME", str(base / "elsewhere"))
+    home = base / "user" / ".cowork"
+    if place == "full-end":
+        home.mkdir(parents=True)
+        first, held = base / "aaa" / ".cowork" / "sub", base / "zzz" / ".cowork" / "sub"
+    else:
+        (base / "user").mkdir()
+        first, held = base / "aaa" / "x", base / "zzz" / "y"
+    first.mkdir(parents=True)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, base / "aaa", errno.EIO)
+    _lookups_find(monkeypatch, base / "zzz", base / "user")
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(first), str(held)})).refuse([home])
+
+    assert refused.value.reason == "others_fuse"
+    if place == "full-end":
+        assert refused.value.code.startswith(
+            f"cowork-server: Cowork won't start, because another account's FUSE mount at {held} sits at, above or "
+            f"inside {home}, which Cowork keeps private to you."
+        )
+    else:
+        assert refused.value.code == _refused_by_the_listing(held, home)
+
+
+@posix_only
 def test_a_failed_look_on_one_folders_walk_gives_way_to_another_accounts_mount_at_a_later_folder(tmp_path, monkeypatch):
     # The walk to the Cowork home <base>/homes/user/.cowork, behind a
     # <base>/homes the user may search but not list, needs a look at another
