@@ -27,7 +27,7 @@ from cowork.coding.runtime_protocol import (
     RuntimeLeaseRequest,
 )
 from cowork.coding.service import get_coding_service
-from cowork.common.settings.user_settings import Provider, provider_api_key_str
+from cowork.common.settings.user_settings import Provider, inference_api_key_str
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session as get_db_session
 from cowork.services.settings import SettingService
@@ -43,6 +43,11 @@ from cowork.services.settings import SettingService
 # `register_runtime`, whose credential is the registration token in its body.
 # Declared on the router because it refuses: a route added here inherits the
 # desktop-only refusal rather than a marker saying it is open.
+#
+# No route here declares WindowProof, unlike Code mode's other write routes:
+# a remote runtime, or the task tool it starts, calls each one with its own
+# credential and never holds the window proof. tests/test_window_proof_pin.py
+# names each route's caller.
 router = APIRouter(dependencies=[Depends(require(DesktopOnly)), Depends(refuse_code_mode_in_sandbox)])
 
 
@@ -267,6 +272,6 @@ async def runtime_inference_proxy(
     settings = SettingService(session, scope).load()
     credentials = EngineCredentials(
         minds_url=settings.minds_url,
-        minds_api_key=provider_api_key_str(settings, Provider.MINDS_CLOUD),
+        minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
     )
     return await proxy_inference(request, path, credentials)

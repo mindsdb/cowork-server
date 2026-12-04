@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, BinaryIO, NamedTuple
 from uuid import uuid4
 
 from anton.core.tools.skill_format import (
@@ -23,12 +23,14 @@ from anton.core.tools.skill_format import (
     dump_skill,
     normalize_name,
     parse_skill_dir,
+    parse_skill_text,
     validate_name,
 )
 
 from cowork import shared_skills
 from cowork.common.paths import (
     O_NOFOLLOW,
+    O_NONBLOCK,
     dir_atomic_write,
     dir_open,
     dir_rename,
@@ -38,6 +40,7 @@ from cowork.common.paths import (
     dir_unlink,
     opened_subdir_nofollow,
     pinned_dir,
+    read_bounded,
     safe_join,
 )
 from cowork.common.settings import get_app_settings
@@ -62,6 +65,7 @@ from cowork.models.skill import (
     META_UPDATED_AT,
     Skill,
 )
+from cowork.services.skill_archive import SkillArchive, SkillTooLargeError
 from cowork.services.skill_links import (
     links_apply_to,
     reconcile_skill_links,
@@ -131,6 +135,16 @@ SKILL_SHARING_UNAVAILABLE = "Sharing one skill at a time isn't available here."
 # stops one bad skill from bloating the payload. The aggregate request size is
 # bounded downstream by the producer's _fit_request against the real stdin cap.
 _TURN_SKILL_FILE_MAX = 200_000
+
+# The largest SKILL.md an upload may hold, since anton's parse_skill_dir reads
+# it whole. 2 MiB is about 500,000 tokens, more than any model's context. A
+# SKILL.md over _TURN_SKILL_FILE_MAX and within this bound still uploads, and
+# a turn leaves it out (_skill_wire_files).
+SKILL_MD_MAX_BYTES = 2 * 1024 * 1024
+SKILL_MD_TOO_LARGE = (
+    f"This skill's SKILL.md is larger than the {SKILL_MD_MAX_BYTES // (1024 * 1024)} MB limit."
+)
+SKILL_ARCHIVE_TOO_MANY_FILES = "This skill archive holds too many files."
 
 # Packaged skills shipped with cowork. Bump BUILTIN_SKILLS_VERSION when the set
 # changes; seeding re-runs only when the stored version is lower, so a future
@@ -278,7 +292,32 @@ def _wire_len(text: str) -> int:
     return len(json.dumps(text))
 
 
-def _skill_wire_files(skill_dir: Path, root: Path) -> dict[str, str] | None:
+def _turn_file_text(path: Path, root: Path) -> str | None:
+    """Read a regular file only when it fits the turn's JSON wire limit."""
+    try:
+        if path.is_symlink():
+            return None
+        relative = path.relative_to(root)
+        with opened_subdir_nofollow(root, *relative.parts[:-1]) as parent:
+            fd = dir_open(parent, path.name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _TURN_SKILL_FILE_MAX:
+                return None
+            # A concurrent writer may grow the opened file after fstat.
+            data = b"".join(read_bounded(fd, _TURN_SKILL_FILE_MAX + 1))
+        finally:
+            os.close(fd)
+        if len(data) > _TURN_SKILL_FILE_MAX:
+            return None
+        # Preserve Path.read_text's universal newline handling.
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        return text if _wire_len(text) <= _TURN_SKILL_FILE_MAX else None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _skill_wire_files(skill_dir: Path, root: Path, *, skill_md: str | None = None) -> dict[str, str] | None:
     """One skill directory as ``{posix relpath: text}`` for the wire, or None
     to drop it (no parseable/fitting SKILL.md).
 
@@ -306,28 +345,20 @@ def _skill_wire_files(skill_dir: Path, root: Path) -> dict[str, str] | None:
         rel = child.relative_to(skill_dir).as_posix()
         if rel == "stats.json" or any(p.startswith(".") for p in rel.split("/")):
             continue
-        try:
-            text = child.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            logger.warning(
-                "turn skills: skipping unreadable or non-text file %r in %r",
-                rel,
-                skill_dir.name,
-            )
-            continue
-        if _wire_len(text) > _TURN_SKILL_FILE_MAX:
+        text = skill_md if rel == SKILL_FILE and skill_md is not None else _turn_file_text(child, root)
+        if text is None:
             if rel == SKILL_FILE:
                 logger.warning(
-                    "turn skills: dropping %r (SKILL.md over %d wire bytes)",
+                    "turn skills: dropping %r (SKILL.md unreadable or over %d wire bytes)",
                     skill_dir.name,
                     _TURN_SKILL_FILE_MAX,
                 )
                 return None
             logger.warning(
-                "turn skills: skipping oversized file %r in %r (%d wire bytes)",
+                "turn skills: skipping %r in %r (unreadable or over %d wire bytes)",
                 rel,
                 skill_dir.name,
-                _wire_len(text),
+                _TURN_SKILL_FILE_MAX,
             )
             continue
         files[rel] = text
@@ -342,6 +373,7 @@ class TurnSkill:
 
     slug: str
     path: Path
+    skill_md: str | None = None
 
 
 def _used_in(skill: Skill, *, project_name: str | None) -> bool:
@@ -349,7 +381,15 @@ def _used_in(skill: Skill, *, project_name: str | None) -> bool:
     ``metadata.projects`` empty or naming this project."""
     if not skill.enabled:
         return False
-    return not skill.projects or (project_name is not None and project_name in skill.projects)
+    if not skill.projects or project_name is None:
+        return not skill.projects
+    if project_name in skill.projects:
+        return True
+    # A person's own General answers to `general`, the default project's
+    # name (ENG-4943).
+    from cowork.services.projects import GENERAL_PROJECT, is_own_general
+
+    return is_own_general(project_name) and GENERAL_PROJECT in skill.projects
 
 
 def select_turn_skills(
@@ -376,7 +416,7 @@ class AlwaysOnSplit(NamedTuple):
 
 
 def _selected_turn_skills(
-    service: SkillService, project_name: str | None
+    service: SkillService, project_name: str | None, *, for_wire: bool = False
 ) -> list[SelectedSkill]:
     """The skills of ``service``'s store that a turn in ``project_name`` uses,
     each with its parsed SKILL.md.
@@ -412,7 +452,13 @@ def _selected_turn_skills(
                 "turn skills: dropping %r (directory name is not a valid slug)", slug
             )
             continue
-        skill = _skill_from_dir(skill_dir)
+        skill_md = None
+        if for_wire:
+            skill_md = _turn_file_text(skill_dir / SKILL_FILE, root)
+            if skill_md is None:
+                logger.warning("turn skills: dropping %r (SKILL.md unreadable or over wire limit)", slug)
+                continue
+        skill = _skill_from_dir(skill_dir, text=skill_md)
         if skill is None:
             logger.warning("turn skills: dropping %r (unparseable SKILL.md)", slug)
             continue
@@ -420,7 +466,7 @@ def _selected_turn_skills(
             continue
         if not service.visible_to_viewer(skill):
             continue
-        selected.append(SelectedSkill(TurnSkill(slug=slug, path=skill_dir), skill))
+        selected.append(SelectedSkill(TurnSkill(slug=slug, path=skill_dir, skill_md=skill_md), skill))
     return selected
 
 
@@ -490,8 +536,9 @@ def shared_turn_skills(
 
 def agent_skill_names() -> frozenset[str]:
     """The skills every person's agent already has from a read-only root
-    beside the managed folder: the harness's own (HOST_SKILLS_DIR) and
-    anton's packaged ones (anton's SkillStore.builtin_root).
+    beside the managed folder: the harness's own (HOST_SKILLS_DIR and the
+    doc skill's root, DOC_SKILLS_ROOT) and anton's packaged ones (anton's
+    SkillStore.builtin_root).
 
     anton reads the harness's root ahead of the shared skills and its
     packaged ones after them, so a shared skill by one of these names would
@@ -500,10 +547,13 @@ def agent_skill_names() -> frozenset[str]:
     """
     from anton.core.memory.skills import SkillStore
 
+    from cowork.docs.prompt import DOC_SKILLS_ROOT
     from cowork.harnesses.anton_harness.harness import HOST_SKILLS_DIR
 
     return frozenset(
-        {*readonly_skill_dirs(HOST_SKILLS_DIR).reserved, *readonly_skill_dirs(SkillStore().builtin_root).reserved}
+        name
+        for root in (HOST_SKILLS_DIR, DOC_SKILLS_ROOT, SkillStore().builtin_root)
+        for name in readonly_skill_dirs(root).reserved
     )
 
 
@@ -562,7 +612,7 @@ def has_always_on_skills(
     # No rows outside MindsHub mode (SkillService._access_rows).
     if not any(row.always_on for row in svc._access_rows().values()):
         return False
-    return bool(_split_always_on(svc, _selected_turn_skills(svc, project_name)).always_on)
+    return bool(_split_always_on(svc, _selected_turn_skills(svc, project_name, for_wire=True)).always_on)
 
 
 def build_turn_skills(
@@ -602,11 +652,11 @@ def build_turn_skills(
         project_name = Path(project_path).name if project_path else None
 
     # One selection, split by always-on: each SKILL.md is parsed once.
-    split = _split_always_on(svc, _selected_turn_skills(svc, project_name))
+    split = _split_always_on(svc, _selected_turn_skills(svc, project_name, for_wire=True))
     always_on_slugs = {skill.slug for skill in split.always_on}
     out: TurnSkills = {}
     for skill in [*split.always_on, *split.on_demand]:
-        files = _skill_wire_files(skill.path, svc.root)
+        files = _skill_wire_files(skill.path, svc.root, skill_md=skill.skill_md)
         if files is None:
             logger.warning(
                 "turn skills: dropping %r (no SKILL.md within size bounds)", skill.slug
@@ -729,6 +779,7 @@ def _skill_from_dir(
     skill_dir: Path,
     *,
     canonicalize_name: bool = True,
+    text: str | None = None,
 ) -> Skill | None:
     """Read a ``SKILL.md`` folder into a ``Skill``.
 
@@ -736,7 +787,7 @@ def _skill_from_dir(
     a hand edit or partial filesystem mutation, but reads must not let that
     content select another authorization or builtin identity.
     """
-    agent = parse_skill_dir(skill_dir)
+    agent = parse_skill_dir(skill_dir) if text is None else parse_skill_text(text, skill_dir.name)
     if agent is None:
         return None
     skill = Skill.model_construct(**dict(agent))
@@ -744,6 +795,35 @@ def _skill_from_dir(
         skill.name = skill_dir.name
 
     return skill
+
+
+def _refuse_oversized_skill_md(*, path: Path) -> None:
+    """Refuse a SKILL.md past SKILL_MD_MAX_BYTES before parse_skill_dir reads
+    it whole. A missing one is left to the parse, which reports it."""
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return
+    if size > SKILL_MD_MAX_BYTES:
+        raise SkillTooLargeError(SKILL_MD_TOO_LARGE)
+
+
+def _zip_directory_size(*, source: BinaryIO) -> int:
+    """The size in bytes of a zip's central directory, from its end record.
+
+    ZipFile builds a ZipInfo for every central directory entry as it opens an
+    archive, before its caller can check anything, so this reads the end
+    record first with zipfile._EndRecData, the reader ZipFile itself uses
+    (ZIP64 included). Raises BadZipFile where ZipFile would, an OSError from
+    that reader included.
+    """
+    try:
+        end_record = zipfile._EndRecData(source)
+    except OSError:
+        end_record = None
+    if end_record is None:
+        raise zipfile.BadZipFile("File is not a zip file")
+    return end_record[zipfile._ECD_SIZE]
 
 
 class SkillOrigin(StrEnum):
@@ -1851,35 +1931,63 @@ class SkillService:
         validate_skill: Callable[[Skill], None] | None = None,
         shared: bool = False,
     ) -> Skill:
+        """import_skill_file for a file already held in memory as ``data``."""
+        return self.import_skill_file(
+            source=io.BytesIO(data),
+            filename=filename,
+            before_persist=before_persist,
+            validate_skill=validate_skill,
+            shared=shared,
+        )
+
+    def import_skill_file(
+        self,
+        *,
+        source: BinaryIO,
+        filename: str | None,
+        before_persist: Callable[[str], None] | None = None,
+        validate_skill: Callable[[Skill], None] | None = None,
+        shared: bool = False,
+    ) -> Skill:
         """Import a skill from an uploaded file, shared with everyone,
         read-only, when ``shared`` (as create_skill shares one).
 
+        ``source`` is never read whole into memory. A zip is read in place,
+        so ``source`` must be seekable; a text file is read from its current
+        position, and only up to one byte past SKILL_MD_MAX_BYTES.
+
         Supported formats (by extension):
-          - ``.md`` / ``.skill`` — a text ``SKILL.md``.
-          - ``.zip`` — the contents of a skill folder, extracted as-is.
+          - ``.md`` / ``.skill``: a text ``SKILL.md``.
+          - ``.zip``: the contents of a skill folder, extracted as-is.
 
         Validation = "does its ``SKILL.md`` parse via skill_format". Raises
-        ``ValueError`` for an unparseable/unsafe file, ``FileExistsError`` on
-        slug collision.
+        ``SkillTooLargeError`` for a SKILL.md or a zip directory past its
+        bound, ``ValueError`` for an unparseable/unsafe file,
+        ``FileExistsError`` on slug collision.
         ``validate_skill`` can enforce a caller's edit constraints on the parsed
         skill before any files are persisted; other callers remain lenient.
         """
         if Path(filename or "").suffix.lower() == ".zip":
             return self._import_zip(
-                data,
+                source=source,
                 before_persist=before_persist,
                 validate_skill=validate_skill,
                 shared=shared,
             )
+        # One byte past the bound tells an oversized file apart, so a text
+        # upload of any size costs at most that much memory here.
+        data = source.read(SKILL_MD_MAX_BYTES + 1)
+        if len(data) > SKILL_MD_MAX_BYTES:
+            raise SkillTooLargeError(SKILL_MD_TOO_LARGE)
         try:
-            content = data.decode("utf-8")
+            data.decode("utf-8")
         except UnicodeDecodeError:
             raise ValueError("File must be UTF-8 encoded text.")
         # parse_skill_dir needs a dir holding a file literally named SKILL.md.
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp) / "skill"
             tmp_dir.mkdir(parents=True)
-            (tmp_dir / SKILL_FILE).write_text(content, encoding="utf-8")
+            (tmp_dir / SKILL_FILE).write_bytes(data)
             return self._persist_imported(
                 tmp_dir,
                 copy_tree=False,
@@ -1890,8 +1998,8 @@ class SkillService:
 
     def _import_zip(
         self,
-        data: bytes,
         *,
+        source: BinaryIO,
         before_persist: Callable[[str], None] | None = None,
         validate_skill: Callable[[Skill], None] | None = None,
         shared: bool = False,
@@ -1899,7 +2007,7 @@ class SkillService:
         with tempfile.TemporaryDirectory() as tmp:
             extract_dir = Path(tmp) / "skill"
             extract_dir.mkdir(parents=True)
-            self._safe_extract_zip(data, extract_dir)
+            self._safe_extract_zip(source=source, dest=extract_dir)
             return self._persist_imported(
                 extract_dir,
                 copy_tree=True,
@@ -1925,6 +2033,10 @@ class SkillService:
         refused share reserves nothing, and shares the skill once written.
         """
         self._normalize_skill_dir(src_dir)
+        # Checked here, after the unwrap, rather than on a zip's entry names:
+        # the SKILL.md parsed below may come from a wrapping folder, or be a
+        # lone .md file under another name that _normalize_skill_dir renamed.
+        _refuse_oversized_skill_md(path=src_dir / SKILL_FILE)
         skill = _skill_from_dir(src_dir, canonicalize_name=False)
         if skill is None:
             raise ValueError("Could not find a parseable SKILL.md in the upload.")
@@ -1998,16 +2110,25 @@ class SkillService:
 
     # A small archive can expand to many times its size — bound the expansion.
     _ZIP_MAX_UNCOMPRESSED = 200 * 1024 * 1024  # 200 MB
+    # The largest central directory an archive may hold, about 40,000 files
+    # with ordinary names. It bounds the ZipInfo objects ZipFile builds as it
+    # opens the archive, one per entry.
+    _ZIP_MAX_DIRECTORY_BYTES = 4 * 1024 * 1024
 
     @staticmethod
-    def _safe_extract_zip(data: bytes, dest: Path) -> None:
-        """Extract a zip into ``dest``, rejecting escaping paths, symlinks, and
-        archives that would expand past the size bound."""
-        import stat
+    def _safe_extract_zip(*, source: BinaryIO, dest: Path) -> None:
+        """Extract the zip ``source`` into ``dest``, rejecting a central
+        directory past its bound, archives that would expand past the size
+        bound, symlinks, and escaping paths.
 
+        ``source`` is read in place, never whole into memory, and each entry
+        is extracted in chunks up to its declared size.
+        """
         dest_resolved = dest.resolve()
         try:
-            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            if _zip_directory_size(source=source) > SkillService._ZIP_MAX_DIRECTORY_BYTES:
+                raise SkillTooLargeError(SKILL_ARCHIVE_TOO_MANY_FILES)
+            with SkillArchive(source) as zf:
                 infos = zf.infolist()
                 if sum(i.file_size for i in infos) > SkillService._ZIP_MAX_UNCOMPRESSED:
                     raise ValueError("Archive would expand beyond the allowed size.")

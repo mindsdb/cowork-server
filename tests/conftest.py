@@ -11,6 +11,7 @@ import io
 import logging
 import os
 import pkgutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,16 @@ os.environ["DATABASE_URI"] = f"sqlite:///{TMP / 'test.db'}"
 # whichever test decrypts first after get_fernet's cache clears. Hosted pods
 # take the key from COWORK_MASTER_KEY and read no file.
 os.environ["MASTER_KEY_PATH"] = str(Path(tempfile.mkdtemp(prefix="cowork-test-key-")) / "master.key")
+# The key exists before any test, as on a deployment that has encrypted
+# before. Making it on first use checks the database and the vaults for sealed
+# data (cowork.services.sealing.refuse_sealed_state_without_key_file), which an
+# async route would then run on the event loop. The tests that make one point
+# MASTER_KEY_PATH at a path of their own (the legacy_key fixture in
+# tests/test_sealing_start.py).
+if not Path(os.environ["MASTER_KEY_PATH"]).exists():
+    from cryptography.fernet import Fernet
+
+    Path(os.environ["MASTER_KEY_PATH"]).write_bytes(Fernet.generate_key())
 # Org mode's pod-local stores (publish state.json, probe env files, the
 # harness's temporary vault) default to <system temp>/cowork, which every test
 # process shares; per process, and outside COWORK_HOME for the same reason as the key.
@@ -161,13 +172,18 @@ def close_coding_services():
 
 @pytest.fixture(scope="session", autouse=True)
 def trust_test_client_host():
-    """Starlette's TestClient sends ``Host: testserver``; only tests trust it."""
-    from cowork.api.v1.endpoints import guards
+    """Starlette's TestClient sends ``Host: testserver``; only tests trust it.
 
-    production = guards._TRUSTED_LOOPBACK_HOSTS
-    guards._TRUSTED_LOOPBACK_HOSTS = production | {"testserver"}
+    ``guards.require_local`` and ``host_middleware.RebindingHostMiddleware``
+    both read this one set (cowork.common.trusted_hosts), so patching it here
+    covers both.
+    """
+    from cowork.common import trusted_hosts
+
+    production = trusted_hosts.TRUSTED_HOSTS
+    trusted_hosts.TRUSTED_HOSTS = production | {"testserver"}
     yield
-    guards._TRUSTED_LOOPBACK_HOSTS = production
+    trusted_hosts.TRUSTED_HOSTS = production
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -214,8 +230,9 @@ def child_runs_this_checkout():
 @pytest.fixture
 def cleanup_tmp_projects(tmp_path):
     """Delete Project rows created under this test's `tmp_path`, plus their
-    dependent TaskObject, ArtifactLocation, Conversation, and
-    SharedResourceAttribution rows.
+    dependent rows: their conversations with everything that points at one,
+    their task objects, and their SharedResourceAttribution rows. The rows
+    whose key cascades follow the project (tests/support/db_rows.py).
 
     Several artifact-ownership test modules create real Project rows against
     the session-scoped test DB; a leaked row (especially one with a real
@@ -228,26 +245,29 @@ def cleanup_tmp_projects(tmp_path):
 
     from cowork.common.settings.app_settings import get_app_settings
     from cowork.db.session import get_engine
-    from cowork.models.artifact_location import ArtifactLocation
-    from cowork.models.conversation import Conversation
     from cowork.models.project import Project
     from cowork.models.shared_resource import SharedResourceAttribution
-    from cowork.models.task_object import TaskObject
+    from cowork.services.projects import GENERAL_PROJECT_ID
+    from tests.support.db_rows import delete_projects
 
     yield
 
     engine = get_engine(get_app_settings().database.uri)
     with Session(engine) as session:
+        # Never the seeded general row. A project listing re-points it under
+        # this test's root (keep_seeded_general_path puts it back after), and
+        # deleting it would leave every later test in the worker with no
+        # default project.
         leaked_ids = list(
             session.exec(
-                select(Project.id).where(Project.path.startswith(tmp_path.as_posix()))
+                select(Project.id).where(
+                    Project.path.startswith(tmp_path.as_posix()),
+                    Project.id != GENERAL_PROJECT_ID,
+                )
             ).all()
         )
         if not leaked_ids:
             return
-        session.exec(delete(TaskObject).where(TaskObject.project_id.in_(leaked_ids)))
-        session.exec(delete(ArtifactLocation).where(ArtifactLocation.project_id.in_(leaked_ids)))
-        session.exec(delete(Conversation).where(Conversation.project_id.in_(leaked_ids)))
         # `artifact_resource_key` always starts with "<project_id>/".
         session.exec(
             delete(SharedResourceAttribution).where(
@@ -259,7 +279,7 @@ def cleanup_tmp_projects(tmp_path):
                 )
             )
         )
-        session.exec(delete(Project).where(Project.id.in_(leaked_ids)))
+        delete_projects(session, project_ids=leaked_ids)
         session.commit()
 
 
@@ -283,6 +303,105 @@ def stub_landlock_kernel(monkeypatch, *, abi: int = 6) -> None:
 
     monkeypatch.setattr(code_sandbox, "_probe_abi", lambda: abi)
     monkeypatch.setattr(code_sandbox, "_run_self_test", lambda: None)
+
+
+@pytest.fixture
+def launch_environment_restored(monkeypatch):
+    """For a test that runs cowork.cli.main in this process. The launch moves
+    every COWORK_* and MINDSHUB_* variable out of os.environ into
+    cowork.common.launch_environment; afterwards this puts the variables and
+    the captured values back, so later tests in this worker see the
+    environment conftest built. The ignored .env lines and dropped names the
+    launch records (cowork.launch_switches) are put back too. cowork.cli.main
+    parses sys.argv, which holds pytest's own arguments, so this sets it to a
+    bare cowork-server, as the desktop runs it."""
+    from cowork import launch_switches
+    from cowork.common import launch_environment
+
+    monkeypatch.setattr(sys, "argv", ["cowork-server"])
+    monkeypatch.setattr(launch_environment, "_captured", launch_environment._captured)
+    monkeypatch.setattr(launch_switches, "_ignored", launch_switches._ignored)
+    monkeypatch.setattr(launch_switches, "_dropped", launch_switches._dropped)
+    saved = {
+        name: value
+        for name, value in os.environ.items()
+        if name.startswith(launch_environment.SCRUBBED_PREFIXES)
+    }
+    yield
+    for name in [name for name in os.environ if name.startswith(launch_environment.SCRUBBED_PREFIXES)]:
+        del os.environ[name]
+    os.environ.update(saved)
+
+
+@pytest.fixture
+def uvicorn_stubbed(monkeypatch):
+    """For a test that runs cowork.cli.main in this process: the uvicorn
+    Config it builds leaves this process's logging alone, and Server.run
+    serves nothing and reports the server started. Returns each Config
+    cli.main built, in order."""
+    import uvicorn
+
+    configs: list[uvicorn.Config] = []
+    real_config = uvicorn.Config
+
+    def build(app, **kwargs):
+        config = real_config(app, **{**kwargs, "log_config": None})
+        configs.append(config)
+        return config
+
+    def run(self, sockets=None):
+        self.started = True
+
+    monkeypatch.setattr(uvicorn, "Config", build)
+    monkeypatch.setattr(uvicorn.Server, "run", run)
+    return configs
+
+
+@pytest.fixture
+def nothing_held(monkeypatch):
+    """Neither a launch hand-off nor an app secret, as in a server started
+    from a terminal. monkeypatch puts back what the worker held before."""
+    from cowork import app_secret
+
+    monkeypatch.setattr(app_secret, "_secret", None)
+    monkeypatch.setattr(app_secret, "_handoff", None)
+
+
+@pytest.fixture
+def handoff_held(monkeypatch):
+    """The launch hand-off of a server the desktop app started with
+    COWORK_APP_SECRET_STDIN=2, holding tests/_launch_handoff.py's values.
+    monkeypatch puts back what the worker held before."""
+    from cowork import app_secret
+    from tests._launch_handoff import GOOD
+
+    handoff = app_secret.LaunchHandoff.model_validate(GOOD)
+    monkeypatch.setattr(app_secret, "_handoff", handoff)
+    monkeypatch.setattr(app_secret, "_secret", handoff.app_secret)
+    return handoff
+
+
+@pytest.fixture
+def offline_publisher_transport(monkeypatch):
+    """Supply Anton's same-origin capability to tests that mock its network calls."""
+    from anton import minds_client
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("Mock the publisher request before it reaches the HTTP opener")
+
+    monkeypatch.setattr(minds_client, "open_same_origin_request", unexpected_request, raising=False)
+
+
+@pytest.fixture
+def private_inference_launch(monkeypatch):
+    """A desktop launch against a private MindsHub gateway on a non-default port."""
+    from cowork import app_secret
+    from tests._launch_handoff import GOOD
+
+    origin = "https://inference.example.test:8443"
+    handoff = app_secret.LaunchHandoff.model_validate({**GOOD, "minds_api_origin": origin})
+    monkeypatch.setattr(app_secret, "_handoff", handoff)
+    return origin
 
 
 @pytest.fixture
@@ -414,7 +533,7 @@ def granted_product_permissions(monkeypatch):
     Tests of live role decisions opt out and exercise the internal HTTP boundary.
     This fixture does not override artifact ownership or tenancy resolution.
     """
-    from cowork.services import product_permissions
+    from cowork.services import artifact_permissions, product_permissions
     from cowork.api.v1.endpoints import artifact_workspace
 
     async def allowed(scope, permission):
@@ -423,6 +542,7 @@ def granted_product_permissions(monkeypatch):
 
     monkeypatch.setattr(product_permissions, "has_product_permission", allowed)
     monkeypatch.setattr(artifact_workspace, "has_product_permission", allowed)
+    monkeypatch.setattr(artifact_permissions, "has_product_permission", allowed)
 
 
 def _set_datasource_adapter_flag(available: bool):
@@ -743,3 +863,55 @@ def without_gc_pauses():
         yield
     finally:
         gc.enable()
+
+
+@pytest.fixture
+def websites_setting(monkeypatch):
+    """Sets COWORK_ARTIFACT_WEBSITES; the settings cache is cleared after each
+    change and at teardown, even when the test fails."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    def set_to(value: str) -> None:
+        monkeypatch.setenv("COWORK_ARTIFACT_WEBSITES", value)
+        get_app_settings.cache_clear()
+
+    yield set_to
+    get_app_settings.cache_clear()
+
+
+@pytest.fixture
+def key_file(monkeypatch, tmp_path):
+    """COWORK_KEY_FILE naming a new one-key file, as the host's key unit
+    writes it, with the server's cached keys read again on each side."""
+    from cryptography.fernet import Fernet
+
+    from cowork.common.encryption import get_fernet, sealing_keys
+
+    path = tmp_path / "run" / "key"
+    path.parent.mkdir()
+    path.write_bytes(Fernet.generate_key() + b"\n")
+    monkeypatch.setenv("COWORK_KEY_FILE", str(path))
+    sealing_keys.cache_clear()
+    get_fernet.cache_clear()
+    yield path
+    sealing_keys.cache_clear()
+    get_fernet.cache_clear()
+
+
+@pytest.fixture(params=["no key file", "key file"])
+def with_and_without_key_file(request, monkeypatch):
+    """Runs a test twice: once on a deployment without COWORK_KEY_FILE, whose
+    vaults are anton's plain ones, and once with a key file (key_file), whose
+    vaults seal every value. A test that uses it saves through the server's
+    own vault builder (cowork.services.connectors.persist.data_vault_at)."""
+    from cowork.common.encryption import get_fernet, sealing_keys
+
+    if request.param == "key file":
+        request.getfixturevalue("key_file")
+    else:
+        monkeypatch.delenv("COWORK_KEY_FILE", raising=False)
+        sealing_keys.cache_clear()
+        get_fernet.cache_clear()
+    yield request.param
+    sealing_keys.cache_clear()
+    get_fernet.cache_clear()

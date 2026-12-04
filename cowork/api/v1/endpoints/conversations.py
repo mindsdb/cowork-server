@@ -5,12 +5,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, LoopbackDesktopOnly, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, LoopbackDesktopOnly, WindowProof, require
 from cowork.db.scoped import ScopedSession, ScopedSessionDep, TenantScopeDep
 from cowork.db.units import run_db, run_efs_unit
 from cowork.models.conversation import Conversation
 from cowork.models.conversation_folder import ConversationFolder
-from cowork.models.project import Project
 from cowork.schemas.conversations import (
     ConversationCreateRequest,
     ConversationFolderAddRequest,
@@ -29,6 +28,7 @@ from cowork.services.conversation_folders import (
     folder_refusal,
 )
 from cowork.services.conversations import ConversationService, InvalidPaginationParams
+from cowork.services.project_access import visible_project_or_none
 from cowork.services.task_objects import TaskObjectService
 
 # AuthenticatedInOrgMode, declared explicitly: ScopedSessionDep already fails
@@ -201,7 +201,8 @@ def _move_conversation(
 
     dest = None
     if body.project_id is not None:
-        dest = scoped.get(Project, body.project_id)
+        # A project the caller can't see is not found (ENG-4943).
+        dest = visible_project_or_none(scoped, body.project_id)
     elif body.project:
         dest = svc.project_by_name(body.project)
     if dest is None:
@@ -319,7 +320,7 @@ def list_conversation_folders(conversation_id: UUID, scoped: ScopedSessionDep):
 @router.post(
     "/{conversation_id}/folders",
     status_code=status.HTTP_201_CREATED,
-    dependencies=_FOLDER_ROUTE_GUARDS,
+    dependencies=[*_FOLDER_ROUTE_GUARDS, Depends(require(WindowProof))],
 )
 def add_conversation_folder(
     conversation_id: UUID, body: ConversationFolderAddRequest, scoped: ScopedSessionDep

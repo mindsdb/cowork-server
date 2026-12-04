@@ -5,7 +5,7 @@ This module aggregates all v1 endpoints into a single router
 that can be included in the main FastAPI application.
 """
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from cowork.api.v1.endpoints import (
     artifact_checks,
@@ -14,6 +14,7 @@ from cowork.api.v1.endpoints import (
     artifacts,
     artifact_workspace,
     browse,
+    docs,
     capabilities,
     channels,
     comments,
@@ -33,9 +34,11 @@ from cowork.api.v1.endpoints import (
     mindshub_workspaces,
     live_apps,
     memory,
+    notices,
     org_branding,
     pins,
     project_files,
+    project_repositories,
     projects,
     publish,
     push,
@@ -44,6 +47,7 @@ from cowork.api.v1.endpoints import (
     schedules,
     shared_projects,
     search,
+    security,
     settings,
     skill_sharing,
     skills,
@@ -54,6 +58,7 @@ from cowork.api.v1.endpoints.connectors import (
     custom,
     custom_connections,
     custom_mcp,
+    custom_mcp_cloud,
     datasources,
     google_drive,
     notion,
@@ -71,8 +76,11 @@ from cowork.api.v1.endpoints.compat.stubs import (
     scratchpad_router,
 )
 
-# Create the v1 API router
-api_router = APIRouter(prefix="/api/v1")
+from cowork.services.project_access import bind_project_viewer
+
+# Create the v1 API router. Every route binds who its caller is for project
+# visibility (ENG-4943): no I/O, and a no-op outside MindsHub mode.
+api_router = APIRouter(prefix="/api/v1", dependencies=[Depends(bind_project_viewer)])
 
 # ── Canonical routes ─────────────────────────────────────────────────
 api_router.include_router(health.router, prefix="/health", tags=["health"])
@@ -86,6 +94,7 @@ api_router.include_router(custom.router, prefix="/connectors/custom", tags=["con
 api_router.include_router(
     custom_connections.router, prefix="/connectors/custom-connections", tags=["connectors"]
 )
+api_router.include_router(custom_mcp_cloud.router, prefix="/connectors/custom-mcp", tags=["connectors"])
 api_router.include_router(submissions.router, prefix="/connectors/submissions", tags=["connectors"])
 api_router.include_router(posthog.router, prefix="/connectors/posthog", tags=["connectors"])
 api_router.include_router(notion.router, prefix="/connectors/notion", tags=["connectors"])
@@ -98,6 +107,7 @@ api_router.include_router(connections.router, prefix="/connectors/connections", 
 api_router.include_router(datasources.router, prefix="/connectors/datasources", tags=["connectors"])
 api_router.include_router(oauth.router, prefix="/connectors/oauth", tags=["connectors"])
 api_router.include_router(projects.router, prefix="/projects", tags=["projects"])
+api_router.include_router(project_repositories.router, prefix="/projects", tags=["projects"])
 api_router.include_router(project_files.router, prefix="/projects", tags=["project-files"])
 api_router.include_router(shared_projects.router, prefix="/shared-projects", tags=["shared-projects"])
 api_router.include_router(conversations.router, prefix="/conversations", tags=["conversations"])
@@ -108,6 +118,7 @@ api_router.include_router(conversations.router, prefix="/tasks", tags=["tasks"])
 api_router.include_router(responses.router, prefix="/responses", tags=["responses"])
 api_router.include_router(files.router, prefix="/files", tags=["files"])
 api_router.include_router(schedules.router, prefix="/schedules", tags=["schedules"])
+api_router.include_router(notices.router, prefix="/notices", tags=["notices"])
 api_router.include_router(pins.router, prefix="/pins", tags=["pins"])
 api_router.include_router(content_reports.router, prefix="/content-reports", tags=["content-reports"])
 api_router.include_router(push.router, prefix="/push", tags=["push"])
@@ -126,12 +137,14 @@ api_router.include_router(artifact_quick_edit.router, prefix="/artifacts", tags=
 api_router.include_router(artifact_comment_images.router, prefix="/artifacts", tags=["artifact-workspace"])
 api_router.include_router(comments.router, prefix="/artifact-comments", tags=["artifact-comments"])
 api_router.include_router(live_apps.router, prefix="/live-apps", tags=["live-apps"])
+api_router.include_router(docs.router, prefix="/docs", tags=["docs"])
 api_router.include_router(publish.router, prefix="/publish", tags=["publish"])
 api_router.include_router(settings.router, prefix="/settings", tags=["settings"])
 api_router.include_router(
     runtime_credential.router, prefix="/runtime-credential", tags=["runtime-credential"]
 )
 api_router.include_router(search.router, prefix="/search", tags=["search"])
+api_router.include_router(security.router, prefix="/security", tags=["security"])
 api_router.include_router(coding.router, prefix="/coding", tags=["coding"])
 api_router.include_router(coding_personal_skills.router, prefix="/coding/skills/personal", tags=["coding"])
 api_router.include_router(coding_runtime.router, prefix="/coding/runtime", tags=["coding-runtime"])

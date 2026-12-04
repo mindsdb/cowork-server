@@ -3,28 +3,40 @@ address and launch key of the app's own browser.
 
 Write-only for the values themselves. The desktop app is the only caller and it
 already holds what it is sending, so no route reads them back. ``GET
-/settings/reveal-key/minds`` stays the one place a local caller can read the
-resolved credential, under ``LoopbackDesktopOnly`` like this router. The one read
-here, ``GET /minds/organization``, answers which organization the held
+/settings/reveal-key/minds`` reads the resolved credential, and ``GET
+/minds/inference-key`` the key LLM calls bill with, both loopback and desktop
+only. ``GET /minds/organization`` answers which organization the held
 credential acts in, never the credential.
 """
 
 import re
-from typing import Self
+from typing import Annotated, Self
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
+from sqlmodel import Session
 
-from cowork.api.v1.permissions import LoopbackDesktopOnly, require
+from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.common.settings import runtime_credential
+from cowork.common.settings.user_settings import Provider, inference_api_key_str
+from cowork.db.scoped import TenantScope, get_tenant_scope
+from cowork.db.session import get_session
 from cowork.common.settings.runtime_credential import (
     LocalBrowserHost,
     clear_browser_host,
     clear_minds_credential,
     get_minds_credential,
+    missing_minds_key_message,
     set_browser_host,
     set_minds_credential,
 )
+from cowork.services.inference_key import (
+    refresh_inference_key,
+    revoke_all_inference_keys,
+    revoke_held_inference_keys,
+)
 from cowork.schemas.base import CamelResponse
+from cowork.services.settings import SettingService
 
 # Both guards sit on the router rather than on the route, so a second route
 # added here inherits them instead of having to remember them. Loopback because
@@ -43,15 +55,69 @@ class MindsCredentialBody(BaseModel):
     """
 
     value: str = ""
+    # The organization the desktop has mounted. When sent, LLM calls bill a
+    # turn key pinned to it rather than the session token.
+    organization_id: str | None = None
+    # Sign-out only: a live token to revoke turn keys with, since the held one may have expired.
+    revoke_token: str | None = None
 
 
-@router.put("/minds")
+@router.put("/minds", dependencies=[Depends(require(WindowProof))])
 def put_minds_credential(body: MindsCredentialBody) -> dict[str, bool]:
-    if body.value:
-        set_minds_credential(body.value)
-    else:
+    if not body.value:
+        token = body.revoke_token or runtime_credential.get_minds_credential()
         clear_minds_credential()
+        if token:
+            # Earlier keys may still sit in a scratchpad, so revoke them all, not just the held one.
+            revoke_all_inference_keys(token)
+        return {"ok": True}
+
+    outgoing = get_minds_credential()
+    if body.value.startswith("mdb_") and outgoing and not outgoing.startswith("mdb_"):
+        # The key takes over unpinned first, so turns never see no credential and returning
+        # to the organization mints afresh; then revoke with the outgoing session token.
+        set_minds_credential(body.value)
+        runtime_credential.set_organization(None)
+        runtime_credential.set_inference_key(None)
+        revoke_all_inference_keys(outgoing)
+    # Repeated after a swap on purpose: one path for every hand-over.
+    set_minds_credential(body.value)
+    # A hand-entered mdb_ key already names its organization, and auth won't mint with one.
+    # A token with no organization keeps the pin; only sign-out or an mdb_ key clears it.
+    organization_id = (
+        None if body.value.startswith("mdb_") else body.organization_id or runtime_credential.get_organization()
+    )
+    runtime_credential.set_organization(organization_id)
+    if organization_id:
+        refresh_inference_key(body.value, organization_id)
     return {"ok": True}
+
+
+@router.post("/minds/prepare-shutdown", dependencies=[Depends(require(WindowProof))])
+def prepare_minds_shutdown() -> dict[str, bool]:
+    """Revoke turn keys before the desktop stops this process.
+
+    On Windows the desktop ends the process tree with ``taskkill /F``, so the
+    lifespan's own revoke never runs there.
+    """
+    revoke_held_inference_keys()
+    return {"ok": True}
+
+
+@router.get("/minds/inference-key", dependencies=[Depends(require(WindowProof))])
+def get_minds_inference_key(
+    session: Annotated[Session, Depends(get_session)],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+) -> dict[str, str]:
+    """The key the desktop's Claude Code terminal bills with: the turn key pinned to its organization.
+    ``reveal-key/minds`` answers the login token, which bills whatever organization the Web has active."""
+    value = inference_api_key_str(SettingService(session, scope).load(), Provider.MINDS_CLOUD)
+    if not value and runtime_credential.get_organization() and get_minds_credential():
+        # Signed in but no turn key yet; signed out stays an empty value, as before.
+        raise HTTPException(
+            status_code=409, detail={"code": "turn_key_unavailable", "message": missing_minds_key_message()}
+        )
+    return {"value": value}
 
 
 class MindsCredentialOrganization(CamelResponse):
@@ -72,6 +138,9 @@ async def get_minds_credential_organization() -> MindsCredentialOrganization:
     credential = get_minds_credential()
     if not credential:
         return MindsCredentialOrganization()
+    # A pinned desktop bills its mounted organization, whatever Keycloak has active.
+    if pinned := runtime_credential.get_organization():
+        return MindsCredentialOrganization(organization_id=pinned)
     permissions = await fetch_mindshub_permissions(bearer_token=credential, org_id="", user_id="")
     return MindsCredentialOrganization(organization_id=permissions.organization_id)
 
@@ -117,7 +186,7 @@ class BrowserHostBody(BaseModel):
         return self
 
 
-@router.put("/browser")
+@router.put("/browser", dependencies=[Depends(require(WindowProof))])
 async def put_browser_host(body: BrowserHostBody) -> dict[str, bool]:
     if body.url:
         set_browser_host(LocalBrowserHost(url=body.url, token=body.token))

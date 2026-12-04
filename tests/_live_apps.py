@@ -208,16 +208,18 @@ VIEWER_B = ViewerUser(SUB_B, EMAIL_B)
 
 def clear_live_app_rows() -> None:
     from sqlalchemy import delete
-    from sqlmodel import Session
+    from sqlmodel import Session, select
 
     from cowork.db.session import get_engine
     from cowork.models.live_app import LiveAppAvailabilityWait, LiveAppCopy, LiveAppLaunchRecord, LiveAppShare
     from cowork.models.project import Project
+    from tests.support.db_rows import delete_projects
 
     with Session(get_engine(get_app_settings().database.uri)) as raw:
         for model in (LiveAppAvailabilityWait, LiveAppCopy, LiveAppLaunchRecord, LiveAppShare):
             raw.exec(delete(model))
-        raw.exec(delete(Project).where(Project.org_id.in_([PARTITION_A, PARTITION_B, PARTITION_C])))
+        partitions = [PARTITION_A, PARTITION_B, PARTITION_C]
+        delete_projects(raw, project_ids=raw.exec(select(Project.id).where(Project.org_id.in_(partitions))).all())
         raw.commit()
 
 

@@ -1,7 +1,8 @@
 """MindsHub usage, read on behalf of the caller.
 
-Three MindsHub reads behind one route: ``GET /v1/entitlements/me/`` for the free
-Air allowance and the subscription plan, ``GET /v1/wallet/`` for the paid balance and auto top up, and
+Three MindsHub reads behind one route: ``GET /v1/entitlements/me/`` for the
+organization's allowance (Free's windows on Free, the plan's on Plus and Pro)
+and the subscription plan, ``GET /v1/wallet/`` for the paid balance and auto top up, and
 ``GET /v1/usage/summary/`` for what the period's credit spend adds up to (the
 same figure the console's "Credit spend this period" shows).
 The desktop shows them above the composer and in Settings so a person sees
@@ -9,7 +10,7 @@ The desktop shows them above the composer and in Settings so a person sees
 
 Same rules as ``mindshub_workspaces``: the sidecar makes the call because
 MindsHub's ingress does not allow Cowork origins, the bearer is the caller's own, and the
-host is the operator's (``default_minds_auth_host``), never the tenant-settable
+host is the operator's (``mindshub_client.mindshub_v1``), never the tenant-settable
 ``minds_url``. Transport and cache come from ``mindshub_client``.
 
 The cache is per credential, not per org or per user id: the allowance and
@@ -22,9 +23,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 from typing import Any, Optional
 
+from cowork.common.numeric import finite_float
 from cowork.schemas.mindshub_usage import (
     PLAN_STATUSES,
     PLAN_TIERS,
@@ -117,13 +118,8 @@ def _parse_free_tokens(payload: Any) -> Optional[MindsHubFreeTokens]:
     # and hand the caller a full allowance on a malformed body. A JSON integer
     # too large for a float raises rather than clamping, which would take the
     # whole usage route down with it.
-    if not isinstance(percent, (int, float)) or isinstance(percent, bool):
-        return None
-    try:
-        percent = float(percent)
-    except (OverflowError, ValueError):
-        return None
-    if not math.isfinite(percent):
+    percent = finite_float(percent)
+    if percent is None:
         return None
 
     percent = max(0.0, min(100.0, percent))
@@ -150,13 +146,8 @@ def _percent_used(value: Any) -> Optional[int]:
     an integer too large for a float would otherwise slip through as a full or
     an empty window.
     """
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (OverflowError, ValueError):
-        return None
-    if not math.isfinite(number):
+    number = finite_float(value)
+    if number is None:
         return None
     return int(round(max(0.0, min(100.0, number))))
 
@@ -324,18 +315,26 @@ def parse_usage(entitlements: Any, wallet: Any, summary: Any = None) -> MindsHub
     )
 
 
-async def fetch_mindshub_usage(*, bearer_token: str, org_id: str, user_id: str) -> MindsHubUsageView:
+async def fetch_mindshub_usage(
+    *, bearer_token: str, org_id: str, user_id: str, refresh: bool = False
+) -> MindsHubUsageView:
     """The caller's free allowance and their organization's wallet.
 
     Unreachable returns ``reachable=False`` rather than raising: the surfaces
     render nothing and keep whatever they last had.
+
+    ``refresh`` asks MindsHub even while the cached view is fresh, and caches
+    what it answers: a turn that just ended spent allowance the cached view
+    predates. Polls leave it off, so they stay free. A refresh MindsHub can't
+    answer keeps the fresh view it would have replaced, including one a
+    concurrent read cached while this one waited.
     """
     if not bearer_token:
         return MindsHubUsageView()
 
     key = CallerCacheKey.for_caller(org_id=org_id, user_id=user_id, bearer_token=bearer_token)
     cached = _cache.fresh(key)
-    if cached is not None:
+    if cached is not None and not refresh:
         return cached
 
     # get_mindshub_json never raises by contract; return_exceptions keeps one
@@ -348,6 +347,12 @@ async def fetch_mindshub_usage(*, bearer_token: str, org_id: str, user_id: str) 
     )
     entitlements, wallet, summary = (None if isinstance(r, BaseException) else r for r in results)
     view = parse_usage(entitlements, wallet, summary)
+    if not view.reachable:
+        # Re-read after the await: a concurrent read may have cached a good
+        # view while this one waited, and a failure must not replace it.
+        current = _cache.fresh(key)
+        if current is not None:
+            return current
     _cache.put(key, view)
     return view
 

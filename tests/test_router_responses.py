@@ -75,7 +75,8 @@ class _Endpoint:
         def client(**kwargs):
             http_client = httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
             self.clients.append(http_client)
-            return real_client(http_client=http_client, max_retries=0, **kwargs)
+            # anton hands the SDK its own http_client; the mock transport replaces it.
+            return real_client(**{**kwargs, "http_client": http_client, "max_retries": 0})
 
         monkeypatch.setattr(openai, "AsyncOpenAI", client)
 
@@ -323,16 +324,17 @@ async def test_first_take_uses_the_router_responses_transport_without_tools(endp
 
 
 async def test_history_summary_uses_the_router_responses_transport_without_tools(endpoint):
+    """Anton streams a history summary on providers whose ``stream()`` is
+    incremental (``supports_streamed_summarize``), which the OpenAI
+    provider's is, so a large compaction outlives a gateway's non-streaming
+    assembly timeout. The summary still carries no tools."""
     endpoint.configure()
-    endpoint.json_body = _response(output=[{
-        "type": "message", "id": "msg_summary", "role": "assistant", "status": "completed",
-        "content": [{"type": "output_text", "text": "Earlier discussion.", "annotations": []}],
-    }])
+    endpoint.stream = _Stream(_text("Earlier discussion."), _done())
     client = build_llm_client()
 
     response = await client.summarize(system="Summarize the conversation.", messages=HISTORY)
 
-    endpoint.request_body(tools=False, streaming=False)
+    endpoint.request_body(tools=False)
     assert response.content == "Earlier discussion."
 
 

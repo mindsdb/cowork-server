@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 
 from anton.core.interaction.elicit import AskAnswer, AskRequest
 
@@ -18,7 +19,7 @@ from cowork.streaming.answers import AnswerBroker
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["DEFAULT_TIMEOUT_S", "CoworkElicitor"]
+__all__ = ["DEFAULT_TIMEOUT_S", "CoworkElicitor", "RemoteAskRequest"]
 
 # Long enough for a real decision, short enough that a forgotten card returns
 # the model to work. There is no other bound: dispatch_tool is not wrapped in
@@ -27,12 +28,15 @@ __all__ = ["DEFAULT_TIMEOUT_S", "CoworkElicitor"]
 DEFAULT_TIMEOUT_S = 300
 
 
+@dataclass(frozen=True, slots=True)
+class RemoteAskRequest(AskRequest):
+    """A relayed card can carry a summary even on older server-side Anton versions."""
+
+    summary: str = ""
+
+
 class CoworkElicitor:
     """Surfaces questions as inline cards in the cowork chat."""
-
-    # No file-browser widget yet, so path questions stay CLI-only and
-    # select_path keeps degrading to picker_unavailable here.
-    supported_kinds = ("choice",)
 
     answer_hint = (
         "The user sees the options as clickable buttons and may also type a "
@@ -45,10 +49,16 @@ class CoworkElicitor:
         broker: AnswerBroker,
         *,
         timeout_s: int = DEFAULT_TIMEOUT_S,
+        supported_kinds: tuple[str, ...] = ("choice",),
     ) -> None:
         self._conversation_id = conversation_id
         self._broker = broker
         self.timeout_s = timeout_s
+        # anton reads this off the instance when it registers the session's
+        # tools and before it shows each card. No file-browser widget yet, so
+        # path questions stay CLI-only and select_path keeps degrading to
+        # picker_unavailable here.
+        self.supported_kinds = supported_kinds
 
     async def begin(self, question_id: str, request: AskRequest) -> None:
         self._broker.open(self._conversation_id, question_id, request)

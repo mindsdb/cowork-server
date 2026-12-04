@@ -51,6 +51,7 @@ except ImportError:  # TODO(ENG-1585): import it above once uv.lock pins an anto
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.coding.context import BUDGET_MODEL_PATTERN, BUDGET_PERIOD_ADJECTIVES, BUDGET_SCOPE_PATTERN
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.common.settings.app_settings import default_minds_url
 from cowork.db.units import busy_retry_seconds
 from cowork.schemas.mindshub_usage import PAID_PLAN_TIERS, PLAN_WINDOWS, is_one_of
@@ -141,15 +142,17 @@ TOKEN_LIMIT_CODE = "token_limit"
 # Curated copy + wire code for a spent or absent FREE allowance (gateway 429
 # `included_allowance_exhausted`). Kept apart from `token_limit` and its
 # out-of-credits card: they are different situations.
-# MindsHub decides it, and the logic is exact. This reason fires
-# ONLY for a free-bucket model on an org that has NEVER topped up ("a non-free
-# model always needs the wallet"). So the person seeing this card has not spent
-# money. Credits genuinely unlock the rest of the catalogue for them, because
-# non-free models need a wallet they do not have.
+# MindsHub decides it, and the logic is exact. This reason fires ONLY for a
+# model the Free tier covers (`covered_by_tier` "free") on an org that has
+# NEVER topped up, because a model Free does not cover always needs the
+# wallet. So the person seeing this card has not spent money. Credits
+# genuinely unlock the rest of the catalog for them, because the models
+# Free does not cover need a wallet they do not have.
 # The same reason also fires for an org with NO free grant at all: MindsHub zeroes
 # the allowance of an org that is not `free_grant_eligible`, so its first
-# free-bucket request lands here and nothing ever refills. The denial does not
-# say which case it is. The card learns that from the MindsHub usage read instead:
+# request for a model the Free tier covers lands here and nothing ever
+# refills. The denial does not say which case it is.
+# The card learns that from the MindsHub usage read instead:
 # `cowork/services/mindshub_usage.py` relays MindsHub's `free_grant_eligible: false` as
 # `freeTokens.limit` 0, and the card says there is no grant when it reads that.
 # The failure frame's `reset_at` only supplies the refill time. This string is
@@ -160,7 +163,7 @@ TOKEN_LIMIT_CODE = "token_limit"
 # and the window is plan config.
 ALLOWANCE_EXHAUSTED_CODE = "included_allowance_exhausted"
 ALLOWANCE_EXHAUSTED_USER_MESSAGE = (
-    "You have no free MindsHub Air allowance left. "
+    "You have no free allowance left. "
     "Add credits to keep working now."
 )
 
@@ -193,7 +196,7 @@ MODEL_NOT_IN_TIER_USER_MESSAGE = (
 
 # Curated copy + wire code for the fleet-wide free-Air spend fuse (gateway 429
 # `free_air_daily_spend_fuse_exceeded`). The gate trips it when the day's
-# budget for free MindsHub Air serving is spent, and then denies every org
+# budget for serving free models is spent, and then denies every org
 # whose wallet cannot pay until the end of the UTC day. The gate names that
 # instant on `X-MindsHub-Reset-At`, which rides the failure frame as
 # `reset_at`. The user did nothing to cause this, so the copy must not read as
@@ -201,7 +204,7 @@ MODEL_NOT_IN_TIER_USER_MESSAGE = (
 # wallet that can pay is not subject to the fuse.
 FREE_SERVING_PAUSED_CODE = "free_serving_paused"
 FREE_SERVING_PAUSED_USER_MESSAGE = (
-    "Free MindsHub Air is paused for everyone until the daily budget resets. "
+    "Free models are paused for everyone until the daily budget resets. "
     "Add credits to keep working now."
 )
 
@@ -997,8 +1000,8 @@ def _configured_minds_host() -> str | None:
     """Hostname of the MindsHub API URL this install is configured to call.
 
     Read from user settings (``minds_url``); when settings can't be loaded
-    (e.g. no DB in a bare context) falls back to the environment-aware default
-    URL, which is what the settings field itself defaults to.
+    (e.g. no DB in a bare context), use the desktop launch origin or the
+    standalone server's environment-aware default.
     """
     url: str | None
     try:
@@ -1008,7 +1011,7 @@ def _configured_minds_host() -> str | None:
     except Exception:
         url = None
     if not url:
-        url = default_minds_url()
+        url = desktop_minds_api_origin() or default_minds_url()
     if "://" not in url:
         url = f"https://{url}"
     try:
@@ -1447,6 +1450,14 @@ def _classify_turn_error(
     # first: it is not a provider failure, so nothing below applies to it.
     if isinstance(exc, PoolTimeoutError):
         return SERVER_BUSY_CODE, server_busy_message(busy_retry_seconds())
+
+    # Not a provider failure either: a sealed connection that won't open. Its
+    # message names the connection and the cause, never a value, so it reaches
+    # the person in the generic frame, which shows the message as it is.
+    from cowork.services.connectors.sealed_vault import SealedRecordError
+
+    if isinstance(exc, SealedRecordError):
+        return GENERIC_TURN_ERROR_CODE, f"{exc} Ask your operator: Cowork's log names it too."
 
     # anton's model-call deadline. Its message is curated copy that names the
     # deadline, so it passes through. Checked before every rung that walks the

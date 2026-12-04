@@ -28,7 +28,7 @@ from cowork.api.v1.endpoints.skills import (
     _set_personal_skill_sharing,
     _skill_response,
 )
-from cowork.api.v1.permissions import Authenticated, AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import Authenticated, AuthenticatedInOrgMode, WindowProof, require
 from cowork.db.scoped import ScopedSession, TenantScope, get_tenant_scope
 from cowork.db.units import run_efs_unit
 from cowork.principal import Principal, get_principal
@@ -71,6 +71,22 @@ OrgMemberLookupDep = Annotated[OrgMemberLookup, Depends(get_org_member_lookup)]
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 
 
+
+def refuse_foreign_teams(viewer, added: list[str]) -> None:
+    """Refuse a save that adds a team the caller isn't in (an admin's exempt),
+    as a skill's and a project's Share do (ENG-4943). Without the caller's
+    teams the org's default team can't be told apart, and it is never stored
+    as a team: an admin's save waits too (503)."""
+    if added and not viewer.teams_known:
+        raise MindsHubUnreachable(TEAMS_UNREACHABLE)
+    if added and not viewer.is_admin:
+        foreign = [t for t in added if t not in viewer.team_ids]
+        if foreign:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"You can only share with teams you belong to: {', '.join(foreign)}.",
+            )
+
 @router.get("/sharing-capabilities", response_model=SkillSharingCapabilities)
 async def skill_sharing_capabilities(viewer: SkillViewerDep = None):
     """What the caller may do with sharing in MindsHub mode.
@@ -98,7 +114,7 @@ async def skill_sharing_capabilities(viewer: SkillViewerDep = None):
     ).model_dump(by_alias=True)
 
 
-@router.put("/{skill_id}/me", response_model=SkillResponse)
+@router.put("/{skill_id}/me", response_model=SkillResponse, dependencies=[Depends(require(WindowProof))])
 async def set_skill_enabled_for_me(
     skill_id: str,
     body: SkillEnabledForMeRequest,
@@ -383,19 +399,9 @@ def _set_org_skill_sharing(
                 if not viewer.permissions_known:
                     raise MindsHubUnreachable(PERMISSIONS_UNREACHABLE)
                 raise PermissionError(SHARING_ORG_REFUSAL)
-            added = [t for t in wanted.allowed_team_ids if t not in current.allowed_team_ids]
-            if added and not viewer.teams_known:
-                # Without the caller's teams the org's default team can't be
-                # told apart, and it is never stored as a team: an admin's
-                # save waits too.
-                raise MindsHubUnreachable(TEAMS_UNREACHABLE)
-            if added and not viewer.is_admin:
-                foreign = [t for t in added if t not in viewer.team_ids]
-                if foreign:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"You can only share with teams you belong to: {', '.join(foreign)}.",
-                    )
+            refuse_foreign_teams(
+                viewer, [t for t in wanted.allowed_team_ids if t not in current.allowed_team_ids]
+            )
             me = (viewer.user_id or "").lower()
             unverified = [
                 u
