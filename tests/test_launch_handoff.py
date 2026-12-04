@@ -362,6 +362,11 @@ def local_home(monkeypatch, tmp_path):
     monkeypatch.setenv("COWORK_HOME", str(home))
     monkeypatch.delenv("COWORK_TENANCY_MODE", raising=False)
     monkeypatch.delenv("COWORK_AUTH_TOKEN", raising=False)
+    # Settings fixes its .env chain at import, to the worker's home. Read no
+    # .env, or a token another test left there outranks this home's.
+    from cowork.common.settings.app_settings import AppSettings
+
+    monkeypatch.setitem(AppSettings.model_config, "env_file", ())
     get_app_settings.cache_clear()
     yield home
     get_app_settings.cache_clear()
