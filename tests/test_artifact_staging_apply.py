@@ -333,6 +333,22 @@ def test_a_socket_that_replaced_a_file_after_the_listing_is_skipped(owned, monke
         server.close()
 
 
+def test_a_path_deeper_than_the_depth_limit_is_skipped_and_the_rest_saved(tmp_path, monkeypatch):
+    monkeypatch.setattr(sc, "COMMIT_MAX_DEPTH", 2)
+    conversation = uuid4()
+    shared = shared_artifact(tmp_path, "report", {"index.html": b"v1"})
+    staged = checkout(tmp_path, conversation, "report")
+    (staged / "index.html").write_bytes(b"v2")
+    (staged / "a" / "b").mkdir(parents=True)
+    (staged / "a" / "b" / "deep.txt").write_bytes(b"deep")
+
+    applied = _apply(tmp_path, conversation)
+
+    assert (applied.status, applied.skipped) == ("saved", ("a/b/deep.txt",))
+    assert (shared / "index.html").read_bytes() == b"v2"
+    assert not (shared / "a").exists()
+
+
 def test_a_link_where_a_file_was_does_not_delete_the_shared_file(owned, tmp_path):
     project, conversation, shared, staged = owned
     (staged / "keep.css").unlink()

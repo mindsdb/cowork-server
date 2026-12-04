@@ -374,8 +374,9 @@ def write_state(staging: PinnedDir, slug: str, state: CommitState) -> None:
 
 def walk_staged(folder: PinnedDir) -> StagedListing:
     """Every regular file of a staged folder by relative path, with the paths
-    that are links, special files or unreadable in ``skipped``. Protected
-    names are left out. Raises StagingRefused past a commit limit."""
+    that are links, special files, unreadable or deeper than
+    sc.COMMIT_MAX_DEPTH in ``skipped``. Protected names are left out. Raises
+    StagingRefused past the file count or byte limit."""
     listing = StagedListing()
     total = 0
 
@@ -386,12 +387,14 @@ def walk_staged(folder: PinnedDir) -> StagedListing:
         for name in names:
             parts = (*prefix, name)
             # Protected names first, as anton checks them: bytecode deeper than
-            # the depth limit is never content and never refuses the artifact.
+            # the depth limit is never content and never reported.
             if sc.is_commit_protected(parts):
                 continue
-            if len(parts) > sc.COMMIT_MAX_DEPTH:
-                raise StagingRefused(f"folders nest deeper than {sc.COMMIT_MAX_DEPTH}")
             relpath = "/".join(parts)
+            if len(parts) > sc.COMMIT_MAX_DEPTH:
+                # Reported, as anton reports it; what lies below is not read.
+                listing.skipped.append(relpath)
+                continue
             # The same rule anton applies: a name or a path the transport can't
             # carry (a backslash, bytes that are not UTF-8, a path past the
             # length limit) is reported, never stored in the commit state.

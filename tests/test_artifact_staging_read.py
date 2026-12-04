@@ -189,7 +189,6 @@ def test_the_walk_skips_links_and_special_files_and_protected_names(tmp_path):
 @pytest.mark.parametrize("limit,make", [
     ("COMMIT_MAX_FILES", lambda folder: [(folder / f"f{i}").write_text("") for i in range(4)]),
     ("COMMIT_MAX_BYTES", lambda folder: (folder / "big").write_bytes(b"x" * 2048)),
-    ("COMMIT_MAX_DEPTH", lambda folder: (folder / "a" / "b" / "c" / "d").mkdir(parents=True)),
 ])
 def test_each_limit_refuses_the_staged_copy(tmp_path, monkeypatch, limit, make):
     monkeypatch.setattr(sc, limit, 3 if limit != "COMMIT_MAX_BYTES" else 1024)
@@ -198,6 +197,18 @@ def test_each_limit_refuses_the_staged_copy(tmp_path, monkeypatch, limit, make):
 
     with pinned_dir(folder) as pinned, pytest.raises(StagingRefused):
         walk_staged(pinned)
+
+
+def test_a_path_deeper_than_the_depth_limit_is_skipped(tmp_path, monkeypatch):
+    monkeypatch.setattr(sc, "COMMIT_MAX_DEPTH", 3)
+    folder = stage(tmp_path, uuid4(), "report", {"a/b/c/d/deep.txt": b"x", "a/b/e.txt": b"y", "a/b/c/f": b"z"})
+
+    with pinned_dir(folder) as pinned:
+        listing = walk_staged(pinned)
+
+    # The file name counts as a part, as anton counts it.
+    assert sorted(listing.files) == ["a/b/e.txt", "metadata.json"]
+    assert sorted(listing.skipped) == ["a/b/c/d", "a/b/c/f"]
 
 
 def test_a_path_past_the_length_limit_is_skipped(tmp_path, monkeypatch):
