@@ -5,7 +5,7 @@ import base64
 import json
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -782,6 +782,167 @@ class _RemoteTurnArtifacts:
     repairs: QueuedRepairs | None = None
     writes_allowed: bool = False
     recorded: bool = False
+
+
+async def write_turn_end(
+    *,
+    scope: TenantScope,
+    conversation_id: UUID,
+    directory: _RemoteArtifactsDir,
+    before_slugs: set[str],
+    before_mtimes: dict[str, int],
+    touched: set[str] | None,
+    completed_cleanly: bool,
+    repair_slugs: set[str] | None,
+    schedule_id: str | None,
+    summaries,
+    request_id: str | None,
+    content_edits: Mapping[str, bool] | None = None,
+    author_id: str | None = None,
+    turn_index: int | None = None,
+) -> ArtifactChanges | None:
+    """A remote turn's artifact bookkeeping after the pod is done: the diff
+    with a revision of each touched folder (turn_artifact_changes) and the
+    record of the folders the turn created (record_new_artifacts). The turn
+    end (record_artifacts) and the retry of a staging folder's remainder
+    (artifact_staging_retry) both run it, so both index new artifacts the
+    same way. None when the diff failed. Lives here because the turn's tests
+    replace this module's run_db and run_efs."""
+    from cowork.services.artifact_autopublish import (
+        request_self_heal_for_unread_folders,
+        request_self_heal_for_untimed_folders,
+        request_turn_end_self_heal,
+    )
+    from cowork.services.task_objects import (
+        ListedLocationsUnchecked,
+        record_new_artifacts,
+        turn_artifact_changes,
+    )
+
+    try:
+        # It waits on each touched artifact's lock and parses its journal, so
+        # it runs off the event loop the server shares. Waits for a file
+        # store slot rather than failing: in org mode nothing reconciles a
+        # turn whose diff was refused.
+        changes = await run_efs(
+            partial(
+                turn_artifact_changes,
+                conversation_id=conversation_id,
+                artifacts_base=directory.base,
+                before=before_slugs,
+                before_mtimes=before_mtimes,
+                # The project base is shared, so a folder whose provenance
+                # names another conversation is never this turn's, even one
+                # the pod named: anton also names a sibling's folder that
+                # changed during one of this turn's cells. Without the pod's
+                # list, only a folder whose provenance names this
+                # conversation is its own.
+                attribute_by_provenance=True,
+                tracked_new=touched,
+                tracked_edits=touched,
+                completed_cleanly=completed_cleanly,
+                repair_slugs=repair_slugs,
+                schedule_id=schedule_id,
+                scope=scope,
+                summaries=summaries,
+                content_edits=content_edits,
+                author_id=author_id,
+                turn_index=turn_index,
+            ),
+            scope=scope,
+            deadline=False,
+        )
+    except Exception:
+        logger.warning(
+            "[responses] could not diff the artifacts of remote turn %s", conversation_id,
+            exc_info=True, extra={"request_id": request_id},
+        )
+        if touched is None:
+            # This listing was the project's location check, so its
+            # self-heal checks instead. With the pod's list it was asked for
+            # before the diff.
+            request_turn_end_self_heal(
+                artifacts_base=directory.base, scope=scope, project_id=directory.project_id,
+            )
+        return None
+    # Even when the listing found no id: the self-heal lists the
+    # folders it could not read again, and reads again the times
+    # it could not read.
+    request_self_heal_for_unread_folders(
+        listing=changes.listed_ids, artifacts_base=directory.base, scope=scope,
+        project_id=directory.project_id,
+    )
+    request_self_heal_for_untimed_folders(
+        folders=changes.untimed, artifacts_base=directory.base, scope=scope,
+        project_id=directory.project_id,
+    )
+    if not changes.needs_record:
+        return changes
+    note_turn_end_slugs(slugs=changes.created)
+    try:
+        await run_db(
+            partial(
+                record_new_artifacts,
+                conversation_id=conversation_id,
+                project_id=UUID(directory.project_id) if directory.project_id else None,
+                slugs=changes.created,
+                creator=directory.creator,
+                artifact_ids=changes.created_ids,
+                listed_ids=changes.listed_ids,
+                sort_times=changes.sort_times,
+                untimed=changes.untimed,
+            ),
+            scope=scope,
+        )
+    except Exception as exc:
+        # record_new_artifacts logs each write that fails itself;
+        # this covers the unit's own refusal (a busy pool), a
+        # failed commit, or ListedLocationsUnchecked, which it
+        # raises once its other writes have committed when a
+        # write the project's self-heal makes again failed: the
+        # check of the folders the diff listed, the hold of
+        # their root, or their sort times. The self-heal's
+        # listing writes those three again
+        # (artifact_autopublish._record_listing), but nothing
+        # writes a created folder's index row or owner later:
+        # reconcile_conversation skips org roots and the owner
+        # backfill runs once, at startup. So after a failed unit
+        # those folders keep no index row and their owner stays
+        # unknown, which the line then says. Otherwise the turn
+        # lost only what the self-heal writes again, and the
+        # line names it: the location check only when the diff
+        # listed the whole folder, so an edit-only turn never
+        # claims a check it did not make. Without the pod's list
+        # nothing has asked for the project's self-heal yet, so
+        # it is asked for here; with the list, it was asked for
+        # before the diff.
+        if touched is None:
+            request_turn_end_self_heal(
+                artifacts_base=directory.base, scope=scope, project_id=directory.project_id,
+            )
+        if changes.created and not isinstance(exc, ListedLocationsUnchecked):
+            unrecorded = "[responses] could not record the artifacts a remote turn created"
+        elif changes.listed_ids.ids:
+            unrecorded = (
+                "[responses] could not check the locations of the artifacts a remote turn found,"
+                " or record the folder that holds them or their sort times"
+            )
+        else:
+            unrecorded = (
+                "[responses] could not record the sort times of the artifacts a remote turn made"
+                " or changed, or the folder that holds them"
+            )
+        logger.error(
+            unrecorded,
+            exc_info=True,
+            extra=log_context(
+                request_id=request_id,
+                project_id=directory.project_id,
+                conversation_id=conversation_id,
+                artifact_slugs=changes.created,
+            ),
+        )
+    return changes
 
 
 def _save_remote_question(
@@ -3102,17 +3263,8 @@ class ResponsesHandler:
             time again. The caller drops the rows of the repair folders the
             diff checked once the turn's cards are out
             (forget_checked_repairs)."""
-            from cowork.services.artifact_autopublish import (
-                request_self_heal_for_unread_folders,
-                request_self_heal_for_untimed_folders,
-                request_turn_end_self_heal,
-            )
+            from cowork.services.artifact_autopublish import request_turn_end_self_heal
             from cowork.services.revision_summaries import summaries_from_messages
-            from cowork.services.task_objects import (
-                ListedLocationsUnchecked,
-                record_new_artifacts,
-                turn_artifact_changes,
-            )
 
             if doc_tools is not None:
                 # Never cancelled: a call's worker thread writes on regardless,
@@ -3141,132 +3293,25 @@ class ResponsesHandler:
             repairs = turn_artifacts.repairs if touched is not None else None
 
             async def record() -> ArtifactChanges | None:
-                try:
-                    # It waits on each touched artifact's lock and parses its
-                    # journal, so it runs off the event loop the server shares.
-                    # Waits for a file store slot rather than failing: in org
-                    # mode nothing reconciles a turn whose diff was refused.
-                    changes = await run_efs(
-                        partial(
-                            turn_artifact_changes,
-                            conversation_id=conv_id,
-                            artifacts_base=directory.base,
-                            before=turn_artifacts.before_slugs,
-                            before_mtimes=turn_artifacts.before_mtimes,
-                            # The project base is shared, so a folder whose
-                            # provenance names another conversation is never
-                            # this turn's, even one the pod named: anton also
-                            # names a sibling's folder that changed during one
-                            # of this turn's cells. Without the pod's list, only
-                            # a folder whose provenance names this conversation
-                            # is its own.
-                            attribute_by_provenance=True,
-                            tracked_new=touched,
-                            tracked_edits=touched,
-                            completed_cleanly=completed_cleanly,
-                            repair_slugs=repairs.slugs if repairs is not None else None,
-                            schedule_id=self.schedule_id,
-                            scope=scope,
-                            # Each revision's label: the editor's summary in
-                            # the pod's tool rows, the reply, or the request.
-                            summaries=summaries_from_messages(
-                                turn_rows, reply="".join(collected_text), request=question,
-                            ),
-                        ),
-                        scope=scope,
-                        deadline=False,
-                    )
-                except Exception:
-                    logger.warning(
-                        "[responses] could not diff the artifacts of remote turn %s", conv_id,
-                        exc_info=True, extra={"request_id": corr},
-                    )
-                    if touched is None:
-                        # This listing was the project's location check, so
-                        # its self-heal checks instead. With the pod's list
-                        # it was asked for before the diff.
-                        request_turn_end_self_heal(
-                            artifacts_base=directory.base, scope=scope, project_id=directory.project_id,
-                        )
-                    return None
-                # Even when the listing found no id: the self-heal lists the
-                # folders it could not read again, and reads again the times
-                # it could not read.
-                request_self_heal_for_unread_folders(
-                    listing=changes.listed_ids, artifacts_base=directory.base, scope=scope,
-                    project_id=directory.project_id,
+                return await write_turn_end(
+                    scope=scope,
+                    conversation_id=conv_id,
+                    directory=directory,
+                    before_slugs=turn_artifacts.before_slugs,
+                    before_mtimes=turn_artifacts.before_mtimes,
+                    touched=touched,
+                    completed_cleanly=completed_cleanly,
+                    repair_slugs=repairs.slugs if repairs is not None else None,
+                    schedule_id=self.schedule_id,
+                    # Each revision's label: the editor's summary in the pod's
+                    # tool rows, the reply, or the request.
+                    summaries=summaries_from_messages(
+                        turn_rows, reply="".join(collected_text), request=question,
+                    ),
+                    request_id=corr,
+                    author_id=None,
+                    turn_index=None,
                 )
-                request_self_heal_for_untimed_folders(
-                    folders=changes.untimed, artifacts_base=directory.base, scope=scope,
-                    project_id=directory.project_id,
-                )
-                if not changes.needs_record:
-                    return changes
-                note_turn_end_slugs(slugs=changes.created)
-                try:
-                    await run_db(
-                        partial(
-                            record_new_artifacts,
-                            conversation_id=conv_id,
-                            project_id=UUID(directory.project_id) if directory.project_id else None,
-                            slugs=changes.created,
-                            creator=directory.creator,
-                            artifact_ids=changes.created_ids,
-                            listed_ids=changes.listed_ids,
-                            sort_times=changes.sort_times,
-                            untimed=changes.untimed,
-                        ),
-                        scope=scope,
-                    )
-                except Exception as exc:
-                    # record_new_artifacts logs each write that fails itself;
-                    # this covers the unit's own refusal (a busy pool), a
-                    # failed commit, or ListedLocationsUnchecked, which it
-                    # raises once its other writes have committed when a
-                    # write the project's self-heal makes again failed: the
-                    # check of the folders the diff listed, the hold of
-                    # their root, or their sort times. The self-heal's
-                    # listing writes those three again
-                    # (artifact_autopublish._record_listing), but nothing
-                    # writes a created folder's index row or owner later:
-                    # reconcile_conversation skips org roots and the owner
-                    # backfill runs once, at startup. So after a failed unit
-                    # those folders keep no index row and their owner stays
-                    # unknown, which the line then says. Otherwise the turn
-                    # lost only what the self-heal writes again, and the
-                    # line names it: the location check only when the diff
-                    # listed the whole folder, so an edit-only turn never
-                    # claims a check it did not make. Without the pod's list
-                    # nothing has asked for the project's self-heal yet, so
-                    # it is asked for here; with the list, it was asked for
-                    # before the diff.
-                    if touched is None:
-                        request_turn_end_self_heal(
-                            artifacts_base=directory.base, scope=scope, project_id=directory.project_id,
-                        )
-                    if changes.created and not isinstance(exc, ListedLocationsUnchecked):
-                        unrecorded = "[responses] could not record the artifacts a remote turn created"
-                    elif changes.listed_ids.ids:
-                        unrecorded = (
-                            "[responses] could not check the locations of the artifacts a remote turn found,"
-                            " or record the folder that holds them or their sort times"
-                        )
-                    else:
-                        unrecorded = (
-                            "[responses] could not record the sort times of the artifacts a remote turn made"
-                            " or changed, or the folder that holds them"
-                        )
-                    logger.error(
-                        unrecorded,
-                        exc_info=True,
-                        extra=log_context(
-                            request_id=corr,
-                            project_id=directory.project_id,
-                            conversation_id=conv_id,
-                            artifact_slugs=changes.created,
-                        ),
-                    )
-                return changes
 
             # The turn is marked recorded before the diff, so its cancel
             # branches never record again. A Stop that lands while the diff

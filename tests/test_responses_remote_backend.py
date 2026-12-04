@@ -1197,7 +1197,7 @@ async def test_a_stop_while_the_artifact_record_times_out_still_logs_the_unrecor
     # record attributes, which the console line renders.
     record = errors[0]
     assert record.getMessage().startswith(
-        "Database operation failed: error_type=DatabaseBusy sqlstate=unknown site=responses.record:"
+        "Database operation failed: error_type=DatabaseBusy sqlstate=unknown site=responses.write_turn_end:"
     )
     assert (record.project_id, record.conversation_id, record.artifact_slugs) == (
         str(project.id), str(conversation_id), (slug,),
@@ -3295,7 +3295,7 @@ async def test_a_remote_artifact_record_that_fails_logs_the_unrecorded_slugs_as_
     # record attributes, which the console line renders.
     record = errors[0]
     assert record.getMessage().startswith(
-        "Database operation failed: error_type=DatabaseBusy sqlstate=unknown site=responses.record:"
+        "Database operation failed: error_type=DatabaseBusy sqlstate=unknown site=responses.write_turn_end:"
     )
     assert (record.project_id, record.conversation_id, record.artifact_slugs) == (
         str(project_id), str(conv_id), ("sales-report",),
