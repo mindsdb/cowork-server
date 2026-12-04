@@ -163,6 +163,21 @@ def app_settings_rebuilt_after_a_test_replaced_them():
 
 
 @pytest.fixture(autouse=True)
+def fresh_env_line_record():
+    """Each test starts with no recorded .env lines: the settings filter
+    records each auth-base line it drops for the rest of the process
+    (cowork.common.env_lines).
+
+    Not through monkeypatch: an autouse fixture here that takes it sets
+    monkeypatch up before a test module's own autouse fixtures, so its undo
+    would run after their teardown, while a test's patches still stand
+    (tests/test_build_info.py clears caches on functions a test replaces)."""
+    from cowork.common import env_lines
+
+    env_lines._record = env_lines._Record()
+
+
+@pytest.fixture(autouse=True)
 def close_coding_services():
     yield
     from tests.support.coding.service_fakes import close_services

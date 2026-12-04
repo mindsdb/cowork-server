@@ -83,6 +83,7 @@ from cowork.common.launch_environment import launch_value
 from cowork.common.paths import cowork_home
 from cowork.common.settings.app_settings import (
     TurnQueueSettings,
+    dotenv_may_set_auth_base,
     get_app_settings,
     get_export_pdf_settings,
 )
@@ -582,6 +583,17 @@ def _warm_agent_runtime() -> None:
             logger.debug("agent runtime warm-up skipped %s", name, exc_info=True)
 
 
+async def _revoke_turn_keys() -> None:
+    from cowork.services.inference_key import revoke_held_inference_keys
+
+    try:
+        # Bounded by the revoke timeout, inside the desktop's SIGTERM grace. A no-op once
+        # the desktop's pre-stop request has revoked them.
+        await asyncio.to_thread(revoke_held_inference_keys)
+    except Exception:
+        logger.warning("Could not revoke turn keys at shutdown", extra={"event": "turn_key_revoke_failed"})
+
+
 async def _run_sealing_start_check(*, check: Callable[[], None]) -> None:
     """Run a sealing start check off the event loop, and log why it refused.
 
@@ -665,11 +677,21 @@ async def lifespan(app: FastAPI):
     # A .env line for a name the server doesn't read from that file has no
     # effect either: a name it takes from its launch environment alone, such
     # as the MindsHub auth base or a proxy, or a tenancy in a startup file
-    # outside the settings chain. A URL in it shows its origin alone.
-    for line in launch_only_lines():
+    # outside the settings chain. A cowork-server start logged its lines when
+    # it found them. Reading the list here reads the settings chain again and
+    # logs, once, each line not logged yet: one written since, or one a
+    # settings read recorded before logging had a handler, as on a uvicorn
+    # start (cowork.common.env_lines.note). A URL shows its origin alone.
+    launch_only_lines()
+    # Settings that name org tenancy from a .env file, where the launch
+    # environment names none, get no auth base from a .env file
+    # (without_auth_base_lines): a developer's org-mode server started from a
+    # checkout's .env then reads MindsHub at the public host.
+    if get_app_settings().tenancy_mode == "org" and not dotenv_may_set_auth_base():
         logger.warning(
-            "A .env line has no effect because the server doesn't read this name from this file",
-            extra={"event": "env_line_ignored", "env_file": line.file, "env_name": line.name, "env_value": line.value},
+            "Org tenancy comes from a .env file, so no .env file sets the MindsHub auth base; "
+            "set COWORK_TENANCY_MODE=org in the launch environment to read it from one",
+            extra={"event": "org_tenancy_from_env_file"},
         )
     # Names only: a dropped value can hold a credential, such as a proxy URL's
     # password.
@@ -838,6 +860,9 @@ async def lifespan(app: FastAPI):
         await pause_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))
         if watchdog is not None:
             watchdog.stop()
+        # First, beside the turn drain, so a later step that raises can't skip it: a quit or
+        # restart would otherwise leave each turn key live for up to an hour.
+        revoking_turn_keys = asyncio.create_task(_revoke_turn_keys())
         # Early, so no draft request is still reading files or the database
         # while the steps below close them.
         await stop_draft_listener(draft_listener)
@@ -860,6 +885,7 @@ async def lifespan(app: FastAPI):
             await _end_remote_turns()
         else:
             _log_cancelled_turns(await registry.shutdown())
+        await revoking_turn_keys
 
         await _cancel_and_wait(getattr(app.state, "channel_ingress_reconciler", None))
         await _cancel_and_wait(getattr(app.state, "artifact_owner_backfill", None))
@@ -1454,6 +1480,7 @@ def create_app() -> FastAPI:
             "/api/v1/settings",
             "/api/v1/connectors/oauth",
             "/api/v1/capabilities",
+            "/api/v1/runtime-credential/minds/inference-key",
         ),
     )
 

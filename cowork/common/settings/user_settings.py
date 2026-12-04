@@ -26,6 +26,7 @@ from cowork.common.settings.app_settings import (
     Settings,
     default_minds_url,
     get_app_settings,
+    without_auth_base_lines,
 )
 from cowork.common.settings.runtime_credential import get_minds_credential
 from cowork.common.settings.secret_files import SecretFileSettingsSource
@@ -120,6 +121,23 @@ def provider_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     across reveal_key / resolve_stored_key / recommended_models."""
     val = provider_api_key(settings, provider)
     return val.get_secret_value() if isinstance(val, SecretStr) else ""
+
+
+def inference_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
+    """The key an LLM call or model listing sends: on a desktop, the turn key pinned to its organization.
+
+    Publishing and comments keep ``provider_api_key_str`` (the session token).
+    """
+    from cowork.common.settings import runtime_credential
+
+    if provider == Provider.MINDS_CLOUD:
+        if runtime_credential.get_minds_credential() is not None:
+            return runtime_credential.get_inference_credential() or ""
+        if getattr(settings, "_runtime_minds_credential", False):
+            # Signed out since these settings loaded: never the login token they copied, only a stored key.
+            stored = getattr(settings, "_stored_minds_api_key", None)
+            return stored.get_secret_value() if stored else ""
+    return provider_api_key_str(settings, provider)
 
 
 def _defaults_with_declared(
@@ -549,7 +567,7 @@ class UserSettings(Settings):
                 SecretFileSettingsSource(settings_cls),
                 env_settings,
                 LaunchEnvironmentSource(settings_cls),
-                dotenv_settings,
+                without_auth_base_lines(dotenv_settings),
                 file_secret_settings,
             )
         return (init_settings,)

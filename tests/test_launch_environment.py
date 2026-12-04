@@ -263,9 +263,15 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
         "runs before the scrub, and before .env joins the environment"
     ),
     _RawRead("cowork/cli.py", "main", _WHOLE_ENVIRONMENT): (
-        "runs before the scrub: a copy of the environment the server started with, a pass that drops "
-        "each name load_dotenv added under another spelling of a started name, and a pass that drops "
-        "each launch-only name load_dotenv added"
+        "runs before the scrub: a copy of the environment the server started with"
+    ),
+    _RawRead("cowork/cli.py", "_drop_added_names", _WHOLE_ENVIRONMENT): (
+        "runs before the scrub: drops the names load_dotenv added under another spelling of a started "
+        "name, and the launch-only names and tenancy it added"
+    ),
+    _RawRead("cowork/common/env_lines.py", "launched_auth_base", _WHOLE_ENVIRONMENT): (
+        "reads the environment and the copy the scrub moves COWORK_* names into (captured_environment), "
+        "so a launched auth base the scrub moved still counts"
     ),
     _RawRead("cowork/common/settings/app_settings.py", "AppSettings", "COWORK_SERVER_OWNER"): (
         "a field default, evaluated at import, before the scrub"
