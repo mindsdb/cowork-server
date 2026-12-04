@@ -8980,7 +8980,7 @@ def _top_elsewhere(folders: _DataFolders, name: str = "elsewhere") -> Path:
 
     The kernel's table names only mounts on entries that are there, and the
     gate goes on beside such a top only with names the folder that holds it
-    lists, the top's own name included (_top_the_listing_leaves_open), so
+    lists, the top's own name included (_tops_the_listing_leaves_open), so
     the top is made.
     """
     top = folders.cowork_home.parent.parent / name
@@ -10493,35 +10493,38 @@ def test_an_early_ended_walk_whose_verdict_needs_a_failed_look_refuses_the_start
 
 
 @posix_only
-def test_an_early_ended_walk_refuses_by_the_first_top_its_last_folder_holds_with_no_look_for_a_later_one(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("second", ["aaa", "zzz"], ids=["sorted-first", "sorted-last"])
+def test_an_early_ended_walk_refuses_by_a_top_its_last_folder_holds_with_no_look_whatever_the_order_of_the_tops(
+    tmp_path, monkeypatch, second
 ):
     # The user may not search <base>/user/locked, so the walk to the Cowork
     # home <base>/user/locked/home ends early at locked. Another account's
     # mount at <base>/user/locked/home/sub sits inside the Cowork home by the
     # walk's own spelling, which needs no look, and that refuses the start,
-    # naming it. A second account's mount at <base>/zzz/locked/home/sub
-    # would sit there too were <base>/zzz the user's folder by another
-    # spelling, which only a look at <base>/zzz could tell, behind a <base>
-    # that can't be listed. That look can't change the verdict, so the gate
-    # makes none, and its EIO there refuses nothing. Before, the early end
-    # asked about every top first, so that look failed and the start was
-    # refused with words that named <base>/zzz rather than the mount inside
-    # the Cowork home.
+    # naming it. A second account's mount at <base>/<second>/locked/home/sub
+    # would sit there too were <base>/<second> the user's folder by another
+    # spelling, which only a look at <base>/<second> could tell, behind a
+    # <base> that can't be listed. That look can't change the verdict, so
+    # the gate makes none, and its EIO there refuses nothing, whether that
+    # second mount sorts before the first or after it. Before, the early end
+    # asked about the tops in order and stopped at the first the folder
+    # held, so a second account's folder that sorted first, such as
+    # <base>/aaa, got that look, and the start was refused with words that
+    # named <base>/aaa rather than the mount inside the Cowork home.
     base = Path(os.path.realpath(tmp_path))
     monkeypatch.setenv("HOME", str(base / "elsewhere"))
     home = base / "user" / "locked" / "home"
     inside = home / "sub"
     inside.mkdir(parents=True)
-    later = base / "zzz" / "locked" / "home" / "sub"
-    later.mkdir(parents=True)
+    theirs = base / second / "locked" / "home" / "sub"
+    theirs.mkdir(parents=True)
     _readlink_failing_at(monkeypatch, home, errno.EACCES)
     _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
-    _lstat_failing_at(monkeypatch, base / "zzz", errno.EIO)
-    looked = _looks_at_or_below(monkeypatch, base / "zzz")
+    _lstat_failing_at(monkeypatch, base / second, errno.EIO)
+    looked = _looks_at_or_below(monkeypatch, base / second)
 
     with pytest.raises(private_project.StartRefused) as refused:
-        private_project.StartGate(tops=frozenset({str(inside), str(later)})).refuse([home])
+        private_project.StartGate(tops=frozenset({str(inside), str(theirs)})).refuse([home])
 
     assert refused.value.reason == "others_fuse"
     assert refused.value.code == (
@@ -10530,6 +10533,257 @@ def test_an_early_ended_walk_refuses_by_the_first_top_its_last_folder_holds_with
         f"(sudo umount {shlex.quote(str(inside))}), or ask an administrator to, then start Cowork again"
     )
     assert looked == []
+
+
+@posix_only
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["eio", "estale"])
+def test_an_early_ended_walk_looks_at_nothing_for_a_top_a_listing_on_its_way_shows_its_last_folder_cant_hold(
+    tmp_path, monkeypatch, error
+):
+    # The walk to the Cowork home <base>/user/work/.cowork, not made yet,
+    # ends early at <base>/user/work, behind a <base> the user may search
+    # but not list. Another account's mount at
+    # <base>/someone-else/other/.cowork/sub would sit inside the Cowork home
+    # were <base>/user/work that account's <base>/someone-else/other by
+    # other spellings. <base>/user lists both work and other byte for byte,
+    # and they don't fold to one name, so they are two folders, and
+    # <base>/user/work holds nothing of that account's, whatever a look at
+    # <base>/someone-else would find. So the gate makes no such look, and
+    # its EIO or ESTALE there refuses nothing. Before, the early end asked
+    # about that mount name by name from the top, looked at
+    # <base>/someone-else, and refused the start.
+    base = Path(os.path.realpath(tmp_path))
+    (base / "user" / "work").mkdir(parents=True)
+    (base / "user" / "other").mkdir()
+    home = base / "user" / "work" / ".cowork"
+    top = base / "someone-else" / "other" / ".cowork" / "sub"
+    top.mkdir(parents=True)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, base / "someone-else", error)
+    looked = _looks_at_or_below(monkeypatch, base / "someone-else")
+
+    private_project.StartGate(tops=frozenset({str(top)})).refuse([home])
+
+    assert looked == []
+
+
+def _beside_another_accounts_home_behind_an_unlisted_folder(
+    tmp_path, monkeypatch, *, top_name: str, users_folder_lists: list[str], error: int
+) -> tuple[Path, Path, Path, list[str]]:
+    """The user's Cowork home at ``<base>/user/.cowork``, made, beside ``users_folder_lists`` in ``<base>/user``, and another account's mount top at ``<base>/someone-else/<top_name>``, made, behind a ``<base>`` that can't be listed and where an lstat of ``<base>/someone-else`` fails with ``error``, as ``(base, Cowork home, top, the looks at or below that account's folder)``."""
+    base = Path(os.path.realpath(tmp_path))
+    monkeypatch.setenv("HOME", str(base / "elsewhere"))
+    home = base / "user" / ".cowork"
+    home.mkdir(parents=True)
+    for name in users_folder_lists:
+        (base / "user" / name).mkdir()
+    top = base / "someone-else" / top_name
+    top.mkdir(parents=True)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, base / "someone-else", error)
+    return base, home, top, _looks_at_or_below(monkeypatch, base / "someone-else")
+
+
+def _refused_unseen(holder: Path, top: Path, folder: Path) -> str:
+    """The start gate's refusal, as the desktop shows it, where its look at ``holder``, which holds another account's mount at ``top``, failed on the way to the data folder ``folder``."""
+    return (
+        f"cowork-server: Cowork won't start, because it could not look at {holder}, which holds another account's "
+        f"FUSE mount at {top}, to tell whether the way to {private_project.shown_from_home(folder)} passes through "
+        "that folder. Start Cowork again"
+    )
+
+
+@posix_only
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["eio", "estale"])
+def test_a_walked_folders_entries_check_looks_at_nothing_for_a_top_its_listing_keeps_apart_from_the_way(
+    tmp_path, monkeypatch, error
+):
+    # The walk to the Cowork home <base>/user/.cowork stands in <base>/user,
+    # behind a <base> the user may search but not list, as a /home of mode
+    # 0711. Another account's mount at <base>/someone-else/x would sit at an
+    # entry of <base>/user were <base>/user that account's folder by another
+    # spelling. <base>/user lists both .cowork and x byte for byte, and they
+    # don't fold to one name, so the walk goes on by .cowork whether or not
+    # that folder holds the mount. So the gate makes no look at
+    # <base>/someone-else, and its EIO or ESTALE there, as at a stale NFS
+    # home, refuses nothing. Before, the check asked whether <base>/user
+    # held every top at one of its entries before it read the listing, and
+    # that failed look refused the start.
+    _base, home, top, looked = _beside_another_accounts_home_behind_an_unlisted_folder(
+        tmp_path, monkeypatch, top_name="x", users_folder_lists=["x"], error=error
+    )
+
+    private_project.StartGate(tops=frozenset({str(top)})).refuse([home])
+
+    assert looked == []
+
+
+@posix_only
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["eio", "estale"])
+def test_a_walked_folders_entries_check_whose_verdict_needs_a_failed_look_refuses_the_start_naming_that_folder(
+    tmp_path, monkeypatch, error
+):
+    # As above, but <base>/user doesn't list x, so x may be another spelling
+    # of .cowork, as an 8.3 short name is, and whether <base>/user is
+    # <base>/someone-else by another spelling decides the start. The look
+    # at <base>/someone-else fails, and the start is refused with words that
+    # name that folder and the mount.
+    base, home, top, _looked = _beside_another_accounts_home_behind_an_unlisted_folder(
+        tmp_path, monkeypatch, top_name="x", users_folder_lists=[], error=error
+    )
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(top)})).refuse([home])
+
+    assert refused.value.reason == "mount_unchecked"
+    assert refused.value.code == _refused_unseen(base / "someone-else", top, home)
+    assert refused.value.__cause__.errno == error
+
+
+@posix_only
+def test_a_walked_folders_entries_check_refuses_by_a_top_it_holds_with_no_look_whatever_the_order_of_the_tops(
+    tmp_path, monkeypatch
+):
+    # The Cowork home <base>/user/.cowork isn't made yet, so <base>/user
+    # doesn't list .cowork, and every top at one of its entries may be what
+    # a lookup of .cowork finds. Another account's mount at <base>/user/x
+    # sits at an entry of <base>/user by the walk's own spelling, which
+    # needs no look, and that refuses the start, naming it, and says to make
+    # the Cowork home. A second account's mount at <base>/aaa/y, whose name
+    # sorts first and which <base>/user doesn't list, would sit there too
+    # were <base>/aaa the user's folder by another spelling. The start is
+    # refused either way, so the gate makes no look at <base>/aaa, and its
+    # EIO there refuses nothing. Before, the check asked about every top at
+    # one of the folder's entries, and that failed look refused the start
+    # with words that named <base>/aaa.
+    base = Path(os.path.realpath(tmp_path))
+    monkeypatch.setenv("HOME", str(base / "elsewhere"))
+    held = base / "user" / "x"
+    held.mkdir(parents=True)
+    theirs = base / "aaa" / "y"
+    theirs.mkdir(parents=True)
+    home = base / "user" / ".cowork"
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, base / "aaa", errno.EIO)
+    looked = _looks_at_or_below(monkeypatch, base / "aaa")
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(held), str(theirs)})).refuse([home])
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code == _refused_by_the_listing(held, home, missing=home)
+    assert looked == []
+
+
+@posix_only
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["eio", "estale"])
+def test_a_full_walks_end_looks_at_nothing_for_a_top_a_listing_on_its_way_shows_the_data_folder_cant_hold(
+    tmp_path, monkeypatch, error
+):
+    # The walk reaches the Cowork home <base>/user/.cowork, behind a <base>
+    # the user may search but not list. Another account's mount at
+    # <base>/someone-else/deep/remote would sit inside the Cowork home were
+    # <base>/user/.cowork that account's <base>/someone-else/deep by other
+    # spellings. <base>/user lists both .cowork and deep byte for byte, and
+    # they don't fold to one name, so they are two folders, and the Cowork
+    # home holds nothing of that account's, whatever a look at
+    # <base>/someone-else would find. So the gate makes no such look, and
+    # its failure refuses nothing. Before, the walk's end asked about every
+    # top below the Cowork home name by name from the top, looked at
+    # <base>/someone-else, and refused the start.
+    _base, home, top, looked = _beside_another_accounts_home_behind_an_unlisted_folder(
+        tmp_path, monkeypatch, top_name="deep/remote", users_folder_lists=["deep"], error=error
+    )
+
+    private_project.StartGate(tops=frozenset({str(top)})).refuse([home])
+
+    assert looked == []
+
+
+@posix_only
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["eio", "estale"])
+def test_a_full_walks_end_whose_verdict_needs_a_failed_look_refuses_the_start_naming_that_folder(
+    tmp_path, monkeypatch, error
+):
+    # As above, but <base>/user doesn't list deep, so deep may be another
+    # spelling of .cowork, and whether <base>/user is <base>/someone-else
+    # by another spelling decides whether the mount sits inside the Cowork
+    # home. The look at <base>/someone-else fails, and the start is refused
+    # with words that name that folder and the mount.
+    base, home, top, _looked = _beside_another_accounts_home_behind_an_unlisted_folder(
+        tmp_path, monkeypatch, top_name="deep/remote", users_folder_lists=[], error=error
+    )
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(top)})).refuse([home])
+
+    assert refused.value.reason == "mount_unchecked"
+    assert refused.value.code == _refused_unseen(base / "someone-else", top, home)
+    assert refused.value.__cause__.errno == error
+
+
+@posix_only
+def test_a_full_walks_end_refuses_by_a_top_it_holds_with_no_look_whatever_the_order_of_the_tops(tmp_path, monkeypatch):
+    # The walk reaches the Cowork home <base>/user/.cowork, which holds
+    # another account's mount at <base>/user/.cowork/sub by the walk's own
+    # spelling, which needs no look, and that refuses the start, naming it.
+    # A second account's mount at <base>/aaa/.cowork/sub, whose folder sorts
+    # first, would sit inside the Cowork home too were <base>/aaa the user's
+    # folder by another spelling. The start is refused either way, so the
+    # gate makes no look at <base>/aaa, and its EIO there refuses nothing.
+    # Before, the walk's end asked about every top below the Cowork home,
+    # and that failed look refused the start with words that named
+    # <base>/aaa.
+    base = Path(os.path.realpath(tmp_path))
+    monkeypatch.setenv("HOME", str(base / "elsewhere"))
+    home = base / "user" / ".cowork"
+    held = home / "sub"
+    held.mkdir(parents=True)
+    theirs = base / "aaa" / ".cowork" / "sub"
+    theirs.mkdir(parents=True)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, base / "aaa", errno.EIO)
+    looked = _looks_at_or_below(monkeypatch, base / "aaa")
+
+    with pytest.raises(private_project.StartRefused) as refused:
+        private_project.StartGate(tops=frozenset({str(held), str(theirs)})).refuse([home])
+
+    assert refused.value.reason == "others_fuse"
+    assert refused.value.code.startswith(
+        f"cowork-server: Cowork won't start, because another account's FUSE mount at {held} sits at, above or "
+        f"inside {base}/user/.cowork, which Cowork keeps private to you."
+    )
+    assert looked == []
+
+
+@posix_only
+def test_the_start_gate_keeps_a_failed_look_for_the_rest_of_the_start(tmp_path, monkeypatch):
+    # Two of another account's mounts at <base>/someone-else/x and
+    # <base>/someone-else/y may each sit at an entry of the user's
+    # <base>/user, which lists neither, behind a <base> the user may search
+    # but not list, so each needs the look at <base>/someone-else. That look
+    # fails with EIO, and the gate makes it once and keeps its failure for
+    # the rest of the start, as it keeps a look that worked, though a start
+    # judges its folders in up to three calls. Before, it kept no look that
+    # failed, and made it again at each call.
+    base = Path(os.path.realpath(tmp_path))
+    monkeypatch.setenv("HOME", str(base / "elsewhere"))
+    home = base / "user" / ".cowork"
+    home.mkdir(parents=True)
+    tops = [base / "someone-else" / name for name in ("x", "y")]
+    for top in tops:
+        top.mkdir(parents=True)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lstat_failing_at(monkeypatch, base / "someone-else", errno.EIO)
+    looked = _looks_at_or_below(monkeypatch, base / "someone-else")
+    gate = private_project.StartGate(tops=frozenset(str(top) for top in tops))
+
+    for _ in range(3):
+        with pytest.raises(private_project.StartRefused) as refused:
+            gate.refuse([home])
+        assert refused.value.reason == "mount_unchecked"
+
+    assert looked == [str(base / "someone-else")]
 
 
 @posix_only
