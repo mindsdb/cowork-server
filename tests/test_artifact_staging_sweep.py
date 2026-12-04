@@ -138,6 +138,77 @@ async def test_the_third_failure_drops_the_remainder_and_logs_it(tmp_path, org_i
     ]
 
 
+def _new_turn(org_id, user, conversation, path, slug) -> None:
+    """The next turn is queued (its producer names it on the row) and its pod
+    checks ``slug`` out into the conversation's staging folder."""
+    with scoped(org_id, user) as session:
+        record_pending(session, conversation_id=conversation, project_id=uuid4(), user_id=user,
+                       correlation_id="turn-2")
+        session.commit()
+    (checkout(path, conversation, slug) / "index.html").write_bytes(b"n2")
+
+
+def _row_turn(org_id, conversation) -> str | None:
+    with scoped(org_id) as session:
+        return session.exec(
+            session.select(ArtifactStagingPending).where(ArtifactStagingPending.conversation_id == conversation)
+        ).one().correlation_id
+
+
+async def test_a_turn_started_while_the_pass_records_its_save_keeps_its_staging_and_row(
+    tmp_path, org_id, user, no_active_turn, monkeypatch,
+):
+    from cowork.services import artifact_staging_retry as retry
+
+    monkeypatch.setattr(product_permissions, "has_product_permission", AsyncMock(return_value=True))
+    conversation, path, shared = _row(tmp_path, org_id, user)
+    shared_artifact(path, "notes", {"index.html": b"n1"})
+    seen_empty = []
+
+    async def new_turn_meanwhile(**kwargs):
+        # The commit emptied staging, so the next turn found no remainder to wait for.
+        seen_empty.append(not staging_root(path, conversation).exists())
+        _new_turn(org_id, user, conversation, path, "notes")
+
+    monkeypatch.setattr(retry, "_write_turn_end", new_turn_meanwhile)
+
+    await sweep.run_staging_sweep()
+
+    assert seen_empty == [True]
+    assert (shared / "index.html").read_bytes() == b"v2"
+    assert (staging_root(path, conversation) / "notes" / "index.html").read_bytes() == b"n2"
+    assert _row_turn(org_id, conversation) == "turn-2"
+
+
+async def test_a_turn_started_before_the_pass_drops_a_remainder_keeps_its_staging_and_row(
+    tmp_path, org_id, user, no_active_turn, monkeypatch,
+):
+    monkeypatch.setattr(sweep, "retry_staging", AsyncMock(return_value=RetryResult(failed=("report",))))
+    conversation, path, shared = _row(tmp_path, org_id, user)
+    shared_artifact(path, "notes", {"index.html": b"n1"})
+    with Session(_engine()) as raw:
+        raw.execute(
+            sa.update(ArtifactStagingPending)
+            .where(ArtifactStagingPending.conversation_id == conversation)
+            .values(attempts=sweep.MAX_ATTEMPTS - 1)
+        )
+        raw.commit()
+    held_row = sweep._held_row
+
+    def held_then_new_turn(session, **kwargs):
+        held = held_row(session, **kwargs)
+        _new_turn(org_id, user, conversation, path, "notes")
+        return held
+
+    monkeypatch.setattr(sweep, "_held_row", held_then_new_turn)
+
+    await sweep.run_staging_sweep()
+
+    assert (staging_root(path, conversation) / "notes" / "index.html").read_bytes() == b"n2"
+    assert (staging_root(path, conversation) / "report").is_dir()
+    assert _row_turn(org_id, conversation) == "turn-2"
+
+
 def _attempts(org_id, conversation) -> int:
     with scoped(org_id) as session:
         return session.exec(

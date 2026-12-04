@@ -30,7 +30,7 @@ from anton.core.tools.connector_draft import ConnectorDraftBox, connector_draft_
 
 import cowork.handlers.responses as responses_mod
 from cowork.common import event_clock
-from cowork.handlers.responses import ResponsesHandler, _RemoteArtifactsDir
+from cowork.handlers.responses import ResponsesHandler, _RemoteArtifactsDir, _cancel_flag_present
 from cowork.handlers.turn_errors import ALLOWANCE_EXHAUSTED_USER_MESSAGE, FREE_SERVING_PAUSED_USER_MESSAGE
 from cowork.services.artifact_identity import ListedIds
 from cowork.services.connectors.custom_connectors import CustomConnectorService
@@ -4947,9 +4947,10 @@ async def _staging_turn(
     async def fake_hold(turn):
         holds.append(turn)
 
-    async def fake_flag(correlation_id):
+    async def fake_flag(correlation_id, *, unanswered):
         flag_reads.append(correlation_id)
-        return flag
+        # flag=None stands for a Redis that does not answer.
+        return unanswered if flag is None else flag
 
     class FakeRunner:
         def start(self, data, *, refusal=None):
@@ -5244,6 +5245,49 @@ async def test_a_failure_while_the_pod_may_run_waits_for_its_stop(
     run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, failed], flag=flag_seen)
 
     assert run.waits == [{"flag_seen": flag_seen, "request": request_stop}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_fail_job_cancel_without_the_flag_is_not_a_seen_stop(monkeypatch, tmp_path):
+    # A controller cancelled without a shutdown drain sends this reply while
+    # its pod may still run; no Stop was asked for, so no flag was seen.
+    failed = ("turn_failed", {"error": "RuntimeError: cancelled"})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, failed], flag=False)
+
+    assert run.waits == [{"flag_seen": False, "request": False}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_cancelled_reply_whose_flag_cannot_be_read_keeps_the_pod_running(monkeypatch, tmp_path):
+    cancelled = ("turn_failed", {"error": "cancelled"})
+
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, cancelled], flag=None)
+
+    assert run.waits == [{"flag_seen": True, "request": False}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+async def test_a_stop_whose_flag_cannot_be_read_is_not_a_seen_flag(monkeypatch, tmp_path):
+    run = await _staging_turn(monkeypatch, tmp_path, [_AUTHORIZED, _ACK, "STOP"], flag=None)
+
+    assert run.waits == [{"flag_seen": False, "request": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unanswered", [True, False])
+async def test_an_unanswered_cancel_flag_read_gives_the_callers_default(monkeypatch, unanswered):
+    class DownRedis:
+        async def exists(self, key):
+            raise ConnectionError("redis down")
+
+    monkeypatch.setattr(responses_mod, "get_redis", lambda: DownRedis())
+
+    # The module-level name is the real reader; the autouse fixture replaced the attribute.
+    assert await _cancel_flag_present("corr", unanswered=unanswered) is unanswered
 
 
 @pytest.mark.asyncio

@@ -39,6 +39,7 @@ from cowork.services.artifact_staging_retry import (
     claimed_remainder,
     controller_running,
     drop_remainder,
+    ensure_claim_held,
     retry_staging,
 )
 from cowork.streaming.turn_claim import read_claim
@@ -145,8 +146,7 @@ async def _retry_one(row: PendingRow) -> bool:
                     scope=scope,
                 )
                 return False
-            if claim.lost:
-                return False
+            await ensure_claim_held(claim, turn)
             await drop_remainder(
                 scope=scope, project_path=path, conversation_id=row.conversation_id,
                 event="artifact_commit_lost", level=logging.ERROR,

@@ -1018,14 +1018,16 @@ def _controller_replied(kind: str, data: Mapping) -> bool:
 _REDIS_CALL_S = 5.0
 
 
-async def _cancel_flag_present(correlation_id: str) -> bool:
-    """Whether the turn's cancel flag is set; False when Redis does not answer
-    in time: a Stop then goes without confirmation, to the retry."""
+async def _cancel_flag_present(correlation_id: str, *, unanswered: bool) -> bool:
+    """Whether the turn's cancel flag is set; ``unanswered`` when Redis does
+    not answer in time. A caller that reads a set flag as "the pod may still
+    run" passes True; one that reads it as "a Stop was asked for" passes
+    False, so the Stop goes without confirmation, to the retry."""
     try:
         async with asyncio.timeout(_REDIS_CALL_S):
             return bool(await get_redis().exists(cancel_flag_key(correlation_id)))
     except Exception:
-        return False
+        return unanswered
 
 
 async def hold_staging_for_pod(turn: StagingTurn) -> None:
@@ -3981,10 +3983,14 @@ class ResponsesHandler:
                     # A Stop's reply comes after the controller cleared the flag
                     # for a deleted pod; a flag still set says the pod may run.
                     stages = turn_artifacts is not None and turn_artifacts.staging is not None
-                    flag_present = await _cancel_flag_present(corr) if cancelled and stages else False
+                    flag_present = (
+                        await _cancel_flag_present(corr, unanswered=True) if cancelled and stages else False
+                    )
                     pod_ended = _pod_ended_turn(kind, data, flag_present=flag_present)
                     controller_replied = _controller_replied(kind, data)
-                    cancel_seen = cancel_seen or cancelled
+                    # Only the controller's own Stop reply says it saw the request:
+                    # "RuntimeError: cancelled" also ends a turn whose pod may run.
+                    cancel_seen = cancel_seen or data.get("error") == REMOTE_CANCEL_LITERAL
                     if await _remote_cancel_confirmed(data.get("error"), corr):
                         cause = await _remote_cancel_cause(corr)
                         if cause == STALLED_CANCEL_REASON:
@@ -4155,7 +4161,7 @@ class ResponsesHandler:
             cancel_seen = cancel_seen or (lifecycle.cancel_requested and not lifecycle.cancel_flag_unwritten) or (
                 turn_artifacts is not None and turn_artifacts.staging is not None
                 and not lifecycle.shutting_down and not lifecycle.discarded
-                and await _cancel_flag_present(corr)
+                and await _cancel_flag_present(corr, unanswered=False)
             )
             if lifecycle.discarded:
                 # Same reasoning as _run_turn's discarded branch — see there.

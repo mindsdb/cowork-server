@@ -6,7 +6,8 @@ of the conversation retries it before it starts (responses.py), and the
 background pass (artifact_staging_sweep) retries it for a conversation that
 has no next turn, such as a scheduled run's. Either way one replica at a
 time: the retry holds the conversation's artifact_staging_pending claim, and
-stops before it writes anything more once the claim was taken over.
+stops before it writes anything more once the claim was taken over or a new
+turn of the conversation was recorded on the row.
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ from cowork.services.artifact_staging_pending import (
     claim_pending,
     delete_pending,
     extend_claim,
+    holds_claim,
     record_pending,
     release_claim,
 )
@@ -54,6 +56,7 @@ class StagingRemainderBusy(Exception):
 @dataclass
 class RemainderClaim:
     token: str
+    correlation_id: str | None = None
     lost: bool = False
 
 
@@ -187,7 +190,7 @@ async def claimed_remainder(turn: StagingTurn, *, wait_s: float) -> AsyncIterato
         if loop.time() >= deadline:
             raise StagingRemainderBusy(str(turn.conversation_id))
         await asyncio.sleep(CLAIM_POLL_S)
-    claim = RemainderClaim(token=token)
+    claim = RemainderClaim(token=token, correlation_id=correlation_id)
 
     async def renew() -> None:
         while not claim.lost:
@@ -217,10 +220,22 @@ async def claimed_remainder(turn: StagingTurn, *, wait_s: float) -> AsyncIterato
             ))
 
 
-def _still_mine(claim: RemainderClaim, turn: StagingTurn) -> None:
+async def ensure_claim_held(claim: RemainderClaim, turn: StagingTurn) -> None:
+    """Raise StagingRemainderBusy unless ``claim`` still holds the row for the
+    turn it was taken for. Read from the database, not only from the renewal
+    every CLAIM_RENEW_S: a new turn frees the row as it is queued, and its pod
+    then writes into the same staging folder."""
+    if not claim.lost:
+        claim.lost = not await run_db(
+            partial(
+                holds_claim, conversation_id=turn.conversation_id, token=claim.token,
+                correlation_id=claim.correlation_id,
+            ),
+            scope=turn.scope,
+        )
     if claim.lost:
         logger.warning(
-            "artifact staging retry lost its claim to another replica; it stops here",
+            "artifact staging retry lost its claim to another replica or a newer turn; it stops here",
             extra={"event": "artifact_staging_claim_lost", **log_context(conversation_id=turn.conversation_id)},
         )
         raise StagingRemainderBusy(str(turn.conversation_id))
@@ -262,9 +277,11 @@ async def retry_staging(turn: StagingTurn, *, claim: RemainderClaim, delete_on_f
     snapshot. The caller holds ``claim``; a lost claim stops the retry with
     StagingRemainderBusy before the commit, or after the turn end is
     recorded and before remove_staging (the commit itself has already dropped
-    the staged copies of the slugs it saved)."""
+    the staged copies of the slugs it saved). A commit that emptied the
+    staging folder already removed it: the folder found there afterwards is
+    a newer turn's."""
     if not await product_permissions.has_product_permission(turn.scope, "artifact.manage"):
-        _still_mine(claim, turn)
+        await ensure_claim_held(claim, turn)
         await drop_remainder(
             scope=turn.scope, project_path=turn.project_path, conversation_id=turn.conversation_id,
             event="artifact_staging_dropped", level=logging.WARNING,
@@ -276,7 +293,7 @@ async def retry_staging(turn: StagingTurn, *, claim: RemainderClaim, delete_on_f
     before_slugs, before_mtimes = await run_efs(
         partial(snapshot_artifact_state, turn.artifacts_base), scope=turn.scope, deadline=False,
     )
-    _still_mine(claim, turn)
+    await ensure_claim_held(claim, turn)
     outcome = await commit_turn_staging(turn, delete_pending_row=False)
     # The files are in the shared root now: their revision and index are
     # written even when the claim was lost meanwhile.
@@ -291,10 +308,13 @@ async def retry_staging(turn: StagingTurn, *, claim: RemainderClaim, delete_on_f
         )
     result = RetryResult(failed=tuple(r.slug for r in outcome.failed), unavailable=outcome.unavailable)
     if result.succeeded:
-        _still_mine(claim, turn)
-        await run_efs(partial(remove_staging, turn.project_path, turn.conversation_id), scope=turn.scope, deadline=False)
-    elif delete_on_failure:
-        _still_mine(claim, turn)
+        await ensure_claim_held(claim, turn)
+        if not outcome.emptied:
+            await run_efs(
+                partial(remove_staging, turn.project_path, turn.conversation_id), scope=turn.scope, deadline=False,
+            )
+    elif delete_on_failure and not outcome.emptied:
+        await ensure_claim_held(claim, turn)
         # A remainder left for the next turn would hide the shared root's newer version.
         await drop_remainder(
             scope=turn.scope, project_path=turn.project_path, conversation_id=turn.conversation_id,

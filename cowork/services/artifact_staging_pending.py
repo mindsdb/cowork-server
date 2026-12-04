@@ -17,6 +17,7 @@ from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.attributes import flag_modified
 
 from cowork.common.logger import log_context
 from cowork.db.scoped import ScopedSession, TenantScope, unsafe_unscoped_session
@@ -65,12 +66,21 @@ def record_pending(
     session: ScopedSession, *, conversation_id, project_id, user_id: str, correlation_id: str | None = None,
 ) -> None:
     """Write the conversation's row, or name the conversation's newest turn
-    on the row it has; the row's age then counts from that turn."""
+    on the row it has; the row's age then counts from that turn. A new turn
+    also frees the row: a retry or hold from before it no longer holds the
+    row, so the old holder can neither drop the row nor remove the staging
+    folder the new turn's pod writes into (see holds_claim)."""
     existing = session.exec(session.select(_TABLE).where(_mine(conversation_id))).first()
     if existing is not None:
         if correlation_id:
             existing.correlation_id = correlation_id
             existing.created_at = datetime.now(timezone.utc)
+            existing.claimed_until = None
+            existing.claim_token = None
+            # Written even when the loaded row was free: a claim taken since
+            # the read must be overwritten too.
+            flag_modified(existing, "claimed_until")
+            flag_modified(existing, "claim_token")
             session.add(existing)
         return
     session.add(_TABLE(
@@ -123,6 +133,16 @@ def release_claim(session: ScopedSession, *, conversation_id, token: str, failed
         return None
     row = session.exec(session.select(_TABLE).where(_mine(conversation_id))).first()
     return row.attempts if row is not None else None
+
+
+def holds_claim(session: ScopedSession, *, conversation_id, token: str, correlation_id: str | None) -> bool:
+    """Whether ``token`` still holds the row and the row still names the
+    turn ``correlation_id``, read from the database rather than from the
+    holder's last renewal."""
+    row = session.exec(
+        session.select(_TABLE).where(_mine(conversation_id)).execution_options(populate_existing=True)
+    ).first()
+    return row is not None and row.claim_token == token and row.correlation_id == correlation_id
 
 
 def hold_pending(session: ScopedSession, *, conversation_id, now: datetime, hold_s: float) -> None:

@@ -16,6 +16,7 @@ from cowork.services.artifact_staging_pending import (
     due_pending,
     extend_claim,
     hold_pending,
+    holds_claim,
     record_pending,
     release_claim,
 )
@@ -107,6 +108,29 @@ def test_an_expired_claim_goes_to_the_next_replica_and_the_first_one_learns_it(o
         assert release_claim(session, conversation_id=conversation, token=first) is None
         assert delete_pending(session, conversation_id=conversation, token=first) is False
         assert extend_claim(session, conversation_id=conversation, token=second, now=NOW) is True
+        session.commit()
+
+
+def test_a_new_turn_takes_the_row_from_an_old_claim(org_id):
+    conversation = uuid4()
+    _record(org_id, conversation)
+    with scoped(org_id) as session:
+        old = claim_pending(session, conversation_id=conversation, now=NOW)
+        assert holds_claim(session, conversation_id=conversation, token=old, correlation_id=None)
+        session.commit()
+
+    with scoped(org_id, "user-1") as session:
+        record_pending(session, conversation_id=conversation, project_id=uuid4(), user_id="user-1",
+                       correlation_id="turn-2")
+        session.commit()
+
+    with scoped(org_id) as session:
+        assert not holds_claim(session, conversation_id=conversation, token=old, correlation_id=None)
+        assert extend_claim(session, conversation_id=conversation, token=old, now=NOW) is False
+        assert release_claim(session, conversation_id=conversation, token=old) is None
+        assert delete_pending(session, conversation_id=conversation, token=old) is False
+        # The row is free for the new turn's own retry.
+        assert claim_pending(session, conversation_id=conversation, now=NOW) is not None
         session.commit()
 
 

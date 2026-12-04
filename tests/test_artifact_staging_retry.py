@@ -214,6 +214,26 @@ async def test_a_retry_that_loses_its_claim_records_what_it_saved_but_removes_no
     assert removed == [] and dropped == []
 
 
+async def test_a_retry_whose_commit_emptied_staging_removes_nothing_after_it(
+    tmp_path, org_id, user, allowed, monkeypatch,
+):
+    turn, shared = _remainder(tmp_path, org_id, user)
+    removed = []
+
+    async def no_write(**kwargs):
+        pass
+
+    monkeypatch.setattr(retry, "_write_turn_end", no_write)
+    monkeypatch.setattr(retry, "remove_staging", lambda *args: removed.append(args))
+
+    async with retry.claimed_remainder(turn, wait_s=0) as claim:
+        result = await retry.retry_staging(turn, claim=claim, delete_on_failure=False)
+
+    assert result.succeeded
+    assert not staging_root(turn.project_path, turn.conversation_id).exists()
+    assert removed == []
+
+
 async def test_a_stop_during_the_retry_still_records_it_and_frees_the_row(tmp_path, org_id, user, allowed, monkeypatch):
     turn, shared = _remainder(tmp_path, org_id, user)
     written = []
