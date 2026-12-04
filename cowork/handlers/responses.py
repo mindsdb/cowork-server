@@ -88,6 +88,9 @@ from cowork.turnqueue.addons import ADDON_STEP, relay_addon_step
 from cowork.turnqueue.host_tools import HOST_TOOL_CALL_STEP
 from cowork.turnqueue.preview_checks import ARTIFACT_CHECK_STEP, register_remote_check
 from cowork.turnqueue.producer import (
+    SECOND_RUN_ERROR,
+    STAGING_DROPPED_PHASE,
+    UNRESPONSIVE_WORKER_ERROR,
     RemoteWorkspace,
     TurnLlm,
     revoke_turn_key_quietly,
@@ -106,7 +109,8 @@ from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
 from anton.core.artifacts.staging_contract import COMMIT_TOOL_NAME, STAGING_ACK_PHASE
 from cowork.services.artifact_commit import StagingTurn
-from cowork.services.artifact_staging_turn_end import StagingOutcome
+from cowork.services.artifact_staging_pending import hold_pending
+from cowork.services.artifact_staging_turn_end import StagingOutcome, commit_turn_staging, controller_stopped
 from cowork.turnqueue.commit_tool import CommitTool, start_commit_tool
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
 from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
@@ -954,6 +958,79 @@ async def write_turn_end(
             ),
         )
     return changes
+
+
+#: How long an unconfirmed Stop keeps every retry away from the turn's staging folder.
+STOP_HOLD_S = 120.0
+_PRODUCER_FAILURE_PREFIXES = (UNRESPONSIVE_WORKER_ERROR, SECOND_RUN_ERROR, "WorkspacePermissionUnavailable")
+#: The suffix scratchpad-controller puts on a turn_failed when the pod did not
+#: go away in time (its POD_NOT_STOPPED_SUFFIX).
+_POD_NOT_STOPPED_SUFFIX = "; the pod may still be running"
+
+
+def _pod_ended_turn(kind: str, data: Mapping, *, flag_present: bool) -> bool:
+    """Whether the turn's pod is gone or ended the turn itself, so nothing
+    writes into staging any more. The controller deletes the pod before it
+    sends a failure and says so when it could not; a Stop's ``cancelled``
+    comes after it cleared the cancel flag, so ``flag_present`` (the flag as
+    read when the reply arrived) still set means the pod may run. A failure
+    from before the job was queued (turn setup) also counts as an end: no pod
+    ran. The one place that decides it."""
+    if kind == "turn_completed":
+        return True
+    if kind == "turn_failed" and data.get("ended_by_controller") is True:
+        # The controller refused the turn before any pod ran.
+        return True
+    error = data.get("error") if kind == "turn_failed" else None
+    if not isinstance(error, str):
+        return False
+    if error.startswith(_PRODUCER_FAILURE_PREFIXES) or error.endswith(_POD_NOT_STOPPED_SUFFIX):
+        return False
+    if error == REMOTE_CANCEL_VIA_FAIL_JOB or error.startswith("TurnInterrupted: "):
+        return False
+    if error == REMOTE_CANCEL_LITERAL:
+        return not flag_present
+    return True
+
+
+def _controller_replied(kind: str, data: Mapping) -> bool:
+    """Whether the controller sent this terminal reply (a producer-made
+    failure is not one): after it the server asks for no stop of its own."""
+    if kind == "turn_completed":
+        return True
+    if kind == "turn_failed" and data.get("ended_by_controller") is True:
+        return True
+    error = data.get("error")
+    return kind == "turn_failed" and not (isinstance(error, str) and error.startswith(_PRODUCER_FAILURE_PREFIXES))
+
+
+_REDIS_CALL_S = 5.0
+
+
+async def _cancel_flag_present(correlation_id: str) -> bool:
+    """Whether the turn's cancel flag is set; False when Redis does not answer
+    in time: a Stop then goes without confirmation, to the retry."""
+    try:
+        async with asyncio.timeout(_REDIS_CALL_S):
+            return bool(await get_redis().exists(cancel_flag_key(correlation_id)))
+    except Exception:
+        return False
+
+
+async def hold_staging_for_pod(turn: StagingTurn) -> None:
+    """Keep the background pass away from a staging folder whose pod may
+    still write: the turn's Stop was not confirmed."""
+    try:
+        await run_db(
+            partial(hold_pending, conversation_id=turn.conversation_id,
+                    now=datetime.now(timezone.utc), hold_s=STOP_HOLD_S),
+            scope=turn.scope,
+        )
+    except Exception:
+        logger.warning(
+            "[responses] could not hold the staging folder of an unconfirmed Stop", exc_info=True,
+            extra=log_context(conversation_id=turn.conversation_id),
+        )
 
 
 def _save_remote_question(
@@ -3221,6 +3298,10 @@ class ResponsesHandler:
         doc_tools: RemoteDocTools | None = None
         # Answers the pod's commit_artifacts calls when the turn stages artifacts.
         commit_tool: CommitTool | None = None
+        # How the turn learned that its pod is gone, for the end-of-turn commit.
+        pod_ended = False
+        controller_replied = False
+        cancel_seen = False
         # Resolved once, up front — not left for stream_remote_replies to mint
         # internally on a None — so every failure branch below (classified or
         # not) can attach the SAME id a support/log lookup would use. Each of
@@ -3307,13 +3388,18 @@ class ResponsesHandler:
             repairs = turn_artifacts.repairs if touched is not None else None
 
             async def record() -> ArtifactChanges | None:
+                tracked = touched
+                content_edits = None
+                staging = turn_artifacts.staging
+                if staging is not None:
+                    tracked, content_edits = await commit_staged_turn_end(staging)
                 return await write_turn_end(
                     scope=scope,
                     conversation_id=conv_id,
                     directory=directory,
                     before_slugs=turn_artifacts.before_slugs,
                     before_mtimes=turn_artifacts.before_mtimes,
-                    touched=touched,
+                    touched=tracked,
                     completed_cleanly=completed_cleanly,
                     repair_slugs=repairs.slugs if repairs is not None else None,
                     schedule_id=self.schedule_id,
@@ -3323,9 +3409,47 @@ class ResponsesHandler:
                         turn_rows, reply="".join(collected_text), request=question,
                     ),
                     request_id=corr,
-                    author_id=None,
-                    turn_index=None,
+                    content_edits=content_edits,
+                    author_id=scope.user_id if staging is not None else None,
+                    turn_index=turn_id + 1 if staging is not None else None,
                 )
+
+            async def commit_staged_turn_end(staging: StagingTurn) -> tuple[set[str], dict[str, bool]]:
+                """Commit what the pod staged once the pod can no longer write,
+                and name what the diff may claim: the committed slugs that
+                passed the owner check and the doc tools' slugs. The pod's own
+                list is written by untrusted code and plays no part. Runs
+                inside record(), so a Stop that lands here waits for it."""
+                if commit_tool is not None:
+                    await commit_tool.runner.finish()
+                if controller_replied and not turn_artifacts.staging_acked:
+                    logger.error(
+                        "[responses] the pod never confirmed it stages artifacts; its anton may be too old",
+                        extra={"event": "artifact_staging_not_acknowledged",
+                               **log_context(request_id=corr, conversation_id=conv_id)},
+                    )
+                if pod_ended:
+                    confirmed = True
+                elif lifecycle.shutting_down or lifecycle.discarded:
+                    confirmed = False
+                else:
+                    confirmed = await controller_stopped(
+                        corr, flag_seen=cancel_seen, request=not controller_replied,
+                    )
+                if confirmed:
+                    turn_artifacts.staging_outcome = await commit_turn_staging(staging)
+                else:
+                    logger.warning(
+                        "[responses] the pod may still write; its staged artifacts wait for the next turn "
+                        "or the background pass",
+                        extra={"event": "artifact_staging_left_for_retry",
+                               **log_context(request_id=corr, conversation_id=conv_id)},
+                    )
+                    await hold_staging_for_pod(staging)
+                outcome = turn_artifacts.staging_outcome
+                kept = set(outcome.kept) if outcome is not None else set()
+                docs = doc_tools.writes.slugs() if doc_tools is not None else set()
+                return kept | docs, dict(outcome.content_edits) if outcome is not None else {}
 
             # The turn is marked recorded before the diff, so its cancel
             # branches never record again. A Stop that lands while the diff
@@ -3470,7 +3594,7 @@ class ResponsesHandler:
                 await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
 
         async def replies_as_stream_events():
-            nonlocal turn_artifacts, doc_tools, commit_tool
+            nonlocal turn_artifacts, doc_tools, commit_tool, pod_ended, controller_replied, cancel_seen
             from anton.core.llm.provider import StreamTaskProgress, StreamTextDelta
             from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
             from cowork.services.task_objects import (
@@ -3682,6 +3806,14 @@ class ResponsesHandler:
                 if kind == "progress" and data.get("phase") == "workspace_authorized":
                     if turn_artifacts is not None:
                         turn_artifacts.writes_allowed = data.get("workspace_mode") == "persistent"
+                elif kind == "progress" and data.get("phase") == STAGING_DROPPED_PHASE:
+                    # The producer queued this turn without staging (its pending row
+                    # was not written): the pod writes the shared root as before, sends
+                    # no staging confirmation, and the turn end records it the old way.
+                    # foreign_artifacts was read with ownerless slugs for a staging turn,
+                    # so the pod still refuses those; no data is at stake.
+                    if turn_artifacts is not None:
+                        turn_artifacts.staging = None
                 elif kind == "turn_delta":
                     # The pod writes nothing while a question waits, so text
                     # means it's answered, even if that reply was lost.
@@ -3799,8 +3931,16 @@ class ResponsesHandler:
                     # below must still run on a clean finish.
                     completed_cleanly = True
                     pod_touched = tracked_artifacts_from_reply(data)
+                    pod_ended = controller_replied = True
                     break
                 elif kind == "turn_failed":
+                    cancelled = data.get("error") in (REMOTE_CANCEL_LITERAL, REMOTE_CANCEL_VIA_FAIL_JOB)
+                    # A Stop's reply comes after the controller cleared the flag
+                    # for a deleted pod; a flag still set says the pod may run.
+                    flag_present = await _cancel_flag_present(corr) if cancelled else False
+                    pod_ended = _pod_ended_turn(kind, data, flag_present=flag_present)
+                    controller_replied = _controller_replied(kind, data)
+                    cancel_seen = cancel_seen or cancelled
                     if await _remote_cancel_confirmed(data.get("error"), corr):
                         cause = await _remote_cancel_cause(corr)
                         if cause == STALLED_CANCEL_REASON:
@@ -3955,6 +4095,9 @@ class ResponsesHandler:
 
             await run_to_completion(fail())
         except asyncio.CancelledError:
+            # Seen before the turn end waits for its host tool calls: by then the
+            # controller may have deleted the pod and cleared the flag.
+            cancel_seen = cancel_seen or lifecycle.cancel_requested or await _cancel_flag_present(corr)
             if lifecycle.discarded:
                 # Same reasoning as _run_turn's discarded branch — see there.
                 # The artifacts the pod wrote are still recorded, as the
