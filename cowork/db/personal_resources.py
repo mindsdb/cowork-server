@@ -84,6 +84,9 @@ MODEL_RESOURCE: dict[str, PersonalResource] = {
     # Which artifact folders hold a repair queued to a conversation, so they
     # follow conversations.
     "queued_agent_repairs": PersonalResource.CONVERSATIONS,
+    # Which conversations' artifact staging still waits for a commit, so they
+    # follow conversations.
+    "artifact_staging_pending": PersonalResource.CONVERSATIONS,
     "projects": PersonalResource.PROJECTS,
     # A project's repositories and local folders belong to it and go with it.
     "project_repositories": PersonalResource.PROJECTS,

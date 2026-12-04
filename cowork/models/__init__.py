@@ -15,6 +15,7 @@ from cowork.models.custom_connector import CustomConnector  # noqa: F401
 from cowork.models.project_repository import ProjectRepository  # noqa: F401
 from cowork.models.published_page import PublishedPageOwner  # noqa: F401
 from cowork.models.queued_agent_repair import QueuedAgentRepair  # noqa: F401
+from cowork.models.artifact_staging_pending import ArtifactStagingPending  # noqa: F401
 from cowork.models.live_app import (  # noqa: F401
     LiveAppAvailabilityWait,
     LiveAppCopy,
