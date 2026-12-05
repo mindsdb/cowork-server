@@ -503,7 +503,8 @@ def test_task_setup_rejects_a_saved_checkout_replaced_by_a_directory(tmp_path, i
                              repository_setup=TaskRepositorySetup(include_local_changes=True)),
         CREDS, "fake", "fake-model",
     )
-    failed = wait_for_status(service, created.id, SessionStatus.failed)
+    # The first logged exception on a worker loads the provider SDKs before the status is saved.
+    failed = wait_for_status(service, created.id, SessionStatus.failed, timeout=30)
     assert re.search("no longer.*Git checkout", failed.last_error or "")
     assert (repo / "unrelated.txt").read_text() == "not the selected repository"
     assert (moved / ".git/index").read_bytes() == original_index
