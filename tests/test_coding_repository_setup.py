@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from pathlib import Path
 import re
 import shlex
@@ -140,6 +141,53 @@ def test_branch_collision_in_second_repo_rolls_back_first_without_deleting_exist
     assert "feat/existing" not in git(first, "branch", "--list")
     assert git(second, "rev-parse", "feat/existing") == existing
     assert not list(manager.workspaces.worktrees_root.glob("task/*"))
+
+
+@pytest.mark.parametrize("failure", ["branch-collision", "port-exhaustion"])
+def test_partial_project_fork_releases_its_branches_worktrees_and_ports(tmp_path, monkeypatch, failure):
+    first, second = repository(tmp_path, "first"), repository(tmp_path, "second")
+    project = project_for(first, second)
+    project.environment.port_names = []
+    manager = ProjectWorkspaceManager(WorkspaceManager(tmp_path / "runtime"))
+    parent = manager.prepare_in_place("parent", project)
+    # A fork starts at the parent's current HEAD, even after a newer commit.
+    git(first, "commit", "--allow-empty", "-m", "parent advanced")
+    branch = "cowork/example/child"
+    if failure == "branch-collision":
+        git(second, "branch", branch)
+    original = git(second, "branch", "--list", "--format=%(objectname)", branch)
+    monkeypatch.setattr(manager.ports, "_bindable", lambda _port: True)
+    manager.ports.last = manager.ports.first
+    with pytest.raises(WorkspaceError):
+        manager.fork("child", project.name, list(parent.workspaces), ["PORT", "API_PORT"])
+
+    assert not git(first, "branch", "--list", branch)
+    assert git(second, "branch", "--list", "--format=%(objectname)", branch) == original
+    assert not (manager.workspaces.worktrees_root / "child").exists()
+    assert manager.ports.allocate("next-task", ["PORT"]) == {"PORT": manager.ports.first}
+
+
+@pytest.mark.parametrize("publish", [False, True], ids=["rollback", "published"])
+def test_project_fork_preserves_moved_and_published_branches(tmp_path, publish):
+    first, second = repository(tmp_path, "first"), repository(tmp_path, "second")
+    project = project_for(first, second)
+    project.environment.port_names = []
+    manager = ProjectWorkspaceManager(WorkspaceManager(tmp_path / "runtime"))
+    parent = manager.prepare_in_place("parent", project)
+
+    with ExitStack() as rollback:
+        child = manager.fork("child", project.name, list(parent.workspaces), [], rollback=rollback)
+        rollback.callback(manager.cleanup, "child", list(child.workspaces), keep_recovery=False)
+        first_branch = child.primary.task_branch
+        changed = child.workspaces[1]
+        git(Path(changed.workspace_path), "commit", "--allow-empty", "-m", "keep this commit")
+        moved = git(second, "rev-parse", changed.task_branch)
+        if publish:
+            rollback.pop_all()
+            manager.cleanup("child", list(child.workspaces), keep_recovery=False)
+
+    assert bool(git(first, "branch", "--list", first_branch)) == publish
+    assert git(second, "rev-parse", changed.task_branch) == moved
 
 
 def test_conflicting_local_changes_fail_without_touching_either_checkout(tmp_path):

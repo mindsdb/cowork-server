@@ -16,7 +16,7 @@ from cowork.coding.redaction import redact_text
 
 
 logger = logging.getLogger(__name__)
-ApprovalOutcome = ApprovalDecision | Literal["expired", "withdrawn"]
+ApprovalOutcome = ApprovalDecision | Literal["expired", "withdrawn", "failed"]
 ApprovalRequest = InputRequest[dict[str, str]]
 
 
@@ -25,6 +25,7 @@ class _Waiter:
     session_id: str
     pending: PendingApproval
     command_grant: str | None
+    withdrawn: threading.Event | None
     future: Future[dict[str, str]] = field(default_factory=Future)
     lock: threading.RLock = field(default_factory=threading.RLock)
     timer: threading.Timer | None = None
@@ -57,7 +58,11 @@ class ApprovalBroker:
     def request(self, session_id: str, method: str, params: dict | None) -> dict[str, str]:
         return self.begin_request(session_id, method, params).future.result()
 
-    def begin_request(self, session_id: str, method: str, params: dict | None) -> ApprovalRequest:
+    def begin_request(
+        self, session_id: str, method: str, params: dict | None, *, withdrawn: threading.Event | None = None,
+    ) -> ApprovalRequest:
+        if withdrawn is not None and withdrawn.is_set():
+            return InputRequest.answered(result={"decision": "decline"})
         pending = self._describe(method, params or {})
         if self._is_read_only(session_id):
             # Under on-request, Codex runs an accepted request outside the
@@ -68,7 +73,7 @@ class ApprovalBroker:
         rule = command_rule(method, params or {})
         waiter = _Waiter(
             session_id=session_id, pending=pending,
-            command_grant=rule.grant if rule else None,
+            command_grant=rule.grant if rule else None, withdrawn=withdrawn,
         )
         # A concurrent cancel must see the open before it can persist a close.
         # Other tasks can publish and settle their approvals independently.
@@ -94,13 +99,13 @@ class ApprovalBroker:
                 try:
                     waiter.timer.start()
                 except Exception:
-                    self._finish(waiter=waiter, outcome=ApprovalDecision.deny)
+                    self._finish(waiter=waiter, outcome="failed")
                     raise
-        return InputRequest(
-            future=waiter.future,
-            abandon=lambda: self._dismiss(waiter=waiter),
-            withdraw=lambda: self._dismiss(waiter=waiter, outcome="withdrawn"),
-        )
+
+        def withdraw() -> None:
+            self._finish(waiter=waiter, outcome="withdrawn")
+
+        return InputRequest(future=waiter.future, abandon=withdraw, withdraw=withdraw)
 
     def resolve(self, session_id: str, approval_id: str, decision: ApprovalDecision) -> PendingApproval:
         with self._lock:
@@ -118,7 +123,11 @@ class ApprovalBroker:
             waiter.closed = True
             if waiter.timer is not None:
                 waiter.timer.cancel()
-            if outcome != "withdrawn" and monotonic() >= waiter.deadline:
+            # The reader marks withdrawal immediately, even when the worker is
+            # still persisting the card and cannot close it yet.
+            if waiter.withdrawn is not None and waiter.withdrawn.is_set():
+                outcome = "withdrawn"
+            elif isinstance(outcome, ApprovalDecision) and monotonic() >= waiter.deadline:
                 outcome = "expired"
         reply = "decline"
         try:
@@ -142,14 +151,11 @@ class ApprovalBroker:
         except Exception:
             logger.exception("Could not record expired approval %s in task %s", waiter.pending.id, waiter.session_id)
 
-    def _dismiss(self, *, waiter: _Waiter, outcome: ApprovalOutcome = ApprovalDecision.deny) -> None:
-        self._finish(waiter=waiter, outcome=outcome)
-
-    def cancel_session(self, session_id: str) -> None:
+    def cancel_session(self, session_id: str, *, shutdown: bool = False) -> None:
         with self._lock:
             waiter = self._waiters.get(session_id)
         if waiter is not None:
-            self._dismiss(waiter=waiter)
+            self._finish(waiter=waiter, outcome="withdrawn" if shutdown else ApprovalDecision.deny)
 
     @staticmethod
     def describe(method: str, params: dict | None) -> PendingApproval:

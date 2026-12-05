@@ -208,6 +208,23 @@ def test_unwritable_expiry_still_declines_and_releases_its_waiter():
         broker.resolve("task", opened[0].id, ApprovalDecision.approve_session)
 
 
+def test_peer_withdrawal_marks_approval_unanswerable_before_cleanup():
+    opened, outcomes = [], []
+    withdrawn = threading.Event()
+    broker = ApprovalBroker(
+        lambda _, pending: opened.append(pending),
+        lambda _session, _pending, outcome, grant: outcomes.append((outcome, grant)),
+        lambda _: [],
+    )
+    handle = broker.begin_request("task", "permission/request", {}, withdrawn=withdrawn)
+    withdrawn.set()
+    with pytest.raises(KeyError, match="no longer pending"):
+        broker.resolve("task", opened[0].id, ApprovalDecision.approve_once)
+    handle.withdraw()
+    assert handle.future.result(timeout=1) == {"decision": "decline"}
+    assert outcomes == [("withdrawn", None)]
+
+
 def test_abandon_on_closed_connection_cannot_cancel_a_new_approval() -> None:
     opened, closed = [], []
     broker = ApprovalBroker(lambda _session, pending: opened.append(pending), lambda *args: closed.append(args), lambda _: [])
@@ -220,7 +237,7 @@ def test_abandon_on_closed_connection_cannot_cancel_a_new_approval() -> None:
     assert not second.future.done()
     broker.resolve("task", opened[1].id, ApprovalDecision.approve_once)
     assert second.future.result(timeout=5) == {"decision": "accept"}
-    assert [close[2] for close in closed] == [ApprovalDecision.deny, ApprovalDecision.approve_once]
+    assert [close[2] for close in closed] == ["withdrawn", ApprovalDecision.approve_once]
 
 
 def test_overlapping_requests_share_no_permission_and_leave_no_deadline_thread():

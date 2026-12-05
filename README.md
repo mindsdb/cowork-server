@@ -647,7 +647,7 @@ A project also keeps Code mode's settings in nullable `code_*` columns: connecti
 
 ### Code mode tasks on local and remote computers
 
-When a desktop Codex task asks for approval, choose `/fork` in the command palette to start a child from the parent’s history and working changes. The child gets its own workspace and permissions. You can work in the child, return to the parent, and answer the original approval. A task with a running terminal, or a folder whose fork would share the parent’s checkout, must finish that work before it can fork. An unanswered approval expires after one hour. The task history shows “Approval expired” and Codex declines the action.
+When a desktop Codex task asks for approval, choose `/fork` in the command palette to start a child from the parent’s history and working changes. The child gets its own workspace and permissions. You can work in the child, return to the parent, and answer the original approval. Stop any running terminals before forking. If the fork would share the parent’s checkout, finish the active turn first. An unanswered approval expires after one hour. The task history shows “Approval expired” and Codex declines the action.
 
 The desktop computer advertises `max_concurrent_runs: null`. Code mode can start or fork another task while other local tasks are running. A remote worker can advertise a numeric limit. The bundled worker advertises one. Omitting the field or sending null allows the server to assign more tasks regardless of how many are active. Workers with a fixed capacity should send that number at registration.
 

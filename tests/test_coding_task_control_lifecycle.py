@@ -1,14 +1,17 @@
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from tests.support.coding.service_fakes import CREDS, FakeEngine, repository, service_with, wait_for_run_to_follow, wait_for_status
-from cowork.coding.contracts import InputReference, ModeTurnRequest, PermissionMode, SessionCreateRequest, SessionStatus
+from cowork.coding.contracts import ApprovalDecision, EventType, InputReference, ModeTurnRequest, PermissionMode, SessionCreateRequest, SessionStatus
 from cowork.coding.control_errors import StateConflict
+from cowork.coding.control_models import RunStatus
 from cowork.coding.engines.base import EngineSessionConfig
 from cowork.coding.engines.codex_config import prepare_launch
 from cowork.coding.questions import QuestionResponse
 from cowork.coding.store import CodingStore
+from test_coding_command_approvals import METHOD, request
 from test_coding_questions import PARAMS
 
 
@@ -217,6 +220,149 @@ def test_question_after_turn_ends_does_not_strand_a_reader(tmp_path):
     with pytest.raises(RuntimeError, match='no longer accepting'):
         service._requests_for_session(created.id)('item/tool/requestUserInput', PARAMS)
     assert service.get_session(created.id).pending_question is None
+
+
+@pytest.mark.parametrize("kind", ["approval", "question"])
+@pytest.mark.parametrize("failure_stage", ["open", "answer"])
+def test_saved_input_survives_task_run_write_failure(tmp_path, monkeypatch, kind, failure_stage):
+    service, engine, created = task(tmp_path)
+    engine.block_until_release = True
+    engine.release_timeout = 30
+    service.submit_turn(created.id, "Continue the task", CREDS)
+    failure_status = RunStatus.awaiting_approval if failure_stage == "open" else RunStatus.running
+    failures = []
+    save_run = service.control.store.save_run
+
+    def fail_projection(run):
+        if run.status == failure_status:
+            failures.append(run.status)
+            raise OSError("Task Run write failed")
+        return save_run(run)
+
+    monkeypatch.setattr(service.control.store, "save_run", fail_projection)
+    try:
+        if kind == "approval":
+            handle = service.approvals.begin_request(created.id, METHOD, request())
+            pending = service.get_session(created.id).pending_approval
+            assert pending and pending.allow_session
+            current = service.resolve_approval(created.id, pending.id, ApprovalDecision.approve_session)
+            assert current.pending_approval is None and len(current.command_approval_grants) == 1
+            assert handle.future.result(timeout=1) == {"decision": "accept"}
+        else:
+            handle = service.questions.begin_request(created.id, PARAMS)
+            pending = service.get_session(created.id).pending_question
+            assert pending
+            response = QuestionResponse(answers={"layout": ["Compact"]})
+            current = service.answer_question(created.id, pending.id, response)
+            assert current.pending_question is None
+            assert handle.future.result(timeout=1) == response.engine_payload()
+        assert failures == [failure_status]
+    finally:
+        engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert wait_for_run_to_follow(service, created.id).run_status == RunStatus.completed
+
+
+def test_finished_turn_refuses_answer_to_withdrawn_question(tmp_path):
+    service, engine, created = task(tmp_path)
+    engine.block_until_release = True
+    engine.release_timeout = 30
+    service.submit_turn(created.id, "Continue", CREDS)
+    try:
+        handle = service.questions.begin_request(created.id, PARAMS)
+        pending = service.get_session(created.id).pending_question
+        assert pending
+    finally:
+        engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+    with pytest.raises(KeyError, match="no longer waiting"):
+        service.answer_question(created.id, pending.id, QuestionResponse(answers={"layout": ["Compact"]}))
+    assert handle.future.result(timeout=1) == {"answers": {}}
+    handle.withdraw()
+    handle.withdraw()
+    assert all(event.title != "Your answers" for event in service.events(created.id).items)
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["stop", "shutdown"])
+def test_pending_approval_records_who_closed_the_task(tmp_path, shutdown):
+    service, engine, created = task(tmp_path)
+    engine.block_until_release = True
+    engine.release_timeout = 30
+    service.submit_turn(created.id, "Continue", CREDS)
+    try:
+        handle = service.approvals.begin_request(created.id, METHOD, request())
+        pending = service.get_session(created.id).pending_approval
+        assert pending
+        if shutdown:
+            service.prepare_shutdown()
+        else:
+            service.cancel(created.id)
+        assert handle.future.result(timeout=1) == {"decision": "decline"}
+        _, closed = [event for event in service.events(created.id).items if event.data.get("approvalId") == pending.id]
+        if shutdown:
+            assert closed.type == EventType.command_result
+            assert closed.data == {"approvalId": pending.id, "status": "withdrawn"}
+        else:
+            assert closed.type == EventType.approval
+            assert closed.data == {"approvalId": pending.id, "decision": "deny"}
+    finally:
+        engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.interrupted if shutdown else SessionStatus.cancelled)
+
+
+def test_failed_deadline_start_records_system_failure(tmp_path, monkeypatch):
+    service, engine, created = task(tmp_path)
+    engine.block_until_release = True
+    engine.release_timeout = 30
+    service.submit_turn(created.id, "Continue", CREDS)
+
+    def fail_start(_timer):
+        raise RuntimeError("could not start timer")
+
+    monkeypatch.setattr("cowork.coding.approvals.threading.Timer.start", fail_start)
+    try:
+        with pytest.raises(RuntimeError, match="could not start timer"):
+            service.approvals.begin_request(created.id, METHOD, request())
+        assert service.get_session(created.id).pending_approval is None
+        opened, failed = [event for event in service.events(created.id).items if "approvalId" in event.data]
+        assert failed.data == {"approvalId": opened.data["approvalId"], "status": "failed"}
+        assert failed.title == "Approval failed"
+        with pytest.raises(KeyError):
+            service.resolve_approval(created.id, opened.data["approvalId"], ApprovalDecision.approve_once)
+    finally:
+        engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+
+def test_turn_cannot_finish_between_validating_and_saving_approval(tmp_path, monkeypatch):
+    service, engine, created = task(tmp_path)
+    engine.block_until_release = True
+    engine.release_timeout = 30
+    service.submit_turn(created.id, "Continue", CREDS)
+    append = service.store.append_event
+
+    def can_finish_turn():
+        # TurnExecutor holds this lock while saving completion and releasing the turn.
+        if not service._lock.acquire(blocking=False):
+            return False
+        service._lock.release()
+        return True
+
+    def append_with_competing_finish(session_id, event, update=None):
+        if event.type == EventType.approval and event.phase == "pending":
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                assert not pool.submit(can_finish_turn).result(timeout=2)
+        return append(session_id, event, update)
+
+    monkeypatch.setattr(service.store, "append_event", append_with_competing_finish)
+    try:
+        handle = service.approvals.begin_request(created.id, METHOD, request())
+        assert service.get_session(created.id).status == SessionStatus.awaiting_approval
+        handle.withdraw()
+    finally:
+        engine.release_events.set()
+    completed = wait_for_status(service, created.id, SessionStatus.completed)
+    assert completed.pending_approval is None
 
 
 def test_private_answers_never_enter_history(tmp_path):

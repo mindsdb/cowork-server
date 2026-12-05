@@ -66,6 +66,7 @@ class QuestionResponse(BaseModel):
 class _Waiter:
     session_id: str
     pending: PendingQuestion
+    withdrawn: threading.Event | None
     future: Future[dict] = field(default_factory=Future)
     timer: threading.Timer | None = None
     closed: bool = False
@@ -86,9 +87,13 @@ class QuestionBroker:
     def request(self, session_id: str, params: dict) -> dict:
         return self.begin_request(session_id, params).future.result()
 
-    def begin_request(self, session_id: str, params: dict) -> InputRequest[dict]:
+    def begin_request(
+        self, session_id: str, params: dict, *, withdrawn: threading.Event | None = None,
+    ) -> InputRequest[dict]:
+        if withdrawn is not None and withdrawn.is_set():
+            return InputRequest.answered(result={"answers": {}})
         pending = PendingQuestion.model_validate({"questions": params.get("questions")})
-        waiter = _Waiter(session_id, pending)
+        waiter = _Waiter(session_id, pending, withdrawn)
         with self._lock:
             if session_id in self._waiters:
                 return InputRequest.answered(result={"answers": {}})
@@ -126,6 +131,8 @@ class QuestionBroker:
                     raise KeyError("This question is no longer waiting for an answer")
                 return
             if response is not None:
+                if waiter.withdrawn is not None and waiter.withdrawn.is_set():
+                    raise KeyError("This question is no longer waiting for an answer")
                 response.validate_for(waiter.pending)
             waiter.closed = True
             if waiter.timer is not None:

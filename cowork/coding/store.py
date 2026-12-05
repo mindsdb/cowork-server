@@ -167,12 +167,13 @@ class CodingStore:
                 continue
         return sorted(sessions, key=lambda item: item.updated_at, reverse=True)
 
-    def delete_session(self, session_id: str) -> None:
+    def delete_session(self, session_id: str, *, missing_ok: bool = False) -> None:
         with self._locked(session_id) as state:
             target = self._dir(session_id)
-            if not target.is_dir():
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif not missing_ok:
                 raise FileNotFoundError(session_id)
-            shutil.rmtree(target)
             state.retired = True
             with self._states_lock:
                 if self._states.get(session_id) is state:

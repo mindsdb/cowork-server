@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 from cowork.coding.contracts import (
@@ -123,9 +124,14 @@ class SessionLifecycleOperations:
                         "Finish the active turn before forking a folder with no starting commit. "
                         "Its fork shares the original folder."
                     )
-                return self._fork_reserved(parent, credentials)
+                with ExitStack() as rollback:
+                    child = self._fork_reserved(parent, credentials, rollback)
+                    rollback.pop_all()
+                    return child
 
-    def _fork_reserved(self, parent: CodingSession, credentials: EngineCredentials) -> CodingSession:
+    def _fork_reserved(
+        self, parent: CodingSession, credentials: EngineCredentials, rollback: ExitStack,
+    ) -> CodingSession:
         new_id = str(uuid.uuid4())
         project = self.execution_project(parent)
         parent_task = self.control.store.get_task(parent.task_id) if parent.task_id else None
@@ -139,28 +145,18 @@ class SessionLifecycleOperations:
             engine_id=parent.engine_id,
             standalone_computer_id=self.control.local_computer.id if project is None else None,
         )
-        try:
-            self.control.set_run_status(control_snapshot.run.id, RunStatus.preparing)
-        except Exception:
-            self.control.delete_task(control_snapshot.run.id)
-            raise
+        rollback.callback(self.control.delete_task, control_snapshot.run.id)
+        rollback.callback(self.workspaces.discard_recovery, new_id)
+        rollback.callback(self.store.delete_session, new_id, missing_ok=True)
+        self.control.set_run_status(control_snapshot.run.id, RunStatus.preparing)
         if project and parent.workspaces:
-            try:
-                prepared_project = self.project_workspaces.fork(
-                    new_id,
-                    project.name,
-                    parent.workspaces,
-                    list(parent.allocated_ports),
-                )
-            except Exception:
-                self.control.delete_task(control_snapshot.run.id)
-                raise
+            prepared_project = self.project_workspaces.fork(
+                new_id, project.name, parent.workspaces, list(parent.allocated_ports), rollback=rollback,
+            )
             prepared = prepared_project.primary
             child_workspaces = list(prepared_project.workspaces)
+            rollback.callback(self.project_workspaces.cleanup, new_id, child_workspaces, keep_recovery=False)
             child_ports = prepared_project.ports
-            parent_project_paths = {item.workspace_path for item in parent.workspaces[1:]}
-            external_dirs = [path for path in parent.additional_dirs if path not in parent_project_paths]
-            child_dirs = [item.workspace_path for item in child_workspaces[1:]] + external_dirs
             inherited_environment = {
                 name: value
                 for name, value in parent.environment.items()
@@ -172,20 +168,15 @@ class SessionLifecycleOperations:
             }
             instructions = self._forked_instructions(parent, child_workspaces)
         else:
-            try:
-                prepared = self.workspaces.fork(
-                    new_id,
-                    parent.source_path,
-                    parent.workspace_path,
-                    parent.workspace_kind,
-                    parent.base_revision,
-                )
-            except Exception:
-                self.control.delete_task(control_snapshot.run.id)
-                raise
+            prepared = self.workspaces.fork(
+                new_id, parent.source_path, parent.workspace_path, parent.workspace_kind, parent.base_revision,
+            )
+            rollback.callback(
+                self.workspaces.cleanup, new_id, str(prepared.source_path), str(prepared.workspace_path),
+                prepared.kind, prepared.base_revision, keep_recovery=False,
+            )
             child_workspaces = []
             child_ports = {}
-            child_dirs = parent.additional_dirs
             child_environment = parent.environment
             instructions = parent.developer_instructions
 
@@ -203,96 +194,94 @@ class SessionLifecycleOperations:
                 source_dirty=prepared.source_dirty,
             )
         ]
-        try:
-            child_skill_roots = self.skill_runtime.clone(parent.id, new_id)
-            child = self.store.load_session(parent.id).model_copy(
-                update={
-                    "id": new_id,
-                    "title": f"{parent.title} (fork)"[:200],
-                    "task_id": control_snapshot.task.id,
-                    "run_id": control_snapshot.run.id,
-                    "computer_id": control_snapshot.computer.id,
-                    "runtime_epoch": control_snapshot.run.epoch,
-                    "resource_ids": (
-                        [item.id for item in project.resources]
-                        if project
-                        else [control_workspaces[0].folder_id]
-                    ),
-                    "scope_all_project_resources": True,
-                    "workspace_path": str(prepared.workspace_path),
-                    "workspace_kind": prepared_kind,
-                    # An in-place task forks into a worktree of its changes.
-                    "workspace_mode": (
-                        WorkspaceMode.worktree
-                        if parent.workspace_mode == WorkspaceMode.in_place
-                        and prepared_kind != WorkspaceKind.direct_folder
-                        else parent.workspace_mode
-                    ),
-                    "repository_root": str(prepared.repository_root) if prepared.repository_root else None,
-                    "base_revision": prepared.base_revision,
-                    "source_dirty": prepared.source_dirty,
-                    "workspace_warning": prepared_warning,
-                    "workspaces": child_workspaces,
-                    "additional_dirs": child_dirs,
-                    "allocated_ports": child_ports,
-                    "environment": child_environment,
-                    "developer_instructions": instructions,
-                    "skill_roots": child_skill_roots,
-                    "engine_session_id": None,
-                    "active_turn_id": None,
-                    "pending_approval": None,
-                    "pending_question": None,
-                    "command_approval_grants": [],
-                    "queued_instructions": [],
-                    "terminal_tabs": [],
-                    "pinned": False,
-                    "archived": False,
-                    "status": SessionStatus.completed,
-                    "last_error": None,
-                    "created_at": utc_now(),
-                    "updated_at": utc_now(),
-                }
+        rollback.callback(self.skill_runtime.cleanup, new_id)
+        child_skill_roots = self.skill_runtime.clone(parent.id, new_id)
+        child = self.store.load_session(parent.id).model_copy(
+            update={
+                "id": new_id,
+                "title": f"{parent.title} (fork)"[:200],
+                "task_id": control_snapshot.task.id,
+                "run_id": control_snapshot.run.id,
+                "computer_id": control_snapshot.computer.id,
+                "runtime_epoch": control_snapshot.run.epoch,
+                "resource_ids": (
+                    [item.id for item in project.resources]
+                    if project
+                    else [control_workspaces[0].folder_id]
+                ),
+                "scope_all_project_resources": True,
+                "workspace_path": str(prepared.workspace_path),
+                "workspace_kind": prepared_kind,
+                # An in-place task forks into a worktree of its changes.
+                "workspace_mode": (
+                    WorkspaceMode.worktree
+                    if parent.workspace_mode == WorkspaceMode.in_place
+                    and prepared_kind != WorkspaceKind.direct_folder
+                    else parent.workspace_mode
+                ),
+                "repository_root": str(prepared.repository_root) if prepared.repository_root else None,
+                "base_revision": prepared.base_revision,
+                "source_dirty": prepared.source_dirty,
+                "workspace_warning": prepared_warning,
+                "workspaces": child_workspaces,
+                "additional_dirs": self._forked_directories(parent, child_workspaces),
+                "allocated_ports": child_ports,
+                "environment": child_environment,
+                "developer_instructions": instructions,
+                "skill_roots": child_skill_roots,
+                "engine_session_id": None,
+                "active_turn_id": None,
+                "pending_approval": None,
+                "pending_question": None,
+                "command_approval_grants": [],
+                "queued_instructions": [],
+                "terminal_tabs": [],
+                "pinned": False,
+                "archived": False,
+                "status": SessionStatus.completed,
+                "last_error": None,
+                "created_at": utc_now(),
+                "updated_at": utc_now(),
+            }
+        )
+        with self.runtimes.fork_thread(parent=parent, child=child, credentials=credentials) as thread_id:
+            child.engine_session_id = thread_id
+            # If the parent progressed during workspace preparation or thread/fork,
+            # its latest timeline no longer describes the state the child copied.
+            self.store.copy_event_history(parent.id, child, waiting_parent=parent if parent.pending_approval else None)
+            self.control.attach_prepared_workspaces(control_snapshot.run.id, control_workspaces)
+            self.control.set_run_status(control_snapshot.run.id, RunStatus.ready)
+            self.control.set_run_status(control_snapshot.run.id, RunStatus.completed)
+            self.emit(
+                child.id,
+                CodingEvent(
+                    type=EventType.session,
+                    title="Task forked",
+                    text=f"Forked from {parent.title} with its conversation and working changes.",
+                    phase="completed",
+                    data={"parentSessionId": parent.id},
+                ),
             )
-            with self.runtimes.fork_thread(parent=parent, child=child, credentials=credentials) as thread_id:
-                child.engine_session_id = thread_id
-                # If the parent progressed during workspace preparation or thread/fork,
-                # its latest timeline no longer describes the state the child copied.
-                self.store.copy_event_history(parent.id, child, waiting_parent=parent if parent.pending_approval else None)
-                self.control.attach_prepared_workspaces(control_snapshot.run.id, control_workspaces)
-                self.control.set_run_status(control_snapshot.run.id, RunStatus.ready)
-                self.control.set_run_status(control_snapshot.run.id, RunStatus.completed)
-                self.emit(
-                    child.id,
-                    CodingEvent(
-                        type=EventType.session,
-                        title="Task forked",
-                        text=f"Forked from {parent.title} with its conversation and working changes.",
-                        phase="completed",
-                        data={"parentSessionId": parent.id},
-                    ),
+            return self.store.load_session(child.id)
+
+    @staticmethod
+    def _forked_directories(parent: CodingSession, children: list[TaskWorkspace]) -> list[str]:
+        """The child already has each copied workspace and all its subdirectories."""
+        parent_roots = [Path(item.workspace_path).resolve() for item in parent.workspaces or [parent]]
+        copied_roots = parent_roots if children else [Path(parent.workspace_path).resolve()]
+        child_dirs = [item.workspace_path for item in children[1:]]
+        for directory in parent.additional_dirs:
+            path = Path(directory).resolve()
+            if any(path.is_relative_to(root) for root in copied_roots):
+                continue
+            if parent.pending_approval and any(
+                root.is_relative_to(path) or path.is_relative_to(root) for root in parent_roots
+            ):
+                raise StateConflict(
+                    "Finish the active turn before forking with an additional directory that overlaps its workspace."
                 )
-                return self.store.load_session(child.id)
-        except Exception:
-            self.skill_runtime.cleanup(new_id)
-            if child_workspaces:
-                self.project_workspaces.cleanup(new_id, child_workspaces)
-            else:
-                self.workspaces.cleanup(
-                    new_id,
-                    str(prepared.source_path),
-                    str(prepared.workspace_path),
-                    prepared_kind,
-                    prepared.base_revision,
-                )
-            try:
-                self.store.delete_session(new_id)
-            except FileNotFoundError:
-                pass
-            try:
-                self.control.delete_task(control_snapshot.run.id)
-            except KeyError:
-                pass
-            raise
+            child_dirs.append(str(path))
+        return list(dict.fromkeys(child_dirs))
 
     @staticmethod
     def _forked_instructions(

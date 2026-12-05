@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from threading import Event
 
 from cowork.coding.approvals import ApprovalBroker
 from cowork.coding.input_request import InputRequest
@@ -18,10 +19,12 @@ class LocalEngineRequests:
     approvals: ApprovalBroker
     questions: QuestionBroker
 
-    def begin(self, method: str, params: dict | None) -> InputRequest[dict]:
+    def begin(
+        self, method: str, params: dict | None, *, withdrawn: Event | None = None,
+    ) -> InputRequest[dict]:
         if method == USER_INPUT_METHOD:
-            return self.questions.begin_request(self.session_id, params or {})
-        return self.approvals.begin_request(self.session_id, method, params)
+            return self.questions.begin_request(self.session_id, params or {}, withdrawn=withdrawn)
+        return self.approvals.begin_request(self.session_id, method, params, withdrawn=withdrawn)
 
     def __call__(self, method: str, params: dict | None) -> dict:
         return self.begin(method, params).future.result()
@@ -59,10 +62,13 @@ class CodingQuestionOperations:
 
     def _question_closed(self, session_id: str, pending: PendingQuestion, response: QuestionResponse | None) -> None:
         def update(current: CodingSession) -> None:
-            if current.pending_question and current.pending_question.id == pending.id:
-                current.pending_question = None
-                if current.status == SessionStatus.awaiting_approval and current.pending_approval is None:
-                    current.status = SessionStatus.running
+            if current.pending_question is None or current.pending_question.id != pending.id:
+                if response is not None:
+                    raise KeyError("This question is no longer waiting for an answer")
+                return
+            current.pending_question = None
+            if current.status == SessionStatus.awaiting_approval and current.pending_approval is None:
+                current.status = SessionStatus.running
 
         # Secret values go only to the engine. They never enter task history,
         # events, OS notifications, or control-plane snapshots.

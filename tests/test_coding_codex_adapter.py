@@ -54,7 +54,7 @@ def test_child_connection_forks_source_and_discards_only_its_new_thread(tmp_path
         assert params["cwd"] == str(tmp_path) and params["deferGoalContinuation"] is True
         client.thread_start.assert_not_called()
         client.thread_resume.assert_not_called()
-        child.discard_unpublished_fork()
+        child.discard_unpublished_fork(child.session_id)
         assert client.request.call_args.args == ("thread/delete", {"threadId": "new-child"})
     finally:
         child.close()

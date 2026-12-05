@@ -32,7 +32,7 @@ class ApprovalEngine(FakeEngine):
         if kwargs["config"].fork_from_thread_id:
             runtime._session_id = "forked-" + kwargs["config"].fork_from_thread_id
             runtime.close = lambda: self.closed_fork_connections.append(runtime.session_id)
-            runtime.discard_unpublished_fork = lambda: self.discarded_forks.append(runtime.session_id)
+        runtime.discard_unpublished_fork = self.discarded_forks.append
         original = runtime.events
 
         def events(turn_id):
@@ -47,7 +47,7 @@ class ApprovalEngine(FakeEngine):
 
 def make_task(
     tmp_path: Path, permission_mode: PermissionMode = PermissionMode.supervised, *,
-    engine_id: str = "fake", folder: Path | None = None, in_project: bool = False,
+    engine_id: str = "fake", folder: Path | None = None, in_project: bool = False, additional_dirs: tuple[Path, ...] = (),
 ):
     repo = folder or repository(tmp_path)
     engine = ApprovalEngine()
@@ -61,7 +61,10 @@ def make_task(
         ))
         location = {"project_id": project.id}
     task = service.create_session(
-        SessionCreateRequest(**location, prompt="Approval test", permission_mode=permission_mode),
+        SessionCreateRequest(
+            **location, prompt="Approval test", permission_mode=permission_mode,
+            additional_dirs=[str(path) for path in additional_dirs],
+        ),
         CREDS, engine.id, "fake-model",
     )
     task = wait_for_status(service, task.id, SessionStatus.completed)
@@ -222,7 +225,15 @@ def test_late_approval_after_stop_cannot_reopen_a_card_or_use_a_grant(tmp_path, 
 
 @pytest.mark.parametrize("in_project", [False, True], ids=["folder", "project"])
 def test_fork_while_codex_approval_waits_keeps_parent_and_child_independent(tmp_path, in_project, monkeypatch):
-    service, engine, parent = make_task(tmp_path, engine_id="codex", in_project=in_project)
+    repo = repository(tmp_path)
+    docs = repo / "docs"
+    docs.mkdir()
+    (docs / "draft.txt").write_text("working draft", encoding="utf-8")
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    service, engine, parent = make_task(
+        tmp_path, engine_id="codex", in_project=in_project, folder=repo, additional_dirs=(docs, reference),
+    )
     approve(service, engine, parent.id)
     engine.next_request = request("git status")
     service.submit_turn(parent.id, "Inspect the checkout", CREDS)
@@ -246,6 +257,9 @@ def test_fork_while_codex_approval_waits_keeps_parent_and_child_independent(tmp_
         assert child.pending_approval is None
         assert child.command_approval_grants == []
         assert child.workspace_path != parent.workspace_path
+        assert (Path(child.workspace_path) / "docs" / "draft.txt").read_text(encoding="utf-8") == "working draft"
+        assert child.additional_dirs == [str(reference)]
+        assert child_config.additional_dirs == (str(reference),)
         assert engine.closed == 0
         assert engine.closed_fork_connections == [child.engine_session_id]
         assert engine.discarded_forks == []
@@ -267,8 +281,9 @@ def test_fork_while_codex_approval_waits_keeps_parent_and_child_independent(tmp_
 
 
 @pytest.mark.parametrize("change", ["answer", "new_event", "discard_failure"])
-def test_changed_approval_or_history_during_fork_discards_the_partial_child(tmp_path, monkeypatch, change):
+def test_changed_approval_or_history_during_fork_discards_the_partial_child(tmp_path, monkeypatch, caplog, change):
     service, engine, parent = make_task(tmp_path, engine_id="codex")
+    (Path(parent.workspace_path) / "README.md").write_text("uncommitted parent changes", encoding="utf-8")
     engine.next_request = request()
     service.submit_turn(parent.id, "Run the command", CREDS)
     pending = wait_for_status(service, parent.id, SessionStatus.awaiting_approval).pending_approval
@@ -279,8 +294,8 @@ def test_changed_approval_or_history_during_fork_discards_the_partial_child(tmp_
         opened = open_runtime(**kwargs)
         if kwargs["config"].fork_from_thread_id:
             if change == "discard_failure":
-                def fail_discard():
-                    engine.discarded_forks.append(opened.session_id)
+                def fail_discard(thread_id):
+                    engine.discarded_forks.append(thread_id)
                     raise OSError("Codex disconnected during discard")
 
                 opened.discard_unpublished_fork = fail_discard
@@ -291,18 +306,22 @@ def test_changed_approval_or_history_during_fork_discards_the_partial_child(tmp_
         return opened
 
     monkeypatch.setattr(engine, "open_session", answer_during_fork)
-    expected_error = (
-        pytest.raises(OSError, match="disconnected during discard") if change == "discard_failure"
-        else pytest.raises(StateConflict, match="approval or task history changed")
-    )
-    with expected_error:
+    with pytest.raises(StateConflict, match="approval or task history changed"):
         service.fork_session(parent.id, CREDS)
 
     child_config = engine.configs[-1]
     assert child_config.session_id != parent.id
+    assert not (service.workspaces.snapshots_root / child_config.session_id).exists()
+    assert child_config.session_id not in service.store._states
     assert not Path(engine.opened_workspaces[-1]).exists()
     assert child_config.session_id not in service.runtimes._runtimes
     assert engine.discarded_forks == engine.closed_fork_connections == ["forked-" + parent.engine_session_id]
+    if change == "discard_failure":
+        assert any(
+            getattr(record, "event", None) == "coding_fork_discard_failed"
+            and record.thread_id == engine.discarded_forks[0] and record.task_id == child_config.session_id
+            for record in caplog.records
+        )
     assert {session.id for session in service.store.list_sessions()} == {parent.id}
     assert {task.id for task in service.control.store.list_tasks()} == {parent.task_id}
     if change == "new_event":
@@ -310,6 +329,23 @@ def test_changed_approval_or_history_during_fork_discards_the_partial_child(tmp_
         service.resolve_approval(parent.id, pending.id, ApprovalDecision.approve_once)
     wait_for_status(service, parent.id, SessionStatus.completed)
     assert engine.decisions == [{"decision": "accept"}]
+
+
+def test_live_fork_refuses_an_additional_directory_that_contains_the_parent_workspace(tmp_path):
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    repo = repository(projects)
+    service, engine, parent = make_task(tmp_path, engine_id="codex", folder=repo, additional_dirs=(projects,))
+    engine.next_request = request()
+    service.submit_turn(parent.id, "Inspect the checkout", CREDS)
+    pending = wait_for_status(service, parent.id, SessionStatus.awaiting_approval).pending_approval
+    try:
+        with pytest.raises(StateConflict, match="additional directory that overlaps its workspace"):
+            service.fork_session(parent.id, CREDS)
+        assert {task.id for task in service.control.store.list_tasks()} == {parent.task_id}
+    finally:
+        service.resolve_approval(parent.id, pending.id, ApprovalDecision.deny)
+    wait_for_status(service, parent.id, SessionStatus.completed)
 
 
 def test_pending_approval_cannot_fork_into_the_same_unversioned_folder(tmp_path):
@@ -327,6 +363,23 @@ def test_pending_approval_cannot_fork_into_the_same_unversioned_folder(tmp_path)
     finally:
         service.resolve_approval(parent.id, pending.id, ApprovalDecision.deny)
         wait_for_status(service, parent.id, SessionStatus.completed)
+
+
+def test_idle_fork_discards_only_the_child_when_its_history_cannot_be_saved(tmp_path, monkeypatch):
+    service, engine, parent = make_task(tmp_path)
+    child_threads = []
+
+    def fail_history_copy(source_id, child, **_kwargs):
+        assert source_id == parent.id
+        child_threads.append(child.engine_session_id)
+        raise OSError("history unavailable")
+
+    monkeypatch.setattr(service.store, "copy_event_history", fail_history_copy)
+    with pytest.raises(OSError, match="history unavailable"):
+        service.fork_session(parent.id, CREDS)
+    assert len(child_threads) == 1 and child_threads[0] != parent.engine_session_id
+    assert engine.discarded_forks == child_threads
+    assert {item.id for item in service.store.list_sessions()} == {parent.id}
 
 
 def test_published_fork_survives_writer_close_error(tmp_path, monkeypatch, caplog):

@@ -674,10 +674,10 @@ class CodexEngineSession:
         )
         return response.thread.id
 
-    def discard_unpublished_fork(self) -> None:
+    def discard_unpublished_fork(self, thread_id: str) -> None:
         from openai_codex.generated.v2_all import ThreadDeleteResponse
 
-        self._client.request("thread/delete", {"threadId": self._session_id}, response_model=ThreadDeleteResponse)
+        self._client.request("thread/delete", {"threadId": thread_id}, response_model=ThreadDeleteResponse)
 
     @staticmethod
     def _sandbox_params(policy: dict | None) -> dict:

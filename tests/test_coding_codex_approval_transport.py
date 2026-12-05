@@ -6,6 +6,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from queue import Queue
+from subprocess import TimeoutExpired
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +15,7 @@ from openai_codex.errors import TransportClosedError
 
 from cowork.coding.approvals import ApprovalBroker
 from cowork.coding.contracts import ApprovalDecision
+from cowork.coding.engines import codex_client
 from cowork.coding.engines.codex_client import LocalCodexClient
 from cowork.coding.questions import QuestionBroker, QuestionResponse
 from cowork.coding.service_questions import LocalEngineRequests
@@ -33,10 +35,11 @@ for line in sys.stdin:
     method = msg.get("method")
     if method == "approval":
         send({"id": msg["params"]["id"], "method": "item/commandExecution/requestApproval",
-              "params": {"command": "git status", "threadId": "parent"}})
+              "params": {"command": msg["params"].get("command", "git status"), "threadId": "parent",
+                         **msg["params"].get("approvalParams", {})}})
     elif method == "question":
         send({"id": msg["params"]["id"], "method": "item/tool/requestUserInput",
-              "params": {"threadId": "parent", "questions": [{"id": "name", "question": "Which name?"}]}})
+              "params": {"threadId": "parent", "questions": [{"id": "name", "question": msg["params"].get("question", "Which name?")}]}})
     elif method == "withdraw":
         send({"method": "serverRequest/resolved", "params": msg["params"]})
     elif method == "thread/fork":
@@ -44,7 +47,7 @@ for line in sys.stdin:
         send({"id": msg["id"], "result": {"thread": {"id": "child"}}})
     elif method == "exit":
         break
-    elif "result" in msg:
+    elif "result" in msg or "error" in msg:
         send({"method": "test/inputReceived", "params": msg})
 """
 
@@ -83,15 +86,47 @@ def test_fork_response_arrives_while_same_thread_approval_is_open(tmp_path):
         client.notify("approval", {"id": 0})
         approval = opened.get(timeout=5)
         client.notify("question", {"id": 1})
-        client.notify("approval", {"id": 2})
+        client.notify("approval", {"id": 2, "command": "git diff"})
+        client.notify("question", {"id": 3, "question": "Which color?"})
+        # Retransmissions of active and queued IDs still get one answer each.
+        client.notify("approval", {"id": 0})
+        client.notify("question", {"id": 3, "question": "Which color?"})
         fork_and_wait(client, executor)
-        assert received(client, executor) == {"id": 2, "result": {"decision": "decline"}}
         assert opened.empty()
         requests.approvals.resolve("parent", approval.id, ApprovalDecision.approve_once)
         assert received(client, executor) == {"id": 0, "result": {"decision": "accept"}}
         question = opened.get(timeout=3)
         requests.questions.resolve("parent", question.id, QuestionResponse(answers={"name": ["Ada"]}))
         assert received(client, executor) == {"id": 1, "result": {"answers": {"name": {"answers": ["Ada"]}}}}
+        second_approval = opened.get(timeout=3)
+        assert "git diff" in second_approval.detail
+        requests.approvals.resolve("parent", second_approval.id, ApprovalDecision.deny)
+        assert received(client, executor) == {"id": 2, "result": {"decision": "decline"}}
+        second_question = opened.get(timeout=3)
+        assert second_question.questions[0].question == "Which color?"
+        requests.questions.resolve("parent", second_question.id, QuestionResponse(answers={"name": ["blue"]}))
+        assert received(client, executor) == {"id": 3, "result": {"answers": {"name": {"answers": ["blue"]}}}}
+        assert opened.empty()
+
+
+def test_queue_overflow_reports_a_retryable_error_and_preserves_the_queued_card(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_client, "MAX_QUEUED_INPUTS", 1)
+    with connection(tmp_path) as (client, requests, opened, _, executor):
+        client.notify("question", {"id": 0})
+        first = opened.get(timeout=3)
+        client.notify("question", {"id": 1, "question": "Which color?"})
+        client.notify("approval", {"id": 2})
+        overflow = received(client, executor)
+        assert overflow["id"] == 2
+        assert "queue is full" in overflow["error"]["message"]
+        fork_and_wait(client, executor)
+        requests.questions.resolve("parent", first.id, QuestionResponse(answers={"name": ["Ada"]}))
+        assert received(client, executor)["id"] == 0
+        second = opened.get(timeout=3)
+        assert second.questions[0].question == "Which color?"
+        requests.questions.resolve("parent", second.id, QuestionResponse(answers={"name": ["blue"]}))
+        assert received(client, executor)["id"] == 1
+        assert opened.empty()
 
 
 @pytest.mark.parametrize("exit_method", ["eof", "close"])
@@ -105,7 +140,7 @@ def test_disconnect_releases_only_the_open_prompt(tmp_path, exit_method):
             client.notify("exit")
         else:
             client.close()
-        assert closed.get(timeout=3)[1] == approval
+        assert closed.get(timeout=3) == ("parent", approval, "withdrawn", None)
         with pytest.raises(KeyError):
             requests.approvals.resolve("parent", approval.id, ApprovalDecision.approve_session)
         assert opened.empty()
@@ -116,12 +151,38 @@ def test_failed_sdk_stdin_close_reaps_the_app_server_it_started():
     client = LocalCodexClient(config=CodexConfig(), requests=Mock(spec=LocalEngineRequests))
     process = client._proc = Mock()
     process.poll.return_value = None
+    process.wait.side_effect = [TimeoutExpired("app-server", 2), 0]
     process.stdin.close.side_effect = BrokenPipeError("peer closed its pipe")
     with pytest.raises(BrokenPipeError):
         client.close()
     assert client._proc is None
     process.kill.assert_called_once_with()
-    process.wait.assert_called_once_with(timeout=2)
+    assert process.wait.call_count == 2
+
+
+def test_a_parked_reply_does_not_hold_the_approval_api_or_transport_close(tmp_path, monkeypatch):
+    with connection(tmp_path) as (client, requests, opened, _, executor):
+        client.notify("approval", {"id": 0})
+        approval = opened.get(timeout=3)
+        started, release = threading.Event(), threading.Event()
+        sdk_write = CodexClient._write_message
+        process = client._proc
+
+        def park_reply(self, payload):
+            if "result" in payload:
+                started.set()
+                release.wait(5)
+            return sdk_write(self, payload)
+
+        monkeypatch.setattr(CodexClient, "_write_message", park_reply)
+        try:
+            decision = executor.submit(requests.approvals.resolve, "parent", approval.id, ApprovalDecision.deny)
+            assert started.wait(3)
+            assert decision.result(timeout=1) == approval
+            executor.submit(client.close).result(timeout=2)
+            assert process.poll() is not None
+        finally:
+            release.set()
 
 
 def test_failed_approval_reply_releases_rpc_waiters_and_refuses_later_writes(tmp_path, monkeypatch):
@@ -147,11 +208,77 @@ def test_failed_approval_reply_releases_rpc_waiters_and_refuses_later_writes(tmp
             executor.submit(client._request_raw, "later", {}).result(timeout=3)
 
 
+@pytest.mark.parametrize("delay", ["open", "withdrawal"])
+def test_peer_withdrawal_rejects_a_late_grant_while_the_reader_routes_rpc(tmp_path, monkeypatch, delay):
+    with connection(tmp_path) as (client, requests, opened, closed, executor):
+        entered, release = threading.Event(), threading.Event()
+        if delay == "open":
+            begin = LocalEngineRequests.begin
+
+            def hold_open(self, *args, **kwargs):
+                handle = begin(self, *args, **kwargs)
+                entered.set()
+                assert release.wait(10)
+                return handle
+
+            # The card is already visible, but the worker has no handle yet.
+            monkeypatch.setattr(LocalEngineRequests, "begin", hold_open)
+        else:
+            save = requests.approvals._on_close
+
+            def hold_save(*args):
+                entered.set()
+                assert release.wait(10)
+                save(*args)
+
+            monkeypatch.setattr(requests.approvals, "_on_close", hold_save)
+
+        try:
+            client.notify("approval", {
+                "id": 0, "command": "bash -lc 'git status'",
+                "approvalParams": {"cwd": str(tmp_path), "proposedExecpolicyAmendment": ["git", "status"]},
+            })
+            approval = opened.get(timeout=3)
+            assert approval.allow_session
+            if delay == "open":
+                assert entered.wait(3)
+            client.notify("withdraw", {"threadId": "parent", "requestId": 0})
+            if delay == "withdrawal":
+                assert entered.wait(3)
+            fork_and_wait(client, executor)
+            with pytest.raises(KeyError):
+                requests.approvals.resolve("parent", approval.id, ApprovalDecision.approve_session)
+        finally:
+            release.set()
+        assert closed.get(timeout=3) == ("parent", approval, "withdrawn", None)
+
+
+def test_failed_withdrawal_save_still_presents_and_answers_the_next_request(tmp_path, monkeypatch, caplog):
+    with connection(tmp_path) as (client, requests, opened, _, executor):
+        def fail_save(*_):
+            raise ValueError("invalid stored history")
+
+        monkeypatch.setattr(requests.approvals, "_on_close", fail_save)
+        client.notify("approval", {"id": 0})
+        first = opened.get(timeout=3)
+        client.notify("question", {"id": 1})
+        client.notify("withdraw", {"threadId": "parent", "requestId": 0})
+
+        second = opened.get(timeout=3)
+        with pytest.raises(KeyError):
+            requests.approvals.resolve("parent", first.id, ApprovalDecision.approve_once)
+        requests.questions.resolve("parent", second.id, QuestionResponse(answers={"name": ["Ada"]}))
+        assert executor.submit(client.next_notification).result(timeout=3).method == "serverRequest/resolved"
+        assert received(client, executor) == {"id": 1, "result": {"answers": {"name": {"answers": ["Ada"]}}}}
+        assert "Could not save Codex input withdrawal (ValueError)" in caplog.text
+
+
 def test_peer_withdrawal_releases_only_the_matching_wire_input(tmp_path):
     with connection(tmp_path) as (client, requests, opened, closed, executor):
         client.notify("approval", {"id": 0})
         first = opened.get(timeout=5)
         client.notify("question", {"id": 1})
+        client.notify("approval", {"id": "next", "command": "git diff"})
         client.notify("withdraw", {"threadId": "other", "requestId": 0})
         client.notify("withdraw", {"threadId": "parent", "requestId": 1})
         fork_and_wait(client, executor)
@@ -160,10 +287,10 @@ def test_peer_withdrawal_releases_only_the_matching_wire_input(tmp_path):
         assert closed.get(timeout=3)[1] == first
         with pytest.raises(KeyError):
             requests.approvals.resolve("parent", first.id, ApprovalDecision.approve_session)
-        client.notify("approval", {"id": 2})
         second = opened.get(timeout=3)
+        assert "git diff" in second.detail
         requests.approvals.resolve("parent", second.id, ApprovalDecision.deny)
         for _ in range(3):
             assert executor.submit(client.next_notification).result(timeout=3).method == "serverRequest/resolved"
         # Only the second approval was answered on the wire.
-        assert received(client, executor) == {"id": 2, "result": {"decision": "decline"}}
+        assert received(client, executor) == {"id": "next", "result": {"decision": "decline"}}

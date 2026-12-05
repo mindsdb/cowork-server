@@ -821,7 +821,7 @@ class CodingService(
                 try:
                     self.questions.cancel_session(session_id)
                 finally:
-                    self.approvals.cancel_session(session_id)
+                    self.approvals.cancel_session(session_id, shutdown=True)
             except Exception:
                 # Shutdown must continue releasing the remaining tasks and
                 # runtimes even if one persisted approval cannot be updated.
@@ -841,28 +841,25 @@ class CodingService(
             return self.store.load_session(session_id).command_approval_grants
 
     def _approval_opened(self, session_id: str, pending: PendingApproval) -> None:
-        # The broker registers this waiter before invoking us. A later Stop
-        # will find it and wait for this open to persist before closing it.
+        event = CodingEvent(
+            type=EventType.approval,
+            title=pending.title,
+            text=pending.detail,
+            phase="pending",
+            data={
+                "approvalId": pending.id,
+                "kind": pending.kind,
+                "cwd": pending.cwd,
+                "risk": pending.risk,
+                "scope": pending.scope,
+                "allowSession": pending.allow_session,
+            },
+        )
+        # A turn finishes and releases its slot under the same lock. The
+        # pending card must be written while this turn still owns the slot.
         with self._lock:
             self._require_active_approval_turn(session_id=session_id)
-        self._emit(
-            session_id,
-            CodingEvent(
-                type=EventType.approval,
-                title=pending.title,
-                text=pending.detail,
-                phase="pending",
-                data={
-                    "approvalId": pending.id,
-                    "kind": pending.kind,
-                    "cwd": pending.cwd,
-                    "risk": pending.risk,
-                    "scope": pending.scope,
-                    "allowSession": pending.allow_session,
-                },
-            ),
-            lambda current: self._open_approval(current, pending),
-        )
+            self._emit(session_id, event, lambda current: self._open_approval(current, pending))
 
     def _approval_closed(
         self, session_id: str, pending: PendingApproval, outcome: ApprovalOutcome,
@@ -885,10 +882,11 @@ class CodingService(
             event = CodingEvent(
                 type=EventType.command_result,
                 title=f"Approval {outcome}",
-                text=(
-                    "The approval expired without an answer. Codex declined the requested action."
-                    if outcome == "expired" else "Codex no longer needs an answer to this approval."
-                ),
+                text={
+                    "expired": "The approval expired without an answer. Codex declined the requested action.",
+                    "withdrawn": "This approval is no longer active. The requested action was not approved.",
+                    "failed": "Cowork could not start the approval timer. The requested action was not approved.",
+                }[outcome],
                 phase="failed",
                 data={"approvalId": pending.id, "status": outcome},
                 source_event_id=f"approval-{outcome}:{pending.id}",
@@ -921,7 +919,9 @@ class CodingService(
             self.control.sync_session(self.store.load_session(session_id))
         except InvalidRunTransition as exc:
             logger.error("Could not synchronize Task Run state for coding task %s: %s", session_id, exc)
-        except (KeyError, StateConflict):
+        except (KeyError, StateConflict, OSError):
+            # The event and session are already durable. The next event
+            # reconciles the Task Run against the latest saved session.
             logger.exception("Could not synchronize Task Run state for coding task %s", session_id)
         return stored
 

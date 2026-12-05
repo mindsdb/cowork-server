@@ -79,6 +79,19 @@ def test_concurrent_request_cannot_replace_pending_question():
     assert result == [{"answers": {}}]
 
 
+def test_peer_withdrawal_marks_question_unanswerable_before_cleanup():
+    opened, responses = [], []
+    withdrawn = threading.Event()
+    broker = QuestionBroker(lambda _, item: opened.append(item), lambda _, _item, response: responses.append(response))
+    handle = broker.begin_request("task", PARAMS, withdrawn=withdrawn)
+    withdrawn.set()
+    with pytest.raises(KeyError, match="no longer waiting"):
+        broker.resolve("task", opened[0].id, QuestionResponse(answers={"layout": ["Compact"]}))
+    handle.withdraw()
+    assert handle.future.result(timeout=1) == {"answers": {}}
+    assert responses == [None]
+
+
 def test_only_the_originating_question_can_be_abandoned():
     opened, closed = [], []
     broker = QuestionBroker(lambda _, question: opened.append(question), lambda *args: closed.append(args))
