@@ -1208,7 +1208,9 @@ def test_a_give_back_retried_after_a_failure_lands_in_one_personal_project(clien
 def test_two_first_give_backs_for_one_person_make_one_personal_project(client, org, monkeypatch):
     """Two give-backs to a member with no personal-<project> yet: each found
     none before the other made one, and each made its own. The member's lock
-    makes the second wait, then find the first's."""
+    makes the second wait, then find the first's. On one replica the process
+    lock does that; tests/test_personal_project_give_back_postgres.py shows
+    the advisory lock that keeps other replicas out."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier, BrokenBarrierError
 
