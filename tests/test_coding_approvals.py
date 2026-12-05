@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -139,3 +140,119 @@ def test_read_only_session_declines_before_cards_and_remembered_grants() -> None
     assert broker.request("session-1", "item/commandExecution/requestApproval", params) == {"decision": "decline"}
     assert broker.request("session-1", "item/fileChange/requestApproval", {"reason": "edit"}) == {"decision": "decline"}
     assert [pending.kind for _, pending in refused] == ["command", "file_change"]
+
+
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_decision_claimed_before_deadline_waits_for_persistence(monkeypatch, save_fails) -> None:
+    now = 0.0
+    monkeypatch.setattr("cowork.coding.approvals.monotonic", lambda: now)
+    opened, closed = [], []
+    saving, release = threading.Event(), threading.Event()
+
+    def record_close(_session, _pending, outcome, _grant):
+        closed.append(outcome)
+        saving.set()
+        assert release.wait(5)
+        if save_fails:
+            raise OSError("disk unavailable")
+
+    broker = ApprovalBroker(lambda _session, pending: opened.append(pending), record_close, lambda _: [])
+    approval = broker.begin_request("task", "permission/request", {})
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        saving_decision = executor.submit(broker.resolve, "task", opened[0].id, ApprovalDecision.approve_once)
+        try:
+            assert saving.wait(5)
+            now = 3601.0
+            # A timer that woke just before cancel() may still run its callback.
+            broker._expire(broker._waiters["task"])
+            approval.withdraw()
+            assert not approval.future.done()
+            assert broker.request("task", "permission/request", {}) == {"decision": "decline"}
+        finally:
+            release.set()
+        if save_fails:
+            with pytest.raises(OSError, match="disk unavailable"):
+                saving_decision.result(timeout=5)
+        else:
+            assert saving_decision.result(timeout=5) == opened[0]
+    assert approval.future.result(timeout=5) == {"decision": "decline" if save_fails else "accept"}
+    assert closed == [ApprovalDecision.approve_once]
+
+
+def test_late_answer_expires_before_the_timer_callback_runs(monkeypatch) -> None:
+    now = 0.0
+    monkeypatch.setattr("cowork.coding.approvals.monotonic", lambda: now)
+    opened, closed = [], []
+    broker = ApprovalBroker(lambda _session, pending: opened.append(pending), lambda *args: closed.append(args), lambda _: [])
+    approval = broker.begin_request("task", "permission/request", {})
+    now = 3600.0
+    with pytest.raises(KeyError, match="no longer pending"):
+        broker.resolve("task", opened[0].id, ApprovalDecision.approve_once)
+    assert approval.future.result(timeout=5) == {"decision": "decline"}
+    assert closed == [("task", opened[0], "expired", None)]
+
+
+def test_unwritable_expiry_still_declines_and_releases_its_waiter():
+    opened, attempted = [], []
+
+    def fail_close(_session, _pending, outcome, grant):
+        attempted.append((outcome, grant))
+        raise OSError("disk unavailable")
+
+    broker = ApprovalBroker(lambda _, pending: opened.append(pending), fail_close, lambda _: [], timeout=0)
+    handle = broker.begin_request("task", "permission/request", {})
+    assert handle.future.result(timeout=5) == {"decision": "decline"}
+    assert attempted == [("expired", None)]
+    assert not broker._waiters
+    with pytest.raises(KeyError, match="no longer pending"):
+        broker.resolve("task", opened[0].id, ApprovalDecision.approve_session)
+
+
+def test_peer_withdrawal_marks_approval_unanswerable_before_cleanup():
+    opened, outcomes = [], []
+    withdrawn = threading.Event()
+    broker = ApprovalBroker(
+        lambda _, pending: opened.append(pending),
+        lambda _session, _pending, outcome, grant: outcomes.append((outcome, grant)),
+        lambda _: [],
+    )
+    handle = broker.begin_request("task", "permission/request", {}, withdrawn=withdrawn)
+    withdrawn.set()
+    with pytest.raises(KeyError, match="no longer pending"):
+        broker.resolve("task", opened[0].id, ApprovalDecision.approve_once)
+    handle.withdraw()
+    assert handle.future.result(timeout=1) == {"decision": "decline"}
+    assert outcomes == [("withdrawn", None)]
+
+
+def test_abandon_on_closed_connection_cannot_cancel_a_new_approval() -> None:
+    opened, closed = [], []
+    broker = ApprovalBroker(lambda _session, pending: opened.append(pending), lambda *args: closed.append(args), lambda _: [])
+    first = broker.begin_request("task", "permission/request", {})
+    first.abandon()
+    assert first.future.result(timeout=5) == {"decision": "decline"}
+    second = broker.begin_request("task", "permission/request", {})
+    first.abandon()
+    first.withdraw()
+    assert not second.future.done()
+    broker.resolve("task", opened[1].id, ApprovalDecision.approve_once)
+    assert second.future.result(timeout=5) == {"decision": "accept"}
+    assert [close[2] for close in closed] == ["withdrawn", ApprovalDecision.approve_once]
+
+
+def test_overlapping_requests_share_no_permission_and_leave_no_deadline_thread():
+    opened, closed = [], []
+    broker = ApprovalBroker(lambda _session, pending: opened.append(pending), lambda *args: closed.append(args), lambda _: [])
+    first = broker.begin_request("task", "permission/request", {})
+    timer = broker._waiters["task"].timer
+    try:
+        for _ in range(20):
+            extra = broker.begin_request("task", "permission/request", {})
+            assert extra.future.done() and extra.future.result() == {"decision": "decline"}
+        assert len(opened) == 1
+    finally:
+        first.abandon()
+    timer.join(timeout=1)
+    assert not timer.is_alive()
+    assert not broker._waiters
+    assert len(closed) == 1 and first.future.result() == {"decision": "decline"}

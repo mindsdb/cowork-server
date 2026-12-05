@@ -40,9 +40,11 @@ def repository(tmp_path: Path) -> Path:
     return repo
 
 
-def wait_for_status(service: CodingService, session_id: str, status: SessionStatus) -> CodingSession:
+def wait_for_status(
+    service: CodingService, session_id: str, status: SessionStatus, *, timeout: float = 3,
+) -> CodingSession:
     """Wait for a task to reach ``status`` and return it as it is then."""
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         session = service.get_session(session_id)
         if session.status == status:

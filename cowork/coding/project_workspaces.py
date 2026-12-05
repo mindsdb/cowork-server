@@ -7,6 +7,7 @@ import socket
 import subprocess
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -526,9 +527,11 @@ class ProjectWorkspaceManager:
         project_name: str,
         parent_workspaces: list[TaskWorkspace],
         port_names: list[str],
+        *,
+        rollback: ExitStack | None = None,
     ) -> PreparedProjectWorkspace:
         """Copy every project workspace while preserving each original baseline."""
-        with self._lock:
+        with self._lock, ExitStack() as branches:
             prepared: list[TaskWorkspace] = []
             try:
                 for parent in parent_workspaces:
@@ -553,15 +556,19 @@ class ProjectWorkspaceManager:
                             folder,
                             item,
                             parent.base_branch,
+                            fork_branches=branches,
                         )
                     )
                 ports = self.ports.allocate(session_id, port_names)
-                return PreparedProjectWorkspace(primary=prepared[0], workspaces=tuple(prepared), ports=ports)
+                result = PreparedProjectWorkspace(primary=prepared[0], workspaces=tuple(prepared), ports=ports)
             except Exception:
-                for workspace in reversed(prepared):
-                    self._cleanup_one(session_id, workspace)
-                self.ports.release(session_id)
+                self.cleanup(session_id, prepared, keep_recovery=False)
                 raise
+            created_branches = branches.pop_all()
+            if rollback is not None:
+                # The caller owns these refs until the fork is published.
+                rollback.callback(created_branches.close)
+            return result
 
     def restore_ports(self, session_id: str, ports: dict[str, int]) -> None:
         self.ports.restore(session_id, ports)
@@ -720,13 +727,17 @@ class ProjectWorkspaceManager:
         base_branch: str | None = None,
         task_branch: str | None = None,
         *, deleted: Callable[[], bool] = lambda: False,
+        fork_branches: ExitStack | None = None,
     ) -> TaskWorkspace:
         branch = None
         branch_created = False
         try:
             if prepared.kind == WorkspaceKind.git_worktree:
                 branch = task_branch or self._task_branch(project_name, session_id)
-                self.workspaces.create_branch(str(prepared.workspace_path), branch)
+                if fork_branches is None:
+                    self.workspaces.create_branch(str(prepared.workspace_path), branch)
+                else:
+                    self._create_fork_branch(prepared, branch, fork_branches)
                 branch_created = True
             resolved_base_branch = base_branch or folder.base_branch
             if prepared.kind == WorkspaceKind.git_worktree and not resolved_base_branch:
@@ -750,7 +761,7 @@ class ProjectWorkspaceManager:
                 str(prepared.workspace_path),
                 prepared.kind,
                 prepared.base_revision,
-                keep_recovery=not deleted(),
+                keep_recovery=fork_branches is None and not deleted(),
             )
             if task_branch and branch_created and prepared.base_revision:
                 self.workspaces.git.run(
@@ -758,6 +769,16 @@ class ProjectWorkspaceManager:
                     prepared.base_revision, check=False,
                 )
             raise
+
+    def _create_fork_branch(self, prepared: PreparedWorkspace, branch: str, rollback: ExitStack) -> None:
+        # The parent may have committed since its review baseline. Pin the
+        # detached fork's actual HEAD before claiming the new ref.
+        git = self.workspaces.git
+        revision = git.run(prepared.workspace_path, "rev-parse", "--verify", "HEAD").stdout.strip()
+        ref = f"refs/heads/{branch}"
+        git.run(prepared.workspace_path, "update-ref", "--no-deref", ref, revision, "")
+        rollback.callback(git.run, prepared.source_path, "update-ref", "--no-deref", "-d", ref, revision, check=False)
+        git.run(prepared.workspace_path, "switch", "--no-guess", branch)
 
     @staticmethod
     def _key(session_id: str, folder_id: str) -> str:
