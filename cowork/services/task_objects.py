@@ -4,6 +4,7 @@ import hashlib
 import logging
 import shutil
 from collections.abc import Collection, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -19,6 +20,13 @@ from cowork.models.project import Project
 from cowork.models.task_object import TaskObject
 from cowork.services.artifact_identity import ArtifactListing, ListedIds
 from cowork.services.artifact_metadata import ArtifactMetadata, is_widget, shows_inline
+from cowork.services.artifact_move import (
+    PinnedRoots,
+    candidate_names,
+    is_absent,
+    move_pinned_folder,
+    pinned_artifact_roots,
+)
 from cowork.turnqueue.models import TurnCompleted
 
 if TYPE_CHECKING:
@@ -34,6 +42,14 @@ KIND_FILE = "file"
 def _artifacts_base(project: Project) -> Path:
     """A project's on-disk artifacts root (`<project>/.anton/artifacts`)."""
     return Path(project.path) / ".anton" / "artifacts"
+
+
+def _folder_gone(roots: PinnedRoots, ref: str) -> bool:
+    """Whether nothing holds ``ref`` in the pinned source artifacts folder.
+    A ref that isn't one folder name is left to the move, which refuses it."""
+    from cowork.common.paths import is_child_name
+
+    return is_child_name(ref) and is_absent(roots.source, ref)
 
 
 def _artifact_owner(folder: Path) -> str | None:
@@ -202,7 +218,6 @@ class TaskObjectService:
             return 0
         src_base = _artifacts_base(source)
         dest_base = _artifacts_base(dest)
-        dest_base.mkdir(parents=True, exist_ok=True)
         org_mode = self._org_mode
         creator = str(conversation.created_by) if conversation.created_by else None
         src_root = None
@@ -222,36 +237,62 @@ class TaskObjectService:
         rekeys: list[tuple[str, str]] = []
         moved_folders: list[tuple[Path, Path]] = []
         moved = 0
-        for row in rows:
-            src_folder = src_base / row.ref
-            if not src_folder.is_dir():
-                # Folder gone (deleted/already moved) — just retarget the row.
-                row.project_id = dest.id
-                self.session.add(row)
-                continue
-            if org_mode:
-                # D8: a task carries only what its creator owns. Anything else
-                # indexed to it (someone else's, or ownerless) stays put, and its
-                # row keeps pointing at the source project.
-                resolution = resolutions[row.ref]
-                if not creator or resolution.owner_user_id != creator:
-                    logger.warning(
-                        "artifact not moved with task: project=%s slug=%s owner_state=%s",
-                        source.id, row.ref, resolution.state,
-                    )
-                    continue
+        with ExitStack() as stack:
             try:
-                dest_slug = self._move_artifact_folder(source, dest, row.ref, suffix_id=conversation.id)
+                roots: PinnedRoots | None = stack.enter_context(
+                    pinned_artifact_roots(source=source, dest=dest)
+                )
+            except FileNotFoundError:
+                # The source has no artifacts folder: every row's folder is gone.
+                roots = None
             except (OSError, ValueError):
-                logger.warning("Could not move artifact %r to project %r", row.ref, dest.name, exc_info=True)
-                continue
-            if org_mode:
-                rekeys.append((row.ref, dest_slug))
-            moved_folders.append((src_folder, dest_base / dest_slug))
-            row.project_id = dest.id
-            row.ref = dest_slug
-            self.session.add(row)
-            moved += 1
+                # A link or a file on the way to either artifacts folder: move
+                # nothing and retarget nothing, so every row keeps pointing at
+                # the folder that holds its artifact.
+                logger.warning(
+                    "artifacts not moved with task: an artifacts folder can't be opened safely",
+                    exc_info=True,
+                    extra=log_context(project_id=source.id, conversation_id=conversation.id),
+                )
+                return 0
+            for row in rows:
+                src_folder = src_base / row.ref
+                try:
+                    gone = roots is None or _folder_gone(roots, row.ref)
+                except OSError:
+                    # Unknown what the name holds: the row keeps pointing at it.
+                    logger.warning("Could not look for artifact %r to move it", row.ref, exc_info=True)
+                    continue
+                if gone:
+                    # Folder gone (deleted/already moved) — just retarget the row.
+                    row.project_id = dest.id
+                    self.session.add(row)
+                    continue
+                if org_mode:
+                    # D8: a task carries only what its creator owns. Anything else
+                    # indexed to it (someone else's, or ownerless) stays put, and its
+                    # row keeps pointing at the source project.
+                    resolution = resolutions[row.ref]
+                    if not creator or resolution.owner_user_id != creator:
+                        logger.warning(
+                            "artifact not moved with task: project=%s slug=%s owner_state=%s",
+                            source.id, row.ref, resolution.state,
+                        )
+                        continue
+                try:
+                    dest_slug = self._move_artifact_folder(
+                        roots, source, dest, row.ref, suffix_id=conversation.id
+                    )
+                except (OSError, ValueError):
+                    logger.warning("Could not move artifact %r to project %r", row.ref, dest.name, exc_info=True)
+                    continue
+                if org_mode:
+                    rekeys.append((row.ref, dest_slug))
+                moved_folders.append((src_folder, dest_base / dest_slug))
+                row.project_id = dest.id
+                row.ref = dest_slug
+                self.session.add(row)
+                moved += 1
         self.session.commit()
         self._follow_moved_folders(
             source,
@@ -264,24 +305,31 @@ class TaskObjectService:
         )
         return moved
 
-    def give_back_artifact(self, source: Project, dest: Project, slug: str) -> str | None:
+    def give_back_artifact(
+        self, source: Project, dest: Project, slug: str, *, expected_id: str | None = None
+    ) -> str | None:
         """Move one artifact folder of ``source``'s shared root into ``dest``,
         its owner's own project (ENG-4943 give-back), keeping what follows a
         task's move: the owner record, the location and sort-time rows, the
         index rows and the published page's link. The caller checked who
-        owns it. Returns its slug in ``dest``, or None when there was no
-        folder to move.
+        owns it. With ``expected_id``, the folder must still hold that
+        artifact when the move opens it. Returns its slug in ``dest``, or None
+        when there was no such folder to move. Raises FolderMoveRefused when
+        a link or a file stands in its way, or it changed during the move.
         """
         from cowork.common.paths import is_child_name
 
         if not is_child_name(slug):
             return None
         src_folder = _artifacts_base(source) / slug
-        if not src_folder.is_dir() or src_folder.is_symlink():
-            return None
         dest_base = _artifacts_base(dest)
-        dest_base.mkdir(parents=True, exist_ok=True)
-        dest_slug = self._move_artifact_folder(source, dest, slug, suffix_id=dest.id)
+        try:
+            with pinned_artifact_roots(source=source, dest=dest) as roots:
+                dest_slug = self._move_artifact_folder(
+                    roots, source, dest, slug, suffix_id=dest.id, expected_id=expected_id
+                )
+        except FileNotFoundError:
+            return None
         for row in self.session.exec(
             self.session.select(TaskObject).where(
                 TaskObject.project_id == source.id,
@@ -309,21 +357,34 @@ class TaskObjectService:
         )
         return dest_slug
 
-    def _move_artifact_folder(self, source: Project, dest: Project, slug: str, *, suffix_id: UUID) -> str:
-        """Move ``slug``'s folder from ``source``'s artifacts into ``dest``'s
-        under a free slug, and return that slug. With live apps on, an app's
-        shares, received mark and launches name its folder by project and
-        slug, so they follow it. Raises OSError when the folder can't move,
-        and ValueError for a slug that isn't one folder name."""
-        from cowork.common.paths import is_child_name
-
-        # Checked beside the move, as every destructive path helper does:
-        # callers pass a resolved folder name, but this joins it to a path.
-        if not is_child_name(slug):
-            raise ValueError(f"not an artifact folder name: {slug!r}")
-        dest_base = _artifacts_base(dest)
-        dest_slug = self._unique_slug(dest_base, slug, suffix_id)
-        shutil.move(str(_artifacts_base(source) / slug), str(dest_base / dest_slug))
+    def _move_artifact_folder(
+        self,
+        roots: PinnedRoots,
+        source: Project,
+        dest: Project,
+        slug: str,
+        *,
+        suffix_id: UUID,
+        expected_id: str | None = None,
+    ) -> str:
+        """Move ``slug``'s folder from ``source``'s pinned artifacts folder
+        into ``dest``'s under a free slug (move_pinned_folder), and return
+        that slug: the slug itself, else prefixed with a short task id, then
+        numbered. With live apps on, an app's shares, received mark and
+        launches name its folder by project and slug, so they follow it.
+        Raises FileNotFoundError when the folder is gone (or holds another
+        artifact than ``expected_id``), FolderMoveRefused or another OSError
+        when it can't move, and ValueError for a slug that isn't one folder
+        name. Cowork web keeps every project on one file store, so a move
+        there never copies across volumes."""
+        dest_slug = move_pinned_folder(
+            source=roots.source,
+            name=slug,
+            dest=roots.dest,
+            names=candidate_names(slug, prefix=str(suffix_id)[:8]),
+            across_volumes=not self._org_mode,
+            expected_id=expected_id,
+        )
         from cowork.code_sandbox import live_apps_on
 
         if live_apps_on():
@@ -444,20 +505,6 @@ class TaskObjectService:
                     # The next rekey and the caller's own writes need a
                     # usable session.
                     self.session.rollback()
-
-    @staticmethod
-    def _unique_slug(dest_base: Path, slug: str, conversation_id: UUID) -> str:
-        """Avoid clobbering an artifact already in the destination by
-        prefixing with a short task id, then a numeric suffix if needed."""
-        if not (dest_base / slug).exists():
-            return slug
-        prefixed = f"{str(conversation_id)[:8]}-{slug}"[:255]
-        if not (dest_base / prefixed).exists():
-            return prefixed
-        i = 2
-        while (dest_base / f"{prefixed}-{i}").exists():
-            i += 1
-        return f"{prefixed}-{i}"[:255]
 
 
 # ── run-boundary attribution ──────────────────────────────────────────────
@@ -1212,15 +1259,26 @@ def snapshot_stray_skills(project_skills_dir) -> set[str]:
     }
 
 
-def _unique_draft_dir(drafts_base: Path, slug: str) -> Path:
-    """A non-colliding destination folder inside `drafts_base` for `slug`."""
-    dest = drafts_base / slug
-    if not dest.exists():
-        return dest
-    i = 2
-    while (drafts_base / f"{slug}-{i}").exists():
-        i += 1
-    return drafts_base / f"{slug}-{i}"
+def _relocate_stray_skills(project: Path, slugs: list[str]) -> None:
+    """Move each stray skill folder from `<project>/skills` into
+    `<project>/.anton/skill_drafts` under a free name (`<slug>`, then
+    `<slug>-2` and on). Both folders are opened without following a link, and
+    each folder moves through them (move_pinned_folder), so a link the agent
+    planted can't send a folder anywhere else. A folder that can't move is
+    logged and left where it is."""
+    from cowork.common.paths import opened_subdir_nofollow
+
+    with (
+        opened_subdir_nofollow(project, "skills") as skills,
+        opened_subdir_nofollow(project, ".anton", "skill_drafts", create=True) as drafts,
+    ):
+        for slug in slugs:
+            try:
+                move_pinned_folder(
+                    source=skills, name=slug, dest=drafts, names=candidate_names(slug), across_volumes=True
+                )
+            except (OSError, ValueError):
+                logger.warning("Could not relocate stray skill %r into drafts", slug, exc_info=True)
 
 
 def _skill_draft_payload(folder: Path) -> dict | None:
@@ -1475,12 +1533,7 @@ def finalize_turn_skill_drafts(project_path, before_drafts: dict[str, str], befo
     try:
         new_strays = sorted(snapshot_stray_skills(skills_dir) - set(before_strays or ()))
         if new_strays:
-            drafts_base.mkdir(parents=True, exist_ok=True)
-        for slug in new_strays:
-            try:
-                shutil.move(str(skills_dir / slug), str(_unique_draft_dir(drafts_base, slug)))
-            except OSError:
-                logger.warning("Could not relocate stray skill %r into drafts", slug, exc_info=True)
+            _relocate_stray_skills(base, new_strays)
     except Exception:
         logger.warning("Stray-skill relocation failed", exc_info=True)
 

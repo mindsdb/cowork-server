@@ -202,7 +202,11 @@ jobs:
     # process behind. The job also runs the migration backup tests: on
     # Windows, the copy a SQLite migration takes first goes through a pinned
     # folder with no directory descriptor and through Windows' rename and
-    # fsync, which Linux never runs.
+    # fsync, which Linux never runs. So do the artifact folder move tests: a
+    # task's move between desktop projects renames through pinned folders,
+    # Windows' rename refuses a name that's taken where Linux's replaces an
+    # empty folder, and a move to another volume copies by path, with no
+    # folder descriptor.
     strategy:
       fail-fast: false
       matrix:
@@ -228,7 +232,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
-      - name: Run export, migration backup, and skill upload boundary tests
+      - name: Run export, migration backup, artifact move, and skill upload boundary tests
         # -rs names every skipped test and its reason in the log. The export
         # service tests and the migration backup tests place files through
         # Windows' rename, which runs only here.
@@ -245,6 +249,15 @@ jobs:
           tests/test_export_child.py
           tests/test_publish_markdown.py
           tests/test_migration_backup.py
+          tests/test_pinned_artifact_move.py::test_two_moves_of_the_same_name_never_nest
+          tests/test_pinned_artifact_move.py::test_an_entry_that_appears_after_the_name_is_chosen_takes_the_next_name
+          tests/test_pinned_artifact_move.py::test_a_folder_swapped_in_during_the_move_is_put_back_and_the_move_refused
+          tests/test_pinned_artifact_move.py::test_a_move_across_volumes_copies_every_byte
+          tests/test_pinned_artifact_move.py::test_a_whole_copy_whose_original_cant_all_be_removed_is_the_move
+          tests/test_pinned_artifact_move.py::test_a_destination_gone_during_the_move_is_refused_not_called_a_gone_artifact
+          tests/test_pinned_artifact_move.py::test_metadata_that_holds_no_id_holds_no_expected_artifact
+          tests/test_pinned_artifact_move.py::test_checking_the_artifact_id_writes_nothing_into_the_folder
+          tests/test_pinned_artifact_move.py::test_every_candidate_name_fits_in_bytes_without_splitting_a_character
           tests/test_skill_upload_limits.py::test_an_md_upload_past_the_skill_md_bound_answers_413_and_one_at_it_imports
           tests/test_skill_upload_limits.py::test_a_zip_whose_skill_md_is_at_the_bound_imports
           tests/test_skill_upload_limits.py::test_plain_upload_stages_the_original_bytes_at_the_limit
