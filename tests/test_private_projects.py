@@ -534,7 +534,10 @@ def test_deleting_gives_other_peoples_schedules_back(db):
 def test_another_persons_private_project_memory_is_not_listed(db):
     from cowork.services.memory import MemoryService
 
-    project = _svc(db, ALICE).create_project("secret")
+    # Keep the service: an object read after its session is collected can't
+    # load its expired attributes.
+    alice = _svc(db, ALICE)
+    project = alice.create_project("secret")
     listed = MemoryService(ScopedSession(Session(db), _scope(BOB))).list_memory_sync()
     assert str(project.id) not in {str(item.project_id) for item in listed if getattr(item, "project_id", None)}
 
@@ -1181,11 +1184,13 @@ def test_an_artifact_folder_move_refuses_a_name_that_is_not_one_folder(tmp_path)
     traversal or nested name never moves anything (ENG-4943 give-back)."""
     from types import SimpleNamespace
 
+    from cowork.services.artifact_move import PinnedRoots
     from cowork.services.task_objects import TaskObjectService
 
     service = TaskObjectService.__new__(TaskObjectService)
+    service.session = SimpleNamespace(scope=SimpleNamespace(org_mode=False))
     project = SimpleNamespace(path=str(tmp_path / "p"), org_id=None, id=None)
     for bad in ("..", "../escape", "a/b", "", "a\\b"):
         with pytest.raises(ValueError):
-            service._move_artifact_folder(project, project, bad, suffix_id=None)
+            service._move_artifact_folder(PinnedRoots(None, None), project, project, bad, suffix_id=None)
         assert service.give_back_artifact(project, project, bad) is None

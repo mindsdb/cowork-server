@@ -549,7 +549,7 @@ def _make_artifact(project_root: Path, slug: str, conversation_id: str) -> Path:
 
 
 def test_an_artifact_that_cannot_be_moved_keeps_the_sandbox_and_a_retry_moves_it(client, monkeypatch):
-    from cowork.services import task_objects
+    from cowork.services import artifact_move
 
     body = _create(client).json()
     a = body["sides"][0]
@@ -557,12 +557,12 @@ def test_an_artifact_that_cannot_be_moved_keeps_the_sandbox_and_a_retry_moves_it
     _make_artifact(sandbox, "report", a["conversationId"])
     target = _real_project(client, "artifact-target")
     url = f"/api/v1/comparisons/{body['id']}/sides/a/continue"
-    real_move = task_objects.shutil.move
+    real_move = artifact_move.dir_rename
 
-    def refuse(src, dst):
-        raise PermissionError(13, "Permission denied", src)
+    def refuse(source, source_name, *_destination):
+        raise PermissionError(13, "Permission denied", source_name)
 
-    monkeypatch.setattr(task_objects.shutil, "move", refuse)
+    monkeypatch.setattr(artifact_move, "dir_rename", refuse)
     first = client.post(url, json={"projectId": target["id"]})
 
     assert first.status_code == 200, first.text
@@ -571,7 +571,7 @@ def test_an_artifact_that_cannot_be_moved_keeps_the_sandbox_and_a_retry_moves_it
     assert _project(a["projectId"]) is not None
     assert client.get(f"/api/v1/comparisons/{body['id']}").json()["sides"][0]["carryIncomplete"] is True
 
-    monkeypatch.setattr(task_objects.shutil, "move", real_move)
+    monkeypatch.setattr(artifact_move, "dir_rename", real_move)
     again = client.post(url, json={"projectId": target["id"]})
 
     assert again.json()["carriedAll"] is True
@@ -1474,7 +1474,7 @@ def test_a_turn_another_replica_finished_does_not_hold_continue_or_delete(client
 
 
 def test_retrying_a_partial_carry_refuses_while_the_task_runs_on_another_replica(client, shared_redis, monkeypatch):
-    from cowork.services import task_objects
+    from cowork.services import artifact_move
 
     body = _create(client).json()
     a = body["sides"][0]
@@ -1482,14 +1482,14 @@ def test_retrying_a_partial_carry_refuses_while_the_task_runs_on_another_replica
     _make_artifact(sandbox, "report", a["conversationId"])
     target = _real_project(client, "retry-elsewhere")
     url = f"/api/v1/comparisons/{body['id']}/sides/a/continue"
-    real_move = task_objects.shutil.move
+    real_move = artifact_move.dir_rename
 
-    def refuse(src, dst):
-        raise PermissionError(13, "Permission denied", src)
+    def refuse(source, source_name, *_destination):
+        raise PermissionError(13, "Permission denied", source_name)
 
-    monkeypatch.setattr(task_objects.shutil, "move", refuse)
+    monkeypatch.setattr(artifact_move, "dir_rename", refuse)
     assert client.post(url, json={"projectId": target["id"]}).json()["carriedAll"] is False
-    monkeypatch.setattr(task_objects.shutil, "move", real_move)
+    monkeypatch.setattr(artifact_move, "dir_rename", real_move)
     _running_elsewhere(a["conversationId"])
 
     r = client.post(url, json={"projectId": target["id"]})
@@ -1541,7 +1541,7 @@ def test_a_turn_this_replica_finished_does_not_hide_one_the_other_replica_runs(c
 
 
 def test_retrying_a_carry_refuses_when_only_this_replica_finished_its_turn(client, shared_redis, monkeypatch, tmp_path):
-    from cowork.services import task_objects
+    from cowork.services import artifact_move
 
     body = _create(client).json()
     a = body["sides"][0]
@@ -1549,14 +1549,14 @@ def test_retrying_a_carry_refuses_when_only_this_replica_finished_its_turn(clien
     _make_artifact(sandbox, "report", a["conversationId"])
     target = _real_project(client, "retry-served-here")
     url = f"/api/v1/comparisons/{body['id']}/sides/a/continue"
-    real_move = task_objects.shutil.move
+    real_move = artifact_move.dir_rename
 
-    def refuse(src, dst):
-        raise PermissionError(13, "Permission denied", src)
+    def refuse(source, source_name, *_destination):
+        raise PermissionError(13, "Permission denied", source_name)
 
-    monkeypatch.setattr(task_objects.shutil, "move", refuse)
+    monkeypatch.setattr(artifact_move, "dir_rename", refuse)
     assert client.post(url, json={"projectId": target["id"]}).json()["carriedAll"] is False
-    monkeypatch.setattr(task_objects.shutil, "move", real_move)
+    monkeypatch.setattr(artifact_move, "dir_rename", real_move)
     _finished_here(a["conversationId"], tmp_path)
     _running_elsewhere(a["conversationId"], turn_id=2)
 
