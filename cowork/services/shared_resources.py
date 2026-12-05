@@ -38,6 +38,9 @@ PROJECT_MEMORY = "project_memory"
 PROJECT_INSTRUCTIONS = "project_instructions"
 SKILL_PROJECT_REFERENCES = "skill_project_references"
 ARTIFACT = "artifact"
+# One person's ``personal-<project>`` for one source project: its find-or-create
+# (project_give_back.personal_project_for), so two give-backs never make two.
+PERSONAL_PROJECT = "personal_project"
 CLAIM_TTL = timedelta(minutes=5)
 RESOURCE_LOCK_TIMEOUT_SECONDS = 10.0
 ADVISORY_LOCK_RETRY_SECONDS = 0.05

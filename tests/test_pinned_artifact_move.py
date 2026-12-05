@@ -33,6 +33,7 @@ from cowork.services.projects import ProjectService
 from test_private_projects import (  # noqa: F401 - fixtures
     ALICE,
     BOB,
+    _access,
     _create,
     _engine,
     _h,
@@ -441,7 +442,8 @@ def _replace_with_link(folder: Path, target: Path) -> None:
 def _personal(db, source: Project, owner: str) -> Project:  # noqa: F811
     from cowork.services.project_give_back import personal_project_for
 
-    return personal_project_for(_svc(db, ALICE), owner, source)
+    alice = _svc(db, ALICE)
+    return personal_project_for(alice, owner, source, access=_access(alice))
 
 
 @pytest.mark.parametrize("level", [".anton", ".anton/artifacts"])
@@ -460,7 +462,7 @@ def test_giving_an_artifact_back_refuses_a_link_on_the_way_to_the_source(db, tmp
     _replace_with_link(linked, elsewhere if level == ".anton" else elsewhere / "artifacts")
 
     with pytest.raises(FolderMoveRefused):
-        give_back_artifact(alice, project, "bobs-chart", BOB)
+        give_back_artifact(alice, project, "bobs-chart", BOB, access=_access(alice))
 
     assert (elsewhere / "artifacts" / "bobs-chart" / "index.html").is_file()
 
@@ -480,7 +482,7 @@ def test_giving_an_artifact_back_refuses_a_link_on_the_way_to_the_destination(db
     _replace_with_link(Path(personal.path) / level, elsewhere)
 
     with pytest.raises(FolderMoveRefused):
-        give_back_artifact(alice, project, "bobs-chart", BOB)
+        give_back_artifact(alice, project, "bobs-chart", BOB, access=_access(alice))
 
     assert (Path(project.path) / ".anton" / "artifacts" / "bobs-chart" / "index.html").is_file()
     assert _owner_of(db, project.id, "bobs-chart") == BOB
@@ -696,7 +698,7 @@ def test_a_conversation_whose_workspace_cant_move_holds_back_nothing_else_of_the
 
     _share(db, project)
     bob = _svc(db, BOB)
-    assert give_back_stranded(bob, stranded_project_ids(bob, {p.id for p in bob.list_projects()})) == 1
+    assert give_back_stranded(bob, stranded_project_ids(bob, {p.id for p in bob.list_projects()}), access=_access(bob)) == 1
 
     with Session(db) as raw:
         assert raw.get(Conversation, stuck.id).project_id == project_id
@@ -810,7 +812,7 @@ def _bobs_personal(org: str, created: dict) -> _Made:  # noqa: F811
     session = ScopedSession(Session(_engine()), TenantScope(org_mode=True, org_id=org, user_id=ALICE))
     try:
         service = ProjectService(session)
-        personal = personal_project_for(service, BOB, service.get_project(UUID(created["id"])))
+        personal = personal_project_for(service, BOB, service.get_project(UUID(created["id"])), access=_access(service))
         return _Made(id=personal.id, path=personal.path)
     finally:
         session.close()

@@ -11,6 +11,7 @@ app in MindsHub mode, as a browser does, with a fresh org per test.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 from datetime import datetime, timezone
@@ -41,7 +42,9 @@ from cowork.models.project import Project
 from cowork.models.project_access import ProjectAccess, ProjectSelection
 from cowork.models.schedule import Schedule
 from cowork.models.shared_resource import SharedResourceAttribution
+from cowork.principal import Principal
 from cowork.services import project_access
+from cowork.services.shared_resources import SharedResourceAccess
 from cowork.services.project_access import (
     ProjectViewer,
     stage_audience,
@@ -84,6 +87,13 @@ def _scope(user: str | None) -> TenantScope:
 
 def _svc(engine, user: str | None) -> ProjectService:
     return ProjectService(ScopedSession(Session(engine), _scope(user)))
+
+
+def _access(svc: ProjectService) -> SharedResourceAccess:
+    """The give-backs' lock holder: the service's own person, as the
+    request's principal names them."""
+    scope = svc.session.scope
+    return SharedResourceAccess(svc.session, Principal(user_id=scope.user_id, org_id=scope.org_id))
 
 
 def _share(engine, project: Project, *, org=False, teams=(), users=()) -> None:
@@ -342,7 +352,7 @@ def test_deleting_a_shared_project_gives_other_peoples_work_back(db):
     impact = delete_impact(alice, alice.get_project(project.id), ALICE).as_list()
     assert impact == [{"user_id": BOB, "conversations": 1, "artifacts": 2, "schedules": 0}]
 
-    returned = give_back_for_delete(alice, alice.get_project(project.id), ALICE).as_list()
+    returned = give_back_for_delete(alice, alice.get_project(project.id), ALICE, access=_access(alice)).as_list()
     assert returned == [{"user_id": BOB, "conversations": 1, "artifacts": 2, "schedules": 0}]
 
     with Session(db) as raw:
@@ -368,9 +378,9 @@ def test_a_second_give_back_reuses_the_persons_personal_project(db):
 
     alice = _svc(db, ALICE)
     project = alice.create_project("team-work")
-    first = personal_project_for(alice, BOB, project)
-    again = personal_project_for(alice, BOB, project)
-    carols = personal_project_for(alice, CAROL, project)
+    first = personal_project_for(alice, BOB, project, access=_access(alice))
+    again = personal_project_for(alice, BOB, project, access=_access(alice))
+    carols = personal_project_for(alice, CAROL, project, access=_access(alice))
     assert first.id == again.id
     assert carols.id != first.id and carols.display_name == first.display_name
     assert first.name != carols.name  # folders stay unique per org
@@ -384,14 +394,14 @@ def test_giving_one_artifact_back_keeps_its_owner_record(db):
     _share(db, project, org=True)
     _owned_artifact(db, project, BOB, "bobs-chart")
 
-    dest = give_back_artifact(alice, project, "bobs-chart", BOB)
+    dest = give_back_artifact(alice, project, "bobs-chart", BOB, access=_access(alice))
 
     assert dest.created_by == BOB and dest.display_name == "personal-team-work"
     assert (Path(dest.path) / ".anton" / "artifacts" / "bobs-chart" / "metadata.json").is_file()
     assert _owner_of(db, dest.id, "bobs-chart") == BOB
     assert _owner_of(db, project.id, "bobs-chart") is None
     with pytest.raises(FileNotFoundError):
-        give_back_artifact(alice, project, "bobs-chart", BOB)
+        give_back_artifact(alice, project, "bobs-chart", BOB, access=_access(alice))
 
 
 def test_unsharing_strands_conversations_that_the_next_listing_gives_back(db):
@@ -410,7 +420,7 @@ def test_unsharing_strands_conversations_that_the_next_listing_gives_back(db):
     bob = _svc(db, BOB)
     stranded = stranded_project_ids(bob, {p.id for p in bob.list_projects()})
     assert stranded == {project.id}
-    assert give_back_stranded(bob, stranded) == 1
+    assert give_back_stranded(bob, stranded, access=_access(bob)) == 1
     with Session(db) as raw:
         moved_to = raw.get(Project, raw.get(Conversation, conversation.id).project_id)
     assert moved_to.display_name == "personal-team-work" and moved_to.created_by == BOB
@@ -444,7 +454,7 @@ def test_leaving_a_project_gives_back_schedules_too_and_stops_running_turns(db, 
     # Carol has only a schedule there: her listing still finds it.
     for user in (BOB, CAROL):
         svc = _svc(db, user)
-        give_back_stranded(svc, stranded_project_ids(svc, {p.id for p in svc.list_projects()}))
+        give_back_stranded(svc, stranded_project_ids(svc, {p.id for p in svc.list_projects()}), access=_access(svc))
 
     assert stopped == [conversation.id]
     with Session(db) as raw:
@@ -525,7 +535,7 @@ def test_deleting_gives_other_peoples_schedules_back(db):
     assert delete_impact(alice, project, ALICE).as_list() == [
         {"user_id": BOB, "conversations": 0, "artifacts": 0, "schedules": 1}
     ]
-    give_back_for_delete(alice, alice.get_project(project.id), ALICE)
+    give_back_for_delete(alice, alice.get_project(project.id), ALICE, access=_access(alice))
     with Session(db) as raw:
         schedule = raw.exec(select(Schedule)).one()
         assert raw.get(Project, schedule.project_id).display_name == "personal-team-work"
@@ -1064,6 +1074,193 @@ def test_the_project_owner_gives_someone_elses_artifact_back(client, org):
     assert not (Path(created["path"]) / ".anton" / "artifacts" / "bobs-chart").exists()
 
 
+def _personal_projects(org: str, owner: str, created: dict) -> list[Project]:
+    """``owner``'s projects named ``personal-<the project>``, by display name."""
+    with Session(_engine()) as raw:
+        return list(raw.exec(select(Project).where(
+            Project.org_id == org,
+            Project.created_by == owner,
+            Project.display_name == f"personal-{created['display_name']}",
+        )).all())
+
+
+def _raises(code: int):
+    def fail(*_args, **_kwargs):
+        raise OSError(code, os.strerror(code))
+
+    return fail
+
+
+@pytest.mark.parametrize(
+    ("failure", "answer"),
+    [("folder", 503), ("pin", 503), ("rename", 503), ("cross_volume", 409)],
+)
+def test_a_give_back_that_fails_leaves_no_personal_project_and_answers_json(client, org, monkeypatch, failure, answer):
+    """The personal project was committed before the move and stayed in the
+    member's list when the move failed, and the owner got a bare 500."""
+    from cowork.api.v1.endpoints import projects as projects_ep
+    from cowork.services import artifact_move
+
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, everyone=True)
+    _project_root_artifact(created, org, BOB, "bobs-chart")
+    root = Path(created["path"]).parent
+    before = sorted(os.listdir(root))
+    if failure == "folder":
+        monkeypatch.setattr(ProjectService, "_mkdir_in_root", _raises(errno.ENOSPC))
+    elif failure == "pin":
+        monkeypatch.setattr(artifact_move, "makedirs_below_nofollow", _raises(errno.EIO))
+    elif failure == "rename":
+        monkeypatch.setattr(artifact_move, "dir_rename", _raises(errno.EIO))
+    else:
+        # Cowork web keeps every project on one file store, and only a rename may move there.
+        monkeypatch.setattr(artifact_move, "dir_rename", _raises(errno.EXDEV))
+
+    res = client.post(f"/api/v1/projects/{pid}/artifacts/bobs-chart/remove", json={"action": "return"}, headers=_h(org, ALICE))
+
+    assert res.status_code == answer, res.text
+    assert res.json()["detail"] == (projects_ep._RETURN_REFUSED if answer == 409 else projects_ep._RETURN_FAILED)
+    assert _personal_projects(org, BOB, created) == []
+    assert sorted(os.listdir(root)) == before
+    assert (Path(created["path"]) / ".anton" / "artifacts" / "bobs-chart" / "index.html").is_file()
+
+
+def test_a_give_back_of_an_artifact_gone_before_the_move_answers_404_and_leaves_no_personal_project(client, org, monkeypatch):
+    import shutil
+
+    from cowork.services import task_objects
+
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, everyone=True)
+    _project_root_artifact(created, org, BOB, "bobs-chart")
+    root = Path(created["path"]).parent
+    before = sorted(os.listdir(root))
+    real_roots = task_objects.pinned_artifact_roots
+
+    @contextmanager
+    def gone_first(*, source, dest):
+        shutil.rmtree(Path(created["path"]) / ".anton" / "artifacts" / "bobs-chart")
+        with real_roots(source=source, dest=dest) as roots:
+            yield roots
+
+    monkeypatch.setattr(task_objects, "pinned_artifact_roots", gone_first)
+
+    res = client.post(f"/api/v1/projects/{pid}/artifacts/bobs-chart/remove", json={"action": "return"}, headers=_h(org, ALICE))
+
+    assert res.status_code == 404, res.text
+    assert res.json()["detail"] == "Artifact not found"
+    assert _personal_projects(org, BOB, created) == []
+    assert sorted(os.listdir(root)) == before
+
+
+def test_a_give_back_that_fails_after_the_move_keeps_the_personal_project_holding_it(client, org, monkeypatch):
+    """Only a personal project that nothing landed in is removed: a failure
+    after the rename (the database's, or the process's) leaves the artifact
+    in a project that exists."""
+    from cowork.services import task_objects
+
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, everyone=True)
+    _project_root_artifact(created, org, BOB, "bobs-chart")
+    real_move = task_objects.move_pinned_folder
+
+    def move_then_fail(**kwargs):
+        real_move(**kwargs)
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(task_objects, "move_pinned_folder", move_then_fail)
+
+    res = client.post(f"/api/v1/projects/{pid}/artifacts/bobs-chart/remove", json={"action": "return"}, headers=_h(org, ALICE))
+
+    assert res.status_code == 503, res.text
+    personal = _personal_projects(org, BOB, created)
+    assert len(personal) == 1
+    assert (Path(personal[0].path) / ".anton" / "artifacts" / "bobs-chart" / "index.html").is_file()
+
+
+def test_a_give_back_retried_after_a_failure_lands_in_one_personal_project(client, org, monkeypatch):
+    from cowork.services import artifact_move
+
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, everyone=True)
+    for slug in ("bobs-chart", "bobs-table"):
+        _project_root_artifact(created, org, BOB, slug)
+
+    def give_back(slug):
+        return client.post(f"/api/v1/projects/{pid}/artifacts/{slug}/remove", json={"action": "return"}, headers=_h(org, ALICE))
+
+    with monkeypatch.context() as failing:
+        failing.setattr(artifact_move, "dir_rename", _raises(errno.EIO))
+        assert give_back("bobs-chart").status_code == 503
+    first, second = give_back("bobs-chart"), give_back("bobs-table")
+
+    assert first.status_code == second.status_code == 200, (first.text, second.text)
+    personal = _personal_projects(org, BOB, created)
+    assert [str(p.id) for p in personal] == [first.json()["moved_to_project_id"]] == [second.json()["moved_to_project_id"]]
+    for slug in ("bobs-chart", "bobs-table"):
+        assert (Path(personal[0].path) / ".anton" / "artifacts" / slug / "index.html").is_file()
+
+
+def test_two_first_give_backs_for_one_person_make_one_personal_project(client, org, monkeypatch):
+    """Two give-backs to a member with no personal-<project> yet: each found
+    none before the other made one, and each made its own. The member's lock
+    makes the second wait, then find the first's. On one replica the process
+    lock does that; tests/test_personal_project_give_back_postgres.py shows
+    the advisory lock that keeps other replicas out."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, BrokenBarrierError
+
+    from cowork.api.v1.endpoints import projects as projects_ep
+    from cowork.services.artifact_ownership import project_root_source
+
+    created = _create(client, org, ALICE)
+    pid = UUID(created["id"])
+    _share_row(org, created["id"], ALICE, everyone=True)
+    slugs = ("bobs-chart", "bobs-table")
+    for slug in slugs:
+        _project_root_artifact(created, org, BOB, slug)
+    together = Barrier(2)
+    real_allocate = ProjectService._allocate_project_dir
+
+    def allocate_together(self, base):
+        # Both get here at once only when nothing keeps them apart; alone, the
+        # wait runs out and the give-back goes on.
+        try:
+            together.wait(timeout=2)
+        except BrokenBarrierError:
+            pass
+        return real_allocate(self, base)
+
+    monkeypatch.setattr(ProjectService, "_allocate_project_dir", allocate_together)
+
+    def give_back(slug):
+        session = ScopedSession(Session(_engine()), TenantScope(org_mode=True, org_id=org, user_id=ALICE))
+        try:
+            project = ProjectService(session).get_project(pid)
+            return projects_ep._return_artifact(
+                session,
+                project_id=pid,
+                principal=Principal(user_id=ALICE, org_id=org),
+                source=project_root_source(project),
+                folder_name=slug,
+                expected_id=None,
+            )
+        finally:
+            session.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        moved_to = [future.result(timeout=30) for future in [pool.submit(give_back, slug) for slug in slugs]]
+
+    personal = _personal_projects(org, BOB, created)
+    assert [p.id for p in personal] == [moved_to[0]] == [moved_to[1]]
+    for slug in slugs:
+        assert (Path(personal[0].path) / ".anton" / "artifacts" / slug / "index.html").is_file()
+
+
 def test_owner_only_artifacts_are_hidden_from_other_members(client, org, granted_product_permissions):
     from cowork.models.artifact_identity import ArtifactIdentity
     from cowork.models.artifact_owner_choice import ArtifactOwnerChoice
@@ -1126,6 +1323,34 @@ def test_the_project_owner_deletes_someone_elses_artifact(client, org, monkeypat
     assert res.status_code == 200, res.text
     assert res.json() == {"action": "delete", "moved_to_project_id": None}
     assert not (Path(created["path"]) / ".anton" / "artifacts" / "bobs-chart").exists()
+
+
+def test_a_project_owner_without_artifact_manage_gives_back_but_does_not_delete(client, org, monkeypatch):
+    """The return checks who owns the project, as the project delete's and the
+    sharing save's give-backs do, and moves the work to its owner. The delete
+    takes artifact.manage as well, and leaves the folder without it."""
+    from cowork.api.v1.endpoints import artifact_workspace
+    from cowork.services import artifact_permissions, product_permissions
+
+    async def without_artifact_manage(_scope, permission):
+        return permission != "artifact.manage"
+
+    for module in (product_permissions, artifact_workspace, artifact_permissions):
+        monkeypatch.setattr(module, "has_product_permission", without_artifact_manage)
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, everyone=True)
+    for slug in ("bobs-chart", "bobs-table"):
+        _project_root_artifact(created, org, BOB, slug)
+    artifacts = Path(created["path"]) / ".anton" / "artifacts"
+
+    deleted = client.post(f"/api/v1/projects/{pid}/artifacts/bobs-chart/remove", json={"action": "delete"}, headers=_h(org, ALICE))
+    returned = client.post(f"/api/v1/projects/{pid}/artifacts/bobs-table/remove", json={"action": "return"}, headers=_h(org, ALICE))
+
+    assert deleted.status_code == 403, deleted.text
+    assert (artifacts / "bobs-chart" / "index.html").is_file()
+    assert returned.status_code == 200, returned.text
+    assert not (artifacts / "bobs-table").exists()
 
 
 def test_sharing_a_project_can_notify_the_people_it_adds(client, org, monkeypatch):
