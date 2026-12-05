@@ -13,7 +13,7 @@ name: Migration freshness refresh
 
 on:
   push:
-    branches: [staging, main]
+    branches: [staging, main, next]
   workflow_dispatch:
     inputs:
       mode:
