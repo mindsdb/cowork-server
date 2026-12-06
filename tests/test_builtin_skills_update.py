@@ -293,7 +293,7 @@ def manifest_branch(tmp_path, monkeypatch):
     state = {}
     monkeypatch.setattr(script, "BUILTIN_SKILLS_DIR", builtins)
     monkeypatch.setattr(script, "BUILTIN_SKILLS_SHIPPED", shipped)
-    monkeypatch.setattr(script, "existing_refs", lambda candidates: [])
+    monkeypatch.setattr(script, "existing_refs", lambda: [])
     monkeypatch.setattr(script, "committed_fingerprints", lambda slug, refs: set())
     monkeypatch.setattr(script, "version_when_added", lambda slug, refs: 1)
     monkeypatch.setattr(script, "released_manifest", lambda: state["baseline"])
