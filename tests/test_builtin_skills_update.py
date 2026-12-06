@@ -11,7 +11,9 @@ import json
 import os
 import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -28,7 +30,9 @@ from cowork.services.skills import (
     SkillService,
     builtin_fingerprint,
     build_turn_skills,
+    fingerprint_skill_files,
 )
+from tests.support.coding.service_fakes import git, repository
 
 ORG = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 SLUG = "pdf"
@@ -289,7 +293,7 @@ def manifest_branch(tmp_path, monkeypatch):
     state = {}
     monkeypatch.setattr(script, "BUILTIN_SKILLS_DIR", builtins)
     monkeypatch.setattr(script, "BUILTIN_SKILLS_SHIPPED", shipped)
-    monkeypatch.setattr(script, "existing_refs", lambda: [])
+    monkeypatch.setattr(script, "existing_refs", lambda candidates: [])
     monkeypatch.setattr(script, "committed_fingerprints", lambda slug, refs: set())
     monkeypatch.setattr(script, "version_when_added", lambda slug, refs: 1)
     monkeypatch.setattr(script, "released_manifest", lambda: state["baseline"])
@@ -374,6 +378,97 @@ def test_a_main_hotfix_and_a_staging_pr_that_bump_to_the_same_version_are_refuse
 
     assert code == 1
     assert "refused: docx changed: bump its store's version above 4 first" in capsys.readouterr().out
+
+
+@dataclass
+class ManifestRepo:
+    """The manifest script pointed at a scratch git repository with one builtin, `notes`."""
+
+    root: Path
+    script: ModuleType
+    monkeypatch: pytest.MonkeyPatch
+
+    def commit_notes(self, body: str, *, version: int) -> None:
+        """Commit `notes` with this body and the store at this version, without regenerating."""
+        (self.root / "cowork/services/skills.py").write_text(
+            f"BUILTIN_SKILLS_VERSION = {version}\nCODE_BUILTIN_SKILLS_VERSION = 1\n")
+        (self.root / "cowork/skills_builtin/notes/SKILL.md").write_text(body)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", f"notes at {version}")
+
+    def regenerate_and_commit(self) -> None:
+        assert self.run(check=False) == 0
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "regenerate shipped.json")
+
+    def run(self, *, check: bool) -> int:
+        self.monkeypatch.setattr(sys, "argv", ["builtin_skills_shipped.py", *(["--check"] if check else [])])
+        return self.script.main()
+
+    def shipped(self) -> list[str]:
+        return json.loads((self.root / "cowork/skills_builtin/shipped.json").read_text())["notes"]["shipped"]
+
+
+@pytest.fixture()
+def manifest_repo(tmp_path, monkeypatch) -> ManifestRepo:
+    """The script reads this repository's history, as CI does in a full clone.
+
+    The baseline is the tag `before`, as CI's push check compares with the
+    commit before the push.
+    """
+    script = _shipped_script()
+    root = repository(tmp_path)
+    builtins = root / "cowork/skills_builtin"
+    (builtins / "notes").mkdir(parents=True)
+    (root / "cowork/services").mkdir(parents=True)
+    monkeypatch.setattr(script, "ROOT", root)
+    monkeypatch.setattr(script, "REL_DIR", "cowork/skills_builtin")
+    monkeypatch.setattr(script, "BUILTIN_SKILLS_DIR", builtins)
+    monkeypatch.setattr(script, "BUILTIN_SKILLS_SHIPPED", builtins / "shipped.json")
+    monkeypatch.setenv("BUILTIN_SKILLS_BASELINE_REF", "before")
+    return ManifestRepo(root=root, script=script, monkeypatch=monkeypatch)
+
+
+def test_a_version_only_another_branch_holds_does_not_make_the_check_stale(manifest_repo):
+    # main ships notes v1 at 3.
+    manifest_repo.commit_notes("notes v1", version=3)
+    manifest_repo.regenerate_and_commit()
+    git(manifest_repo.root, "tag", "before")
+    # staging changes notes under a bump that main has not released.
+    git(manifest_repo.root, "checkout", "-q", "-b", "staging")
+    manifest_repo.commit_notes("notes v2", version=4)
+    manifest_repo.regenerate_and_commit()
+    git(manifest_repo.root, "update-ref", "refs/remotes/origin/staging", "HEAD")
+    git(manifest_repo.root, "checkout", "-q", "-")
+    staging_v2 = fingerprint_skill_files({"SKILL.md": b"notes v2"})
+    assert staging_v2 not in manifest_repo.shipped()
+
+    # A push to main, whose clone also holds origin/staging, passes.
+    assert manifest_repo.run(check=True) == 0
+
+    # Regenerating still records staging's version.
+    assert manifest_repo.run(check=False) == 0
+    assert staging_v2 in manifest_repo.shipped()
+
+
+def test_a_builtin_changed_in_the_branchs_own_commits_still_makes_the_check_stale(manifest_repo, capsys):
+    manifest_repo.commit_notes("notes v1", version=3)
+    manifest_repo.regenerate_and_commit()
+    git(manifest_repo.root, "tag", "before")
+    capsys.readouterr()
+
+    manifest_repo.commit_notes("notes v2", version=4)
+    assert manifest_repo.run(check=True) == 1
+    assert "is stale" in capsys.readouterr().out
+
+    # Changed back, the file matches the content again, but this branch's
+    # history holds a version its shipped list lacks.
+    git(manifest_repo.root, "revert", "--no-edit", "HEAD")
+    assert manifest_repo.run(check=True) == 1
+    assert "is stale" in capsys.readouterr().out
+
+    assert manifest_repo.run(check=False) == 0
+    assert manifest_repo.run(check=True) == 0
 
 
 def test_every_packaged_builtin_is_a_single_skill_file():
