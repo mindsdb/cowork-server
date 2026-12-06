@@ -27,13 +27,13 @@ A new presentation is a **web presentation** unless the user asks for a file:
   `html-app` artifact with `create_artifact`, then build it with
   `generate_artifact`. The generator already knows how a deck works and
   looks: one slide per view at 16:9, keyboard and click navigation, a
-  counter, full screen, one slide per printed page, hidden speaker notes, and
-  the palettes and type below. Your job is to give it the story, the words
-  and the direction (section 4).
+  counter, full screen, one slide per printed page, hidden speaker notes, the
+  palettes and font pairings, and the design rules. Your job is to give it
+  the story, the outline and the direction (section 4).
 - **PowerPoint (.pptx).** Only when the user names PowerPoint or .pptx, wants
   a file to open in PowerPoint or Keynote, or gives a .pptx to edit or follow
   as a template. Write the file yourself into a `document` artifact, with
-  the same story, slide and design rules (fonts: section 5).
+  the same story and outline, and the file rules in section 5.
 - **Google Slides.** When the user asks for Google Slides, use the
   google-slides skill.
 
@@ -59,8 +59,8 @@ Write down, for yourself:
 - **Facts available.** Only the user's material and what you looked up. Never
   invent figures, quotes, customer names, logos or testimonials. When a
   number is missing, say so on the slide or leave the claim out.
-- **Live data.** A deck shows numbers as of a moment: fetch them in the
-  scratchpad, pass them on with the time and source, and label the slide
+- **Live data.** A deck shows numbers as of a moment: they go in with their
+  time and source (pass any you already have), and the slide is labelled
   ("NVDA $142.10, as of 14:05 ET, Dec 5, from Yahoo Finance"). A page can't
   call a data service from the browser, so a deck never "updates itself".
   When the user wants numbers that keep updating, say so. Where you can
@@ -72,7 +72,9 @@ Then the arc. For a persuasive deck: framing, problem, insight, evidence,
 recommendation, next step. For an informational one: overview, then parts,
 then what it means. Every slide moves toward the takeaway; cut slides that don't.
 
-**Write the outline with the actual words first**, one block per slide:
+**Write the outline first**, one short block per slide: the claim title,
+the layout, the key data points or bullets, and a brief note. Not the final
+prose: the generator writes the slide text from it.
 
 ```
 3. Churn halved after onboarding changed            ← the title is the claim
@@ -83,105 +85,65 @@ then what it means. Every slide moves toward the takeaway; cut slides that don't
 
 - The title states the slide's point as a claim, in 2-9 words. "Churn halved
   after onboarding changed", not "Churn".
-- Each slide gets about 40 words at most. A fuller slide splits in two;
-  detail goes to the speaker notes or an appendix. Never solve density by
-  shrinking text.
+- About 40 words a slide at most; a fuller slide splits in two, and detail
+  goes to the notes or an appendix.
 - Pick a layout per slide from the content: statement, big number, two
   columns, chart, diagram, image, quote, timeline, comparison, section
-  divider. Avoid repeating one bullet layout on every slide.
+  divider. Avoid one bullet layout on every slide.
 - Title slide: the title, one line under it, the presenter or date.
-  Nothing else.
 - Close on the decision or next step, not "Thank you" or "Questions?" alone.
+- Plain words: no "unlock", "seamless", "leverage", "game-changer" and the
+  like, no exclamation marks, no emoji bullets.
 
 ## 4. Pick the direction, then brief the generator
 
 Choose **one** palette and **one** type pairing and say why in a line
-(audience, setting). A brand, template or colours the user gave win over
-these.
+(audience, setting). A brand, template or colours the user gave win.
 
-| Palette | Mood | bg / surface / ink / muted / accent |
-|---|---|---|
-| Sheet and biro | crisp, neutral, any business deck | #ffffff #f4f4f4 #111111 #6b6b6b #1a4be0 |
-| Frost and slate | calm, technical, health, data | #f7f9fa #ecf0f2 #1f3038 #5d6b72 #0d7480 |
-| Stone and blueprint | considered, architecture, strategy | #dfdedb #d3d2ce #26251e #5f5d55 #2456d6 |
-| Oxblood and grey | editorial, bold statements, finance | #e2e2e2 #d6d6d6 #7d0c14 #7a4a4e #7d0c14 |
-| Charcoal and sage | stage, dark room, quiet confidence | #1c1c1c #262626 #f1f1ef #9a9b96 #8fa68e |
-| Graphite and orange | stage, launch, energetic | #18191b #222427 #eff0f1 #9c9ea3 #ff4a1f |
+Palettes (the generator holds the exact colours; name one):
+- **Sheet and biro**: crisp and neutral, any business deck.
+- **Frost and slate**: calm, technical, health, data.
+- **Stone and blueprint**: considered; architecture, strategy.
+- **Oxblood and grey**: editorial, bold statements, finance.
+- **Charcoal and sage**: dark; a stage or dim room, quiet confidence.
+- **Graphite and orange**: dark; a launch, energetic.
 
-Type pairings: **Editorial** (Charter titles, a humanist sans for text),
-**Classic** (an old-style serif throughout), **Modern** (Avenir throughout),
-**Bold** (a DIN-style condensed sans for titles, a humanist sans for text).
-The generator holds the exact font stacks; name the pairing.
+Type pairings (the generator holds the font stacks; name one): **Editorial**
+(serif titles, humanist sans text), **Classic** (old-style serif
+throughout), **Modern** (geometric sans throughout), **Bold** (condensed
+sans titles, humanist sans text).
 
-Name the look this kind of deck usually gets and say to avoid it. For a
-startup pitch that's a blue-purple gradient with glowing cards; for a report
-it's a dashboard grid. A deck that looks like every other one is a failure
-even when it's tidy.
+Name the look this kind of deck usually gets and say to avoid it: for a
+startup pitch, a blue-purple gradient with glowing cards; for a report, a
+dashboard grid.
 
 Then call `generate_artifact` with a request that carries:
 
 1. that it is a slide presentation, and the number of slides;
 2. the audience, setting, tone and takeaway;
-3. the chosen palette and type pairing by name (or the user's brand), and
-   the look to avoid;
-4. the full outline from section 3: every slide's title, layout, words, data
-   with units and sources, and speaker notes.
+3. the palette and type pairing by name (or the user's brand), and the look
+   to avoid;
+4. the outline from section 3, with data, units and sources.
 
-## 5. Design rules (any format)
+## 5. A .pptx file
 
-- **One accent**, used for the key number, the key data series and progress.
-  The slide is otherwise neutral. Never pure #000 text.
-- **Type:** at most two families. Sizes at 1920×1080: title slide 120-150px,
-  slide titles 64-80px, body 28-32px, nothing under 20px (in a .pptx: titles
-  36-44pt, body 18-24pt, nothing under 14pt). Headlines weight 400-600, not
-  heavy. Sentence case, no all-caps paragraphs, no justified text.
-- **.pptx fonts** must exist on the viewer's machine: Georgia or Cambria for
-  serif titles, Aptos, Calibri or Segoe UI for text. Embed nothing exotic.
-- **Grid:** wide, equal margins and one spacing scale on every slide. Align
-  everything; give more space between groups than inside them. Group by
-  space before adding boxes; never nest cards.
-- **Charts:** line for time, bar for comparison (horizontal for long
-  labels), scatter for relationships; pie only for a simple part of a whole.
-  Label directly, highlight the point in the accent, give units and the
-  source. No 3D, no chart junk, never colour as the only signal.
-- **Diagrams** when the point is how things connect, at most one per slide,
-  short labels, connectors behind nodes.
-- **Images** only real and relevant (product, place, people, evidence),
-  cropped to the subject, never text over a busy photo. Real logos in their
-  own colours. One icon style, used sparingly; never emoji as icons.
-- **Motion:** instant or a short fade between slides; at most one build where
-  the order means something. Nothing bounces, glows, pulses or types itself.
+You write a .pptx yourself, so the design is yours to apply:
 
-**Words to cut** (they read as generated): unlock, empower, seamless,
-leverage, elevate, robust, revolutionary, game-changer, cutting-edge,
-world-class, synergy, "In today's fast-paced world", "It's not just X, it's
-Y", "The result?". Also cut exclamation marks, emoji bullets, and bullets
-all the same length.
-
-**Looks to avoid:**
-- purple-blue or violet gradients, gradient text, neon glows, glassmorphism;
-- spotlight or dot-grid backgrounds;
-- a pill label above every title, and "01/02/03" numbering that means nothing;
-- rows of identical icon cards, and a coloured stripe on every card;
-- clip-art illustrations, and placeholder text left in.
+- One palette and one accent, used for the key number and series only; the
+  slide is otherwise neutral, text never pure black.
+- Fonts that exist on the viewer's machine: Georgia or Cambria for serif
+  titles, Aptos, Calibri or Segoe UI for text. Titles 36-44pt, body 18-24pt,
+  nothing under 14pt, sentence case.
+- Wide, equal margins and one grid on every slide; charts labelled directly
+  with units and source; no 3D, gradients, clip art or emoji icons.
 
 ## 6. Check before delivering
 
-Look at the built deck. Fix everything you find in one batch, and go round
-at most three times:
-
-1. The deck covers what was asked, in a story that leads to the takeaway.
-2. Every slide has one idea and a claim title. The title slide is minimal and
-   the last slide asks for the decision or next step.
-3. Nothing overflows, overlaps or clips, at full screen, in a smaller window
-   or in print. No placeholder, stale or invented content.
-4. One palette, one pairing, one accent, used the same way on every slide.
-   Body text contrast is at least 4.5:1.
-5. Charts and numbers match the source, with units, and every visual renders.
-6. Navigation, the counter, full screen and print (one slide per page) work.
-   Speaker notes are hidden and don't print.
-7. Tell the user what you assumed, any fact you couldn't confirm, and any
-   slide where you cut detail to keep it readable.
+The generator already checks a web deck in a browser. Look once, and fix
+only concrete defects, in one pass: text that overflows or is cut off,
+navigation or print that doesn't work, data that is wrong or missing, or a
+placeholder left in. Don't run cosmetic rewrite rounds. Then tell the user
+what you assumed, any fact you couldn't confirm, and where you cut detail.
 
 ## Editing an existing deck
 
