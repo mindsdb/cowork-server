@@ -59,6 +59,12 @@ Write down, for yourself:
 - **Facts available.** Only the user's material and what you looked up. Never
   invent figures, quotes, customer names, logos or testimonials. When a
   number is missing, say so on the slide or leave the claim out.
+- **Live data.** A deck shows numbers as of a moment: fetch them in the
+  scratchpad, pass them on with the time and source, and label the slide
+  ("NVDA $142.10, as of 14:05 ET, Dec 5, from Yahoo Finance"). A page can't
+  call a data service from the browser, so a deck never "updates itself".
+  When the user wants numbers that keep updating, say so and offer a live
+  dashboard (a full-stack app that polls its backend) next to the deck.
 
 Then the arc. For a persuasive deck: framing, problem, insight, evidence,
 recommendation, next step. For an informational one: overview, then parts,
