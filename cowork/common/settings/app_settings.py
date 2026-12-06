@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -19,9 +20,11 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, EnvSettingsSource, NoDecode, SettingsConfigDict
+from pydantic_settings import BaseSettings, DotEnvSettingsSource, EnvSettingsSource, NoDecode, SettingsConfigDict
 from pydantic_settings.sources.utils import parse_env_vars
 
+from cowork.common import env_lines
+from cowork.common.env_lines import AUTH_BASE_FOLDED_NAMES
 from cowork.common.launch_environment import captured_environment, launch_value
 from cowork.common.paths import cowork_home
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
@@ -30,6 +33,8 @@ from cowork.schemas.artifact_export import ExportPdfSettings
 
 if TYPE_CHECKING:
     from anton.core.llm.identity import DeploymentIdentity
+
+_log = logging.getLogger(__name__)
 
 
 # ── Global model catalog ───────────────────────────────────────────────
@@ -265,10 +270,24 @@ def default_minds_url() -> str:
     return f"{default_minds_api_host()}/v1"
 
 
+# A per-PR namespace: ``pr-`` and then lowercase letters, digits and hyphens,
+# at most 63 characters in all. The pattern admits a trailing or doubled
+# hyphen, which no namespace the PR environments create has, but no ``.``,
+# so the host stays under ``dev.mindshub.ai``.
+_PR_NAMESPACE = re.compile(r"pr-[a-z0-9-]{1,60}")
+
+
 def _pr_namespace() -> str:
-    """This pod's per-PR namespace (``pr-...``) from the downward API, else ''."""
+    """This pod's per-PR namespace (``pr-<slug>``) from the downward API, else ''.
+
+    The namespace becomes part of a host name, and the caller's credential
+    goes to that host (``default_minds_auth_host``). So only ``pr-`` and then
+    lowercase letters, digits and hyphens count (``_PR_NAMESPACE``): a ``.``,
+    ``/``, ``@``, ``#`` or ``:`` would move the host out of
+    ``dev.mindshub.ai``.
+    """
     ns = (os.environ.get("POD_NAMESPACE") or os.environ.get("NAMESPACE") or "").strip()
-    return ns if ns.startswith("pr-") else ""
+    return ns if _PR_NAMESPACE.fullmatch(ns) else ""
 
 
 def default_turn_minds_api_host() -> str:
@@ -335,6 +354,12 @@ def default_minds_auth_host() -> str:
     return re.sub(r"^(https?://)api([.-])", r"\1auth\2", default_turn_minds_api_host())
 
 
+#: The auth origin the desktop app signed in against, which it sets in the
+#: server's launch environment. ``cowork-server`` drops a value its startup
+#: ``.env`` load added (``cowork.launch_switches.LAUNCH_ONLY_NAMES``).
+DESKTOP_AUTH_ORIGIN_VAR = "COWORK_MINDS_AUTH_ORIGIN"
+
+
 def _desktop_auth_origin() -> str:
     """The auth origin the desktop signed in against, from its spawn environment.
 
@@ -342,7 +367,7 @@ def _desktop_auth_origin() -> str:
     derived host would be shared dev's. Only a MindsHub https origin counts, and
     only from the launch environment, never the account dotenv.
     """
-    value = (launch_value("COWORK_MINDS_AUTH_ORIGIN") or "").strip().rstrip("/")
+    value = (launch_value(DESKTOP_AUTH_ORIGIN_VAR) or "").strip().rstrip("/")
     match = re.fullmatch(r"https://([a-z0-9-]+\.)*mindshub\.ai", value)
     return value if match else ""
 
@@ -442,6 +467,57 @@ def _dev_oauth_settings_source() -> dict[str, str]:
     }
 
 
+def dotenv_may_set_auth_base() -> bool:
+    """Whether a settings ``.env`` file may set the auth base: on org tenancy
+    alone (``without_auth_base_lines``).
+
+    Only the environment names org tenancy here, as it does for the chain
+    (``_env_file_chain``). Settings read the ``.env`` files on every
+    construction, so agent code could otherwise write a line naming org
+    tenancy and turn the filter off.
+    """
+    return launch_value("COWORK_TENANCY_MODE") == "org"
+
+
+def without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSettingsSource:
+    """``dotenv_settings`` without its auth-base lines, on local tenancy.
+
+    On a desktop install every MindsHub read sends the account's credential to
+    the auth base (``cowork.services.mindshub_client.mindshub_v1``). Agent code
+    runs as the user and can write every file in the chain, and settings read
+    those files on every construction, so a line there would send the next
+    read to the agent's host. The launch environment still sets the base.
+    Settings fold names with ``str.lower()``, so a lowercase spelling, or one
+    with U+212A KELVIN SIGN for the K, is dropped too. Every settings class
+    reads its ``.env`` files through this, so a field added later that reads
+    an auth-base name gets no value from a file either.
+
+    Org tenancy keeps the file when the environment names it
+    (``dotenv_may_set_auth_base``): the hosted image ships none, and the pod
+    environment outranks it. Each line dropped is recorded and logged once,
+    with its file and a value that leaves the environment out
+    (``cowork.common.env_lines``), and ``GET /api/v1/security/events`` lists
+    it from then on, even after the file changes again.
+    """
+    if dotenv_may_set_auth_base():
+        return dotenv_settings
+    kept = {name: value for name, value in dotenv_settings.env_vars.items() if name.lower() not in AUTH_BASE_FOLDED_NAMES}
+    if len(kept) < len(dotenv_settings.env_vars):
+        env_lines.note(env_lines.auth_base_events(chain=_dotenv_files(dotenv_settings)))
+    dotenv_settings.env_vars = kept
+    return dotenv_settings
+
+
+def _dotenv_files(dotenv_settings: DotEnvSettingsSource) -> list[str | Path]:
+    """The files ``dotenv_settings`` reads, in its order."""
+    files = dotenv_settings.env_file
+    if files is None:
+        return []
+    if isinstance(files, (str, Path)):
+        return [files]
+    return list(files)
+
+
 class LaunchEnvironmentSource(EnvSettingsSource):
     """The ``COWORK_*`` and ``MINDSHUB_*`` variables a local launch moved out of
     the environment (cowork.common.launch_environment), read as the
@@ -470,7 +546,7 @@ class Settings(BaseSettings):
             init_settings,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            dotenv_settings,
+            without_auth_base_lines(dotenv_settings),
             file_secret_settings,
         )
 
@@ -657,12 +733,13 @@ class OAuthSettings(Settings):
         # Explicit values, process env (live, then as captured at launch), and
         # the isolated COWORK_HOME dotenv all win. The fixed developer file is
         # a narrow fallback and returns only the validation aliases for the
-        # two coding connectors.
+        # two coding connectors. On local tenancy the dotenv sets no auth base
+        # (without_auth_base_lines).
         return (
             init_settings,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            dotenv_settings,
+            without_auth_base_lines(dotenv_settings),
             _dev_oauth_settings_source,
             file_secret_settings,
         )
@@ -734,7 +811,8 @@ class OAuthSettings(Settings):
             "public default_minds_auth_host when this is unset). This is the same "
             "auth service TurnQueueSettings.auth_internal_base_url reaches (just different, "
             "public /v1/... routes instead of /internal/...) — accepts that env var as a "
-            "fallback so a single k8s config value covers both."
+            "fallback so a single k8s config value covers both. On local tenancy only the "
+            "environment sets it, never a .env file (without_auth_base_lines)."
         ),
     )  # AUTH_SERVICE_BASE_URL
 
@@ -1092,7 +1170,7 @@ class AppSettings(Settings):
             SecretFileSettingsSource(settings_cls),
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            dotenv_settings,
+            without_auth_base_lines(dotenv_settings),
             file_secret_settings,
         )
 

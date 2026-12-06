@@ -189,6 +189,61 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  launch-tests-desktop:
+    # The desktop app installs this server on a managed CPython 3.13 on
+    # Windows and macOS, while the broad selection runs 3.12 on Linux. The
+    # launch tests check which .env lines a start drops and which hosts the
+    # server then reaches: on Windows os.environ upper-cases each name, so a
+    # spelling such as AUTH_\u017fERVICE_BASE_URL becomes a launch-only name
+    # there, and only a Windows runner runs that start for real.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Choose test evidence directory
+        run: echo "TEST_REPORT_DIR=$RUNNER_TEMP/test-inventory/desktop-launch" >> "$GITHUB_ENV"
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --group dev
+
+      - name: Run launch and host tests
+        # -rs names every skipped test and its reason in the log.
+        run: >-
+          uv run python -m pytest -rs
+          tests/test_launch_switches.py
+          tests/test_mindshub_hosts.py
+          tests/test_launch_environment.py
+          -p scripts.pytest_inventory --test-cohort=desktop-launch
+          --test-inventory="$TEST_REPORT_DIR/inventory.json"
+          --junitxml="$TEST_REPORT_DIR/junit.xml"
+
+      - name: Check and summarize test evidence
+        if: always()
+        run: >-
+          uv run python scripts/test_inventory.py check
+          "$TEST_REPORT_DIR/inventory.json" --junit "$TEST_REPORT_DIR/junit.xml"
+
+      - name: Upload test evidence
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: test-inventory-desktop-launch-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.TEST_REPORT_DIR }}/inventory.json
+            ${{ env.TEST_REPORT_DIR }}/junit.xml
+          if-no-files-found: error
+          retention-days: 14
+
   export-tests-desktop:
     # The desktop app runs on Windows and macOS. On Windows a pinned folder has
     # no directory descriptor and the export's path-segment checks are the

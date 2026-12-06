@@ -1,0 +1,45 @@
+# Which namespaces make a per-PR host (cowork.common.settings.app_settings
+# _pr_namespace). A per-PR pod reads its namespace from the downward API, and
+# the server builds api-<namespace>.dev.mindshub.ai and
+# auth-<namespace>.dev.mindshub.ai from it. Every MindsHub read made for a
+# caller goes to that auth host with the caller's credential
+# (cowork.services.mindshub_client.mindshub_v1).
+#
+# accepted: pr- and then lowercase letters, digits and hyphens, at most 63
+# characters, with the whitespace a mounted value can carry around it. Each
+# gives its per-PR hosts. The PR environments name each namespace
+# pr-<repository>-<number>, with the repository's underscores as hyphens.
+# refused: anything else that starts with pr-. Each gives no per-PR host, so
+# the hosts follow ENV as on any other deployment. A ".", "/", "@", "#" or ":"
+# would move the host itself out of dev.mindshub.ai.
+accepted:
+  - {namespace: pr-42, slug: pr-42}
+  - {namespace: pr-cowork-server-1118, slug: pr-cowork-server-1118}
+  - {namespace: pr-auth-867, slug: pr-auth-867}
+  - {namespace: pr-mindshub-frontend-1651, slug: pr-mindshub-frontend-1651}
+  - {namespace: pr-cowork-1091, slug: pr-cowork-1091}
+  - {namespace: " pr-7\n", slug: pr-7}
+  # A doubled or trailing hyphen, which no PR environment's namespace has,
+  # still keeps the host under dev.mindshub.ai.
+  - {namespace: pr--, slug: pr--}
+  - {namespace: pr-x-, slug: pr-x-}
+  # 63 characters, the longest namespace Kubernetes allows. The host's first
+  # label, auth-<namespace>, is then longer than DNS allows, so the host
+  # doesn't resolve, but it stays under dev.mindshub.ai.
+  - {namespace: pr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, slug: pr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
+refused:
+  - pr-x.attacker.example/
+  - pr-x.attacker.example
+  - pr-x@attacker.example
+  - "pr-x#"
+  - "pr-x:9999"
+  - pr-x/../y
+  - "pr-1\nx"
+  - pr-a b
+  - pr-X
+  - pr-
+  # A repository name's underscore, which the PR environments turn into a
+  # hyphen.
+  - pr-mindshub_frontend-1
+  # 64 characters, one past the longest namespace.
+  - pr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

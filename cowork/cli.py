@@ -3,26 +3,27 @@
 import argparse
 import atexit
 import functools
+import io
 import logging
 import os
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import NoReturn
 
+import truststore
 import uvicorn
 from dotenv import find_dotenv, load_dotenv
 from uvicorn.main import STARTUP_FAILURE
 
 from cowork import app_secret, launch_switches
 from cowork.coding.processes import terminate_descendants
+from cowork.common.env_lines import StartupFile, read_dotenv_text
 from cowork.common.launch_environment import scrub_launch_environment
 from cowork.common.settings.app_settings import (
-    EXPORT_PDF_ENGINE_VAR,
-    EXPORT_RENDER_URL_VAR,
     AppSettings,
     get_app_settings,
     get_export_pdf_settings,
@@ -55,10 +56,37 @@ _STARTED_POLL_SECONDS = 0.05
 _log = logging.getLogger(__name__)
 
 
+def _drop_added_names(*, spawned: Mapping[str, str], folded: Collection[str]) -> list[str]:
+    """Delete each name the startup ``.env`` load added to ``os.environ``
+    whose ``str.lower()`` spelling is in ``folded``, and return them.
+    ``spawned`` is the environment the server started with."""
+    names = [name for name in os.environ if name not in spawned and name.lower() in folded]
+    for name in names:
+        del os.environ[name]
+    return names
+
+
+def _dotenv_disabled() -> bool:
+    """Whether python-dotenv's own switch, ``PYTHON_DOTENV_DISABLED``, turns
+    ``load_dotenv`` off, read as ``dotenv.main._load_dotenv_disabled`` reads
+    it."""
+    return os.environ.get("PYTHON_DOTENV_DISABLED", "").casefold() in {"1", "true", "t", "yes", "y"}
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the server. ``argv`` defaults to ``sys.argv[1:]``, as the
     ``cowork-server`` console script runs it."""
     _parse_arguments(argv)
+    # Every TLS client in this process trusts the operating system's root
+    # store, as well as any roots the client loads itself. IT installs a
+    # corporate root there, and on macOS and Windows nothing adds one without
+    # the user's or an admin's consent. A packaged desktop drops the CA names
+    # it inherited (SCRUBBED_LAUNCH_ENV, src/main/launch-guard.ts in the
+    # cowork repository), because agent code can set them for the app's next
+    # launch, so its server reaches MindsHub through a network that inspects
+    # TLS with the store alone. This comes before anything below builds a TLS
+    # context: a context built earlier keeps Python's own roots.
+    truststore.inject_into_ssl()
     # The environment the server was started with, before the .env file below
     # joins it: settings read it above every .env file, so a .env line for a
     # name set here has no effect.
@@ -80,11 +108,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             app_secret.read_handoff_from_stdin()
         except app_secret.LaunchHandoffError as error:
             raise SystemExit(f"{app_secret.SERVER_REFUSAL_PREFIX}{error}") from None
-    started_with = {name: os.environ.get(name) for name in (EXPORT_PDF_ENGINE_VAR, EXPORT_RENDER_URL_VAR)}
-    # Found once, so the lines checked below come from the file loaded here.
-    # No file found is "", which loads nothing.
-    dotenv_path = find_dotenv()
-    load_dotenv(dotenv_path, override=False)
+    # Found and read once, so the lines checked below are the ones loaded
+    # here: a second read could see other lines, since the file can change in
+    # between and a pipe gives its content once. No file found is "", which
+    # loads nothing, and so does python-dotenv's own off switch, which
+    # load_dotenv would honor before it opened the file.
+    dotenv_path = "" if _dotenv_disabled() else find_dotenv()
+    startup_text = read_dotenv_text(dotenv_path)
+    load_dotenv(stream=io.StringIO(startup_text), override=False)
+    startup = StartupFile.parse(path=dotenv_path, text=startup_text) if dotenv_path else None
     # Settings fold environment names with str.lower() and keep the last of
     # two spellings, which is the one load_dotenv just added. A settings
     # object built from here on reads the environment again: each turn's
@@ -92,25 +124,48 @@ def main(argv: Sequence[str] | None = None) -> None:
     # line would win over the ANTON_ANALYTICS_ENABLED=false the desktop app
     # sets when usage events are off. Drop each name the file spells in
     # another case than a started name; the lifespan logs the names.
-    spawned_names = {name.lower() for name in spawned}
-    dropped = [name for name in os.environ if name not in spawned and name.lower() in spawned_names]
-    for name in dropped:
-        del os.environ[name]
+    dropped = _drop_added_names(spawned=spawned, folded={name.lower() for name in spawned})
     launch_switches.record_dropped_names(names=dropped)
-    # Whatever reads these variables from here on sees the PDF settings the
-    # server started with, as does the copy the scrub below captures.
-    for name, value in started_with.items():
-        if value is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = value
+    # The server takes these names from the environment it started with alone
+    # (launch_switches.LAUNCH_ONLY_NAMES): the PDF export settings, the
+    # MindsHub auth base and the desktop's auth origin, ENV and the namespace,
+    # the publish host and its TLS check, the proxy and CA settings, the TLS
+    # key log and the OpenSSL config. Drop each one the file added, in any
+    # spelling. load_dotenv never overwrote a started value, so whatever reads
+    # them from here on, the copy the scrub below captures included, sees the
+    # launch environment's.
+    #
+    # Only the launch environment names org tenancy for the auth-base filter
+    # (app_settings.dotenv_may_set_auth_base), which reads the environment
+    # from here on: an org tenancy the file added would let every settings
+    # .env file set the auth base again. Drop it in any spelling too.
+    # Settings still read a tenancy from the files in their chain, and the
+    # start lists the line when the file is outside it
+    # (launch_switches.find_launch_only_lines).
+    _drop_added_names(
+        spawned=spawned,
+        folded=launch_switches.LAUNCH_ONLY_FOLDED_NAMES | {launch_switches.TENANCY_FOLDED_NAME},
+    )
     settings = get_app_settings()
-    # The files settings read, and the one load_dotenv loaded.
-    env_files = list(AppSettings.model_config.get("env_file") or ())
-    if dotenv_path:
-        env_files.append(dotenv_path)
+    # anton's own settings read some ANTON_* names from their own chain
+    # (launch_switches.find_launch_only_lines). Imported here, as the server
+    # imports it anyway, after the drops above.
+    from anton.config.settings import AntonSettings
+
+    # The files settings read. The one load_dotenv loaded is checked as well,
+    # from the text it loaded.
+    settings_files = list(AppSettings.model_config.get("env_file") or ())
     launch_switches.record_ignored_lines(
-        lines=launch_switches.find_ignored_lines(environ=spawned, files=env_files)
+        lines=launch_switches.find_ignored_lines(environ=spawned, files=settings_files, startup=startup)
+    )
+    launch_switches.record_launch_only_lines(
+        lines=launch_switches.find_launch_only_lines(
+            environ=spawned,
+            chain=settings_files,
+            startup=startup,
+            anton_chain=list(AntonSettings.model_config.get("env_file") or ()),
+        ),
+        chain=settings_files,
     )
     # The desktop app always runs local tenancy, so a hand-off start whose
     # settings name org tenancy got that from the .env file, which agent code
