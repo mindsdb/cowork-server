@@ -54,16 +54,13 @@ def _lock_path(artifacts_base: Path, slug: str) -> Path:
     HTTP route resolved, so it must be one plain path component: anything
     that could name another place (a separator, `.` or `..`, a NUL) is
     refused with ValueError, and the lock stays inside the locks folder."""
-    if (
-        not isinstance(slug, str)
-        or not slug
-        or slug in (".", "..")
-        or "\0" in slug
-        or os.path.basename(slug) != slug
-        or "\\" in slug
-    ):
+    if not isinstance(slug, str):
         raise ValueError("Invalid artifact slug for a publish lock")
-    return Path(artifacts_base) / LOCKS_DIRNAME / f"{slug}.lock"
+    # The path is built from the basename, never from the slug as given.
+    name = os.path.basename(slug)
+    if not name or name != slug or name in (".", "..") or "\0" in name or "\\" in name:
+        raise ValueError("Invalid artifact slug for a publish lock")
+    return Path(artifacts_base) / LOCKS_DIRNAME / f"{name}.lock"
 
 
 def _create_exclusive(path: Path) -> bool:
