@@ -142,8 +142,8 @@ wheels = [
 
 [[package]]
 name = "anton-agent"
-version = "2.26.12.4.1rc4.dev4+gca24f2502"
-source = { git = "https://github.com/mindsdb/anton?branch=jorge%2Feng-5106-world-class-decks#ca24f250242698b458344dfaad9da5779c5648bc" }
+version = "2.26.12.4.1rc4.dev5+gbaf661709"
+source = { git = "https://github.com/mindsdb/anton?branch=jorge%2Feng-5106-world-class-decks#baf6617096811e511099164c22f9cccea66e85cc" }
 dependencies = [
     { name = "anthropic" },
     { name = "anyio" },
