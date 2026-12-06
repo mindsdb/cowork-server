@@ -407,21 +407,18 @@ def _follows_edits(scope: TenantScope | None) -> bool:
     return bool(getattr(scope, "org_mode", False))
 
 
-def _has_published_page(folder: Path) -> bool:
-    """Whether the artifact has a published page that follows its edits: a
-    `.published.json` entry with a report id that was not unpublished. Only
-    decides whether the bar says "Publishing"; _sync_live_artifact decides
-    the rest."""
-    from cowork.services.artifacts import load_published_map
+def _has_published_page(folder: Path, *, org_mode: bool) -> bool:
+    """Whether the artifact has a published page to follow its edits. Only
+    decides whether the bar says "Publishing": the same check
+    _sync_live_artifact makes first (publish.published_artifact_access),
+    which raises for a draft."""
+    from cowork.services.publish import published_artifact_access
 
     try:
-        entries = load_published_map(folder).values()
+        published_artifact_access(folder, artifacts_base=folder.parent, org_mode=org_mode)
     except Exception:
         return False
-    return any(
-        isinstance(entry, dict) and entry.get("report_id") and entry.get("published") is not False
-        for entry in entries
-    )
+    return True
 
 
 def _done(
@@ -749,7 +746,9 @@ class QuickEditRun:
                 if (
                     revision is not None
                     and _follows_edits(self.scope)
-                    and await run_efs(partial(_has_published_page, self.folder), scope=self.scope)
+                    and await run_efs(
+                        partial(_has_published_page, self.folder, org_mode=True), scope=self.scope,
+                    )
                 ):
                     # A published page follows the edit, as after a save: the
                     # same change from the source editor goes live at once.
