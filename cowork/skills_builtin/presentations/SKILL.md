@@ -119,7 +119,8 @@ dashboard grid.
 
 Then call `generate_artifact` with a request that carries:
 
-1. that it is a slide presentation, and the number of slides;
+1. that it is a slide presentation, and the number of slides, each of which
+   fits the screen without scrolling;
 2. the audience, setting, tone and takeaway;
 3. the palette and type pairing by name (or the user's brand), and the look
    to avoid;
@@ -140,9 +141,11 @@ You write a .pptx yourself, so the design is yours to apply:
 ## 6. Check before delivering
 
 The generator already checks a web deck in a browser. Look once, and fix
-only concrete defects, in one pass: text that overflows or is cut off,
-navigation or print that doesn't work, data that is wrong or missing, or a
-placeholder left in. Don't run cosmetic rewrite rounds. Then tell the user
+only concrete defects, in one pass: text that overflows or is cut off, a
+slide taller than the screen (each slide must fit the window's height, so
+nobody scrolls up or down to read it; split a slide that doesn't fit rather
+than shrink its text), navigation or print that doesn't work, data that is
+wrong or missing, or a placeholder left in. Don't run cosmetic rewrite rounds. Then tell the user
 what you assumed, any fact you couldn't confirm, and where you cut detail.
 
 ## Editing an existing deck

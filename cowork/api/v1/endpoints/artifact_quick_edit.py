@@ -74,6 +74,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from cowork.api.v1.endpoints import artifact_workspace
 from cowork.api.v1.endpoints.artifact_workspace import ArtifactIdDep, ScopeDep, _not_found_detail, _owner_workspace
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
 from cowork.common.settings.app_settings import get_app_settings
@@ -398,6 +399,31 @@ def _check_json(check: Any) -> dict | None:
     }
 
 
+def _follows_edits(scope: TenantScope | None) -> bool:
+    """Whether a published page follows a quick edit by itself: in MindsHub
+    mode, where every change is published for the person. Desktop instead
+    opens the review of the change, with Publish this change and Keep as
+    draft (ENG-4409), and publishes nothing on its own."""
+    return bool(getattr(scope, "org_mode", False))
+
+
+def _has_published_page(folder: Path) -> bool:
+    """Whether the artifact has a published page that follows its edits: a
+    `.published.json` entry with a report id that was not unpublished. Only
+    decides whether the bar says "Publishing"; _sync_live_artifact decides
+    the rest."""
+    from cowork.services.artifacts import load_published_map
+
+    try:
+        entries = load_published_map(folder).values()
+    except Exception:
+        return False
+    return any(
+        isinstance(entry, dict) and entry.get("report_id") and entry.get("published") is not False
+        for entry in entries
+    )
+
+
 def _done(
     *,
     status_: str,
@@ -407,6 +433,7 @@ def _done(
     changed: list[str] | None = None,
     check: dict | None = None,
     edit_id: str | None = None,
+    published: bool | None = None,
     started: float,
 ) -> str:
     return sse_frame("done", {
@@ -420,6 +447,10 @@ def _done(
         # edit applied and its undo was kept.
         "editId": edit_id,
         "undoable": edit_id is not None,
+        # A published artifact's page follows the edit, as after a save
+        # (_sync_live_artifact): True once it went out, False when it
+        # failed, None for a draft that isn't published.
+        "published": published,
         "ms": _ms(started),
     })
 
@@ -443,6 +474,9 @@ class QuickEditRun:
     base_revision_id: str
     started: float
     lock_key: str
+    # The artifact's project, for republishing a published artifact's page
+    # once the edit lands.
+    project_id: str | None = None
     broker: PreviewCheckBroker = preview_checks
     # The bar's images as ``(base64, media type)``, checked; sent to the
     # editor's model with the request (quick_edit.with_request_images).
@@ -709,9 +743,20 @@ class QuickEditRun:
                 status_ = "failed"
             changed = [str(path) for path in (getattr(result, "changed", None) or [])]
             summary = str(getattr(result, "summary", "") or "")
-            revision = edit_id = None
+            revision = edit_id = published = None
             if status_ == "applied":
                 revision, edit_id = await self._save(result, before)
+                if (
+                    revision is not None
+                    and _follows_edits(self.scope)
+                    and await run_efs(partial(_has_published_page, self.folder), scope=self.scope)
+                ):
+                    # A published page follows the edit, as after a save: the
+                    # same change from the source editor goes live at once.
+                    emit(sse_frame("progress", {"stage": "publishing"}))
+                    published = await asyncio.shield(
+                        artifact_workspace._sync_live_artifact(self.scope, self.folder, project_id=self.project_id)
+                    )
                 if self.body.conversationId is not None:
                     await quick_edit_service.record_quick_edit_in_conversation(
                         self.scope,
@@ -736,6 +781,7 @@ class QuickEditRun:
                 changed=changed,
                 check=_check_json(getattr(result, "check", None)),
                 edit_id=edit_id,
+                published=published,
                 started=self.started,
             ))
         except asyncio.CancelledError:
@@ -815,7 +861,7 @@ async def quick_edit_artifact(
         images = [decode_request_image(image.data) for image in body.images]
     except ImageRefused as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    _source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
+    source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
     model, reasoning_effort = await _model_choice(request, scope, body)
 
     lock_key = _lock_key(scope, artifact_id)
@@ -868,6 +914,7 @@ async def quick_edit_artifact(
         base_revision_id=begun["revision"]["id"],
         started=started,
         lock_key=lock_key,
+        project_id=getattr(source, "project_id", None),
     )
     try:
         return StreamingResponse(
@@ -903,7 +950,7 @@ async def undo_quick_edit(
     ten are).
     """
     await require_product_permission(scope, "artifact.manage")
-    _source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
+    source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
     lock_key = _lock_key(scope, artifact_id)
     if not quick_edit_service.quick_edit_locks.acquire(lock_key):
         raise HTTPException(
@@ -929,6 +976,11 @@ async def undo_quick_edit(
                 await quick_edit_service.record_undo_in_conversation(
                     scope, conversation_id=conversation_uuid, edit_id=edit_id,
                 )
+        # The published page goes back too, as after a revision restore.
+        undone["published"] = (
+            await artifact_workspace._sync_live_artifact(scope, folder, project_id=getattr(source, "project_id", None))
+            if undone.get("revision") and _follows_edits(scope) else None
+        )
         return undone
     except artifact_quick_edits.QuickEditFilesChanged as exc:
         raise HTTPException(
