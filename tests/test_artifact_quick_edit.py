@@ -1656,3 +1656,23 @@ def test_the_quick_reply_is_detected_from_the_installed_anton(monkeypatch):
     monkeypatch.setattr(router, "route_request", route_request)
     api = quick_edit_service.anton_quick_edit()
     assert api.answer_request is answer_request and "allow_reply" in api.route_extras and api.can_reply
+
+
+def test_a_full_stack_app_whose_primary_names_nothing_can_be_edited(client, fake_anton, artifact):
+    # Registered as a page ("index.html"), built as a full-stack app: its page
+    # is static/index.html. The edit runs on that page, not "source not found".
+    folder, _metadata, artifact_id = artifact
+    (folder / "index.html").unlink()
+    (folder / "static").mkdir()
+    (folder / "static" / "index.html").write_text(ORIGINAL, encoding="utf-8")
+    (folder / "backend.py").write_text("def handler(*a): return {}\n", encoding="utf-8")
+
+    async def edit(f, checker, on_progress):
+        (f / "static" / "index.html").write_text(EDITED, encoding="utf-8")
+        return QuickEditResult("applied", ["static/index.html"], "Made it blue.")
+
+    fake_anton.edit = edit
+    response = post(client, artifact_id)
+    assert response.status_code == 200, response.text
+    assert events_of(response.text)[-1][1].get("revisionId")
+    assert (folder / "static" / "index.html").read_text() == EDITED
