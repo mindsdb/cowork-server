@@ -152,7 +152,7 @@ SKILL_ARCHIVE_TOO_MANY_FILES = "This skill archive holds too many files."
 # Desktop seeding (unkeyed store, DB sentinel) lives in migrations.py and shares
 # this version; org seeding (per-org store, file marker) is a SkillService method.
 BUILTIN_SKILLS_DIR = Path(__file__).parent.parent / "skills_builtin"
-BUILTIN_SKILLS_VERSION = 4
+BUILTIN_SKILLS_VERSION = 6
 # Versioned identity manifest. Authorization must not depend on the packaged
 # directory being readable: an incomplete image must not make an existing
 # shared-volume copy mutable.
