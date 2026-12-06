@@ -67,7 +67,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from _hosted_command import graceful_shutdown_seconds, hosted_command, image_cmd
+from _hosted_command import graceful_shutdown_seconds, hosted_command, image_cmd, image_env
 from cowork.common.settings.app_settings import AppSettings, TurnQueueSettings
 from cowork.services.connectors.datasource_capabilities import DatasourceManifest, load_datasource_capabilities
 
@@ -417,6 +417,41 @@ def test_the_image_command_is_the_final_stages_last_cmd(monkeypatch, tmp_path):
     monkeypatch.setattr("_hosted_command.DOCKERFILE", dockerfile)
 
     assert image_cmd() == ["final", "--timeout-graceful-shutdown", "20"]
+
+
+def test_the_image_bounds_mallocs_arenas():
+    """Without a bound, glibc keeps up to 8 arenas per CPU the pod sees, each
+    holding the memory its threads freed, and a hosted pod climbs to its limit
+    between deploys (the Dockerfile's ENV comment has the prod numbers)."""
+    arenas = image_env().get("MALLOC_ARENA_MAX")
+    assert arenas is not None, "the image no longer sets MALLOC_ARENA_MAX"
+    assert arenas.isdigit() and 1 <= int(arenas) <= 4, f"MALLOC_ARENA_MAX={arenas!r} is not a small bound"
+
+
+@pytest.mark.parametrize("values", RENDERED, ids=lambda p: p.name)
+def test_no_values_file_replaces_the_images_arena_bound(values):
+    """A container env entry replaces the image's ENV, so a values file could
+    drop the bound with no change to the Dockerfile."""
+    assert "MALLOC_ARENA_MAX" not in [entry.name for entry in _env(values)], f"{values.name} sets MALLOC_ARENA_MAX"
+
+
+def test_the_image_env_is_the_final_stages_and_skips_comments(monkeypatch, tmp_path):
+    """Docker sets only the final stage's ENV, joins continuation lines and
+    drops comment lines inside them, so a comment naming the setting must
+    never count as setting it."""
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        "FROM python AS builder\n"
+        "ENV MALLOC_ARENA_MAX=9\n"
+        "FROM python AS final\n"
+        "# ENV MALLOC_ARENA_MAX=2\n"
+        'ENV PATH="/app/.venv/bin:$PATH" \\\n'
+        "    # MALLOC_ARENA_MAX=3 \\\n"
+        "    HOME=/home/app\n"
+    )
+    monkeypatch.setattr("_hosted_command.DOCKERFILE", dockerfile)
+
+    assert image_env() == {"PATH": "/app/.venv/bin:$PATH", "HOME": "/home/app"}
 
 
 @pytest.mark.parametrize("values", RENDERED, ids=lambda p: p.name)
