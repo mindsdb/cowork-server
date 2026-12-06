@@ -249,6 +249,10 @@ artifacts = ["cowork/services/pdf_viewer/pdfjs/"]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
 
+[tool.uv.sources]
+# DEV ENV ONLY (ENG-5126): the anton branch under test. Never merge.
+anton-agent = { git = "https://github.com/mindsdb/anton", branch = "jorge/eng-5106-world-class-decks" }
+
 [tool.uv]
 # uv reinstalls the editable project, and so reruns hatch_build.py, only when
 # a cache key changes; the pdf.js pin lives in fetch_pdfjs.py.
