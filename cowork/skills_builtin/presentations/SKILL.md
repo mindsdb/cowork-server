@@ -63,8 +63,10 @@ Write down, for yourself:
   scratchpad, pass them on with the time and source, and label the slide
   ("NVDA $142.10, as of 14:05 ET, Dec 5, from Yahoo Finance"). A page can't
   call a data service from the browser, so a deck never "updates itself".
-  When the user wants numbers that keep updating, say so and offer a live
-  dashboard (a full-stack app that polls its backend) next to the deck.
+  When the user wants numbers that keep updating, say so. Where you can
+  build full-stack apps, offer a live dashboard (a full-stack app that polls
+  its backend) next to the deck; otherwise, that asking again or a scheduled
+  task refreshes the numbers.
 
 Then the arc. For a persuasive deck: framing, problem, insight, evidence,
 recommendation, next step. For an informational one: overview, then parts,
