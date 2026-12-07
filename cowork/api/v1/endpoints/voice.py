@@ -31,7 +31,7 @@ from cowork.common.settings.user_settings import get_user_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
-from cowork.principal import mindshub_credential
+from cowork.principal import hub_credential_for, mindshub_credential
 from cowork.services import voice, voice_operator
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
@@ -55,10 +55,12 @@ _ZDR_MESSAGES = {
 
 
 async def _zdr_state(request: Request, scope: TenantScope) -> ZdrState:
-    """The caller's org's ZDR, read with their own credential; any voice use goes ahead only on OFF."""
+    """The caller's org's ZDR, read with their own credential; any voice use goes ahead only on OFF.
+    On the web that is the gateway-checked bearer, never a client-set header for another org."""
+    bearer = hub_credential_for(request, org_mode=scope.org_mode, org_id=scope.org_id)
     try:
         return await zdr_state(
-            bearer_token=mindshub_credential(request), org_id=scope.org_id or "", user_id=scope.user_id or "",
+            bearer_token=bearer, org_id=scope.org_id or "", user_id=scope.user_id or "",
         )
     except Exception:
         logger.warning("voice: couldn't read ZDR, so voice is off", exc_info=True)

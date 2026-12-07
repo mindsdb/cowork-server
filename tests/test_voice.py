@@ -334,3 +334,21 @@ def test_person_memory_is_empty_when_memory_mode_is_off_alone(monkeypatch):
 
     assert endpoint._person_memory(LOCAL_SCOPE) == {}
     assert reads == []
+
+
+@pytest.mark.parametrize(("org_mode", "asked"), [(True, "org-a-jwt"), (False, "org-b-jwt")])
+async def test_zdr_is_read_for_the_requests_own_org(zdr, org_mode, asked):
+    # On the web a client-set header for another org must not answer ZDR; the desktop sends only that header.
+    from starlette.requests import Request
+
+    import cowork.api.v1.endpoints.voice as endpoint
+    from cowork.db.scoped import TenantScope
+
+    request = Request({"type": "http", "headers": [
+        (b"authorization", b"Bearer org-a-jwt"), (b"x-mindshub-authorization", b"Bearer org-b-jwt"),
+    ]})
+    scope = TenantScope(org_mode=org_mode, org_id="org-a" if org_mode else None, user_id="u")
+
+    await endpoint._zdr_state(request, scope)
+
+    assert zdr.asked == [asked]

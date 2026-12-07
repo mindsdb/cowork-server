@@ -220,9 +220,10 @@ def zdr_off(monkeypatch):
     from cowork.harnesses.anton_harness import harness
     from cowork.services import mindshub_zdr
 
-    state = SimpleNamespace(on=False)
+    state = SimpleNamespace(on=False, bearers=[])
 
     async def _browser_zdr_on(**kwargs):
+        state.bearers.append(kwargs.get("org_bearer"))
         return bool(state.on)
 
     async def _browser_zdr_state(**kwargs):
@@ -903,6 +904,14 @@ def test_on_the_web_only_an_organization_admin_may_set_up_a_decisions_model(web_
     )
     admin = web_client.get("/api/v1/browse/status", headers=_as("alice")).json()
     assert admin["can_set_decisions_model"] is True
+
+
+def test_on_the_web_zdr_is_read_with_the_gateway_checked_bearer(web_client, router, mindshub, decisions, zdr_off):
+    # A client-set header for another of the caller's orgs must not answer ZDR for this one.
+    headers = {**_as("alice"), "X-MindsHub-Authorization": "Bearer jwt-other-org"}
+    assert web_client.get("/api/v1/browse/status", headers=headers).status_code == 200
+    assert web_client.post("/api/v1/browse/provision", headers=headers).status_code == 200
+    assert zdr_off.bearers == ["jwt-alice", "jwt-alice"]
 
 
 def test_web_status_is_unavailable_off_mindshub_and_asks_nothing(web_client, nothing_goes_out, decisions):
