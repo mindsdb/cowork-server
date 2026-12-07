@@ -31,11 +31,19 @@ jobs:
         run: uv sync --locked --group dev
 
       - name: Run the full unit suite on macOS
-        run: >-
-          uv run --locked python -m pytest tests/ --ignore=tests/integration -n 4 -q -rs
-          -p scripts.pytest_inventory --test-cohort=macos-unit
-          --test-inventory="$RUNNER_TEMP/macos-unit/inventory.json"
-          --junitxml="$RUNNER_TEMP/macos-unit/junit.xml"
+        timeout-minutes: 55
+        shell: bash
+        run: |
+          report_dir="$RUNNER_TEMP/macos-unit"
+          mkdir -p "$report_dir"
+          # A timed-out case fails and the worker continues. If it cannot handle
+          # a signal, dump its stacks and let xdist replace the stuck worker.
+          uv run --locked python -m pytest tests/ --ignore=tests/integration -n 4 -v -rs --tb=short \
+            --timeout=180 --timeout-method=signal \
+            -o faulthandler_timeout=300 -o faulthandler_exit_on_timeout=true \
+            -p scripts.pytest_inventory --test-cohort=macos-unit \
+            --test-inventory="$report_dir/inventory.json" --junitxml="$report_dir/junit.xml" \
+            2>&1 | tee "$report_dir/pytest.log"
 
       - name: Check the inventory and require the native cases to pass
         if: always()

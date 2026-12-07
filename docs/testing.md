@@ -2,6 +2,8 @@
 
 The broad collection and Linux shards upload their evidence on both success and failure so downstream validation can consume it. The full macOS and both desktop export jobs also upload their inventory and JUnit on success and failure. The combined Linux and disposable-service archives upload on failure when reports are available. All jobs still generate and validate their reports on successful runs, and the broad aggregate still reports combined coverage. Uploaded artifacts remain available for 14 days; their names include the cohort, workflow run ID and producing attempt, plus the runner OS for desktop export. Test exit status and complete, consistent evidence determine success. Each execution job runs its selection once per producing attempt.
 
+The macOS artifact includes a live pytest log with case IDs. An individual test has three minutes to finish. If it still holds the worker after five minutes, pytest dumps its stacks and xdist replaces the worker. The test step has a separate deadline so the job can upload the log even if pytest cannot finalize JUnit and inventory.
+
 ## Which tests run
 
 | Cohort | Existing command/selection | Execution |
