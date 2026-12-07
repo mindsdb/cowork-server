@@ -2431,6 +2431,12 @@ def publish_artifact(
                 # folder with no editable source.
                 "published_revision_id": published_revision_id,
                 "published": True,
+                # The address above is the one the upload service hands out
+                # now: its link where it has one. An entry without this field
+                # predates the check, and autopublish publishes it once more
+                # so an address from before the artifact hosts becomes the
+                # app's link (artifact_autopublish.has_current_link).
+                "link_checked": True,
                 **owner_side,
             }
             if password_hash:

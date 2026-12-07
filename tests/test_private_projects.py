@@ -223,7 +223,7 @@ def test_a_second_own_general_is_refused_by_the_database(db):
     assert alice.own_default_or_none().id == mine.id
 
 
-def test_the_orgs_general_stays_shared_with_everyone_as_org_general(db):
+def test_the_orgs_general_stays_shared_with_everyone(db):
     org_general = _svc(db, None).ensure_general_for_scope()
     assert org_general.name == GENERAL_PROJECT
     for user in (ALICE, BOB):
@@ -231,7 +231,6 @@ def test_the_orgs_general_stays_shared_with_everyone_as_org_general(db):
         assert GENERAL_PROJECT in _names(svc)
         audience = project_access.project_audience(svc.session, org_general)
         assert audience.org_allowed and audience.owner_user_id is None
-        assert project_access.display_label_for(org_general, audience) == "org-general"
     assert _svc(db, ALICE).is_immutable_default(org_general)
 
 
@@ -727,13 +726,16 @@ def test_the_listing_carries_access_display_label_and_the_own_general(client, or
     assert created["access"]["mode"] == "private"
 
 
-def test_an_org_wide_project_reads_as_org_name_and_hides_its_audience_from_others(client, org):
+def test_an_org_wide_project_reads_as_its_name_and_hides_its_audience_from_others(client, org):
+    """ENG-5106: an org-wide project reads as its own name, with no `org-`
+    prefix; `access` says it is shared with everyone."""
     created = _create(client, org, ALICE, "Roadmap")
     _share_row(org, created["id"], ALICE, everyone=True, users=[CAROL], notice=True)
 
     alices = {p["id"]: p for p in _listed(client, org, ALICE)}[created["id"]]
     bobs = {p["id"]: p for p in _listed(client, org, BOB)}[created["id"]]
-    assert alices["display_label"] == bobs["display_label"] == "org-Roadmap"
+    assert alices["display_label"] == bobs["display_label"] == "Roadmap"
+    assert bobs["access"]["mode"] == "org"
     assert alices["access"]["allowed_user_ids"] == [CAROL]
     assert alices["access"]["shared_notice"] is True
     assert bobs["access"] == {

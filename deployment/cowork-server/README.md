@@ -220,6 +220,16 @@ File and attachment uploads copy to storage in 1 MiB chunks. In hosted multipart
 
 In every mode, importing a skill returns HTTP 413 if the ZIP central directory exceeds 4 MiB or its `SKILL.md` exceeds 2 MiB. The server checks those limits before opening the directory with the ZIP parser or parsing the Markdown. Stored, Deflate, BZIP2, and LZMA members are supported. An LZMA member returns 413 when both its declared dictionary and its expanded size exceed 16 MiB. Repack that archive with a smaller dictionary or Deflate.
 
+## Memory
+
+
+Each pod runs one uvicorn process with a 1Gi memory limit and request (`resources` in `values.yaml`). The image sets `MALLOC_ARENA_MAX=2` (`Dockerfile`, final stage). Without it, glibc gives each new thread its own malloc arena, up to 8 per CPU the process sees, and a pod sees its node's CPUs rather than its CPU limit. FastAPI's worker threads and `asyncio.to_thread` keep making threads, and each arena keeps the memory its threads freed. On 5 Dec 2026, a prod pod with 15 live threads held 619MB of its 1Gi in 27 thread-arena heaps. Its memory rose at each busy hour, held flat overnight, and reached 96% of the limit two days after its deploy. With two arenas, every thread reuses the same freed memory. On the image's base, a script that ran 12 rounds of 12 short-lived allocating threads ended at 683MB with no bound and at 474MB with `MALLOC_ARENA_MAX=2`, holding the same live objects.
+
+A values file never sets `MALLOC_ARENA_MAX`, since a container env entry replaces the image's. `tests/test_chart_values.py` pins the image's bound and checks that no values file sets it.
+
+To see where a pod's memory sits, read `/proc/1/smaps` in its container. Each heap of a thread arena is an `rw-p` region followed by a `---p` region that together span 64MB, and an arena grows more heaps as it fills. The `[heap]` region is the main arena. `memory.events` in `/sys/fs/cgroup/` counts how often the pod reached its limit (`max`) and how often the kernel killed it (`oom_kill`).
+
+
 ## Probes
 
 The kubelet probes two routes, and neither reads the database, the file store or settings. A probe that can fail for an outside reason turns that outage into a pod restart, or into every replica leaving the service at once.
