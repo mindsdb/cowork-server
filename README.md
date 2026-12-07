@@ -68,7 +68,9 @@ The existing CI jobs retain case inventories, phase timings and JUnit results. S
 make test/unit
 ```
 
-`make test/unit`, `make test/unit/coverage` and `make coverage/html` run the unit tests in parallel, one pytest-xdist worker per logical CPU, and CI runs the same target. Each worker is its own process with its own temporary database and `COWORK_HOME`. Set `PYTEST_WORKERS` to choose the number of workers, or `0` to run serially, for example `make test/unit PYTEST_WORKERS=0`. A plain `uv run --locked pytest` runs serially. A test that passes alone but fails in a parallel run usually depends on state an earlier test left in the process; rerun it serially with the tests that ran before it on the same worker (`-v` names the worker).
+`make test/unit`, `make test/unit/coverage` and `make coverage/html` run the unit tests in parallel, one pytest-xdist worker per logical CPU. CI runs the broad selection across four Linux shards. Every pull request to `staging` also runs the full selection in the `macos-unit-tests` job. Each worker is its own process with its own temporary database and `COWORK_HOME`. Set `PYTEST_WORKERS` to choose the number of workers, or `0` to run serially, for example `make test/unit PYTEST_WORKERS=0`. A plain `uv run --locked pytest` runs serially. A test that passes alone but fails in a parallel run usually depends on state an earlier test left in the process; rerun it serially with the tests that ran before it on the same worker (`-v` names the worker).
+
+The macOS job requires nine cases to pass on their native filesystem and engine. The Windows desktop job requires the open-file replacement case to pass. Both jobs retain the inventory and JUnit results for successful and failed runs. The coding HTTP tests use a real desktop bearer and window proof from a synthetic launch handoff to check approvals, questions, and all three streams.
 
 Tests use an isolated in-memory database and temporary directories — no side effects on your local `~/.cowork/` data.
 

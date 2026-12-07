@@ -206,8 +206,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        include:
+          - os: windows-latest
+            native-case: tests/test_project_file_import.py::test_on_windows_a_file_open_elsewhere_refuses_the_import_and_changes_nothing
+          - os: macos-latest
+            native-case: ""
     runs-on: ${{ matrix.os }}
+    env:
+      NATIVE_CASE: ${{ matrix.native-case }}
     timeout-minutes: 30
     steps:
       - name: Keep line endings as committed
@@ -248,6 +254,7 @@ jobs:
           tests/test_skill_upload_limits.py::test_an_md_upload_past_the_skill_md_bound_answers_413_and_one_at_it_imports
           tests/test_skill_upload_limits.py::test_a_zip_whose_skill_md_is_at_the_bound_imports
           tests/test_skill_upload_limits.py::test_plain_upload_stages_the_original_bytes_at_the_limit
+          ${NATIVE_CASE:+"$NATIVE_CASE"}
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"
           --junitxml="$TEST_REPORT_DIR/junit.xml"
@@ -257,9 +264,10 @@ jobs:
         run: >-
           uv run python scripts/test_inventory.py check
           "$TEST_REPORT_DIR/inventory.json" --junit "$TEST_REPORT_DIR/junit.xml"
+          ${NATIVE_CASE:+--require-passed "$NATIVE_CASE"}
 
       - name: Upload test evidence
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
           name: test-inventory-desktop-export-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}

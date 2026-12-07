@@ -17,7 +17,7 @@ from coverage.exceptions import CoverageException
 
 from scripts.blocking_guard_evidence import sidecar
 from scripts.pytest_inventory import source_identity
-from scripts.test_inventory import Report, compare, preserve, read_report, summary, validate, validate_junit
+from scripts.test_inventory import Report, compare, main, preserve, read_report, summary, validate, validate_junit
 from scripts.test_shards import aggregate, latest_artifact, partition
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -140,6 +140,29 @@ def test_unexpected():
     assert result.returncode == 0
     calls = [event for event in report["phases"] if event["phase"] == "call"]
     assert [(event["outcome"], event["xfail"]) for event in calls] == [("skipped", True), ("passed", True)]
+
+
+def test_required_case_must_execute_and_pass_every_phase(inventory_suite):
+    _, run = inventory_suite
+    result, _, path = run(source="""
+import pytest
+
+def test_pass(): pass
+
+@pytest.mark.skip(reason="native prerequisite unavailable")
+def test_skip(): pass
+
+@pytest.mark.xfail(reason="expected failure")
+def test_xfail(): assert False
+
+@pytest.mark.xfail(reason="unexpected pass")
+def test_xpass(): pass
+""")
+    assert result.returncode == 0
+    check = ["check", str(path), "--require-passed", "test_sample.py::test_pass"]
+    assert main(check) == 0
+    for case in ("missing", "skip", "xfail", "xpass"):
+        assert main([*check, "--require-passed", f"test_sample.py::test_{case}"]) == 1
 
 
 @pytest.mark.parametrize("args,source", [
