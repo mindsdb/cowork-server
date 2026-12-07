@@ -385,10 +385,14 @@ def test_a_turn_keeps_the_first_zdr_state_it_read():
     assert lifecycle.zdr is ZdrState.OFF
 
 
-async def test_a_permissions_read_records_the_orgs_zdr_for_pushes(monkeypatch):
+@pytest.mark.parametrize(("answered_for", "recorded"), [(ORG, True), ("org-other", False), (None, False)])
+async def test_a_permissions_read_records_the_orgs_zdr_for_pushes(monkeypatch, answered_for, recorded):
+    # Recorded only when MindsHub answered for this org, not for a bearer of another org.
     from cowork.services.mindshub_client import MindsHubAnswer, MindsHubReply
 
     browser = {"permitted": True, "enabled": True, "daily_bytes": 1, "disabled_reason": None}
+    if answered_for:
+        browser["organization_id"] = answered_for
     payload = {"permissions": [], "browser": browser, "zdr_mode": "off"}
 
     async def reply(path, bearer):
@@ -399,7 +403,7 @@ async def test_a_permissions_read_records_the_orgs_zdr_for_pushes(monkeypatch):
     try:
         assert hooks.push_zdr_on(ORG) is True
         await mindshub_teams.fetch_mindshub_permissions(bearer_token="jwt", org_id=ORG, user_id=OWNER)
-        assert hooks.push_zdr_on(ORG) is False
+        assert hooks.push_zdr_on(ORG) is (not recorded)
     finally:
         mindshub_teams.reset_caches_for_tests()
 

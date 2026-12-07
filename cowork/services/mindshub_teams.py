@@ -337,7 +337,8 @@ async def fetch_mindshub_permissions(*, bearer_token: str, org_id: str, user_id:
         user_id=user_id, parse=_parse_permissions, unknown=MindsHubPermissions,
         none_granted=_refused_permissions, failed=MindsHubPermissions.is_outage_answer,
     )
-    if org_id and permissions.zdr_state is not ZdrState.UNKNOWN:
+    # Only an answer for this org: a bearer for another org must not set its fallback.
+    if org_id and permissions.organization_id == org_id and permissions.zdr_state is not ZdrState.UNKNOWN:
         _org_zdr_seen[org_id] = (permissions.zdr_state, time.monotonic())
     return permissions
 
