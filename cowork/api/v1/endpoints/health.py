@@ -1,7 +1,12 @@
+import hashlib
+import hmac
+import os
+import re
 from importlib.metadata import version, PackageNotFoundError
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
+from cowork import app_secret
 from cowork.api.v1.permissions import OpenByDesign, require
 from cowork.code_sandbox import live_apps_on
 from cowork.common.settings.app_settings import get_app_settings
@@ -84,6 +89,28 @@ def _minds_runtime_credential_required(
     )
 
 
+#: A nonce the app may send: hex, 16 to 64 bytes. Anything else gets no
+#: proof rather than an error, since every client polls this before it can
+#: do anything else.
+_NONCE = re.compile(r"[0-9a-f]{32,128}")
+
+
+def health_proof(*, key: str, nonce: str | None, port: int | None) -> str | None:
+    """The proof /health gives the desktop app that it is the server the app
+    spawned: HMAC-SHA256, keyed by the per-install proof key the app passed at
+    spawn, of the app's nonce and the port the request arrived on, in hex.
+
+    The owner token /health echoes says only whose server this claims to be,
+    and any local caller can read it and replay it from a listener of its own.
+    That listener can't compute this without the key. Naming the port binds
+    the proof to the listener the app asked: a listener on the app's port that
+    relays the nonce to the app's real server on another port gets a proof
+    for that other port. None without a key, a nonce or a port."""
+    if not key or nonce is None or port is None or not _NONCE.fullmatch(nonce):
+        return None
+    return hmac.new(key.encode(), f"cowork-health-proof:{port}:{nonce}".encode(), hashlib.sha256).hexdigest()
+
+
 # Health endpoint — the Electron app and dev-web.mjs probe this
 # to know when the server is ready before mounting the renderer.
 # The cowork frontend also reads config_ready / config_error from
@@ -94,16 +121,54 @@ def _minds_runtime_credential_required(
 # this matches its own token, so one OS user's app can't drive another
 # user's sidecar on a shared loopback port (ENG-439). Empty when unset.
 #
+# `proof` (health_proof) answers a `nonce` the app sends, so the app can
+# check the server it spawned is the one answering. The owner echo stays for
+# apps that predate the proof.
+#
+# `app_secret_proof` (cowork.app_secret.proof) answers the
+# X-Cowork-App-Challenge header while this server holds the app secret the
+# launch handed it. `server_pid` and `app_secret_pid_proof`
+# (cowork.app_secret.pid_proof) come with it, so the app can require that the
+# only listener on its port is the process that proved the secret.
+#
 # OpenByDesign, standalone reason: this is the pre-auth readiness probe every
 # client polls before it can authenticate at all, so it has to answer with no
 # credential of any kind. Not "the middleware exempts it" — that the middleware
 # also lists it in _EXEMPT_PATHS follows from this, rather than justifying it.
 @router.get("/", response_model=dict, dependencies=[Depends(require(OpenByDesign))])
+def health_probe(request: Request, nonce: str | None = None) -> dict:
+    server = request.scope.get("server")
+    proof = health_proof(
+        key=get_app_settings().health_proof_key.get_secret_value(),
+        nonce=nonce,
+        port=server[1] if server else None,
+    )
+    body = {**health(), "proof": proof}
+    challenge = request.headers.get(app_secret.CHALLENGE_HEADER)
+    secret_proof = app_secret.proof(challenge)
+    if secret_proof is not None:
+        body["app_secret_proof"] = secret_proof
+        body["server_pid"] = os.getpid()
+        body["app_secret_pid_proof"] = app_secret.pid_proof(challenge)
+        # Beside the proof, so the app believes it only from the server that
+        # holds its secret: only that server keeps custom MCP settings in memory.
+        body["custom_mcp"] = 1
+    return body
+
+
 def health() -> dict:
+    """/health's body, apart from the proof."""
     settings = get_user_settings()
     # Read once: `org_mode` and the `aid` gate are the same decision, and two
     # separate reads could in principle disagree within one response.
-    _org_mode = get_app_settings().tenancy_mode == "org"
+    app_settings = get_app_settings()
+    _org_mode = app_settings.tenancy_mode == "org"
+    # Present only while this server holds the desktop app's secret: the app
+    # then sends it on the routes that need it and pushes MCP tokens to memory.
+    # 2 while it holds the whole launch hand-off (cowork.app_secret), 1 for
+    # the app secret alone.
+    held = app_secret.held_protocol()
+    protocol = {"app_secret_protocol": held} if held is not None else {}
     return {
         "status": "ok",
         # Runtime feature handshake for desktop clients. A healthy HTTP server
@@ -111,7 +176,10 @@ def health() -> dict:
         # development an older published sidecar can still answer /health while
         # returning 404 for every Code Mode route. Keep this list additive so a
         # client can require the capability it needs before adopting a sidecar.
-        "capabilities": ["coding", "pending-credential-clear"],
+        # STDIN_WATCH_CAPABILITY: the launch hand-off's pipe leaves
+        # descriptor 0 and is watched (cowork.app_secret), so a desktop can
+        # keep it open without the server's children inheriting it.
+        "capabilities": ["coding", "pending-credential-clear", "health-proof", app_secret.STDIN_WATCH_CAPABILITY],
         "anton_available": True,
         "mode": "anton",
         "server_version": _pkg_version("cowork-server"),
@@ -129,6 +197,12 @@ def health() -> dict:
         # through signed links (cowork/draft_host). The web client reads it at
         # boot and then opens an HTML draft by link instead of through srcdoc.
         "draft_links": get_app_settings().draft_links_enabled(),
+        # Whether the Share panel offers "Public website" (MindsHub mode only).
+        "artifact_websites": get_app_settings().artifact_websites_offered(),
+        # Whether the agent works on docs here: always on the desktop; in org
+        # mode only with remote docs and ask_user both on, because doc tools
+        # answer the pod on the stdin only an interactive turn keeps open.
+        "docs_enabled": (not _org_mode) or app_settings.remote_docs_available(),
         "minds_runtime_credential_required": _minds_runtime_credential_required(
             settings, org_mode=_org_mode
         ),
@@ -140,6 +214,7 @@ def health() -> dict:
         # scratchpad pod, so the machine that ran the turn is not this one.
         "aid": "" if _org_mode else _anton_install_id(),
         **settings.config_status,
+        **protocol,
     }
 
 
@@ -154,5 +229,22 @@ async def live() -> dict:
     `async def`, not `def`: a sync endpoint runs through Starlette's threadpool,
     the same pool `run_in_threadpool` feeds artifact scans into, so a sync
     `live()` would queue behind a saturated pool instead of answering directly.
+    """
+    return {"status": "ok"}
+
+
+# OpenByDesign, standalone reason: the kubelet's readiness probe sends no
+# identity headers either, like the liveness probe above.
+@router.get("/ready", response_model=dict, dependencies=[Depends(require(OpenByDesign))])
+async def ready() -> dict:
+    """Readiness for the kubelet: the event loop answers, so this pod can take
+    requests. No database, no file store, no settings, for the reason `live`
+    has none: a full pool or a slow file store would fail readiness on every
+    replica at once, and nginx would then answer 503 for the whole service.
+    A request that needs the database or the file store is refused on its own
+    (DatabaseBusy, FilesystemBusy) instead.
+
+    `/api/v1/health/` stays what the desktop and the web client poll for the
+    server's configuration.
     """
     return {"status": "ok"}

@@ -112,13 +112,14 @@ from pathlib import Path  # noqa: E402
 
 from cowork.models.conversation import Conversation  # noqa: E402
 from cowork.models.project import Project  # noqa: E402
+from _fakes import stored_file  # noqa: E402
 from cowork.services.files import FileService, attachment_purpose, unlink_file_dirs  # noqa: E402
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession  # noqa: E402
 from cowork.services.projects import ProjectService  # noqa: E402
 
 
 def _attach(session, conversation_id, name="doc.txt"):
-    return FileService(ScopedSession(session, LOCAL_SCOPE)).create_file_from_bytes(
+    return stored_file(scoped=ScopedSession(session, LOCAL_SCOPE),
         filename=name,
         content_type="text/plain",
         data=b"hello",
@@ -151,7 +152,7 @@ def test_delete_conversation_leaves_other_conversations_and_purposes(session):
     keep_file = _attach(session, keep.id)
     _attach(session, doomed.id)
     # A non-attachment purpose must never be touched.
-    other = FileService(ScopedSession(session, LOCAL_SCOPE)).create_file_from_bytes(
+    other = stored_file(scoped=ScopedSession(session, LOCAL_SCOPE),
         filename="c.bin",
         content_type="application/octet-stream",
         data=b"x",
@@ -710,14 +711,9 @@ def test_delete_conversation_leaves_another_conversations_run_alone(session):
 
 
 def _fk_enforcing_engine():
-    """A throwaway engine that enforces foreign keys, which the shared test
-    database deliberately does not.
-
-    This is the only way the unit suite sees what cloud Postgres sees. It must
-    stay local to this test: the shared conftest engine has tests that rely on
-    enforcement being off, notably the two project-delete fault-injection tests
-    above, which leave a live conversation under a deleted project on purpose.
-    """
+    """A throwaway in-memory engine that enforces foreign keys, as the app's
+    engine does, so a test can build rows it then deletes without touching
+    the shared test database."""
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
@@ -858,6 +854,7 @@ def test_run_writes_converge_when_the_delete_wins_the_race(tmp_path, monkeypatch
         runs.set_run_conversation(run.id, conv.id)
         s.expire_all()
         assert s.get(ScheduleRun, run.id).conversation_id is None
+        assert s.get(ScheduleRun, run.id).execution_claimed_at is not None
 
         finished = runs.finish_run(run.id, conversation_id=conv.id)
         assert finished.status == RunStatus.success

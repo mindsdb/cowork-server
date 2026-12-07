@@ -22,18 +22,27 @@ never from the ``.env`` directly.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
+from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from cowork.common.settings.app_settings import default_minds_api_host
+import httpx
 
+from cowork.common.settings.app_settings import default_minds_api_host, get_app_settings
+
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 from pydantic import ValidationError
 
 from anton.core.tools.skill_format import normalize_name, DESC_MAX
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.common.paths import cowork_home
 from cowork.common.settings import invalidate_user_settings_cache
 from cowork.common.settings.user_settings import (
+    BUDGET_SETTING_KEYS,
+    is_chosen_budget,
     ENV_ALIAS_TO_SETTING,
     UserSettings,
     normalize_provider_value,
@@ -79,34 +88,59 @@ def _parse_env_file() -> dict[str, str]:
     return result
 
 
-def _normalize_provider_value(val: str, dotenv: dict[str, str]) -> str:
-    """Translate .env provider strings to DB enum values.
+def _endpoint_host_port(value: str) -> tuple[str, int | None] | None:
+    """The host and non-default port of a desktop provider address, including bare hosts."""
+    if not value:
+        return None
+    try:
+        url = httpx.URL(value if "://" in value else f"http://{value}")
+    except httpx.InvalidURL:
+        return None
+    return (url.host, url.port) if url.host else None
 
-    Thin adapter over the canonical ``normalize_provider_value`` in
-    user_settings — kept so the .env-shaped call sites here don't each repeat
-    the "does this dotenv carry a Minds key" check.
-    """
+
+def _normalize_provider_value(val: str, dotenv: dict[str, str], *, desktop: bool = False) -> str:
+    """Preserve a desktop user's independent OpenAI-compatible endpoint on import."""
+    minds_endpoint = True
+    if desktop:
+        from cowork.services.providers import is_minds_host
+
+        # Mirrors mindsServesOpenAiCompatible in the desktop's shared/minds-endpoint.ts.
+        base_url = dotenv.get("ANTON_OPENAI_BASE_URL", "").strip()
+        if base_url:
+            endpoint = _endpoint_host_port(base_url)
+            minds_endpoint = endpoint is not None and (
+                is_minds_host(base_url) or endpoint == _endpoint_host_port(dotenv.get("ANTON_MINDS_URL", "").strip())
+            )
+        else:
+            minds_endpoint = not dotenv.get("ANTON_OPENAI_API_KEY")
     return normalize_provider_value(
-        val, minds_key_present=bool(dotenv.get("ANTON_MINDS_API_KEY"))
+        val, minds_key_present=bool(dotenv.get("ANTON_MINDS_API_KEY")), minds_endpoint=minds_endpoint
     )
 
 
-def sync_env_vars_to_db(session: Session, dotenv: dict[str, str]) -> list[str]:
-    """Upsert a dict of ANTON_* env vars into the settings DB.
-
-    Returns the list of DB setting keys that were written.  Skips env
-    keys that have no mapping in ``_ENV_TO_SETTING``.
-    """
-    svc = SettingService(session)
-    updates: dict[str, str] = {}
+def _env_settings(*, dotenv: dict[str, str]) -> Iterator[tuple[str, str]]:
+    """Settings eligible for both the first-boot seed and subsequent raw imports."""
+    desktop = desktop_minds_api_origin() is not None
     for env_key, setting_key in _ENV_TO_SETTING.items():
         val = dotenv.get(env_key)
         if not val:
             continue
+        if desktop and setting_key in {"minds_url", "publish_url"}:
+            logger.warning(
+                "Ignoring imported %s because the desktop supplied the MindsHub origin at launch", env_key,
+                extra={"event": "desktop_host_import_ignored", "env_name": env_key},
+            )
+            continue
         if setting_key.endswith("_provider"):
-            val = _normalize_provider_value(val, dotenv)
-        updates[setting_key] = val
+            val = _normalize_provider_value(val, dotenv, desktop=desktop)
+        yield setting_key, val
 
+
+def sync_env_vars_to_db(session: Session, dotenv: dict[str, str]) -> list[str]:
+    """Upsert mapped settings and return the keys written."""
+    svc = SettingService(session)
+    updates = dict(_env_settings(dotenv=dotenv))
     for key, value in updates.items():
         svc._validate_key(key)
         try:
@@ -134,17 +168,12 @@ def migrate_env_to_db(session: Session) -> bool:
 
     if dotenv:
         migrated_keys: list[str] = []
-        for env_key, setting_key in _ENV_TO_SETTING.items():
-            val = dotenv.get(env_key)
-            if not val:
-                continue
-            if setting_key.endswith("_provider"):
-                val = _normalize_provider_value(val, dotenv)
+        for setting_key, val in _env_settings(dotenv=dotenv):
             try:
                 svc.upsert_setting(setting_key, val)
                 migrated_keys.append(setting_key)
             except Exception as e:
-                logger.debug("Skipping env migration for %s: %s", env_key, e)
+                logger.debug("Skipping env migration for %s: %s", setting_key, e)
 
         if migrated_keys:
             logger.info(
@@ -166,7 +195,38 @@ def migrate_env_to_db(session: Session) -> bool:
 # now 404s, so any user who configured MindsHub before that flip is stuck
 # with a failing provider ("Endpoint not found — check the base URL") and no
 # UI field to correct it. This backfill closes that gap.
-_LEGACY_MINDS_HOSTS = ("https://mdb.ai", "http://mdb.ai")
+def _replace_legacy_minds_url(*, value: str, origin: str) -> str:
+    try:
+        url = urlsplit(value)
+        if url.scheme not in {"http", "https"} or (url.hostname or "").rstrip(".") != "mdb.ai":
+            return value
+        default_port = 443 if url.scheme == "https" else 80
+        if url.username is not None or url.password is not None or url.port not in (None, default_port):
+            return value
+    except ValueError:
+        return value
+    target = urlsplit(origin)
+    return url._replace(scheme=target.scheme, netloc=target.netloc).geturl()
+
+
+def _backfill_provider_cards(*, value: str, origin: str) -> str:
+    try:
+        cards = json.loads(value)
+    except ValueError:
+        return value
+    if not isinstance(cards, list):
+        return value
+    changed = False
+    for card in cards:
+        if not isinstance(card, dict) or card.get("type") not in ("minds-cloud", "minds_cloud"):
+            continue
+        url = card.get("mindsUrl")
+        if isinstance(url, str):
+            replacement = _replace_legacy_minds_url(value=url, origin=origin)
+            if replacement != url:
+                card["mindsUrl"] = replacement
+                changed = True
+    return json.dumps(cards) if changed else value
 
 
 def normalize_retired_harness_rows(session: Session) -> bool:
@@ -199,6 +259,51 @@ def normalize_retired_harness_rows(session: Session) -> bool:
     return bool(changed)
 
 
+def enable_limits_for_saved_budgets(session: Session) -> bool:
+    """Turn ``limits_enabled`` on wherever a budget was saved without it.
+
+    Only a user's Save in Settings (or a direct settings API call) stores a
+    budget row, so one means the user chose a limit, unless it holds the old
+    default: a renderer that predates the switch stores that when a field is
+    cleared, to reset it (``is_chosen_budget``). For each scope (global, org,
+    or user row) that holds a chosen budget and no ``limits_enabled`` row, this
+    writes ``limits_enabled=True`` at that scope, as a Save would. A scope
+    that already has the switch, on or off, is left alone, so turning it off
+    sticks. Idempotent and sentinel-free: it also catches a budget saved later
+    by a renderer that predates the switch. Returns True if any row was written.
+
+    In org tenancy, global (unscoped) rows are skipped: they predate the
+    per-org scopes, so they are no org's choice, and a global switch would
+    reach every org without its own. A local install's rows are global, and
+    are its own choice.
+    """
+    rows = session.exec(
+        select(Setting).where(Setting.key.in_((*BUDGET_SETTING_KEYS, "limits_enabled")))
+    ).all()
+    if get_app_settings().tenancy_mode == "org":
+        rows = [r for r in rows if r.scope is not None]
+    has_switch = {(r.scope, r.org_id, r.user_id) for r in rows if r.key == "limits_enabled"}
+    pending = {
+        (r.scope, r.org_id, r.user_id)
+        for r in rows
+        if r.key != "limits_enabled" and is_chosen_budget(r.key, r.value)
+    } - has_switch
+    written = 0
+    for scope, org_id, user_id in sorted(pending, key=lambda k: tuple(v or "" for v in k)):
+        # Each insert on its own: replicas booting together race on the same
+        # scope, and the unique index turns the loser's insert into a no-op.
+        try:
+            session.add(Setting(key="limits_enabled", value="True", scope=scope, org_id=org_id, user_id=user_id))
+            session.commit()
+            written += 1
+        except IntegrityError:
+            session.rollback()
+    if written:
+        invalidate_user_settings_cache()
+        logger.info("settings: turned limits_enabled on for %d scope(s) with a saved budget", written)
+    return bool(written)
+
+
 def backfill_minds_url(session: Session) -> bool:
     """Rewrite the legacy MindsHub host (mdb.ai) to the env-appropriate host.
 
@@ -210,16 +315,19 @@ def backfill_minds_url(session: Session) -> bool:
 
     Returns True if any row was rewritten.
     """
-    canonical = default_minds_api_host()
+    desktop_origin = desktop_minds_api_origin()
+    canonical = desktop_origin or default_minds_api_host()
     svc = SettingService(session)
     changed: list[str] = []
-    for key in ("providers_json", "minds_url"):
+    keys = ("providers_json",) if desktop_origin is not None else ("providers_json", "minds_url")
+    for key in keys:
         row = svc._fetch_row(key)
-        if row is None or "mdb.ai" not in row.value:
+        if row is None:
             continue
-        new_val = row.value
-        for legacy in _LEGACY_MINDS_HOSTS:
-            new_val = new_val.replace(legacy, canonical)
+        if key == "providers_json":
+            new_val = _backfill_provider_cards(value=row.value, origin=canonical)
+        else:
+            new_val = _replace_legacy_minds_url(value=row.value, origin=canonical)
         if new_val != row.value:
             row.value = new_val
             session.add(row)
@@ -259,7 +367,13 @@ def seed_builtin_skills(session: Session) -> bool:
     # The base store, named explicitly: a deployment that trusts identity
     # headers refuses a store with no scope.
     store = SkillService(LOCAL_SCOPE)
-    copied = store._copy_builtin_skills()
+    try:
+        copied = store._copy_builtin_skills(current)
+    except OSError as exc:
+        # The store itself can't be read or created. Boot carries on without
+        # builtins and tries again next start; the version is not advanced.
+        logger.warning("Could not seed builtin skills: %s", type(exc).__name__)
+        return False
 
     if copied:
         logger.info("Seeded %d builtin skill(s) into %s", copied, store.root)

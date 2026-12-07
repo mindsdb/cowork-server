@@ -35,7 +35,7 @@ from docx.shared import Emu, Pt, RGBColor
 from docx.table import _Cell
 from docx.text.paragraph import Paragraph
 from docx.text.run import Run
-from lxml.etree import ParserError
+from lxml.etree import ParserError, XMLSyntaxError
 from lxml.html import HtmlElement
 
 from cowork.schemas.artifact_export import InlinedDocument
@@ -302,6 +302,10 @@ def write_docx(*, document: InlinedDocument, title: str) -> bytes:
     except ParserError:
         # lxml.html raises this for input with no element at all.
         root = None
+    except XMLSyntaxError as failed:
+        # Out of memory, libxml2 fails the parse rather than stopping it.
+        parse_stopped(error_log=failed.error_log)
+        raise
     if root is not None:
         uris.put_back(root=root)
     word = docx.Document()
@@ -441,6 +445,9 @@ class _Writer:
             # Past the depth limit, tags lose their meaning and only text flows.
             inner = outer
         elif tag == "br":
+            if _ends_paragraph(br=element):
+                # Its tail, if any, is space a browser drops at a line end.
+                return
             self._line_break(context=outer)
             self._write_tail(visit=visit)
             return
@@ -972,6 +979,19 @@ def _list_style(*, kind: str, level: int) -> str:
 
 def _list_continue_style(*, level: int) -> str:
     return "List Continue" if level == 1 else f"List Continue {level}"
+
+
+def _ends_paragraph(*, br: HtmlElement) -> bool:
+    """True for a <br> that is the last thing in its paragraph.
+
+    A browser draws no line for it, so <p>text<br></p> is one line and
+    <p><br></p> one empty line; in Word a break there adds a second line.
+    """
+    parent = br.getparent()
+    if parent is None or parent.tag not in _PARAGRAPH_TAGS or br.getnext() is not None:
+        return False
+    tail = br.tail or ""
+    return not tail or (parent.tag != "pre" and not _HTML_SPACE.sub("", tail))
 
 
 def _close_paragraph(*, flow: _Flow) -> None:

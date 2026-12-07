@@ -20,6 +20,8 @@ endpoints.
 """
 from __future__ import annotations
 
+from urllib.parse import quote
+
 import httpx
 from fastapi import HTTPException, Request, status
 
@@ -56,6 +58,7 @@ async def _relay(
     params: dict | None = None,
     json_body: dict | None = None,
     keep_code: bool = False,
+    code_key: str = "code",
 ) -> dict:
     url = f"{_auth_base_url(settings)}{path}"
     try:
@@ -77,18 +80,29 @@ async def _relay(
         try:
             body = resp.json()
             detail = body.get("detail", resp.text) if isinstance(body, dict) else resp.text
-        except ValueError:
+        except (ValueError, RecursionError):
             body, detail = None, resp.text
         # Datasource callers pass keep_code so auth's machine-readable code
         # (invalid_connection, stale_version) survives the hop; OAuth callers
         # do not, because auth's token view also returns a code and their
-        # error shape is already relied on.
-        if keep_code and isinstance(body, dict) and body.get("code"):
-            detail = {"code": body["code"], "message": detail}
+        # error shape is already relied on. auth's custom MCP routes name their
+        # code `error`; those callers pass code_key and get the same shape.
+        if keep_code and isinstance(body, dict) and body.get(code_key):
+            detail = {"code": body[code_key], "message": detail}
         raise HTTPException(status_code=resp.status_code, detail=detail)
     # Every route but disconnect returns a JSON object; disconnect's 204 has
-    # no body at all, so decoding it unconditionally would raise.
-    return resp.json() if resp.text else {}
+    # no body at all. Anything else is a broken answer, never a 500 here.
+    if not resp.text:
+        return {}
+    try:
+        body = resp.json()
+    except (ValueError, RecursionError):
+        body = None
+    if not isinstance(body, dict):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="auth answered something other than a JSON object",
+        )
+    return body
 
 
 async def proxy_start(service: str, request: Request, settings: OAuthSettings, body: dict) -> dict:
@@ -100,6 +114,16 @@ async def proxy_start(service: str, request: Request, settings: OAuthSettings, b
 async def proxy_status(state: str, request: Request, settings: OAuthSettings) -> dict:
     return await _relay(
         "GET", "/v1/oauth/status", request=request, settings=settings, params={"state": state},
+    )
+
+
+async def proxy_finish(completion: str, request: Request, settings: OAuthSettings) -> dict:
+    # keep_code: the finish page tells "started by someone else" apart from an
+    # expired link by auth's code (login_not_yours, wrong_organization, expired,
+    # failed), which auth names `error`; it arrives as detail.code.
+    return await _relay(
+        "POST", "/v1/oauth/finish", request=request, settings=settings,
+        json_body={"completion": completion}, keep_code=True, code_key="error",
     )
 
 
@@ -133,6 +157,18 @@ async def proxy_connection_detail(engine: str, name: str, request: Request, sett
     the picked-files grant, so it had persisted server-side but had no read
     path back to this panel)."""
     return await _relay("GET", f"/v1/oauth/{engine}/{name}", request=request, settings=settings)
+
+
+async def proxy_remove_picked_file(
+    engine: str, name: str, file_id: str, project: str, request: Request, settings: OAuthSettings,
+) -> list[dict]:
+    """Untag one picked file from `project` in auth's Data Vault, dropping
+    it once no project is left. auth supports this for Notion pages only."""
+    result = await _relay(
+        "DELETE", f"/v1/oauth/{engine}/{name}/picked-files/{quote(file_id, safe='')}",
+        request=request, settings=settings, params={"project": project},
+    )
+    return result.get("files", [])
 
 
 async def proxy_delete(engine: str, name: str, request: Request, settings: OAuthSettings) -> None:
@@ -217,4 +253,43 @@ async def proxy_datasource_retry(connection_id: int, request: Request, settings:
     return await _relay(
         "POST", f"/v1/datasources/{connection_id}/validation-retry",
         request=request, settings=settings, keep_code=True,
+    )
+
+
+# Custom API connections. A member lists and deletes their own here, on the same
+# forwarded bearer; nobody creates one through this relay: cowork-server does,
+# on auth's internal route, only after the connection's check passed.
+
+
+async def proxy_custom_connection_list(request: Request, settings: OAuthSettings) -> list[dict]:
+    """auth answers with {"items": [...]}; callers here want the rows."""
+    result = await _relay("GET", "/v1/custom-connections", request=request, settings=settings, keep_code=True)
+    items = result.get("items", [])
+    return items if isinstance(items, list) else []
+
+
+async def proxy_custom_connection_delete(connection_id: int, request: Request, settings: OAuthSettings) -> None:
+    await _relay(
+        "DELETE", f"/v1/custom-connections/{connection_id}", request=request, settings=settings, keep_code=True,
+    )
+
+
+# Custom MCP servers a member adds on web. Same relay and forwarded bearer; auth
+# runs the whole sign-in and answers its refusals as {"error", "detail"}, whose
+# code these callers keep. `name` is checked as a connection id by the caller.
+
+
+async def proxy_custom_mcp(
+    method: str, path: str, request: Request, settings: OAuthSettings, *,
+    params: dict | None = None, json_body: dict | None = None,
+) -> dict:
+    """Relay one call to auth's ``/v1/custom-mcp...`` routes, keeping auth's error code.
+
+    Input: the method, the path under ``/v1/custom-mcp``, the member's request
+    and an optional query or body. Output: auth's JSON answer, ``{}`` for a 204.
+    Raises ``HTTPException`` with auth's status and ``{"code", "message"}``.
+    """
+    return await _relay(
+        method, f"/v1/custom-mcp{path}", request=request, settings=settings,
+        params=params, json_body=json_body, keep_code=True, code_key="error",
     )

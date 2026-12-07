@@ -17,6 +17,16 @@ producer and its pods are never handed one, so a value set here would be one
 tenant's credential answering for every tenant. The setter refuses in org mode
 rather than trusting the route guard to be the only thing standing there.
 
+The desktop app's own browser is handed over the same way (LocalBrowserHost):
+the app runs it inside its window and serves anton's browser API on loopback
+with a key it makes at each launch, then hands this process the address and
+the key. Both stay in memory, like the credential, and reach anton only as the
+in-process turn's browser config (cowork.services.browser.desktop_browser_config).
+The holder refuses wherever more than one person may share this process: in
+org tenancy, and on a local deployment that trusts identity headers
+(cowork.db.scoped.tenant_scope_required), so one person's browser can never
+answer another person's turn.
+
 Held in a module global with no lock. Uvicorn runs sync endpoints on a thread
 pool, so the write and the reads land on different threads, but rebinding a
 single name is atomic under the GIL and there is no read-modify-write here to
@@ -25,9 +35,27 @@ tear.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pydantic import BaseModel, ConfigDict, SecretStr
+
 from cowork.common.settings.app_settings import get_app_settings
 
 _minds_credential: str | None = None
+# The organization the desktop has mounted, and the turn key pinned to it.
+# Set only by a desktop that sends its organization; older ones leave both None.
+_organization_id: str | None = None
+_inference_key: InferenceKey | None = None
+
+
+@dataclass(frozen=True)
+class InferenceKey:
+    value: str = field(repr=False)
+    organization_id: str
+    instance_id: str
+    expires_at: datetime
+    # The desktop's workspace pick it was minted for; None is the org's Default.
+    workspace_id: str | None = None
 
 
 def _org_mode() -> bool:
@@ -50,8 +78,57 @@ def set_minds_credential(value: str) -> None:
 
 def clear_minds_credential() -> None:
     """Drop the held credential. Sign-out and a failed hand-over both land here."""
-    global _minds_credential
+    global _minds_credential, _organization_id, _inference_key
     _minds_credential = None
+    _organization_id = None
+    _inference_key = None
+
+
+def set_organization(organization_id: str | None) -> None:
+    global _organization_id
+    if not _org_mode():
+        _organization_id = organization_id
+
+
+def get_organization() -> str | None:
+    return None if _org_mode() else _organization_id
+
+
+def set_inference_key(key: InferenceKey | None) -> None:
+    global _inference_key
+    if not _org_mode():
+        _inference_key = key
+
+
+def get_inference_key() -> InferenceKey | None:
+    return None if _org_mode() else _inference_key
+
+
+def get_inference_credential() -> str | None:
+    """The credential LLM calls bill with.
+
+    With a mounted organization, only a live key pinned to it: the session
+    token would bill whatever organization Keycloak has active right now.
+    """
+    if _org_mode():
+        return None
+    if _organization_id is None:
+        return get_minds_credential()
+    key = _inference_key
+    if (
+        key
+        and key.organization_id == _organization_id
+        and key.expires_at > datetime.now(timezone.utc)
+    ):
+        return key.value
+    return None
+
+
+def missing_minds_key_message() -> str:
+    """Why a MindsHub call has no key: signed out, or a pinned desktop whose turn key couldn't be minted."""
+    if get_organization() and get_minds_credential():
+        return "The MindsHub credential for this organization is not available. Reconnect and try again."
+    return "MindsHub is not connected. Sign in or configure a MindsHub API key first."
 
 
 def get_minds_credential() -> str | None:
@@ -59,3 +136,47 @@ def get_minds_credential() -> str | None:
     if _org_mode():
         return None
     return _minds_credential
+
+
+class LocalBrowserHost(BaseModel):
+    """The desktop app's own browser for this launch: where it listens, and
+    the key that opens it. Built only from the checked hand-over body
+    (cowork.api.v1.endpoints.runtime_credential.BrowserHostBody)."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    #: ``http://127.0.0.1:<port>``, exactly.
+    url: str
+    token: SecretStr
+
+
+_browser_host: LocalBrowserHost | None = None
+
+
+def _shared_process() -> bool:
+    from cowork.db.scoped import tenant_scope_required
+
+    return tenant_scope_required()
+
+
+def set_browser_host(host: LocalBrowserHost) -> None:
+    """Hold ``host`` as the desktop app's browser for the life of this process.
+    Ignored where more than one person may share this process."""
+    global _browser_host
+    if _shared_process():
+        return
+    _browser_host = host
+
+
+def clear_browser_host() -> None:
+    """Drop the held browser. The app sends a blank hand-over when it quits its browser."""
+    global _browser_host
+    _browser_host = None
+
+
+def get_browser_host() -> LocalBrowserHost | None:
+    """The held browser, or ``None`` when the app has registered none or more
+    than one person may share this process."""
+    if _shared_process():
+        return None
+    return _browser_host

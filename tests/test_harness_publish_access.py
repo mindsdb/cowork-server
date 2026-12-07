@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 from fastapi import HTTPException
 
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.harnesses.anton_harness import tools as htools
 from cowork.services.publish import PublishOwnedByOtherUser, UploadServiceUnavailable
 
@@ -298,10 +299,10 @@ def test_publish_description_says_what_to_pass_not_where_artifacts_live():
     assert "open_artifact" not in description
 
 
-# The publish tool's description and prompt at staging 8b1ecf4, before
-# deployment identity support. Hosts without COWORK_DEPLOYMENT_KIND keep them.
+# The publish tool's description and prompt as hosts without
+# COWORK_DEPLOYMENT_KIND get them; update the hashes when that text changes.
 DEFAULT_DESCRIPTION_SHA256 = "5bae1e84c433d3e09c5b572e6b1e60221143a30086a8e71b4898e2239149a6b1"
-DEFAULT_PROMPT_SHA256 = "5e040dfeaca047ee2307d953989e2282106f6972c8d7aaf4655301e50ec1e73a"
+DEFAULT_PROMPT_SHA256 = "7445d67a5666f5ee19660dbab859b663a0dda921185143dbb34f69e05c89af5c"
 
 
 @pytest.mark.asyncio
@@ -411,3 +412,204 @@ async def test_harness_tells_the_model_not_to_publish_wider_when_sharing_with_ev
         "user that an organization admin can share it with everyone, or offer to share it with specific "
         "people by email."
     )
+
+
+@pytest.mark.asyncio
+async def test_harness_tells_the_model_not_to_retry_a_markdown_page_the_server_stopped(tmp_path):
+    """Each try of the same file can hold the server's one conversion for 30 s."""
+    from cowork.services.publish import MARKDOWN_NOT_CONVERTED_MESSAGE, MarkdownNotPublishable
+
+    f = _artifact(tmp_path)
+    refused = mock.Mock(side_effect=MarkdownNotPublishable(MARKDOWN_NOT_CONVERTED_MESSAGE))
+    with mock.patch.object(htools, "_publish_artifact", refused):
+        out = await htools._cowork_publish_or_preview(
+            _session(tmp_path), {"file_path": str(f), "action": "publish"},
+        )
+
+    text = getattr(out, "content", out)
+    assert MARKDOWN_NOT_CONVERTED_MESSAGE in text
+    assert "Do not retry with the same file" in text
+
+
+@pytest.mark.asyncio
+async def test_harness_publishes_in_a_thread_off_the_event_loop(tmp_path):
+    """A Markdown page renders for up to 30 s, and the tool runs on the server's loop."""
+    import threading
+
+    f = _artifact(tmp_path)
+    threads = []
+
+    def publish(*_args, **_kwargs):
+        threads.append(threading.get_ident())
+        return {"url": "https://v/r/1"}
+
+    with mock.patch.object(htools, "_publish_artifact", publish):
+        await htools._cowork_publish_or_preview(
+            _session(tmp_path), {"file_path": str(f), "action": "publish"},
+        )
+
+    assert threads and threads[0] != threading.get_ident()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_input", [{}, {"access_mode": "public"}, {"access_mode": "password", "password": "pw"}])
+async def test_the_tool_never_republishes_a_website(tmp_path, tool_input):
+    """Whatever access the model asks for, a website stays as its owner set
+    it: the tool publishes nothing and says where the site is and that the
+    Share panel changes who opens it."""
+    f = _artifact(tmp_path)
+    fake = mock.Mock(return_value={"url": "https://v/r/1"})
+    entry = {"report_id": "r1", "url": "https://hk1.mindshub.co/", "published": True, "mode": "website"}
+    with mock.patch.object(htools, "_publish_artifact", fake), \
+         mock.patch.object(htools, "_published_owner_state", return_value=entry):
+        out = await htools._cowork_publish_or_preview(
+            _session(tmp_path), {"file_path": str(f), "action": "publish", "title": "Launch page", **tool_input},
+        )
+    fake.assert_not_called()
+    assert _text(out) == htools._website_answer("Launch page", "https://hk1.mindshub.co/")
+    assert "https://hk1.mindshub.co/" in _text(out)
+    assert "Share panel" in _text(out)
+
+
+@pytest.fixture
+def websites_offered(monkeypatch):
+    """Sets tenancy and COWORK_ARTIFACT_WEBSITES; the settings cache is
+    cleared after the change and at teardown."""
+
+    def set_to(tenancy_mode: str, websites: str) -> None:
+        monkeypatch.setenv("COWORK_TENANCY_MODE", tenancy_mode)
+        monkeypatch.setenv("COWORK_ARTIFACT_WEBSITES", websites)
+        get_app_settings.cache_clear()
+
+    yield set_to
+    get_app_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tenancy_mode", "websites", "offered"),
+    [("org", "on", True), ("org", "off", False), ("local", "on", False)],
+)
+async def test_a_request_for_a_website_is_answered_by_where_websites_exist(
+    tmp_path, websites_offered, tenancy_mode, websites, offered,
+):
+    """Where the Share panel offers "Public website", the answer points
+    there; elsewhere it says websites are not available here."""
+    websites_offered(tenancy_mode, websites)
+    f = _artifact(tmp_path)
+    fake = mock.Mock(return_value={"url": "https://v/r/1"})
+    with mock.patch.object(htools, "_publish_artifact", fake), \
+         mock.patch.object(htools, "_published_owner_state", return_value={}):
+        out = await htools._cowork_publish_or_preview(
+            _session(tmp_path), {"file_path": str(f), "action": "publish", "access_mode": "website"},
+        )
+    fake.assert_not_called()
+    expected = htools.WEBSITE_REQUEST_ANSWER if offered else htools.WEBSITES_UNAVAILABLE_ANSWER
+    assert _text(out) == expected
+    assert ("Public website" in _text(out)) is offered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["ask", "preview"])
+async def test_checking_a_website_never_suggests_publishing_it(tmp_path, action):
+    f = _artifact(tmp_path)
+    state = {"report_id": "r1", "url": "https://hk1.mindshub.co/", "published": True}
+    entry = {**state, "mode": "website"}
+    with mock.patch.object(htools, "_published_state", return_value=state), \
+         mock.patch.object(htools, "_published_owner_state", return_value=entry):
+        out = await htools._cowork_publish_or_preview(
+            _session(tmp_path), {"file_path": str(f), "action": action, "title": "Launch page"},
+        )
+    assert _text(out) == htools._website_answer("Launch page", "https://hk1.mindshub.co/")
+    assert "action='publish'" not in _text(out)
+
+
+@pytest.mark.asyncio
+async def test_an_unpublished_website_entry_publishes_as_asked(tmp_path):
+    """A website the owner took down (published false) is no live site:
+    an explicit publish goes ahead."""
+    f = _artifact(tmp_path)
+    fake = mock.Mock(return_value={"url": "https://v/r/1"})
+    entry = {"report_id": "r1", "url": "", "published": False, "mode": "website"}
+    with mock.patch.object(htools, "_publish_artifact", fake), \
+         mock.patch.object(htools, "_published_owner_state", return_value=entry):
+        await htools._cowork_publish_or_preview(
+            _session(tmp_path), {"file_path": str(f), "action": "publish", "access_mode": "public"},
+        )
+    _, kwargs = fake.call_args
+    assert kwargs["access"].publisher_access() == {"mode": "public"}
+
+
+@pytest.mark.parametrize(
+    ("tenancy_mode", "websites", "told"),
+    [("org", "on", True), ("org", "off", False), ("local", "on", False)],
+)
+def test_the_prompt_tells_the_model_about_websites_where_the_share_panel_offers_them(
+    websites_offered, tenancy_mode, websites, told,
+):
+    websites_offered(tenancy_mode, websites)
+    prompt = htools.build_cowork_publish_tool().prompt
+    assert (htools.WEBSITE_PUBLISH_PROMPT in prompt) is told
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tenancy_mode", "websites"), [("org", "on"), ("local", "on")])
+async def test_a_taken_down_website_is_republished_with_the_servers_default_access(
+    tmp_path, websites_offered, tenancy_mode, websites,
+):
+    websites_offered(tenancy_mode, websites)
+    f = _artifact(tmp_path)
+    fake = mock.Mock(return_value={"url": "https://v/r/1", "result": {"report_id": "r1"}})
+    entry = {"report_id": "r1", "url": "", "published": False, "mode": "website"}
+    with mock.patch.object(htools, "_publish_artifact", fake), \
+         mock.patch.object(htools, "_published_owner_state", return_value=entry):
+        out = await htools._cowork_publish_or_preview(
+            _session(tmp_path), {"file_path": str(f), "action": "publish"},
+        )
+    fake.assert_called_once()
+    assert fake.call_args.kwargs["access"] is None
+    assert "Published successfully" in _text(out)
+    assert "no longer a public website" in _text(out)
+
+
+@pytest.mark.asyncio
+async def test_a_republish_that_lands_on_a_website_does_not_say_it_stopped_being_one(tmp_path):
+    """The owner can turn the site back on between the tool's read and the publish."""
+    f = _artifact(tmp_path)
+    fake = mock.Mock(return_value={"url": "https://v/r/1", "accessMode": "website", "result": {"report_id": "r1"}})
+    entry = {"report_id": "r1", "url": "", "published": False, "mode": "website"}
+    with mock.patch.object(htools, "_publish_artifact", fake), \
+         mock.patch.object(htools, "_published_owner_state", return_value=entry):
+        out = await htools._cowork_publish_or_preview(
+            _session(tmp_path), {"file_path": str(f), "action": "publish"},
+        )
+    assert "Published successfully" in _text(out)
+    assert "no longer a public website" not in _text(out)
+
+
+@pytest.mark.asyncio
+async def test_a_request_for_a_website_on_a_live_website_says_it_is_one(tmp_path, websites_offered):
+    websites_offered("org", "on")
+    f = _artifact(tmp_path)
+    fake = mock.Mock(return_value={"url": "https://v/r/1"})
+    entry = {"report_id": "r1", "url": "https://hk1.mindshub.co/", "published": True, "mode": "website"}
+    with mock.patch.object(htools, "_publish_artifact", fake), \
+         mock.patch.object(htools, "_published_owner_state", return_value=entry):
+        out = await htools._cowork_publish_or_preview(
+            _session(tmp_path),
+            {"file_path": str(f), "action": "publish", "access_mode": "website", "title": "Launch page"},
+        )
+    fake.assert_not_called()
+    assert _text(out) == htools._website_answer("Launch page", "https://hk1.mindshub.co/")
+
+
+@pytest.mark.asyncio
+async def test_checking_a_website_does_not_need_the_published_state_url(tmp_path):
+    f = _artifact(tmp_path)
+    entry = {"report_id": "r1", "url": "https://hk1.mindshub.co/", "published": True, "mode": "website"}
+    with mock.patch.object(htools, "_published_state", return_value={"published": True}), \
+         mock.patch.object(htools, "_published_owner_state", return_value=entry):
+        out = await htools._cowork_publish_or_preview(
+            _session(tmp_path), {"file_path": str(f), "action": "ask", "title": "Launch page"},
+        )
+    assert _text(out) == htools._website_answer("Launch page", "https://hk1.mindshub.co/")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
@@ -182,6 +183,21 @@ def project(local_computer_id: str) -> CodeProject:
             ),
         ],
     )
+
+
+def test_concurrent_first_starts_mint_one_local_computer(tmp_path: Path) -> None:
+    barrier = threading.Barrier(8)
+
+    def first_start(_: int) -> str:
+        barrier.wait()
+        return ControlPlaneService(tmp_path, capabilities()).local_computer.id
+
+    with ThreadPoolExecutor(8) as pool:
+        identifiers = set(pool.map(first_start, range(8)))
+
+    restarted = ControlPlaneService(tmp_path, capabilities())
+    assert identifiers == {restarted.local_computer.id}
+    assert [item.id for item in restarted.store.list_computers() if item.is_local] == [restarted.local_computer.id]
 
 
 def test_registration_is_one_use_and_computers_survive_restart(tmp_path: Path) -> None:
@@ -687,6 +703,31 @@ def test_cross_computer_recovery_recreates_only_portable_scoped_resources(tmp_pa
     assert migrated.computer_id == second_computer.id
     assert migrated.status == "pending"
     assert migrated.path == ""
+
+
+def test_restart_upgrades_the_local_run_limit_and_preserves_the_remote_limit(tmp_path: Path) -> None:
+    previous = ControlPlaneService(tmp_path, capabilities(max_runs=4))
+    remote, _ = register(previous, max_runs=1)
+
+    current = ControlPlaneService(tmp_path, ControlPlaneService.default_capabilities(["codex"], ["bash"]))
+    computers = {item.id: item for item in current.list_computers().items}
+
+    assert computers[previous.local_computer.id].capabilities.max_concurrent_runs is None
+    assert computers[remote.id].capabilities.max_concurrent_runs == 1
+
+
+def test_remote_worker_can_omit_its_run_limit(tmp_path: Path) -> None:
+    service = ControlPlaneService(tmp_path, capabilities())
+    worker = ComputerCapabilities(platform="linux", architecture="test", runtime_version="1", agent_engines=["codex"])
+    remote, _ = service.register_runtime(service.issue_registration_token(), "Worker", worker)
+    service.heartbeat(remote.id, active_run_count=4)
+
+    task = service.create_task_run(
+        task_id="next", title="Next", prompt="Continue", project=None,
+        requested_resource_ids=None, computer_id=remote.id, engine_id="codex",
+    )
+    assert task.run.computer_id == remote.id
+    assert task.run.status == RunStatus.queued
 
 
 def test_capacity_counts_only_computer_work_not_idle_task_history(tmp_path: Path) -> None:

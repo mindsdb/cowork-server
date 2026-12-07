@@ -6,6 +6,7 @@ compat stubs and may be refactored later.
 """
 
 import errno
+import io
 import logging
 import mimetypes
 import ntpath
@@ -15,30 +16,33 @@ import stat
 import threading
 import time
 import unicodedata
-from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, BinaryIO, NamedTuple
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from cowork.api.body_limits import UploadFormRoute
 from cowork.api.v1.content_disposition import attachment_disposition
 from cowork.api.v1.endpoints.connectors.sharepoint import (
     _KEY_NO_LONGER_WORKS,
     _granted_site,
     _stored_connection,
 )
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, WindowProof, require
 from cowork.api.v1.pinned_response import PinnedStreamingResponse
 
+from cowork.common.logger import log_context
 from cowork.common.paths import (
     O_NOFOLLOW,
+    O_NONBLOCK,
     PinnedDir,
     dir_lstat,
     dir_mkdir,
@@ -61,6 +65,7 @@ from cowork.db.scoped import (
     TenantScope,
     get_tenant_scope,
 )
+from cowork.db.units import run_efs, run_efs_unit
 from cowork.models.project import Project
 from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.principal import Principal, get_principal
@@ -71,14 +76,24 @@ from cowork.schemas.project_files import (
     ProjectFileReadResponse,
     ProjectFileWriteResponse,
     ProjectInstructionsResponse,
+    ProjectUploadResponse,
+    ProjectUploadResult,
 )
 from cowork.schemas.shared_resources import MutableResourceCapabilities
+from cowork.services import folder_listing
 from cowork.schemas.sharepoint import (
     SharePointImportedFile,
     SharePointImportResponse,
     SharePointSkippedItem,
 )
-from cowork.services.artifact_roots import CONVERSATIONS_DIRNAME
+from cowork.services.artifact_roots import (
+    _ARTIFACTS_SUBPATH,
+    CONVERSATIONS_DIRNAME,
+    SERVER_PROJECT_FOLDERS,
+    ProjectRow,
+    recorded_source,
+    workspace_conversation_id,
+)
 from cowork.services.artifacts import _is_the_projects_secrets
 from cowork.services.connectors.sharepoint import (
     DownloadBudget,
@@ -86,6 +101,7 @@ from cowork.services.connectors.sharepoint import (
     SharePointError,
     SharePointErrorKind,
 )
+from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES
 from cowork.services.projects import ProjectService
 from cowork.services.product_permissions import require_product_permission
 from cowork.services.shared_resources import (
@@ -105,7 +121,9 @@ logger = logging.getLogger(__name__)
 # discoverable by reading scoped.py. (preview_asset checks a mount token
 # instead of taking ScopedSessionDep, but the token is scoped per-mount, not
 # a bypass, so it needs nothing of its own here.)
-router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
+router = APIRouter(route_class=UploadFormRoute, dependencies=[Depends(require(AuthenticatedInOrgMode))])
+
+ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 
 ANTON_INSTRUCTIONS_FILENAME = "anton.md"
 TEXT_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -327,8 +345,14 @@ def _validated_project_path(path: str) -> _ValidatedProjectPath:
     return _ValidatedProjectPath(tuple(parts))
 
 
+async def _project_mutation_path(path: str) -> _ValidatedProjectPath:
+    """The validation as a coroutine, so a request needs no default thread
+    for it."""
+    return _validated_project_path(path)
+
+
 ProjectMutationPathDep = Annotated[
-    _ValidatedProjectPath, Depends(_validated_project_path)
+    _ValidatedProjectPath, Depends(_project_mutation_path)
 ]
 
 
@@ -637,81 +661,6 @@ def _safe_relpath(rel: str | _ValidatedProjectPath, base: Path) -> Path:
     return candidate
 
 
-#: A project directory Cowork allocated holds the agent's own output, so its
-#: size is bounded by what the agent wrote. A folder the user chose can be a
-#: repository or a home directory, and one request used to materialise every
-#: path beneath it with a stat and a resolve each before returning anything.
-_MAX_LISTED_FILES = 2000
-
-#: Entries examined, as opposed to returned. The cap above counts files the
-#: caller may actually see, so on its own an unreadable subtree could still be
-#: walked without limit before any of them were found.
-_MAX_EXAMINED_ENTRIES = 50_000
-
-
-@dataclass
-class _WalkBudget:
-    """Whether the entry ceiling, rather than the file cap, stopped the walk."""
-
-    exhausted: bool = False
-
-
-def _iter_project_files(base: Path, budget: _WalkBudget) -> Iterator[Path]:
-    """Candidate files under `base`, breadth-first, bounded by entries seen.
-
-    Breadth-first so a truncated listing shows the user's own top-level files
-    instead of whatever a depth-first walk reached inside the first large
-    subdirectory it happened to enter.
-
-    A symlinked directory is neither descended into nor listed, which is what
-    `Path.rglob` did: it yielded the link itself and the caller skipped it as a
-    directory. Every desktop project has `skills/<slug>` directory symlinks
-    from `reconcile_project`, so descending would spend the budget on trees
-    whose entries `_file_meta` then discards for resolving outside `base`.
-    """
-    queue: deque[Path] = deque([base])
-    examined = 0
-    while queue:
-        try:
-            entries = sorted(queue.popleft().iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            examined += 1
-            if examined > _MAX_EXAMINED_ENTRIES:
-                budget.exhausted = True
-                return
-            try:
-                if entry.is_symlink():
-                    if entry.is_dir():
-                        continue
-                elif entry.is_dir():
-                    queue.append(entry)
-                    continue
-            except OSError:
-                continue
-            yield entry
-
-
-def _file_meta(p: Path, base: Path) -> dict[str, Any] | None:
-    try:
-        st = p.stat()
-    except FileNotFoundError:
-        return None
-    try:
-        resolved = p.resolve()
-        rel = resolved.relative_to(base.resolve())
-    except ValueError:
-        return None
-    return {
-        "path": str(rel).replace("\\", "/"),
-        "name": p.name,
-        "size": st.st_size,
-        "modified": st.st_mtime,
-        "is_dir": p.is_dir(),
-    }
-
-
 def _conversation_workspace_ok(
     rel_posix: str, scoped: ScopedSession, cache: dict | None = None
 ) -> bool:
@@ -761,7 +710,7 @@ def _require_workspace_access(target: Path, base: Path, scoped: ScopedSession) -
 
 
 async def _authorize_artifact_file_mutation(
-    path: ProjectMutationPathDep, scoped: ScopedSessionDep,
+    path: ProjectMutationPathDep, scope: ScopeDep,
 ) -> None:
     """Protect artifact bytes reached through the generic file adapter.
 
@@ -772,19 +721,19 @@ async def _authorize_artifact_file_mutation(
     parts = tuple(part.casefold() for part in path.parts)
     if parts[0] == CONVERSATIONS_DIRNAME:
         if len(parts) == 1:
-            await require_product_permission(scoped.scope, "artifact.manage")
+            await require_product_permission(scope, "artifact.manage")
             return
         if len(parts) == 2:
             try:
                 UUID(parts[1])
             except ValueError:
                 return
-            await require_product_permission(scoped.scope, "artifact.manage")
+            await require_product_permission(scope, "artifact.manage")
             return
         parts = parts[2:]
     artifact_root = (".anton", "artifacts")
     if parts[:2] == artifact_root or parts == artifact_root[:1]:
-        await require_product_permission(scoped.scope, "artifact.manage")
+        await require_product_permission(scope, "artifact.manage")
 
 
 def _require_workspace_path(path: _ValidatedProjectPath, scoped: ScopedSession) -> None:
@@ -794,6 +743,34 @@ def _require_workspace_path(path: _ValidatedProjectPath, scoped: ScopedSession) 
     conversation id is the only workspace the operation can reach.
     """
     if not _conversation_workspace_ok(path.value, scoped):
+        raise HTTPException(status_code=404, detail="File not found")
+
+
+def _require_canonical_workspace(path: _ValidatedProjectPath, scoped: ScopedSession) -> None:
+    """404, the answer a co-member's workspace gets, before a PUT writes into
+    a conversation workspace named by another spelling of its id.
+
+    In org mode the artifacts list and the held rows' backfill read a
+    workspace only under its canonical name, str(conversation_id)
+    (artifact_roots.workspace_conversation_id), so an artifact folder written
+    below another spelling would never be listed. An uppercase spelling is
+    another folder on a case-sensitive store and the same folder on a
+    case-insensitive one. A spelling without hyphens or with braces is another
+    folder on both. Only the PUT calls this, since it is the one route that
+    writes below a workspace: the owner still lists, reads, previews and
+    deletes what such a folder already holds (_conversation_workspace_ok).
+    Elsewhere no artifacts list reads a workspace, so nothing is refused.
+    """
+    if not scoped.scope.org_mode:
+        return
+    parts = path.parts
+    if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
+        return
+    try:
+        UUID(parts[1])
+    except ValueError:
+        return  # not a conversation workspace: a shared project folder
+    if workspace_conversation_id(parts[1]) is None:
         raise HTTPException(status_code=404, detail="File not found")
 
 
@@ -812,11 +789,16 @@ def _pinned_fd(target: Path, base: Path, flags: int) -> Iterator[int]:
 
     A planted link raises `OSError` (ELOOP), which callers map to the same 404 a
     genuine miss returns rather than letting it surface as a 500.
+
+    The open never waits: `O_NONBLOCK` returns at once on a FIFO a pod made at
+    the path, which no writer on this node would ever open, so the caller's
+    file type check refuses it rather than the open holding its thread for
+    good. A regular file ignores the flag.
     """
     rel = target.relative_to(base.resolve())
     *dirs, name = rel.parts
     with opened_subdir_nofollow(base, *dirs) as pinned:
-        fd = dir_open(pinned, name, flags | O_NOFOLLOW)
+        fd = dir_open(pinned, name, flags | O_NOFOLLOW | O_NONBLOCK)
         try:
             yield fd
         finally:
@@ -943,9 +925,16 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def _write_bytes_at_project_root(
-    root: PinnedDir, path: _ValidatedProjectPath, data: bytes
+    *, root: PinnedDir, path: _ValidatedProjectPath, source: BinaryIO
 ) -> os.stat_result:
-    """Write a validated relative path below an already-pinned project root."""
+    """Write a validated relative path below an already-pinned project root.
+
+    Copies ``source``, from where it stands to its end, to a temporary entry
+    beside the target in chunks of UPLOAD_COPY_CHUNK_BYTES, so memory stays
+    flat whatever the file's size, then renames it into place. Any failure,
+    one halfway through the copy included, leaves the target as it was and
+    removes the temporary entry. Returns the written file's stat.
+    """
     dirs = tuple(os.path.basename(part) for part in path.parts[:-1])
     name = os.path.basename(path.parts[-1])
     if dirs != path.parts[:-1] or name != path.parts[-1]:
@@ -969,7 +958,8 @@ def _write_bytes_at_project_root(
             try:
                 if existing is not None and hasattr(os, "fchmod"):
                     os.fchmod(fd, mode)
-                _write_all(fd, data)
+                while chunk := source.read(UPLOAD_COPY_CHUNK_BYTES):
+                    _write_all(fd, chunk)
                 result = os.fstat(fd)
             finally:
                 os.close(fd)
@@ -1328,7 +1318,7 @@ def _write_project_bytes(
     scoped: ScopedSession,
 ) -> os.stat_result:
     with _opened_selected_project_directory(project_name, scoped) as directory:
-        return _write_bytes_at_project_root(directory, path, data)
+        return _write_bytes_at_project_root(root=directory, path=path, source=io.BytesIO(data))
 
 
 def _delete_project_entry(
@@ -1425,7 +1415,7 @@ def _close_instruction_context(
 
 
 def _pinned_stream(
-    target: Path, base: Path, *, media_type: str, headers: dict
+    target: Path, base: Path, *, media_type: str, headers: dict, scope: TenantScope
 ) -> StreamingResponse:
     """Serve `target` from a pinned descriptor.
 
@@ -1441,19 +1431,16 @@ def _pinned_stream(
     cm, fd, st = _pinned_regular_file(target, base)
     resources = ExitStack()
     resources.push(cm)
-
-    def _chunks():
-        try:
-            yield from read_bounded(fd, st.st_size)
-        finally:
-            resources.close()
-
     try:
         return PinnedStreamingResponse(
-            _chunks(), resources=resources, media_type=media_type, headers=headers
+            read_bounded(fd, st.st_size),
+            resources=resources,
+            scope=scope,
+            media_type=media_type,
+            headers=headers,
         )
     except BaseException:
-        # `_chunks` never ran, so neither it nor the response can close the descriptor.
+        # No response exists to close the descriptor.
         resources.close()
         raise
 
@@ -1463,10 +1450,21 @@ def _pinned_stream(
     response_model=ProjectInstructionsResponse,
     response_model_exclude_unset=True,
 )
-def get_project_instructions(
+async def get_project_instructions(
     project_name: str,
-    scoped: ScopedSessionDep,
+    scope: ScopeDep,
     principal: Principal | None = Depends(get_principal),
+):
+    return await run_efs_unit(
+        partial(_get_project_instructions, project_name=project_name, principal=principal), scope=scope
+    )
+
+
+def _get_project_instructions(
+    scoped: ScopedSession,
+    *,
+    project_name: str,
+    principal: Principal | None,
 ):
     project = _project_for_name(project_name, scoped)
     base = _project_dir(project_name, scoped)
@@ -1517,25 +1515,34 @@ def get_project_instructions(
     response_model=ProjectFileListResponse,
     response_model_exclude_unset=True,
 )
-def list_project_files(
+async def list_project_files(
     project_name: str,
-    scoped: ScopedSessionDep,
+    scope: ScopeDep,
     principal: Principal | None = Depends(get_principal),
+):
+    return await run_efs_unit(partial(_list_project_files, project_name=project_name, principal=principal), scope=scope)
+
+
+def _list_project_files(
+    scoped: ScopedSession,
+    *,
+    project_name: str,
+    principal: Principal | None,
 ):
     project = _project_for_name(project_name, scoped)
     base = _project_dir(project_name, scoped)
     files: list[dict[str, Any]] = []
     _conv_cache: dict = {}
-    budget = _WalkBudget()
+    budget = folder_listing.WalkBudget()
     truncated = False
-    for p in _iter_project_files(base, budget):
-        meta = _file_meta(p, base)
+    for p in folder_listing.iter_folder_files(base, budget):
+        meta = folder_listing.file_meta(p, base)
         if not (meta and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)):
             continue
         # Counted after the filters, not before: budgeting candidates let a
         # subtree the caller cannot see (another member's conversation
         # workspace) spend the whole listing on rows that are then dropped.
-        if len(files) >= _MAX_LISTED_FILES:
+        if len(files) >= folder_listing.MAX_LISTED_FILES:
             truncated = True
             break
         files.append(meta)
@@ -1549,7 +1556,7 @@ def list_project_files(
     # Resolved from disk, not from the capped walk: a truncated listing would
     # otherwise report a real anton.md as synthetic with size 0.
     if truncated and not any(f["path"] == anton_rel for f in files):
-        instructions_meta = _file_meta(_anton_md_path(base), base)
+        instructions_meta = folder_listing.file_meta(_anton_md_path(base), base)
         if instructions_meta:
             files.append(instructions_meta)
     if not any(f["path"] == anton_rel for f in files):
@@ -1588,11 +1595,26 @@ def list_project_files(
     response_model=ProjectFileReadResponse,
     response_model_exclude_unset=True,
 )
-def read_project_file(
+async def read_project_file(
     project_name: str,
     path: str,
-    scoped: ScopedSessionDep,
+    scope: ScopeDep,
     principal: Principal | None = Depends(get_principal),
+):
+    result = await run_efs_unit(
+        partial(_read_project_file, project_name=project_name, path=path, principal=principal), scope=scope
+    )
+    from cowork.services.content_safety import check_content
+    await check_content(result['content'], purpose='output', scope=scope)
+    return result
+
+
+def _read_project_file(
+    scoped: ScopedSession,
+    *,
+    project_name: str,
+    path: str,
+    principal: Principal | None,
 ):
     base = _project_dir(project_name, scoped)
     target = _safe_relpath(path, base)
@@ -1654,20 +1676,262 @@ def read_project_file(
     return response
 
 
+class _ArtifactFolder(NamedTuple):
+    """An artifact folder a project files path lies in: the conversation
+    whose legacy root holds it, None for the project's shared root, and the
+    folder's name."""
+
+    conversation_id: UUID | None
+    slug: str
+
+
+class _ArtifactFolderPath(NamedTuple):
+    """A project files path below an artifact folder (_artifact_folder_path)."""
+
+    folder: _ArtifactFolder
+    #: The path's parts below the folder.
+    below: tuple[str, ...]
+
+
+def _artifact_folder_path(path: _ValidatedProjectPath) -> _ArtifactFolderPath | None:
+    """The artifact folder `path` lies in, when it lies in one: below a
+    project's shared root (`.anton/artifacts/<slug>/...`), or below a
+    conversation's legacy root (`conversations/<id>/.anton/artifacts/<slug>/
+    ...`), whose workspace name only counts in its canonical spelling
+    (artifact_roots.workspace_conversation_id). A file directly in a root is
+    no folder, and a folder whose name starts with a dot is none the list
+    opens (held_artifact_roots.listable_folders). Compared by parts,
+    case-sensitive, as the organization's file store is; the PUT and the
+    DELETE refuse a link in every component, so these parts are where they
+    wrote or deleted."""
+    parts = path.parts
+    conversation_id = None
+    if parts[0] == CONVERSATIONS_DIRNAME and len(parts) > 2:
+        conversation_id = workspace_conversation_id(parts[1])
+        if conversation_id is None:
+            return None
+        parts = parts[2:]
+    if len(parts) < 4 or parts[:2] != _ARTIFACTS_SUBPATH or parts[2].startswith("."):
+        return None
+    return _ArtifactFolderPath(
+        folder=_ArtifactFolder(conversation_id=conversation_id, slug=parts[2]), below=parts[3:]
+    )
+
+
+def _artifact_folder_written(path: _ValidatedProjectPath) -> _ArtifactFolder | None:
+    """The artifact folder a PUT of `path` wrote into, when it wrote into one
+    (_artifact_folder_path)."""
+    found = _artifact_folder_path(path)
+    return found.folder if found is not None else None
+
+
+def _artifact_folder_unlisted(path: _ValidatedProjectPath) -> _ArtifactFolder | None:
+    """The artifact folder whose card a DELETE of `path` removed: the
+    folder's own `metadata.json`, without which the artifacts list shows no
+    card for it. A DELETE never removes a folder (_delete_project_entry
+    refuses one), and any other file leaves the folder's card as it was."""
+    found = _artifact_folder_path(path)
+    return found.folder if found is not None and found.below == ("metadata.json",) else None
+
+
+def _record_artifact_folder_write(scoped: ScopedSession, *, project_name: str, path: _ValidatedProjectPath) -> None:
+    """After a PUT wrote into an artifact folder (_artifact_folder_written),
+    record two rows in the PUT's own unit, so the artifacts list shows the
+    folder: that the folder's root holds one (held_artifact_roots.hold_root),
+    so the list opens that root, and the folder's sort time
+    (artifact_sort_times.record_sort_times), so the list counts the folder
+    among the newest. The root is the project's shared root, or the caller's
+    own conversation's legacy root, which after the backfills only this PUT
+    and a comparison side's carry (ComparisonService._hold_carried_workspace)
+    record. Only org tenancy keeps these rows.
+
+    The time is the modification time of the folder's `metadata.json`
+    (_record_folder_time). A folder whose `metadata.json` is not written yet
+    gets no time; the PUT that writes it records one, and a later PUT into
+    the folder only moves the row to a newer time (record_sort_times).
+
+    Best-effort: the file is written already, so a failure is logged at
+    ERROR and the PUT still succeeds. Each row has its own try, so a failed
+    hold still records the time. For a shared root a failed hold asks for
+    the project's location check
+    (_ask_for_location_check), whose listing holds the root and records the
+    time of every folder it reads. A legacy root has no self-heal: its rows
+    wait for the next PUT into the folder."""
+    from cowork.services.artifact_locations import keeps_locations
+    from cowork.services.held_artifact_roots import hold_root
+
+    folder = _artifact_folder_written(path)
+    if folder is None or not keeps_locations(scoped.scope):
+        return
+    project = None
+    try:
+        project = _artifact_folder_project(scoped, project_name)
+        hold_root(scoped, project_id=project.id, conversation_id=folder.conversation_id)
+    except Exception:
+        scoped.rollback()
+        logger.error(
+            "Could not record that a project files write put an artifact folder in its root",
+            exc_info=True,
+            extra={"event": "held_artifact_root_not_recorded", **_folder_write_context(project, folder)},
+        )
+        _ask_for_location_check(scoped, project=project, folder=folder)
+    if project is None:
+        return
+    _record_folder_time(scoped, project=project, folder=folder)
+
+
+def _artifact_folder_project(scoped: ScopedSession, project_name: str) -> ProjectRow:
+    """`project_name`'s row as plain values, which stay readable after a
+    failed commit expires every loaded row. An org project's folder is never
+    one the user chose (ProjectService.directory_is_external)."""
+    found = _project_for_name(project_name, scoped)
+    return ProjectRow(id=found.id, name=found.name, path=found.path, external=False)
+
+
+def _record_folder_time(scoped: ScopedSession, *, project: ProjectRow, folder: _ArtifactFolder) -> None:
+    """Record `folder`'s sort time in `project` (artifact_sort_times.
+    record_sort_times): the modification time of its `metadata.json`, read
+    here (id_holder_times), since the project files units run on the file
+    store's threads (run_efs_unit). A folder with no `metadata.json`, or one
+    that holds no id, gets no time, and a row only moves to a newer time.
+
+    Best-effort: a failed write is rolled back and logged at ERROR. A
+    `metadata.json` the read could not reach, such as on EIO, is logged at
+    WARNING and leaves the folder's row as it was. For a shared root either
+    one asks for the project's location check (_ask_for_location_check),
+    whose listing records the time of every folder it reads."""
+    from cowork.services.artifact_sort_times import id_holder_times, record_sort_times
+
+    try:
+        read = id_holder_times(base=recorded_source(project, folder.conversation_id).base, slugs=[folder.slug])
+        record_sort_times(scoped, project_id=project.id, times=read.times, conversation_id=folder.conversation_id)
+    except Exception:
+        scoped.rollback()
+        logger.error(
+            "Could not record the sort time of an artifact folder a project files request changed",
+            exc_info=True,
+            extra={"event": "artifact_sort_time_not_recorded", **_folder_write_context(project, folder)},
+        )
+        _ask_for_location_check(scoped, project=project, folder=folder)
+        return
+    if read.unreadable:
+        # The event and level a turn end's or the self-heal's read logs for
+        # folders whose time it could not read.
+        logger.warning(
+            "Could not read the metadata.json of an artifact folder a project files request changed, so its sort "
+            "time was not updated",
+            extra={
+                "event": "artifact_sort_times_unreadable",
+                **_folder_write_context(project, folder),
+                "count": len(read.unreadable),
+            },
+        )
+        _ask_for_location_check(scoped, project=project, folder=folder)
+
+
+def _folder_write_context(
+    project: ProjectRow | None, folder: _ArtifactFolder
+) -> dict[str, str | tuple[str, ...]]:
+    """The log fields of a folder a PUT or a DELETE changed: its project,
+    when the request found its row, its conversation for a legacy root, and
+    its name."""
+    return log_context(
+        project_id=project.id if project is not None else None,
+        conversation_id=folder.conversation_id,
+        artifact_slug=folder.slug,
+    )
+
+
+def _ask_for_location_check(
+    scoped: ScopedSession, *, project: ProjectRow | None, folder: _ArtifactFolder
+) -> None:
+    """After a PUT or a DELETE could not record a row of `folder` in
+    `project`'s shared root (_record_artifact_folder_write,
+    _record_folder_time), ask for the project's location check
+    (artifact_autopublish.request_project_location_check). Its listing of
+    the shared root holds the root and records the time of every folder it
+    reads (artifact_autopublish._record_listing). Nothing is asked for a
+    legacy root, which has no self-heal, or when the request found no
+    project row."""
+    from cowork.services.artifact_autopublish import request_project_location_check
+
+    if project is None or folder.conversation_id is not None:
+        return
+    request_project_location_check(
+        artifacts_base=recorded_source(project, None).base, scope=scoped.scope, project_id=str(project.id)
+    )
+
+
+def _forget_artifact_folder_delete(scoped: ScopedSession, *, project_name: str, path: _ValidatedProjectPath) -> None:
+    """After a DELETE removed an artifact folder's `metadata.json`
+    (_artifact_folder_unlisted), drop that folder's sort-time row
+    (artifact_sort_times.forget_sort_time), in the project's shared root or
+    in the caller's own conversation's legacy root, in the DELETE's own
+    unit. Without its `metadata.json` the folder shows no card, so its row
+    would only cost the list a failed open among its newest rows, and no
+    self-heal lists a legacy root to drop it there. Only org tenancy keeps
+    these rows.
+
+    A PUT of the same `metadata.json` may write it again and record its row
+    between the unlink and the drop. So after the drop the DELETE reads the
+    folder's time again and records it (_record_folder_time): the row comes
+    back when the file is back, and none is written when it is still gone.
+
+    Best-effort: the file is deleted already, so a failed drop is rolled
+    back and logged at WARNING, and the DELETE still succeeds."""
+    from cowork.services.artifact_locations import Location, keeps_locations
+    from cowork.services.artifact_sort_times import forget_sort_time
+
+    folder = _artifact_folder_unlisted(path)
+    if folder is None or not keeps_locations(scoped.scope):
+        return
+    project = None
+    try:
+        project = _artifact_folder_project(scoped, project_name)
+        forget_sort_time(
+            scoped, location=Location(project_id=project.id, conversation_id=folder.conversation_id, slug=folder.slug)
+        )
+    except Exception:
+        scoped.rollback()
+        logger.warning(
+            "Could not drop the sort time of an artifact folder whose metadata.json a project files delete removed",
+            exc_info=True,
+            extra={"event": "artifact_sort_time_not_dropped", **_folder_write_context(project, folder)},
+        )
+        return
+    _record_folder_time(scoped, project=project, folder=folder)
+
+
 @router.put(
     "/{project_name}/files/{path:path}",
     response_model=ProjectFileWriteResponse,
-    dependencies=[Depends(_authorize_artifact_file_mutation)],
+    dependencies=[Depends(require(WindowProof)), Depends(_authorize_artifact_file_mutation)],
     response_model_exclude_unset=True,
 )
-def write_project_file(
+async def write_project_file(
     project_name: str,
     path: ProjectMutationPathDep,
     req: _FileWriteRequest,
-    scoped: ScopedSessionDep,
+    scope: ScopeDep,
     principal: Principal | None = Depends(get_principal),
 ):
+    from cowork.services.content_safety import check_content
+    await check_content(req.content, purpose='input', scope=scope)
+    return await run_efs_unit(
+        partial(_write_project_file, project_name=project_name, path=path, req=req, principal=principal), scope=scope
+    )
+
+
+def _write_project_file(
+    scoped: ScopedSession,
+    *,
+    project_name: str,
+    path: ProjectMutationPathDep,
+    req: _FileWriteRequest,
+    principal: Principal | None,
+):
     _require_workspace_path(path, scoped)
+    _require_canonical_workspace(path, scoped)
     classification_base = (
         _project_dir(project_name, scoped) if scoped.scope.org_mode else None
     )
@@ -1778,6 +2042,7 @@ def write_project_file(
             )
         raise
     response = {"path": path.value, "size": st.st_size, "modified": st.st_mtime}
+    _record_artifact_folder_write(scoped, project_name=project_name, path=path)
     if instructions_context is not None:
         project = instructions_context.project
         access = instructions_context.access
@@ -1827,13 +2092,41 @@ def write_project_file(
     return response
 
 
-@router.post("/{project_name}/files/upload")
+# Unset fields stay out of each result: a written file has no error, a refused
+# one no size.
+@router.post("/{project_name}/files/upload", response_model=ProjectUploadResponse, response_model_exclude_unset=True)
 async def upload_project_files(
     project_name: str,
-    scoped: ScopedSessionDep,
+    scope: ScopeDep,
     files: list[UploadFile] = File(...),
 ):
-    results: list[dict[str, Any]] = []
+    # The project lookup and the writes run together on the file store's
+    # threads. Each upload is copied there from its own spool in chunks of
+    # UPLOAD_COPY_CHUNK_BYTES, one file at a time and only once the project is
+    # found, so a request's memory stays flat whatever a file's size.
+    from cowork.services.content_safety import ContentSafetySettings, MAX_FILE_BYTES, check_file_bytes
+    if not ContentSafetySettings().required:
+        return await run_efs_unit(partial(_write_uploads, project_name=project_name, uploads=files), scope=scope)
+    from io import BytesIO
+    approved = []
+    total = 0
+    try:
+        for upload in files:
+            data = await upload.read(MAX_FILE_BYTES + 1)
+            total += len(data)
+            if total > MAX_FILE_BYTES:
+                raise HTTPException(413, 'These files are too large for a safety check.')
+            await check_file_bytes(data, content_type=upload.content_type or '', purpose='input', scope=scope)
+            # The writer gets exactly the checked bytes, not the mutable spool.
+            approved.append(UploadFile(BytesIO(data), filename=upload.filename, headers=upload.headers))
+        return await run_efs_unit(partial(_write_uploads, project_name=project_name, uploads=approved), scope=scope)
+    finally:
+        for upload in approved:
+            await upload.close()
+
+
+def _write_uploads(scoped: ScopedSession, *, project_name: str, uploads: list[UploadFile]) -> ProjectUploadResponse:
+    results: list[ProjectUploadResult] = []
     with _opened_project_directory_inventory(scoped) as inventory:
         selected_project_name = os.path.basename(project_name)
         if (
@@ -1855,32 +2148,26 @@ async def upload_project_files(
         if directory is None:
             raise HTTPException(status_code=404, detail="Project not found")
 
-        for f in files:
-            if not f.filename:
-                results.append({"name": "", "ok": False, "error": "filename missing"})
+        for upload in uploads:
+            if not upload.filename:
+                results.append(ProjectUploadResult(name="", ok=False, error="filename missing"))
                 continue
-            safe_name = os.path.basename(f.filename).strip()
+            safe_name = os.path.basename(upload.filename).strip()
             if not safe_name or safe_name.startswith("."):
-                results.append(
-                    {"name": f.filename, "ok": False, "error": "invalid filename"}
-                )
+                results.append(ProjectUploadResult(name=upload.filename, ok=False, error="invalid filename"))
                 continue
             try:
-                data = await f.read()
-                _write_bytes_at_project_root(
-                    directory, _ValidatedProjectPath((safe_name,)), data
+                written = _write_bytes_at_project_root(
+                    root=directory, path=_ValidatedProjectPath((safe_name,)), source=upload.file
                 )
-                results.append({"name": safe_name, "ok": True, "size": len(data)})
+                results.append(ProjectUploadResult(name=safe_name, ok=True, size=written.st_size))
             except Exception as exc:
                 logger.error("Failed to write file %s: %s", safe_name, exc)
-                results.append(
-                    {"name": safe_name, "ok": False, "error": "File write failed"}
-                )
-    return {"results": results}
+                results.append(ProjectUploadResult(name=safe_name, ok=False, error="File write failed"))
+    return ProjectUploadResponse(results=results)
 
 
 _SHAREPOINT_IMPORT_FIELDS = frozenset({"connection", "site", "drive_id", "folder", "item_ids"})
-_RESERVED_IMPORT_FOLDERS = frozenset({CONVERSATIONS_DIRNAME, "skills"})
 _IMPORTS_RUNNING: set[UUID] = set()
 _IMPORTS_LOCK = threading.Lock()
 _SHAREPOINT_IMPORT_STATUS = {
@@ -1940,7 +2227,7 @@ def _sharepoint_import_request(body: Any) -> _SharePointImportRequest:
 
 def _reserved_import_folder(name: str) -> bool:
     """Whether a top-level project folder is Cowork's own and closed to imports."""
-    return name.casefold() in _RESERVED_IMPORT_FOLDERS
+    return name.casefold() in SERVER_PROJECT_FOLDERS
 
 
 def _import_folder_parts(folder: str, scoped: ScopedSession) -> tuple[str, ...]:
@@ -2054,13 +2341,25 @@ def import_sharepoint_files(
 @router.delete(
     "/{project_name}/files/{path:path}",
     response_model=ProjectFileDeleteResponse,
-    dependencies=[Depends(_authorize_artifact_file_mutation)],
+    dependencies=[Depends(require(WindowProof)), Depends(_authorize_artifact_file_mutation)],
 )
-def delete_project_file(
+async def delete_project_file(
     project_name: str,
     path: ProjectMutationPathDep,
-    scoped: ScopedSessionDep,
+    scope: ScopeDep,
     principal: Principal | None = Depends(get_principal),
+):
+    return await run_efs_unit(
+        partial(_delete_project_file, project_name=project_name, path=path, principal=principal), scope=scope
+    )
+
+
+def _delete_project_file(
+    scoped: ScopedSession,
+    *,
+    project_name: str,
+    path: ProjectMutationPathDep,
+    principal: Principal | None,
 ):
     _require_workspace_path(path, scoped)
     classification_base = (
@@ -2168,19 +2467,33 @@ def delete_project_file(
             _close_instruction_context(instructions_context)
             raise
         _close_instruction_context(instructions_context)
+    _forget_artifact_folder_delete(scoped, project_name=project_name, path=path)
     return {"status": "deleted", "path": path.value}
 
 
 @router.delete(
     "/{project_name}/skill_drafts/{slug}", status_code=status.HTTP_204_NO_CONTENT
 )
-def delete_skill_draft(project_name: str, slug: str, scoped: ScopedSessionDep):
+async def delete_skill_draft(
+    project_name: str,
+    slug: str,
+    scope: ScopeDep,
+):
     """Remove a staged skill draft once it is Saved (or dismissed).
 
     Idempotent: a missing draft is a no-op — Save may race the sweep, and a
     lingering draft is the safe default we're clearing, not a hard error. The
     slug is confined to a direct child of the drafts dir (no traversal).
     """
+    return await run_efs_unit(partial(_delete_skill_draft, project_name=project_name, slug=slug), scope=scope)
+
+
+def _delete_skill_draft(
+    scoped: ScopedSession,
+    *,
+    project_name: str,
+    slug: str,
+):
     safe_slug = os.path.basename(slug)
     if (
         safe_slug != slug
@@ -2210,7 +2523,18 @@ def delete_skill_draft(project_name: str, slug: str, scoped: ScopedSessionDep):
 
 
 @router.post("/preview-mount-file")
-def preview_mount_file(req: _PreviewMountRequest, scoped: ScopedSessionDep):
+async def preview_mount_file(
+    req: _PreviewMountRequest,
+    scope: ScopeDep,
+):
+    return await run_efs_unit(partial(_preview_mount_file, req=req), scope=scope)
+
+
+def _preview_mount_file(
+    scoped: ScopedSession,
+    *,
+    req: _PreviewMountRequest,
+):
     base = _project_dir(req.name, scoped)
     target = _safe_relpath(req.path, base)
     _require_workspace_access(target, base, scoped)
@@ -2229,9 +2553,13 @@ def preview_mount_file(req: _PreviewMountRequest, scoped: ScopedSessionDep):
 
 
 @router.get("/preview-asset/{token}/{rel_path:path}")
-def preview_asset(
+async def preview_asset(
     token: str, rel_path: str, scope: TenantScope = Depends(get_tenant_scope)
 ):
+    return await run_efs(partial(_preview_asset, token=token, rel_path=rel_path, scope=scope), scope=scope)
+
+
+def _preview_asset(*, token: str, rel_path: str, scope: TenantScope):
     # An unknown token, an expired one and another member's one all answer the
     # same 404: which of the three it was is itself information about somebody
     # else's files.
@@ -2263,11 +2591,25 @@ def preview_asset(
         mount.project_base,
         media_type=media_type,
         headers={"Cache-Control": "private, max-age=300"},
+        scope=scope,
     )
 
 
 @router.get("/{project_name}/files-raw/{path:path}")
-def download_project_file(project_name: str, path: str, scoped: ScopedSessionDep):
+async def download_project_file(
+    project_name: str,
+    path: str,
+    scope: ScopeDep,
+):
+    return await run_efs_unit(partial(_download_project_file, project_name=project_name, path=path), scope=scope)
+
+
+def _download_project_file(
+    scoped: ScopedSession,
+    *,
+    project_name: str,
+    path: str,
+):
     base = _project_dir(project_name, scoped)
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
@@ -2279,4 +2621,5 @@ def download_project_file(project_name: str, path: str, scoped: ScopedSessionDep
         base,
         media_type=media_type,
         headers={"Content-Disposition": attachment_disposition(target.name)},
+        scope=scoped.scope,
     )

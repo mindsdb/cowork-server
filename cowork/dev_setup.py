@@ -7,12 +7,11 @@ for development/test environments.
 
 from pathlib import Path
 
-from sqlalchemy.engine import make_url
 from sqlmodel import Session as SQLSession
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.migrations import run_schema_migrations
-from cowork.db.session import get_engine
+from cowork.db.session import get_engine, sqlite_database_file
 from cowork.models.project import Project
 from cowork.services.projects import GENERAL_PROJECT, GENERAL_PROJECT_ID
 
@@ -60,13 +59,9 @@ def run_dev_setup() -> None:
     settings = get_app_settings()
     db_uri = settings.database.uri
 
-    parsed = make_url(db_uri)
-    if (
-        parsed.drivername.startswith("sqlite")
-        and parsed.database
-        and parsed.database != ":memory:"
-    ):
-        Path(parsed.database).parent.mkdir(parents=True, exist_ok=True)
+    database_file = sqlite_database_file(db_uri=db_uri)
+    if database_file is not None:
+        database_file.parent.mkdir(parents=True, exist_ok=True)
 
     engine = get_engine(db_uri)
     run_schema_migrations(engine, db_uri)
@@ -89,7 +84,11 @@ def run_dev_setup() -> None:
             session.commit()
 
     # Migrate .env settings to DB (one-time, idempotent).
-    from cowork.migrations import backfill_minds_url, normalize_retired_harness_rows
+    from cowork.migrations import (
+        backfill_minds_url,
+        enable_limits_for_saved_budgets,
+        normalize_retired_harness_rows,
+    )
 
     with SQLSession(engine) as session:
         _migrate_env_to_db_if_local(session)
@@ -101,6 +100,9 @@ def run_dev_setup() -> None:
         # Repair settings rows naming a harness we no longer ship, so the
         # read-side tolerance in UserSettings is a fallback, not the norm.
         normalize_retired_harness_rows(session)
+        # A budget saved before the limits switch existed keeps applying:
+        # turn the switch on at that row's scope. Every boot, all tenancies.
+        enable_limits_for_saved_budgets(session)
 
     # Migrate harness-local memory into ~/.cowork/memory, then create the
     # canonical slot files. Desktop-only: both write the unkeyed root; org-mode

@@ -1,12 +1,18 @@
 """Tests for the published-artifact `modified` badge + update flow (2026-06-23)."""
 
+import inspect
 import json
 import os
 import sys
 from pathlib import Path
 
 from cowork.db.scoped import LOCAL_SCOPE
+from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services.artifacts import _content_mtime, _user_files_with_mtimes
+
+#: Frames the deep tree test leaves above the stack it starts on, and levels
+#: its tree goes past the limit that leaves.
+DEEP_TREE_STACK_HEADROOM = 100
 
 
 def _touch(path: Path, mtime: float) -> None:
@@ -62,8 +68,14 @@ def test_user_files_with_mtimes_survives_a_deep_tree(tmp_path: Path):
     one `os.mkdir` per level instead. Torn down the same way afterwards —
     pytest's own tmp_path cleanup uses `shutil.rmtree`, which would otherwise
     hit the very RecursionError this test exists to rule out.
+
+    The test lowers the recursion limit for its own run rather than building
+    past the default one: 1,200 levels of `/d` make a 2,400-byte path, and
+    macOS refuses a path over 1,024 bytes. A walker that recursed once per
+    level still runs out of stack at this depth.
     """
-    depth = sys.getrecursionlimit() + 200
+    limit = len(inspect.stack(0)) + DEEP_TREE_STACK_HEADROOM
+    depth = limit + DEEP_TREE_STACK_HEADROOM
     root = tmp_path / "deep"
     root.mkdir()
     current = root
@@ -75,11 +87,14 @@ def test_user_files_with_mtimes_survives_a_deep_tree(tmp_path: Path):
     bottom_file = current / "index.html"
     bottom_file.write_text("<h1>deep</h1>", encoding="utf-8")
 
+    previous_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(limit)
     try:
         files = [p for p, _ in _user_files_with_mtimes(root)]
-        assert bottom_file in files
     finally:
+        sys.setrecursionlimit(previous_limit)
         _rmtree_iterative(root)
+    assert bottom_file in files
 
 
 def test_prepare_artifact_card_walks_folder_once(tmp_path: Path, monkeypatch):
@@ -105,7 +120,7 @@ def test_prepare_artifact_card_walks_folder_once(tmp_path: Path, monkeypatch):
         tmp_path,
         0,
         artifact_id=artifact_id,
-        meta=meta,
+        meta=ArtifactMetadata.model_validate(meta),
         published_map={},
         project_id=None,
         project_name="proj",
@@ -244,14 +259,14 @@ def _publish_static(tmp_path: Path) -> Path:
 def test_modified_false_when_unchanged(tmp_path: Path):
     root = _publish_static(tmp_path)
     with _patch_scan(tmp_path):
-        card = card_for_folder(root, scope=LOCAL_SCOPE)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is False
 
 
 def test_modified_false_for_unpublished(tmp_path: Path):
     root = _make_static_html(tmp_path)  # never published
     with _patch_scan(tmp_path):
-        card = card_for_folder(root, scope=LOCAL_SCOPE)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is False
 
 
@@ -262,7 +277,7 @@ def test_modified_true_after_content_change(tmp_path: Path):
     idx.write_text("<h1>CHANGED</h1>", encoding="utf-8")
     _touch(idx, publish_mod._content_mtime(root) + 100)
     with _patch_scan(tmp_path):
-        card = card_for_folder(root, scope=LOCAL_SCOPE)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is True
 
 
@@ -274,7 +289,7 @@ def test_touch_without_change_self_heals(tmp_path: Path):
     idx = root / "index.html"
     _touch(idx, old + 100)
     with _patch_scan(tmp_path):
-        card = card_for_folder(root, scope=LOCAL_SCOPE)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is False
     # Self-heal: published_mtime advanced so the next listing hits the cheap gate.
     healed = json.loads(pub.read_text(encoding="utf-8"))["index.html"]["published_mtime"]
@@ -412,9 +427,10 @@ def test_update_endpoint_delegates(tmp_path: Path):
 
     captured = {}
 
-    def _fake_update(path, *, scope):
+    def _fake_update(path, *, scope, approved_datasources=None):
         captured["path"] = path
         captured["scope"] = scope
+        captured["approved_datasources"] = approved_datasources
         return {"status": "ok", "url": "https://4nton.ai/a/uuid-1"}
 
     with patch.object(publish_ep, "_update", _fake_update):
@@ -424,6 +440,7 @@ def test_update_endpoint_delegates(tmp_path: Path):
     assert captured["path"] == "/some/art"
     # The request's own scope, which resolves the path; no person here.
     assert captured["scope"] == LOCAL_SCOPE
+    assert captured["approved_datasources"] is None
 
 
 def test_update_endpoint_404_when_not_published(tmp_path: Path):
@@ -435,7 +452,7 @@ def test_update_endpoint_404_when_not_published(tmp_path: Path):
     app.include_router(publish_ep.router, prefix="/api/v1/publish")
     client = TestClient(app)
 
-    def _raise(path, *, scope):
+    def _raise(path, *, scope, approved_datasources=None):
         raise FileNotFoundError("No published version to update")
 
     with patch.object(publish_ep, "_update", _raise):
@@ -614,7 +631,7 @@ def test_fullstack_modified_false_when_only_backend_log_changes(tmp_path: Path):
     log.write_text("server started\n", encoding="utf-8")
     _touch(log, publish_mod._content_mtime(root) + 10_000)
     with _patch_scan(tmp_path):
-        card = card_for_folder(root, scope=LOCAL_SCOPE)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is False
 
 
@@ -678,7 +695,7 @@ def test_fullstack_modified_true_after_real_change(tmp_path: Path):
     idx.write_text("<h1>CHANGED</h1>", encoding="utf-8")
     _touch(idx, publish_mod._content_mtime(root) + 100)
     with _patch_scan(tmp_path):
-        card = card_for_folder(root, scope=LOCAL_SCOPE)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is True
 
 
@@ -691,7 +708,136 @@ def test_fullstack_binary_touch_self_heals(tmp_path: Path):
     png = root / "static" / "logo.png"
     _touch(png, old + 100)  # bump past the gate, identical bytes
     with _patch_scan(tmp_path):
-        card = card_for_folder(root, scope=LOCAL_SCOPE)
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
     assert card["modified"] is False
     healed = json.loads(pub.read_text(encoding="utf-8"))["index.html"]["published_mtime"]
     assert healed >= old + 100
+
+
+# ---------------------------------------------------------------------------
+# The card names the live page's report id, for the client's sharing analytics
+# ---------------------------------------------------------------------------
+
+def _record(root: Path, **entry) -> None:
+    (root / ".published.json").write_text(json.dumps({"index.html": {
+        "report_id": "rid-1", "url": "https://4nton.ai/view/u/rid-1", "published": True, **entry,
+    }}), encoding="utf-8")
+
+
+def test_card_names_the_live_pages_report_id(tmp_path: Path):
+    root = _make_static_html(tmp_path)
+    _record(root)
+    with _patch_scan(tmp_path):
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
+    assert card["reportId"] == "rid-1"
+    assert card["publishedUrl"] == "https://4nton.ai/view/u/rid-1"
+
+
+def test_card_names_no_report_id_without_a_live_page(tmp_path: Path):
+    root = _make_static_html(tmp_path)
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["reportId"] == ""
+    # A soft-deleted record keeps its report_id for a later re-publish; the
+    # page is down, so the card names none.
+    _record(root, published=False)
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["reportId"] == ""
+
+
+def test_status_names_the_live_pages_report_id(tmp_path: Path):
+    """The viewer's on-open status read carries the id, so an artifact opened
+    from a chat message, whose card is built from the stream, learns it."""
+    root = _make_static_html(tmp_path)
+    _record(root)
+    with _patch_scan(tmp_path):
+        assert artifact_status(str(root), scope=LOCAL_SCOPE)["reportId"] == "rid-1"
+    _record(root, published=False)
+    with _patch_scan(tmp_path):
+        assert artifact_status(str(root), scope=LOCAL_SCOPE)["reportId"] == ""
+
+
+def test_loose_file_status_names_the_live_pages_report_id(tmp_path: Path):
+    f = tmp_path / "page.html"
+    f.write_text("<h1>hi</h1>", encoding="utf-8")
+    (tmp_path / ".published.json").write_text(json.dumps({"page.html": {
+        "report_id": "rid-loose", "url": "https://4nton.ai/view/u/rid-loose", "published": True,
+    }}), encoding="utf-8")
+    with _patch_scan(tmp_path):
+        assert artifact_status(str(f), scope=LOCAL_SCOPE)["reportId"] == "rid-loose"
+
+
+def test_access_view_names_the_live_pages_report_id_in_every_mode(tmp_path: Path, monkeypatch):
+    """GET .../access (MindsHub mode's on-open read) is built from this view,
+    restricted to MindsHub's rule when there is one; every branch keeps the id."""
+    from cowork.services.artifact_access import ArtifactRule
+    from cowork.services import artifacts
+    from cowork.services.artifacts import published_access_view
+
+    root = _make_static_html(tmp_path)
+    primary = root / "index.html"
+    for mode in ({}, {"mode": "password", "access_password": "x"}, {"mode": "restricted", "emails": []}):
+        _record(root, **mode)
+        assert published_access_view(root, primary).report_id == "rid-1"
+    monkeypatch.setattr(artifacts, "_org_mode", lambda: True)
+    unknown = published_access_view(root, primary)
+    assert unknown.report_id == "rid-1"
+    rule = ArtifactRule(org_allowed=True, allowed_team_ids=[], allowed_user_ids=[], allowed_emails=[])
+    assert unknown.restricted_to(rule).model_dump(by_alias=True)["reportId"] == "rid-1"
+
+
+def test_card_names_no_report_id_for_a_record_without_a_live_link(tmp_path: Path):
+    """The card reads the id through the access fields; a record that keeps
+    its report_id but has no URL names no page."""
+    root = _make_static_html(tmp_path)
+    _record(root, url="")
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["reportId"] == ""
+
+
+def test_publish_answer_names_its_page_only_under_result(tmp_path: Path):
+    """The app reads a publish's page id from ``result``. A top-level
+    ``reportId`` would change what the viewer's ``artifact_published`` sends as
+    its ``artifact_id`` (it reads ``r.report_id || r.reportId`` first), so the
+    event's history would stop being comparable."""
+    root = _make_static_html(tmp_path)
+    with _patched_publish(tmp_path, report_id="rid-top"):
+        answer = _publish(root, tmp_path)
+    assert answer["result"]["report_id"] == "rid-top"
+    assert "reportId" not in answer
+    assert "report_id" not in answer
+
+
+def test_content_clock_ignores_inline_state_json(tmp_path: Path):
+    """ENG-4684: saving an inline page's picks must not look like a page edit,
+    or every open frame reloads, saves again and reloads again."""
+    from cowork.services.artifacts import content_mtime_ns
+
+    (tmp_path / "metadata.json").write_text(
+        json.dumps({"slug": "picks", "type": "html-app", "display": "inline"})
+    )
+    page = tmp_path / "index.html"
+    page.write_text("<p>hi</p>")
+    _touch(page, 1000)
+    state = tmp_path / "state.json"
+    state.write_text('{"picked": ["a"]}')
+    _touch(state, 5000)
+    assert _content_mtime(tmp_path) == 1000
+    assert content_mtime_ns(tmp_path) == 1000 * 1_000_000_000
+
+
+def test_content_clock_ignores_inline_snapshot_json(tmp_path: Path):
+    """ENG-4684: the form snapshot the shim reports is saved on every change,
+    like state.json, and is no page edit either."""
+    from cowork.services.artifacts import content_mtime_ns
+
+    (tmp_path / "metadata.json").write_text(
+        json.dumps({"slug": "picks", "type": "html-app", "display": "inline"})
+    )
+    page = tmp_path / "index.html"
+    page.write_text("<p>hi</p>")
+    _touch(page, 1000)
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text('{"controls": [], "text": ""}')
+    _touch(snapshot, 6000)
+    assert _content_mtime(tmp_path) == 1000
+    assert content_mtime_ns(tmp_path) == 1000 * 1_000_000_000

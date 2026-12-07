@@ -1,19 +1,42 @@
-"""Runtime hand-over of the MindsHub credential from the desktop app.
+"""Runtime hand-overs from the desktop app: the MindsHub credential, and the
+address and launch key of the app's own browser.
 
-Write-only on purpose. The desktop app is the only caller and it already holds
-the value it is sending, so there is nothing to read back and no route offers
-it. ``GET /settings/reveal-key/minds`` stays the one place a local caller can
-read the resolved credential, under the same loopback guard it always had.
+Write-only for the values themselves. The desktop app is the only caller and it
+already holds what it is sending, so no route reads them back. ``GET
+/settings/reveal-key/minds`` reads the resolved credential, and ``GET
+/minds/inference-key`` the key LLM calls bill with, both loopback and desktop
+only. ``GET /minds/organization`` answers which organization the held
+credential acts in, never the credential.
 """
 
-from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+import re
+from typing import Annotated, Self
 
-from cowork.api.v1.permissions import LoopbackDesktopOnly, require
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
+from sqlmodel import Session
+
+from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.common.settings import runtime_credential
+from cowork.common.settings.user_settings import Provider, inference_api_key_str
+from cowork.db.scoped import TenantScope, get_tenant_scope
+from cowork.db.session import get_session
 from cowork.common.settings.runtime_credential import (
+    LocalBrowserHost,
+    clear_browser_host,
     clear_minds_credential,
+    get_minds_credential,
+    missing_minds_key_message,
+    set_browser_host,
     set_minds_credential,
 )
+from cowork.services.inference_key import (
+    refresh_inference_key,
+    revoke_all_inference_keys,
+    revoke_held_inference_keys,
+)
+from cowork.schemas.base import CamelResponse
+from cowork.services.settings import SettingService
 
 # Both guards sit on the router rather than on the route, so a second route
 # added here inherits them instead of having to remember them. Loopback because
@@ -32,12 +55,146 @@ class MindsCredentialBody(BaseModel):
     """
 
     value: str = ""
+    # The organization the desktop has mounted. When sent, LLM calls bill a
+    # turn key pinned to it rather than the session token.
+    organization_id: str | None = None
+    # Sign-out only: a live token to revoke turn keys with, since the held one may have expired.
+    revoke_token: str | None = None
 
 
-@router.put("/minds")
+@router.put("/minds", dependencies=[Depends(require(WindowProof))])
 def put_minds_credential(body: MindsCredentialBody) -> dict[str, bool]:
-    if body.value:
-        set_minds_credential(body.value)
-    else:
+    if not body.value:
+        token = body.revoke_token or runtime_credential.get_minds_credential()
         clear_minds_credential()
+        if token:
+            # Earlier keys may still sit in a scratchpad, so revoke them all, not just the held one.
+            revoke_all_inference_keys(token)
+        return {"ok": True}
+
+    outgoing = get_minds_credential()
+    if body.value.startswith("mdb_") and outgoing and not outgoing.startswith("mdb_"):
+        # The key takes over unpinned first, so turns never see no credential and returning
+        # to the organization mints afresh; then revoke with the outgoing session token.
+        set_minds_credential(body.value)
+        runtime_credential.set_organization(None)
+        runtime_credential.set_inference_key(None)
+        revoke_all_inference_keys(outgoing)
+    # Repeated after a swap on purpose: one path for every hand-over.
+    set_minds_credential(body.value)
+    # A hand-entered mdb_ key already names its organization, and auth won't mint with one.
+    # A token with no organization keeps the pin; only sign-out or an mdb_ key clears it.
+    organization_id = (
+        None if body.value.startswith("mdb_") else body.organization_id or runtime_credential.get_organization()
+    )
+    runtime_credential.set_organization(organization_id)
+    if organization_id:
+        refresh_inference_key(body.value, organization_id)
+    return {"ok": True}
+
+
+@router.post("/minds/prepare-shutdown", dependencies=[Depends(require(WindowProof))])
+def prepare_minds_shutdown() -> dict[str, bool]:
+    """Revoke turn keys before the desktop stops this process.
+
+    On Windows the desktop ends the process tree with ``taskkill /F``, so the
+    lifespan's own revoke never runs there.
+    """
+    revoke_held_inference_keys()
+    return {"ok": True}
+
+
+@router.get("/minds/inference-key", dependencies=[Depends(require(WindowProof))])
+def get_minds_inference_key(
+    session: Annotated[Session, Depends(get_session)],
+    scope: Annotated[TenantScope, Depends(get_tenant_scope)],
+) -> dict[str, str]:
+    """The key the desktop's Claude Code terminal bills with: the turn key pinned to its organization.
+    ``reveal-key/minds`` answers the login token, which bills whatever organization the Web has active."""
+    value = inference_api_key_str(SettingService(session, scope).load(), Provider.MINDS_CLOUD)
+    if not value and runtime_credential.get_organization() and get_minds_credential():
+        # Signed in but no turn key yet; signed out stays an empty value, as before.
+        raise HTTPException(
+            status_code=409, detail={"code": "turn_key_unavailable", "message": missing_minds_key_message()}
+        )
+    return {"value": value}
+
+
+class MindsCredentialOrganization(CamelResponse):
+    """The organization the held credential acts in, or None when there is no
+    credential or MindsHub could not say."""
+
+    organization_id: str | None = None
+
+
+@router.get("/minds/organization", response_model=MindsCredentialOrganization)
+async def get_minds_credential_organization() -> MindsCredentialOrganization:
+    """Which organization the desktop's work runs under. A key the person
+    supplied wins over their sign-in (the app hands over one or the other), and
+    that key can belong to another organization than the one they are signed in
+    to, so the sign-in's organization is not always the one that acted."""
+    from cowork.services.mindshub_teams import fetch_mindshub_permissions
+
+    credential = get_minds_credential()
+    if not credential:
+        return MindsCredentialOrganization()
+    # A pinned desktop bills its mounted organization, whatever Keycloak has active.
+    if pinned := runtime_credential.get_organization():
+        return MindsCredentialOrganization(organization_id=pinned)
+    permissions = await fetch_mindshub_permissions(bearer_token=credential, org_id="", user_id="")
+    return MindsCredentialOrganization(organization_id=permissions.organization_id)
+
+
+#: Where the app's browser listens: loopback, by address rather than by name,
+#: since anton's browser tool takes exactly this form
+#: (anton.core.browser.config.BrowserConfig).
+_BROWSER_URL = re.compile(r"http://127\.0\.0\.1:(?P<port>[1-9][0-9]{0,4})")
+#: The app's per-launch key: 32 random bytes, base64url without padding.
+_BROWSER_KEY = re.compile(r"[A-Za-z0-9_-]{43}")
+
+
+class BrowserHostBody(BaseModel):
+    """The desktop app's browser being handed over: ``url`` and ``token``
+    together, or both blank to clear it, which the app sends when its browser
+    stops. A malformed body answers 422 and the error never echoes the key."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    url: str = ""
+    token: SecretStr = SecretStr("")
+
+    @field_validator("url")
+    @classmethod
+    def _loopback_port(cls, value: str) -> str:
+        match = _BROWSER_URL.fullmatch(value)
+        if value and (match is None or not 1 <= int(match["port"]) <= 65535):
+            raise ValueError("url must be http://127.0.0.1:<port>")
+        return value
+
+    @field_validator("token")
+    @classmethod
+    def _launch_key(cls, value: SecretStr) -> SecretStr:
+        secret = value.get_secret_value()
+        if secret and not _BROWSER_KEY.fullmatch(secret):
+            raise ValueError("token must be 43 base64url characters")
+        return value
+
+    @model_validator(mode="after")
+    def _both_or_neither(self) -> Self:
+        if bool(self.url) != bool(self.token.get_secret_value()):
+            raise ValueError("url and token go together: both set, or both blank to clear")
+        return self
+
+
+@router.put("/browser", dependencies=[Depends(require(WindowProof))])
+async def put_browser_host(body: BrowserHostBody) -> dict[str, bool]:
+    if body.url:
+        set_browser_host(LocalBrowserHost(url=body.url, token=body.token))
+        # Read the organization's switch now, so a MindsHub outage at the
+        # first turn keeps this answer rather than offering the browser.
+        from cowork.services.browser import desktop_organization_off
+
+        await desktop_organization_off()
+    else:
+        clear_browser_host()
     return {"ok": True}

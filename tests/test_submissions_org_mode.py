@@ -21,6 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cowork.server import create_app
+from tests._connector_test_request import with_test_request
 
 PATH = "/api/v1/connectors/submissions/"
 BEARER = "Bearer sentinel-caller-credential"
@@ -39,12 +40,12 @@ MEMBER_HEADERS = {
 AUTH_HEADERS = {**MEMBER_HEADERS, "Authorization": BEARER}
 
 #: A model-written form that passes check_handcrafted_form.
-HANDCRAFTED_FORM = {
+HANDCRAFTED_FORM = with_test_request({
     "form_id": "fm_bbbbbbbbbb",
     "engine": "handcrafted",
     "title": "Connect handcrafted",
     "fields": [{"name": "token", "label": "Token", "type": "password", "secret": True, "required": True}],
-}
+})
 
 #: Shaped like auth's DatasourceConnectionResponseSerializer.
 CONNECTION = {
@@ -185,16 +186,17 @@ def test_the_route_stays_declared_for_org_members():
 
     The org branch is the refusal now, per method rather than per route, so a
     change that declares this router desktop-only again would turn a relayed
-    submission into a 403 without failing anything else.
+    submission into a 403 without failing anything else. WindowProof is a
+    no-op in org mode, where no server holds a launch hand-off.
     """
-    from cowork.api.v1.permissions import AuthenticatedInOrgMode
+    from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof
     from cowork.api.v1.route_walker import declared_permissions
     from cowork.server import create_app
 
     app = create_app()
     route = next(r for r in app.routes if getattr(r, "path", None) == PATH)
 
-    assert declared_permissions(route) == [AuthenticatedInOrgMode]
+    assert declared_permissions(route) == [AuthenticatedInOrgMode, WindowProof]
 
 
 def test_an_enabled_cloud_submission_is_relayed_and_never_staged(org_client, relay, caplog):
@@ -291,6 +293,82 @@ def test_a_field_the_cloud_form_no_longer_has_is_refused(org_client, relay):
 
     assert res.status_code == 400
     assert res.json()["detail"]["code"] == "invalid_connection"
+    assert recorded == []
+
+
+@pytest.fixture()
+def mysql_org_client(monkeypatch, adapter_verified_datasources, forbid_local_paths) -> TestClient:
+    """Org mode with MySQL enabled and the adapters reported as verified."""
+    return _org_client(monkeypatch, '{"manifest_version": 1, "enabled": ["mysql:host-password"]}')
+
+
+def mysql_submission(**trust) -> dict:
+    """A MySQL cloud submission with the given trust fields added to its values."""
+    values = {
+        "host": "db.example.com",
+        "port": "3306",
+        "database": "appdb",
+        "username": "dbuser",
+        "password": PASSWORD,
+        **trust,
+    }
+    return submission(connector_id="mysql", method="host-password", values=values)
+
+
+@pytest.mark.parametrize(
+    ("trust", "stored"),
+    [
+        pytest.param({"tls_mode": "prefer"}, {"mode": "prefer", "ca_pem": None}, id="prefer"),
+        pytest.param({"tls_mode": "system"}, {"mode": "system", "ca_pem": None}, id="system"),
+        pytest.param(
+            {"tls_mode": "custom_ca", "ca_pem": CA_PEM}, {"mode": "custom_ca", "ca_pem": CA_PEM}, id="custom_ca"
+        ),
+    ],
+)
+def test_a_mysql_trust_choice_is_relayed_as_chosen(mysql_org_client, relay, trust, stored):
+    """MySQL's form chooses a mode, and a server signed by its own authority
+    gets in by pasting that authority, since the gateway sends a MySQL 8
+    password only to a server it verified."""
+    recorded, _ = relay
+
+    res = mysql_org_client.post(PATH, json=mysql_submission(**trust), headers=AUTH_HEADERS)
+
+    assert res.status_code == 200
+    assert json.loads(recorded[0].content)["tls"] == stored
+
+
+@pytest.mark.parametrize("mode", ["prefer", "system"])
+def test_a_ca_left_in_the_box_under_a_mode_that_reads_none_is_refused(mysql_org_client, relay, mode):
+    """The app sends the box only for `custom_ca`; this path forwards it, and a
+    row that names one trust while carrying another bundle is refused."""
+    recorded, _ = relay
+
+    res = mysql_org_client.post(PATH, json=mysql_submission(tls_mode=mode, ca_pem=CA_PEM), headers=AUTH_HEADERS)
+
+    assert res.status_code == 400
+    assert f"{mode} TLS cannot include a CA certificate" in res.text
+    assert PASSWORD not in res.text
+    assert recorded == []
+
+
+def test_mysql_no_longer_takes_the_certificate_checkbox(mysql_org_client, relay):
+    """The checkbox left MySQL's form; PostgreSQL keeps it (tested above).
+
+    The same submission without the checkbox is accepted first, so the
+    refusal can only be the checkbox's.
+    """
+    recorded, _ = relay
+    accepted = mysql_org_client.post(PATH, json=mysql_submission(tls_mode="prefer"), headers=AUTH_HEADERS)
+    assert accepted.status_code == 200
+    recorded.clear()
+
+    res = mysql_org_client.post(
+        PATH, json=mysql_submission(tls_mode="prefer", tls_verify=True), headers=AUTH_HEADERS
+    )
+
+    assert res.status_code == 400
+    assert res.json()["detail"]["code"] == "invalid_connection"
+    assert "accepts only its cloud connection fields" in res.text
     assert recorded == []
 
 
@@ -401,43 +479,83 @@ def org_client_with_local_flow(monkeypatch, adapter_verified_datasources) -> Tes
     return _org_client(monkeypatch, ENABLED)
 
 
-def test_an_org_handcrafted_form_takes_the_submission_flow_not_the_relay(org_client_with_local_flow, relay, monkeypatch):
+@pytest.fixture()
+def staged_in_org(monkeypatch):
+    """What reaches the submission store, and a probe that must never run."""
     from cowork.api.v1.endpoints.connectors import submissions as submissions_endpoint
     from cowork.services.connectors.submissions import store
 
-    recorded, _ = relay
-    staged: dict = {}
-    real_stage = store.stage
+    staged: list[dict] = []
+    monkeypatch.setattr(store, "stage", lambda **kwargs: staged.append(kwargs) or "sub_x")
 
-    def record_stage(**kwargs):
-        staged.update(kwargs)
-        return real_stage(**kwargs)
-
-    class FakeProbeHandler:
+    class NoProbe:
         def __init__(self, *, scope):
-            pass
+            raise AssertionError("an org-mode custom form must not reach the probe")
 
-        async def run(self, *args):
-            yield "event: response.completed\ndata: {}\n\n"
+    monkeypatch.setattr(submissions_endpoint, "ProbeHandler", NoProbe)
+    return staged
 
-    monkeypatch.setattr(store, "stage", record_stage)
-    monkeypatch.setattr(submissions_endpoint, "ProbeHandler", FakeProbeHandler)
+
+GRANT_FORM = {
+    "form_id": "fm_cccccccccc", "engine": "handcrafted", "title": "Connect handcrafted",
+    "methods": [{
+        "id": "oauth", "label": "Sign in", "submit_action": "oauth_launch",
+        "oauth": {"auth_url": "https://example.com/auth", "token_url": "https://example.com/token"},
+    }],
+}
+
+
+@pytest.mark.parametrize(("form", "values", "method"), [
+    (HANDCRAFTED_FORM, {"token": PASSWORD}, None),
+    (GRANT_FORM, {"access_token": PASSWORD}, "oauth"),
+], ids=["handcrafted", "handcrafted oauth grant"])
+def test_an_org_custom_form_is_refused_before_it_is_staged(org_client_with_local_flow, relay, staged_in_org, form, values, method):
+    """Nothing tests a custom connector in an organization yet, so it is
+    refused before its values are checked or kept; a grant is not saved first."""
+    recorded, _ = relay
 
     res = org_client_with_local_flow.post(
         PATH,
-        json={
-            "form_id": HANDCRAFTED_FORM["form_id"],
-            "name": "handcrafted",
-            "form_spec": HANDCRAFTED_FORM,
-            "values": {"token": PASSWORD},
-            "skipped": [],
-        },
+        json={"form_id": form["form_id"], "name": "handcrafted", "form_spec": form, "values": values,
+              "skipped": [], "method": method},
         headers=AUTH_HEADERS,
     )
 
-    assert res.status_code == 200
-    assert staged["form_spec"]["form_id"] == HANDCRAFTED_FORM["form_id"]
-    assert recorded == []
+    assert res.status_code == 403
+    assert "Custom connectors cannot be connected in an organization yet" in res.json()["detail"]
+    assert PASSWORD not in res.text
+    assert staged_in_org == [] and recorded == []
+
+
+def test_an_org_stored_custom_connector_is_refused_before_it_is_staged(org_client_with_local_flow, relay, staged_in_org, monkeypatch):
+    from cowork.api.v1.endpoints.connectors import submissions as submissions_endpoint
+    from cowork.schemas.connectors import ConnectorSpecResponse
+
+    stored = ConnectorSpecResponse(
+        id="handcrafted", label="Handcrafted", description="", category="other",
+        form={k: v for k, v in HANDCRAFTED_FORM.items() if k != "engine"} | {"form_id": "handcrafted-connector"},
+    )
+
+    class Catalog:
+        def __init__(self, session):
+            pass
+
+        def get_connector(self, connector_id):
+            return stored if connector_id == "handcrafted" else None
+
+    monkeypatch.setattr(submissions_endpoint, "ConnectorCatalog", Catalog)
+    recorded, _ = relay
+
+    res = org_client_with_local_flow.post(
+        PATH,
+        json={"form_id": "handcrafted-connector", "connector_id": "handcrafted", "name": "handcrafted",
+              "form_spec": {"_connector_id": "handcrafted", "form_id": "handcrafted-connector"},
+              "values": {"token": PASSWORD}, "skipped": []},
+        headers=AUTH_HEADERS,
+    )
+
+    assert res.status_code == 403
+    assert staged_in_org == [] and recorded == []
 
 
 def test_an_org_built_in_outside_the_database_category_takes_the_submission_flow(

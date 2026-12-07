@@ -12,14 +12,15 @@ from cowork.deployment_identity import identity_for_turn
 from cowork.handlers import first_take, response_routing, responses
 from cowork.schemas.responses import ResponsesRequest
 from cowork.server import create_app
+from _self_hosted import enable_self_hosted
 
 
 PRODUCT = "Acme & Co's $workbench"
 # Exact unbranded prompts: the gate's since it delegates write, approval and
-# reply-to-a-question turns and forbids clarifying questions, the take's since
-# staging 8b1ecf4. These compatibility assertions exercise provider requests,
-# not just the constants.
-DEFAULT_GATE_SHA256 = "993e1e39e6ce02dad8cae975fcc9c86a0d098113ca3f5a36f2c21d99febf3da3"
+# reply-to-a-question turns and anything about an open doc and forbids
+# clarifying questions, the take's since staging 8b1ecf4. These
+# compatibility assertions exercise provider requests, not just the constants.
+DEFAULT_GATE_SHA256 = "5d9bc42033c01aaebd15a50f8e1599f36c1488ae41ddaf833a6e702517ff6c08"
 DEFAULT_TAKE_SHA256 = "423cf10dd88589f84adadb158b7851a89cfd32da4bad967c473062f07a51427a"
 
 
@@ -28,8 +29,6 @@ def isolated_identity(monkeypatch):
     for name in ("COWORK_DEPLOYMENT_KIND", "COWORK_DEPLOYMENT_BRAND_FILE"):
         monkeypatch.delenv(name, raising=False)
     get_app_settings.cache_clear()
-    # The shadow probe is unrelated to the user-visible gate response.
-    monkeypatch.setattr(responses, "_spawn_jev_shadow_probe", lambda *args, **kwargs: None)
     yield
     get_app_settings.cache_clear()
 
@@ -38,7 +37,7 @@ def _initialize(monkeypatch, tmp_path, *, branded: bool, name: str = PRODUCT):
     if branded:
         pack = tmp_path / "pack.json"
         pack.write_text(json.dumps({"name": name}), encoding="utf-8")
-        monkeypatch.setenv("COWORK_DEPLOYMENT_KIND", "self-hosted")
+        enable_self_hosted(monkeypatch)
         monkeypatch.setenv("COWORK_DEPLOYMENT_BRAND_FILE", str(pack))
         get_app_settings.cache_clear()
     else:

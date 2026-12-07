@@ -23,17 +23,21 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 from urllib.parse import quote
 
 from cowork.code_sandbox import backends_off_message, build_cell_sandbox, code_sandbox_on
+from cowork.docs.store import DOC_HTML, is_doc_primary
 from cowork.common.paths import (
     O_NOFOLLOW,
     PinnedDir,
+    dir_child_stat,
     dir_open,
     dir_rmtree,
     dir_scandir,
@@ -41,15 +45,19 @@ from cowork.common.paths import (
     dir_unlink,
 )
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.services.connectors.sealed_vault import SealedRecordError
 from cowork.db.personal_resources import PersonalResource
 from cowork.models.artifact_owner_choice import AccessMode
 from cowork.schemas.artifact_access import ArtifactAccessView, ArtifactStatusView
+from cowork.schemas.artifact_card import ArtifactCard
+from cowork.services.artifact_metadata import ArtifactMetadata, is_widget, lenient_text, shows_inline
 from anton.core.artifacts.internal_files import (
     NON_CONTENT_NAMES,
     REVISIONS_DIRNAME,
     is_bytecode_name,
 )
 from anton.core.artifacts.store import iter_content_files
+from cowork.services.artifact_revisions import INLINE_PAGE_FILES
 
 if TYPE_CHECKING:
     from cowork.db.scoped import ScopedSession, TenantScope
@@ -314,16 +322,16 @@ def _scan_artifact_dirs(*, scope: TenantScope | None) -> list[Path]:
     return list(dirs.values())
 
 
-def _load_metadata(folder: Path) -> dict | None:
+def _load_metadata(folder: Path) -> ArtifactMetadata | None:
     path = folder / "metadata.json"
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        return ArtifactMetadata.parse(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         logger.warning("Skipping artifact with unreadable metadata: %s", path, exc_info=True)
         return None
 
 
-def origin_conversation_id(meta: dict | None) -> str:
+def origin_conversation_id(meta: ArtifactMetadata | None) -> str:
     """The conversation that first created this artifact, from its metadata
     `provenance` (written by the shared ArtifactStore for every harness) — the
     creating conversation is the first entry. Empty when unknown: artifacts
@@ -333,13 +341,8 @@ def origin_conversation_id(meta: dict | None) -> str:
     Takes the already-parsed metadata so the card builder does not read
     `metadata.json` a second time; `task_objects` passes what it loaded.
     """
-    provenance = (meta or {}).get("provenance") or []
-    if not isinstance(provenance, list) or not provenance:
-        return ""
-    first = provenance[0]
-    if not isinstance(first, dict):
-        return ""
-    return str(first.get("conversation") or "")
+    first = meta.provenance[0] if meta is not None and meta.provenance else None
+    return (first.conversation if first is not None else None) or ""
 
 
 def _user_files_with_mtimes(folder: Path) -> list[tuple[Path, int]]:
@@ -352,6 +355,19 @@ def _user_files_with_mtimes(folder: Path) -> list[tuple[Path, int]]:
     out = [(path, st.st_mtime_ns) for path, st in iter_content_files(folder)]
     out.sort(key=lambda item: item[1], reverse=True)
     return out
+
+
+def _content_clock_ns(folder: Path) -> int:
+    """Newest mtime (ns) across the files that make up the artifact's page.
+
+    An inline html-app's top-level `state.json` and `snapshot.json`
+    (INLINE_PAGE_FILES) are left out: they are the viewer's picks (ENG-4684),
+    saved on every change. Counting it would bump
+    the card's cache-bust token on each save, so every open frame of the
+    artifact reloads, saves its state again and reloads again.
+    """
+    own = {folder / name for name in INLINE_PAGE_FILES}
+    return max((ns for path, ns in _user_files_with_mtimes(folder) if path not in own), default=0)
 
 
 def _user_files(folder: Path) -> list[Path]:
@@ -396,7 +412,9 @@ def _pick_primary(
     html = next((f for f in files if f.suffix.lower() == ".html"), None)
     if html is not None:
         return html
-    return files[0]
+    # An inline page's own files (artifact_revisions.INLINE_PAGE_FILES) are
+    # its data, not what opens, unless they are all the folder holds.
+    return next((f for f in files if f.name not in INLINE_PAGE_FILES), files[0])
 
 
 def _load_published_map(folder: Path) -> dict:
@@ -471,8 +489,7 @@ def _content_mtime(folder: Path) -> int:
     since publish" gate for the `modified` badge.
     """
     try:
-        max_ns = max((ns for _, ns in _user_files_with_mtimes(folder)), default=0)
-        return max_ns // 1_000_000_000
+        return _content_clock_ns(folder) // 1_000_000_000
     except OSError:
         return 0
 
@@ -492,7 +509,7 @@ def content_mtime_ns(folder: Path) -> int:
     to notice two edits that landed in the same second.
     """
     try:
-        return max((ns for _, ns in _user_files_with_mtimes(folder)), default=0)
+        return _content_clock_ns(folder)
     except OSError:
         return 0
 
@@ -520,8 +537,27 @@ def _published_url_for(
         # have no `published` field; a url means they're live.
         if not entry.get("published", True):
             return ""
-        return entry.get("url", "") or ""
+        # The record sits in the agent-writable folder: only text the card
+        # can carry counts as a link.
+        return lenient_text(entry.get("url")) or ""
     return ""
+
+
+def _report_id_for(
+    folder: Path,
+    primary: Path | None,
+    *,
+    published_map: dict | None = None,
+) -> str:
+    """The publish service's id for the artifact's live page, "" when it has
+    none. Read beside the URL and under the same rule, so a soft-deleted record
+    that keeps its report_id for a later re-publish reports none. The id is
+    already in the page's URL; the client sends it with its sharing analytics."""
+    pmap = published_map if published_map is not None else _load_published_map(folder)
+    if primary is None or not _published_url_for(folder, primary, published_map=pmap):
+        return ""
+    report_id = pmap[primary.name].get("report_id")
+    return report_id if isinstance(report_id, str) else ""
 
 
 def _modified_state(
@@ -558,14 +594,19 @@ def _modified_state(
 
     # Local import: publish imports this module, so import lazily to avoid a
     # circular import (mirrors _unpublish_folder below).
-    from cowork.services.publish import compute_publish_md5
+    from cowork.services.publish import MarkdownRenderBusy, compute_publish_md5
 
     # `folder.parent` IS the artifacts root: artifacts always live at
     # `<base>/<slug>/`. Passing it explicitly is what makes the badge work in org
     # mode, where the module-level FS scan finds no roots at all.
-    current_md5 = compute_publish_md5(
-        folder, artifacts_base=artifacts_base or folder.parent
-    )
+    # A doc publishes its rendered page, so that page is what changed or not.
+    target = primary if primary.name == DOC_HTML else folder
+    try:
+        current_md5 = compute_publish_md5(
+            target, artifacts_base=artifacts_base or folder.parent
+        )
+    except MarkdownRenderBusy:
+        return False, False  # another conversion runs: can't tell yet
     if current_md5 is None:
         return False, False  # can't tell — don't raise a false "modified"
     if current_md5 != entry.get("last_md5"):
@@ -638,21 +679,18 @@ def published_access_view(
 ) -> ArtifactAccessView:
     """Owner-side access state for the primary file, from `.published.json`.
 
-    The mode (public|password|restricted) plus the mode-specific state needed
-    to pre-fill the publish dialog on re-publish: the password (password) and
-    who a restricted artifact is shared with. The plaintext password and the
-    email list are owner-only (`.published.json` never enters the published
-    bundle), so callers must only return this to the artifact's owner (the
+    The mode (public|password|restricted|website) plus the mode-specific state needed to pre-fill
+    the publish dialog on re-publish: the password (password) and who a restricted artifact is
+    shared with. The plaintext password and the email list are owner-only (`.published.json` never
+    enters the published bundle), so callers must only return this to the artifact's owner (the
     local/authenticated session).
 
-    In MindsHub mode the entry doesn't say who a restricted artifact is
-    shared with: MindsHub's rule is the one record of it, which GET /access
-    reads (cowork.services.publish.stored_artifact_rule). So the audience
-    reads as unknown here (ArtifactAccessView.audience_unknown), even for an
-    entry written before that: a card never shows a copy that could have
-    gone stale or been planted, nor an empty audience it doesn't know. An
-    entry whose mode is none of the three reads as public, the mode anton's
-    publisher republishes it in.
+    In MindsHub mode the entry doesn't say who a restricted artifact is shared with: MindsHub's rule
+    is the one record of it, which GET /access reads (cowork.services.publish.stored_artifact_rule).
+    So the audience reads as unknown here (ArtifactAccessView.audience_unknown), even for an entry
+    written before that: a card never shows a copy that could have gone stale or been planted, nor
+    an empty audience it doesn't know. An entry whose mode is none of the four reads as public, the
+    mode anton's publisher republishes it in.
     """
     if primary is None:
         return ArtifactAccessView()
@@ -669,24 +707,27 @@ def published_access_view(
         recorded = entry.get("mode") or ("password" if entry.get("requires_password") else "public")
         mode = AccessMode(recorded) if recorded in set(AccessMode) else AccessMode.PUBLIC
         artifact_key = entry.get("artifact_key", "") or ""
+        report_id = _report_id_for(folder, primary, published_map=pmap)
         if mode is AccessMode.PASSWORD:
             return ArtifactAccessView(
                 access_mode=mode,
                 artifact_key=artifact_key,
+                report_id=report_id,
                 access_protected=True,
                 access_password=entry.get("access_password", "") or "",
             )
         if mode is AccessMode.RESTRICTED and _org_mode():
-            return ArtifactAccessView.audience_unknown(artifact_key=artifact_key)
+            return ArtifactAccessView.audience_unknown(artifact_key=artifact_key, report_id=report_id)
         if mode is AccessMode.RESTRICTED:
             return ArtifactAccessView(
                 access_mode=mode,
                 artifact_key=artifact_key,
+                report_id=report_id,
                 access_emails=entry.get("emails", []) or [],
                 org_allowed=bool(entry.get("org_allowed")),
                 owner_only=bool(entry.get("owner_only")),
             )
-        return ArtifactAccessView(access_mode=mode, artifact_key=artifact_key)
+        return ArtifactAccessView(access_mode=mode, artifact_key=artifact_key, report_id=report_id)
     except Exception:
         return ArtifactAccessView()
 
@@ -1057,14 +1098,12 @@ def _unpublish_folder(
             )
             continue
         if not (folder / name).is_file():
-            # The path-based unpublish needs the file present, so this record
-            # cannot be cleared upstream — and once the folder is gone there is
-            # nothing left pointing at the remote copy. No metrics backend
-            # exists here, so this log line is the metric; keep the prefix.
-            logger.warning(
-                "orphaned_publish identifier=%s url=%s reason=primary_missing",
-                entry.get("report_id") or entry.get("last_md5"),
-                entry.get("url", ""),
+            # The path-based unpublish needs the file present. Take the page
+            # down by its recorded id instead: once the folder is gone nothing
+            # is left pointing at the remote copy, and its viewers' analytics
+            # go with it upstream.
+            _unpublish_missing_primary(
+                folder, name, entry, api_key=api_key, publish_url=publish_url, scope=scope,
             )
             continue
         unpublish_artifact(
@@ -1073,61 +1112,55 @@ def _unpublish_folder(
         )
 
 
+def _unpublish_missing_primary(
+    folder: Path, name: str, entry: dict, *, api_key: str, publish_url: str,
+    scope: TenantScope | None,
+) -> None:
+    """Take down a recorded page whose primary file is gone, by its recorded
+    id. On a protected publisher only an id the owner record ties to this
+    page is sent (`_unpublish_protected_pages` does the same)."""
+    from cowork.services.published_page_ownership import publication_owner
+
+    with publication_owner(
+        folder / name, published_dir=folder, publish_url=publish_url, scope=scope,
+    ) as ownership:
+        identifier = entry.get("report_id") or entry.get("last_md5")
+        if ownership is not None:
+            identifier = ownership.checked_report_id(entry.get("report_id"), url=entry.get("url", ""))
+        if not identifier:
+            return
+        logger.info(
+            "published_page_take_down identifier=%s url=%s reason=primary_missing",
+            identifier,
+            entry.get("url", ""),
+        )
+        _unpublish_identifier(str(identifier), entry, api_key=api_key, publish_url=publish_url)
+
+
 def _unpublish_identifier(
     identifier: str, entry: dict, *, api_key: str, publish_url: str
 ) -> None:
     """Revoke one known remote identifier without reopening a local path."""
-    if not api_key:
-        raise ValueError("Unpublishing requires an API key")
-    try:
-        from anton.publisher import unpublish
-    except Exception as exc:
-        from cowork.services.publish import PublisherUnavailable
+    from cowork.services.publish import unpublish_identifier
 
-        raise PublisherUnavailable("Anton publisher is unavailable") from exc
-
-    ssl_verify = os.environ.get("ANTON_MINDS_SSL_VERIFY", "true").lower() == "true"
-    try:
-        unpublish(
-            identifier,
-            api_key=api_key,
-            publish_url=publish_url,
-            ssl_verify=ssl_verify,
-        )
-    except Exception as exc:
-        from cowork.services.publish import classify_upload_error
-
-        classify_upload_error(exc)
-        message = str(exc) or "Unpublishing failed."
-        if "404" in message or "not found" in message.lower():
-            logger.warning(
-                "orphaned_publish identifier=%s url=%s reason=unpublish_404",
-                identifier,
-                entry.get("url", ""),
-            )
-            return
-        logger.exception("Unpublishing failed (identifier=%s)", identifier)
-        raise RuntimeError(f"Unpublishing failed: {message}") from exc
+    unpublish_identifier(identifier, entry, api_key=api_key, publish_url=publish_url)
 
 
-def _unpublish_pinned_folder(
-    folder: PinnedDir, *, api_key: str, publish_url: str,
-    scope: TenantScope | None = None,
-) -> None:
-    """Unpublish records read and updated through one pinned artifact folder.
+class _PageToTakeDown(NamedTuple):
+    """A live page of an artifact's publish record that its delete takes down."""
 
-    On a protected publisher each page id goes through the same owner check
-    as `unpublish_artifact`: another tester's page refuses the delete, and an
-    id this artifact has no record for is dropped locally without a request.
-    """
-    from cowork.services.published_page_ownership import (
-        protects_publisher,
-        publication_owner,
-    )
+    name: str
+    identifier: str
+    entry: dict
 
-    protected = protects_publisher(publish_url)
-    published_map = _load_published_map_pinned(folder)
-    for name, entry in list(published_map.items()):
+
+def _pages_to_take_down(*, folder: PinnedDir, published_map: dict) -> list[_PageToTakeDown]:
+    """The pages ``published_map`` records as live. A page whose primary name
+    is invalid is logged as an orphaned publish and left up. A page whose
+    primary is gone is listed too: it comes down by its recorded id, which
+    needs no file, so deleting the folder leaves no live page behind."""
+    pages: list[_PageToTakeDown] = []
+    for name, entry in published_map.items():
         if not isinstance(entry, dict) or entry.get("published") is False:
             continue
         identifier = entry.get("report_id") or entry.get("last_md5")
@@ -1145,36 +1178,63 @@ def _unpublish_pinned_folder(
         except OSError:
             primary_stat = None
         if primary_stat is None or not stat.S_ISREG(primary_stat.st_mode):
-            logger.warning(
-                "orphaned_publish identifier=%s url=%s reason=primary_missing",
+            logger.info(
+                "published_page_take_down identifier=%s url=%s reason=primary_missing",
                 identifier,
                 entry.get("url", ""),
             )
-            continue
+        pages.append(_PageToTakeDown(name, str(identifier), entry))
+    return pages
 
-        if protected:
-            with publication_owner(
-                folder.path / name, published_dir=folder.path,
-                publish_url=publish_url, scope=scope,
-            ) as ownership:
-                identifier = ownership.checked_report_id(
-                    entry.get("report_id"), url=entry.get("url", ""),
-                )
-                if identifier is None:
-                    published_map.pop(name, None)
-                    _write_published_map_pinned(folder, published_map)
-                    continue
-                _unpublish_identifier(
-                    identifier, entry, api_key=api_key, publish_url=publish_url
-                )
-        else:
-            _unpublish_identifier(
-                str(identifier), entry, api_key=api_key, publish_url=publish_url
+
+def _unpublish_protected_pages(
+    *, folder: PinnedDir, api_key: str, publish_url: str, scope: TenantScope | None,
+) -> None:
+    """Take down a pinned folder's pages on a protected publisher
+    (``protects_publisher``), updating its publish record as each comes down.
+
+    Each page goes through the same owner check as `unpublish_artifact`, which
+    holds the publish record's lock across the take-down: another tester's
+    page refuses the delete, and an id this artifact has no record for is
+    dropped locally without a request.
+    """
+    from cowork.services.published_page_ownership import publication_owner
+
+    published_map = _load_published_map_pinned(folder)
+    for page in _pages_to_take_down(folder=folder, published_map=published_map):
+        with publication_owner(
+            folder.path / page.name, published_dir=folder.path,
+            publish_url=publish_url, scope=scope,
+        ) as ownership:
+            identifier = ownership.checked_report_id(
+                page.entry.get("report_id"), url=page.entry.get("url", ""),
             )
-        entry["published"] = False
-        published_map[name] = entry
+            if identifier is None:
+                published_map.pop(page.name, None)
+                _write_published_map_pinned(folder, published_map)
+                continue
+            _unpublish_identifier(
+                identifier, page.entry, api_key=api_key, publish_url=publish_url
+            )
+        page.entry["published"] = False
+        published_map[page.name] = page.entry
         # Match the historical partial-progress behavior: if a later remote
         # revoke fails, earlier successful records remain marked unpublished.
+        _write_published_map_pinned(folder, published_map)
+
+
+def _record_taken_down(*, folder: PinnedDir, names: list[str]) -> None:
+    """Mark each of ``names`` unpublished in a pinned folder's publish record.
+    The record is read again here: a publish may have written it while the
+    pages came down."""
+    published_map = _load_published_map_pinned(folder)
+    marked = False
+    for name in names:
+        entry = published_map.get(name)
+        if isinstance(entry, dict):
+            entry["published"] = False
+            marked = True
+    if marked:
         _write_published_map_pinned(folder, published_map)
 
 
@@ -1227,23 +1287,42 @@ def artifact_id_for_folder(source: ProjectArtifacts, folder_name: str) -> str:
         return artifact_id
 
 
-def delete_artifact_from_source(
+@dataclass
+class _PinnedDelete:
+    """An artifact folder a delete has pinned and checked, and the pages it
+    takes down before it removes the folder.
+
+    ``descriptors`` keeps the root's and the folder's descriptors open from
+    the check to the removal, so the folder's inode can't be reused, and a
+    folder replaced by another one or a link in between is refused rather
+    than removed. ``folder_descriptor`` closes the folder's alone, before the
+    removal. ``taken_down`` names each page the delete has taken down.
+    """
+
+    root: PinnedDir
+    folder: PinnedDir
+    folder_name: str
+    pages: list[_PageToTakeDown]
+    descriptors: ExitStack
+    folder_descriptor: ExitStack
+    taken_down: list[str] = field(default_factory=list)
+
+
+def _pin_for_delete(
+    *,
     source: ProjectArtifacts,
     folder_name: str,
-    *,
     expected_artifact_id: str | None,
     api_key: str,
     publish_url: str,
-    scope: TenantScope | None = None,
-) -> None:
-    """Delete one direct artifact child through pinned directory descriptors.
+    scope: TenantScope | None,
+) -> _PinnedDelete:
+    """The delete's first file store step: pin the root and the folder, check
+    the folder is the artifact asked for, and list the pages to take down.
 
-    The older :func:`delete_artifact` remains the desktop/path-oriented public
-    helper. HTTP deletion has stronger information: an authorized
-    ``ProjectArtifacts`` source and a direct child selected by identity or by a
-    validated legacy name. Keeping the root and folder descriptors open across
-    validation and unpublishing prevents a writable root/folder symlink swap
-    from redirecting the eventual removal to another tenant's storage.
+    A protected publisher's pages come down here, in this step, since each
+    one's owner check holds the publish record's lock across its take-down
+    (`_unpublish_protected_pages`); the delete then lists none.
     """
     from cowork.services.artifact_identity import (
         _opened_child_directory,
@@ -1251,57 +1330,189 @@ def delete_artifact_from_source(
         ensure_full_id,
         opened_artifact_root,
     )
+    from cowork.services.published_page_ownership import protects_publisher
 
     expected = (
         canonical_artifact_id(expected_artifact_id)
         if expected_artifact_id is not None
         else None
     )
-    with opened_artifact_root(source) as root:
-        with _opened_child_directory(root, folder_name) as folder:
-            try:
-                metadata_stat = dir_stat(
-                    folder, "metadata.json", follow_symlinks=False
-                )
-            except OSError as exc:
-                raise FileNotFoundError("Artifact not found") from exc
-            if not stat.S_ISREG(metadata_stat.st_mode):
-                raise FileNotFoundError("Artifact metadata is not a regular file")
+    descriptors = ExitStack()
+    try:
+        root = descriptors.enter_context(opened_artifact_root(source))
+        folder_descriptor = descriptors.enter_context(ExitStack())
+        folder = folder_descriptor.enter_context(_opened_child_directory(root, folder_name))
+        try:
+            metadata_stat = dir_stat(folder, "metadata.json", follow_symlinks=False)
+        except OSError as exc:
+            raise FileNotFoundError("Artifact not found") from exc
+        if not stat.S_ISREG(metadata_stat.st_mode):
+            raise FileNotFoundError("Artifact metadata is not a regular file")
 
-            if expected is not None:
-                found, _metadata = ensure_full_id(folder.path, _pinned=folder)
-                if found != expected:
-                    raise FileNotFoundError("Artifact identity changed before deletion")
+        if expected is not None:
+            found, _metadata = ensure_full_id(folder.path, _pinned=folder)
+            if found != expected:
+                raise FileNotFoundError("Artifact identity changed before deletion")
 
-            # Unpublish before deletion. A remote failure propagates while the
-            # exact folder remains present, preserving the established contract.
-            _unpublish_pinned_folder(
-                folder,
-                api_key=api_key,
-                publish_url=publish_url,
-                scope=scope,
-            )
+        if protects_publisher(publish_url):
+            _unpublish_protected_pages(folder=folder, api_key=api_key, publish_url=publish_url, scope=scope)
+            pages: list[_PageToTakeDown] = []
+        else:
+            pages = _pages_to_take_down(folder=folder, published_map=_load_published_map_pinned(folder))
+    except BaseException:
+        descriptors.close()
+        raise
+    return _PinnedDelete(
+        root=root,
+        folder=folder,
+        folder_name=folder_name,
+        pages=pages,
+        descriptors=descriptors,
+        folder_descriptor=folder_descriptor,
+    )
 
-            opened_stat = (
-                os.fstat(folder.fd)
-                if folder.fd is not None
-                else folder.path.stat(follow_symlinks=False)
-            )
-            try:
-                current_stat = dir_stat(root, folder_name, follow_symlinks=False)
-            except OSError as exc:
-                raise FileNotFoundError("Artifact changed before deletion") from exc
-            if (
-                not stat.S_ISDIR(current_stat.st_mode)
-                or (current_stat.st_dev, current_stat.st_ino)
-                != (opened_stat.st_dev, opened_stat.st_ino)
-            ):
-                raise FileNotFoundError("Artifact changed before deletion")
 
+def _take_down_pages(*, pinned: _PinnedDelete, api_key: str, publish_url: str) -> None:
+    """The delete's network step: take down each page ``pinned`` lists, with no
+    file store call, so a slow publish service holds no file store slot. Each
+    page is added to ``pinned.taken_down`` once it is down, so a failure
+    part-way still records the pages already down."""
+    for page in pinned.pages:
+        _unpublish_identifier(page.identifier, page.entry, api_key=api_key, publish_url=publish_url)
+        pinned.taken_down.append(page.name)
+
+
+def _finish_delete(*, pinned: _PinnedDelete, remove: bool) -> None:
+    """The delete's last file store step: record the pages taken down in the
+    publish record, then, with ``remove``, check that the folder is still the
+    one pinned and remove it. Closes the descriptors either way."""
+    with pinned.descriptors:
+        if pinned.taken_down:
+            _record_taken_down(folder=pinned.folder, names=pinned.taken_down)
+        if not remove:
+            return
+        folder = pinned.folder
+        opened_stat = (
+            os.fstat(folder.fd)
+            if folder.fd is not None
+            else folder.path.stat(follow_symlinks=False)
+        )
+        try:
+            current_stat = dir_stat(pinned.root, pinned.folder_name, follow_symlinks=False)
+        except OSError as exc:
+            raise FileNotFoundError("Artifact changed before deletion") from exc
+        if (
+            not stat.S_ISDIR(current_stat.st_mode)
+            or (current_stat.st_dev, current_stat.st_ino)
+            != (opened_stat.st_dev, opened_stat.st_ino)
+        ):
+            raise FileNotFoundError("Artifact changed before deletion")
+        pinned.folder_descriptor.close()
         # POSIX ``shutil.rmtree(..., dir_fd=...)`` performs its own fd/stat
         # symlink-attack checks while walking. The root descriptor also keeps
         # this operation in the authorized container if its lexical path moves.
-        dir_rmtree(root, folder_name)
+        dir_rmtree(pinned.root, pinned.folder_name)
+
+
+async def delete_artifact_from_source(
+    *,
+    source: ProjectArtifacts,
+    folder_name: str,
+    expected_artifact_id: str | None,
+    api_key: str,
+    publish_url: str,
+    scope: TenantScope,
+    deadline: bool = True,
+    remove: bool = True,
+) -> None:
+    """Delete one direct artifact child through pinned directory descriptors.
+
+    Without ``remove`` it only takes the folder's pages down, the same way,
+    and leaves the folder: a project delete takes down every artifact's
+    pages before it removes the project's files (`take_down_artifact_pages`).
+
+    The older :func:`delete_artifact` remains the desktop/path-oriented public
+    helper. HTTP deletion has stronger information: an authorized
+    ``ProjectArtifacts`` source and a direct child selected by identity or by a
+    validated legacy name. Keeping the root and folder descriptors open across
+    validation and unpublishing prevents a writable root/folder symlink swap
+    from redirecting the eventual removal to another tenant's storage.
+
+    It runs in three steps, so a slow publish service holds no file store
+    slot. A file store call pins and checks the folder and lists its live
+    pages (``run_efs``; ``deadline`` as there). The pages come down on
+    asyncio's default executor, as the publish uploads go up. A second file
+    store call then records them in the publish record and removes the
+    folder. That call waits for a slot as long as it takes: the pages are
+    already down. A failed take-down leaves the folder in place and
+    propagates, with the pages already down recorded.
+    """
+    from cowork.db.units import run_efs, run_to_completion
+
+    # Filled once the pin step returns, so a caller canceled while that step
+    # ran still closes what it pinned.
+    pinned: list[_PinnedDelete] = []
+
+    def pin() -> None:
+        pinned.append(_pin_for_delete(
+            source=source,
+            folder_name=folder_name,
+            expected_artifact_id=expected_artifact_id,
+            api_key=api_key,
+            publish_url=publish_url,
+            scope=scope,
+        ))
+
+    taken_down = False
+    try:
+        await run_efs(pin, scope=scope, deadline=deadline)
+        # Waits for the take-down even when canceled: its pages must be
+        # recorded, and the descriptors stay open until it ends.
+        await run_to_completion(asyncio.to_thread(
+            _take_down_pages, pinned=pinned[0], api_key=api_key, publish_url=publish_url,
+        ))
+        taken_down = True
+    finally:
+        if pinned:
+            await run_efs(
+                partial(_finish_delete, pinned=pinned[0], remove=taken_down and remove),
+                scope=scope,
+                deadline=False,
+            )
+
+
+def has_live_pages(folder: Path) -> bool:
+    """Whether ``folder``'s publish record names a page that is still up.
+    A cheap first look, path-based: the take-down pins the folder itself."""
+    return any(
+        isinstance(entry, dict)
+        and entry.get("published") is not False
+        and bool(entry.get("report_id") or entry.get("last_md5"))
+        for entry in _load_published_map(folder).values()
+    )
+
+
+async def take_down_artifact_pages(
+    *,
+    source: ProjectArtifacts,
+    folder_name: str,
+    api_key: str,
+    publish_url: str,
+    scope: TenantScope,
+) -> None:
+    """Take down every live page of one artifact and keep its folder: the
+    artifact delete's take-down (`delete_artifact_from_source`), recorded in
+    its publish record the same way. Raises as that does when a page fails to
+    come down, with the pages already down recorded."""
+    await delete_artifact_from_source(
+        source=source,
+        folder_name=folder_name,
+        expected_artifact_id=None,
+        api_key=api_key,
+        publish_url=publish_url,
+        scope=scope,
+        remove=False,
+    )
 
 
 def reveal_in_file_manager(path: Path) -> None:
@@ -1337,7 +1548,7 @@ def draft_url_for(*, project_id: str | None, artifact_id: str, rel_path: str) ->
 class _PreparedArtifactCard:
     """Pure card result plus the inputs needed for its modified badge."""
 
-    card: dict
+    card: ArtifactCard
     io_folder: Path
     io_root: Path | None
     primary: Path | None
@@ -1349,7 +1560,7 @@ def _prepare_artifact_card(
     idx: int = 0,
     *,
     artifact_id: str,
-    meta: dict,
+    meta: ArtifactMetadata,
     published_map: dict,
     project_id: str | None,
     project_name: str,
@@ -1374,7 +1585,7 @@ def _prepare_artifact_card(
     primary = _pick_primary(
         io_folder,
         files,
-        primary_hint=meta.get("primary"),
+        primary_hint=meta.primary,
         preserve_folder_path=pinned_folder is not None,
     )
     logical_primary = None
@@ -1385,8 +1596,13 @@ def _prepare_artifact_card(
             primary = None
     primary_path = str(logical_primary) if logical_primary is not None else str(logical_folder)
     primary_ext = logical_primary.suffix.lower() if logical_primary is not None else ""
-    artifact_type = meta.get("type") or "mixed"
+    artifact_type = meta.type or "mixed"
     kind = KIND_BY_TYPE.get(artifact_type) or KIND_BY_EXT.get(primary_ext, "File")
+    # A doc (cowork.docs) is a document artifact whose primary is the doc file;
+    # the renderer opens it in the doc editor rather than as a JSON file.
+    is_doc = is_doc_primary(logical_primary.name if logical_primary is not None else meta.primary)
+    if is_doc:
+        kind = "Doc"
     is_live = False
     if primary is not None:
         # `primary_hint` can point at a file `_user_files` skipped (e.g. a
@@ -1400,65 +1616,79 @@ def _prepare_artifact_card(
     # — already sorted mtime desc, so this is its first entry.
     mtime_seconds = (files_with_mtimes[0][1] // 1_000_000_000) if files_with_mtimes else 0
 
-    card = {
+    from cowork.services.artifact_identity import artifact_key
+
+    # A doc is shared as its rendered page (doc.html, rewritten on every
+    # write), so its publish state, access and "modified" badge are the page's,
+    # not the JSON's.
+    doc_html = io_folder / DOC_HTML if is_doc else None
+    shared_page = doc_html if doc_html is not None else primary
+    access = published_access_view(io_folder, shared_page, published_map=published_map)
+    # Left out here, at the one card builder, so inline chat cards are covered
+    # too. In org mode the owner reads the password and the emails from GET
+    # .../access, which can tell owner from co-member. `accessMode` stays:
+    # ArtifactStatus draws its badge from it.
+    access_fields = access.model_dump(
+        exclude={"access_password", "access_emails"} if _org_mode() else None
+    )
+    # Drafts and every published version share this key. A legacy
+    # `.published.json` key is intentionally overridden here so comments do not
+    # fork when an artifact is re-published under a different report URL.
+    access_fields["artifact_key"] = artifact_key(artifact_id)
+    card = ArtifactCard(
         # The one identity: drafts, published versions, revisions, comments
         # and the workspace API all key off it.
-        "id": artifact_id,
-        "slug": meta.get("slug") or folder.name,
-        "title": meta.get("name") or folder.name,
-        "description": meta.get("description") or "",
-        "type": artifact_type,
-        "kind": kind,
-        "ext": primary_ext,
-        "updated": _human_mtime(mtime_seconds),
-        "mtime": mtime_seconds,
-        "live": is_live,
-        "bg": BG_CYCLE[idx % len(BG_CYCLE)],
-        "fileCount": len(files),
+        id=artifact_id,
+        slug=meta.slug or folder.name,
+        title=meta.name or folder.name,
+        description=meta.description or "",
+        type=artifact_type,
+        kind=kind,
+        ext=primary_ext,
+        updated=_human_mtime(mtime_seconds),
+        mtime=mtime_seconds,
+        live=is_live,
+        bg=BG_CYCLE[idx % len(BG_CYCLE)],
+        file_count=len(files),
         # `folder`/`path` stay in the payload even in org mode: the renderer uses
         # `path` as an opaque state key (the in-flight `busyPaths` set, live-row
         # matching, title fallbacks), and it is no secret — a client of its own
         # organization already knows `<root>/<org_id>`. Isolation comes from
         # `projectId` plus the server-side scope, not from hiding the path.
-        "folder": str(logical_folder),
-        "path": primary_path,
-        "primary": meta.get("primary") or None,
-        "projectId": project_id,
+        folder=str(logical_folder),
+        path=primary_path,
+        primary=meta.primary or None,
+        # Only when metadata.json asks for it, so other cards keep their keys.
+        **({"display": meta.display} if shows_inline(meta.display) else {}),
+        project_id=project_id,
         # What the card shows. The serve URL below carries `project_name`
         # instead, because serve_artifact_file resolves that segment by name
         # (_project_artifacts_base).
-        "projectName": project_label or project_name,
+        project_name=project_label or project_name,
         # The conversation that produced the artifact, so a comment addressed
         # with the agent from the artifacts list resumes that chat instead of
         # opening a fresh one. Empty for artifacts written before provenance —
         # the client then falls back to a new conversation. Whether the chat is
         # still reachable is the client's call: it already knows its own
         # conversations and can fetch the rest.
-        "originConversationId": origin_conversation_id(meta),
-        "publishedUrl": _published_url_for(
-            io_folder, primary, published_map=published_map
-        ),
-        # Filled by one of the two callers below. Keeping the slot here preserves
-        # the canonical response shape and key order.
-        "modified": False,
-        # Owner-side access state (lock badge + eye-reveal). accessPassword
-        # is the plaintext, returned only to the owner's own session.
-        **_published_access_for(
-            io_folder, primary, published_map=published_map
-        ),
-        "serveUrl": serve_url_for(
+        origin_conversation_id=origin_conversation_id(meta),
+        published_url=_published_url_for(io_folder, shared_page, published_map=published_map),
+        # Set explicitly so `to_json()` (exclude_unset) keeps the key for a caller
+        # that doesn't assign it.
+        modified=False,
+        **access_fields,
+        serve_url=serve_url_for(
             primary_path,
             scope=scope,
             artifacts_base=artifacts_base,
             project_name=project_name,
         ),
-    }
-    from cowork.services.artifact_identity import artifact_key
-
-    # Drafts and every published version share this key. A legacy
-    # `.published.json` key is intentionally overridden here so comments do not
-    # fork when an artifact is re-published under a different report URL.
-    card["artifactKey"] = artifact_key(artifact_id)
+    )
+    if doc_html is not None:
+        card.format = "doc"
+        card.html_path = str(logical_folder / DOC_HTML)
+        if doc_html.is_file():
+            primary = doc_html
     if primary is not None:
         # macOS commonly exposes the same temporary directory through both
         # ``/var`` and ``/private/var``. Canonicalize both sides before deriving
@@ -1475,18 +1705,21 @@ def _prepare_artifact_card(
         except ValueError:
             logger.warning("Artifact primary resolves outside its folder: %s", folder)
         else:
-            card["draftUrl"] = draft_url_for(
+            card.draft_url = draft_url_for(
                 project_id=project_id, artifact_id=artifact_id, rel_path=rel
             )
-    if _org_mode():
-        # Dropped at the single card builder so inline chat cards are covered
-        # too: they call this function as well, and a filter applied only at the
-        # list endpoint would still hand the plaintext password to the chat.
-        # In org mode the owner reads the password and the emails from GET
-        # .../access, which can tell owner from co-member, so the card carries
-        # neither. `accessMode` stays: ArtifactStatus draws its badge from it.
-        card.pop("accessPassword", None)
-        card.pop("accessEmails", None)
+            if shows_inline(card.display):
+                from cowork.services.artifact_revisions import head_revision_id
+
+                # The version this card shows, so a chat card from an earlier
+                # turn can open that one (ENG-4684). Inline cards only: it
+                # reads the revision journal and hashes the page. Through the
+                # logical folder, where capture_agent_revision writes it: on
+                # Linux `io_folder` is a /proc/self/fd link, which the
+                # journal's no-follow reads refuse (no revisionId at all).
+                revision_id = head_revision_id(logical_folder, rel)
+                if revision_id:
+                    card.revision_id = revision_id
     return _PreparedArtifactCard(
         card=card,
         io_folder=io_folder,
@@ -1507,7 +1740,7 @@ def card_for_folder(
     _pinned_folder: PinnedDir | None = None,
     _pinned_root: PinnedDir | None = None,
     artifacts_base: Path | None = None,
-) -> dict | None:
+) -> ArtifactCard | None:
     """Build one card, retaining legacy metadata and publish-map self-heals.
 
     Inline chat cards and status refreshes historically migrate legacy ids and
@@ -1549,7 +1782,7 @@ def card_for_folder(
     )
     if prepared is None:
         return None
-    prepared.card["modified"] = _is_modified(
+    prepared.card.modified = _is_modified(
         prepared.io_folder,
         prepared.primary,
         prepared.mtime_seconds,
@@ -1569,7 +1802,7 @@ def _listed_card_for_pinned_folder(
     pinned_folder: PinnedDir,
     pinned_root: PinnedDir,
     artifacts_base: Path,
-) -> dict | None:
+) -> ArtifactCard | None:
     """Build one list card through a call graph containing no artifact writes.
 
     The caller names the card's artifacts root, so its serve URL is built from
@@ -1603,7 +1836,7 @@ def _listed_card_for_pinned_folder(
     )
     if prepared is None:
         return None
-    prepared.card["modified"] = _is_modified_read_only(
+    prepared.card.modified = _is_modified_read_only(
         prepared.io_folder,
         prepared.primary,
         prepared.mtime_seconds,
@@ -1632,6 +1865,19 @@ def _pinned_directory_path(directory: PinnedDir | None) -> Path | None:
         return None
 
 
+def loose_file_status(
+    folder: Path, file: Path, *, published_map: dict | None = None
+) -> ArtifactStatusView:
+    """The status of a file with no metadata.json, from its folder's publish
+    record, read once."""
+    if published_map is None:
+        published_map = _load_published_map(folder)
+    return ArtifactStatusView.of_access(
+        published_access_view(folder, file, published_map=published_map),
+        published_url=_published_url_for(folder, file, published_map=published_map),
+    )
+
+
 def artifact_status_for_resolved(artifact: Path, *, scope: TenantScope | None) -> ArtifactStatusView:
     """Fresh owner-side status for an already resolved artifact path.
 
@@ -1656,15 +1902,9 @@ def artifact_status_for_resolved(artifact: Path, *, scope: TenantScope | None) -
     if card is None:
         # Loose / legacy file (no metadata.json anywhere up to the artifacts
         # container root).
-        card = {
-            "publishedUrl": _published_url_for(folder, artifact),
-            "modified": False,
-            **_published_access_for(folder, artifact),
-        }
-    # One response shape for BOTH branches: explicitly the published /
-    # modified / access subset, and NEVER `accessPassword` — that owner-only
-    # plaintext (which `_published_access_for` and the card both carry) must
-    # not leave this endpoint. ArtifactStatusView has no field for it.
+        return loose_file_status(folder, artifact)
+    # ArtifactStatusView has no field for the owner-only plaintext password,
+    # so it never leaves this endpoint.
     return ArtifactStatusView.of_card(card)
 
 
@@ -1679,26 +1919,68 @@ def artifact_status(raw_path: str, *, scope: TenantScope | None) -> ArtifactStat
     return artifact_status_for_resolved(artifact, scope=scope)
 
 
-def list_artifacts(sources: list[ProjectArtifacts]) -> list[dict]:
-    """Every artifact under the given roots, newest first, capped at 80.
+#: The cards a list shows, newest first.
+LIST_CARDS = 80
+
+
+class ListCandidate(NamedTuple):
+    """One folder a list may show: the time it sorts by, its root's place in
+    the list's roots (which breaks a tie), its name, and its root."""
+
+    sort_time: float
+    source_index: int
+    name: str
+    source: ProjectArtifacts
+
+
+class ListedCards(NamedTuple):
+    """What cards_for_candidates built: the cards, newest first, and the
+    candidates whose folder opened and built no card. A folder lands in
+    `no_card` when the read of its id raises any OSError or ValueError
+    (artifact_identity.read_full_id): it holds no metadata.json, one that
+    is a link or not a regular file, one with no valid id, or one whose
+    read fails, as on EIO or ESTALE. It lands there too when the card
+    builder finds no procfs path for the open folder or its root
+    (_pinned_directory_path), on a Linux host without procfs. A folder
+    that fails to open, or whose card build raises, is skipped and is in
+    neither field."""
+
+    cards: list[ArtifactCard]
+    no_card: tuple[ListCandidate, ...]
+
+
+def list_artifacts(sources: list[ProjectArtifacts]) -> list[ArtifactCard]:
+    """Every artifact under the given roots, newest first, capped at
+    LIST_CARDS.
 
     Roots come from the caller (see services.artifact_roots) — this function
     never discovers them, because a filesystem scan cannot tell which tenant is
-    asking. The 80-item cap is pre-existing but matters more in org mode, where
+    asking. The cap is pre-existing but matters more in org mode, where
     `sources` spans every project of the organization instead of one tree.
 
     Two passes so the cap is applied before card work, not after: a collect
-    pass opens each artifact once and reads only its `metadata.json` mtime (no
-    card built), then a build pass walks the sorted candidates and stops once
-    80 cards have been produced.
+    pass (list_candidates) opens each artifact once and reads only its
+    `metadata.json` mtime (no card built), then a build pass
+    (cards_for_candidates) walks the sorted candidates and stops once
+    LIST_CARDS cards have been produced. In org mode, once the sort times are
+    recorded, the list runs the collect pass only over the roots of the
+    projects whose rows it cannot trust, and passes the newest rows as the
+    other candidates (cowork.services.artifact_sort_times).
     """
-    from cowork.services.artifact_identity import (
-        _opened_child_directory,
-        opened_artifact_root,
-    )
+    return cards_for_candidates(list_candidates(sources, indexes=range(len(sources)))).cards
 
-    candidates: list[tuple[float, int, str, ProjectArtifacts]] = []
-    for source_idx, source in enumerate(sources):
+
+def list_candidates(sources: list[ProjectArtifacts], *, indexes: Iterable[int]) -> list[ListCandidate]:
+    """The collect pass of list_artifacts over the roots of `sources` at
+    `indexes`: one candidate for each folder of those roots, with its root's
+    index in `sources`, so candidates from separate calls over the same
+    `sources` sort together as one walk's (cards_for_candidates). A root that
+    fails to open or list gives none."""
+    from cowork.services.artifact_identity import opened_artifact_root
+
+    candidates: list[ListCandidate] = []
+    for source_idx in indexes:
+        source = sources[source_idx]
         try:
             with opened_artifact_root(source) as root:
                 with dir_scandir(root) as entries:
@@ -1722,21 +2004,35 @@ def list_artifacts(sources: list[ProjectArtifacts]) -> list[dict]:
                         except OSError:
                             continue
                 for child_name in sorted(child_names):
+                    # One no-follow open of the folder and one stat of its
+                    # metadata.json (dir_child_stat), the least a sort by that
+                    # time can cost on the file store. A folder that would not
+                    # open, or holds no metadata.json, sorts last at 0; the
+                    # build pass opens it no-follow again and skips it.
                     try:
-                        with _opened_child_directory(root, child_name) as pinned_folder:
-                            try:
-                                mtime = dir_stat(pinned_folder, "metadata.json").st_mtime
-                            except OSError:
-                                mtime = 0.0
-                            candidates.append((mtime, source_idx, child_name, source))
-                    except (OSError, ValueError):
-                        continue
+                        mtime = dir_child_stat(root, child_name, "metadata.json").st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    candidates.append(ListCandidate(mtime, source_idx, child_name, source))
         except (OSError, ValueError):
             continue
+    return candidates
 
-    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
 
-    cards: list[dict] = []
+def cards_for_candidates(candidates: Iterable[ListCandidate]) -> ListedCards:
+    """The cards of `candidates`, newest first, then by root and name, capped
+    at LIST_CARDS: each folder opened without following a link, and one
+    that fails to open or builds no card skipped. Each candidate whose
+    folder opened and built no card comes back in ListedCards.no_card,
+    which says when that happens."""
+    from cowork.services.artifact_identity import (
+        _opened_child_directory,
+        opened_artifact_root,
+    )
+
+    ordered = sorted(candidates, key=lambda item: (-item.sort_time, item.source_index, item.name))
+    cards: list[ArtifactCard] = []
+    no_card: list[ListCandidate] = []
     # One root open per source, not per surviving candidate: opening a root
     # costs an openat+stat per path component, so re-opening it per card
     # would undo what capping the candidates before this pass just saved.
@@ -1753,9 +2049,10 @@ def list_artifacts(sources: list[ProjectArtifacts]) -> list[dict]:
                     opened_roots[source_idx] = None
             return opened_roots[source_idx]
 
-        for _mtime, source_idx, child_name, source in candidates:
-            if len(cards) >= 80:
+        for candidate in ordered:
+            if len(cards) >= LIST_CARDS:
                 break
+            _mtime, source_idx, child_name, source = candidate
             root = _root_for(source_idx, source)
             if root is None:
                 continue
@@ -1771,13 +2068,14 @@ def list_artifacts(sources: list[ProjectArtifacts]) -> list[dict]:
                         pinned_root=root,
                         artifacts_base=source.base,
                     )
-                    if card is None:
-                        continue
-                    cards.append(card)
             except (OSError, ValueError):
                 continue
+            if card is None:
+                no_card.append(candidate)
+                continue
+            cards.append(card)
 
-    return cards
+    return ListedCards(cards=cards, no_card=tuple(no_card))
 
 
 def _line_breaks(text: str, start: int, end: int, has_cr: bool) -> int:
@@ -1879,10 +2177,7 @@ async def mount_preview(path: Path, *, scope: TenantScope | None) -> dict:
     metadata_path = root / "metadata.json"
     if metadata_path.is_file():
         try:
-            meta = json.loads(metadata_path.read_text(encoding="utf-8"))
-            raw_port = meta.get("port")
-            if isinstance(raw_port, int) and 0 < raw_port < 65536:
-                backend_port = raw_port
+            backend_port = ArtifactMetadata.parse(metadata_path.read_text(encoding="utf-8")).port
         except Exception:
             backend_port = None
 
@@ -1985,6 +2280,9 @@ def preview_mount_for(token: str, *, scope: TenantScope | None) -> Path | None:
 # `.html` is served as-is; `.md` is rendered to a styled HTML page first
 # (see `publish._render_markdown_to_html`). Fullstack artifacts bypass this —
 # they publish their directory regardless of the primary file's suffix.
+# Files that aren't web pages (PDF, Word, ...) publish too, as a page of their
+# own (`file_page.PUBLISHABLE_FILE_SUFFIXES`, ENG-4687), but aren't listed by
+# `html_artifacts`: in a page's folder they are its supporting files.
 PUBLISHABLE_STATIC_SUFFIXES = (".html", ".md")
 _PUBLISHABLE_LIST_LIMIT = 40
 
@@ -2035,7 +2333,11 @@ def _publishable_in_folder(
         and REVISIONS_DIRNAME not in path.relative_to(folder).parts
     ]
     meta = _load_metadata(folder) if (folder / "metadata.json").is_file() else None
-    if (meta or {}).get("type") not in fullstack_types:
+    meta = meta or ArtifactMetadata.empty()
+    if is_widget(meta.display):
+        # A widget is never published (publish.WidgetPublishRefused).
+        return []
+    if meta.type not in fullstack_types:
         return [
             _PublishableCandidate(st.st_mtime_ns, path, st.st_size, path.parent, _humanize(path.stem))
             for path, st in pages
@@ -2044,7 +2346,7 @@ def _publishable_in_folder(
     # Fullstack apps are found by their metadata, not by having a page, so an
     # app whose primary is not HTML/Markdown is still listed.
     newest = max(pages, key=lambda page: page[1].st_mtime_ns, default=None)
-    primary = meta.get("primary")
+    primary = meta.primary
     entry_path = folder / primary if primary else None
     if entry_path is None or not entry_path.is_file() or is_non_content_path(entry_path, container):
         entry_path = newest[0] if newest else None
@@ -2055,7 +2357,7 @@ def _publishable_in_folder(
     except OSError:
         return []
     mtime_ns = newest[1].st_mtime_ns if newest else st.st_mtime_ns
-    title = meta.get("name") or _humanize(folder.name)
+    title = meta.name or _humanize(folder.name)
     return [_PublishableCandidate(mtime_ns, entry_path, st.st_size, folder, title)]
 
 
@@ -2097,6 +2399,7 @@ def html_artifacts(*, scope: TenantScope | None) -> list[dict]:
             "path": str(c.path),
             "bytes": c.size,
             "publishedUrl": _published_url_for(c.published_dir, c.path),
+            "reportId": _report_id_for(c.published_dir, c.path),
         }
         for c in newest
     ]
@@ -2263,6 +2566,17 @@ async def _ensure_backend_running(
         )
 
 
+def _record_backend_port(artifact_dir: Path, port: int) -> None:
+    """Write the relaunched backend's port into metadata.json, changing only
+    that key. Backends launch only with the sandbox off, so the file is
+    written as on the desktop: in place, through a metadata.json the project
+    links. The encoding is metadata.json's own (ArtifactMetadata.encoded), so
+    on Windows the file gets LF line ends."""
+    meta_path = artifact_dir / "metadata.json"
+    latest = ArtifactMetadata.parse(meta_path.read_text(encoding="utf-8"))
+    meta_path.write_bytes(latest.with_value("port", port).encoded())
+
+
 async def _launch_backend_locked(
     artifact_dir: Path, *, project_root: Path, scope: TenantScope | None
 ) -> BackendStatus:
@@ -2294,16 +2608,30 @@ async def _launch_backend_locked(
     # explicit env mapping and let the launcher merge it for the spawn.
     extra_env: dict[str, str] = {}
     try:
-        meta = _load_metadata(artifact_dir) or {}
-        datasources = meta.get("datasources") or []
+        meta = _load_metadata(artifact_dir) or ArtifactMetadata.empty()
+        datasources = meta.datasources
         if datasources:
             from cowork.services.connectors.persist import turn_vault_for_scope
 
             vault = turn_vault_for_scope(scope)
+            # The agent writes metadata.json, so a comparison side could name a
+            # connection its turn is kept from: its backend gets none of those.
+            from cowork.services.projects import path_in_comparison_sandbox
+
+            comparison_side = path_in_comparison_sandbox(project_root)
             for ds in datasources:
-                engine, name = ds.get("engine"), ds.get("name")
+                engine, name = ds.engine, ds.name
                 if not engine or not name:
                     continue
+                if comparison_side:
+                    from cowork.services.comparisons import _blocked
+
+                    if _blocked(engine):
+                        logger.info(
+                            "Comparison side's backend %s declared blocked connector %s; not passed",
+                            slug, engine,
+                        )
+                        continue
                 env = vault.env_for(engine, name)
                 if env is None:
                     logger.warning(
@@ -2312,6 +2640,14 @@ async def _launch_backend_locked(
                     )
                     continue
                 extra_env.update(env)
+    except SealedRecordError as error:
+        # A sealed connection that won't open keeps the backend down, naming
+        # it, rather than starting it without that connection.
+        logger.error(
+            "A saved connection can't be opened, so the app backend doesn't start",
+            extra={"event": "sealed_connection_unopenable", "connection": error.connection, "reason": error.cause},
+        )
+        return BackendStatus(running=False, detail=str(error), port=0)
     except Exception:
         logger.warning(
             "Could not build datasource env for backend launch of %s", slug, exc_info=True
@@ -2328,17 +2664,24 @@ async def _launch_backend_locked(
     # backend sees only what it declared. Absent on an older anton pin.
     import inspect
 
-    if "ds_env" in inspect.signature(launch_artifact_backend).parameters:
-        env_kwargs = {"ds_env": extra_env}
-    else:
-        env_kwargs = {"extra_env": extra_env}
+    launcher_params = inspect.signature(launch_artifact_backend).parameters
+    launch_kwargs: dict = {"ds_env": extra_env} if "ds_env" in launcher_params else {"extra_env": extra_env}
+    # The preview only needs the backend up. Without reuse, a preview that
+    # waited on anton's folder lock behind the agent's launch would stop the
+    # backend the agent has just started and returned. Where projects are
+    # partitioned the proxy trusts only backends this server launched, so
+    # those keep starting their own. Absent on an older anton pin.
+    if "reuse_running" in launcher_params and (
+        scope is None or not scope.partitioned_for(PersonalResource.PROJECTS)
+    ):
+        launch_kwargs["reuse_running"] = True
 
     result = await launch_artifact_backend(
         slug=slug,
         artifact_folder=artifact_dir,
         scratchpad_pool=pool,
         tracked_backends=_LAUNCHED_BACKENDS.setdefault(str(project_root), {}),
-        **env_kwargs,
+        **launch_kwargs,
         health_timeout=45.0,
     )
     if isinstance(result, str):
@@ -2353,13 +2696,7 @@ async def _launch_backend_locked(
     # dialing the stale port even though the backend is healthy on a
     # different one.
     try:
-        meta_path = artifact_dir / "metadata.json"
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        meta["port"] = new_port
-        meta_path.write_text(
-            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        _record_backend_port(artifact_dir, new_port)
     except Exception as exc:
         # Metadata write failure shouldn't abort an otherwise-working
         # relaunch — the backend is up and we return the new port. But
@@ -2367,11 +2704,26 @@ async def _launch_backend_locked(
         # successful write.
         logger.warning("Could not persist backend port to metadata: %s", exc)
 
+    if result.get("reused"):
+        return BackendStatus(running=True, detail="already_running", port=new_port)
     logger.info(
         "Auto-launched artifact backend via anton helper: slug=%s port=%d pid=%s",
         slug, new_port, result.get("pid"),
     )
     return BackendStatus(running=True, detail="launched", port=new_port)
+
+
+def stop_project_backends(project_root: str | Path) -> None:
+    """Stop the backends launched for one project, for a project going away."""
+    root = Path(project_root)
+    for key in {str(root), str(root.resolve())}:
+        for entry in list(_LAUNCHED_BACKENDS.pop(key, {}).values()):
+            backend = LaunchedBackend.from_entry(entry)
+            if backend.live:
+                try:
+                    backend.proc.terminate()
+                except (OSError, ProcessLookupError):
+                    pass
 
 
 def shutdown_launched_backends() -> None:

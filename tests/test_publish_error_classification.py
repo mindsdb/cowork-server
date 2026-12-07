@@ -14,6 +14,8 @@ Two things the ad-hoc string-matching used to get wrong:
 """
 from __future__ import annotations
 
+import io
+import json
 import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,9 +25,12 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from anton.publisher import PublishJobFailed, PublishJobTimeout
+
 from cowork.api.v1.endpoints import publish as publish_ep
 from cowork.services import publish
 from cowork.services.publish import PublisherUnavailable, PublishOwnedByOtherUser
+from tests.anton_minds_fake import fake_minds_requests
 
 
 def _client() -> TestClient:
@@ -108,7 +113,8 @@ def _wire_publish(monkeypatch, tmp_path, target: Path, key: str, *, publish_side
     monkeypatch.setattr(
         publish, "get_app_settings",
         lambda: SimpleNamespace(
-            tenancy_mode="local", connector=SimpleNamespace(vault_dir=str(tmp_path / "vault"))
+            tenancy_mode="local", publish_token="",
+            connector=SimpleNamespace(vault_dir=str(tmp_path / "vault")),
         ),
     )
     monkeypatch.setattr(
@@ -223,6 +229,38 @@ def test_a_401_keeps_the_credentials_advice_instead_of_the_server_text(tmp_path,
     assert "invalid or expired credentials" in msg
 
 
+@pytest.mark.parametrize(("status", "body", "expected_type", "message"), [
+    (404, {"error": "Not Found"}, publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
+    (404, {"detail": "Not Found"}, publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
+    (404, b"404 page not found\n", publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
+    (405, {}, publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
+    (404, {"error": "Report does not exist"}, publish.PublishRejected, "Report does not exist"),
+    (404, {"detail": "Report does not exist"}, publish.PublishRejected, "Report does not exist"),
+    (404, b"Report does not exist\n", publish.PublishRejected, "Report does not exist"),
+    (404, {"message": "Report does not exist"}, publish.PublishRejected, "Report does not exist"),
+    (401, {}, publish.PublishRejected, "invalid or expired credentials"),
+    (500, {}, publish.PublishRejected, "500"),
+])
+def test_private_publisher_reports_its_own_upload_result(
+    tmp_path, monkeypatch, private_inference_launch, offline_publisher_transport, status, body, expected_type, message,
+):
+    page = tmp_path / "report.html"
+    page.write_text("<html></html>")
+    _wire_publish(monkeypatch, tmp_path, page, "report.html", publish_side_effect=None)
+    attempted = []
+
+    def private_upload(_source, *, api_key, publish_url, **kwargs):
+        attempted.append((publish_url, api_key))
+        response = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode())
+        raise urllib.error.HTTPError(f"{publish_url}/upload", status, "Rejected", {}, response)
+
+    monkeypatch.setattr("anton.publisher.publish", private_upload)
+    key, destination = publish.desktop_publish_credential()
+    with pytest.raises(expected_type, match=message):
+        publish.publish_artifact(page, artifacts_base=tmp_path, api_key=key, publish_url=destination)
+    assert attempted == [(private_inference_launch, "key")]
+
+
 def test_long_server_text_keeps_its_end_where_pip_names_the_cause(tmp_path, monkeypatch):
     text = "pip install failed: " + "x" * 1000 + " ERROR: No matching distribution found for foo"
     run = _publish_failing_with(tmp_path, monkeypatch, _upstream(400, {"error": text}))
@@ -313,7 +351,7 @@ def _upload_refusing_the_share(monkeypatch, tmp_path) -> Path:
     def refuse(*args, **kwargs):
         raise _upstream(403, {"error": SHARE_ORG_REASON, "code": "share_org_required"}, "Forbidden")
 
-    monkeypatch.setattr("anton.publisher.minds_request", refuse)
+    fake_minds_requests(monkeypatch, refuse)
     return page
 
 
@@ -362,3 +400,122 @@ def test_both_desktop_publish_routes_answer_a_refused_share_403_with_its_code(ro
     with _patch_context(), patch.object(publish_ep, target, side_effect=refused):
         res = _client().post(route, json={"path": "/some/art"})
     assert (res.status_code, res.json()) == (403, SHARE_ORG_REFUSAL)
+
+
+def test_job_failed_503_is_the_upload_service_not_an_auth_outage():
+    exc = PublishJobFailed(503, "publish worker did not start", job_id="a" * 32, report_id="r")
+    with pytest.raises(publish.UploadServiceUnavailable):
+        publish.classify_upload_error(exc)
+
+
+def test_other_job_failures_come_back_as_upload_errors():
+    exc = PublishJobFailed(400, "pip install failed: x", job_id="a" * 32, report_id="r")
+    assert publish.classify_upload_error(exc) == publish.UploadError(400, None, "pip install failed: x")
+    assert publish.classify_upload_error(PublishJobTimeout(job_id="a" * 32, report_id="r", waited_s=180)) is None
+
+
+def test_job_failed_400_shows_the_server_text(tmp_path, monkeypatch):
+    exc = PublishJobFailed(400, "pip install failed: no wheel", job_id="a" * 32, report_id="r")
+    run = _publish_failing_with(tmp_path, monkeypatch, exc)
+    with pytest.raises(publish.PublishRejected) as error:
+        run()
+    assert str(error.value) == "Publishing failed: pip install failed: no wheel"
+
+
+@pytest.mark.parametrize("exc", [
+    PublishJobFailed(504, "publish worker timed out", job_id="b" * 32, report_id="r"),
+    PublishJobTimeout(job_id="b" * 32, report_id="r", waited_s=180),
+])
+def test_job_5xx_and_timeout_show_the_job_id(tmp_path, monkeypatch, exc):
+    run = _publish_failing_with(tmp_path, monkeypatch, exc)
+    with pytest.raises(publish.PublishRejected) as error:
+        run()
+    assert "b" * 32 in str(error.value)
+
+
+def test_a_first_publish_whose_job_outlives_the_poll_keeps_its_report(tmp_path, monkeypatch):
+    """The server named the report when it accepted the job; the retry must
+    republish that report, not mint another one."""
+    timeout = PublishJobTimeout(job_id="c" * 32, report_id="r-building", waited_s=135)
+    run = _publish_failing_with(tmp_path, monkeypatch, timeout)
+    with pytest.raises(publish.PublishRejected):
+        run()
+
+    entry = json.loads((tmp_path / ".published.json").read_text())["report.html"]
+    assert entry["report_id"] == "r-building"
+    assert entry["url"] == "" and entry["published"] is True
+    assert "last_md5" not in entry
+
+    sent = {}
+
+    def lands(src, **kw):
+        sent.update(kw)
+        return {"view_url": "https://view.example/a/r-building", "report_id": "r-building", "md5": "m1"}
+
+    monkeypatch.setattr("anton.publisher.publish", lands)
+    run()
+    assert sent["report_id"] == "r-building"
+
+
+def test_a_timed_out_republish_leaves_the_entry_as_it_was(tmp_path, monkeypatch):
+    page = tmp_path / "report.html"
+    page.write_text("<html></html>")
+    before = {"report.html": {"report_id": "r-live", "url": "https://view.example/a/r-live", "published": True,
+                              "last_md5": "m0", "mode": "public"}}
+    (tmp_path / ".published.json").write_text(json.dumps(before))
+    timeout = PublishJobTimeout(job_id="d" * 32, report_id="r-live", waited_s=135)
+    run = _publish_failing_with(tmp_path, monkeypatch, timeout)
+    with pytest.raises(publish.PublishRejected):
+        run()
+    assert json.loads((tmp_path / ".published.json").read_text()) == before
+
+
+def test_a_kept_report_gets_its_owner_record_before_the_entry(tmp_path):
+    recorded = []
+
+    class Owner:
+        def record(self, report_id):
+            recorded.append(report_id)
+
+    published_json = tmp_path / ".published.json"
+    publish._keep_timed_out_report(
+        "r-building", ownership=Owner(), published_json=published_json, published_map={},
+        published_key="report.html", artifact_key="k", owner_side={"mode": "restricted"},
+    )
+    assert recorded == ["r-building"]
+    entry = json.loads(published_json.read_text())["report.html"]
+    assert entry["mode"] == "restricted" and entry["artifact_key"] == "k"
+
+
+def test_a_report_the_owner_record_refuses_is_logged_orphaned_and_not_kept(tmp_path, caplog):
+    class Owner:
+        def record(self, report_id):
+            raise RuntimeError("database unavailable")
+
+    published_json = tmp_path / ".published.json"
+    with caplog.at_level("WARNING", logger="cowork.services.publish"):
+        publish._keep_timed_out_report(
+            "r-building", ownership=Owner(), published_json=published_json, published_map={},
+            published_key="report.html", artifact_key="k", owner_side={},
+        )
+    assert not published_json.exists()
+    assert any("orphaned_publish" in r.getMessage() for r in caplog.records)
+
+
+def test_a_refused_website_on_the_desktop_update_route_is_409_with_its_code():
+    from cowork.services.publish import WEBSITE_REFUSALS, WEBSITE_REQUIRES_PUBLISH_KEY_CODE, WebsiteRefused
+
+    refused = WebsiteRefused(WEBSITE_REQUIRES_PUBLISH_KEY_CODE)
+    with _patch_context(), patch.object(publish_ep, "_update", side_effect=refused):
+        res = _client().post("/api/v1/publish/update", json={"path": "/some/art"})
+    assert res.status_code == 409
+    assert res.json() == {
+        "detail": WEBSITE_REFUSALS[WEBSITE_REQUIRES_PUBLISH_KEY_CODE], "code": WEBSITE_REQUIRES_PUBLISH_KEY_CODE,
+    }
+
+
+def test_the_desktop_publish_route_takes_no_website_mode():
+    with _patch_context(), patch.object(publish_ep, "_publish") as published:
+        res = _client().post("/api/v1/publish/", json={"path": "/some/art", "access": {"mode": "website"}})
+    assert res.status_code == 422
+    published.assert_not_called()

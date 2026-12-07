@@ -21,6 +21,7 @@ from unittest import mock
 
 import pytest
 from anton.publish_access import resolve_access
+from starlette.requests import Request
 
 from cowork.api.v1.endpoints import publish as routes
 from cowork.db.scoped import LOCAL_SCOPE
@@ -28,6 +29,7 @@ from cowork.harnesses.anton_harness import tools as htools
 from cowork.models.artifact_owner_choice import AccessMode
 from cowork.schemas.artifact_access import ArtifactAccessRequest
 from cowork.services import publish
+from cowork.services.publish import WEBSITE_REFUSALS, WEBSITE_REQUIRES_PUBLISH_KEY_CODE, WebsiteRefused
 from cowork.services.artifact_autopublish import AUTOPUBLISH_ACCESS
 from tests._org_sharing import BOB, TEAM_ENG, TEAM_OPS, artifact_rule
 
@@ -88,7 +90,11 @@ def test_the_desktop_publish_route_hands_anton_each_mode(artifact, anton_access,
         routes, "_desktop_context", lambda raw, *, scope: (artifact, artifact.parent, "desktop-key", PUBLISH_URL)
     )
 
-    asyncio.run(routes.publish_artifact(routes._PublishBody(path=str(artifact), access=asked), LOCAL_SCOPE))
+    routes.publish_artifact(
+        routes._PublishBody(path=str(artifact), access=asked),
+        request=Request({"type": "http", "headers": []}),
+        scope=LOCAL_SCOPE,
+    )
 
     assert anton_access == [handed]
 
@@ -100,7 +106,11 @@ def test_the_desktop_publish_route_without_access_hands_anton_none(artifact, ant
         routes, "_desktop_context", lambda raw, *, scope: (artifact, artifact.parent, "desktop-key", PUBLISH_URL)
     )
 
-    asyncio.run(routes.publish_artifact(routes._PublishBody(path=str(artifact), password="pw"), LOCAL_SCOPE))
+    routes.publish_artifact(
+        routes._PublishBody(path=str(artifact), password="pw"),
+        request=Request({"type": "http", "headers": []}),
+        scope=LOCAL_SCOPE,
+    )
 
     assert anton_access == [None]
     assert json.loads((artifact / ".published.json").read_text())["index.html"]["mode"] == "password"
@@ -131,13 +141,13 @@ def test_the_desktop_publish_route_without_access_hands_anton_none(artifact, ant
             {"report_id": "r", "mode": "restricted", "emails": ["a@x.com"], "org_allowed": False, "owner_only": False},
             {"mode": "restricted", "emails": ["a@x.com"], "org_allowed": False, "owner_only": False},
         ),
-        ({}, {}, {"mode": "public"}),
+        ({}, {}, {"mode": "restricted", "emails": [], "owner_only": True}),
     ],
     ids=["public", "password", "restricted", "owner-only", "keeps-password", "keeps-restricted", "first-publish"],
 )
 def test_the_agents_publish_tool_hands_anton_each_mode(artifact, anton_access, monkeypatch, tool_input, kept, handed):
     """The tool's explicit fields, else the access the artifact keeps, else
-    public."""
+    the service's default (owner-only)."""
     monkeypatch.setattr(
         publish, "desktop_publish_context",
         lambda raw, *, scope: (artifact, artifact.parent, "desktop-key", PUBLISH_URL),
@@ -191,8 +201,17 @@ def test_the_agents_publish_tool_hands_anton_each_mode(artifact, anton_access, m
         # A publish that isn't restricted reads no rule and keeps its fields.
         (lambda: ArtifactAccessRequest(mode=AccessMode.PASSWORD, password="pw"), None, {"mode": "password", "password": "pw"}),
         (lambda: ArtifactAccessRequest(mode=AccessMode.PUBLIC), None, {"mode": "public"}),
+        (lambda: ArtifactAccessRequest(mode=AccessMode.WEBSITE), None, {"mode": "website"}),
+        (
+            lambda: publish.kept_access({"mode": "website", "confirmed_by_owner": True}, org_mode=True),
+            None,
+            {"mode": "website"},
+        ),
     ],
-    ids=["kept-restricted", "first-autopublish", "teams-and-people", "everyone-and-emails", "password", "public"],
+    ids=[
+        "kept-restricted", "first-autopublish", "teams-and-people", "everyone-and-emails", "password", "public",
+        "website", "kept-website",
+    ],
 )
 def test_a_publish_in_mindshub_mode_hands_anton_each_mode(anton_access, access, stored, handed):
     """``access`` is built in the test, so a caller's model that can't be
@@ -200,3 +219,55 @@ def test_a_publish_in_mindshub_mode_hands_anton_each_mode(anton_access, access, 
     publish._plan_access(None, access(), None, stored=stored)
 
     assert anton_access == [handed]
+
+
+def test_a_website_outside_mindshub_mode_is_refused_before_anton(artifact, anton_access, monkeypatch):
+    upload = mock.Mock()
+    monkeypatch.setattr("anton.publisher.publish", upload)
+
+    with pytest.raises(WebsiteRefused) as refused:
+        publish.publish_artifact(
+            artifact, artifacts_base=artifact.parent, api_key="desktop-key", publish_url=PUBLISH_URL,
+            access=ArtifactAccessRequest(mode=AccessMode.WEBSITE), scope=LOCAL_SCOPE,
+        )
+
+    assert refused.value.code == WEBSITE_REQUIRES_PUBLISH_KEY_CODE
+    assert anton_access == []
+    upload.assert_not_called()
+
+
+def test_the_desktop_update_of_an_entry_rewritten_to_a_website_is_refused(artifact, anton_access, monkeypatch):
+    (artifact / ".published.json").write_text(json.dumps({"index.html": {
+        "report_id": "r1", "url": "https://view.example/r/1", "published": True, "mode": "website",
+    }}))
+    monkeypatch.setattr(
+        publish, "desktop_artifact_and_base", lambda raw, *, scope: publish.DesktopArtifact(artifact, artifact.parent),
+    )
+    monkeypatch.setattr(publish, "desktop_publish_credential", lambda: ("desktop-key", PUBLISH_URL))
+
+    answer = routes.update_artifact(
+        routes._UpdateBody(path=str(artifact)), Request({"type": "http", "headers": []}), LOCAL_SCOPE,
+    )
+
+    assert answer.status_code == 409
+    assert json.loads(answer.body) == {
+        "detail": WEBSITE_REFUSALS[WEBSITE_REQUIRES_PUBLISH_KEY_CODE], "code": WEBSITE_REQUIRES_PUBLISH_KEY_CODE,
+    }
+    assert anton_access == []
+
+
+def test_a_desktop_publish_without_access_of_a_website_entry_is_refused(artifact, anton_access, monkeypatch):
+    entry = {"index.html": {"report_id": "r1", "url": "https://view.example/r/1", "published": True, "mode": "website"}}
+    (artifact / ".published.json").write_text(json.dumps(entry))
+    upload = mock.Mock()
+    monkeypatch.setattr("anton.publisher.publish", upload)
+
+    with pytest.raises(WebsiteRefused) as refused:
+        publish.publish_artifact(
+            artifact, artifacts_base=artifact.parent, api_key="desktop-key", publish_url=PUBLISH_URL,
+            access=None, scope=LOCAL_SCOPE,
+        )
+
+    assert refused.value.code == WEBSITE_REQUIRES_PUBLISH_KEY_CODE
+    upload.assert_not_called()
+    assert json.loads((artifact / ".published.json").read_text()) == entry

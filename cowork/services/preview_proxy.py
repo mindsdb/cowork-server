@@ -18,7 +18,6 @@ in the cowork repo.)
 """
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 from typing import Optional
@@ -27,6 +26,7 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response, StreamingResponse
 
+from cowork import app_secret
 from cowork.code_sandbox import backends_off_message, code_sandbox_on
 from cowork.common.http_client import get_proxy_client
 from cowork.db.scoped import TenantScope
@@ -38,6 +38,7 @@ from cowork.services.artifacts import (
     backend_port_is_the_callers,
     preview_mount_for,
 )
+from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services.comments_layer import ACTIVATION_PARAM
 from cowork.services.preview_html import prepare_preview_html
 
@@ -68,19 +69,26 @@ _CORS_RESPONSE_HEADERS = {
 }
 
 # Headers the upstream `httpx` request must not carry — `Content-Length`
-# is recomputed by httpx itself, and `Host` is rewritten below.
-_UPSTREAM_BLOCKED_REQUEST_HEADERS = {"content-length", "host"}
+# is recomputed by httpx itself, and `Host` is rewritten below. The other
+# three carry the app's own credentials: the window's bearer token, which
+# desktop main adds to the preview frame's requests to this server, the
+# window proof and the app secret. The backend runs the agent's code, so it
+# gets none of them.
+_UPSTREAM_BLOCKED_REQUEST_HEADERS = {
+    "content-length",
+    "host",
+    "authorization",
+    app_secret.WINDOW_PROOF_HEADER.lower(),
+    app_secret.HEADER.lower(),
+}
 
 
 def _read_backend_port(artifact_dir: Path) -> Optional[int]:
     try:
-        meta = json.loads((artifact_dir / "metadata.json").read_text(encoding="utf-8"))
+        meta = ArtifactMetadata.parse((artifact_dir / "metadata.json").read_text(encoding="utf-8"))
     except Exception:
         return None
-    port = meta.get("port")
-    if isinstance(port, int) and 0 < port < 65536:
-        return port
-    return None
+    return meta.port
 
 
 def _cors_headers(req: Request) -> dict[str, str]:

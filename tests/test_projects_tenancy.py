@@ -508,7 +508,8 @@ def test_ensure_dir_never_creates_a_path_outside_the_sanitizer(db, tmp_path):
 def test_get_or_provision_by_name_provisions_general_before_first_list(db):
     """The bug: a send/task-create names `general` on an org whose default row has
     not been provisioned yet (no prior GET /projects/). A plain by-name lookup 404s;
-    get_or_provision_by_name must create it instead."""
+    get_or_provision_by_name must create it instead. In org mode a person's
+    `general` is their own private General (ENG-4943)."""
     a = _svc(db, _scope(ORG_A))
     # No GET /projects/ ran for this org, so the exact-match lookup still misses.
     with pytest.raises(ValueError, match="not found"):
@@ -516,9 +517,13 @@ def test_get_or_provision_by_name_provisions_general_before_first_list(db):
 
     general = a.get_or_provision_by_name(GENERAL_PROJECT)
 
-    assert general.name == GENERAL_PROJECT
-    assert general.org_id == ORG_A
+    assert general.id == a.own_default_or_none().id
+    assert general.display_name == "General"
+    assert general.org_id == ORG_A and general.created_by == "user-1"
     assert Path(general.path).is_dir()
+    # Background work with no person in scope still gets the org's General.
+    org_general = _svc(db, TenantScope(org_mode=True, org_id=ORG_A)).get_or_provision_by_name(GENERAL_PROJECT)
+    assert org_general.name == GENERAL_PROJECT
 
 
 def test_get_or_provision_by_name_still_404s_for_a_real_missing_project(db):
@@ -537,8 +542,10 @@ def test_conversation_project_by_name_provisions_general(db):
     svc = ConversationService(ScopedSession(Session(db), _scope(ORG_A)))
     project = svc.project_by_name(GENERAL_PROJECT)
 
+    # The person's own General in org mode (ENG-4943).
     assert project is not None
-    assert project.name == GENERAL_PROJECT and project.org_id == ORG_A
+    assert project.display_name == "General" and project.org_id == ORG_A
+    assert project.id == _svc(db, _scope(ORG_A)).own_default_or_none().id
 
 
 def test_delete_project_cascades_all_members_conversations(db):
@@ -551,11 +558,18 @@ def test_delete_project_cascades_all_members_conversations(db):
 
     alice = _svc(db, _scope(ORG_A, "alice"))
     proj = alice.create_project("shared-reports")
+    # Shared with everyone, so Bob can work in it (ENG-4943).
+    from cowork.services.project_access import stage_audience
 
-    a_conv = ConversationService(ScopedSession(Session(db), _scope(ORG_A, "alice"))).create_conversation(
-        topic="alice", project_id=proj.id)
-    b_conv = ConversationService(ScopedSession(Session(db), _scope(ORG_A, "bob"))).create_conversation(
-        topic="bob", project_id=proj.id)
+    stage_audience(alice.session, proj, owner_user_id="alice", org_allowed=True, team_ids=(), user_ids=())
+    alice.session.commit()
+
+    # Close each session: every session shares one StaticPool connection, so a
+    # leaked one that the GC collects mid-delete rolls back Alice's delete.
+    for user in ("alice", "bob"):
+        with Session(db) as raw:
+            ConversationService(ScopedSession(raw, _scope(ORG_A, user))).create_conversation(
+                topic=user, project_id=proj.id)
 
     # Bob's conversation lives in Alice's project; deleting the project (as any
     # org member) must remove BOTH, leaving no orphaned conversation rows.
@@ -942,3 +956,32 @@ def test_operator_rename_leaves_a_shared_skill_store_alone(db, personal_deployme
 
     assert renamed.name == "q4"
     assert SkillService(alice_scope).get_skill("sales").projects == ["reports"]
+
+
+@pytest.mark.parametrize(
+    ("below_root", "expected"),
+    [
+        (f"{ORG_B}/projects/theirs", True),  # another partition's folder
+        (f"{ORG_A}/projects/mine", False),  # the caller's own partition
+        ("not-a-partition/projects/x", False),  # a first folder that isn't a UUID
+        (ORG_B.upper() + "/projects/x", False),  # a UUID not written as one is stored
+        ("", False),  # the shared root itself
+        (None, False),  # outside the shared root
+    ],
+)
+def test_a_project_in_another_partition_is_told_by_its_first_folder(db, tmp_path, below_root, expected):
+    """sits_in_another_partition reads the first folder below the shared root,
+    whether the root is resolved per call or passed in once by a listing."""
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.services.projects import partition_of, resolved_shared_root, sits_in_another_partition
+
+    shared_root = Path(get_app_settings().storage.shared_root).resolve()
+    path = tmp_path.parent / "elsewhere" / "x" if below_root is None else shared_root / below_root
+    partition = partition_of(_scope(ORG_A))
+
+    assert partition == ORG_A
+    assert sits_in_another_partition(str(path), partition=partition) is expected
+    assert (
+        sits_in_another_partition(str(path), partition=partition, shared_root=resolved_shared_root())
+        is expected
+    )

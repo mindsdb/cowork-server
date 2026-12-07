@@ -7,9 +7,14 @@ from cryptography.fernet import InvalidToken
 from pydantic import SecretStr, ValidationError
 from sqlmodel import Session, select
 
-from cowork.common.encryption import decrypt, encrypt
+from cowork.app_secret import desktop_minds_api_origin
+from cowork.common.encryption import UnopenableSettingError, decrypt, encrypt, sealing_keys
+from cowork.common.event_clock import approvals_off_ms
 from cowork.common.settings.runtime_credential import get_minds_credential
 from cowork.common.settings.user_settings import (
+    BUDGET_SETTING_KEYS,
+    is_chosen_budget,
+    default_turn_limits,
     reject_unknown_harness,
     UserSettings,
     invalidate_user_settings_cache,
@@ -17,7 +22,7 @@ from cowork.common.settings.user_settings import (
     setting_is_org_scoped,
 )
 from cowork.db.personal_resources import PersonalResource
-from cowork.db.scoped import TenantScope
+from cowork.db.scoped import ScopedSession, TenantScope, unsafe_unscoped_session
 from cowork.models.setting import Setting
 from cowork.schemas.settings import SettingResponse
 
@@ -25,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 def _mask_provider_keys(providers_json: str) -> str:
-    """Return providers_json with each card's apiKey replaced by '***'.
+    """Mask each card's apiKey and show the desktop's active MindsHub destination.
 
     providers_json is non-sensitive (so GET /settings/ returns it verbatim),
     but each card embeds the raw provider key — the same secret that's masked
@@ -38,9 +43,14 @@ def _mask_provider_keys(providers_json: str) -> str:
     except (ValueError, TypeError):
         return "[]"
     if isinstance(cards, list):
+        origin = desktop_minds_api_origin()
         for card in cards:
-            if isinstance(card, dict) and card.get("apiKey"):
+            if not isinstance(card, dict):
+                continue
+            if card.get("apiKey"):
                 card["apiKey"] = "***"
+            if origin is not None and card.get("type") in ("minds-cloud", "minds_cloud"):
+                card["mindsUrl"] = origin
     return json.dumps(cards)
 
 
@@ -57,7 +67,7 @@ class SettingService:
     person) routes like an org whose ``org_id`` is the person's partition, with
     one exception: an operator-pinned key (``setting_is_operator_pinned``: the
     model, its endpoint, memory and cost, and how the agent acts: act_first,
-    proactive_dashboards) reads and writes the global row only,
+    proactive_dashboards, inline_visuals) reads and writes the global row only,
     so it resolves from that row, then the environment, and a person's own row
     for it is ignored. Admin gating on org-key writes is an endpoint concern;
     this layer only routes.
@@ -209,6 +219,10 @@ class SettingService:
                 try:
                     decrypted = decrypt(row.value)
                 except InvalidToken:
+                    # Under a key file, a secret the key doesn't open is an
+                    # error, never an unset setting the server then fills in.
+                    if sealing_keys() is not None:
+                        raise UnopenableSettingError(key=row.key) from None
                     # Wrong master key → treat as unset, not a load-wide failure.
                     logger.warning(
                         "settings: %r could not be decrypted (master key mismatch); treating as unset",
@@ -235,13 +249,28 @@ class SettingService:
         return data
 
     @staticmethod
+    def _effective_settings(data: dict[str, Any]) -> UserSettings:
+        """Use the desktop's launch destinations for saved and pending settings."""
+        origin = desktop_minds_api_origin()
+        if origin is not None:
+            from cowork.services.providers import publish_url_for_desktop_origin
+
+            # Each service appends its own path. Legacy chat uses /api/v1,
+            # whereas comments use /v1 even on that deployment.
+            for name, value in (("minds_url", origin), ("publish_url", publish_url_for_desktop_origin(origin=origin))):
+                if name in data and data[name] != value:
+                    logger.debug("Ignoring %s in settings because the desktop supplied the MindsHub host", name)
+                data[name] = value
+        return UserSettings(**data)
+
+    @staticmethod
     def _load(rows: list[Setting]) -> UserSettings:
         data = SettingService._raw_data(rows, include_runtime=False)
         stored_minds_key = data.get("minds_api_key")
         runtime_minds_key = get_minds_credential()
         if runtime_minds_key:
             data["minds_api_key"] = runtime_minds_key
-        settings = UserSettings(**data)
+        settings = SettingService._effective_settings(data)
         if runtime_minds_key:
             settings._stored_minds_api_key = SecretStr(stored_minds_key) if stored_minds_key else None
             settings._runtime_minds_credential = True
@@ -276,6 +305,7 @@ class SettingService:
             is_set=is_set,
             value=value,
             options=UserSettings.field_options(key),
+            default=str(getattr(default_turn_limits(), key)) if key in BUDGET_SETTING_KEYS else None,
         )
 
     def load(self) -> UserSettings:
@@ -307,7 +337,7 @@ class SettingService:
                 data.pop(key, None)  # clearing a key = unset, not empty-string
                 continue
             data[key] = value
-        return UserSettings(**data)
+        return self._effective_settings(data)
 
     def list_settings(self) -> list[SettingResponse]:
         rows = self._fetch_all_rows()
@@ -344,17 +374,50 @@ class SettingService:
             return field_val.value, validated
         return (str(field_val) if field_val is not None else value), validated
 
+    def _opt_in_with_budgets(self, writes: dict[str, str]) -> None:
+        """Saving a chosen budget (``is_chosen_budget``) turns the limits
+        switch on at that scope, unless the switch is already stored there, or
+        staged by the same write (an explicit off stays off). Without this, a
+        budget saved by a renderer that predates the switch would be ignored
+        until the next boot's ``enable_limits_for_saved_budgets``. The write's
+        own switch is checked here, not looked up: the app's sessions don't
+        autoflush, so a switch staged by this write isn't visible to the
+        query, and adding another would break the unique key."""
+        if "limits_enabled" in writes:
+            return
+        if not any(k in BUDGET_SETTING_KEYS and is_chosen_budget(k, v) for k, v in writes.items()):
+            return
+        if self._own_row("limits_enabled") is None:
+            self.session.add(self._new_row("limits_enabled", "True"))
+
+    def _stamp_approvals_off(self, *, writes: dict[str, str]) -> None:
+        """A write of ``browser_approve_steps`` as false stamps
+        ``browser_approve_steps_off_at`` with now, in epoch milliseconds by
+        this server's clock, the clock that stamps each event's ``at_ms``.
+        ``approvals_off_ms`` keeps it at or after every ``at_ms`` this process
+        handed out, so a clock stepped back can't approve a step held before
+        the write. Every such write moves it, one that finds approvals
+        already off included, so a held step's card the person turns
+        approvals off from stays theirs. The settings routes refuse a
+        client's own value for it."""
+        if writes.get("browser_approve_steps") == "False":
+            self._write_row("browser_approve_steps_off_at", str(approvals_off_ms()))
+
     def upsert_setting(self, key: str, value: str) -> SettingResponse:
         self._require_writable()
         store_val, validated = self._encode_for_store(key, value)
         self._require_write_target(key)
         try:
             self._write_row(key, store_val)
+            self._opt_in_with_budgets({key: store_val})
+            self._stamp_approvals_off(writes={key: store_val})
             self.session.commit()
         except Exception:
             self.session.rollback()
             raise
         invalidate_user_settings_cache()
+        if key in {"minds_url", "publish_url"} and desktop_minds_api_origin() is not None:
+            return self.get_setting(key)
         return self._to_response(key, validated, True)
 
     def save_all(self, updates: dict[str, str]) -> list[str]:
@@ -381,6 +444,8 @@ class SettingService:
         try:
             for key, store_val in encoded.items():
                 self._write_row(key, store_val)
+            self._opt_in_with_budgets(encoded)
+            self._stamp_approvals_off(writes=encoded)
             if encoded:
                 self.session.commit()
         except Exception:
@@ -474,3 +539,13 @@ class SettingService:
         if deleted:
             invalidate_user_settings_cache()
         return deleted
+
+
+def unit_setting_service(session: ScopedSession) -> SettingService:
+    """A ``run_db`` unit's SettingService, for the unit's scope.
+
+    ``settings`` stays in ``_TENANCY_DEFERRED_TABLES`` (cowork/db/scoped.py),
+    so the service queries the raw session and routes by scope itself, as
+    SettingService's docstring says.
+    """
+    return SettingService(unsafe_unscoped_session(session), session.scope)

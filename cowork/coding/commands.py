@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from cowork.coding.context import goal_directive, goal_status_text, slash_command
-from cowork.coding.contracts import CodingEvent, CodingSession, EventType
+from cowork.coding.contracts import PERMISSION_LABELS, CodingEvent, CodingSession, EventType
 from cowork.coding.engines.base import EngineCredentials, EngineSession
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.runtime import RuntimeManager
@@ -123,6 +123,8 @@ class CodingCommandHandler:
         with self._runtimes.session_lock(session_id):
             with self._state_lock:
                 session = self._get_session(session_id)
+                if not session.workspace_path:
+                    raise RuntimeError("This task has no prepared workspace for commands. Start a new task.")
                 if intent.name == "compact" and self._is_running(session_id):
                     raise RuntimeError("Wait for the active turn to finish before compacting this task")
                 # A new task's first prompt is already in its timeline.
@@ -198,7 +200,7 @@ class CodingCommandHandler:
                 f"Model: {session.model}",
                 f"Reasoning: {session.reasoning_effort or 'model default'}",
                 f"Fast: {'on' if session.service_tier == 'priority' else 'off'}",
-                f"Permissions: {session.permission_mode.value}",
+                f"Permissions: {PERMISSION_LABELS[session.permission_mode]}",
                 f"Network: {'on' if session.network_access else 'off'} · Web search: {'on' if session.web_search else 'off'}",
                 f"Folder: {session.workspace_path}",
                 f"Additional folders: {len(session.additional_dirs)}",

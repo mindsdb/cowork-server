@@ -79,7 +79,7 @@ class _SeqResp:
 
     def raise_for_status(self):
         if self.status_code >= 400:
-            raise httpx.HTTPStatusError("error", request=None, response=None)
+            raise httpx.HTTPStatusError("error", request=None, response=self)
 
 
 def _sequenced_client(monkeypatch, responses):
@@ -163,6 +163,43 @@ async def test_workspace_refusal_without_a_workspace_sent_is_not_retried(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [201, 400, 403, 404, 503])
+async def test_an_error_body_nested_too_deep_to_parse_fails_the_mint_as_unavailable(monkeypatch, forgotten, status_code):
+    """Every org turn mints a key; an answer the parser cannot read must fail as auth being unavailable."""
+    from cowork.services.product_permissions import ProductPermissionUnavailable
+
+    deep = b'{"code":' + b"[" * 10_000 + b"]" * 10_000 + b"}"
+    request = httpx.Request("POST", "http://auth.internal/internal/turn-keys/")
+    _sequenced_client(monkeypatch, [httpx.Response(status_code, content=deep, request=request)] * 2)
+
+    with pytest.raises(ProductPermissionUnavailable):
+        await mint_turn_key(
+            user_id="u1", org_id="o1", correlation_id="corr-1",
+            ttl_seconds=1200, settings=_Settings(), workspace_id="ws-1",
+        )
+
+    assert forgotten == []
+
+
+@pytest.mark.asyncio
+async def test_an_extend_refusal_nested_too_deep_to_parse_is_a_failed_extend(monkeypatch):
+    from cowork.turnqueue.auth_keys import extend_turn_key
+
+    deep = b'{"code":' + b"[" * 10_000 + b"]" * 10_000 + b"}"
+
+    class _Client:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def patch(self, url, json, headers):
+            return httpx.Response(409, content=deep)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+
+    assert await extend_turn_key(instance_id="i1", ttl_seconds=1200, settings=_Settings()) is False
+
+
+@pytest.mark.asyncio
 async def test_revoke_turn_key_uses_cluster_only_route(monkeypatch):
     captured = {}
 
@@ -240,7 +277,7 @@ async def test_a_mint_with_a_prefix_returns_both_halves(monkeypatch):
     minted = await mint_turn_key_details(
         user_id="u1", org_id="o1", correlation_id="corr-1", ttl_seconds=1200, settings=_Settings()
     )
-    assert minted == MintedTurnKey(key="mdb_prefix.secret", prefix="mdb_prefix")
+    assert minted == MintedTurnKey(key="mdb_prefix.secret", prefix="mdb_prefix", ttl_seconds=1200)
 
 
 @pytest.mark.asyncio
@@ -268,6 +305,29 @@ async def test_listing_sends_the_turn_key_prefix_and_the_producer_identity(monke
     assert seen["headers"]["x-datasource-service-key"] == "producer-secret"
     assert "authorization" not in seen["headers"]
     assert "x-internal-auth" not in seen["headers"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["datasource listing", "datasource grants", "custom API listing", "custom API grants"])
+async def test_an_answer_nested_too_deep_to_parse_is_a_permission_failure(monkeypatch, call):
+    from cowork.services.product_permissions import ProductPermissionUnavailable
+    from cowork.turnqueue import auth_keys
+
+    async def handler(request):
+        return httpx.Response(200, content=b"[" * 10_000 + b"]" * 10_000)
+
+    _over_mock_transport(monkeypatch, handler)
+    listing = {"org_id": "o1", "user_id": "u1", "turn_key_id": "mdb_prefix", "settings": _DatasourceSettings()}
+    grants = {**listing, "correlation_id": "r", "connection_ids": [7]}
+    run = {
+        "datasource listing": lambda: auth_keys.list_verified_datasource_connections(**listing),
+        "datasource grants": lambda: auth_keys.register_datasource_grants(**grants),
+        "custom API listing": lambda: auth_keys.list_custom_api_connections(**listing),
+        "custom API grants": lambda: auth_keys.register_custom_api_grants(**grants),
+    }[call]
+
+    with pytest.raises(ProductPermissionUnavailable):
+        await run()
 
 
 @pytest.mark.asyncio
@@ -317,3 +377,97 @@ async def test_grant_registration_sends_the_exact_body_and_the_producer_identity
     }
     assert seen["headers"]["x-datasource-service-key-id"] == "producer-v1"
     assert "x-internal-auth" not in seen["headers"]
+
+
+@pytest.mark.asyncio
+async def test_the_custom_api_listing_sends_the_turn_key_prefix_and_the_producer_identity(monkeypatch):
+    from cowork.turnqueue.auth_keys import list_custom_api_connections
+
+    seen = {}
+
+    async def handler(request):
+        seen["url"] = request.url
+        seen["headers"] = request.headers
+        return httpx.Response(200, json={"items": [{"id": 7, "connector_id": "acme_crm", "name": "Prod",
+                                                    "status": "verified", "credential_version": 1}]})
+
+    _over_mock_transport(monkeypatch, handler)
+    items = await list_custom_api_connections(
+        org_id="o1", user_id="u1", turn_key_id="mdb_prefix", settings=_DatasourceSettings()
+    )
+
+    assert [item["id"] for item in items] == [7]
+    assert seen["url"].path == "/internal/custom-connections/"
+    assert dict(seen["url"].params) == {"organization_id": "o1", "user_id": "u1", "turn_key_id": "mdb_prefix"}
+    assert seen["headers"]["x-datasource-service-key-id"] == "producer-v1"
+    assert seen["headers"]["x-datasource-service-key"] == "producer-secret"
+    assert "authorization" not in seen["headers"]
+
+
+@pytest.mark.asyncio
+async def test_custom_api_grant_registration_sends_no_audience_and_the_producer_identity(monkeypatch):
+    import json as _json
+
+    from cowork.turnqueue.auth_keys import register_custom_api_grants
+
+    seen = {}
+
+    async def handler(request):
+        seen["url"] = request.url
+        seen["headers"] = request.headers
+        seen["json"] = _json.loads(request.content)
+        return httpx.Response(201, json={**seen["json"], "audience": "custom-api", "purpose": "fetch", "grants": []})
+
+    _over_mock_transport(monkeypatch, handler)
+    await register_custom_api_grants(
+        user_id="u1", org_id="o1", correlation_id="r", turn_key_id="mdb_prefix", connection_ids=[7],
+        settings=_DatasourceSettings(),
+    )
+
+    assert seen["url"].path == "/internal/custom-connections/turn-grants/"
+    assert seen["json"] == {
+        "user_id": "u1", "organization_id": "o1", "correlation_id": "r", "turn_key_id": "mdb_prefix",
+        "connection_ids": [7],
+    }
+    assert seen["headers"]["x-datasource-service-key-id"] == "producer-v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 404, 409, 429, 503])
+@pytest.mark.parametrize("call", ["list", "grant"])
+async def test_a_custom_api_refusal_is_a_permission_failure(monkeypatch, status, call):
+    from cowork.services.product_permissions import ProductPermissionUnavailable
+    from cowork.turnqueue.auth_keys import list_custom_api_connections, register_custom_api_grants
+
+    async def handler(request):
+        return httpx.Response(status, json={"code": "refused"})
+
+    _over_mock_transport(monkeypatch, handler)
+    with pytest.raises(ProductPermissionUnavailable):
+        if call == "list":
+            await list_custom_api_connections(
+                org_id="o1", user_id="u1", turn_key_id="mdb_prefix", settings=_DatasourceSettings())
+        else:
+            await register_custom_api_grants(
+                user_id="u1", org_id="o1", correlation_id="r", turn_key_id="mdb_prefix", connection_ids=[7],
+                settings=_DatasourceSettings())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["list", "grant"])
+async def test_without_a_producer_key_auth_is_never_asked(monkeypatch, call):
+    from cowork.services.product_permissions import ProductPermissionUnavailable
+    from cowork.turnqueue.auth_keys import list_custom_api_connections, register_custom_api_grants
+
+    async def handler(request):
+        raise AssertionError("auth was asked")
+
+    _over_mock_transport(monkeypatch, handler)
+    settings = _DatasourceSettings()
+    settings.datasource_producer_key = ""
+    with pytest.raises(ProductPermissionUnavailable):
+        if call == "list":
+            await list_custom_api_connections(org_id="o1", user_id="u1", turn_key_id="p", settings=settings)
+        else:
+            await register_custom_api_grants(user_id="u1", org_id="o1", correlation_id="r", turn_key_id="p",
+                                             connection_ids=[7], settings=settings)

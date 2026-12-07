@@ -57,6 +57,14 @@ jobs:
       contents: read
     uses: ./.github/workflows/tests-services.yml
 
+  codeql:
+    # The scan of what staging now holds. Independent of the release chain: an
+    # alert shows on the Security tab without holding up the rc wheel.
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/codeql.yml
+
   build-deploy:
     # The container image, for the per-PR environments and whatever comes after.
     # Independent of the release chain on purpose: a scan finding should not hold
@@ -64,6 +72,8 @@ jobs:
     # a broken image. Both land in this one run tree, and `notify` covers both.
     permissions:
       contents: read
+      id-token: write # the build's ECR role, assumed over OIDC
+      statuses: write # the argocd/<env> commit status the Argo CD deploy sets
     uses: ./.github/workflows/build-deploy.yml
     with:
       build-environment: staging
@@ -199,6 +209,9 @@ jobs:
           # importing from here would silently shadow the wheel we just
           # installed and test the checkout instead of the published artifact.
           cd /tmp && "$VENV_PY" -c "import cowork.server"
+          # pdf.js is fetched by the wheel build hook, not committed: a wheel
+          # without it would ship a PDF viewer that has no files to serve.
+          "$VENV_PY" -c "import sys; from cowork.services import pdf_viewer; sys.exit(0 if pdf_viewer.PDFJS_FILES else 'no pdf.js in the wheel')"
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

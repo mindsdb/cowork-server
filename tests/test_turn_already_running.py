@@ -17,7 +17,7 @@ from cowork.handlers.response_routing import DELEGATED_AGENTIC, DIRECT_CONTEXT, 
 from cowork.server import create_app
 from cowork.streaming import RunRegistry, TurnInProgress, TurnLifecycle, get_streams_dir, registry
 from cowork.streaming.buffer import FileStreamBuffer, RedisStreamBuffer, read_records, turn_buffer_path
-from cowork.streaming import backend as backend_mod, buffer as buffer_mod, cancellation, turn_index
+from cowork.streaming import backend as backend_mod, buffer as buffer_mod, cancellation, turn_claim, turn_index
 
 from _fakes import PausedHarness, opens
 from test_responses_remote_backend import _FakeBuffer, _remote_handler
@@ -38,7 +38,7 @@ def _forget_turns():
 
 
 def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver")
 
 
 def _ask(client: httpx.AsyncClient, conversation_id: str, text: str):
@@ -507,6 +507,7 @@ async def test_a_follow_up_waits_for_the_redis_terminal_instead_of_being_refused
     monkeypatch.setattr(buffer_mod, "get_redis", lambda: redis)
     monkeypatch.setattr(turn_index, "get_redis", lambda: redis)
     monkeypatch.setattr(cancellation, "get_redis", lambda: redis)
+    monkeypatch.setattr(turn_claim, "get_redis", lambda: redis)
     monkeypatch.setenv("COWORK_STREAM_BACKEND", "redis")
     runs = RunRegistry()
     final_written, release = asyncio.Event(), asyncio.Event()

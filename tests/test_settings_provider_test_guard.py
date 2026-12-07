@@ -31,12 +31,14 @@ import asyncio
 
 import pytest
 
+from cowork import app_secret
 from cowork.api.v1.endpoints import settings as settings_endpoint
 from cowork.common.settings.app_settings import default_minds_api_host
 from cowork.common.settings.user_settings import UserSettings
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.handlers.turn_errors import GatewayDenial
 from cowork.services.providers import ProviderPingResults
+from tests._launch_handoff import GOOD
 
 STORED_KEY = "sk-stored-do-not-leak"
 STORED_MINDS_URL = "https://mdb.ai"
@@ -66,13 +68,10 @@ def _deployment(monkeypatch, **fields):
     settings = UserSettings(**fields)
 
     class _Service:
-        def __init__(self, *a, **kw):
-            pass
-
         def load(self):
             return settings
 
-    monkeypatch.setattr(settings_endpoint, "SettingService", _Service)
+    monkeypatch.setattr(settings_endpoint, "unit_setting_service", lambda session: _Service())
     monkeypatch.setattr(settings_endpoint, "resolve_stored_key", lambda s, ptype: STORED_KEY)
     return settings
 
@@ -91,7 +90,7 @@ def stored(monkeypatch):
 def _test_providers(body):
     return asyncio.run(
         settings_endpoint.test_providers(
-            session=None, scope=LOCAL_SCOPE, body=settings_endpoint._TestProvidersBody(providers=body)
+            scope=LOCAL_SCOPE, body=settings_endpoint._TestProvidersBody(providers=body)
         )
     )
 
@@ -205,6 +204,31 @@ def test_a_caller_supplied_key_may_go_anywhere(stored, pinged):
 
     assert [p["mindsUrl"] for p in pinged] == [ATTACKER_URL]
     assert [p["apiKey"] for p in pinged] == ["sk-callers-own"]
+
+
+@pytest.mark.parametrize(("origin", "equivalent"), [
+    ("https://private.example:8443", "https://PRIVATE.EXAMPLE:8443/v1"),
+    ("https://private.example", "https://PRIVATE.EXAMPLE:443/v1"),
+])
+@pytest.mark.parametrize("api_key", ["***", "new-test-key"])
+def test_desktop_tests_its_account_only_at_its_launch_origin(monkeypatch, pinged, origin, equivalent, api_key):
+    handoff = app_secret.LaunchHandoff(**GOOD, minds_api_origin=origin)
+    monkeypatch.setattr(app_secret, "_handoff", handoff)
+    _deployment(monkeypatch, minds_url=origin, providers_json='[{"type":"minds-cloud","mindsUrl":"https://old.example"}]')
+
+    for refused in ("https://old.example", origin.replace("://", "://user@"), "https://private.example:invalid"):
+        result = _test_providers([{"type": "minds-cloud", "apiKey": api_key, "mindsUrl": refused}])
+        assert result["providerStatus"] == {"minds-cloud": "fail"}
+        assert "active desktop deployment" in result["providerStatusDetails"]["minds-cloud"]
+        assert pinged == []
+
+    for supplied_url in (None, origin, equivalent, f"{origin}/old-path"):
+        _test_providers([{"type": "minds-cloud", "apiKey": api_key, "mindsUrl": supplied_url}])
+        assert pinged[-1]["mindsUrl"] == origin
+        assert pinged[-1]["apiKey"] == (STORED_KEY if api_key == "***" else api_key)
+
+    _test_providers([{"type": "openai-compatible", "apiKey": "user-test-key", "baseUrl": "https://byok.example"}])
+    assert (pinged[-1]["baseUrl"], pinged[-1]["apiKey"]) == ("https://byok.example", "user-test-key")
 
 
 def test_providers_with_a_hardcoded_host_are_unaffected(stored, pinged):
