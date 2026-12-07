@@ -206,3 +206,26 @@ async def test_a_real_cell_under_the_servers_sandbox_is_refused_the_data_home(de
         assert cell.stdout.split() == ["key", "refused", "project", "written"]
     finally:
         await pad.close()
+
+
+def test_on_a_windows_desktop_it_builds_an_appcontainer_that_denies_cowork_s_folders(desktop, monkeypatch):
+    appcontainer = pytest.importorskip(
+        "anton.core.backends.appcontainer", reason="the installed anton has no AppContainer sandbox yet"
+    )
+    user = desktop.parent
+    appdata = user / "AppData" / "Roaming"
+    (appdata / "MindsHub Cowork (Preview)").mkdir(parents=True)
+    monkeypatch.setenv("APPDATA", str(appdata))
+    # Off Windows, the standard library's own win32 branches (ssl, shutil) break
+    # under a faked platform, so the runtime lookup is skipped.
+    monkeypatch.setattr(desktop_sandbox, "_runtime_dirs", lambda: [])
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    sandbox = desktop_sandbox.build_seatbelt_sandbox(project_dir=desktop / "projects" / "p")
+
+    assert isinstance(sandbox, appcontainer.AppContainerSandbox)
+    denied = set(sandbox.denied_roots)
+    resolved = user.resolve()
+    assert {desktop.resolve(), resolved / ".anton", resolved / "AppData" / "Roaming" / "MindsHub Cowork (Preview)",
+            resolved / "AppData" / "Roaming" / "anton"} <= denied
+    assert not any("Keychains" in str(path) for path in denied)

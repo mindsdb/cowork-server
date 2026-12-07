@@ -1,10 +1,15 @@
-"""Runs the agent's code under macOS Seatbelt on a desktop: COWORK_DESKTOP_SANDBOX.
+"""Runs the agent's code under macOS Seatbelt or a Windows AppContainer on a desktop: COWORK_DESKTOP_SANDBOX.
 
-With ``on``, on macOS, in local tenancy and without the Landlock sandbox, every
+With ``on``, on macOS or Windows, in local tenancy and without the Landlock sandbox, every
 turn, connection probe and app-backend pool gets a ``SeatbeltSandbox`` (anton's
 ``anton.core.backends.seatbelt``). anton then starts each cell, install, health
 check, app backend and verifier check through ``sandbox-exec``, and its own
-helpers read a file for a cell only where the cell could.
+helpers read a file for a cell only where the cell could. On Windows the
+sandbox is anton's ``AppContainerSandbox`` (``anton.core.backends.appcontainer``),
+a drop-in that starts the same spawns in an AppContainer and job object. It
+reads only what is granted, so the denied roots there only guide anton's own
+helpers. App backends start but can't be previewed yet: a host can't connect
+into an AppContainer over loopback.
 
 What the agent's code reaches under it (measured for ENG-4907):
 
@@ -50,7 +55,7 @@ def desktop_sandbox_on() -> bool:
     settings = get_app_settings()
     return (
         settings.desktop_sandbox == "on"
-        and sys.platform == "darwin"
+        and sys.platform in ("darwin", "win32")
         and settings.code_sandbox == "off"
         and settings.tenancy_mode == "local"
     )
@@ -66,6 +71,22 @@ _ELECTRON_PROFILES = (
 )
 #: Where a pkg installed with nobody signed in stages server credentials for every account.
 _SYSTEM_PROVISION = Path("/Library/Application Support/MindsHub Cowork/.provision")
+
+
+def _windows_denied_roots(home: Path) -> list[Path]:
+    """Every place Cowork keeps private state on Windows, present or not.
+
+    Electron's user data sits in the roaming AppData; the OAuth tokens sit in
+    the Credential Manager, which an AppContainer can't open at all.
+    """
+    user = Path.home()
+    appdata = Path(os.environ.get("APPDATA") or user / "AppData" / "Roaming")
+    roots = [home, user / ".anton"]
+    roots += [user / name for name in _DATA_HOMES]
+    roots += [appdata / name for name in _ELECTRON_PROFILES]
+    roots += sorted(user.glob(".cowork*"))
+    roots += sorted(appdata.glob("MindsHub Cowork*")) if appdata.is_dir() else []
+    return list(dict.fromkeys(roots))
 
 
 def _denied_roots(home: Path) -> list[Path]:
@@ -105,7 +126,9 @@ def _runtime_dirs() -> list[Path]:
 def build_seatbelt_sandbox(
     *, project_dir: Path, read_only_dirs: Iterable[Path] = (), attachment_dirs: Iterable[Path] = ()
 ) -> SeatbeltSandbox | None:
-    """The Seatbelt sandbox one session's agent code runs under, or None when it is off.
+    """The sandbox one session's agent code runs under, or None when it is off.
+
+    A ``SeatbeltSandbox`` on macOS, its ``AppContainerSandbox`` subclass on Windows.
 
     ``project_dir`` is the session's working folder: the conversation's
     project, or a probe's own folder. ``read_only_dirs`` are the turn's
@@ -115,7 +138,14 @@ def build_seatbelt_sandbox(
     """
     if not desktop_sandbox_on():
         return None
-    from anton.core.backends.seatbelt import SeatbeltSandbox
+    if sys.platform == "win32":
+        from anton.core.backends.appcontainer import AppContainerSandbox as Sandbox
+
+        denied = _windows_denied_roots(cowork_home())
+    else:
+        from anton.core.backends.seatbelt import SeatbeltSandbox as Sandbox
+
+        denied = _denied_roots(cowork_home())
 
     home = cowork_home()
     private = home / PRIVATE_DIR_NAME
@@ -123,10 +153,10 @@ def build_seatbelt_sandbox(
     read_only = [Path(path) for path in read_only_dirs if Path(path).is_dir()]
     read_only += _runtime_dirs()
     attachments = [Path(path) for path in attachment_dirs if Path(path).is_dir()]
-    return SeatbeltSandbox(
+    return Sandbox(
         project_dir=project_dir,
         private_dir=private,
-        denied_roots=tuple(_denied_roots(home)),
+        denied_roots=tuple(denied),
         read_only_dirs=tuple(read_only),
         attachment_dirs=tuple(attachments),
     )
@@ -140,14 +170,12 @@ def check_startup() -> None:
     """
     if not desktop_sandbox_on():
         return
+    module = "anton.core.backends.appcontainer" if sys.platform == "win32" else "anton.core.backends.seatbelt"
     try:
-        from anton.core.backends.seatbelt import SeatbeltSandbox  # noqa: F401
+        __import__(module)
         from anton.core.session import ChatSessionConfig
     except ImportError as error:
-        raise RuntimeError(
-            "COWORK_DESKTOP_SANDBOX=on needs an anton with the Seatbelt sandbox "
-            f"(anton.core.backends.seatbelt): {error}"
-        ) from error
+        raise RuntimeError(f"COWORK_DESKTOP_SANDBOX=on needs an anton with {module}: {error}") from error
     if "seatbelt_sandbox" not in ChatSessionConfig.__dataclass_fields__:
         raise RuntimeError(
             "COWORK_DESKTOP_SANDBOX=on needs an anton whose ChatSessionConfig takes "
