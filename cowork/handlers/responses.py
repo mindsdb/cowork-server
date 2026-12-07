@@ -531,12 +531,13 @@ class _TurnStart:
     conversation_id: UUID
     turn_id: int
     # The gate's history: user and assistant rows, oldest first, at most
-    # ANSWER_HISTORY_MESSAGES. Empty when the turn's shape or an
-    # always-on skill skips the gate, and None when the history or always-on
-    # read failed, which sends the turn to the agent.
+    # ANSWER_HISTORY_MESSAGES. Empty when the turn's shape skips the gate or
+    # an always-on turn shows no first take, and None when the history or
+    # always-on read failed, which sends the turn to the agent.
     gate_rows: list[Message] | None
     # Whether an always-on skill reaches the turn (has_always_on_skills),
     # which sends it to the agent: the gate's answer would not follow it.
+    # Its history is still read when it shows a first take.
     always_on_skills: bool = False
     # An always-on row exists and the gate could run: whether one reaches the
     # turn takes its SKILL.md, read after this unit on the file store's
@@ -1069,8 +1070,9 @@ class ResponsesHandler:
             ),
             scope=self.scope,
         )
+        first_take = bool(request.stream) and self.interactive and start.settings.first_take_enabled
         if start.always_on_unread:
-            start = await self._settle_always_on(start)
+            start = await self._settle_always_on(start, read_history=first_take)
         has_files = start.attached_files
         if not has_files and start.project_path and start.gate_rows is not None and not start.always_on_skills:
             has_files = await self._project_has_files(start.project_path)
@@ -1136,7 +1138,7 @@ class ResponsesHandler:
                     is_comparison_side=start.comparison_pin is not None,
                     is_pinned_schedule=self.schedule_id is not None and request.model is not None,
                     trace_metadata=trace_metadata,
-                    first_take=bool(request.stream) and self.interactive,
+                    first_take=first_take,
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
                     doc_open=_turn_has_doc(request, remote_docs=remote_docs),
                 )
@@ -1493,8 +1495,8 @@ class ResponsesHandler:
         # this is a stable per-conversation index for the buffer file.
         turn_id = conversation_service.message_count(conversation)
 
-        # Shape checks first, then the always-on skills: a turn the gate
-        # cannot route skips the history read, as _route_request skips the gate.
+        # Shape checks first, then the always-on skills: a turn whose shape the
+        # gate cannot route skips the history read, as _route_request skips the gate.
         has_non_text_input = any(block.get("type") != "text" for block in harness_input)
         gate_rows: list[Message] | None = []
         always_on_unread = False
@@ -1536,11 +1538,12 @@ class ResponsesHandler:
             comparison_pin=comparison_pin,
         )
 
-    async def _settle_always_on(self, start: _TurnStart) -> _TurnStart:
+    async def _settle_always_on(self, start: _TurnStart, *, read_history: bool) -> _TurnStart:
         """``start`` once its always-on read is done: whether an always-on
         skill reaches the turn, which parses SKILL.md and so runs as a unit on
-        the file store's threads (run_efs_unit), then, when none does, the
-        gate's history in a database unit, as _read_turn_start reads it."""
+        the file store's threads (run_efs_unit), then the gate's history in a
+        database unit, as _read_turn_start reads it. A turn an always-on skill
+        reaches reads its history only for the first take (`read_history`)."""
         reaches = await run_efs_unit(
             partial(self._reads_always_on_skills, conversation_id=start.conversation_id), scope=self.scope
         )
@@ -1548,12 +1551,12 @@ class ResponsesHandler:
             # The read failed: the turn goes to the agent as when the history
             # read fails.
             return replace(start, gate_rows=None, always_on_unread=False)
-        if reaches:
+        if reaches and not read_history:
             return replace(start, gate_rows=[], always_on_skills=True, always_on_unread=False)
         gate_rows = await run_db(
             partial(self._read_gate_rows, conversation_id=start.conversation_id), scope=self.scope
         )
-        return replace(start, gate_rows=gate_rows, always_on_unread=False)
+        return replace(start, gate_rows=gate_rows, always_on_skills=reaches, always_on_unread=False)
 
     def _reads_always_on_rows(self, session: ScopedSession, *, conversation_id: UUID) -> bool | None:
         """Whether any skill_access row of the org is always on in MindsHub
@@ -1673,8 +1676,10 @@ class ResponsesHandler:
 
         `gate_rows` is the history handle()'s first unit read for the gate
         (see _TurnStart). `has_always_on_skills` delegates the turn without a
-        gate call: an always-on skill applies to every answer, and only the
-        agent's prompt carries it. `has_files` goes to decide_route.
+        gate or Jev call: an always-on skill applies to every answer, and only
+        the agent's prompt carries it. With `first_take`, the take still
+        starts and the key is minted for the turn to reuse; without it,
+        nothing is minted. `has_files` goes to decide_route.
 
         The composer's per-conversation model pick (`request.model`) is
         deliberately not passed down: it drives Anton's turn, not the gate
@@ -1694,7 +1699,7 @@ class ResponsesHandler:
         )
         if reason:
             return RouteDecision(route=DELEGATED_AGENTIC, reason=reason), None
-        if has_always_on_skills:
+        if has_always_on_skills and not first_take:
             return RouteDecision(route=DELEGATED_AGENTIC, reason="always_on_skills"), None
         if gate_rows is None:
             # The history read failed. Like any other gate failure, the turn
@@ -1755,6 +1760,10 @@ class ResponsesHandler:
                             },
                             ui_locale=self.ui_locale,
                         )
+                    if has_always_on_skills:
+                        # The take is a placeholder, never saved, so it may
+                        # ignore the skill; the gate's answer may not.
+                        return RouteDecision(route=DELEGATED_AGENTIC, reason="always_on_skills"), turn_llm
                     trace_token = set_trace_context(TraceContext(
                         session_id=str(conversation_id),
                         harness=self.harness_name,
