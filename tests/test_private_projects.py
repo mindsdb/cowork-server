@@ -83,7 +83,7 @@ def _scope(user: str | None) -> TenantScope:
 
 
 def _svc(engine, user: str | None) -> ProjectService:
-    return ProjectService(ScopedSession(Session(engine), _scope(user)))
+    return ProjectService(ScopedSession(Session(engine, expire_on_commit=False), _scope(user)))
 
 
 def _share(engine, project: Project, *, org=False, teams=(), users=()) -> None:
@@ -534,9 +534,14 @@ def test_deleting_gives_other_peoples_schedules_back(db):
 def test_another_persons_private_project_memory_is_not_listed(db):
     from cowork.services.memory import MemoryService
 
-    project = _svc(db, ALICE).create_project("secret")
-    listed = MemoryService(ScopedSession(Session(db), _scope(BOB))).list_memory_sync()
-    assert str(project.id) not in {str(item.project_id) for item in listed if getattr(item, "project_id", None)}
+    with Session(db) as raw:
+        alice = ScopedSession(raw, _scope(ALICE))
+        project_id = ProjectService(alice).create_project("secret").id
+        assert project_id in {item.project_id for item in MemoryService(alice).list_memory_sync()}
+
+    with Session(db) as raw:
+        bob = MemoryService(ScopedSession(raw, _scope(BOB)))
+        assert project_id not in {item.project_id for item in bob.list_memory_sync()}
 
 
 # ── migration backfill ────────────────────────────────────────────────────
