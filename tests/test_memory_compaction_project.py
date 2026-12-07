@@ -90,7 +90,7 @@ async def test_the_author_s_compaction_is_written_and_audited(org_engine, projec
         alice, principal=_principal(ALICE), project_id=project.id, planned_root=root, plans=await _plan(root)
     )
 
-    assert written is True
+    assert written == [MemorySlot.LESSONS]
     assert ProjectMemoryStore(project.path).read(MemorySlot.LESSONS) == "# Lessons\n- Fact number 0\n"
     actions = [(e.action, e.actor_id) for e in alice.exec(alice.select(SharedResourceMutation)).all()]
     assert ("update", ALICE) in actions
@@ -105,7 +105,7 @@ async def test_another_member_cannot_apply_a_plan(org_engine, project):
         bob, principal=_principal(BOB), project_id=project.id, planned_root=root, plans=plans
     )
 
-    assert written is False
+    assert written == []
     assert ProjectMemoryStore(project.path).read(MemorySlot.LESSONS) == LESSONS + "\n"
 
 
@@ -118,7 +118,7 @@ async def test_a_project_renamed_during_the_model_call_is_skipped(org_engine, pr
         alice, principal=_principal(ALICE), project_id=project.id, planned_root=root.parent / "elsewhere", plans=plans
     )
 
-    assert written is False
+    assert written == []
     assert ProjectMemoryStore(project.path).read(MemorySlot.LESSONS) == LESSONS + "\n"
 
 
@@ -132,7 +132,7 @@ async def test_a_project_deleted_during_the_model_call_is_skipped(org_engine, pr
         alice, principal=_principal(ALICE), project_id=project.id, planned_root=root, plans=plans
     )
 
-    assert written is False
+    assert written == []
     assert not root.exists()
 
 
@@ -148,5 +148,5 @@ async def test_a_lesson_saved_during_the_model_call_survives(org_engine, project
         alice, principal=_principal(ALICE), project_id=project.id, planned_root=root, plans=plans
     )
 
-    assert written is False
+    assert written == []
     assert "Late fact" in ProjectMemoryStore(project.path).read(MemorySlot.LESSONS)

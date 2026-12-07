@@ -519,16 +519,16 @@ def apply_project_compaction(
     project_id: UUID,
     planned_root: Path,
     plans: list[tuple[MemorySlot, CompactionPlan]],
-) -> bool:
+) -> list[MemorySlot]:
     """Write compaction plans into a project's memory under the locks, author
     check and audit an edit from the memory editor takes.
 
     A project renamed or deleted since the plan, a file changed since the plan,
-    or a slot this person may no longer change is skipped. Returns whether any
-    slot was rewritten.
+    or a slot this person may no longer change is skipped. Returns the slots
+    actually rewritten.
     """
     access = SharedResourceAccess(session, principal)
-    written = False
+    written: list[MemorySlot] = []
     for slot, plan in plans:
         try:
             with _project_slot_coordination(session, access, project_id, slot) as (_project, store, key):
@@ -549,7 +549,7 @@ def apply_project_compaction(
                     except Exception:
                         _restore_project_slot(store, slot, before)
                         raise
-                    written = True
+                    written.append(slot)
         except (ValueError, HTTPException) as exc:
             # The project is gone, or the slot is gone or still being claimed.
             logger.info("memory-compaction: project %s slot skipped (%s)", slot.value, type(exc).__name__)

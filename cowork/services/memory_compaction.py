@@ -257,13 +257,16 @@ async def _compact_tier(
         if not held or not await is_due(tier, await entry_count()):
             return
         counted = True
+        written: list[MemorySlot] = []
+        plans: list[tuple[MemorySlot, CompactionPlan]] = []
         try:
             plans = await asyncio.wait_for(
                 _plan_files(scope, settings, turn_settings, turn_correlation_id, root, slots),
                 timeout=compaction_deadline_seconds(turn_settings),
             )
             if plans:
-                counted = await _apply(tier, scope, root, plans, principal=principal, project_id=project_id)
+                written = await _apply(tier, scope, root, plans, principal=principal, project_id=project_id)
+                counted = bool(written)
         except Exception as exc:
             logger.warning(
                 "memory-compaction: %s attempt failed (%s), turn %s", tier, type(exc).__name__, turn_correlation_id
@@ -271,6 +274,15 @@ async def _compact_tier(
         # Not reached on a cancel: a shutdown mid-call does not use up the attempt.
         if counted:
             await record_attempt(tier, await entry_count())
+        if written:
+            written_set = set(written)
+            summary = ", ".join(
+                f"{slot.value} kept {plan.kept}/{len(plan.source.entries)}"
+                for slot, plan in plans
+                if slot in written_set
+            )
+            # Counts only, never entry text: find the compaction behind a lost entry.
+            logger.info("memory-compaction: %s compacted (%s), turn %s", tier, summary, turn_correlation_id)
 
 
 def _entry_count(root: Path) -> int:
@@ -356,8 +368,8 @@ async def _apply(
     *,
     principal: Principal | None,
     project_id: UUID | None,
-) -> bool:
-    """Write the plans; returns whether any file was rewritten.
+) -> list[MemorySlot]:
+    """Write the plans; returns the slots actually rewritten.
 
     An attempt that wrote nothing, because every file changed under it or its
     author was refused, is not counted, so the next save tries again. A cancel
@@ -378,13 +390,12 @@ async def _apply(
     )
 
 
-def _apply_personal(root: Path, plans: list[tuple[MemorySlot, CompactionPlan]]) -> bool:
+def _apply_personal(root: Path, plans: list[tuple[MemorySlot, CompactionPlan]]) -> list[MemorySlot]:
     # A reset that removed the folder during the model call wins: writing now
     # would bring the folder back. One that lands after this check gets back
     # an empty folder holding a lock file; no memory comes back.
     if not root.is_dir():
-        return False
+        return []
     hippocampus = Hippocampus(root)
     # A list, not a generator: every plan is applied, not just the first that writes.
-    written = [plan.apply(hippocampus) for _slot, plan in plans]
-    return any(written)
+    return [slot for slot, plan in plans if plan.apply(hippocampus)]

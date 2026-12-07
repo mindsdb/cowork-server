@@ -117,6 +117,18 @@ async def test_a_due_tier_is_compacted_and_its_count_stored(world):
     assert world.revokes == [world.mints[0]["correlation_id"]]
 
 
+async def test_a_compaction_that_writes_logs_the_tier_and_kept_counts(world, caplog):
+    """So a lost entry can be traced back to the compaction that did it."""
+    _lessons(world.root, 25)
+
+    with caplog.at_level(logging.INFO, logger="cowork.services.memory_compaction"):
+        await _compact(world)
+
+    assert "person org=org-1 owner=user-1" in caplog.text
+    assert f"turn {TURN}" in caplog.text
+    assert "lessons kept 1/25" in caplog.text
+
+
 async def test_a_tier_that_is_not_due_mints_nothing(world):
     hc = _lessons(world.root, 20)
 
