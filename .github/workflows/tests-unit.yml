@@ -190,6 +190,7 @@ jobs:
           retention-days: 14
 
   export-tests-desktop:
+    name: export-tests-desktop (${{ matrix.os }})
     # The desktop app runs on Windows and macOS. On Windows a pinned folder has
     # no directory descriptor and the export's path-segment checks are the
     # only guard on which file it reads, and the Windows lxml wheel bundles a
