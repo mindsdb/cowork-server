@@ -69,6 +69,9 @@ class Source:
 
 
 class EvidenceTests(unittest.TestCase):
+    # Pytest records unittest subtests as extra call phases for the same case.
+    # Include each loop input in the assertion so every test has one call report.
+
     def test_passed_group_ready_while_staging_publishes(self):
         source = Source()
         source.jobs.append(dict(name="publish", id=510, status="in_progress"))
@@ -81,30 +84,29 @@ class EvidenceTests(unittest.TestCase):
     def test_missing_failed_skipped_duplicate_and_partial_inventories_run_fresh(self):
         for case in ("missing", "failed", "skipped", "duplicate", "new group member", "runner",
                      "job attempt", "different run", "job sha", "group pending", "workflow failed", "cancelled"):
-            with self.subTest(case=case):
-                source = Source()
-                if case == "missing":
-                    source.jobs.pop()
-                elif case == "duplicate":
-                    source.jobs.append(dict(source.jobs[0]))
-                elif case == "new group member":
-                    source.jobs.append(dict(source.jobs[0], name="unit / additional"))
-                elif case == "runner":
-                    source.jobs[1]["labels"] = ["ubuntu-latest"]
-                elif case == "job attempt":
-                    source.jobs[0]["run_attempt"] = 2
-                elif case == "different run":
-                    source.jobs[0]["run_id"] = 124
-                elif case == "job sha":
-                    source.jobs[0]["head_sha"] = BASE
-                elif case == "group pending":
-                    source.jobs[1].update(status="in_progress", conclusion=None)
-                elif case in {"workflow failed", "cancelled"}:
-                    source.run.update(status="completed", conclusion="failure" if case == "workflow failed" else "cancelled")
-                else:
-                    source.jobs[0]["conclusion"] = "failure" if case == "failed" else "skipped"
-                with self.assertRaises(ci.Unavailable):
-                    source.check()
+            source = Source()
+            if case == "missing":
+                source.jobs.pop()
+            elif case == "duplicate":
+                source.jobs.append(dict(source.jobs[0]))
+            elif case == "new group member":
+                source.jobs.append(dict(source.jobs[0], name="unit / additional"))
+            elif case == "runner":
+                source.jobs[1]["labels"] = ["ubuntu-latest"]
+            elif case == "job attempt":
+                source.jobs[0]["run_attempt"] = 2
+            elif case == "different run":
+                source.jobs[0]["run_id"] = 124
+            elif case == "job sha":
+                source.jobs[0]["head_sha"] = BASE
+            elif case == "group pending":
+                source.jobs[1].update(status="in_progress", conclusion=None)
+            elif case in {"workflow failed", "cancelled"}:
+                source.run.update(status="completed", conclusion="failure" if case == "workflow failed" else "cancelled")
+            else:
+                source.jobs[0]["conclusion"] = "failure" if case == "failed" else "skipped"
+            with self.assertRaises(ci.Unavailable, msg=repr(case)):
+                source.check()
 
     def test_wrong_source_never_attests_a_promotion(self):
         for field, value in {
@@ -112,28 +114,25 @@ class EvidenceTests(unittest.TestCase):
             "event": "workflow_dispatch", "head_sha": BASE, "repository": {"full_name": "other/place"},
             "head_repository": {"full_name": "other/place"},
         }.items():
-            with self.subTest(field=field):
-                source = Source()
-                source.run[field] = value
-                with self.assertRaisesRegex(ci.Unavailable, "No matching source"):
-                    source.check()
+            source = Source()
+            source.run[field] = value
+            with self.assertRaisesRegex(ci.Unavailable, "No matching source", msg=repr(field)):
+                source.check()
 
     def test_mismatched_tree_merge_parents_or_ref(self):
         for field, value in (("tree", BASE), ("parents", [BASE, MERGE]), ("ref_sha", HEAD)):
-            with self.subTest(field=field):
-                source = Source()
-                setattr(source, field, value)
-                with self.assertRaises(ci.Unavailable):
-                    source.check()
-                self.assertFalse(any(path.startswith("actions/") for path, _ in source.requests))
+            source = Source()
+            setattr(source, field, value)
+            with self.assertRaises(ci.Unavailable, msg=repr(field)):
+                source.check()
+            self.assertFalse(any(path.startswith("actions/") for path, _ in source.requests), msg=repr(field))
 
     def test_attempt_replaced_or_run_cancelled_during_job_lookup(self):
         for fields in ({"run_attempt": 2}, {"status": "completed", "conclusion": "cancelled"}):
-            with self.subTest(fields=fields):
-                source = Source()
-                source.latest = dict(source.run, **fields)
-                with self.assertRaisesRegex(ci.Unavailable, "attempt changed"):
-                    source.check()
+            source = Source()
+            source.latest = dict(source.run, **fields)
+            with self.assertRaisesRegex(ci.Unavailable, "attempt changed", msg=repr(fields)):
+                source.check()
 
     def test_ordinary_labels_use_earlier_producer_for_the_same_tested_merge(self):
         source = Source(ordinary=True)
@@ -152,11 +151,10 @@ class EvidenceTests(unittest.TestCase):
         for fields in ({"display_title": f"PR 14 {HEAD} synchronize"}, {"display_title": f"PR 15 {MERGE} opened"},
                        {"display_title": f"PR 14 {MERGE} unlabeled"}, {"status": "completed", "conclusion": "cancelled"},
                        {"id": 200}, {"pull_requests": []}, {"event": "push"}):
-            with self.subTest(fields=fields):
-                source = Source(ordinary=True)
-                source.run.update(fields)
-                with self.assertRaises(ci.Unavailable):
-                    source.check()
+            source = Source(ordinary=True)
+            source.run.update(fields)
+            with self.assertRaises(ci.Unavailable, msg=repr(fields)):
+                source.check()
         source = Source(ordinary=True)
         source.run["pull_requests"][0]["base"]["sha"] = MERGE
         with self.assertRaises(ci.Unavailable):
