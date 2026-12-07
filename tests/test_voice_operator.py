@@ -47,15 +47,22 @@ def inference(monkeypatch):
         return Fake.answer
 
     monkeypatch.setattr(operator, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(operator, "default_turn_minds_api_host", lambda: "https://api-pr-cowork-1.dev.mindshub.ai")
+    monkeypatch.setenv("POD_NAMESPACE", "pr-cowork-1")
     Fake.seen = seen
     return Fake
 
 
 async def _operate(body: dict) -> httpx.Response:
     transport = httpx.ASGITransport(app=create_app())
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         return await client.post("/api/v1/voice/operate", headers={"X-MindsHub-Authorization": BEARER}, json=body)
+
+
+async def test_voice_operator_uses_the_desktop_origin(inference, private_inference_launch):
+    await operator.operate("test-operator", [], "")
+
+    [request] = inference.seen
+    assert str(request.url) == f"{private_inference_launch}/v1/chat/completions"
 
 
 async def test_asks_the_model_as_the_caller_with_the_snapshot_and_the_fixed_tools(inference):

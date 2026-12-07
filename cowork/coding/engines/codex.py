@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 import psutil
 
+from cowork.common.settings import runtime_credential
 from cowork.coding.contracts import (
     CodingEvent,
     EngineCapabilities,
@@ -211,7 +212,7 @@ class CodexEngineSession:
         from openai_codex.client import CodexClient, CodexConfig
 
         if not credentials.minds_api_key:
-            raise RuntimeError("MindsHub is not connected. Sign in or configure a MindsHub API key first.")
+            raise RuntimeError(runtime_credential.missing_minds_key_message())
         # Thread IDs stored in CodingSession are only resumable from the Codex
         # home that owns their rollout files. Keep that home under Cowork's
         # persistent data root instead of inheriting the launching shell's
@@ -334,7 +335,7 @@ class CodexEngineSession:
                 "personality": self._personality,
                 "approvalPolicy": self._approval_policy,
                 "approvalsReviewer": self._approvals_reviewer,
-                "sandboxPolicy": self._sandbox_policy,
+                **self._sandbox_params(self._sandbox_policy),
                 "summary": "concise",
                 "collaborationMode": {
                     "mode": "plan" if self._task_mode == "plan" else "default",
@@ -648,8 +649,8 @@ class CodexEngineSession:
         return inventory
 
     def fork(self, workspace: str, additional_dirs: tuple[str, ...] = ()) -> str:
-        sandbox_policy = dict(self._sandbox_policy)
-        if sandbox_policy.get("type") == "workspaceWrite":
+        sandbox_policy = self._sandbox_policy and dict(self._sandbox_policy)
+        if sandbox_policy and sandbox_policy.get("type") == "workspaceWrite":
             sandbox_policy["writableRoots"] = [workspace, *additional_dirs]
         response = self._client.thread_fork(
             self._session_id,
@@ -658,10 +659,16 @@ class CodexEngineSession:
                 "model": self._model,
                 "approvalPolicy": self._approval_policy,
                 "approvalsReviewer": self._approvals_reviewer,
-                "sandboxPolicy": sandbox_policy,
+                **self._sandbox_params(sandbox_policy),
             },
         )
         return response.thread.id
+
+    @staticmethod
+    def _sandbox_params(policy: dict | None) -> dict:
+        # With no policy the launch's permissions profile applies. Naming one
+        # here would replace the profile and what it denies.
+        return {"sandboxPolicy": policy} if policy is not None else {}
 
     def platform_status(self) -> RuntimePlatformStatus:
         if os.name != "nt":

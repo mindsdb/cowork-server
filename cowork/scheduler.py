@@ -33,6 +33,7 @@ from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus, RunTrig
 from cowork.services.schedules import (
     AbandonedTurn,
     ScheduleBusy,
+    ScheduleGone,
     ScheduleRunService,
     ScheduleService,
     OrgRunsAtLimit,
@@ -393,8 +394,9 @@ class _TurnEvidence:
     # What the turn handed the browser to a person for (its hand-over's
     # reason), when it did. A scheduled run has nobody to take it.
     handed_over: str | None = None
-    # Whether a change the agent asked approval for went unapproved.
-    writes_refused: bool = False
+    # One entry per change the agent asked approval for that went unapproved:
+    # the change in a line, or "" where the card gave none.
+    refused_writes: tuple[str, ...] = ()
     blocked_connector: str | None = None
 
 
@@ -451,6 +453,24 @@ _WRITES_REFUSED_ERROR = (
     "Run stopped short: a change needed approval, and nobody approved it while the run waited, "
     "so it wasn't made. Open the run to see the change, then run the task now and approve it there."
 )
+# Each change is already capped by anton to its first few paths; this bounds
+# a run that refused several.
+_REFUSED_WRITES_MAX_CHARS = 400
+
+
+def _writes_refused_error(refused: tuple[str, ...]) -> str:
+    """The refused-write error, naming each change whose card said what it was."""
+    named = [change for change in refused if change]
+    if not named:
+        return _WRITES_REFUSED_ERROR
+    changes = "; ".join(named)
+    if len(changes) > _REFUSED_WRITES_MAX_CHARS:
+        changes = changes[: _REFUSED_WRITES_MAX_CHARS - 1].rstrip() + "…"
+    made = "it wasn't made" if len(refused) == 1 else "they weren't made"
+    return (
+        f"Run stopped short: it needed approval to {changes}, and nobody approved it while the run waited, "
+        f"so {made}. Open the run to see the change, then run the task now and approve it there."
+    )
 
 
 def _classify(evidence: _TurnEvidence) -> _AttemptEnd:
@@ -463,9 +483,11 @@ def _classify(evidence: _TurnEvidence) -> _AttemptEnd:
             # The agent ends its turn once nobody takes the browser, so the
             # turn reads as finished though its work stopped at that step.
             return _AttemptEnd(outcome=AttemptOutcome.failed_during_execution, error=_hand_over_error(evidence.handed_over))
-        if evidence.writes_refused:
+        if evidence.refused_writes:
             # Ranked above a limit: a lost write is the bigger surprise.
-            return _AttemptEnd(outcome=AttemptOutcome.writes_refused, error=_WRITES_REFUSED_ERROR)
+            return _AttemptEnd(
+                outcome=AttemptOutcome.writes_refused, error=_writes_refused_error(evidence.refused_writes),
+            )
         if evidence.blocked_connector is not None:
             return _AttemptEnd(
                 outcome=AttemptOutcome.connector_blocked,
@@ -614,13 +636,16 @@ def _link_conversation(
         # org_id: the scheduler's SYSTEM_SCOPE is deliberately unscoped (it
         # scans every org), so creating through `session` would write an
         # invisible NULL-org row.
+        from cowork.services.project_access import acting_for_standing_work
+
         conv_session = ScopedSession(
             unsafe_unscoped_session(session), scope_from_principal(scheduled.principal)
         )
-        conversation_id = ConversationService(conv_session).create_conversation(
-            topic=schedule_conversation_topic(scheduled.title),
-            project_id=scheduled.project_id,
-        ).id
+        with acting_for_standing_work(conv_session.scope, scheduled.project_id):
+            conversation_id = ConversationService(conv_session).create_conversation(
+                topic=schedule_conversation_topic(scheduled.title),
+                project_id=scheduled.project_id,
+            ).id
     if not ScheduleRunService(session).set_run_conversation(run_id, conversation_id):
         if created:
             _delete_unstarted_conversation(session, scheduled=scheduled, conversation_id=conversation_id)
@@ -893,6 +918,14 @@ async def _execute_schedule(
         logger.info(
             "Organization at its scheduled-run limit; the slot waits for a later poll",
             extra=log_context(schedule_id=schedule_id),
+        )
+        return
+    except ScheduleGone:
+        # Deleted between the poll that found it due and this insert. Nothing
+        # was written, and there is nothing left to run.
+        logger.warning(
+            "Schedule was deleted before its run started; no run is recorded",
+            extra={"event": "schedule_run_dropped", **log_context(schedule_id=schedule_id)},
         )
         return
 
@@ -1548,7 +1581,7 @@ async def _turn_evidence(conversation_id: str) -> _TurnEvidence:
         shutdown_interrupted=shutdown_interrupted,
         stopped_by=await _turn_stopped_by(conversation_id) if reason == "completed" else None,
         handed_over=await _turn_handed_over(conversation_id) if reason == "completed" else None,
-        writes_refused=reason == "completed" and await _turn_refused_writes(conversation_id),
+        refused_writes=await _turn_refused_writes(conversation_id) if reason == "completed" else (),
     )
 
 
@@ -1704,17 +1737,18 @@ async def _turn_handed_over(conversation_id: str) -> str | None:
 _WRITE_APPROVAL_PREFIX = "write:"
 
 
-async def _turn_refused_writes(conversation_id: str) -> bool:
-    """Whether a write-approval card the turn asked went without Approve:
-    declined, timed out, or never answered. After one goes unanswered, anton
-    refuses the turn's later writes without a card, so one is enough. False
-    when the frames can't be read.
+async def _turn_refused_writes(conversation_id: str) -> tuple[str, ...]:
+    """The write-approval cards the turn asked that went without Approve:
+    declined, timed out, or never answered. Each is the change in a line, as
+    the card's `summary` gives it, or "" where it gave none. After one goes
+    unanswered, anton refuses the turn's later writes without a card, so one
+    is enough. Empty when the frames can't be read.
 
     Only call after the turn's stream has been fully drained."""
     handle = registry.get(conversation_id)
     if handle is None:
-        return False
-    asked: set[str] = set()
+        return ()
+    asked: dict[str, str] = {}
     approved: set[str] = set()
     try:
         async with asyncio.timeout(_EVIDENCE_READ_TIMEOUT_SECONDS):
@@ -1726,7 +1760,8 @@ async def _turn_refused_writes(conversation_id: str) -> bool:
                     if not isinstance(question, str) or not question.startswith(_WRITE_APPROVAL_PREFIX):
                         continue
                     if event == "response.ask_user":
-                        asked.add(question)
+                        summary = data.get("summary")
+                        asked[question] = summary if isinstance(summary, str) else ""
                     elif (
                         event == "response.ask_user_answered"
                         and data.get("status") == "answered"
@@ -1738,8 +1773,8 @@ async def _turn_refused_writes(conversation_id: str) -> bool:
             "Could not read whether the turn's writes were approved",
             extra=log_context(conversation_id=conversation_id)
         )
-        return False
-    return bool(asked - approved)
+        return ()
+    return tuple(summary for question, summary in asked.items() if question not in approved)
 
 
 async def _turn_activity(conversation_id: str) -> tuple[bool, _TurnFailure | None]:

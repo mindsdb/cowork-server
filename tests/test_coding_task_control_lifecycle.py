@@ -183,7 +183,7 @@ def test_worker_start_failure_keeps_the_new_run_failed_and_restores_mode(tmp_pat
 
 
 def test_plan_launch_cannot_write_or_escalate_even_with_full_access_default(tmp_path):
-    launch = prepare_launch(EngineSessionConfig(model='gpt', permission_mode=PermissionMode.full_access, task_mode='plan', network_access=True), tmp_path, 'http://127.0.0.1:1234')
+    launch = prepare_launch(EngineSessionConfig(model='gpt', permission_mode=PermissionMode.full_access, task_mode='plan', network_access=True), tmp_path, 'http://127.0.0.1:1234', platform='linux')
     assert launch.approval_policy == 'never'
     assert launch.sandbox_policy['type'] == 'readOnly'
     assert launch.thread_params['sandbox'] == 'read-only'

@@ -24,6 +24,7 @@ import os
 from uuid import UUID, uuid4
 
 import pytest
+from _project_sharing import projects_shared_with_the_org  # noqa: F401
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.session import get_open_session
@@ -168,6 +169,7 @@ def test_projects_isolated(client):
     assert a_after == a_before  # row unchanged, not merely present
 
 
+@pytest.mark.usefixtures("projects_shared_with_the_org")
 def test_shared_resource_authorization_and_contract_through_http(client):
     """Exercise same-org policy through middleware, DI, routes, and storage."""
     project_name = f"shared-{uuid4().hex[:8]}"
@@ -191,6 +193,8 @@ def test_shared_resource_authorization_and_contract_through_http(client):
         "canWriteFiles": True,
         # Org deployments never adopt a folder, so this is always False there.
         "directoryIsExternal": False,
+        # Its creator owns it and may share it (ENG-4943).
+        "canShare": True,
     }
 
     denied = client.patch(
@@ -209,14 +213,18 @@ def test_shared_resource_authorization_and_contract_through_http(client):
     assert selected.status_code == 200, selected.text
     assert selected.json()["name"] == project_name
 
-    renamed_name = f"{project_name}-admin"
-    renamed = client.patch(
+    # MindsHub mode (ENG-4943): an admin gets no extra rights over a project
+    # someone owns; its owner renames it.
+    admin_rename = client.patch(
         f"/api/v1/projects/{project_id}",
-        json={"name": renamed_name},
+        json={"name": f"{project_name}-admin"},
         headers=A_OTHER_ADMIN,
     )
+    assert admin_rename.status_code == 403, admin_rename.text
+    renamed_name = f"{project_name}-owner"
+    renamed = client.patch(f"/api/v1/projects/{project_id}", json={"name": renamed_name}, headers=A)
     assert renamed.status_code == 200, renamed.text
-    assert renamed.json()["attribution"]["lastModifiedBy"]["userId"] == USER_A_ADMIN
+    assert renamed.json()["attribution"]["lastModifiedBy"]["userId"] == USER_A
 
     skill_label = f"http skill {uuid4().hex[:8]}"
     skill_created = client.post(
@@ -317,10 +325,11 @@ def test_shared_resource_authorization_and_contract_through_http(client):
         "canDelete": True,
     }
 
+    # The peer's own General (ENG-4943), which they select echoing `general`.
     general = next(
         row
         for row in client.get("/api/v1/projects/", headers=A_PEER).json()
-        if row["name"] == "general"
+        if row["is_default"]
     )
     general_selected = client.patch(
         f"/api/v1/projects/{general['id']}",

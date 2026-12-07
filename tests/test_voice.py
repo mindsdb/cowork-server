@@ -56,17 +56,24 @@ def inference(monkeypatch):
         return Fake.answer
 
     monkeypatch.setattr(voice, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(voice, "default_turn_minds_api_host", lambda: "https://api-pr-cowork-1.dev.mindshub.ai")
+    monkeypatch.setenv("POD_NAMESPACE", "pr-cowork-1")
     Fake.seen = seen
     return Fake
 
 
 async def _call(method: str, path: str, **kwargs) -> httpx.Response:
     transport = httpx.ASGITransport(app=create_app())
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         return await client.request(
             method, f"/api/v1/voice{path}", headers={"X-MindsHub-Authorization": BEARER}, **kwargs
         )
+
+
+async def test_voice_checks_and_starts_on_the_desktop_origin(inference, private_inference_launch):
+    await voice.available("test-voice")
+    await voice.start_session("test-voice", "offer")
+
+    assert [str(req.url) for req in inference.seen] == [f"{private_inference_launch}/v1/live/sessions"] * 2
 
 
 async def test_starts_a_gpt_live_session_as_the_caller_with_the_fixed_session(inference):

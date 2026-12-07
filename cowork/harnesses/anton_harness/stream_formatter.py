@@ -1366,6 +1366,9 @@ async def format_responses_stream(
                 "sequence_number": seq,
                 "question_id": event.id,
                 "prompt": request.prompt,
+                # An approval card's change in one line, which a scheduled
+                # run's record names when nobody approved it.
+                **({"summary": request.summary} if getattr(request, "summary", "") else {}),
                 "select": request.select,
                 "allow_custom": request.allow_custom,
                 "timeout_s": request.timeout_s,

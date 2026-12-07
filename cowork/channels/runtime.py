@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import io
 import logging
 import os
 import stat
@@ -16,6 +17,7 @@ from typing import Any, NamedTuple
 from uuid import UUID
 
 import re2
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from anton.core.dispatch import OutboundMessage
@@ -25,6 +27,7 @@ from cowork.channels.registry import PluginRegistry, get_registry
 from cowork.channels.sharing import shared_state
 from cowork.common.logger import log_context
 from cowork.common.paths import O_NOFOLLOW, O_NONBLOCK, dir_open, is_child_name, opened_subdir_nofollow, read_bounded
+from cowork.db.foreign_keys import refused_by_foreign_key
 from cowork.db.scoped import (
     LOCAL_SCOPE,
     SYSTEM_SCOPE,
@@ -625,11 +628,15 @@ class AntonChannelRuntime:
             ):
                 return existing
         topic = f"{binding.channel_type}: {binding.display_name or binding.external_group_id}"[:80]
-        conversation = ConversationService(scoped).create_conversation(
-            topic=topic,
-            project_id=binding.anton_project_id or self._resolve_default_project_id(scoped),
-            channel_type=binding.channel_type if shared is True else None,
-        )
+        from cowork.services.project_access import acting_for_standing_work
+
+        project_id = binding.anton_project_id or self._resolve_default_project_id(scoped)
+        with acting_for_standing_work(scoped.scope, binding.anton_project_id):
+            conversation = ConversationService(scoped).create_conversation(
+                topic=topic,
+                project_id=project_id,
+                channel_type=binding.channel_type if shared is True else None,
+            )
         binding.anton_conversation_id = conversation.id
         scoped.add(binding)
         scoped.commit()
@@ -830,6 +837,11 @@ class AntonChannelRuntime:
         the reply the agent produced is delivered anyway. No HTTP caller waits
         on a channel turn, so the retries need not end within POOL_TIMEOUT.
 
+        A conversation deleted while the turn ran has nowhere to keep the
+        row: the messages table's foreign key refuses it. That save is logged
+        and dropped, and the turn goes on, for the same reason. Any other
+        refusal still raises.
+
         Each try holds the conversation's write lock, as every message writer
         in this process does: a turn sent from the UI into this conversation
         saves from a worker thread, and two writers numbering rows at once
@@ -838,6 +850,14 @@ class AntonChannelRuntime:
             try:
                 async with conversation_writes(conversation_id):
                     await run_db(save, scope=scope)
+                return
+            except IntegrityError as exc:
+                if not refused_by_foreign_key(exc):
+                    raise
+                log.warning(
+                    "channel turn: the conversation was deleted before a message was saved; the message is dropped",
+                    extra={"event": "turn_row_dropped", "step": f"save_{what}", **log_context(conversation_id=conversation_id)},
+                )
                 return
             except PoolTimeoutError:
                 if attempt == _SAVE_TRIES:
@@ -876,7 +896,7 @@ class AntonChannelRuntime:
                 scope=scope,
                 filename=upload_basename(name=attachment.filename) or "file",
                 content_type=attachment.mime_type,
-                data=data,
+                source=io.BytesIO(data),
                 purpose="channel",
             )
             if (attachment.mime_type or "").startswith("image/"):

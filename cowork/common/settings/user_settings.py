@@ -123,6 +123,23 @@ def provider_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     return val.get_secret_value() if isinstance(val, SecretStr) else ""
 
 
+def inference_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
+    """The key an LLM call or model listing sends: on a desktop, the turn key pinned to its organization.
+
+    Publishing and comments keep ``provider_api_key_str`` (the session token).
+    """
+    from cowork.common.settings import runtime_credential
+
+    if provider == Provider.MINDS_CLOUD:
+        if runtime_credential.get_minds_credential() is not None:
+            return runtime_credential.get_inference_credential() or ""
+        if getattr(settings, "_runtime_minds_credential", False):
+            # Signed out since these settings loaded: never the login token they copied, only a stored key.
+            stored = getattr(settings, "_stored_minds_api_key", None)
+            return stored.get_secret_value() if stored else ""
+    return provider_api_key_str(settings, provider)
+
+
 def _defaults_with_declared(
     role: str, compiled: dict[str, str], declared: dict[str, str]
 ) -> dict[str, str]:
@@ -536,19 +553,19 @@ SETTING_ENV_ALIASES: dict[str, str] = {
 ENV_ALIAS_TO_SETTING: dict[str, str] = {v: k for k, v in SETTING_ENV_ALIASES.items()}
 
 
-def normalize_provider_value(val: str, *, minds_key_present: bool) -> str:
+def normalize_provider_value(val: str, *, minds_key_present: bool, minds_endpoint: bool = True) -> str:
     """Translate a .env / UI provider string to the DB ``Provider`` enum value.
 
     The single home for the hyphen→underscore canonicalization plus the
-    "a Minds key is present, so ``openai-compatible`` really means
-    ``minds_cloud``" heuristic. This was reimplemented in
+    legacy ``openai-compatible`` spelling of ``minds_cloud``. Desktop imports
+    also check which endpoint the role uses. This was reimplemented in
     ``migrations._normalize_provider_value``, the client's ``syncSettings.ts``,
     and ``settingsTransform.js`` — three copies that could disagree, silently
     routing a provider to the wrong client (the inverse direction, DB→UI, is
     ``Provider.ui_value``).
     """
     canonical = val.replace("-", "_")
-    if canonical == Provider.OPENAI_COMPATIBLE.value and minds_key_present:
+    if canonical == Provider.OPENAI_COMPATIBLE.value and minds_key_present and minds_endpoint:
         return Provider.MINDS_CLOUD.value
     return canonical
 

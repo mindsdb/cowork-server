@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import SecretStr
 
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.build_info import supported_kwargs, surface
 from cowork.coding.inference_trace import SURFACE_TAG_PREFIX
 from cowork.common.settings import runtime_credential
@@ -77,7 +78,8 @@ def minds_chat_base_url(minds_url: str) -> str:
     base = minds_url.rstrip("/")
     if base.endswith("/v1"):
         return base
-    return f"{base}/api/v1" if "mdb.ai" in base else f"{base}/v1"
+    host = (_url_host(base if "://" in base else f"//{base}") or "").rstrip(".")
+    return f"{base}/api/v1" if host == "mdb.ai" or host.endswith(".mdb.ai") else f"{base}/v1"
 
 
 def is_minds_host(url: str | None) -> bool:
@@ -143,6 +145,46 @@ def _url_host(url: str) -> str | None:
 # back here.
 PUBLISH_FAILSAFE_URL = "https://view.mindshub.ai"
 
+
+def publish_url_for_desktop_origin(*, origin: str) -> str:
+    if origin == "https://api.mindshub.ai":
+        return PUBLISH_FAILSAFE_URL
+    # Dev, staging and per-PR APIs serve the publish routes themselves.
+    # A private deployment owns its publisher on this exact origin too.
+    return origin
+
+
+def desktop_publish_url() -> str | None:
+    """The publisher for the desktop's launched API, or None on other servers."""
+    origin = desktop_minds_api_origin()
+    return publish_url_for_desktop_origin(origin=origin) if origin is not None else None
+
+
+def matches_desktop_origin(*, url: str | None, origin: str) -> bool:
+    """Whether a provider URL names the launched origin without embedded credentials."""
+    launched = httpx.URL(origin)
+    try:
+        provider = httpx.URL(url or "")
+    except httpx.InvalidURL:
+        return False
+    # HTTPX normalizes hosts and default ports. Callers append their own paths.
+    return not provider.userinfo and (provider.scheme, provider.netloc) == (launched.scheme, launched.netloc)
+
+
+def desktop_minds_credentials(*, settings: UserSettings) -> tuple[str, str] | None:
+    """The launch origin and its credential for desktop comments and publishing."""
+    from cowork.common.settings.user_settings import Provider, provider_api_key
+
+    origin = desktop_minds_api_origin()
+    if origin is None:
+        return None
+
+    key = settings.minds_api_key
+    if matches_desktop_origin(url=settings.openai_base_url, origin=origin):
+        key = provider_api_key(settings, Provider.OPENAI_COMPATIBLE) or key
+    return origin, key.get_secret_value() if isinstance(key, SecretStr) else key or ""
+
+
 # The former prod publish host. It serves the same API but is being retired
 # for publishing, while saved settings may still name it.
 LEGACY_PUBLISH_HOST = "4nton.ai"
@@ -200,10 +242,10 @@ async def _current_runtime_minds_credential() -> str:
     the seed captured when the chat session was created. That seed can be an
     expired access token after the desktop refreshes or signs out.
     """
-    credential = runtime_credential.get_minds_credential()
+    credential = runtime_credential.get_inference_credential()
     if credential is None:
         raise _provider_auth_error(
-            "The MindsHub session credential is no longer available."
+            "The MindsHub credential for this organization is not available."
         )
     return credential
 
@@ -1033,8 +1075,10 @@ async def model_value_rejection(
 
         if provider_attr is not None and getattr(settings, provider_attr, None) != Provider.MINDS_CLOUD:
             return None
-        stored_key = settings.minds_api_key
-        api_key = stored_key.get_secret_value() if stored_key is not None else ""
+        from cowork.common.settings.user_settings import inference_api_key_str
+
+        # The key turns bill with, so validation answers for the billed organization.
+        api_key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
     except Exception:
         # Settings shapes vary across versions/scopes; a resolution failure is
         # not grounds to block a write.
@@ -1389,11 +1433,13 @@ async def warm_enabled_model_map(session, scope=None) -> bool:
 
     scope = scope if scope is not None else LOCAL_SCOPE
     s = SettingService(session, scope).load()
-    if s.minds_api_key is None or not s.minds_url:
+    from cowork.common.settings.user_settings import Provider, inference_api_key_str
+
+    # The key turns bill with, so the stored map is the billed organization's.
+    minds_key = inference_api_key_str(s, Provider.MINDS_CLOUD)
+    if not minds_key or not s.minds_url:
         return False
-    listing = await fetch_minds_models(
-        s.minds_url, s.minds_api_key.get_secret_value(), mindshub=True
-    )
+    listing = await fetch_minds_models(s.minds_url, minds_key, mindshub=True)
     changed = persist_enabled_model_map(
         session, scope, s.minds_model_enabled, listing.enabled, listing.ids
     )
@@ -1976,6 +2022,7 @@ def build_llm_client(
     from cowork.common.settings.user_settings import (
         Provider,
         get_user_settings,
+        inference_api_key_str,
         provider_api_key,
     )
 
@@ -2040,8 +2087,13 @@ def build_llm_client(
         # or misroute another's key.
         key = provider_api_key(settings, role)
         if role == Provider.MINDS_CLOUD:
+            # The construction-time key: an anton without a live supplier keeps it, so it must be the pinned one.
             if key is None:
                 raise ValueError(f"{role.label} API key is not configured")
+            key = SecretStr(inference_api_key_str(settings, role))
+            if not key.get_secret_value():
+                # Pinned with no live key: the same Reconnect card a mid-turn loss shows.
+                raise _provider_auth_error("The MindsHub credential for this organization is not available.")
             # The runtime credential is local-only by contract. A static
             # settings/env key and every org-mode per-turn credential leave
             # this callback unset and keep their existing lifetime.
@@ -2053,11 +2105,8 @@ def build_llm_client(
             # desktop refreshes; passing the unsupported kwarg would TypeError
             # on every signed-in MindsHub turn.
             #
-            # This refreshes the MAIN-PROCESS provider only. anton snapshots
-            # export_connection_info().api_key once per ChatSession and hands
-            # that string to the scratchpad subprocess, which has no supplier —
-            # so a pad-side LLM call still runs on the construction-time token.
-            # ENG-2116 scopes that out; it needs a pad IPC contract.
+            # anton passes the same supplier to the scratchpad as its
+            # coding_api_key_supplier, so pad-side calls follow it too.
             credential_kw: dict = {}
             if runtime_credential.get_minds_credential() is not None:
                 if supports_api_key_provider:
@@ -2229,14 +2278,14 @@ def build_llm_client(
 
 
 def resolve_stored_key(settings: UserSettings, ptype: str) -> str:
-    """Get the stored (unmasked) API key for a UI provider type."""
+    """Get the stored (unmasked) API key for a UI provider type, as the Test button pings with."""
     from cowork.common.settings.user_settings import (
         UI_TYPE_TO_PROVIDER,
-        provider_api_key_str,
+        inference_api_key_str,
     )
     provider = UI_TYPE_TO_PROVIDER.get(ptype)
     if provider is None:
         return ""
-    # provider_api_key_str applies the gemini/openai-compatible → openai fallback,
-    # so existing single-key configs still resolve here (Test button, key reveal).
-    return provider_api_key_str(settings, provider)
+    # The key turns bill with: a desktop's ping spends its pinned organization and fails with
+    # its turns. Applies the gemini/openai-compatible → openai fallback for single-key configs.
+    return inference_api_key_str(settings, provider)

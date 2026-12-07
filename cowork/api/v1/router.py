@@ -5,7 +5,7 @@ This module aggregates all v1 endpoints into a single router
 that can be included in the main FastAPI application.
 """
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from cowork.api.v1.endpoints import (
     artifact_checks,
@@ -47,6 +47,7 @@ from cowork.api.v1.endpoints import (
     schedules,
     shared_projects,
     search,
+    security,
     settings,
     skill_sharing,
     skills,
@@ -57,6 +58,7 @@ from cowork.api.v1.endpoints.connectors import (
     custom,
     custom_connections,
     custom_mcp,
+    custom_mcp_cloud,
     datasources,
     notion,
     oauth,
@@ -73,8 +75,11 @@ from cowork.api.v1.endpoints.compat.stubs import (
     scratchpad_router,
 )
 
-# Create the v1 API router
-api_router = APIRouter(prefix="/api/v1")
+from cowork.services.project_access import bind_project_viewer
+
+# Create the v1 API router. Every route binds who its caller is for project
+# visibility (ENG-4943): no I/O, and a no-op outside MindsHub mode.
+api_router = APIRouter(prefix="/api/v1", dependencies=[Depends(bind_project_viewer)])
 
 # ── Canonical routes ─────────────────────────────────────────────────
 api_router.include_router(health.router, prefix="/health", tags=["health"])
@@ -88,6 +93,7 @@ api_router.include_router(custom.router, prefix="/connectors/custom", tags=["con
 api_router.include_router(
     custom_connections.router, prefix="/connectors/custom-connections", tags=["connectors"]
 )
+api_router.include_router(custom_mcp_cloud.router, prefix="/connectors/custom-mcp", tags=["connectors"])
 api_router.include_router(submissions.router, prefix="/connectors/submissions", tags=["connectors"])
 api_router.include_router(posthog.router, prefix="/connectors/posthog", tags=["connectors"])
 api_router.include_router(notion.router, prefix="/connectors/notion", tags=["connectors"])
@@ -136,6 +142,7 @@ api_router.include_router(
     runtime_credential.router, prefix="/runtime-credential", tags=["runtime-credential"]
 )
 api_router.include_router(search.router, prefix="/search", tags=["search"])
+api_router.include_router(security.router, prefix="/security", tags=["security"])
 api_router.include_router(coding.router, prefix="/coding", tags=["coding"])
 api_router.include_router(coding_personal_skills.router, prefix="/coding/skills/personal", tags=["coding"])
 api_router.include_router(coding_runtime.router, prefix="/coding/runtime", tags=["coding-runtime"])

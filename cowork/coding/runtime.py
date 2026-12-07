@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from cowork import capability_tokens
-from cowork.coding.contracts import CodingSession, TerminalPage, TerminalShellPreference
+from cowork.coding.contracts import CodingSession, TerminalPage, TerminalShellPreference, WorkspaceKind
 from cowork.coding.engines.base import (
     EngineCredentials,
     EngineSession,
@@ -90,6 +90,8 @@ class RuntimeManager:
 
         engine = self._registry.get(session.engine_id)
         runtime_workspace = engine_workspace_path(session)
+        workspaces = session.workspaces or [session]
+        isolated = {WorkspaceKind.git_worktree, WorkspaceKind.local_copy}
         inference_token = capability_tokens.mint(purpose="inference", session_id=session.id)
         try:
             opened = engine.open_session(
@@ -105,9 +107,11 @@ class RuntimeManager:
                     network_access=session.network_access,
                     web_search=session.web_search and not _zdr_known_on(credentials),
                     additional_dirs=tuple(session.additional_dirs),
+                    managed_workspaces=tuple(item.workspace_path for item in workspaces if item.workspace_kind in isolated),
+                    backing_repositories=tuple(item.repository_root for item in workspaces if item.repository_root),
                     writes_allowed=session.writes_allowed,
                     developer_instructions=session.developer_instructions,
-                    skill_roots=tuple(session.skill_roots),
+                    skill_roots=None if session.skill_roots is None else tuple(session.skill_roots),
                     environment=tuple(session.environment.items()),
                     session_id=session.id,
                     cowork_root=str(self._root),
@@ -171,10 +175,18 @@ class RuntimeManager:
             terminal = self._terminals.get((session_id, terminal_id))
         return terminal.page(after) if terminal is not None else TerminalPage()
 
-    def wait_for_terminal(self, session_id: str, terminal_id: str, after: int, timeout: float) -> TerminalPage:
+    def wait_for_terminal(
+        self,
+        session_id: str,
+        terminal_id: str,
+        after: int,
+        timeout: float,
+        *,
+        stop: threading.Event | None = None,
+    ) -> TerminalPage:
         with self._lock:
             terminal = self._terminals.get((session_id, terminal_id))
-        return terminal.wait(after, timeout) if terminal is not None else TerminalPage()
+        return terminal.wait(after, timeout, stop=stop) if terminal is not None else TerminalPage()
 
     def terminal_is_running(self, session_id: str, terminal_id: str | None = None) -> bool:
         with self._lock:
