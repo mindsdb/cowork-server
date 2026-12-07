@@ -1698,6 +1698,22 @@ def test_turn_coding_model_only_names_a_mindshub_model(provider, model, expected
     assert prod.turn_coding_model(None) is None
 
 
+@pytest.mark.parametrize(("zdr", "expected"), [(False, None), (True, "kimi")])
+def test_a_coding_model_off_mindshub_falls_back_to_a_model_zdr_allows(zdr, expected):
+    # None sends the free model; under ZDR that is refused, so the first allowed model goes instead.
+    import json
+
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.common.settings.user_settings import Provider, UserSettings
+
+    user_settings = UserSettings(
+        coding_provider=Provider.ANTHROPIC,
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: not zdr, "kimi": True}),
+        minds_model_zdr_blocked=json.dumps([MINDS_FREE_MODEL] if zdr else []),
+    )
+    assert prod.turn_coding_model(user_settings) == expected
+
+
 @pytest.mark.asyncio
 async def test_mint_llm_block_uses_base_url_override():
     """An explicit minds_base_url (per-PR / non-standard env) overrides the

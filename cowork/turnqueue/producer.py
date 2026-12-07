@@ -268,12 +268,19 @@ def _new_correlation_id() -> str:
 
 
 def turn_coding_model(user_settings) -> str | None:
-    """The caller's resolved coding model when it runs on MindsHub, else None.
+    """The caller's resolved coding model when it runs on MindsHub, else None (the free model).
     Resolved like the desktop's, so a model the org can't use is swapped for one it can."""
-    from cowork.common.settings.user_settings import Provider
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.common.settings.user_settings import Provider, UserSettings, _first_available_model
 
     if getattr(user_settings, "resolved_coding_provider", None) is not Provider.MINDS_CLOUD:
-        return None
+        if not isinstance(user_settings, UserSettings):
+            return None
+        # ZDR blocks the free model: the first model it allows instead.
+        blocked = user_settings._minds_zdr_blocked_ids()
+        if MINDS_FREE_MODEL not in blocked:
+            return None
+        return _first_available_model(user_settings._minds_enabled_map(), blocked)
     return user_settings.resolved_coding_model
 
 
