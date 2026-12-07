@@ -57,6 +57,7 @@ from cowork.streaming.turn_claim import REDIS_CALL_SECONDS, TurnClaimUnavailable
 from cowork.streaming.turn_index import TurnIndexEntry, TurnOwner, get_turn, list_turns
 from cowork.turnqueue.addons import RemoteWithdrawResult, remote_addons_ready, withdraw_remote_addon
 from cowork.turnqueue.answers import RemoteAnswerResult, submit_remote_answer
+from cowork.turnqueue.host_cards import submit_card_answer
 from cowork.turnqueue.auth_keys import extend_turn_key
 from cowork.turnqueue.redis_client import (
     STALLED_CANCEL_REASON,
@@ -603,6 +604,13 @@ async def answer_question(req: AnswerRequest, scope: TenantScopeDep):
             # Keep going on a key that won't last ends the turn on a model
             # 401 later; Stop here ends it now, with the time-limit summary.
             payload = {**payload, "values": [_STOP_HERE]}
+        # A card this server asked for one of its own tools is answered here;
+        # the pod never heard of the question.
+        card_result = await submit_card_answer(
+            correlation_id=correlation_id, question_id=req.question_id, payload=payload,
+        )
+        if card_result is not None:
+            return _answer_response(card_result)
         remote_result = await submit_remote_answer(
             conversation_id=req.conversation_id,
             correlation_id=correlation_id,

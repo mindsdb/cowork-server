@@ -20,3 +20,7 @@ class RuntimeAuthenticationError(RuntimeError):
 
 class StaleRuntimeEvent(RuntimeError):
     """A runtime event no longer belongs to the active fenced execution."""
+
+
+class WaitStopped(Exception):
+    """The caller stopped waiting for a runtime reply before it arrived."""

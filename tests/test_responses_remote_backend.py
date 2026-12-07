@@ -248,6 +248,22 @@ def test_remote_backend_selected(monkeypatch):
     assert called["buffer"] is kwargs["buffer"]
 
 
+def test_memory_off_reaches_the_remote_producer_through_select_producer(monkeypatch):
+    """handle() computes memory_off once and must thread it through
+    _select_producer into _produce_remote: a dropped kwarg here would bring
+    back project memory and the pod's global mount with every other test
+    (which pass it directly to stream_remote_replies) still green."""
+    monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
+    handler = _handler()
+    handler._produce = lambda **kwargs: (_ for _ in ()).throw(AssertionError("must route remote"))
+    called = {}
+    handler._produce_remote = lambda **kwargs: called.update(kwargs)
+
+    handler._select_producer(**_kwargs(memory_off=True))
+
+    assert called["memory_off"] is True
+
+
 async def _no_earlier_answers(*, conversation_id, scope):
     """The earlier answers' read, finding none, so a turn's figures keep the
     origins this turn gives them."""
@@ -430,6 +446,36 @@ async def test_produce_remote_passes_project_memory_to_turnqueue(monkeypatch):
     )
 
     assert captured["memory"] == expected
+
+
+@pytest.mark.asyncio
+async def test_memory_off_remote_turn_sends_no_project_memory_block(monkeypatch):
+    """A memory-off cloud turn must not hand the pod project memory that
+    exists on disk: _read_remote_turn_inputs(with_memory=not memory_off)
+    is the only thing standing between a stored lesson and the job."""
+    saved = {}
+    handler = _remote_handler(monkeypatch, saved)
+    stored = {"project": {"rules": "shared", "lessons": "learned"}}
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: stored))
+    captured = {}
+
+    async def fake_replies(**kwargs):
+        captured.update(kwargs)
+        yield "turn_completed", {}
+
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
+
+    await handler._produce_remote(
+        conv_id=uuid4(),
+        input_text="hi",
+        original_content="hi",
+        model="anton",
+        harness_id="anton",
+        buffer=_FakeBuffer(),
+        memory_off=True,
+    )
+
+    assert captured["memory"] is None
 
 
 @pytest.mark.asyncio
@@ -2961,7 +3007,7 @@ def test_remote_workspace_is_none_when_the_project_cannot_be_read(monkeypatch):
 
 def test_a_remote_turns_inputs_look_up_the_workspace_once(monkeypatch):
     """The turn's inputs read the workspace once and place the pod's files by it."""
-    workspace = RemoteWorkspace(project_id="proj-1", workspace_rel_path="projects/proj")
+    workspace = RemoteWorkspace(project_id=str(uuid4()), workspace_rel_path="projects/proj")
     looked_up: list[object] = []
     placed: list[RemoteWorkspace | None] = []
 
@@ -2991,7 +3037,7 @@ async def test_a_web_turns_job_runs_in_the_workspace_it_looked_up(monkeypatch):
     """The job gets the workspace the turn's inputs looked up, so it runs in the
     conversation's project rather than the org's default one."""
     handler = _remote_handler(monkeypatch, {})
-    workspace = RemoteWorkspace(project_id="proj-1", workspace_rel_path="projects/proj")
+    workspace = RemoteWorkspace(project_id=str(uuid4()), workspace_rel_path="projects/proj")
     looked_up: list[object] = []
 
     def remote_workspace(session, conv_id):

@@ -272,6 +272,7 @@ OTHER_LOCAL_ROUTES = [
     pytest.param("PUT", "/api/v1/runtime-credential/minds", {"value": ""}, id="runtime-minds"),
     pytest.param("GET", "/api/v1/runtime-credential/minds/organization", None, id="runtime-organization"),
     pytest.param("PUT", "/api/v1/runtime-credential/browser", {}, id="runtime-browser"),
+    pytest.param("GET", "/api/v1/security/events", None, id="security-events"),
     pytest.param("POST", "/api/v1/projects/", {"name": "n", "path": "/nonexistent-chosen"}, id="chosen-folder"),
 ]
 

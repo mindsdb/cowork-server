@@ -610,7 +610,10 @@ class ConversationService:
         # otherwise org A could link a conversation to org B's project and
         # leak its name/path through serialization.
         target_project_id = project_id or self._default_project_id()
-        if self.session.get(Project, target_project_id) is None:
+        # A project the caller can't see (ENG-4943) is not found either.
+        from cowork.services.project_access import visible_project_or_none
+
+        if visible_project_or_none(self.session, target_project_id) is None:
             raise ValueError("Project not found")
         conversation = Conversation(
             topic=topic,
@@ -648,8 +651,11 @@ class ConversationService:
         if topic is not None:
             conversation.topic = topic
         if project_id is not None:
-            # Anchor the move target: the project must be visible in scope.
-            if self.session.get(Project, project_id) is None:
+            # Anchor the move target: the project must be visible in scope,
+            # and to the caller (ENG-4943).
+            from cowork.services.project_access import visible_project_or_none
+
+            if visible_project_or_none(self.session, project_id) is None:
                 raise ValueError("Project not found")
             conversation.project_id = project_id
         self.session.add(conversation)
@@ -806,11 +812,10 @@ class ConversationService:
         # Three more tables point at this conversation, and unlike the rows above
         # they are not the conversation's own data: a schedule and its runs record
         # the conversation a run produced, and a channel binding records the one
-        # its external chat is pinned to. No foreign key in this schema declares
-        # an `ondelete`, so Postgres refuses the delete below while any of them
-        # still points here, and SQLite (desktop, and the whole test suite) runs
-        # with foreign keys off and orphans them instead. Each owning service
-        # releases its own link and keeps its rows, staged into this transaction.
+        # its external chat is pinned to. None of their foreign keys declares
+        # an `ondelete`, so the database refuses the delete below while any of
+        # them still points here. Each owning service releases its own link and
+        # keeps its rows, staged into this transaction.
         ScheduleService(self.session).release_conversation(conversation_id)
         ChannelBindingService(self.session).release_conversation(conversation_id)
         # anton snapshots the scratchpad namespace to

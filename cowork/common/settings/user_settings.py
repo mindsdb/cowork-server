@@ -122,6 +122,23 @@ def provider_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     return val.get_secret_value() if isinstance(val, SecretStr) else ""
 
 
+def inference_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
+    """The key an LLM call or model listing sends: on a desktop, the turn key pinned to its organization.
+
+    Publishing and comments keep ``provider_api_key_str`` (the session token).
+    """
+    from cowork.common.settings import runtime_credential
+
+    if provider == Provider.MINDS_CLOUD:
+        if runtime_credential.get_minds_credential() is not None:
+            return runtime_credential.get_inference_credential() or ""
+        if getattr(settings, "_runtime_minds_credential", False):
+            # Signed out since these settings loaded: never the login token they copied, only a stored key.
+            stored = getattr(settings, "_stored_minds_api_key", None)
+            return stored.get_secret_value() if stored else ""
+    return provider_api_key_str(settings, provider)
+
+
 def _defaults_with_declared(
     role: str, compiled: dict[str, str], declared: dict[str, str]
 ) -> dict[str, str]:
@@ -394,7 +411,7 @@ ORG = _OrgScoped()
 class _OperatorPinned:
     """Annotated marker: the operator sets this for the whole deployment (the
     model, its endpoint, memory and cost, and how the agent acts: act_first,
-    proactive_dashboards), so a personal partition reads and
+    proactive_dashboards, inline_visuals), so a personal partition reads and
     writes it on the global row and never keeps a row of its own. SecretStr
     credentials are pinned regardless. Read by setting_is_operator_pinned."""
 
@@ -508,19 +525,19 @@ SETTING_ENV_ALIASES: dict[str, str] = {
 ENV_ALIAS_TO_SETTING: dict[str, str] = {v: k for k, v in SETTING_ENV_ALIASES.items()}
 
 
-def normalize_provider_value(val: str, *, minds_key_present: bool) -> str:
+def normalize_provider_value(val: str, *, minds_key_present: bool, minds_endpoint: bool = True) -> str:
     """Translate a .env / UI provider string to the DB ``Provider`` enum value.
 
     The single home for the hyphen→underscore canonicalization plus the
-    "a Minds key is present, so ``openai-compatible`` really means
-    ``minds_cloud``" heuristic. This was reimplemented in
+    legacy ``openai-compatible`` spelling of ``minds_cloud``. Desktop imports
+    also check which endpoint the role uses. This was reimplemented in
     ``migrations._normalize_provider_value``, the client's ``syncSettings.ts``,
     and ``settingsTransform.js`` — three copies that could disagree, silently
     routing a provider to the wrong client (the inverse direction, DB→UI, is
     ``Provider.ui_value``).
     """
     canonical = val.replace("-", "_")
-    if canonical == Provider.OPENAI_COMPATIBLE.value and minds_key_present:
+    if canonical == Provider.OPENAI_COMPATIBLE.value and minds_key_present and minds_endpoint:
         return Provider.MINDS_CLOUD.value
     return canonical
 
@@ -909,6 +926,17 @@ class UserSettings(Settings):
             "stopping to ask. Turn off for a more cautious, ask-first agent."
         ),
     )
+    # ENG-4904: anton teaches chart blocks, inline artifacts and widgets
+    # (ENG-4684) only where the host declares `inline_visuals`. The Cowork chat
+    # draws them, so on by default; off, none of it reaches the agent's loop.
+    inline_visuals: Annotated[bool, PINNED] = Field(
+        default=True,
+        title="Inline charts and widgets",
+        description=(
+            "Let the agent draw charts, diagrams and small interactive pages inside its "
+            "replies. Turn off to keep replies to text, tables and full artifacts."
+        ),
+    )
     # One switch for every call to Jev on MindsHub: the route gate (jev_route)
     # and anton's completion check (verifier_jev, overlaid in anton_harness).
     # Off is the opt-out for organizations that cannot send conversation text
@@ -1147,9 +1175,10 @@ class UserSettings(Settings):
     # (org, user) scope in org mode. Auth resolves the org, workspace and team
     # model rules for each caller, so one member's restricted models are not
     # another's, and the org-wide `minds_model_enabled` above leaves them out.
-    # Only the org-mode listing writes it (`persist_org_model_availability`); a
-    # desktop install has one member and keeps its restrictions in
-    # `minds_model_enabled`.
+    # A listing writes it in both modes (`persist_member_restrictions`). A
+    # desktop install has one member and also keeps its restrictions as `False`
+    # in `minds_model_enabled`; it stores the list so a failed listing can still
+    # say a model is restricted.
     minds_model_restricted: Annotated[str, PINNED] = Field(
         default="[]",
         title="MindsHub Models Restricted For You",
@@ -1283,10 +1312,10 @@ class UserSettings(Settings):
     def _minds_restricted_ids(self) -> frozenset[str]:
         """The model ids this member's model rules restrict, or an empty set.
 
-        Sourced from ``minds_model_restricted``, which only the org-mode listing
-        writes. A value that is not a JSON list of non-empty strings reads as
-        empty: an unreadable restriction list must not lock models it never
-        named.
+        Sourced from ``minds_model_restricted``, which a listing writes
+        (``persist_member_restrictions``). A value that is not a JSON list of
+        non-empty strings reads as empty: an unreadable restriction list must
+        not lock models it never named.
         """
         try:
             raw = json.loads(self.minds_model_restricted or "[]")
@@ -1688,7 +1717,7 @@ def setting_is_operator_pinned(key: str) -> bool:
     """True for a key the operator sets for the whole deployment: the model and
     provider choices, their endpoints and credentials, memory, the per-turn
     budgets and the switch that applies them, and how the agent acts
-    (act_first, proactive_dashboards).
+    (act_first, proactive_dashboards, inline_visuals).
     SecretStr credentials are pinned structurally; other fields iff
     tagged with the PINNED marker. A personal partition resolves these from the
     global row, then the environment, and ignores a row of its own

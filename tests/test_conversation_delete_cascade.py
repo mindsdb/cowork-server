@@ -711,14 +711,9 @@ def test_delete_conversation_leaves_another_conversations_run_alone(session):
 
 
 def _fk_enforcing_engine():
-    """A throwaway engine that enforces foreign keys, which the shared test
-    database deliberately does not.
-
-    This is the only way the unit suite sees what cloud Postgres sees. It must
-    stay local to this test: the shared conftest engine has tests that rely on
-    enforcement being off, notably the two project-delete fault-injection tests
-    above, which leave a live conversation under a deleted project on purpose.
-    """
+    """A throwaway in-memory engine that enforces foreign keys, as the app's
+    engine does, so a test can build rows it then deletes without touching
+    the shared test database."""
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )

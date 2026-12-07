@@ -12,22 +12,18 @@ The marker's name is shared with the desktop app (``pending-credential-clear.ts`
 from __future__ import annotations
 
 import logging
-import time
 from pathlib import Path
 
 from sqlalchemy.engine import make_url
 from sqlmodel import Session
 
+from cowork.common.paths import retry_while_file_is_held
 from cowork.db.session import get_engine
 from cowork.services.settings import SettingService
 
 logger = logging.getLogger(__name__)
 
 PENDING_CLEAR_MARKER = ".pending-credential-clear"
-
-# Windows antivirus and indexers hold a just-written file open for a moment.
-_UNLINK_ATTEMPTS = 5
-_UNLINK_RETRY_S = 0.2
 
 
 class PendingCredentialClearFailed(RuntimeError):
@@ -59,14 +55,7 @@ def _unlink_marker(marker: Path) -> None:
     Raises:
         OSError: The last failure, when every attempt failed.
     """
-    for attempt in range(_UNLINK_ATTEMPTS):
-        try:
-            marker.unlink(missing_ok=True)
-            return
-        except OSError:
-            if attempt == _UNLINK_ATTEMPTS - 1:
-                raise
-            time.sleep(_UNLINK_RETRY_S)
+    retry_while_file_is_held(operation=lambda: marker.unlink(missing_ok=True))
 
 
 def consume_pending_credential_clear(database_uri: str, tenancy_mode: str) -> bool:

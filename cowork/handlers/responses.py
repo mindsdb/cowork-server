@@ -27,11 +27,12 @@ from cowork.common.settings.user_settings import (
     Provider,
     UserSettings,
     get_user_settings,
+    inference_api_key_str,
     provider_api_key,
-    provider_api_key_str,
     use_settings_scope,
     use_turn_settings,
 )
+from cowork.db.foreign_keys import refused_by_foreign_key
 from cowork.db.units import (
     FilesystemBusy,
     TurnEndRecord,
@@ -63,7 +64,7 @@ from cowork.handlers.response_routing import (
 )
 from cowork.harnesses.anton_harness.agent_files import AgentFiles
 from cowork.harnesses.anton_harness.figure_sources import has_figures
-from cowork.harnesses.memory.policy import memory_policy
+from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.schemas.figure_sources import EarlierAnswer, FigureSources
 from cowork.harnesses.anton_harness.stream_formatter import (
     ConnectorDrafted,
@@ -101,8 +102,10 @@ from cowork.turnqueue.redis_client import (
     get_redis,
 )
 from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_block
+from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
+from cowork.turnqueue.schedule_tools import RemoteScheduleTools, start_remote_schedule_tools
 from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
 from cowork.schemas.responses import (
     Content,
@@ -194,11 +197,16 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+# Every block the server puts ahead of what the person typed: the doc ones
+# and a scheduled run's clock.
+_TURN_CONTEXT_PREFIXES = (*CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>")
+
+
 def _typed_text(blocks: list[dict]) -> str:
     """What the person typed, without the blocks the client puts ahead of it:
     the doc open beside the chat and the Output: Doc choice. Empty when they
     typed nothing ("Edit with agent")."""
-    own = [b for b in blocks if b.get("type") == "text" and not str(b.get("text", "")).startswith(CONTEXT_PREFIXES)]
+    own = [b for b in blocks if b.get("type") == "text" and not str(b.get("text", "")).startswith(_TURN_CONTEXT_PREFIXES)]
     return prompt_text(own)
 
 
@@ -207,7 +215,7 @@ def _pod_input_text(blocks: list[dict]) -> str:
     typed text, each text block is its own paragraph, as the in-process
     harness sees them; otherwise the same text prompt_text gives."""
     texts = [b for b in blocks if b.get("type") == "text"]
-    if any(str(b.get("text", "")).startswith(CONTEXT_PREFIXES) for b in texts):
+    if any(str(b.get("text", "")).startswith(_TURN_CONTEXT_PREFIXES) for b in texts):
         return "\n\n".join(b["text"] for b in texts)
     return prompt_text(blocks)
 
@@ -524,12 +532,13 @@ class _TurnStart:
     conversation_id: UUID
     turn_id: int
     # The gate's history: user and assistant rows, oldest first, at most
-    # ANSWER_HISTORY_MESSAGES. Empty when the turn's shape or an
-    # always-on skill skips the gate, and None when the history or always-on
-    # read failed, which sends the turn to the agent.
+    # ANSWER_HISTORY_MESSAGES. Empty when the turn's shape skips the gate or
+    # an always-on turn shows no first take, and None when the history or
+    # always-on read failed, which sends the turn to the agent.
     gate_rows: list[Message] | None
     # Whether an always-on skill reaches the turn (has_always_on_skills),
     # which sends it to the agent: the gate's answer would not follow it.
+    # Its history is still read when it shows a first take.
     always_on_skills: bool = False
     # An always-on row exists and the gate could run: whether one reaches the
     # turn takes its SKILL.md, read after this unit on the file store's
@@ -784,15 +793,26 @@ def _save_remote_question(
     so a refresh mid-turn shows it while replayed history
     (get_ordered_messages) leaves it out. None when the turn was deleted
     while this unit waited for a connection: its row would land in the
-    history the delete cut. A turn handed over by a direct answer reuses the
-    question that producer already saved."""
+    history the delete cut. None too when the whole conversation was deleted
+    by then, which the messages table's foreign key refuses: the question has
+    nowhere to go. A turn handed over by a direct answer reuses the question
+    that producer already saved."""
     if lifecycle.discarded:
         return None
     if lifecycle.question_id is not None:
         return lifecycle.question_id
-    lifecycle.question_id = ConversationService(session).save_user_message(
-        conversation_id, content, pending=True,
-    ).id
+    try:
+        saved = ConversationService(session).save_user_message(conversation_id, content, pending=True)
+    except IntegrityError as exc:
+        if not refused_by_foreign_key(exc):
+            raise
+        session.rollback()
+        logger.warning(
+            "[responses] the conversation was deleted before the question was saved; the question is dropped",
+            extra={"event": "turn_row_dropped", "step": "save_question", **log_context(conversation_id=conversation_id)},
+        )
+        return None
+    lifecycle.question_id = saved.id
     return lifecycle.question_id
 
 
@@ -927,6 +947,7 @@ class ResponsesHandler:
     # Same reason: no language line unless a request named one.
     ui_locale: str | None = None
     schedule_id: str | None = None
+    schedule_timezone: str | None = None
 
     def __init__(
         self,
@@ -936,6 +957,7 @@ class ResponsesHandler:
         mindshub_bearer: str = "",
         ui_locale: str | None = None,
         schedule_id: str | None = None,
+        schedule_timezone: str | None = None,
     ) -> None:
         self.principal = principal
         # The app's language, normalized from X-Cowork-UI-Locale
@@ -967,6 +989,9 @@ class ResponsesHandler:
         # read from the request or the conversation: a person chatting in a
         # run's conversation makes ordinary edits.
         self.schedule_id = schedule_id
+        # The run's schedule's time zone, so the turn is told the task's
+        # local date and time. Set by the scheduler only, like schedule_id.
+        self.schedule_timezone = schedule_timezone
         # The instant first take, started beside the gate by
         # _route_request and handed to the turn's producer if it delegates.
         self.first_take: FirstTake | None = None
@@ -1008,18 +1033,6 @@ class ResponsesHandler:
         from cowork.services.content_safety import check_request
         await check_request(request, scope=self.scope)
 
-        # "memory": "off" runs the turn as MEMORY_ENABLED=false would. On a
-        # deployment where that still reads stored memory (memory_policy: the
-        # desktop), the question is refused rather than answered from memory.
-        if request.memory == "off" and not memory_policy(memory_enabled=False).off:
-            raise HTTPException(
-                status_code=501,
-                detail=(
-                    "This deployment can't keep one question from reading memory. "
-                    'Retry the request without "memory": "off".'
-                ),
-            )
-
         # Identity + the running build into the run's trace metadata;
         # server-derived keys win. The build stamp (ENG-1279) is what lets a
         # metric be attributed to a release instead of to a date on which
@@ -1058,8 +1071,9 @@ class ResponsesHandler:
             ),
             scope=self.scope,
         )
+        first_take = bool(request.stream) and self.interactive and start.settings.first_take_enabled
         if start.always_on_unread:
-            start = await self._settle_always_on(start)
+            start = await self._settle_always_on(start, read_history=first_take)
         has_files = start.attached_files
         if not has_files and start.project_path and start.gate_rows is not None and not start.always_on_skills:
             has_files = await self._project_has_files(start.project_path)
@@ -1107,6 +1121,11 @@ class ResponsesHandler:
         if request.browser == "off":
             off["browser_enabled"] = False
         turn_settings = start.settings.model_copy(update=off) if off else start.settings
+        # Read once, here, and threaded through: a direct call to the
+        # remote producer (tests included) has no ambient settings to read.
+        memory_off = memory_reads_off(
+            memory_enabled=turn_settings.memory_enabled, memory_mode=turn_settings.memory_mode,
+        )
         with use_turn_settings(self.scope, turn_settings):
             try:
                 route, turn_llm = await self._route_request(
@@ -1120,7 +1139,7 @@ class ResponsesHandler:
                     is_comparison_side=start.comparison_pin is not None,
                     is_pinned_schedule=self.schedule_id is not None and request.model is not None,
                     trace_metadata=trace_metadata,
-                    first_take=bool(request.stream) and self.interactive,
+                    first_take=first_take,
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
                     doc_open=_turn_has_doc(request, remote_docs=remote_docs),
                 )
@@ -1269,6 +1288,7 @@ class ResponsesHandler:
                         trace_metadata=metadata,
                         turn_llm=turn_llm,
                         first_take=first_take,
+                        memory_off=memory_off,
                         docs=_client_shows_docs(request),
                         remote_docs=remote_docs,
                     )
@@ -1451,6 +1471,17 @@ class ResponsesHandler:
                 reasoning_effort=request.reasoning_effort,
             )
 
+        # MindsHub mode (ENG-4943): a conversation in a project its owner
+        # stopped sharing with this person takes no more turns there. Their
+        # next project listing gives it back to their own personal-<project>.
+        from cowork.services.project_access import has_lost_access, visibility_applies
+
+        if visibility_applies(session.scope) and has_lost_access(session, conversation.project_id):
+            raise HTTPException(
+                status_code=404,
+                detail="This conversation's project is no longer shared with you",
+            )
+
         conversation_id = conversation.id
         side = ComparisonService(session).contained_side(conversation)
         comparison_pin = _ComparisonPin(side.model, side.reasoning_effort) if side is not None else None
@@ -1465,8 +1496,8 @@ class ResponsesHandler:
         # this is a stable per-conversation index for the buffer file.
         turn_id = conversation_service.message_count(conversation)
 
-        # Shape checks first, then the always-on skills: a turn the gate
-        # cannot route skips the history read, as _route_request skips the gate.
+        # Shape checks first, then the always-on skills: a turn whose shape the
+        # gate cannot route skips the history read, as _route_request skips the gate.
         has_non_text_input = any(block.get("type") != "text" for block in harness_input)
         gate_rows: list[Message] | None = []
         always_on_unread = False
@@ -1508,11 +1539,12 @@ class ResponsesHandler:
             comparison_pin=comparison_pin,
         )
 
-    async def _settle_always_on(self, start: _TurnStart) -> _TurnStart:
+    async def _settle_always_on(self, start: _TurnStart, *, read_history: bool) -> _TurnStart:
         """``start`` once its always-on read is done: whether an always-on
         skill reaches the turn, which parses SKILL.md and so runs as a unit on
-        the file store's threads (run_efs_unit), then, when none does, the
-        gate's history in a database unit, as _read_turn_start reads it."""
+        the file store's threads (run_efs_unit), then the gate's history in a
+        database unit, as _read_turn_start reads it. A turn an always-on skill
+        reaches reads its history only for the first take (`read_history`)."""
         reaches = await run_efs_unit(
             partial(self._reads_always_on_skills, conversation_id=start.conversation_id), scope=self.scope
         )
@@ -1520,12 +1552,12 @@ class ResponsesHandler:
             # The read failed: the turn goes to the agent as when the history
             # read fails.
             return replace(start, gate_rows=None, always_on_unread=False)
-        if reaches:
+        if reaches and not read_history:
             return replace(start, gate_rows=[], always_on_skills=True, always_on_unread=False)
         gate_rows = await run_db(
             partial(self._read_gate_rows, conversation_id=start.conversation_id), scope=self.scope
         )
-        return replace(start, gate_rows=gate_rows, always_on_unread=False)
+        return replace(start, gate_rows=gate_rows, always_on_skills=reaches, always_on_unread=False)
 
     def _reads_always_on_rows(self, session: ScopedSession, *, conversation_id: UUID) -> bool | None:
         """Whether any skill_access row of the org is always on in MindsHub
@@ -1645,8 +1677,10 @@ class ResponsesHandler:
 
         `gate_rows` is the history handle()'s first unit read for the gate
         (see _TurnStart). `has_always_on_skills` delegates the turn without a
-        gate call: an always-on skill applies to every answer, and only the
-        agent's prompt carries it. `has_files` goes to decide_route.
+        gate or Jev call: an always-on skill applies to every answer, and only
+        the agent's prompt carries it. With `first_take`, the take still
+        starts and the key is minted for the turn to reuse; without it,
+        nothing is minted. `has_files` goes to decide_route.
 
         The composer's per-conversation model pick (`request.model`) is
         deliberately not passed down: it drives Anton's turn, not the gate
@@ -1666,7 +1700,7 @@ class ResponsesHandler:
         )
         if reason:
             return RouteDecision(route=DELEGATED_AGENTIC, reason=reason), None
-        if has_always_on_skills:
+        if has_always_on_skills and not first_take:
             return RouteDecision(route=DELEGATED_AGENTIC, reason="always_on_skills"), None
         if gate_rows is None:
             # The history read failed. Like any other gate failure, the turn
@@ -1727,6 +1761,10 @@ class ResponsesHandler:
                             },
                             ui_locale=self.ui_locale,
                         )
+                    if has_always_on_skills:
+                        # The take is a placeholder, never saved, so it may
+                        # ignore the skill; the gate's answer may not.
+                        return RouteDecision(route=DELEGATED_AGENTIC, reason="always_on_skills"), turn_llm
                     trace_token = set_trace_context(TraceContext(
                         session_id=str(conversation_id),
                         harness=self.harness_name,
@@ -1839,7 +1877,8 @@ class ResponsesHandler:
             if block.get("base_url") and block.get("api_key"):
                 target = jev_route.JevTarget.mindshub(block["base_url"], block["api_key"])
             else:
-                key = provider_api_key_str(settings, Provider.MINDS_CLOUD)
+                # The key turns bill with, so a desktop's decision bills its pinned organization.
+                key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
                 if not key:
                     return None
                 target = jev_route.JevTarget.mindshub(minds_chat_base_url(settings.minds_url), key)
@@ -2515,6 +2554,7 @@ class ResponsesHandler:
         lifecycle: TurnLifecycle | None = None,
         turn_llm: dict | None = None,
         first_take: FirstTake | None = None,
+        memory_off: bool = False,
         docs: bool = False,
         remote_docs: bool = False,
     ):
@@ -2529,6 +2569,10 @@ class ResponsesHandler:
         either producer from persisting into truncated history; it defaults to
         a fresh one so a directly-called producer (tests) still has a flag to
         read.
+
+        `memory_off` is handle()'s own read of this turn's settings
+        (memory_reads_off), not re-read inside the remote producer: a direct
+        call to it, in tests among others, carries no ambient settings.
 
         `docs` reaches only the in-process turn. A remote turn's pod gets the
         doc tools when `remote_docs` says so (ResponsesHandler._remote_docs).
@@ -2551,6 +2595,7 @@ class ResponsesHandler:
                 turn_llm=turn_llm,
                 disabled=disabled,
                 first_take=first_take,
+                memory_off=memory_off,
                 # What the person typed, without the doc blocks ahead of it:
                 # the turn's question and its revision labels read this.
                 question_text=_typed_text(harness_input),
@@ -2779,7 +2824,7 @@ class ResponsesHandler:
             return None
         try:
             settings = get_user_settings(session.scope)
-            if not settings.memory_enabled or settings.memory_mode == "off":
+            if memory_reads_off(memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode):
                 logger.info("[responses] memory is off; dropped %d memory entr(ies) for conversation %s",
                             len(entries), conv_id, extra=log_context(conversation_id=conv_id))
                 return
@@ -2987,6 +3032,7 @@ class ResponsesHandler:
         disabled: list[dict] | None = None,
         reasoning_effort: str | None = None,
         first_take: FirstTake | None = None,
+        memory_off: bool = False,
         remote_docs: bool = False,
         question_text: str | None = None,
     ) -> None:
@@ -3025,6 +3071,7 @@ class ResponsesHandler:
         failure: dict = {}
         # The pod's doc tools, run here, when the request's remote_docs gives them.
         doc_tools: RemoteDocTools | None = None
+        schedule_tools: RemoteScheduleTools | None = None
         # Resolved once, up front — not left for stream_remote_replies to mint
         # internally on a None — so every failure branch below (classified or
         # not) can attach the SAME id a support/log lookup would use. Each of
@@ -3390,7 +3437,7 @@ class ResponsesHandler:
                 await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
 
         async def replies_as_stream_events():
-            nonlocal turn_artifacts, doc_tools
+            nonlocal turn_artifacts, doc_tools, schedule_tools
             from anton.core.llm.provider import StreamTaskProgress, StreamTextDelta
             from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
             from cowork.services.task_objects import (
@@ -3408,7 +3455,7 @@ class ResponsesHandler:
             # The project's memory it reads lives on the file store, so the
             # seed is read in a unit on the file store's threads.
             seed = await run_efs_unit(
-                partial(self._read_remote_turn_inputs, conv_id=conv_id, with_memory=True), scope=scope
+                partial(self._read_remote_turn_inputs, conv_id=conv_id, with_memory=not memory_off), scope=scope
             )
             # The skills the caller sees, the pod's whole recallable set
             # (remote_turn_skills); empty when they see none. It seeds the
@@ -3472,6 +3519,21 @@ class ResponsesHandler:
                     creator=artifacts.creator,
                     files=seed.files,
                 )
+            # Every change to a scheduled task waits on a card the user confirms,
+            # so the tools exist only where someone can: not in a scheduled run
+            # (a task must not rewrite itself unattended) or with questions off.
+            # Channel turns never come through this handler.
+            if self.interactive and self.schedule_id is None and get_app_settings().ask_user_enabled:
+                schedule_tools = start_remote_schedule_tools(
+                    scope=scope,
+                    correlation_id=corr,
+                    conversation_id=str(conv_id),
+                    project_id=UUID(seed.workspace.project_id) if seed.workspace is not None else None,
+                )
+            host_tools = [
+                *(doc_tools.specs if doc_tools is not None else ()),
+                *(schedule_tools.specs if schedule_tools is not None else ()),
+            ]
             # A pod left without its doc tools gets what a turn without docs gets:
             # the typed text, without the doc blocks that tell it to call them.
             pod_input = question if remote_docs and doc_tools is None and question else input_text
@@ -3507,6 +3569,7 @@ class ResponsesHandler:
                 # a bounded, sheddable wire block. Skills travel as the
                 # caller's whole recallable set (remote_turn_skills).
                 memory=seed.memory,
+                memory_off=memory_off,
                 skills=with_docs_skill(skills) if doc_tools is not None else skills,
                 workspace=seed.workspace,
                 started_at=seed.started_at,
@@ -3522,8 +3585,9 @@ class ResponsesHandler:
                 # viewer (ENG-4227); the producer sends it only with
                 # interactive, whose stdin the answer comes back on.
                 preview_checks=self.interactive and self.schedule_id is None,
-                # The doc tools this server runs for the pod (cowork/docs/remote.py).
-                host_tools=doc_tools.specs if doc_tools is not None else None,
+                # The tools this server runs for the pod: docs (cowork/docs/remote.py)
+                # and scheduled tasks (cowork/turnqueue/schedule_tools.py).
+                host_tools=host_tools or None,
                 # This handler serves the cowork UI (scheduled turns show
                 # there too), which renders a tool's message whether or
                 # not it can answer questions. Channel turns build their
@@ -3573,7 +3637,9 @@ class ResponsesHandler:
                         open_questions.clear()
                     if step == HOST_TOOL_CALL_STEP:
                         # Runs as a task of its own, so this loop goes on reading Stop and liveness.
-                        if doc_tools is not None:
+                        if schedule_tools is not None and data.get("tool") in schedule_tools.names:
+                            schedule_tools.runner.start(data)
+                        elif doc_tools is not None:
                             # The turn end records nothing for a workspace that is not
                             # persistent, so a write would go unclaimed: refuse it at once
                             # rather than let the pod wait out its timeout. Reads still run.
@@ -3656,10 +3722,14 @@ class ResponsesHandler:
                 elif kind == "turn_completed":
                     # `break`, not `return`: the record/publish/card block
                     # below must still run on a clean finish.
+                    if schedule_tools is not None:
+                        schedule_tools.close()
                     completed_cleanly = True
                     pod_touched = tracked_artifacts_from_reply(data)
                     break
                 elif kind == "turn_failed":
+                    if schedule_tools is not None:
+                        schedule_tools.close()
                     if await _remote_cancel_confirmed(data.get("error"), corr):
                         cause = await _remote_cancel_cause(corr)
                         if cause == STALLED_CANCEL_REASON:
@@ -3814,6 +3884,8 @@ class ResponsesHandler:
 
             await run_to_completion(fail())
         except asyncio.CancelledError:
+            if schedule_tools is not None:
+                schedule_tools.close()
             if lifecycle.discarded:
                 # Same reasoning as _run_turn's discarded branch — see there.
                 # The artifacts the pod wrote are still recorded, as the
@@ -3873,6 +3945,9 @@ class ResponsesHandler:
             if doc_tools is not None:
                 # Whichever way the turn ended, nothing more goes to its pod.
                 doc_tools.runner.close()
+            if schedule_tools is not None:
+                # An open confirmation card stops waiting: nothing unconfirmed is saved.
+                schedule_tools.close()
             await _seal_unterminated_buffer(
                 buffer, lifecycle, conv_id, request_id=corr
             )
@@ -4606,6 +4681,12 @@ class ResponsesHandler:
                 blocks.append({"type": "text", "text": doc_context_block(request.doc_context.model_dump(exclude_none=True))})
             if request.output == "doc":
                 blocks.append({"type": "text", "text": DOC_OUTPUT_NOTE})
+
+        if self.schedule_timezone is not None:
+            blocks.append({
+                "type": "text",
+                "text": run_clock_block(self.schedule_timezone, datetime.now(timezone.utc)),
+            })
 
         # Extract text input
         if isinstance(request.input, str):

@@ -11,6 +11,7 @@ from uvicorn.lifespan.on import LifespanOn
 
 from cowork import server
 from cowork.api.v1.endpoints.health import health
+from cowork.common import paths
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import invalidate_user_settings_cache
 from cowork.db.migrations import run_schema_migrations
@@ -78,6 +79,19 @@ def test_org_tenancy_ignores_the_marker(store):
     assert marker.exists()
 
 
+def test_desktop_keeps_its_launch_host_after_a_pending_clear(store, private_inference_launch, monkeypatch):
+    database_uri, marker = store
+    monkeypatch.setenv("MINDS_URL", "https://previous.example")
+    with Session(get_engine(database_uri)) as session:
+        session.add(Setting(key="minds_url", value="https://saved.example"))
+        session.commit()
+    marker.touch()
+    assert consume_pending_credential_clear(database_uri, "local")
+    assert "minds_url" not in _keys(database_uri)
+    with Session(get_engine(database_uri)) as session:
+        assert SettingService(session).load().minds_url == private_inference_launch
+
+
 def test_failed_clear_keeps_the_marker_and_the_next_start_finishes_it(store, monkeypatch):
     database_uri, marker = store
     marker.touch()
@@ -109,7 +123,7 @@ def test_a_transient_unlink_failure_is_retried(store, monkeypatch):
         return real_unlink(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", flaky_unlink)
-    monkeypatch.setattr(pcc, "_UNLINK_RETRY_S", 0)
+    monkeypatch.setattr(paths, "_HELD_FILE_RETRY_S", 0)
 
     assert consume_pending_credential_clear(database_uri, "local") is True
     assert not marker.exists()
@@ -123,7 +137,7 @@ def test_a_marker_that_cannot_be_removed_fails_the_start(store, monkeypatch):
         raise PermissionError("in use")
 
     monkeypatch.setattr(Path, "unlink", stuck_unlink)
-    monkeypatch.setattr(pcc, "_UNLINK_RETRY_S", 0)
+    monkeypatch.setattr(paths, "_HELD_FILE_RETRY_S", 0)
 
     with pytest.raises(PendingCredentialClearFailed):
         consume_pending_credential_clear(database_uri, "local")
