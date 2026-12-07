@@ -141,6 +141,25 @@ def test_org_defaults_keep_the_free_model_when_only_the_wallet_locks_it(monkeypa
     assert s.planning_model == MINDS_FREE_MODEL
 
 
+def test_org_defaults_keep_a_disabled_free_model_that_zdr_does_not_block(monkeypatch):
+    # A spent free allowance keeps its top-up path instead of billing the first paid model.
+    _mode(monkeypatch, "org")
+    s = _minds(minds_model_enabled=json.dumps({MINDS_FREE_MODEL: False, ZDR_MODEL: True}))
+    assert s.planning_model == s.coding_model == s.router_model == MINDS_FREE_MODEL
+
+
+@pytest.mark.parametrize("mode", ["org", "local"])
+def test_when_every_served_model_is_blocked_none_is_handed_out(monkeypatch, mode):
+    # No default to refuse every turn: the "select a model" gate, and a stored pin is kept.
+    _mode(monkeypatch, mode)
+    every = json.dumps([MINDS_FREE_MODEL, ZDR_MODEL])
+    assert us._first_available_model(json.loads(LOCKED), [MINDS_FREE_MODEL, ZDR_MODEL]) is None
+    if mode == "org":
+        assert _minds(minds_model_enabled=LOCKED, minds_model_zdr_blocked=every).planning_model is None
+    s = _minds(router_model=MINDS_FREE_MODEL, minds_model_enabled=LOCKED, minds_model_zdr_blocked=every)
+    assert s.resolved_router_model == MINDS_FREE_MODEL
+
+
 def test_an_enabled_model_still_wins_over_any_fallback(monkeypatch):
     _mode(monkeypatch, "org")
     enabled = json.dumps({MINDS_FREE_MODEL: False, ZDR_MODEL: True})

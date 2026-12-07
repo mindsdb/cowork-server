@@ -206,19 +206,18 @@ def _id_set(stored: str | None) -> frozenset[str]:
 def _first_available_model(
     enabled_map: dict[str, bool], blocked: Collection[str] = frozenset()
 ) -> str | None:
-    """First enabled model in map order, else the first served one, else None.
+    """First enabled model in map order, else the first served one not blocked, else None.
 
     The map lists the full ``/v1/models`` catalogue in the gateway's ranking, so
     its first enabled entry is the affordable baseline; when nothing is enabled the
     first key is still a served (locked) model — recoverable via top-up, unlike a
     retired id that 404s every turn. Empty map → None. A ``blocked`` id (zero
-    data retention) is never unlocked by a top-up, so a locked pick skips it.
+    data retention) is never unlocked by a top-up, so a locked pick skips it,
+    and a map where every served id is blocked → None.
     """
-    if not enabled_map:
-        return None
     return next(
         (m for m, en in enabled_map.items() if en),
-        next((m for m in enabled_map if m not in blocked), next(iter(enabled_map))),
+        next((m for m in enabled_map if m not in blocked), None),
     )
 
 
@@ -244,9 +243,9 @@ def _enabled_aware_default(
     minds-cloud: direct (BYOK) providers have no such availability map.
 
     Org mode requires the same positive evidence, but falls back to
-    MINDS_FREE_MODEL instead, so a credit-less org isn't charged. When the map
-    marks the free model itself disabled (e.g. zero data retention blocks it),
-    org mode takes the first enabled model instead.
+    MINDS_FREE_MODEL instead, so a credit-less org isn't charged. When zero data
+    retention blocks the free model, org mode takes the first allowed model, or
+    None when every served model is blocked.
     """
     default = defaults.get(provider_value)
     if provider_value != Provider.MINDS_CLOUD.value:
@@ -254,17 +253,14 @@ def _enabled_aware_default(
     if get_app_settings().tenancy_mode == "org":
         if default is not None and enabled_map.get(default) is True:
             return default
-        # A disabled free model would be refused every call (ZDR blocks it).
-        if enabled_map.get(MINDS_FREE_MODEL) is False:
-            enabled = next((m for m, en in enabled_map.items() if en), None)
-            if enabled is not None:
-                return enabled
         # Free model, unless a known catalogue no longer serves it (retired, 404s
         # every turn) or zero data retention refuses it: then hand out a served model.
         if enabled_map and (MINDS_FREE_MODEL not in enabled_map or MINDS_FREE_MODEL in blocked):
             served = _first_available_model(enabled_map, blocked)
             if served is not None:
                 return served
+            if MINDS_FREE_MODEL in blocked:
+                return None  # Every served model is blocked: the "select a model" gate.
         return MINDS_FREE_MODEL
     return _availability_adjusted(default, enabled_map, blocked)
 
@@ -387,7 +383,7 @@ def _resolved_model(
                 # 404s every turn with no recovery, so hand out a served model
                 # instead of a dead id. A blocked pin is refused for good too.
                 if bare not in enabled or bare in blocked:
-                    return _first_available_model(enabled, blocked)
+                    return _first_available_model(enabled, blocked) or user_model
         return user_model
     # No explicit choice (or provider switched): the resolved provider's default,
     # availability-adjusted. openai-compatible has no default -> None, so the

@@ -177,11 +177,11 @@ class TestOrgModeCreditAwareDefaults:
         assert s.resolved_coding_model == "sonnet"
         assert s.resolved_router_model == "sonnet"
 
-    def test_org_gate_leaves_a_disabled_free_model(self, org_mode):
-        # Zero data retention disables the free model. The gate has no wallet-aware
-        # pass, so the default fill itself must move to an enabled model.
+    def test_org_gate_leaves_a_zdr_blocked_free_model(self, org_mode):
+        # The gate has no wallet-aware pass, so the default fill itself must move to an enabled model.
         s = _settings(
-            minds_model_enabled=json.dumps({MINDS_FREE_MODEL: False, "kimi": True, "sonnet": True})
+            minds_model_enabled=json.dumps({MINDS_FREE_MODEL: False, "kimi": True, "sonnet": True}),
+            minds_model_zdr_blocked=json.dumps([MINDS_FREE_MODEL]),
         )
         assert s.planning_model == "kimi"
         assert s.router_model == "kimi"
