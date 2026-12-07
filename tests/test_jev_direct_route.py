@@ -328,6 +328,19 @@ async def test_turn_gate_reads_no_zdr_for_the_llm_gate_or_jev_off(monkeypatch, s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("on", "expected"), [(True, "zdr_on"), (False, None)])
+async def test_turn_gate_skips_the_llm_gate_on_mindshub_under_zdr(monkeypatch, on, expected):
+    # Turns answer elsewhere but the LLM gate's model is on MindsHub, which ZDR refuses.
+    handler = _gate(monkeypatch, _settings(planning=Provider.ANTHROPIC, router=Provider.MINDS_CLOUD), stored_key="k")
+    asked = _zdr(monkeypatch, on)
+
+    jev, may_fall_back = await handler._turn_gate(None)
+
+    assert (jev, may_fall_back) == (expected, None)
+    assert asked == ["k"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("on", [True, False])
 async def test_turn_gate_keeps_the_orgs_own_model_but_not_the_llm_fallback_under_zdr(monkeypatch, on):
     handler = _gate(monkeypatch, _settings(own=_OWN), stored_key="k")

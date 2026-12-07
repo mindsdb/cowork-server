@@ -1867,13 +1867,19 @@ class ResponsesHandler:
 
     async def _turn_gate(self, turn_llm: dict | None):
         """`_jev_gate` with the organization's ZDR applied, plus whether a failed
-        decision may fall back to the LLM gate (None: it may). Jev under ZDR is
-        "zdr_on"; the org's own model keeps deciding, but not the MindsHub LLM gate."""
+        decision may fall back to the LLM gate (None: it may). Jev, or the LLM gate on
+        MindsHub, under ZDR is "zdr_on"; the org's own model keeps deciding."""
         settings = await run_on_unit_threads(partial(get_user_settings, self.scope))
         jev = self._jev_gate(turn_llm, settings)
-        if not callable(jev):
-            return jev, None
         mode = jev_route.gate_mode(settings)
+        if not callable(jev):
+            # The LLM gate on MindsHub: ZDR refuses its model, as in "own" mode's fallback.
+            if (
+                mode == "llm" and settings.resolved_router_provider is Provider.MINDS_CLOUD
+                and await self.zdr_on(turn_llm, settings)
+            ):
+                return "zdr_on", None
+            return jev, None
         if mode == "jev":
             return ("zdr_on" if await self.zdr_on(turn_llm, settings) else jev), None
         if mode == "own" and settings.resolved_router_provider is Provider.MINDS_CLOUD:
