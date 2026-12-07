@@ -30,6 +30,9 @@ deployment:
   datasourceCapabilities: '{"manifest_version": 1, "enabled": ["mysql:host-password", "postgres:host-port"]}'
   # Members' custom API connections on their turns. Rollback removes this line.
   customApiTurnsEnabled: "true"
+  # Members' custom MCP servers on their turns, last of the three custom MCP
+  # switches, after auth's and the gateway's. Rollback removes this line.
+  customMcpTurnsEnabled: "true"
 
   ingress:
     enabled: true

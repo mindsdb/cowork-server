@@ -1,5 +1,6 @@
 """Tests for the published-artifact `modified` badge + update flow (2026-06-23)."""
 
+import inspect
 import json
 import os
 import sys
@@ -8,6 +9,10 @@ from pathlib import Path
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services.artifacts import _content_mtime, _user_files_with_mtimes
+
+#: Frames the deep tree test leaves above the stack it starts on, and levels
+#: its tree goes past the limit that leaves.
+DEEP_TREE_STACK_HEADROOM = 100
 
 
 def _touch(path: Path, mtime: float) -> None:
@@ -63,8 +68,14 @@ def test_user_files_with_mtimes_survives_a_deep_tree(tmp_path: Path):
     one `os.mkdir` per level instead. Torn down the same way afterwards —
     pytest's own tmp_path cleanup uses `shutil.rmtree`, which would otherwise
     hit the very RecursionError this test exists to rule out.
+
+    The test lowers the recursion limit for its own run rather than building
+    past the default one: 1,200 levels of `/d` make a 2,400-byte path, and
+    macOS refuses a path over 1,024 bytes. A walker that recursed once per
+    level still runs out of stack at this depth.
     """
-    depth = sys.getrecursionlimit() + 200
+    limit = len(inspect.stack(0)) + DEEP_TREE_STACK_HEADROOM
+    depth = limit + DEEP_TREE_STACK_HEADROOM
     root = tmp_path / "deep"
     root.mkdir()
     current = root
@@ -76,11 +87,14 @@ def test_user_files_with_mtimes_survives_a_deep_tree(tmp_path: Path):
     bottom_file = current / "index.html"
     bottom_file.write_text("<h1>deep</h1>", encoding="utf-8")
 
+    previous_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(limit)
     try:
         files = [p for p, _ in _user_files_with_mtimes(root)]
-        assert bottom_file in files
     finally:
+        sys.setrecursionlimit(previous_limit)
         _rmtree_iterative(root)
+    assert bottom_file in files
 
 
 def test_prepare_artifact_card_walks_folder_once(tmp_path: Path, monkeypatch):

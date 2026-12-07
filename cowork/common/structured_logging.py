@@ -94,6 +94,9 @@ EVENT_FIELDS = frozenset(
         "share",
         "step",
         "steps",
+        # A desktop turn key's client-side id, desktop-<uuid>; not a secret
+        # (cowork.services.inference_key).
+        "instance_id",
         # A turn key mint's purpose and the lifetimes it asked for and got
         # (cowork.turnqueue.auth_keys._request_turn_key).
         "purpose",
