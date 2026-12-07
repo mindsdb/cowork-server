@@ -2,6 +2,11 @@ name: Unit Tests
 
 on:
   workflow_call:
+    inputs:
+      reuse-staging:
+        description: The caller verified every broad, native, and service result on the same tree
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,6 +17,7 @@ defaults:
 
 jobs:
   collect-tests:
+    if: ${{ !inputs.reuse-staging }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -148,26 +154,35 @@ jobs:
     steps:
       - name: Require the complete broad execution
         env:
+          REUSE: ${{ inputs.reuse-staging }}
           COLLECTION_RESULT: ${{ needs.collect-tests.result }}
           SHARDS_RESULT: ${{ needs.unit-test-shards.result }}
           MANIFEST_RESULT: ${{ needs.builtin-skills-manifest.result }}
         run: |
-          test "$COLLECTION_RESULT" = success
-          test "$SHARDS_RESULT" = success
+          set -euo pipefail
           test "$MANIFEST_RESULT" = success
+          if [[ "$REUSE" == true ]]; then
+            [[ "$COLLECTION_RESULT" == skipped && "$SHARDS_RESULT" == skipped ]]
+          else
+            [[ "$COLLECTION_RESULT" == success && "$SHARDS_RESULT" == success ]]
+          fi
 
       - uses: actions/checkout@v5
+        if: ${{ !inputs.reuse-staging }}
 
       - name: Setup uv
+        if: ${{ !inputs.reuse-staging }}
         uses: astral-sh/setup-uv@v7
         with:
           version: "0.11.30"
           python-version: "3.12"
 
       - name: Install dependencies
+        if: ${{ !inputs.reuse-staging }}
         run: uv sync --locked --group dev
 
       - name: Download collection and shard evidence
+        if: ${{ !inputs.reuse-staging }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: test-inventory-broad-*-${{ github.run_id }}-*
@@ -175,13 +190,14 @@ jobs:
           merge-multiple: false
 
       - name: Verify broad union and report combined coverage
+        if: ${{ !inputs.reuse-staging }}
         run: >-
           uv run --locked python -m scripts.test_shards aggregate
           --inputs "$RUNNER_TEMP/test-inventory/inputs"
           --output "$RUNNER_TEMP/test-inventory/broad"
 
       - name: Upload combined evidence
-        if: failure()
+        if: failure() && !inputs.reuse-staging
         uses: actions/upload-artifact@v7.0.2
         with:
           name: test-inventory-broad-${{ github.run_id }}-${{ github.run_attempt }}
@@ -190,6 +206,7 @@ jobs:
           retention-days: 14
 
   export-tests-desktop:
+    if: ${{ !inputs.reuse-staging }}
     # The desktop app runs on Windows and macOS. On Windows a pinned folder has
     # no directory descriptor and the export's path-segment checks are the
     # only guard on which file it reads, and the Windows lxml wheel bundles a

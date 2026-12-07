@@ -64,6 +64,10 @@ Initializes the database and validates configuration.
 
 The existing CI jobs retain case inventories, phase timings and JUnit results. See [test evidence and execution cohorts](docs/testing.md) for collection, comparison and preservation checks.
 
+On a release PR from this repository's `staging` to `main`, the `PR tests` check can link a successful staging run for the same tested Git tree. It verifies the broad collection, all four shards, the coverage aggregate, both native OS jobs, and the service tests. The PR still checks the builtin skills manifest against its own base, the final release lock, wheel availability, workflow lint, and CodeQL. Migration freshness runs separately. If a staging result cannot be verified within 15 minutes, the PR runs the tests itself.
+
+Changing a label on an ordinary PR preserves its running tests. The label event can use the previous successful `PR tests` for that PR and merge revision. If the source is missing, fails, or exceeds the wait, the label event runs fresh tests alongside it. New revisions supersede earlier test jobs. An active deployment finishes while the latest eligible PR build waits. Before writing to the PR environment or shared dev, the deploy job checks that the PR is open, still points to the same head, and carries the corresponding deployment label.
+
 ```sh
 make test/unit
 ```
@@ -84,7 +88,7 @@ COWORK_TEST_POSTGRES_URI=postgresql://postgres@localhost:5432/cowork_test \
 make test/services
 ```
 
-On every pull request and every push to `staging`, `.github/workflows/tests-services.yml` runs them against Redis 8.2.3 and PostgreSQL 16.13 service containers with `COWORK_REQUIRE_SERVICES=true`, so a missing service fails the job instead of skipping. The desktop wheel release doesn't wait on that job.
+The [service test workflow](.github/workflows/tests-services.yml) runs these tests on staging pushes and on PRs that need fresh results. It uses Redis 8.10.2 and PostgreSQL 16.13 with `COWORK_REQUIRE_SERVICES=true`, so a missing service fails the job. The desktop wheel release proceeds independently of that job.
 
 A run that requires every prerequisite (`COWORK_REQUIRE_INTEGRATION=true` or `COWORK_REQUIRE_SERVICES=true`) fails when a test skips, or is left out with `--deselect`, unless `tests/skip_allowlist.yaml` names it with a reason (`tests/skip_guard.py`). Any run that sets either flag lists what it left out at the end of its report and in the GitHub job summary. The allowlist names two tests: the remote-worker disconnect check, an operator-run proof described under [Streaming & scheduling](#streaming--scheduling), and the post-deploy cancel check, which skips when the model ends its turn before the turn can be seen running, so there is nothing to cancel.
 

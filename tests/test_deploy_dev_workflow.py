@@ -41,13 +41,16 @@ def test_only_a_pr_build_with_the_deploy_to_dev_label_rolls_into_dev():
 
 def test_a_fork_pr_never_rolls_into_dev():
     condition = _jobs()["deploy-argocd"]["if"]
-    caller = _load(PR_CALLER)["jobs"]
-    gate_script = caller["gate"]["steps"][0]["run"]
+    caller = _load(PR_CALLER)["jobs"]["build-deploy"]
 
     assert "github.event.pull_request.head.repo.full_name == github.repository" in condition
-    assert caller["build-deploy"]["needs"] == ["gate"]
-    assert caller["build-deploy"]["if"] == "needs.gate.outputs.run == 'true'"
-    assert 'if [ "$HEAD_REPO" != "$THIS_REPO" ]; then\n  echo "run=false"' in gate_script
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in caller["if"]
+    assert "github.head_ref != 'staging' && github.head_ref != 'main'" in caller["if"]
+    assert "needs" not in caller  # Occupy the deploy queue at event dispatch.
+    assert caller["concurrency"] == {
+        "group": "pr-build-deploy-${{ github.event.number }}",
+        "cancel-in-progress": False,
+    }
 
 
 def test_the_rollout_records_the_dev_environment_for_argo_cd():

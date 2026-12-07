@@ -1,7 +1,8 @@
 name: Dev - Build and Deploy on PR
+run-name: PR ${{ github.event.pull_request.number }} ${{ github.sha }} ${{ github.event.action }}
 
 # Trigger-shaped caller. The build lives in build-deploy.yml; this file holds the
-# trigger, the gate, and the PR-only checks.
+# trigger, test evidence, and the PR-only checks.
 
 on:
   pull_request:
@@ -14,90 +15,126 @@ defaults:
   run:
     shell: bash
 
-# Cancel any existing runs of this workflow on the same branch/pr
-# We always want to build/deploy/test a new commit over an older one
-concurrency:
-  group: ${{ github.workflow_ref }}
-  cancel-in-progress: true
-
 jobs:
-  # One gate answering "should this pipeline run at all", for two reasons that
-  # both used to be handled elsewhere or not at all.
-  #
-  # FORK PRs. A pull request from a fork gets no secrets and no OIDC token, so
-  # the image build could not push and the pipeline would only fail.
-  #
-  # PROMOTION PRs. A `staging` -> `main` PR promotes commits the staging pipeline
-  # already built and tested, so rebuilding them here produces an image nothing
-  # will deploy. This cannot be a trigger filter: for `pull_request`, GitHub's
-  # `branches` filters match the pull request's BASE branch, and the only lever on
-  # the head branch is a job-level conditional.
-  gate:
+  ordinary-evidence:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action == 'labeled' || github.event.action == 'unlabeled')
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      run: ${{ steps.decide.outputs.run }}
+      ordinary: ${{ steps.verify.outcome == 'success' && steps.verify.outputs.ordinary == 'true' }}
+      url: ${{ steps.verify.outputs.ordinary_url }}
     steps:
-      - name: Decide whether this PR needs the pipeline
-        id: decide
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci_pr_evidence.py
+          sparse-checkout-cone-mode: false
+      - id: verify
+        if: hashFiles('scripts/ci_pr_evidence.py') != ''
         env:
-          HEAD_REF: ${{ github.head_ref }}
-          BASE_REF: ${{ github.base_ref }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          THIS_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          if [ "$HEAD_REPO" != "$THIS_REPO" ]; then
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            {
-              echo "### Build skipped: fork pull request"
-              echo
-              echo "The image build needs credentials a fork pull request does not get."
-              echo "The unit tests below still run."
-            } >> "$GITHUB_STEP_SUMMARY"
-          elif [ "$HEAD_REF" = "staging" ] || [ "$HEAD_REF" = "main" ]; then
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            {
-              echo "### Build skipped: promotion PR"
-              echo
-              echo "\`$HEAD_REF\` -> \`$BASE_REF\` promotes commits the \`$HEAD_REF\`"
-              echo "pipeline already built and tested."
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/ci_pr_evidence.py
+          --pr-workflow dev-build-deploy.yml --pr-group 'PR tests'
+
+  promotion-evidence:
+    needs: ordinary-evidence
+    concurrency:
+      group: pr-staging-evidence-${{ github.event.number }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.run_id || 'revision' }}
+      cancel-in-progress: true
+    if: >-
+      !cancelled() && needs.ordinary-evidence.outputs.ordinary != 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'staging' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reuse: ${{ steps.verify.outcome == 'success' && steps.verify.outputs.reuse == 'true' }}
+      url: ${{ steps.verify.outputs.reuse_url }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci_pr_evidence.py
+          sparse-checkout-cone-mode: false
+      - id: verify
+        if: hashFiles('scripts/ci_pr_evidence.py') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/ci_pr_evidence.py
+          --source-workflow publish-staging.yml --promotion-wait-seconds 900
+          --complete-prefix 'unit-tests / ' --complete-prefix 'service-tests / '
+          --group 'unit-tests / collect-tests' --group 'unit-tests / builtin-skills-manifest'
+          --group 'unit-tests / unit-test-shards-1' --group 'unit-tests / unit-test-shards-2'
+          --group 'unit-tests / unit-test-shards-3' --group 'unit-tests / unit-test-shards-4'
+          --group 'unit-tests / unit-tests'
+          --group 'unit-tests / export-tests-desktop (windows-latest)'
+          --runner 'unit-tests / export-tests-desktop (windows-latest)=windows-latest'
+          --group 'unit-tests / export-tests-desktop (macos-latest)'
+          --runner 'unit-tests / export-tests-desktop (macos-latest)=macos-latest'
+          --group 'service-tests / service-tests'
 
   run-unit-tests:
-    # Deliberately ungated: these run on `ubuntu-latest` with no secrets, so a
-    # fork contributor gets the CI that matters to them.
+    needs: [ordinary-evidence, promotion-evidence]
+    if: ${{ !cancelled() && needs.promotion-evidence.result != 'cancelled' && needs.ordinary-evidence.outputs.ordinary != 'true' }}
+    concurrency:
+      group: pr-unit-${{ github.event.number }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.run_id || 'revision' }}
+      cancel-in-progress: true
     uses: ./.github/workflows/tests-unit.yml
+    with:
+      reuse-staging: ${{ needs.promotion-evidence.outputs.reuse == 'true' }}
 
   run-service-tests:
-    # Ungated for the same reason as the unit tests: GitHub-hosted, secret-free,
-    # with Redis and PostgreSQL as service containers.
+    needs: [ordinary-evidence, promotion-evidence]
+    if: ${{ !cancelled() && needs.promotion-evidence.result != 'cancelled' && needs.ordinary-evidence.outputs.ordinary != 'true' && needs.promotion-evidence.outputs.reuse != 'true' }}
+    concurrency:
+      group: pr-services-${{ github.event.number }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.run_id || 'revision' }}
+      cancel-in-progress: true
     permissions:
       contents: read
     uses: ./.github/workflows/tests-services.yml
 
   wheels-available:
-    # Ungated for the same reason as the unit tests: GitHub-hosted, secret-free,
-    # and this is the check a fork contributor most needs, since it fails on a
-    # platform they are unlikely to own.
+    needs: ordinary-evidence
+    if: ${{ !cancelled() && needs.ordinary-evidence.outputs.ordinary != 'true' }}
+    concurrency:
+      group: pr-wheels-available-${{ github.event.number }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.run_id || 'revision' }}
+      cancel-in-progress: true
+    # Wheel availability depends on the current contents of the package index.
     permissions:
       contents: read
     uses: ./.github/workflows/wheels-available.yml
 
   codeql:
-    # Ungated for the same reason as the unit tests: GitHub-hosted and
-    # secret-free. security-events: write lets it upload the PR's results.
+    needs: ordinary-evidence
+    if: ${{ !cancelled() && needs.ordinary-evidence.outputs.ordinary != 'true' }}
+    concurrency:
+      group: pr-codeql-${{ github.event.number }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.run_id || 'revision' }}
+      cancel-in-progress: true
+    # Record the scan against the pull request that owns the alerts.
     permissions:
       contents: read
       security-events: write
     uses: ./.github/workflows/codeql.yml
 
   workflow-lint:
-    # actionlint, the caller/callee permission check, and a zizmor audit, from the
-    # one place every service repo shares. Ungated for the same reason as the unit
-    # tests: GitHub-hosted, secret-free, and useful on a fork PR.
+    needs: ordinary-evidence
+    if: ${{ !cancelled() && needs.ordinary-evidence.outputs.ordinary != 'true' }}
+    concurrency:
+      group: pr-workflow-lint-${{ github.event.number }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.run_id || 'revision' }}
+      cancel-in-progress: true
+    # The linter uses the PR comparison and runs on forks.
     permissions:
       contents: read
     uses: mindsdb/github-actions/.github/workflows/workflow-lint.yml@main
@@ -109,8 +146,12 @@ jobs:
     # Desktop installs exactly the anton-agent this lock names. Staging may lock
     # a release candidate to test it; production may not.
     # Runs on every PR into main, so the release PR goes red before it merges,
-    # not after the wheel is on PyPI. Ungated: GitHub-hosted and secret-free.
-    if: github.base_ref == 'main'
+    # before the wheel is on PyPI. GitHub-hosted and secret-free.
+    needs: ordinary-evidence
+    if: ${{ !cancelled() && github.base_ref == 'main' && needs.ordinary-evidence.outputs.ordinary != 'true' }}
+    concurrency:
+      group: pr-lock-${{ github.event.number }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.run_id || 'revision' }}
+      cancel-in-progress: true
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -128,11 +169,69 @@ jobs:
       - name: Refuse a lock that pins a pre-release
         run: python scripts/release_contract.py --check --require-final
 
+  pr-tests:
+    name: PR tests
+    runs-on: ubuntu-latest
+    permissions: {}
+    needs: [ordinary-evidence, promotion-evidence, run-unit-tests, run-service-tests, wheels-available, codeql, workflow-lint, final-release-lock]
+    if: always()
+    steps:
+      - name: Require a verified source or the complete fresh tests
+        env:
+          ORDINARY: ${{ needs.ordinary-evidence.outputs.ordinary }}
+          ORDINARY_RESULT: ${{ needs.ordinary-evidence.result }}
+          ORDINARY_URL: ${{ needs.ordinary-evidence.outputs.url }}
+          REUSE: ${{ needs.promotion-evidence.outputs.reuse }}
+          PROMOTION_RESULT: ${{ needs.promotion-evidence.result }}
+          STAGING_URL: ${{ needs.promotion-evidence.outputs.url }}
+          UNITS: ${{ needs.run-unit-tests.result }}
+          SERVICES: ${{ needs.run-service-tests.result }}
+          WHEELS: ${{ needs.wheels-available.result }}
+          CODEQL: ${{ needs.codeql.result }}
+          LINT: ${{ needs.workflow-lint.result }}
+          FINAL_LOCK: ${{ needs.final-release-lock.result }}
+          BASE: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$ORDINARY" == true ]]; then
+            [[ "$ORDINARY_RESULT" == success && -n "$ORDINARY_URL" && "$UNITS" == skipped && "$SERVICES" == skipped ]] || exit 1
+            [[ "$WHEELS" == skipped && "$CODEQL" == skipped && "$LINT" == skipped && "$FINAL_LOCK" == skipped ]] || exit 1
+            printf 'The current PR revision passed [PR tests](%s).\n' "$ORDINARY_URL" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          [[ "$UNITS" == success && "$WHEELS" == success && "$CODEQL" == success && "$LINT" == success ]] || exit 1
+          expected_lock=skipped
+          if [[ "$BASE" == main ]]; then expected_lock=success; fi
+          [[ "$FINAL_LOCK" == "$expected_lock" ]] || exit 1
+          if [[ "$REUSE" == true ]]; then
+            [[ "$PROMOTION_RESULT" == success && -n "$STAGING_URL" && "$SERVICES" == skipped ]] || exit 1
+            printf 'The [staging test group](%s) passed. The PR-specific checks passed here.\n' "$STAGING_URL" >> "$GITHUB_STEP_SUMMARY"
+          else
+            [[ "$SERVICES" == success ]] || exit 1
+            echo 'The tests passed on this PR revision.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Reject a cancelled run
+        if: cancelled()
+        run: exit 1
+
   build-deploy:
-    needs: [gate]
-    if: needs.gate.outputs.run == 'true'
+    # Queue before a build or a test finishes. An active deployment completes,
+    # and the latest eligible event replaces the single pending revision.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref != 'staging' && github.head_ref != 'main' &&
+      (github.event.action == 'opened' || github.event.action == 'reopened' ||
+       github.event.action == 'synchronize' || (github.event.action == 'labeled' &&
+       (github.event.label.name == 'deploy' || github.event.label.name == 'deploy-to-dev')) ||
+       ((github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+        (startsWith(github.event.label.name, 'argocd-envs:') || startsWith(github.event.label.name, 'customer:')) &&
+        contains(github.event.pull_request.labels.*.name, 'deploy')))
+    concurrency:
+      group: pr-build-deploy-${{ github.event.number }}
+      cancel-in-progress: false
     permissions:
       contents: read
+      pull-requests: read # the deploy job checks the current PR head and label
       id-token: write # the build's ECR role, assumed over OIDC
       statuses: write # the argocd/<env> commit status the Argo CD deploy sets
     uses: ./.github/workflows/build-deploy.yml
@@ -140,6 +239,34 @@ jobs:
       build-environment: development
       pr-environment: true
     secrets: inherit
+
+  pr-env-status:
+    needs: build-deploy
+    if: >-
+      !cancelled() && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref != 'staging' && github.head_ref != 'main' &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'deploy')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      status: ${{ steps.current.outputs.status }}
+    steps:
+      - id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DEPLOYED: ${{ needs.build-deploy.outputs.pr-env-deployed }}
+        run: |
+          set -euo pipefail
+          status="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq -r --arg head "$HEAD_SHA" --arg deployed "$DEPLOYED" '
+              if .state != "open" or .head.sha != $head then empty
+              elif all(.labels[]; .name != "deploy") then "absent"
+              elif $deployed == "true" then "up"
+              else empty end')"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
 
   pr-env-comment:
     # Where the PR environment is. Called from HERE rather than from inside
@@ -150,19 +277,15 @@ jobs:
     #
     # The rendering is shared so every repo's comment looks the same; the host
     # pattern stays here, because mindsdb/github-actions is public.
-    needs: [gate, build-deploy]
-    # Only when an environment actually exists. `build-deploy` succeeding does not
-    # mean one does: with no `deploy` label the rollout is skipped and every other
-    # job still passes, which posted a comment full of URLs for an env nobody had
-    # created.
-    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' }}
+    needs: pr-env-status
+    if: needs.pr-env-status.outputs.status != ''
     permissions:
       contents: read
       pull-requests: write
     uses: mindsdb/github-actions/.github/workflows/pr-env-comment.yml@main
     with:
       env-name: pr-cowork-server-${{ github.event.pull_request.number }}
-      status: ${{ needs.build-deploy.outputs.pr-env-deployed == 'true' && 'up' || 'absent' }}
+      status: ${{ needs.pr-env-status.outputs.status }}
       # cowork-server is PUBLIC, so the reusable drops this and the notes anyway.
       # Passed for the day the repo is not, and so the caller reads the same as
       # the others.
