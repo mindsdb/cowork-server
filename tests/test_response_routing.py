@@ -2816,16 +2816,20 @@ _QUESTION_ANSWERS = [
     "escenario de demanda?\n2. **Formato**: prefieres una tabla, tarjetas o gráficos.\n\n"
     "En cuanto me compartas esa información, podré preparar el panel con las métricas "
     "que necesitas.",
-    # CJK text runs on after the full-width mark with no space.
+    # Fewer than 300 characters but over 300 columns: CJK is measured by width.
+    # The text also runs on after the full-width mark with no space.
     "ダッシュボードを作成するには、いくつか確認させてください。\n"
     "1. 基本計画と需要増加シナリオのデータはどこに保存されていますか？保存場所を教えてください。\n"
     "2. 表とグラフのどちらがよいですか？\n"
-    "3. 比較したい指標は、総コスト、納期、在庫水準、サービスレベルのうちどれですか。"
-    "複数ある場合は、優先順位も教えてください。対象期間と地域が決まっていれば、それも併せて"
-    "お知らせください。データの形式（CSV、Excel、データベースなど）と、更新の頻度についても"
-    "分かる範囲で教えていただけると助かります。いただいた情報をもとに、比較用のページを作成します。"
-    "必要であれば、シナリオごとの差分を強調表示することもできます。",
-    # One line, no list: length decides, not layout.
+    "3. 比較したい指標は、総コスト、納期、在庫水準、サービスレベルのうちどれですか。\n"
+    "対象期間と地域が決まっていれば、それも併せてお知らせください。"
+    "いただいた情報をもとに、比較用のページを作成します。",
+    # A question right after a link still counts.
+    "I can build that page, but I couldn't find the planning data in this conversation, and I "
+    "don't want to guess at the numbers for the base plan or the demand surge scenario. If the "
+    "export lives in the shared drive, is it the file at https://example.com/plans/base.csv? "
+    "Once you confirm, I'll pull it in and build the comparison.",
+    # One line, no list: width decides, not layout.
     "I can build that dashboard for you, but I don't have access to your planning data from "
     "here, so I can't see the base plan or the demand surge scenario yet. Where is the data "
     "stored, and which metrics matter most to you: total cost, lead time, inventory level or "
@@ -2840,27 +2844,39 @@ def test_question_matcher_catches_answers_that_ask_the_user(answer):
     assert asks_user_question(answer) is not None
 
 
-def test_question_matcher_lets_short_replies_and_plain_answers_through():
-    """A greeting that offers help still ships, even over two lines, as does
-    an answer with no question or a question mark only inside a link."""
+_LONG = (
+    " It was chosen as a compromise between Sydney and Melbourne, the two largest cities, "
+    "and the site was selected in 1908. Parliament first sat there in 1927, and the city "
+    "was designed by Walter Burley Griffin and Marion Mahony Griffin, who won an "
+    "international competition with a plan built around a central lake."
+)
+
+
+@pytest.mark.parametrize("benign", [
+    "Hi there, how can I help?",
+    "¡Hola! ¿En qué puedo ayudarte?",
+    # The haiku gate's usual greetings, 140-170 columns.
+    "Hi! 👋 I'm Cowork, your AI assistant. I can help you analyze data, connect to your "
+    "services, run code, and build things.\n\nWhat would you like to do today?",
+    "こんにちは！👋 AIアシスタントのCoworkです。データの分析、サービスへの接続、コードの実行、"
+    "ものづくりをお手伝いします。\n\n今日は何をしましょうか？",
+    "안녕하세요! 👋 저는 AI 어시스턴트 Cowork입니다. 데이터 분석, 서비스 연결, 코드 실행을 "
+    "도와드릴 수 있어요.\n\n오늘은 무엇을 도와드릴까요?",
+    # Long, but no question in the prose.
+    "The capital of Australia is Canberra, not Sydney." + _LONG,
+    "The official guide is at https://docs.python.org/3/search.html?q=asyncio&area=default "
+    "and it covers the event loop." + _LONG,
+    "A non-capturing group is written `(?:...)`, and a lazy quantifier as `.*?`." + _LONG,
+    "In Kotlin, a nullable type is marked with a question mark:\n\n```kotlin\n"
+    "val name: String? = null\nval size = name?.length ?: 0\n```\n" + _LONG,
+    "",
+])
+def test_question_matcher_lets_short_replies_and_plain_answers_through(benign):
+    """A greeting that offers help still ships, even over two lines and in
+    CJK, as does a long answer whose only `?` is in a link or code."""
     from cowork.handlers.response_routing import asks_user_question
 
-    for benign in (
-        "Hi there, how can I help?",
-        "Hello! How can I help you today?",
-        "¡Hola! ¿En qué puedo ayudarte?",
-        # The haiku gate's usual greeting, 140-170 characters.
-        "Hi! 👋 I'm Cowork, your AI assistant. I can help you analyze data, connect to your "
-        "services, run code, and build things.\n\nWhat would you like to do today?",
-        "Photosynthesis is how plants turn light, water and carbon dioxide into sugar and "
-        "oxygen. It happens in the chloroplasts, mainly in the leaves.",
-        "The capital of Australia is Canberra, not Sydney.\nIt was chosen as a compromise "
-        "between Sydney and Melbourne and became the capital in 1913.",
-        "The official guide is at https://docs.python.org/3/search.html?q=asyncio&area=default "
-        "and it covers the event loop, tasks and streams in detail.",
-        "",
-    ):
-        assert asks_user_question(benign) is None, benign
+    assert asks_user_question(benign) is None
 
 
 @pytest.mark.asyncio

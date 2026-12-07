@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -285,22 +286,31 @@ _GATE_TOOL_RE = re.compile(
 # instead of delegating, and the turn ends with no work done. The prompt forbids
 # it and the gate still does it, so this delegates a long answer with a
 # question mark in Latin, full-width, Spanish or Arabic script. Short answers
-# are exempt: greetings ("Hi! I'm Cowork... What would you like to do today?")
-# run to about 180 characters, while the clarifying answers measured on the
-# haiku gate were all over 460. An ASCII `?` followed by an ASCII letter, digit
-# or `=` sits inside a URL's query string, not at the end of a question. The
-# other marks have no such use, and CJK text runs on after `？` with no space,
-# so they always count.
-_QUESTION_RE = re.compile(r"\?(?![A-Za-z0-9_=])|[？؟¿]")
-_SHORT_REPLY_CHARS = 300
+# are exempt: the haiku gate's greetings ("Hi! I'm Cowork... What would you
+# like to do today?") are 140-170 columns wide, its clarifying answers 460 and
+# up. Width, not length: a CJK character is two columns and carries about as
+# much as two Latin ones, so a Japanese clarifying answer is not exempt for
+# being written in fewer characters. Code and links are skipped, since `?`
+# there is syntax (`(?:`, `a ? b : c`, a query string), not a question.
+_QUESTION_RE = re.compile(r"[?？؟¿]")
+# A link ends before trailing punctuation, so "Is it at https://x.com?" still asks.
+_NOT_PROSE_RE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`|\bhttps?://\S*[^\s?.,!:;)\]]", re.DOTALL)
+_SHORT_REPLY_COLUMNS = 300
+
+
+def _columns(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in text)
 
 
 def asks_user_question(text: str) -> str | None:
-    """The question mark in ``text`` when it asks the user something, or None."""
+    """The question mark in ``text`` when it asks the user something, or None.
+
+    Exported for the same reason as :func:`names_foreign_product`.
+    """
     text = (text or "").strip()
-    if len(text) <= _SHORT_REPLY_CHARS:
+    if _columns(text) <= _SHORT_REPLY_COLUMNS:
         return None
-    match = _QUESTION_RE.search(text)
+    match = _QUESTION_RE.search(_NOT_PROSE_RE.sub(" ", text))
     return match.group(0) if match else None
 
 
@@ -527,6 +537,9 @@ def answer_rejection(
 
     The evidence is a slice of the model's answer for the last two, which no
     scrubber has seen, so callers log only the reason.
+
+    The gate also delegates a long answer that asks the user a question
+    (`asks_user_question`); the direct answer does not, see `_gate`.
     """
     if names_gate_tool(answer) is not None:
         return _RejectedAnswer("router_answer_named_gate_tool", "gate tool")
@@ -621,15 +634,15 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     if not answer:
         return None
     rejection = answer_rejection(answer)
+    # The question check is the gate's own, not in `answer_rejection`: the
+    # direct answer on the user's own model checks a 300-character opening,
+    # and a question there can be fine.
+    question = asks_user_question(answer) if rejection is None else None
+    if question is not None:
+        rejection = _RejectedAnswer("router_answer_asked_question", question)
     if rejection is not None:
         logger.info("[gate] discarding a direct answer; delegating", extra={"reason": rejection.reason})
         raise rejection
-    # Only here, not in `answer_rejection`: the direct answer on the user's own
-    # model checks a 300-character opening, and a question there can be fine.
-    question = asks_user_question(answer)
-    if question is not None:
-        logger.info("[gate] discarding a direct answer that asks the user a question; delegating")
-        raise _RejectedAnswer("router_answer_asked_question", question)
     return answer
 
 
