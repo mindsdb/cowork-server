@@ -50,11 +50,36 @@ HostileShape = Literal[
 
 StreamFilter = Literal["/FlateDecode", "/ASCII85Decode"]
 
-# A page count that misses its deadline runs on to its own cap,
-# PAGE_COUNT_SECONDS. One stopped at the deadline ends a fraction of a second
-# after it, so half the cap tells the two apart and leaves room for a loaded
-# runner, where a 0.3 s deadline has taken 3.7 s to answer.
-WELL_BEFORE_THE_COUNT_CAP = render_pdf_client.PAGE_COUNT_SECONDS / 2
+
+@dataclass
+class _Elapsed:
+    wall: float = 0.0
+    cpu: float = 0.0
+
+
+@contextmanager
+def _measured() -> Iterator[_Elapsed]:
+    """Measure the wall time and this process's CPU time of the block."""
+    elapsed = _Elapsed()
+    wall, cpu = time.monotonic(), time.process_time()
+    yield elapsed
+    elapsed.wall = time.monotonic() - wall
+    elapsed.cpu = time.process_time() - cpu
+
+
+# Read once, before any test lowers it.
+PAGE_COUNT_CAP = render_pdf_client.PAGE_COUNT_SECONDS
+
+
+def _assert_the_count_stopped_in_time(elapsed: _Elapsed) -> None:
+    """A page count that misses its stop keeps parsing until its own cap.
+
+    That work shows as this process's CPU time, so the CPU bound catches it on
+    any machine. A loaded runner can stall the whole process for seconds,
+    which adds wall time but no CPU time, so the wall bound is the count's
+    cap: an answer that waits that long waited for the count's thread.
+    """
+    assert elapsed.cpu < 3 and elapsed.wall < PAGE_COUNT_CAP, elapsed
 
 
 class UpstreamStatusCase(BaseModel, frozen=True, extra="forbid"):
@@ -637,9 +662,9 @@ async def test_an_answer_whose_parsing_runs_past_the_budget_answers_504():
 async def test_a_page_count_past_the_budget_answers_504():
     pdf = _one_long_node()
 
-    started = time.monotonic()
-    assert await _status(client=_client(handler=_answering(pdf=pdf), timeout_seconds=0.3)) == 504
-    assert time.monotonic() - started < WELL_BEFORE_THE_COUNT_CAP
+    with _measured() as elapsed:
+        assert await _status(client=_client(handler=_answering(pdf=pdf), timeout_seconds=0.3)) == 504
+    _assert_the_count_stopped_in_time(elapsed)
     await _render_once_the_worker_is_free()
 
 
@@ -651,18 +676,18 @@ async def test_a_page_count_left_running_past_the_budget_stops_with_it():
     assert await _status(client=_client(handler=_answering(pdf=pdf), timeout_seconds=0.3)) == 504
     # The next export waits for that count's thread, which stopped inside
     # pypdf at the deadline instead of finishing the stream.
-    started = time.monotonic()
-    await _render_once_the_worker_is_free()
-    assert time.monotonic() - started < WELL_BEFORE_THE_COUNT_CAP
+    with _measured() as elapsed:
+        await _render_once_the_worker_is_free()
+    _assert_the_count_stopped_in_time(elapsed)
 
 
 async def test_a_page_count_over_its_own_time_answers_502(monkeypatch):
     monkeypatch.setattr(render_pdf_client, "PAGE_COUNT_SECONDS", 0.3)
     pdf = _one_long_node()
 
-    started = time.monotonic()
-    assert await _status(client=_client(handler=_answering(pdf=pdf))) == 502
-    assert time.monotonic() - started < WELL_BEFORE_THE_COUNT_CAP
+    with _measured() as elapsed:
+        assert await _status(client=_client(handler=_answering(pdf=pdf))) == 502
+    _assert_the_count_stopped_in_time(elapsed)
 
 
 def _stop_as_the_hook_comes_off(*, stop_at: float) -> Callable[[FrameType, str, object], None]:
@@ -766,11 +791,10 @@ def test_a_page_count_stops_inside_one_long_pypdf_loop():
     catalog = "<< /Type /Catalog /Pages 2 0 R /X (" + "x" * 16_000_000 + ") >>"
     pdf = _pdf(catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", PAGE)
 
-    started = time.monotonic()
-    with pytest.raises(RenderPdfFailed) as failure:
-        render_pdf_client._count_pages(pdf=pdf, max_pages=500, deadline=started + 0.3)
+    with _measured() as elapsed, pytest.raises(RenderPdfFailed) as failure:
+        render_pdf_client._count_pages(pdf=pdf, max_pages=500, deadline=time.monotonic() + 0.3)
     assert failure.value.status == 504
-    assert time.monotonic() - started < WELL_BEFORE_THE_COUNT_CAP
+    _assert_the_count_stopped_in_time(elapsed)
 
 
 async def test_a_page_count_left_running_holds_off_the_next_export(monkeypatch):
