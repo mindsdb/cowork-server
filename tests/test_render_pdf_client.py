@@ -50,6 +50,12 @@ HostileShape = Literal[
 
 StreamFilter = Literal["/FlateDecode", "/ASCII85Decode"]
 
+# A page count that misses its deadline runs on to its own cap,
+# PAGE_COUNT_SECONDS. One stopped at the deadline ends a fraction of a second
+# after it, so half the cap tells the two apart and leaves room for a loaded
+# runner, where a 0.3 s deadline has taken 3.7 s to answer.
+WELL_BEFORE_THE_COUNT_CAP = render_pdf_client.PAGE_COUNT_SECONDS / 2
+
 
 class UpstreamStatusCase(BaseModel, frozen=True, extra="forbid"):
     upstream: int
@@ -633,7 +639,7 @@ async def test_a_page_count_past_the_budget_answers_504():
 
     started = time.monotonic()
     assert await _status(client=_client(handler=_answering(pdf=pdf), timeout_seconds=0.3)) == 504
-    assert time.monotonic() - started < 3
+    assert time.monotonic() - started < WELL_BEFORE_THE_COUNT_CAP
     await _render_once_the_worker_is_free()
 
 
@@ -647,7 +653,7 @@ async def test_a_page_count_left_running_past_the_budget_stops_with_it():
     # pypdf at the deadline instead of finishing the stream.
     started = time.monotonic()
     await _render_once_the_worker_is_free()
-    assert time.monotonic() - started < 3
+    assert time.monotonic() - started < WELL_BEFORE_THE_COUNT_CAP
 
 
 async def test_a_page_count_over_its_own_time_answers_502(monkeypatch):
@@ -656,7 +662,7 @@ async def test_a_page_count_over_its_own_time_answers_502(monkeypatch):
 
     started = time.monotonic()
     assert await _status(client=_client(handler=_answering(pdf=pdf))) == 502
-    assert time.monotonic() - started < 3
+    assert time.monotonic() - started < WELL_BEFORE_THE_COUNT_CAP
 
 
 def _stop_as_the_hook_comes_off(*, stop_at: float) -> Callable[[FrameType, str, object], None]:
@@ -764,7 +770,7 @@ def test_a_page_count_stops_inside_one_long_pypdf_loop():
     with pytest.raises(RenderPdfFailed) as failure:
         render_pdf_client._count_pages(pdf=pdf, max_pages=500, deadline=started + 0.3)
     assert failure.value.status == 504
-    assert time.monotonic() - started < 3
+    assert time.monotonic() - started < WELL_BEFORE_THE_COUNT_CAP
 
 
 async def test_a_page_count_left_running_holds_off_the_next_export(monkeypatch):
