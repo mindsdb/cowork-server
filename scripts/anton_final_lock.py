@@ -23,6 +23,7 @@ import sys
 import time
 import urllib.request
 
+from packaging.utils import InvalidSdistFilename, InvalidWheelFilename, parse_sdist_filename, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,7 +31,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_contract import ALLOWANCE_TABLE, CONTRACT, PIN, allowed_prereleases  # noqa: E402
 
 PACKAGE = "anton-agent"
-PYPI = f"https://pypi.org/pypi/{PACKAGE}/json"
+# The listing `uv lock` resolves from. PyPI's JSON API can list an upload
+# before this does, and a final missing here fails the relock.
+INDEX = f"https://pypi.org/simple/{PACKAGE}/"
 # The lower bound of anton-agent in pyproject.toml's dependencies.
 FLOOR = re.compile(rf'"{PACKAGE}>=([^,"]+)')
 # anton-agent's line in pyproject.toml's table of allowed production pre-releases,
@@ -112,9 +115,30 @@ def installable(files: list[dict]) -> bool:
     return bool(files) and not all(file.get("yanked") for file in files)
 
 
+def file_version(filename: str) -> str | None:
+    """The version a wheel or sdist filename names, or None for any other file."""
+    try:
+        if filename.endswith(".whl"):
+            return str(parse_wheel_filename(filename)[1])
+        return str(parse_sdist_filename(filename)[1])
+    except (InvalidWheelFilename, InvalidSdistFilename, InvalidVersion):
+        return None
+
+
+def releases_from_index(index: dict) -> dict[str, list[dict]]:
+    """The simple index's files, grouped by the version each one names."""
+    releases: dict[str, list[dict]] = {}
+    for file in index["files"]:
+        version = file_version(file["filename"])
+        if version is not None:
+            releases.setdefault(version, []).append(file)
+    return releases
+
+
 def fetch_releases() -> dict[str, list[dict]]:
-    with urllib.request.urlopen(PYPI, timeout=30) as response:
-        return json.load(response)["releases"]
+    request = urllib.request.Request(INDEX, headers={"Accept": "application/vnd.pypi.simple.v1+json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return releases_from_index(json.load(response))
 
 
 def announced_final(value: str) -> str | None:
@@ -134,7 +158,7 @@ def releases_listing(announced: str | None, *, fetch=fetch_releases, sleep=time.
                      attempts: int = WAIT_ATTEMPTS, interval: float = WAIT_SECONDS) -> dict[str, list[dict]]:
     """PyPI's releases, once they list the announced final as installable.
 
-    PyPI's JSON API can trail an upload by a minute or two, so a run started
+    The simple index can trail an upload by a minute or two, so a run started
     by anton's release retries before deciding there is nothing to relock.
     """
     releases = fetch()
