@@ -393,6 +393,18 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/projects/{project_name}/files/{path:path}", ("DELETE",)): CHANGE_A_PROJECTS_FILES,
     ("/api/v1/connectors/custom/{connector_id}", ("PATCH",)): CHANGE_A_CUSTOM_CONNECTOR,
     ("/api/v1/connectors/custom/{connector_id}", ("DELETE",)): CHANGE_A_CUSTOM_CONNECTOR,
+    # A project's repositories and local folders hold the folders and commands
+    # a Code project's resources hold, so they ask the proof as
+    # /coding/projects does.
+    ("/api/v1/projects/{project_id}/repositories", ("POST",)): (
+        "add a repository or folder on this computer to a project, with commands for Code tasks to run"
+    ),
+    ("/api/v1/projects/{project_id}/repositories/{resource_id}", ("PATCH",)): (
+        "change a project repository's folder, remote or commands"
+    ),
+    ("/api/v1/projects/{project_id}/repositories/{resource_id}", ("DELETE",)): (
+        "remove a repository or folder from a project"
+    ),
     # Anton: open a folder on this computer to a chat's turns.
     ("/api/v1/conversations/{conversation_id}/folders", ("POST",)): OPEN_A_FOLDER_TO_ANTON,
     ("/api/v1/tasks/{conversation_id}/folders", ("POST",)): OPEN_A_FOLDER_TO_ANTON,
@@ -539,6 +551,14 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/publish/stats", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/content-reports/", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/content-reports/artifact", ("POST",)): ORG_TENANCY_ONLY,
+    # A member's custom MCP servers on the web: org tenancy only, where auth holds the sign-in.
+    ("/api/v1/connectors/custom-mcp/connect", ("POST",)): ORG_TENANCY_ONLY,
+    ("/api/v1/connectors/custom-mcp/finish", ("POST",)): ORG_TENANCY_ONLY,
+    ("/api/v1/connectors/custom-mcp/connections/{name}", ("DELETE",)): ORG_TENANCY_ONLY,
+    ("/api/v1/connectors/custom-mcp/connections/{name}/reconnect", ("POST",)): ORG_TENANCY_ONLY,
+    ("/api/v1/connectors/custom-mcp/connections/{name}/tools", ("PUT",)): ORG_TENANCY_ONLY,
+    # A built-in connector's web sign-in, finished in the member's own session.
+    ("/api/v1/connectors/oauth/finish", ("POST",)): ORG_TENANCY_ONLY,
     # The browser: on the web only, where it is the browser router's.
     ("/api/v1/browse/provision", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/browse/embed", ("POST",)): ORG_TENANCY_ONLY,
@@ -598,6 +618,10 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # start with a dot, so it can't reach .anton/.
     ("/api/v1/projects/{project_id}", ("PATCH",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/projects/{project_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
+    # Project sharing (ENG-4943): MindsHub mode only, for a signed-in person.
+    ("/api/v1/projects/{project_id}/sharing", ("PUT",)): SIGNED_IN_ONLY,
+    ("/api/v1/projects/{project_id}/sharing/notice/dismiss", ("POST",)): SIGNED_IN_ONLY,
+    ("/api/v1/projects/{project_id}/artifacts/{slug}/remove", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/projects/{project_name}/files/upload", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/projects/{project_name}/files/import/sharepoint", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/projects/{project_name}/skill_drafts/{slug}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,

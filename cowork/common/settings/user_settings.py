@@ -411,7 +411,7 @@ ORG = _OrgScoped()
 class _OperatorPinned:
     """Annotated marker: the operator sets this for the whole deployment (the
     model, its endpoint, memory and cost, and how the agent acts: act_first,
-    proactive_dashboards), so a personal partition reads and
+    proactive_dashboards, inline_visuals), so a personal partition reads and
     writes it on the global row and never keeps a row of its own. SecretStr
     credentials are pinned regardless. Read by setting_is_operator_pinned."""
 
@@ -525,19 +525,19 @@ SETTING_ENV_ALIASES: dict[str, str] = {
 ENV_ALIAS_TO_SETTING: dict[str, str] = {v: k for k, v in SETTING_ENV_ALIASES.items()}
 
 
-def normalize_provider_value(val: str, *, minds_key_present: bool) -> str:
+def normalize_provider_value(val: str, *, minds_key_present: bool, minds_endpoint: bool = True) -> str:
     """Translate a .env / UI provider string to the DB ``Provider`` enum value.
 
     The single home for the hyphen→underscore canonicalization plus the
-    "a Minds key is present, so ``openai-compatible`` really means
-    ``minds_cloud``" heuristic. This was reimplemented in
+    legacy ``openai-compatible`` spelling of ``minds_cloud``. Desktop imports
+    also check which endpoint the role uses. This was reimplemented in
     ``migrations._normalize_provider_value``, the client's ``syncSettings.ts``,
     and ``settingsTransform.js`` — three copies that could disagree, silently
     routing a provider to the wrong client (the inverse direction, DB→UI, is
     ``Provider.ui_value``).
     """
     canonical = val.replace("-", "_")
-    if canonical == Provider.OPENAI_COMPATIBLE.value and minds_key_present:
+    if canonical == Provider.OPENAI_COMPATIBLE.value and minds_key_present and minds_endpoint:
         return Provider.MINDS_CLOUD.value
     return canonical
 
@@ -924,6 +924,17 @@ class UserSettings(Settings):
         description=(
             "Act on reasonable defaults and state assumptions inline instead of "
             "stopping to ask. Turn off for a more cautious, ask-first agent."
+        ),
+    )
+    # ENG-4904: anton teaches chart blocks, inline artifacts and widgets
+    # (ENG-4684) only where the host declares `inline_visuals`. The Cowork chat
+    # draws them, so on by default; off, none of it reaches the agent's loop.
+    inline_visuals: Annotated[bool, PINNED] = Field(
+        default=True,
+        title="Inline charts and widgets",
+        description=(
+            "Let the agent draw charts, diagrams and small interactive pages inside its "
+            "replies. Turn off to keep replies to text, tables and full artifacts."
         ),
     )
     # One switch for every call to Jev on MindsHub: the route gate (jev_route)
@@ -1706,7 +1717,7 @@ def setting_is_operator_pinned(key: str) -> bool:
     """True for a key the operator sets for the whole deployment: the model and
     provider choices, their endpoints and credentials, memory, the per-turn
     budgets and the switch that applies them, and how the agent acts
-    (act_first, proactive_dashboards).
+    (act_first, proactive_dashboards, inline_visuals).
     SecretStr credentials are pinned structurally; other fields iff
     tagged with the PINNED marker. A personal partition resolves these from the
     global row, then the environment, and ignores a row of its own

@@ -60,6 +60,8 @@ The migration from filesystem to SQLite is **additive and non-destructive** — 
 
 Recovery: `~/.cowork/cowork.db` can be deleted for a clean slate; settings will re-seed from `.env` on next startup. All original data remains at `~/.anton/`.
 
+Schema migrations: startup migrates `~/.cowork/cowork.db` in one transaction, so a migration that fails leaves the file as it was. Before it applies a revision to a database that has tables, it copies the file to `~/.cowork/cowork.db.pre-migration`, which the desktop app renames back over the database after a failed start. The README's [SQLite database](../README.md#sqlite-database) section says when the copy is taken and deleted, and how to restore it by hand.
+
 ## Path Rename: `.anton` to `.cowork`
 
 The `.anton` → `.cowork` path rename has **not** been started. Both the server and the Electron client still reference `~/.anton/.env` for settings, and per-project `.anton/` directories (artifacts, memory, instructions) are used throughout both repos. When this rename is undertaken, it should be coordinated across both repositories to avoid client/server mismatch. Any rename must be non-destructive — read from the new location, fall back to the old, never delete the original.

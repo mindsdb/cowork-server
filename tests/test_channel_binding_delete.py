@@ -1,9 +1,9 @@
 """Removing a channel route that has already served a message.
 
 The first inbound message writes a ChannelSession row that points at its
-route. Postgres enforces that foreign key, so these run on SQLite with
-`PRAGMA foreign_keys=ON`; the default test SQLite would let a wrong delete
-order through. One case repeats the reported flow on a real PostgreSQL.
+route. The database enforces that foreign key, so these run on SQLite with
+`PRAGMA foreign_keys=ON`; a SQLite connection without it would let a wrong
+delete order through. One case repeats the reported flow on a real PostgreSQL.
 """
 from __future__ import annotations
 

@@ -14,6 +14,7 @@ stable `artifact_autopublish` prefix, ready to be wired to a collector.
 from __future__ import annotations
 
 import asyncio
+import re
 import logging
 import time
 from collections.abc import Collection, Iterator, Mapping
@@ -23,6 +24,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
+from urllib.parse import urlparse
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -40,6 +42,7 @@ from cowork.services.publish import (
     PublishOwnedByOtherUser,
     PublishRejected,
     PublishTooLarge,
+    WebsiteRefused,
     kept_access,
     publish_artifact,
 )
@@ -108,11 +111,17 @@ REASON_UNCHANGED = "unchanged"
 # Another conversion held the server's one slot, so whether a Markdown page
 # changed is unknown: the project's self-heal asks again later.
 REASON_CONVERSION_BUSY = "conversion_busy"
+# A website re-publish skipped because the upload service refused it as not
+# the owner's a short while ago (cowork.services.publish._website_refusals).
+REASON_WEBSITE_REFUSED = "website_refused"
 
 
 @dataclass(frozen=True)
 class PublishDecision:
-    action: Literal["new", "changed"] | None
+    # "link": unchanged content, published once more so its stored address,
+    # from before the artifact hosts, becomes the app's link where the
+    # upload service now hands one out (has_current_link).
+    action: Literal["new", "changed", "link"] | None
     reason: str | None = None
     is_fullstack: bool = False
     content_mtime: int = 0
@@ -139,6 +148,36 @@ def _access_for(decision: PublishDecision) -> ArtifactAccessRequest:
     if not decision.published_entry:
         return AUTOPUBLISH_ACCESS
     return kept_access(decision.published_entry, org_mode=True)
+
+
+# A link on the view host: /a/<link key>/ (artifact_hosts' 26-letter key).
+_LINK_PATH = re.compile(r"/a/[a-z2-7]{26}/?")
+# An address from before the artifact hosts: /a/<report id>/ (full-stack) or
+# /view/<user>/<report id>/ (static), on https.
+_OLD_ADDRESS_PATH = re.compile(r"/a/[A-Za-z0-9_-]{1,32}/?|/view/[^/]+/[^/]+/?")
+
+
+def has_current_link(entry: dict) -> bool:
+    """Whether a published entry's address is as current as the upload
+    service can make it: a link-key address, or one a publish since this
+    check began handed out (`link_checked`), which is the old kind only where
+    the service hands out no link (an environment without artifact hosts).
+    False for an address from before the artifact hosts that no publish has
+    checked, which one quiet republish turns into the app's link."""
+    if entry.get("link_checked"):
+        return True
+    url = entry.get("url")
+    if not isinstance(url, str) or not url:
+        return True
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return True
+    # Only an address recognisably from before is published again; anything
+    # else (another publisher's address, a website) is left as it is.
+    if parsed.scheme != "https" or _LINK_PATH.fullmatch(parsed.path):
+        return True
+    return not _OLD_ADDRESS_PATH.fullmatch(parsed.path)
 
 
 def needs_publish(folder: Path, artifacts_base: Path) -> PublishDecision:
@@ -194,6 +233,8 @@ def needs_publish(folder: Path, artifacts_base: Path) -> PublishDecision:
 
     published_mtime = entry.get("published_mtime")
     if isinstance(published_mtime, (int, float)) and current_mtime <= published_mtime:
+        if not has_current_link(entry):
+            return PublishDecision("link", None, is_fullstack, current_mtime, entry)
         return PublishDecision(None, REASON_UNCHANGED, is_fullstack, current_mtime)
 
     try:
@@ -202,6 +243,8 @@ def needs_publish(folder: Path, artifacts_base: Path) -> PublishDecision:
         return PublishDecision(None, REASON_CONVERSION_BUSY, is_fullstack, current_mtime)
     if digest is None or digest == entry.get("last_md5"):
         # None means "can't tell" — never republish on a guess.
+        if digest is not None and not has_current_link(entry):
+            return PublishDecision("link", None, is_fullstack, current_mtime, entry)
         return PublishDecision(None, REASON_UNCHANGED, is_fullstack, current_mtime)
     # `entry` rides along so the re-publish keeps the owner's access choice.
     return PublishDecision("changed", None, is_fullstack, current_mtime, entry)
@@ -522,6 +565,12 @@ async def _publish_one(
         await _release(artifacts_base, slug, scope=scope)
         _record("deferred", slug=slug, reason=REASON_CONVERSION_BUSY)
         _ask_again_later(artifacts_base=Path(artifacts_base), scope=scope, project_id=project_id)
+        return False
+    except WebsiteRefused as exc:
+        # publish_artifact logged it with its code. Only a refusal as not the
+        # owner's is remembered there; any other is tried again next pass.
+        await _release(artifacts_base, slug, scope=scope)
+        _record("skipped", slug=slug, reason=REASON_WEBSITE_REFUSED if exc.remembered else exc.code)
         return False
     except Exception as exc:
         # A synchronous failure (a 502 a second in, ValueError from the target
