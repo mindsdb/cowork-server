@@ -265,12 +265,16 @@ def _add_privacy_filters(*, target: logging.Filterer) -> None:
 
 
 class AccessQueryFilter(logging.Filter):
-    """Keep the path and redact the query in Uvicorn's access line.
+    """Redact the query in the arguments of Uvicorn's access record.
 
     Uvicorn logs each request at INFO, whatever LOG_LEVEL says, with the
     arguments (client, method, path?query, HTTP version, status). A query can
     carry an OAuth callback's code or a webhook's verify token. Uvicorn
     percent-encodes a ``?`` inside the path, so the first one starts the query.
+    This filter sits on the logger, so every handler gets the redacted
+    arguments. ``AccessLogFilter`` on the access handler then drops the path
+    from the line and keeps the method and status as fields, and the formatter
+    adds the request ID that ``RequestLoggingMiddleware`` binds.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
