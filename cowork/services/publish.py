@@ -27,10 +27,11 @@ from urllib.parse import urlparse
 from fastapi import HTTPException
 from pydantic import SecretStr
 
+from cowork import app_secret
 from cowork.code_sandbox import refuse_planted_links
 from cowork.common.launch_environment import launch_value
 from cowork.common.logger import log_context
-from cowork.common.minds_tls import minds_ssl_verify
+from cowork.common.minds_tls import PublisherUnavailable, publisher_request_ssl_verify
 from cowork.common.paths import cowork_home, pod_local_only
 # Imported for its side effect on the module namespace as well as its use:
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
@@ -79,8 +80,11 @@ from cowork.services.sharing_contract import (
     mindshub_artifact_id,
 )
 from cowork.services.providers import (
+    desktop_minds_credentials,
+    desktop_publish_url,
     is_mindshub_publish_url,
     normalize_publish_url,
+    publish_url_for_desktop_origin,
     publish_url_for_endpoint,
 )
 from cowork.common.settings.user_settings import Provider, get_user_settings, provider_api_key
@@ -151,16 +155,6 @@ def is_widget_folder(folder: Path) -> bool:
         return False
     metadata = _load_metadata(folder)
     return metadata is not None and is_widget(metadata.display)
-
-
-class PublisherUnavailable(RuntimeError):
-    """A local publish dependency (anton.publisher, markdown) failed to import.
-
-    Distinct from RuntimeError so the endpoint layer can map it to 503
-    without parsing message text — see the "unavailable" substring sentinel
-    this replaced, which broke once upstream error text could itself contain
-    that word (e.g. an HTTP 503 reason phrase or a timeout advice string).
-    """
 
 
 class _CodedRefusal(HTTPException):
@@ -482,11 +476,14 @@ class UploadError(NamedTuple):
     error: str | None
 
 
-def _read_http_error_body(exc: Exception) -> tuple[str, str | None, str | None]:
+def _read_http_error_body(
+    exc: Exception, *, publish_url: str | None = None, route: str = "",
+) -> tuple[str, str | None, str | None]:
     """(body, code, error) of an HTTPError, from a single read.
 
     A second `read()` returns nothing, so every consumer goes through here once.
     Any failure to read gives an empty body rather than replacing `exc`.
+    A missing route on the selected desktop publisher raises PublisherUnavailable.
     """
     try:
         body = exc.read(65_536).decode("utf-8", errors="replace")  # type: ignore[attr-defined]
@@ -495,23 +492,40 @@ def _read_http_error_body(exc: Exception) -> tuple[str, str | None, str | None]:
     try:
         payload = json.loads(body)
     except ValueError:
-        return body, None, None
+        payload = None
     if not isinstance(payload, dict):
-        return body, None, None
+        payload = {}
     code = payload.get("code")
     error = payload.get("error")
+    if not isinstance(error, str) or not error.strip():
+        error = payload.get("detail")
     if not isinstance(error, str) and getattr(exc, "code", None) == 429:
         # API Gateway's throttling text. Its other `message` answers, such as
         # "Missing Authentication Token" for a wrong URL, would mislead.
         error = payload.get("message")
-    return (
-        body,
-        code if isinstance(code, str) else None,
-        error if isinstance(error, str) else None,
-    )
+    code = code if isinstance(code, str) else None
+    error = error.strip() if isinstance(error, str) else None
+    if (
+        publish_url and publish_url == desktop_publish_url()
+        and isinstance(exc, urllib.error.HTTPError) and exc.geturl() == f"{publish_url}/{route}"
+        and exc.code in {404, 405, 501}
+    ):
+        # A private publisher can return plain text or a JSON error. Keep an
+        # unknown or resource-specific answer distinct from a missing route.
+        detail = error or payload.get("message") or body.strip()
+        route_errors = {"", "{}", "not found", "route not found", "404 page not found"}
+        if exc.code in {405, 501} or code in {"route_not_found", "method_not_allowed", "not_implemented"} or (
+            not code and isinstance(detail, str) and detail.lower() in route_errors
+        ):
+            raise PublisherUnavailable("Publishing is unavailable on this MindsHub deployment.") from exc
+        if isinstance(detail, str):
+            error = detail
+    return body, code, error
 
 
-def classify_upload_error(exc: Exception) -> UploadError | None:
+def classify_upload_error(
+    exc: Exception, *, publish_url: str | None = None, route: str = "upload",
+) -> UploadError | None:
     """Raise the typed error for an upload-service refusal, or return it for wording.
 
     413 is too large. A 503 is an auth outage only when the service says so
@@ -519,8 +533,9 @@ def classify_upload_error(exc: Exception) -> UploadError | None:
     a denial with `permission_denied`, and MindsHub's refusal of a share with
     everyone with SHARE_ORG_REQUIRED_CODE (ShareOrgRequired, its reason,
     clipped, as the text). A 400 with one of html_upload's website codes is
-    WebsiteRefused. Every other HTTP answer comes back as an
-    UploadError; a failure that got no HTTP answer returns None.
+    WebsiteRefused. A desktop deployment without an upload route raises
+    PublisherUnavailable. Other HTTP answers come back as an UploadError;
+    a failure that got no HTTP answer returns None.
 
     A failed asynchronous job (`PublishJobFailed`) carries the status /upload
     would have answered, and the answer's code when the job recorded one. A
@@ -547,7 +562,7 @@ def classify_upload_error(exc: Exception) -> UploadError | None:
         status, code, body, error = exc.status_code, getattr(exc, "code", None), str(exc), None
     elif isinstance(exc, urllib.error.HTTPError):
         status = exc.code
-        body, code, error = _read_http_error_body(exc)
+        body, code, error = _read_http_error_body(exc, publish_url=publish_url, route=route)
     else:
         return None
     if status == 400 and code in WEBSITE_REFUSALS:
@@ -932,6 +947,10 @@ def _resolve_publish_target(
 
 
 def _shared_publish_token() -> str:
+    # This token belongs to the operator-configured publisher of a standalone
+    # server. A desktop hand-off selects the account's deployment instead.
+    if app_secret.held_handoff() is not None:
+        return ""
     return _secret_str(get_app_settings().publish_token).strip()
 
 
@@ -944,9 +963,9 @@ def uses_shared_publish_token(scope: TenantScope | None) -> bool:
 
 
 def _resolve_publish_endpoint(settings) -> tuple[str, str]:
-    """Resolve the (publish base URL, api key) for the active provider's env.
+    """Resolve the desktop's launch-pinned publisher, or the standalone publisher.
 
-    Publishing follows the env the provider points at: a custom OpenAI-compatible
+    In standalone mode publishing follows the env the provider points at: a custom OpenAI-compatible
     MindsHub endpoint (dev/staging) wins over the default minds_url (prod) and
     authenticates with that provider's own key — so pointing the provider at
     dev/staging publishes there too. api key is "" when the chosen provider has none.
@@ -968,6 +987,11 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
     A result on the retired 4nton.ai host becomes the prod publish host
     (`normalize_publish_url`): a saved setting may still name it.
     """
+    desktop = desktop_minds_credentials(settings=settings)
+    if desktop is not None:
+        origin, key = desktop
+        return publish_url_for_desktop_origin(origin=origin), key
+
     oai_host = (urlparse(settings.openai_base_url or "").hostname or "").lower()
     if oai_host.startswith("api") and oai_host.endswith(".mindshub.ai"):
         endpoint = settings.openai_base_url
@@ -2091,6 +2115,7 @@ def publish_artifact(
     except Exception as exc:
         raise PublisherUnavailable("Anton publisher is unavailable") from exc
 
+    ssl_verify = publisher_request_ssl_verify()
     from cowork.services.artifact_owner_choice import (
         OwnerChoice,
         narrow_before_save,
@@ -2263,7 +2288,6 @@ def publish_artifact(
                 md_tmp_dir.cleanup()
             raise
 
-        ssl_verify = minds_ssl_verify()
         try:
             result = publish(
                 publish_source,
@@ -2315,7 +2339,7 @@ def publish_artifact(
                     owner_side=owner_side,
                 )
             try:
-                upload_error = classify_upload_error(exc)
+                upload_error = classify_upload_error(exc, publish_url=publish_url)
             except WebsiteRefused as refused:
                 if refused.code == WEBSITE_REQUIRES_OWNER_CODE:
                     _remember_website_refusal(published_dir, previous)
@@ -2407,15 +2431,32 @@ def publish_artifact(
                 # folder with no editable source.
                 "published_revision_id": published_revision_id,
                 "published": True,
+                # The address above is the one the upload service hands out
+                # now: its link where it has one. An entry without this field
+                # predates the check, and autopublish publishes it once more
+                # so an address from before the artifact hosts becomes the
+                # app's link (artifact_autopublish.has_current_link).
+                "link_checked": True,
                 **owner_side,
             }
             if password_hash:
                 entry["password_hash"] = password_hash
+            if app_secret.held_handoff() is not None:
+                entry["publisher_origin"] = publish_url
             published_map[published_key] = entry
             _write_published_map(published_json, published_map)
             if chosen is not None and owner_save:
                 record_owner_choice(
-                    key=_rule_key(canonical_artifact_key, entry), choice=chosen, scope=org_scope
+                    key=_rule_key(canonical_artifact_key, entry),
+                    choice=chosen,
+                    scope=org_scope,
+                    # "Only me": other members of its project don't see it
+                    # in the app either (ENG-4943).
+                    owner_only=(
+                        chosen.access_mode is AccessMode.RESTRICTED
+                        and audience is not None
+                        and audience.names_nobody
+                    ),
                 )
             recipients = (
                 notify_within(notify, audience)
@@ -2537,17 +2578,89 @@ def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
     return hashlib.md5(zipped).hexdigest()
 
 
+def _verify_desktop_publication(entry: dict, *, identifier: str, publish_url: str, api_key: str) -> bool:
+    """Check the publisher. Return True if its current account lists this exact link."""
+    if publish_url != desktop_publish_url():
+        raise ValueError("The publisher does not match the desktop launch.")
+    recorded_origin = entry.get("publisher_origin")
+    if recorded_origin == publish_url:
+        return False
+    if recorded_origin is None and entry.get("url"):
+        # Older shares recorded only their viewer URL. The viewer may be on
+        # a separate host, so ask this account's pinned publisher for its list.
+        from anton.publisher import list_published
+
+        try:
+            pages = list_published(api_key=api_key, publish_url=publish_url, ssl_verify=publisher_request_ssl_verify())
+        except urllib.error.HTTPError as exc:
+            classify_upload_error(exc, publish_url=publish_url, route="list")
+            raise RuntimeError("Could not verify this share with the current publisher.") from exc
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("Could not verify this share with the current publisher.") from exc
+        if isinstance(pages, list) and any(
+            isinstance(page, dict) and page.get("report_id") == identifier and page.get("view_url") == entry["url"]
+            for page in pages
+        ):
+            return True
+    raise ValueError("Could not confirm this share belongs to the current publisher. Its link may still be live.")
+
+
+def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_url: str) -> None:
+    """Take down a recorded page before Stop sharing or deleting its local files."""
+    if not api_key:
+        raise ValueError("Unpublishing requires an API key")
+    desktop = app_secret.held_handoff() is not None
+    account_listed_page = False
+    if desktop:
+        if entry.get("published") is False:
+            return
+        account_listed_page = _verify_desktop_publication(
+            entry, identifier=identifier, publish_url=publish_url, api_key=api_key,
+        )
+    try:
+        from anton.publisher import unpublish
+    except Exception as exc:
+        raise PublisherUnavailable("Anton publisher is unavailable") from exc
+
+    ssl_verify = publisher_request_ssl_verify()
+    try:
+        result = unpublish(identifier, api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify)
+    except Exception as exc:
+        route = f"delete/{identifier}"
+        failure = classify_upload_error(exc, publish_url=publish_url, route=route)
+        message = str(exc) or "Unpublishing failed."
+        if desktop:
+            # A report 404 is scoped to the account. Without proof that this
+            # account owned the link it may still be live under another owner.
+            if account_listed_page and (
+                isinstance(exc, urllib.error.HTTPError) and exc.geturl() == f"{publish_url}/{route}"
+                and failure is not None and failure.status == 404
+                and (failure.code in {"report_not_found", "artifact_not_found"}
+                     or (failure.error or "").lower() in {"report not found", "report does not exist"})
+            ):
+                return
+            raise RuntimeError("Could not confirm removal. The shared link may still be live.") from exc
+        if "404" in message or "not found" in message.lower():
+            logger.warning("orphaned_publish identifier=%s url=%s reason=unpublish_404", identifier, entry.get("url", ""))
+            return
+        logger.exception("Unpublishing failed (identifier=%s)", identifier)
+        raise RuntimeError(f"Unpublishing failed: {message}") from exc
+    if desktop and (
+        not isinstance(result, dict)
+        or result.get("deleted") is not True
+        or result.get("report_id") != identifier
+    ):
+        raise RuntimeError("Could not confirm removal. The shared link may still be live.")
+
+
 def unpublish_artifact(
     artifact: Path, *, artifacts_base: Path, api_key: str, publish_url: str,
     scope: TenantScope | None = None,
 ) -> dict:
     """Soft-delete a published artifact: drop it upstream, keep `report_id`.
 
-    Same explicit-input contract as `publish_artifact`. A 404 from upstream is
-    treated as "already gone" (pre-existing behavior) - but it can also mean the
-    remote object is alive under a DIFFERENT owner prefix, because the delete
-    lambda scopes by the token's user_dir. Once the local record is cleared there
-    is nothing left to find it by, so that case is logged as `orphaned_publish`.
+    Desktop launches verify the publisher and distinguish a missing report
+    from an unavailable route. Standalone servers retain their 404 handling.
     """
     if not api_key:
         raise ValueError("Unpublishing requires an API key")
@@ -2591,35 +2704,7 @@ def unpublish_artifact(
         if not identifier:
             raise FileNotFoundError("No published version on file")
 
-        try:
-            from anton.publisher import unpublish
-        except Exception as exc:
-            raise PublisherUnavailable("Anton publisher is unavailable") from exc
-
-        ssl_verify = minds_ssl_verify()
-        try:
-            unpublish(
-                identifier,
-                api_key=api_key,
-                publish_url=publish_url,
-                ssl_verify=ssl_verify,
-            )
-        except Exception as exc:
-            classify_upload_error(exc)
-            msg = str(exc) or "Unpublishing failed."
-            if "404" in msg or "not found" in msg.lower():
-                # Already gone upstream, OR still alive under another owner's prefix
-                # and now unreachable — see the docstring. cowork-server has no
-                # metrics backend, so this structured log line IS the metric; keep
-                # the `orphaned_publish` prefix stable.
-                logger.warning(
-                    "orphaned_publish identifier=%s url=%s reason=unpublish_404",
-                    identifier,
-                    entry.get("url", "") if isinstance(entry, dict) else "",
-                )
-            else:
-                logger.exception("Unpublishing failed (identifier=%s)", identifier)
-                raise RuntimeError(f"Unpublishing failed: {msg}") from exc
+        unpublish_identifier(identifier, entry, api_key=api_key, publish_url=publish_url)
 
         # Soft-delete: keep report_id (and url) so a later re-publish reuses the
         # same public URL. Only flip `published` off so readers stop showing it as
@@ -2711,9 +2796,9 @@ def _resolve_report_id(raw_path: str, *, scope: TenantScope | None) -> ResolvedR
     return ResolvedReport(published_json, published_key, report_id)
 
 
-def _publisher_http_detail(exc: Exception) -> str:
+def _publisher_http_detail(exc: Exception, *, publish_url: str | None = None, route: str = "") -> str:
     """Best-effort human message from an upstream HTTPError JSON body."""
-    body, _code, error = _read_http_error_body(exc)
+    body, _code, error = _read_http_error_body(exc, publish_url=publish_url, route=route)
     return error or body or str(exc)
 
 
@@ -2735,12 +2820,12 @@ def list_versions(raw_path: str, *, scope: TenantScope | None) -> dict:
     except Exception as exc:
         raise PublisherUnavailable("Anton publisher is unavailable") from exc
 
-    ssl_verify = minds_ssl_verify()
+    ssl_verify = publisher_request_ssl_verify()
     from urllib.error import HTTPError
     try:
         data = _list_versions(report_id, api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify)
     except HTTPError as exc:
-        detail = _publisher_http_detail(exc)
+        detail = _publisher_http_detail(exc, publish_url=publish_url, route=f"versions/{report_id}")
         if exc.code == 404:
             raise FileNotFoundError(detail or "Report not found")
         raise RuntimeError(detail or "Could not fetch versions")
@@ -2806,12 +2891,12 @@ def activate_version(raw_path: str, md5: str, *, scope: TenantScope | None) -> d
             report.published_json, report.published_key, report.report_id
         )
 
-        ssl_verify = minds_ssl_verify()
+        ssl_verify = publisher_request_ssl_verify()
         from urllib.error import HTTPError
         try:
             result = _activate_version(report_id, md5, api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify)
         except HTTPError as exc:
-            detail = _publisher_http_detail(exc)
+            detail = _publisher_http_detail(exc, publish_url=publish_url, route=f"activate/{report_id}")
             # 404 (unknown/pruned version), 409 (fullstack not supported), 400 (bad
             # request) are all caller-correctable → surface the message verbatim.
             if exc.code in (400, 404, 409):

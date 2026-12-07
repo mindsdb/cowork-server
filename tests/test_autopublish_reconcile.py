@@ -991,3 +991,63 @@ async def test_a_publish_key_mint_that_raises_frees_the_lock(base, enabled, publ
     assert [(r.getMessage(), type(r.exc_info[1])) for r in failures] == [
         ("artifact autopublish reconciliation failed", RuntimeError),
     ]
+
+
+# ── an address from before the artifact hosts becomes the app's link ──────
+# Cowork shows the address its last publish got, and unchanged content is
+# never published again, so an app published before the link keys kept its
+# old address forever. One quiet republish gets the app's link where the
+# upload service hands one out; where it doesn't, the old address stays and
+# the app is not tried again.
+
+
+@pytest.mark.parametrize("url,current", [
+    ("https://view.mindshub.ai/a/k3m7q2xwp6n4tahd5rzc2bvy7e/", True),
+    ("https://view.mindshub.ai/a/c0ffee00c0ffee00c0ffee00c0ffee00/", False),
+    ("https://view.mindshub.ai/a/c0ffee00c0ffee00c0ffee00c0ffee00", False),
+    ("https://view.mindshub.ai/view/8620653c9/b527cf6e", False),
+    ("https://example.com/site/", True),
+    ("u", True),
+    ("", True),
+    ("http://view.localhost/a/c0ffee00/", True),
+])
+def test_has_current_link(url, current):
+    assert ap.has_current_link({"url": url}) is current
+
+
+def test_a_checked_link_is_current_even_when_old():
+    # The service handed out no link (an environment without artifact hosts).
+    assert ap.has_current_link({"url": "https://view-pr-x.dev.mindshub.ai/a/c0ffee00/", "link_checked": True})
+
+
+def _published_unchanged(base, url, **extra):
+    folder = _make(base, "old", files={"index.html": "<html>v1</html>"}, meta={"slug": "old", "type": "html-app"})
+    (folder / ".published.json").write_text(json.dumps({
+        "index.html": {"report_id": "rid", "url": url, "published": True,
+                       "last_md5": "m", "published_mtime": 9_999_999_999, **extra},
+    }))
+    return folder
+
+
+def test_an_old_address_is_published_once_more_for_its_link(base):
+    folder = _published_unchanged(base, "https://view.mindshub.ai/a/c0ffee00c0ffee00c0ffee00c0ffee00/")
+    decision = ap.needs_publish(folder, base)
+    assert decision.action == "link"
+    # It keeps the owner's access, as any republish.
+    assert decision.published_entry["report_id"] == "rid"
+
+
+@pytest.mark.parametrize("url,extra", [
+    ("https://view.mindshub.ai/a/k3m7q2xwp6n4tahd5rzc2bvy7e/", {}),
+    ("https://view-pr-x.dev.mindshub.ai/a/c0ffee00/", {"link_checked": True}),
+])
+def test_a_current_or_checked_address_is_left_alone(base, url, extra):
+    folder = _published_unchanged(base, url, **extra)
+    assert ap.needs_publish(folder, base).reason == ap.REASON_UNCHANGED
+
+
+async def test_the_link_republish_runs_in_the_backlog(base, enabled, key, published):
+    _published_unchanged(base, "https://view.mindshub.ai/a/c0ffee00c0ffee00c0ffee00c0ffee00/")
+    out = await ap.autopublish_project_artifacts(base, ORG_SCOPE, project_id=PROJECT_ID, touched=set())
+    assert out == {"old"}
+    assert published[0]["folder"].name == "old"

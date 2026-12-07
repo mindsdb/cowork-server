@@ -371,7 +371,7 @@ def test_the_agent_route_ends_the_stream_without_editing(client, fake_anton, art
     assert events[0][1]["route"] == "agent"
     assert events[1][1] == {
         "status": "agent", "summary": "", "revisionId": None, "previousRevisionId": None,
-        "changed": [], "check": None, "editId": None, "undoable": False, "ms": events[1][1]["ms"],
+        "changed": [], "check": None, "editId": None, "undoable": False, "published": None, "ms": events[1][1]["ms"],
     }
     assert fake_anton.edit_calls == []
     assert (folder / "index.html").read_text(encoding="utf-8") == ORIGINAL
@@ -1400,6 +1400,30 @@ def test_a_jev_402_is_logged_with_mindshub_s_reason_and_goes_to_the_agent(client
     assert "HTTP 402 (wallet_empty: no free decision allowance left)" in caplog.text
 
 
+def test_a_pinned_desktops_quick_edit_decisions_bill_its_turn_key(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from cowork.common.settings import runtime_credential
+    from cowork.common.settings.user_settings import Provider, UserSettings
+
+    monkeypatch.setattr(runtime_credential, "_minds_credential", "session-jwt")
+    monkeypatch.setattr(runtime_credential, "_organization_id", "org-a")
+    monkeypatch.setattr(
+        runtime_credential,
+        "_inference_key",
+        runtime_credential.InferenceKey(
+            value="mdb_turn_a",
+            organization_id="org-a",
+            instance_id="desktop-1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+        ),
+    )
+    user = UserSettings(planning_provider=Provider.MINDS_CLOUD, minds_api_key="session-jwt")
+    decisions = quick_edit_service.decisions_for(FakeAnton().api(), user)
+
+    assert decisions.api_key == "mdb_turn_a"
+
+
 # ── images pasted into the bar (ENG-4410) ─────────────────────────────────
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
@@ -1531,7 +1555,7 @@ def test_a_reply_route_answers_in_the_bar_and_changes_nothing(client, fake_anton
     assert events[0][1]["route"] == "reply"
     assert events[1][1] == {
         "status": "reply", "summary": "It shows revenue by region.", "revisionId": None,
-        "previousRevisionId": None, "changed": [], "check": None, "editId": None, "undoable": False,
+        "previousRevisionId": None, "changed": [], "check": None, "editId": None, "undoable": False, "published": None,
         "ms": events[1][1]["ms"],
     }
     assert fake_anton.route_calls[0]["allow_reply"] is True
@@ -1632,3 +1656,123 @@ def test_the_quick_reply_is_detected_from_the_installed_anton(monkeypatch):
     monkeypatch.setattr(router, "route_request", route_request)
     api = quick_edit_service.anton_quick_edit()
     assert api.answer_request is answer_request and "allow_reply" in api.route_extras and api.can_reply
+
+
+def test_a_full_stack_app_whose_primary_names_nothing_can_be_edited(client, fake_anton, artifact):
+    # Registered as a page ("index.html"), built as a full-stack app: its page
+    # is static/index.html. The edit runs on that page, not "source not found".
+    folder, _metadata, artifact_id = artifact
+    (folder / "index.html").unlink()
+    (folder / "static").mkdir()
+    (folder / "static" / "index.html").write_text(ORIGINAL, encoding="utf-8")
+    (folder / "backend.py").write_text("def handler(*a): return {}\n", encoding="utf-8")
+
+    async def edit(f, checker, on_progress):
+        (f / "static" / "index.html").write_text(EDITED, encoding="utf-8")
+        return QuickEditResult("applied", ["static/index.html"], "Made it blue.")
+
+    fake_anton.edit = edit
+    response = post(client, artifact_id)
+    assert response.status_code == 200, response.text
+    assert events_of(response.text)[-1][1].get("revisionId")
+    assert (folder / "static" / "index.html").read_text() == EDITED
+
+
+# ── a published artifact's page follows the edit, as after a save ────────
+
+
+def _published(folder):
+    (folder / ".published.json").write_text(json.dumps({
+        "index.html": {"report_id": "rid", "url": "https://view.example/a/x/", "published": True},
+    }), encoding="utf-8")
+
+
+@pytest.fixture
+def org_mode(monkeypatch):
+    monkeypatch.setattr(quick_ep, "_follows_edits", lambda scope: True)
+
+
+def test_desktop_publishes_nothing_on_its_own(client, fake_anton, artifact, monkeypatch):
+    # The review of the change offers Publish this change (ENG-4409).
+    folder, _metadata, artifact_id = artifact
+    _published(folder)
+    synced = []
+    monkeypatch.setattr(workspace_ep, "_sync_live_artifact", awaitable(lambda *a, **k: synced.append(a) or True))
+
+    async def edit(f, checker, on_progress):
+        (f / "index.html").write_text(EDITED, encoding="utf-8")
+        return QuickEditResult("applied", ["index.html"], "Made it blue.")
+
+    fake_anton.edit = edit
+    done = events_of(post(client, artifact_id).text)[-1][1]
+    assert done["status"] == "applied" and done["published"] is None
+    assert synced == []
+
+
+def test_an_applied_edit_republishes_a_published_artifact(client, fake_anton, artifact, monkeypatch, org_mode):
+    folder, _metadata, artifact_id = artifact
+    _published(folder)
+    synced = []
+
+    async def sync(scope, f, *, project_id=None):
+        synced.append(f)
+        return True
+
+    monkeypatch.setattr(workspace_ep, "_sync_live_artifact", sync)
+
+    async def edit(f, checker, on_progress):
+        (f / "index.html").write_text(EDITED, encoding="utf-8")
+        return QuickEditResult("applied", ["index.html"], "Made it blue.")
+
+    fake_anton.edit = edit
+    events = events_of(post(client, artifact_id).text)
+    assert ("progress", {"stage": "publishing"}) in events
+    done = events[-1][1]
+    assert done["status"] == "applied" and done["published"] is True
+    assert synced == [folder]
+
+
+def test_an_edit_that_changed_nothing_publishes_nothing(client, fake_anton, artifact, monkeypatch, org_mode):
+    _folder, _metadata, artifact_id = artifact
+    synced = []
+    monkeypatch.setattr(workspace_ep, "_sync_live_artifact", awaitable(lambda *a, **k: synced.append(a) or True))
+
+    async def edit(f, checker, on_progress):
+        return QuickEditResult("noop", [], "Nothing to change.")
+
+    fake_anton.edit = edit
+    done = events_of(post(client, artifact_id).text)[-1][1]
+    assert done["published"] is None
+    assert synced == []
+
+
+def test_a_draft_reports_nothing_published_and_never_says_publishing(client, fake_anton, artifact, monkeypatch, org_mode):
+    _folder, _metadata, artifact_id = artifact
+    synced = []
+    monkeypatch.setattr(workspace_ep, "_sync_live_artifact", awaitable(lambda *a, **k: synced.append(a) or True))
+
+    async def edit(f, checker, on_progress):
+        (f / "index.html").write_text(EDITED, encoding="utf-8")
+        return QuickEditResult("applied", ["index.html"], "Made it blue.")
+
+    fake_anton.edit = edit
+    events = events_of(post(client, artifact_id).text)
+    assert ("progress", {"stage": "publishing"}) not in events
+    assert events[-1][1]["status"] == "applied" and events[-1][1]["published"] is None
+    assert synced == []
+
+
+def test_undo_republishes_the_published_page(client, fake_anton, fullstack, monkeypatch, org_mode):
+    folder, _metadata, artifact_id = fullstack
+    done = _apply(client, fake_anton, folder, artifact_id)
+    synced = []
+
+    async def sync(scope, f, *, project_id=None):
+        synced.append(f)
+        return True
+
+    monkeypatch.setattr(workspace_ep, "_sync_live_artifact", sync)
+    response = undo(client, artifact_id, done["editId"], expectedRevisionId=done["revisionId"])
+    assert response.status_code == 200, response.text
+    assert response.json()["published"] is True
+    assert synced == [folder]

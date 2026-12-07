@@ -172,13 +172,18 @@ def close_coding_services():
 
 @pytest.fixture(scope="session", autouse=True)
 def trust_test_client_host():
-    """Starlette's TestClient sends ``Host: testserver``; only tests trust it."""
-    from cowork.api.v1.endpoints import guards
+    """Starlette's TestClient sends ``Host: testserver``; only tests trust it.
 
-    production = guards._TRUSTED_LOOPBACK_HOSTS
-    guards._TRUSTED_LOOPBACK_HOSTS = production | {"testserver"}
+    ``guards.require_local`` and ``host_middleware.RebindingHostMiddleware``
+    both read this one set (cowork.common.trusted_hosts), so patching it here
+    covers both.
+    """
+    from cowork.common import trusted_hosts
+
+    production = trusted_hosts.TRUSTED_HOSTS
+    trusted_hosts.TRUSTED_HOSTS = production | {"testserver"}
     yield
-    guards._TRUSTED_LOOPBACK_HOSTS = production
+    trusted_hosts.TRUSTED_HOSTS = production
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -225,8 +230,9 @@ def child_runs_this_checkout():
 @pytest.fixture
 def cleanup_tmp_projects(tmp_path):
     """Delete Project rows created under this test's `tmp_path`, plus their
-    dependent TaskObject, ArtifactLocation, Conversation, and
-    SharedResourceAttribution rows.
+    dependent rows: their conversations with everything that points at one,
+    their task objects, and their SharedResourceAttribution rows. The rows
+    whose key cascades follow the project (tests/support/db_rows.py).
 
     Several artifact-ownership test modules create real Project rows against
     the session-scoped test DB; a leaked row (especially one with a real
@@ -239,13 +245,10 @@ def cleanup_tmp_projects(tmp_path):
 
     from cowork.common.settings.app_settings import get_app_settings
     from cowork.db.session import get_engine
-    from cowork.models.artifact_location import ArtifactLocation
-    from cowork.models.conversation import Conversation
     from cowork.models.project import Project
-    from cowork.models.project_repository import ProjectRepository
     from cowork.models.shared_resource import SharedResourceAttribution
-    from cowork.models.task_object import TaskObject
     from cowork.services.projects import GENERAL_PROJECT_ID
+    from tests.support.db_rows import delete_projects
 
     yield
 
@@ -265,10 +268,6 @@ def cleanup_tmp_projects(tmp_path):
         )
         if not leaked_ids:
             return
-        session.exec(delete(TaskObject).where(TaskObject.project_id.in_(leaked_ids)))
-        session.exec(delete(ArtifactLocation).where(ArtifactLocation.project_id.in_(leaked_ids)))
-        session.exec(delete(Conversation).where(Conversation.project_id.in_(leaked_ids)))
-        session.exec(delete(ProjectRepository).where(ProjectRepository.project_id.in_(leaked_ids)))
         # `artifact_resource_key` always starts with "<project_id>/".
         session.exec(
             delete(SharedResourceAttribution).where(
@@ -280,7 +279,7 @@ def cleanup_tmp_projects(tmp_path):
                 )
             )
         )
-        session.exec(delete(Project).where(Project.id.in_(leaked_ids)))
+        delete_projects(session, project_ids=leaked_ids)
         session.commit()
 
 
@@ -312,10 +311,10 @@ def launch_environment_restored(monkeypatch):
     every COWORK_* and MINDSHUB_* variable out of os.environ into
     cowork.common.launch_environment; afterwards this puts the variables and
     the captured values back, so later tests in this worker see the
-    environment conftest built. The ignored .env lines and dropped names the
-    launch records (cowork.launch_switches) are put back too. cowork.cli.main
-    parses sys.argv, which holds pytest's own arguments, so this sets it to a
-    bare cowork-server, as the desktop runs it."""
+    environment conftest built. Restore the worker's uv and Python environment
+    too, along with the ignored .env lines and dropped names the launch records
+    (cowork.launch_switches). cowork.cli.main parses sys.argv, which holds
+    pytest's own arguments, so this sets it to a bare cowork-server."""
     from cowork import launch_switches
     from cowork.common import launch_environment
 
@@ -323,14 +322,16 @@ def launch_environment_restored(monkeypatch):
     monkeypatch.setattr(launch_environment, "_captured", launch_environment._captured)
     monkeypatch.setattr(launch_switches, "_ignored", launch_switches._ignored)
     monkeypatch.setattr(launch_switches, "_dropped", launch_switches._dropped)
+    python_launch_names = ("PATH", "VIRTUAL_ENV", "UV_NO_SYNC", "UV_RUN_RECURSION_DEPTH")
     saved = {
         name: value
         for name, value in os.environ.items()
-        if name.startswith(launch_environment.SCRUBBED_PREFIXES)
+        if name in python_launch_names or name.startswith(launch_environment.SCRUBBED_PREFIXES)
     }
     yield
-    for name in [name for name in os.environ if name.startswith(launch_environment.SCRUBBED_PREFIXES)]:
-        del os.environ[name]
+    for name in tuple(os.environ):
+        if name in python_launch_names or name.startswith(launch_environment.SCRUBBED_PREFIXES):
+            del os.environ[name]
     os.environ.update(saved)
 
 
@@ -380,6 +381,29 @@ def handoff_held(monkeypatch):
     monkeypatch.setattr(app_secret, "_handoff", handoff)
     monkeypatch.setattr(app_secret, "_secret", handoff.app_secret)
     return handoff
+
+
+@pytest.fixture
+def offline_publisher_transport(monkeypatch):
+    """Supply Anton's same-origin capability to tests that mock its network calls."""
+    from anton import minds_client
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("Mock the publisher request before it reaches the HTTP opener")
+
+    monkeypatch.setattr(minds_client, "open_same_origin_request", unexpected_request, raising=False)
+
+
+@pytest.fixture
+def private_inference_launch(monkeypatch):
+    """A desktop launch against a private MindsHub gateway on a non-default port."""
+    from cowork import app_secret
+    from tests._launch_handoff import GOOD
+
+    origin = "https://inference.example.test:8443"
+    handoff = app_secret.LaunchHandoff.model_validate({**GOOD, "minds_api_origin": origin})
+    monkeypatch.setattr(app_secret, "_handoff", handoff)
+    return origin
 
 
 @pytest.fixture

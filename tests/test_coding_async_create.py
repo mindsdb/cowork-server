@@ -165,7 +165,7 @@ def test_a_task_whose_workspace_cannot_be_prepared_stays_visible_as_failed(
     assert engine.prompts == []
 
 
-def test_a_task_left_preparing_by_a_stopped_app_fails_on_restart(
+def test_a_task_left_preparing_by_a_stopped_app_is_interrupted_on_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = repository(tmp_path)
@@ -176,13 +176,30 @@ def test_a_task_left_preparing_by_a_stopped_app_fails_on_restart(
 
     # A second service over the same root stands in for the next app launch;
     # the first process's preparation thread never finishes.
-    restarted = service_with(tmp_path, FakeEngine())
+    first.queue_turn(created.id, "/compact")
+    engine = FakeEngine()
+    restarted = service_with(tmp_path, engine)
     recovered = restarted.get_session(created.id)
 
-    assert recovered.status == SessionStatus.failed
-    assert recovered.run_status == RunStatus.failed.value
+    assert recovered.status == SessionStatus.interrupted
+    assert recovered.run_status == RunStatus.interrupted.value
     assert "stopped before the task workspace was ready" in (recovered.last_error or "")
-    # The orphaned preparation then finds its Run already failed.
+    assert [event.title for event in restarted.events(created.id).items].count("Task did not start") == 1
+    assert restarted.recovery_plan(created.id).options == []
+    with pytest.raises(RuntimeError, match="Start a new task"):
+        restarted.submit_turn(created.id, "Try again", CREDS)
+    with pytest.raises(RuntimeError, match="Start a new task"):
+        restarted.submit_turn(created.id, "/status", CREDS)
+    with pytest.raises(RuntimeError, match="Start a new task"):
+        restarted.run_next_queued(created.id, CREDS)
+    assert [item.prompt for item in restarted.get_session(created.id).queued_instructions] == ["/compact"]
+    assert not engine.opened.is_set()
+    with pytest.raises(RuntimeError, match="Start a new task"):
+        restarted.recover(created.id)
+    assert restarted.get_session(created.id).run_id == created.run_id
+    assert restarted.get_session(created.id).run_status == RunStatus.interrupted.value
+    assert len(restarted.control.store.list_runs()) == 1
+    # Unblock the simulated first process so its worker can exit.
     orphan = first._running[created.id].thread
     release.set()
     orphan.join(timeout=5)

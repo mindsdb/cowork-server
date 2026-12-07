@@ -94,6 +94,9 @@ EVENT_FIELDS = frozenset(
         "share",
         "step",
         "steps",
+        # A desktop turn key's client-side id, desktop-<uuid>; not a secret
+        # (cowork.services.inference_key).
+        "instance_id",
         # A turn key mint's purpose and the lifetimes it asked for and got
         # (cowork.turnqueue.auth_keys._request_turn_key).
         "purpose",
@@ -103,6 +106,11 @@ EVENT_FIELDS = frozenset(
         "from_revision",
         "to_revision",
         "backup_bytes",
+        # A table the orphan repair changed and how many of its rows it
+        # deleted or nulled (cowork.db.foreign_keys.repair_orphans).
+        "table",
+        "deleted_rows",
+        "nulled_rows",
         "ttl_seconds",
         # A .env line the launch environment overrides: its file, the name as
         # the line spells it, and its value (cowork.server.lifespan).

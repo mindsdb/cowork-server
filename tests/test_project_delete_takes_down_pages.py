@@ -16,6 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from _project_sharing import projects_shared_with_the_org  # noqa: F401
 from fastapi.testclient import TestClient
 
 from cowork.api.v1.endpoints import artifacts as artifacts_ep
@@ -153,6 +154,7 @@ def test_a_failed_take_down_aborts_the_project_delete(org_client, org, upstream)
     assert [identifier for identifier, *_ in upstream.taken_down] == ["rid-1", "rid-2"]
 
 
+@pytest.mark.usefixtures("projects_shared_with_the_org")
 def test_a_refused_project_delete_takes_no_page_down(org_client, org, upstream):
     project = _create_project(org_client, org, ALICE)
     _artifact(Path(project["path"]) / ".anton" / "artifacts", "live", published={"report_id": "rid-1"})

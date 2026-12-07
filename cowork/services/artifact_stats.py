@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 from fastapi import HTTPException
 
-from cowork.common.minds_tls import minds_ssl_verify
+from cowork.common.minds_tls import publisher_request_ssl_verify
 from cowork.models.artifact_owner_choice import AccessMode
 from cowork.services import artifacts as _artifacts
 from cowork.services.product_permissions import ProductPermissionDenied
@@ -129,7 +129,7 @@ def _request(method: str, url: str, *, key: str, json_body: dict | None = None) 
     payload = json.dumps(json_body).encode("utf-8") if json_body is not None else None
     try:
         raw = minds_request(
-            url, key, method=method, payload=payload, verify=minds_ssl_verify(), timeout=_TIMEOUT_SECONDS,
+            url, key, method=method, payload=payload, verify=publisher_request_ssl_verify(), timeout=_TIMEOUT_SECONDS,
         )
     except urllib.error.HTTPError as exc:
         try:
