@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 
 import pytest
 
-seatbelt = pytest.importorskip(
-    "anton.core.backends.seatbelt", reason="the installed anton has no Seatbelt sandbox yet"
+# Skip each test, not the module: a module-level skip happens at collection,
+# before `-m` deselects the module, so every run that requires its
+# prerequisites (COWORK_REQUIRE_SERVICES) would count it as left out.
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("anton.core.backends.seatbelt") is None,
+    reason="the installed anton has no Seatbelt sandbox yet",
 )
 
 from cowork import desktop_sandbox  # noqa: E402
@@ -154,6 +159,8 @@ def test_the_backend_pool_carries_the_sandbox_to_its_pads(desktop):
     )
     assert pad.seatbelt_sandbox is sandbox
     pool = scratchpad_runtime.WorkspaceScopedPool(str(project), seatbelt_sandbox=sandbox)
+    from anton.core.backends import seatbelt
+
     assert seatbelt.seatbelt_of(pool) is sandbox
 
 

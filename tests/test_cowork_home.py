@@ -439,6 +439,9 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
         # organization's stores included, and keeps one person's temp files
         # and package caches in a folder under it.
         ("cowork/desktop_sandbox.py", "build_seatbelt_sandbox.home", "cowork_home()"),
+        # A read-denial root for Code Mode tasks on Mac: the whole home is
+        # private, whichever organization's stores sit under it.
+        ("cowork/coding/private_state.py", "private_roots.roots", "cowork_home()"),
         # The code sandbox runs only with COWORK_CODE_SANDBOX=landlock, on a
         # self-hosted Linux stack, never on the desktop that switches
         # organizations. Its stores are keyed per person by scoped_storage_root.

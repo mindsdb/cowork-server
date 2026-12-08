@@ -1,0 +1,223 @@
+"""A Code Mode task's sandbox keeps it out of Cowork's own state on macOS."""
+
+from __future__ import annotations
+
+import hashlib
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from shlex import quote
+
+import pytest
+
+from cowork.coding.contracts import PermissionMode
+from cowork.coding.engines import codex_config
+from cowork.coding.engines.base import EngineSessionConfig
+from cowork.coding.project_models import MAX_PROJECT_RESOURCES
+from cowork.common.settings.app_settings import get_app_settings
+
+
+_TASK = "e6bb1ba5-27bb-4960-9e0b-e1416901d2fe"
+#: How long the sandboxed script may run before Codex ends it.
+COMMAND_TIMEOUT_MS = 120_000
+
+
+@pytest.fixture(autouse=True)
+def clear_settings():
+    get_app_settings.cache_clear()
+    yield
+    get_app_settings.cache_clear()
+
+
+def _home(tmp_path: Path) -> Path:
+    home = tmp_path / "home"
+    for folder in ("coding/codex-home/shell_snapshots", "coding/codex-home/sessions", "data-vault"):
+        (home / folder).mkdir(parents=True)
+    (home / ".master_key").write_text("KEY")
+    (home / "cowork.db").write_text("DB")
+    (home / "coding" / "codex-home" / "config.toml").write_text("")
+    return home.resolve()
+
+
+def _launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, *, resources=2, **config):
+    home = _home(tmp_path)
+    desktop_home = tmp_path / "desktop" if config.get("worker_storage_root") else home
+    monkeypatch.setenv("COWORK_HOME", str(desktop_home))
+    get_app_settings.cache_clear()
+    monkeypatch.setattr(codex_config, "private_roots", lambda: [desktop_home])
+    workspace = home / "coding" / "workspaces" / _TASK / "selected"
+    workspace.mkdir(parents=True)
+    repo = home / "coding" / "repositories" / "561c7842cbff4d24f20cbb44"
+    skills = home / "coding" / "skill-library" / "snapshots" / _TASK
+    second = workspace.with_name("selected-secondary")
+    checkouts = [workspace, second]
+    caches = [repo]
+    for index in range(1, resources):
+        key = hashlib.sha256(str(index).encode()).hexdigest()
+        caches.append(repo.with_name(key[:24]))
+        if index > 1:
+            checkouts.append(workspace.with_name(key[:36]))
+    for checkout in checkouts[1:]:
+        checkout.mkdir()
+    additional = config.pop("additional_dirs", ())
+    launch = codex_config.prepare_launch(
+        EngineSessionConfig(
+            model="fable", permission_mode=mode, cowork_root=str(home / "coding"), session_id=_TASK,
+            managed_workspaces=tuple(map(str, checkouts)),
+            backing_repositories=tuple(map(str, caches)),
+            skill_roots=(str(skills),), additional_dirs=(*additional, *map(str, checkouts[1:])), **config,
+        ),
+        workspace,
+        "http://127.0.0.1:1/api/v1/coding/inference",
+        platform="darwin",
+    )
+    return home, workspace, launch
+
+
+@pytest.mark.parametrize("mode", [PermissionMode.supervised, PermissionMode.workspace])
+def test_mac_tasks_run_under_a_profile_and_name_no_sandbox_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode,
+) -> None:
+    home, _workspace, launch = _launch(tmp_path, monkeypatch, mode, additional_dirs=("/extra",), network_access=True)
+
+    parsed = tomllib.loads("\n".join(launch.config_overrides))
+    profile = parsed["permissions"][parsed["default_permissions"]]
+    assert profile["filesystem"][":root"] == "read"
+    assert profile["filesystem"][":workspace_roots"] == "write"
+    assert profile["filesystem"]["/extra"] == "write"
+    assert profile["filesystem"][str(home)] == "read"
+    assert profile["filesystem"][str(_workspace)] == "write"
+    assert profile["network"] == {"enabled": True}
+    # Codex drops the profile for a thread or turn that names a policy.
+    assert launch.sandbox_policy is None
+    assert "sandbox" not in launch.thread_params
+    assert "sandbox_mode" not in parsed
+
+
+def test_a_mac_read_only_task_gets_no_writable_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _workspace, launch = _launch(tmp_path, monkeypatch, PermissionMode.supervised, writes_allowed=False)
+
+    filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
+    assert "write" not in filesystem.values()
+    assert filesystem[str(home)] == "read"
+
+
+def test_full_access_keeps_the_built_in_policy_on_mac(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _home_path, _workspace, launch = _launch(tmp_path, monkeypatch, PermissionMode.full_access)
+
+    assert launch.sandbox_policy == {"type": "dangerFullAccess"}
+    assert not any(item.startswith("default_permissions") for item in launch.config_overrides)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+@pytest.mark.parametrize(("mode", "resources"), [(PermissionMode.workspace, MAX_PROJECT_RESOURCES), (PermissionMode.read_only, 2)])
+@pytest.mark.parametrize("connected_worker", [False, True], ids=["desktop", "worker"])
+def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, resources: int, connected_worker: bool,
+) -> None:
+    """Runs the bundled Codex: a command sees the workspace, not the home around it."""
+    from openai_codex.client import CodexClient, CodexConfig
+    from openai_codex.generated.v2_all import CommandExecResponse
+
+    worker = tmp_path / "home"
+    identity = worker / "runtime-identity.json"
+    run_secrets = worker / "run-secrets"
+    relocated = tmp_path / "relocated"
+    monkeypatch.setenv("COWORK_KEY_FILE", str(relocated / "sealing-key"))
+    monkeypatch.setenv("MASTER_KEY_PATH", str(relocated / "key"))
+    monkeypatch.setenv("DATABASE_URI", f"sqlite:///{relocated}/database")
+    monkeypatch.setenv("COWORK_VAULT_DIR", str(relocated / "vault"))
+    monkeypatch.setenv("STATE_PATH", str(relocated / "pending"))
+    home, workspace, launch = _launch(
+        tmp_path, monkeypatch, mode, resources=resources, additional_dirs=(str(tmp_path),),
+        worker_storage_root=str(worker) if connected_worker else None,
+    )
+    repo = home / "coding" / "repositories" / "561c7842cbff4d24f20cbb44"
+    subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                    "commit", "--quiet", "--allow-empty", "-m", "baseline"], check=True)
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "--quiet", "--detach", str(workspace)], check=True)
+    (workspace / "a.txt").write_text("hi\n")
+    # Siblings and private files can appear after the profile has been compiled.
+    sibling = workspace.parent.with_name(_TASK + "-other") / "selected"
+    sibling.mkdir(parents=True)
+    other_repo = repo.with_name("other-repository")
+    other_repo.mkdir()
+    (relocated / "vault").mkdir(parents=True)
+    run_secrets.mkdir(parents=True)
+    denied = [
+        relocated / "sealing-key", identity, worker / ".runtime-identity.json.example.tmp",
+        run_secrets / "current.json", run_secrets / "another-run.json",
+        home / ".master_key", home / "cowork.db", home / "coding/codex-home/config.toml",
+        relocated / "key", relocated / "database-wal", relocated / "vault/secret", relocated / "pending",
+        sibling / "a.txt", other_repo / "data", repo / "checkout-data", home / "oauth_state.json", home / "new-state",
+    ]
+    for path in denied:
+        path.write_text("private")
+    second = workspace.with_name("selected-secondary")
+    (second / "file").write_text("second\n")
+    skill = home / "coding/skill-library/snapshots" / _TASK / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("skill\n")
+    script = "\n".join([
+        *(f"cat {quote(str(path))}" for path in denied),
+        "git log -1 --format=%s",
+        f"cat {quote(str(second / 'file'))}",
+        f"cat {quote(str(skill))}",
+        "cat a.txt",
+        "echo w > b.txt && echo wrote",
+        f"echo x > {quote(str(home / 'data-vault/n'))}",
+    ])
+    client = CodexClient(
+        config=CodexConfig(
+            cwd=str(workspace),
+            env={"CODEX_HOME": str(tmp_path / "codex-home"), "MINDSHUB_CODEX_API_KEY": "x"},
+            config_overrides=launch.config_overrides,
+            client_name="test",
+            client_title="test",
+        ),
+        approval_handler=lambda _method, _params: {"decision": "decline"},
+    )
+    (tmp_path / "codex-home").mkdir()
+    client.start()
+    try:
+        client.initialize()
+        client.thread_start(launch.thread_params)
+        # On a busy Mac, Codex's default command timeout ends the 24-resource
+        # run with exit code 124 before it prints anything.
+        result = client.request(
+            "command/exec",
+            {"command": ["/bin/sh", "-c", script], "cwd": str(workspace), "timeoutMs": COMMAND_TIMEOUT_MS},
+            response_model=CommandExecResponse,
+        )
+    finally:
+        client.close()
+
+    expected = ["baseline", "second", "skill", "hi"]
+    if mode != PermissionMode.read_only:
+        expected.append("wrote")
+    assert result.stdout.splitlines() == expected, result.stderr
+    for path in [*denied, home / "data-vault/n"]:
+        assert f"{path}: Operation not permitted" in result.stderr
+    assert (workspace / "b.txt").exists() == (mode != PermissionMode.read_only)
+
+
+def test_relocated_private_stores_are_denied_before_creation(tmp_path, monkeypatch):
+    store = tmp_path / "elsewhere"
+    monkeypatch.setenv("MASTER_KEY_PATH", str(store / "key"))
+    monkeypatch.setenv("COWORK_VAULT_DIR", str(store / "vault"))
+    monkeypatch.setenv("DATABASE_URI", f"sqlite:///{store}/database")
+    monkeypatch.setenv("STATE_PATH", str(store / "pending"))
+    _, _, launch = _launch(tmp_path, monkeypatch, PermissionMode.workspace)
+    filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
+    for name in ("key", "vault", "database", "database-wal", "database-shm", "database-journal", "pending"):
+        assert filesystem[str(store / name)] == "none"
+
+
+@pytest.mark.parametrize("selection", ["home", "vault", "sibling"])
+def test_user_selected_private_directories_cannot_become_workspace_grants(tmp_path, monkeypatch, selection):
+    home = tmp_path / "home"
+    private = {"home": home, "vault": home / "data-vault", "sibling": home / "coding/workspaces/another-task"}
+    with pytest.raises(ValueError, match="private storage"):
+        _launch(tmp_path, monkeypatch, PermissionMode.workspace, additional_dirs=(str(private[selection]),))

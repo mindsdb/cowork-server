@@ -6,7 +6,7 @@ import shutil
 import socket
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -191,11 +191,13 @@ class ProjectWorkspaceManager:
         ports: PortAllocator | None = None,
         commands: ProjectCommandRunner | None = None,
         repository_credentials: Callable[[CodeProject, RepositoryResource], GitPushCredentials] | None = None,
+        computer_id: str | None = None,
     ) -> None:
         self.workspaces = workspaces
         self.ports = ports or PortAllocator()
         self.commands = commands or ProjectCommandRunner()
         self.repository_credentials = repository_credentials
+        self.computer_id = computer_id
         self._lock = threading.RLock()
 
     def prepare(
@@ -238,21 +240,53 @@ class ProjectWorkspaceManager:
                 self.ports.release(session_id)
                 raise
 
+    def _local_worktree_folders(self, project: CodeProject) -> Iterator[ProjectFolder]:
+        for resource in project.resources:
+            if isinstance(resource, LocalFolderResource):
+                yield resource_folder(resource)
+            elif (
+                not _org_mode() and resource.local_path and resource.computer_id in {None, self.computer_id}
+                and (Path(resource.local_path).expanduser() / ".git").exists()
+            ):
+                # Only an actual checkout on this computer is eligible for setup.
+                # A missing or replaced checkout follows the normal reconnect/clone path.
+                yield resource_folder(resource)
+
     def worktree_problem(self, project: CodeProject) -> WorkspaceError | None:
         """Why a worktree task cannot use this project's folders, if it cannot.
 
-        A worktree needs each local folder to be a Git repository with a
-        commit; a repository without a checkout here is cloned instead.
+        A local checkout needs a commit or staged files for the worktree baseline.
+        A remote-only repository is cloned when the task starts.
         """
-        for resource in project.resources:
-            if not isinstance(resource, LocalFolderResource):
-                continue
-            folder = resource_folder(resource)
+        for folder in self._local_worktree_folders(project):
             try:
                 self.workspaces.check_source(folder.path)
             except WorkspaceError as exc:
                 return WorkspaceError.in_folder(folder.name, exc)
         return None
+
+    def folders_to_initialize(self, project: CodeProject) -> list[str] | None:
+        """The local folders Initialize Git would make ready for a worktree.
+
+        None when Initialize Git cannot clear every folder's problem, so the
+        action is only offered when it unblocks the whole project.
+        """
+        paths: list[str] = []
+        for folder in self._local_worktree_folders(project):
+            path = folder.path
+            try:
+                self.workspaces.check_source(path)
+            except WorkspaceError as exc:
+                fixable = exc.reason in {WorkspaceReasonCode.not_a_repository, WorkspaceReasonCode.no_commits}
+                if not fixable or not self.workspaces.ready_after_initialize_git(path):
+                    return None
+                paths.append(path)
+        return paths or None
+
+    def initialize_git(self, project: CodeProject) -> None:
+        """Run Initialize Git on each project folder that needs it."""
+        for path in self.folders_to_initialize(project) or []:
+            self.workspaces.initialize_git(path)
 
     def in_place_roots(self, project: CodeProject) -> list[tuple[ProjectFolder, Path]]:
         """Each project folder and the repository an in-place task would work in.
