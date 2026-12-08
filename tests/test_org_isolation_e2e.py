@@ -20,6 +20,7 @@ tests/test_*_tenancy.py files for conversations, files, schedules and settings.
 """
 from __future__ import annotations
 
+import json
 import os
 from uuid import UUID, uuid4
 
@@ -655,6 +656,20 @@ def test_org_refuses_an_own_model_provider_and_allows_moving_back_to_mindshub(cl
     # The way back stays open.
     assert put("planning_provider", "minds_cloud").status_code == 200
     assert put("openai_base_url", "").status_code == 200
+    # The Settings save that moves a stuck org back: roles on MindsHub, the
+    # override map naming only MindsHub, models cleared.
+    recovered = client.put(
+        "/api/v1/settings/",
+        json={"values": {
+            "model_mode": "custom",
+            "planning_provider": "minds_cloud",
+            "planning_model": "sonnet",
+            "coding_provider": "minds_cloud",
+            "model_overrides": json.dumps({"planning": {"providerType": "minds-cloud", "model": "sonnet"}}),
+        }},
+        headers=A_ADMIN,
+    )
+    assert recovered.status_code == 200
 
 
 def test_org_settings_writes_require_admin_role(client):
