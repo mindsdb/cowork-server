@@ -881,7 +881,7 @@ async def recommended_models(
 
     # `modelCoveredByTier` maps a model id to the cheapest subscription tier
     # whose included allowance covers it: "free", "plus" or "pro" (ENG-4186).
-    # Display-only, since the wallet pays for any model on any tier: the
+    # Display-only, since `modelEnabled` decides usability: the
     # picker shows the tier on covered rows and offers it as the upgrade on a
     # `model_not_in_tier` lock. Filled from the MindsHub listing only, like
     # `modelDisabledReasons`. A model absent from it has no tier to show.
