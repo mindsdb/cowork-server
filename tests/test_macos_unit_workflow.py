@@ -30,7 +30,12 @@ CASE_INSENSITIVE_VOLUME_CASES = frozenset({
     "tests/test_artifact_workspace_identity_gate.py::test_the_recorded_primary_is_accepted_on_a_case_insensitive_volume",
 })
 # A macOS-only case the job doesn't require, mapped to the reason.
-NOT_REQUIRED: dict[str, str] = {}
+NOT_REQUIRED: dict[str, str] = {
+    "tests/test_desktop_sandbox.py::test_a_real_cell_under_the_servers_sandbox_is_refused_the_data_home": (
+        "It also needs anton.core.backends.seatbelt, which no anton release ships yet, so it "
+        "skips on macOS too. Require it once the lock names an anton with the Seatbelt sandbox."
+    ),
+}
 
 
 def _workflow() -> dict:
