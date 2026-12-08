@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import JSONResponse
 
 from cowork.api.v1.permissions import Authenticated, AuthenticatedInOrgMode, WindowProof, require
+from cowork.common.logger import log_context
 from cowork.db.scoped import ScopedSession, TenantScopeDep
 from cowork.db.units import run_db, run_efs_unit
 from cowork.harnesses.memory.registry import MemorySlot
@@ -797,10 +798,38 @@ def _give_back_before_delete(
     project's: what is theirs goes with it."""
     if not visibility_applies(session.scope):
         return
+    from cowork.services.artifact_move import FolderMoveRefused
     from cowork.services.project_give_back import give_back_for_delete
 
     project = _deletable_project(session, project_id=project_id, principal=principal)
-    give_back_for_delete(ProjectService(session), project, _project_owner_id(session, project))
+    try:
+        give_back_for_delete(ProjectService(session), project, _project_owner_id(session, project))
+    except FolderMoveRefused as e:
+        session.rollback()
+        logger.warning(
+            "project delete stopped: other people's work can't move",
+            exc_info=True,
+            extra=log_context(project_id=project_id),
+        )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_GIVE_BACK_REFUSED) from e
+    except OSError as e:
+        session.rollback()
+        logger.warning(
+            "project delete stopped: other people's work didn't move",
+            exc_info=True,
+            extra=log_context(project_id=project_id),
+        )
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_GIVE_BACK_FAILED) from e
+
+
+_GIVE_BACK_REFUSED = (
+    "Some of other people's work in this project can't be moved out safely, so the project "
+    "was not deleted. Delete their work with the project instead."
+)
+_GIVE_BACK_FAILED = (
+    "Could not move other people's work out of this project, so the project was not deleted. "
+    "Try again in a moment."
+)
 
 
 @router.get("/{project_id}/delete-impact", response_model=ProjectDeleteImpact)
@@ -1509,16 +1538,21 @@ async def remove_project_artifact(
         scope, ref, project_id=project_id, hide_owner_only=False
     )
     folder_name = folder.name
-    owner_id = await run_db(
-        partial(_others_artifact_owner, source=source, folder_name=folder_name), scope=scope
-    )
+    await run_db(partial(_others_artifact_owner, source=source, folder_name=folder_name), scope=scope)
     if body.action == "delete":
         await delete_artifact_for_request(
             scope, ref, project_id=project_id, principal=principal, removed_by_project_owner=True
         )
         return {"action": "delete", "moved_to_project_id": None}
+    expected_id = os.path.basename(UUID(ref.artifact_id).hex) if ref.artifact_id is not None else None
     moved_to = await run_efs_unit(
-        partial(_return_artifact, project_id=project_id, folder_name=folder_name, owner_id=owner_id),
+        partial(
+            _return_artifact,
+            project_id=project_id,
+            source=source,
+            folder_name=folder_name,
+            expected_id=expected_id,
+        ),
         scope=scope,
     )
     return {"action": "return", "moved_to_project_id": moved_to}
@@ -1549,14 +1583,20 @@ def _others_artifact_owner(session: ScopedSession, *, source, folder_name: str) 
     return resolution.owner_user_id
 
 
-def _return_artifact(session: ScopedSession, *, project_id: UUID, folder_name: str, owner_id: str) -> UUID:
+def _return_artifact(
+    session: ScopedSession, *, project_id: UUID, source, folder_name: str, expected_id: str | None
+) -> UUID:
+    """Give the artifact back in one file store unit: the project's owner,
+    the artifact's recorded owner and, for an id, the artifact the folder
+    holds are all checked again here, beside the move."""
     from cowork.services.project_give_back import give_back_artifact
 
     _require_project_owner(session, project_id=project_id)
+    owner_id = _others_artifact_owner(session, source=source, folder_name=folder_name)
     service = ProjectService(session)
     project = service.get_project(project_id)
     try:
-        dest = give_back_artifact(service, project, folder_name, owner_id)
+        dest = give_back_artifact(service, project, folder_name, owner_id, expected_id=expected_id)
     except FileNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found") from e
     return dest.id

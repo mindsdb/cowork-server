@@ -26,13 +26,14 @@ File store work, so each runs in a file store unit (run_efs_unit).
 from __future__ import annotations
 
 import logging
-import shutil
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
 
 from cowork.common.logger import log_context
+from cowork.common.paths import dir_lstat
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
 from cowork.services.project_access import audiences
@@ -113,30 +114,48 @@ def personal_project_for(service: ProjectService, owner_user_id: str, source: Pr
     return project
 
 
-def _move_legacy_workspace(source: Project, dest: Project, conversation_id: UUID) -> None:
+def _move_legacy_workspace(
+    source: Project, dest: Project, conversation_id: UUID, *, across_volumes: bool
+) -> None:
     """A conversation's own workspace (`<project>/conversations/<id>`, where
-    its legacy artifacts sit) follows it. Left where it is when the
-    destination already has one, or it is a link."""
+    its legacy artifacts sit) follows it, through the move an artifact folder
+    takes (move_pinned_folder): both `conversations` folders are opened
+    without following a link. Nothing to do when it has none. When the
+    destination already has one (the conversation was given back before,
+    then moved back), its files join that one, as a continued comparison
+    side's do: what is there already wins. Raises FolderMoveRefused when a
+    link or a file stands in its way, when it changed during the move, or
+    when some of it couldn't join, and OSError when the file store fails, so
+    the caller keeps the conversation with its workspace."""
+    from cowork.common.paths import opened_subdir_nofollow
+    from cowork.services.artifact_move import FolderMoveRefused, is_absent, links_refused, move_pinned_folder
     from cowork.services.artifact_roots import CONVERSATIONS_DIRNAME
+    from cowork.services.comparisons import _carry_hosted_workspace
 
-    try:
-        old_path = Path(source.path) / CONVERSATIONS_DIRNAME / str(conversation_id)
-        if not old_path.is_dir() or old_path.is_symlink():
+    name = str(conversation_id)
+    with ExitStack() as stack:
+        try:
+            with links_refused("a conversations folder"):
+                src = stack.enter_context(opened_subdir_nofollow(Path(source.path), CONVERSATIONS_DIRNAME))
+        except FileNotFoundError:
             return
-        new_path = Path(dest.path) / CONVERSATIONS_DIRNAME / str(conversation_id)
-        if new_path.exists():
+        try:
+            dir_lstat(src, name)
+        except FileNotFoundError:
             return
-        new_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(old_path), str(new_path))
-        from cowork.services.published_page_ownership import rekey_published_page_paths
+        with links_refused("a conversations folder"):
+            dst = stack.enter_context(
+                opened_subdir_nofollow(Path(dest.path), CONVERSATIONS_DIRNAME, create=True)
+            )
+        if is_absent(dst, name):
+            move_pinned_folder(source=src, name=name, dest=dst, names=[name], across_volumes=across_volumes)
+        elif not _carry_hosted_workspace(name, sandbox=Path(source.path), destination=Path(dest.path)):
+            raise FolderMoveRefused(f"workspace {name!r} could not all join the one already there")
+    from cowork.services.published_page_ownership import rekey_published_page_paths
 
-        rekey_published_page_paths(old_path, new_path)
-    except OSError:
-        logger.warning(
-            "Could not move a given-back conversation's workspace",
-            exc_info=True,
-            extra=log_context(project_id=dest.id, conversation_id=conversation_id),
-        )
+    rekey_published_page_paths(
+        Path(source.path) / CONVERSATIONS_DIRNAME / name, Path(dest.path) / CONVERSATIONS_DIRNAME / name
+    )
 
 
 def give_back_conversation(
@@ -145,26 +164,39 @@ def give_back_conversation(
     """Move ``conversation`` from ``source`` into ``dest`` with the artifacts
     its creator owns. Returns how many artifacts moved. A turn still running
     in it is stopped first, as a conversation delete stops one: it can't
-    follow its folders mid-run."""
+    follow its folders mid-run. Its legacy workspace moves first: when that
+    move raises, nothing of the conversation has moved, and it stays in
+    ``source`` with its workspace."""
     from cowork.services.conversations import _discard_conversation_streams
     from cowork.services.task_objects import TaskObjectService
 
     _discard_conversation_streams(conversation.id)
+    _move_legacy_workspace(
+        source, dest, conversation.id, across_volumes=not service.session.scope.org_mode
+    )
     moved = TaskObjectService(service.session).relocate_to_project(conversation, source, dest)
-    _move_legacy_workspace(source, dest, conversation.id)
     conversation.project_id = dest.id
     service.session.add(conversation)
     service.session.commit()
     return moved
 
 
-def give_back_artifact(service: ProjectService, source: Project, slug: str, owner_user_id: str) -> Project:
+def give_back_artifact(
+    service: ProjectService,
+    source: Project,
+    slug: str,
+    owner_user_id: str,
+    *,
+    expected_id: str | None = None,
+) -> Project:
     """Move one artifact of ``source``'s shared root to its owner's
-    ``personal-<project>``. Returns that project."""
+    ``personal-<project>``. Returns that project. With ``expected_id``, the
+    folder must still hold that artifact when the move opens it."""
     from cowork.services.task_objects import TaskObjectService
 
     dest = personal_project_for(service, owner_user_id, source)
-    if TaskObjectService(service.session).give_back_artifact(source, dest, slug) is None:
+    task_objects = TaskObjectService(service.session)
+    if task_objects.give_back_artifact(source, dest, slug, expected_id=expected_id) is None:
         raise FileNotFoundError("Artifact not found")
     return dest
 
@@ -297,7 +329,17 @@ def give_back_unshared(service: ProjectService, project: Project, owner_id: str 
     for conversation in _others_conversations(service, project, owner_id or ""):
         if conversation.created_by.lower() in keep:
             continue
-        give_back_conversation(service, conversation, project, dest_for(conversation.created_by))
+        try:
+            give_back_conversation(service, conversation, project, dest_for(conversation.created_by))
+        except OSError:
+            # The conversation stays with its workspace; the person's next
+            # listing gives it back (give_back_stranded).
+            logger.warning(
+                "Could not give a conversation back after a sharing save",
+                exc_info=True,
+                extra=log_context(project_id=project.id, conversation_id=conversation.id),
+            )
+            continue
         moved += 1
     for user_id in {s.created_by for s in _others_schedules(service, project, owner_id or "")}:
         if user_id.lower() not in keep:
@@ -341,8 +383,8 @@ def give_back_stranded(service: ProjectService, project_ids: set[UUID]) -> int:
     """Give the person's conversations and schedules in ``project_ids``
     (projects they can no longer see) back to their own
     ``personal-<project>``. Returns how many conversations moved. A failure
-    on one project is logged and the rest still move; the next listing tries
-    it again."""
+    on one project, or a conversation whose workspace can't move, is logged
+    and the rest still move; the next listing tries it again."""
     user_id = service.session.scope.user_id
     moved = 0
     by_project: dict[UUID, list[Conversation]] = defaultdict(list)
@@ -360,7 +402,16 @@ def give_back_stranded(service: ProjectService, project_ids: set[UUID]) -> int:
         try:
             dest = personal_project_for(service, user_id, source)
             for conversation in by_project.get(project_id, []):
-                give_back_conversation(service, conversation, source, dest)
+                try:
+                    give_back_conversation(service, conversation, source, dest)
+                except OSError:
+                    # It stays with its workspace; the next listing tries again.
+                    logger.warning(
+                        "Could not give a conversation back out of a project the person no longer sees",
+                        exc_info=True,
+                        extra=log_context(project_id=project_id, conversation_id=conversation.id),
+                    )
+                    continue
                 moved += 1
             give_back_schedules(service, source, user_id, dest)
             service.session.commit()

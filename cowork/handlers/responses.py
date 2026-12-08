@@ -2645,6 +2645,7 @@ class ResponsesHandler:
         (remote_turn_skills) seeds again. Never fails the turn: a
         staging error degrades to a turn without the missing piece."""
         try:
+            from cowork.common.paths import makedirs_below_nofollow
             from cowork.services.artifact_roots import project_artifacts_base
             from cowork.services.files import stage_project_instructions
 
@@ -2655,8 +2656,9 @@ class ResponsesHandler:
             # the directory to exist before the pod starts. Project creation does
             # not make it, so make it here — this is the one place that runs
             # before every remote turn. First in the block: the pod needs it even
-            # when a later staging step degrades.
-            project_artifacts_base(project_path).mkdir(parents=True, exist_ok=True)
+            # when a later staging step degrades. Made without following a
+            # link, so a link at `.anton` or `artifacts` can't send it elsewhere.
+            makedirs_below_nofollow(Path(project_path), target=project_artifacts_base(project_path))
             FileService(session).stage_conversation_attachments(conv_id, project_path)
             stage_project_instructions(project_path, conv_id)
             SkillService(session.scope).ensure_builtin_skills()
