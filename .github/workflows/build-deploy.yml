@@ -13,10 +13,12 @@
 # ON PERMISSIONS. A called workflow can never exceed its caller's grant, and that
 # cap is checked when the workflow FILE IS LOADED, not when a job runs. A job here
 # naming a scope any one caller does not grant rejects that caller's whole run as a
-# `startup_failure` with zero jobs — and with no job in the run, no notify job can
-# The deploy writers read the current PR head and labels before writing. Only the
-# PR caller can post its environment comment. A push caller grants read access
-# to PR metadata to satisfy the reusable workflow's permission ceiling.
+# `startup_failure` with zero jobs, and with no job in the run, no notify job can
+# report it. So every job in this file declares only what EVERY caller grants.
+# The deploy writers read the current PR head and labels before writing, so every
+# caller, the push callers included, grants `pull-requests: read`. Only the PR
+# caller grants `pull-requests: write`, so the per-PR environment comment lives in
+# dev-build-deploy.yml.
 #
 # Do not reach for "inherit it instead": a job that declares nothing is invisible to
 # the permission gate, so a caller that forgets the grant fails at RUN time with an
@@ -31,7 +33,7 @@ on:
   workflow_call:
     inputs:
       build-environment:
-        description: "Image flavour and tag prefix (development | staging | production)"
+        description: "Image flavor and tag prefix (development | staging | production)"
         type: string
         required: true
       pr-environment:
@@ -57,6 +59,14 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    # A new revision cancels a superseded build. Only a first attempt cancels,
+    # because a re-run keeps its original event, which can name an older
+    # revision. A re-run therefore waits behind the current build. A label run's
+    # build never cancels another one, and the push callers already run one at a
+    # time.
+    concurrency:
+      group: ${{ github.workflow_ref }}-build-${{ inputs.pr-environment && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.run_id || 'revision' }}
+      cancel-in-progress: ${{ inputs.pr-environment && github.run_attempt == '1' }}
     permissions:
       contents: read
       # The OIDC token configure-aws-credentials exchanges for the ECR role.
@@ -69,15 +79,15 @@ jobs:
       - uses: actions/checkout@v5
         with:
           # hatch-vcs derives the version by describing against tags, and the
-          # default fetch-depth of 1 fetches none of them — so the image
+          # default fetch-depth of 1 fetches none of them, so the image
           # reported 0.0.0.dev1+g<sha> while the wheel from the same commit
-          # reported a real CalVer (ENG-1796). `publish.yml`'s own publish job
+          # reported a real CalVer. `publish.yml`'s own publish job
           # already checks out with fetch-depth: 0 for exactly this reason;
           # this build was the one path that did not.
           #
           # WHY THIS AND NOT A BUILD ARG. setuptools-scm's Docker guidance, and
-          # the anton half of ENG-1796, both compute the version on the runner
-          # and pass SETUPTOOLS_SCM_PRETEND_VERSION_FOR_<dist> in — which keeps
+          # anton's image build, both compute the version on the runner
+          # and pass SETUPTOOLS_SCM_PRETEND_VERSION_FOR_<dist> in, which keeps
           # .git out of the context entirely, so there is no deletion step and
           # no ordering contract to guard. That is the cleaner shape in the
           # abstract, and it is the right one for anton, where .dockerignore
@@ -111,6 +121,10 @@ jobs:
 
   scan:
     runs-on: ubuntu-latest
+    # The same per-revision group and first-attempt cancel as the build.
+    concurrency:
+      group: ${{ github.workflow_ref }}-scan-${{ inputs.pr-environment && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.run_id || 'revision' }}
+      cancel-in-progress: ${{ inputs.pr-environment && github.run_attempt == '1' }}
     permissions:
       contents: read
       id-token: write
@@ -142,6 +156,12 @@ jobs:
     if: >-
       inputs.pr-environment && contains(github.event.pull_request.labels.*.name, 'deploy') &&
       (github.event.action != 'labeled' || github.event.label.name != 'deploy-to-dev')
+    # Serialize complete rollouts. Each queued writer rechecks its head and labels
+    # under the lock, so an older request cannot overwrite a newer one.
+    concurrency:
+      group: ${{ github.workflow_ref }}-deploy-pr-env
+      cancel-in-progress: false
+      queue: max
     env:
       DEPLOY_LABEL: deploy
     permissions:
@@ -150,31 +170,41 @@ jobs:
       id-token: write # the ECR role, for the image-existence checks
       statuses: write # argocd/pr-env pending on the head commit
     outputs:
-      deployed: ${{ steps.rollout.outputs.deployed }}
+      deployed: ${{ steps.rollout.outcome == 'success' && steps.rollout.outputs.superseded != 'true' }}
     steps:
+      # A superseded run must not record an older commit, or a revoked target, over
+      # the current one. The PR deploy guard: the PR is open, its head comes from
+      # this repository and is still this event's head, it carries the writer's
+      # label in any case, and, for the `deploy` preview, its pin labels match the
+      # event's. A moved test merge alone never skips a deploy. A re-run keeps the
+      # event's head, so it rechecks the same revision. A push deploys only while
+      # its commit is still the branch tip.
       - &check-deploy-revision
         name: Check the revision and current deployment label
         id: freshness
-        env:
+        env: &deploy-guard-env
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
+          EVENT_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: &deploy-guard-run |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             current="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
-              jq -r --arg repo "$GITHUB_REPOSITORY" --arg head "$HEAD_SHA" --arg merge "$GITHUB_SHA" --arg label "$DEPLOY_LABEL" '
-                .state == "open" and .head.repo.full_name == $repo and .head.sha == $head and .merge_commit_sha == $merge and
-                any(.labels[]; .name == $label)')"
+              jq -r --arg repo "$GITHUB_REPOSITORY" --arg sha "$HEAD_SHA" --arg label "$DEPLOY_LABEL" --argjson eventLabels "$EVENT_LABELS" '
+                def pins: map(select(ascii_downcase | startswith("argocd-envs:") or startswith("customer:"))) | sort;
+                ($label != "deploy" or ([.labels[].name] | pins) == ($eventLabels | pins)) and
+                .state == "open" and .head.repo.full_name == $repo and .head.sha == $sha and
+                any(.labels[]; (.name | ascii_downcase) == ($label | ascii_downcase))')"
             if [[ "$current" != true ]]; then
               echo "superseded=true" >> "$GITHUB_OUTPUT"
-              echo "::notice::The PR head or deployment label changed while this job was queued."
+              echo "::warning title=PR changed::PR #${PR_NUMBER} is closed, moved past ${HEAD_SHA}, or changed its ${DEPLOY_LABEL} or pin labels, so this job skips its remaining steps."
             fi
           elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
             tip="$(git ls-remote origin "refs/heads/${GITHUB_REF_NAME}" | cut -f1)"
             if [[ -n "$tip" && "$tip" != "$GITHUB_SHA" ]]; then
               echo "superseded=true" >> "$GITHUB_OUTPUT"
-              echo "::notice::The push was superseded by the current branch tip."
+              echo "::notice title=Deploy skipped::${GITHUB_SHA} is no longer the tip of ${GITHUB_REF_NAME} (now ${tip}). That commit's run deploys instead."
             fi
           fi
       - name: Assume the ECR push role
@@ -194,18 +224,31 @@ jobs:
           repositories: argocd-state
           permission-contents: write
       - uses: mindsdb/github-actions/argocd-pr-env-deploy@main
+        id: argocd
         if: steps.freshness.outputs.superseded != 'true'
         with:
           state-token: ${{ steps.release-train.outputs.token }}
           gh-token: ${{ secrets.GH_PULL_REQUEST_READ_TOKEN }}
+      # Rerun the guard after the wait. A push or a removed `deploy` label during
+      # the rollout then reports no environment, and its tests do not run. Here
+      # the guard's "PR changed" warning comes after the rollout finished, so
+      # only the tests and the `up` comment skip. The shared action sets its
+      # `obsolete` output when the PR closes, loses `deploy`, or Argo CD already
+      # reported the rollout on a newer head, and this step then skips.
       - name: Record that the environment is up
         id: rollout
-        if: steps.freshness.outputs.superseded != 'true'
-        run: echo "deployed=true" >> "$GITHUB_OUTPUT"
+        if: steps.freshness.outputs.superseded != 'true' && steps.argocd.outputs.obsolete != 'true'
+        env: *deploy-guard-env
+        run: *deploy-guard-run
 
   integration-tests-pr-env:
     needs: [deploy-pr-env]
     if: needs.deploy-pr-env.outputs.deployed == 'true'
+    # A new revision or a removed `deploy` label (stop-pr-env-tests in
+    # dev-build-deploy.yml) cancels a running suite through this group.
+    concurrency:
+      group: ${{ github.workflow_ref }}-integration-tests-pr-env
+      cancel-in-progress: true
     uses: ./.github/workflows/tests-integration.yml
     with:
       deploy-env: pr-cowork-server-${{ github.event.pull_request.number }}
@@ -245,9 +288,12 @@ jobs:
       # write-env-state sets argocd/<env>/cowork-server to pending on the commit; the wait
       # below reads it.
       statuses: write
+    # Queue every request in order, across PRs too. Each writer rechecks its PR,
+    # or its branch tip on a push, before it writes.
     concurrency:
       group: deploy-${{ inputs.pr-environment && 'dev' || inputs.build-environment == 'production' && 'prod' || 'staging' }}
       cancel-in-progress: false
+      queue: max
     env:
       DEPLOY_LABEL: deploy-to-dev
       DEPLOY_ENV: ${{ inputs.pr-environment && 'dev' || inputs.build-environment == 'production' && 'prod' || 'staging' }}

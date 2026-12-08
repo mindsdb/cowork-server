@@ -12,9 +12,56 @@ import yaml
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
+# The verifier reads this title prefix to find the run that tested the same merge.
+RUN_NAME = (
+    "PR ${{ github.event.pull_request.number }} ${{ github.sha }} ${{ github.event.action }}"
+    "${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && "
+    "format(' {0}', github.event.label.name) || '' }}"
+    " | ${{ github.event.pull_request.title }}"
+)
+# Label runs on one head share a group and never cancel each other; revisions do.
+LABEL_KEY = (
+    "${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && "
+    "format('label-{0}', github.event.pull_request.head.sha) || 'revision' }}"
+)
+LABEL_CANCEL = "${{ github.event.action != 'labeled' && github.event.action != 'unlabeled' }}"
+# Each job whose group a label run keys on its head, by the group's job segment.
+LABEL_GROUPS = {
+    "promotion-evidence": "staging-evidence",
+    "run-unit-tests": "unit",
+    "run-service-tests": "services",
+    "wheels-available": "wheels-available",
+    "codeql": "codeql",
+    "workflow-lint": "workflow-lint",
+    "final-release-lock": "lock",
+}
+FRESH_JOBS = ("run-unit-tests", "run-service-tests", "wheels-available", "codeql", "workflow-lint",
+              "final-release-lock")
+NOT_SUPERSEDED = "needs.ordinary-evidence.outputs.superseded != 'true'"
+PREVIEW_SUITE_GROUP = {
+    "group": "${{ github.workflow_ref }}-integration-tests-pr-env",
+    "cancel-in-progress": True,
+}
+# Every variable the terminal step reads, as a passing fresh run on a PR into staging sets them.
+PR_TESTS_ENV = dict(
+    BASE="staging", ORDINARY="false", ORDINARY_RESULT="skipped", ORDINARY_URL="", SUPERSEDED="",
+    REUSE="false", PROMOTION_RESULT="skipped", STAGING_URL="", AGGREGATE_URL="",
+    UNITS="success", SERVICES="success", WHEELS="success", CODEQL="success", LINT="success", FINAL_LOCK="skipped",
+)
+CANCELED_NOTICE = "::error title=PR tests canceled::"
+SUPERSEDED_NOTICE = "::error title=PR tests superseded::"
+
 
 def jobs(name):
     return yaml.safe_load((WORKFLOWS / name).read_text())["jobs"]
+
+
+def verifier_argv(job):
+    return shlex.split(jobs("dev-build-deploy.yml")[job]["steps"][-1]["run"])
+
+
+def flag_values(argv, flag):
+    return [argv[i + 1] for i, arg in enumerate(argv) if arg == flag]
 
 
 def run_shell(script, env):
@@ -35,76 +82,385 @@ def run_shell(script, env):
         ({"SERVICES": "skipped"}, False),
         ({"WHEELS": "failure"}, False),
         ({"BASE": "main", "FINAL_LOCK": "skipped"}, False),
-        ({"REUSE": "true", "SERVICES": "skipped", "STAGING_URL": "source", "PROMOTION_RESULT": "success"}, True),
-        ({"REUSE": "true", "SERVICES": "skipped", "STAGING_URL": "source", "PROMOTION_RESULT": "failure"}, False),
+        ({"REUSE": "true", "SERVICES": "skipped", "STAGING_URL": "source", "AGGREGATE_URL": "aggregate",
+          "PROMOTION_RESULT": "success"}, True),
+        ({"REUSE": "true", "SERVICES": "skipped", "STAGING_URL": "source", "AGGREGATE_URL": "",
+          "PROMOTION_RESULT": "success"}, False),
+        ({"REUSE": "true", "SERVICES": "skipped", "STAGING_URL": "source", "AGGREGATE_URL": "aggregate",
+          "PROMOTION_RESULT": "failure"}, False),
+        # A fallback that a newer push replaced skips every fresh check and stays red.
+        ({"SUPERSEDED": "true", "WHEELS": "skipped",
+          **{name: "skipped" for name in ("UNITS", "SERVICES", "CODEQL", "LINT")}}, False),
     ],
 )
 def test_pr_tests_requires_its_fresh_or_forwarded_groups(tmp_path, overrides, passes):
-    env = dict(
-        GITHUB_STEP_SUMMARY=str(tmp_path / "summary"), BASE="staging",
-        ORDINARY="false", REUSE="false", UNITS="success", SERVICES="success",
-        WHEELS="success", CODEQL="success", LINT="success", FINAL_LOCK="skipped",
-        ORDINARY_RESULT="skipped", PROMOTION_RESULT="skipped", STAGING_URL="", ORDINARY_URL="",
-    )
+    env = PR_TESTS_ENV | {"GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
     terminal = jobs("dev-build-deploy.yml")["pr-tests"]
     assert terminal["if"] == "always()"
-    assert terminal["steps"][-1]["if"] == "cancelled()"
+    assert terminal["steps"][-1] == {"name": "Reject cancellation", "if": "cancelled()", "run": "exit 1"}
     assert run_shell(terminal["steps"][-1]["run"], {}).returncode != 0
     result = run_shell(terminal["steps"][0]["run"], env | overrides)
     assert (result.returncode == 0) is passes, result.stderr
 
 
-@pytest.mark.parametrize(("url", "source_result", "passes"), [
-    ("source", "success", True), ("", "success", False), ("source", "cancelled", False),
+@pytest.mark.parametrize(("overrides", "notice"), [
+    ({}, None),
+    ({"UNITS": "cancelled", "SERVICES": "cancelled"}, CANCELED_NOTICE),
+    # A newer push cancels the release check, so the unit tests skip behind it.
+    ({"PROMOTION_RESULT": "cancelled", "UNITS": "skipped", "SERVICES": "skipped"}, CANCELED_NOTICE),
+    # A label lookup that timed out leaves no notice once the fresh tests pass.
+    ({"ORDINARY_RESULT": "cancelled"}, None),
+    # A manual cancel during the lookup skips every fresh check.
+    ({"ORDINARY_RESULT": "cancelled",
+      **{name: "skipped" for name in ("UNITS", "SERVICES", "WHEELS", "CODEQL", "LINT")}}, CANCELED_NOTICE),
+    ({"SUPERSEDED": "true", "ORDINARY_RESULT": "success", "WHEELS": "skipped",
+      **{name: "skipped" for name in ("UNITS", "SERVICES", "CODEQL", "LINT")}}, SUPERSEDED_NOTICE),
 ])
-def test_label_claim_requires_the_ordinary_source(tmp_path, url, source_result, passes):
-    env = {name: "skipped" for name in ("UNITS", "SERVICES", "WHEELS", "CODEQL", "LINT", "FINAL_LOCK")}
-    env.update(GITHUB_STEP_SUMMARY=str(tmp_path / "summary"),
+def test_pr_tests_says_when_another_event_stopped_its_tests(tmp_path, overrides, notice):
+    step = jobs("dev-build-deploy.yml")["pr-tests"]["steps"][0]
+    assert step["env"]["SUPERSEDED"] == "${{ needs.ordinary-evidence.outputs.superseded }}"
+    result = run_shell(step["run"], PR_TESTS_ENV | {"GITHUB_STEP_SUMMARY": str(tmp_path / "summary")} | overrides)
+    # The notice explains the failure; it never decides it.
+    assert (result.returncode == 0) is (notice is None), result.stderr
+    for each in (CANCELED_NOTICE, SUPERSEDED_NOTICE):
+        assert (each in result.stdout) is (each == notice), each
+    assert result.stdout.count(CANCELED_NOTICE) <= 1
+
+
+def test_a_forwarded_release_links_the_staging_aggregate(tmp_path):
+    summary = tmp_path / "summary"
+    env = PR_TESTS_ENV | dict(
+        GITHUB_STEP_SUMMARY=str(summary), BASE="main", REUSE="true", SERVICES="skipped",
+        FINAL_LOCK="success", PROMOTION_RESULT="success",
+        STAGING_URL="https://example.test/attempt", AGGREGATE_URL="https://example.test/job",
+    )
+    step = jobs("dev-build-deploy.yml")["pr-tests"]["steps"][0]
+    assert step["env"]["AGGREGATE_URL"] == "${{ needs.promotion-evidence.outputs.aggregate-url }}"
+    result = run_shell(step["run"], env)
+    assert result.returncode == 0, result.stderr
+    assert "[aggregate](https://example.test/job)" in summary.read_text()
+
+
+@pytest.mark.parametrize(("url", "source_result", "wheels", "passes"), [
+    ("source", "success", "success", True),
+    ("", "success", "success", False),
+    ("source", "cancelled", "success", False),
+    # The package index can change after the source ran, so wheels always run fresh.
+    ("source", "success", "failure", False),
+    ("source", "success", "skipped", False),
+])
+def test_label_claim_requires_the_ordinary_source(tmp_path, url, source_result, wheels, passes):
+    env = PR_TESTS_ENV | {name: "skipped" for name in ("UNITS", "SERVICES", "CODEQL", "LINT", "FINAL_LOCK")}
+    env.update(GITHUB_STEP_SUMMARY=str(tmp_path / "summary"), WHEELS=wheels,
                ORDINARY="true", ORDINARY_URL=url, ORDINARY_RESULT=source_result)
     result = run_shell(jobs("dev-build-deploy.yml")["pr-tests"]["steps"][0]["run"], env)
     assert (result.returncode == 0) is passes, result.stderr
 
 
-def test_eligible_staging_group_covers_every_native_and_broad_job():
-    workflow = jobs("tests-unit.yml")
-    verify = jobs("dev-build-deploy.yml")["promotion-evidence"]["steps"][-1]
-    argv = shlex.split(verify["run"])
-    source_groups = {argv[i + 1] for i, arg in enumerate(argv) if arg == "--group"}
-    shard_ids = [shard["number"] for shard in workflow["unit-test-shards"]["strategy"]["matrix"]["include"]]
-    native_os = workflow["export-tests-desktop"]["strategy"]["matrix"]["os"]
-    assert source_groups == {
-        "service-tests / service-tests", "unit-tests / collect-tests", "unit-tests / unit-tests",
-        "unit-tests / builtin-skills-manifest", *(f"unit-tests / unit-test-shards-{n}" for n in shard_ids),
-        *(f"unit-tests / export-tests-desktop ({os_name})" for os_name in native_os),
+def test_wheel_availability_runs_on_every_event_but_a_superseded_one():
+    wheels = jobs("dev-build-deploy.yml")["wheels-available"]
+    assert wheels["if"] == "${{ !cancelled() && " + NOT_SUPERSEDED + " }}"
+
+
+def rendered_jobs(workflow):
+    """Yield the name and runner of every job a reusable workflow creates, as Actions names them."""
+    for job_id, job in jobs(workflow).items():
+        matrix = job.get("strategy", {}).get("matrix")
+        if matrix is None:
+            combos = [{}]
+        elif set(matrix) == {"include"}:
+            combos = matrix["include"]
+        else:
+            assert len(matrix) == 1, f"{workflow}:{job_id} has a matrix shape this test does not expand"
+            [(axis, values)] = matrix.items()
+            combos = [{axis: value} for value in values]
+        for combo in combos:
+            name = job.get("name")
+            if name is None:
+                name = job_id + (" (" + ", ".join(str(value) for value in combo.values()) + ")" if combo else "")
+            runner = str(job["runs-on"])
+            for key, value in combo.items():
+                name = name.replace("${{ matrix." + key + " }}", str(value))
+                runner = runner.replace("${{ matrix." + key + " }}", str(value))
+            assert "${{" not in name + runner, f"{workflow}:{job_id}"
+            yield name, runner
+
+
+def test_the_staging_group_is_every_job_the_staging_publisher_tests_with():
+    publisher = jobs("publish-staging.yml")
+    argv = verifier_argv("promotion-evidence")
+    groups, runners, prefixes = set(), set(), set()
+    for workflow in ("tests-unit.yml", "tests-services.yml"):
+        [caller] = [job_id for job_id, job in publisher.items() if job.get("uses") == "./.github/workflows/" + workflow]
+        assert "name" not in publisher[caller], caller
+        prefixes.add(caller + " / ")
+        for name, runner in rendered_jobs(workflow):
+            groups.add(caller + " / " + name)
+            if runner != "ubuntu-latest":
+                runners.add(caller + " / " + name + "=" + runner)
+    assert set(flag_values(argv, "--group")) == groups
+    assert set(flag_values(argv, "--runner")) == runners
+    assert set(flag_values(argv, "--complete-prefix")) == prefixes
+    # The release PR still runs these two itself: the manifest against its own base, then the aggregate.
+    unit = jobs("tests-unit.yml")
+    assert "if" not in unit["builtin-skills-manifest"]
+    assert unit["unit-tests"]["if"] == "always()"
+
+
+def test_the_producer_title_and_group_match_the_verifier():
+    caller = yaml.safe_load((WORKFLOWS / "dev-build-deploy.yml").read_text())
+    assert caller["run-name"] == RUN_NAME
+    assert caller["jobs"]["pr-tests"]["name"] == "PR tests"
+    argv = verifier_argv("ordinary-evidence")
+    assert flag_values(argv, "--pr-workflow") == ["dev-build-deploy.yml"]
+    assert flag_values(argv, "--pr-group") == ["PR tests"]
+
+
+def test_revision_groups_are_entered_when_the_run_starts():
+    workflow = jobs("dev-build-deploy.yml")
+    evidence = workflow["ordinary-evidence"]
+    # No needs and a label-only condition, so GitHub skips it at run start on a revision event.
+    assert "needs" not in evidence and "concurrency" not in evidence
+    assert "(github.event.action == 'labeled' || github.event.action == 'unlabeled')" in evidence["if"]
+    for job_id in LABEL_GROUPS:
+        needs = workflow[job_id]["needs"]
+        assert set([needs] if isinstance(needs, str) else needs) <= {"ordinary-evidence", "promotion-evidence"}, job_id
+    for job_id in ("run-unit-tests", "run-service-tests"):
+        assert "needs.promotion-evidence.result != 'cancelled'" in workflow[job_id]["if"], job_id
+
+
+def test_a_release_pr_label_skips_the_ordinary_lookup():
+    workflow = jobs("dev-build-deploy.yml")
+    release = "github.head_ref == 'staging' && github.base_ref == 'main'"
+    assert workflow["ordinary-evidence"]["if"].endswith("&& !(" + release + ")")
+    assert workflow["promotion-evidence"]["if"].endswith(release)
+
+
+def test_each_wait_fits_inside_its_job_timeout():
+    workflow = jobs("dev-build-deploy.yml")
+    ordinary = verifier_argv("ordinary-evidence")
+    assert flag_values(ordinary, "--ordinary-wait-seconds") == ["1200"]
+    assert workflow["ordinary-evidence"]["timeout-minutes"] == 23
+    promotion = verifier_argv("promotion-evidence")
+    assert flag_values(promotion, "--promotion-wait-seconds") == ["1200"]
+    assert workflow["promotion-evidence"]["timeout-minutes"] == 25
+
+
+def test_a_forwarded_release_names_its_aggregate_job():
+    evidence = jobs("dev-build-deploy.yml")["promotion-evidence"]
+    argv = verifier_argv("promotion-evidence")
+    assert flag_values(argv, "--aggregate") == ["unit-tests / unit-tests"]
+    assert "unit-tests / unit-tests" in flag_values(argv, "--group")
+    # A miswired url leaves STAGING_URL empty, so `PR tests` fails every release PR.
+    assert evidence["steps"][-1]["id"] == "verify"
+    assert evidence["outputs"] == {
+        "reuse": "${{ steps.verify.outcome == 'success' && steps.verify.outputs.reuse == 'true' }}",
+        "url": "${{ steps.verify.outputs.reuse_url }}",
+        "aggregate-url": "${{ steps.verify.outputs.reuse_aggregate_url }}",
     }
-    assert "if" not in workflow["builtin-skills-manifest"]
-    assert workflow["unit-tests"]["if"] == "always()"
 
 
-@pytest.mark.parametrize(("approved", "state", "head", "merge", "labels"), [
-    (True, "open", "newest", "merge", ["deploy"]), (False, "open", "older", "merge", ["deploy"]),
-    (False, "open", "newest", "merge", []), (False, "closed", "newest", "merge", ["deploy"]),
-    (False, "open", "newest", "outdated", ["deploy"]),
-])
-def test_each_queued_preview_rechecks_the_live_revision(tmp_path, approved, state, head, merge, labels):
-    writer = jobs("build-deploy.yml")["deploy-pr-env"]
-    freshness = writer["steps"][0]
-    assert all("freshness.outputs.superseded" in step["if"] for step in writer["steps"][1:])
-    assert freshness in jobs("build-deploy.yml")["deploy-argocd"]["steps"]
-    fake_gh = tmp_path / "gh"
-    fake_gh.write_text('#!/bin/sh\ncat "$LIVE_PR"\n')
-    fake_gh.chmod(0o755)
+def test_fresh_groups_name_jobs_that_only_a_fresh_label_run_creates():
+    caller = jobs("dev-build-deploy.yml")
+    fresh_groups = flag_values(verifier_argv("ordinary-evidence"), "--pr-fresh-group")
+    assert fresh_groups == ["run-unit-tests / unit-tests", "run-service-tests / service-tests"]
+    for name in fresh_groups:
+        job_id, inner = name.split(" / ")
+        called = jobs(Path(caller[job_id]["uses"]).name)
+        assert "name" not in caller[job_id] and "name" not in called[inner], name
+        assert "needs.ordinary-evidence.outputs.ordinary != 'true'" in caller[job_id]["if"], name
+
+
+def test_a_superseded_fallback_skips_every_fresh_check():
+    caller = jobs("dev-build-deploy.yml")
+    # Each output reads a verifier output by name, and a renamed one reads empty without an error.
+    assert caller["ordinary-evidence"]["steps"][-1]["id"] == "verify"
+    assert caller["ordinary-evidence"]["outputs"] == {
+        "ordinary": "${{ steps.verify.outcome == 'success' && steps.verify.outputs.ordinary == 'true' }}",
+        "url": "${{ steps.verify.outputs.ordinary_url }}",
+        "superseded": "${{ steps.verify.outcome == 'success' && steps.verify.outputs.superseded == 'true' }}",
+    }
+    for name in FRESH_JOBS:
+        assert NOT_SUPERSEDED in caller[name]["if"], name
+
+
+def test_each_check_cancels_only_its_own_prs_superseded_revision():
+    caller = jobs("dev-build-deploy.yml")
+    for job_id, segment in LABEL_GROUPS.items():
+        assert caller[job_id]["concurrency"] == {
+            "group": "pr-" + segment + "-${{ github.event.number }}-" + LABEL_KEY,
+            "cancel-in-progress": LABEL_CANCEL,
+        }, job_id
+
+
+def test_a_push_cancels_every_label_group_of_the_previous_head():
+    sha = "0" * 40
+    caller = jobs("dev-build-deploy.yml")
+    stop = caller["stop-label-checks"]
+    assert stop["if"] == "github.event.action == 'synchronize'"
+    assert "needs" not in stop
+    assert stop["permissions"] == {}
+    assert stop["concurrency"]["cancel-in-progress"] is True
+    assert sorted(stop["strategy"]["matrix"]["job"]) == sorted(LABEL_GROUPS.values())
+    for job_id, segment in LABEL_GROUPS.items():
+        label_group = caller[job_id]["concurrency"]["group"].replace(LABEL_KEY, "label-" + sha)
+        stop_group = (stop["concurrency"]["group"]
+                      .replace("${{ matrix.job }}", segment)
+                      .replace("${{ github.event.before }}", sha))
+        assert stop_group == label_group, job_id
+
+
+def test_redeploy_rebuilds_and_redeploys_the_preview():
+    caller = jobs("dev-build-deploy.yml")
+    assert ("github.event.label.name == 'redeploy' && contains(github.event.pull_request.labels.*.name, 'deploy')"
+            in caller["build-deploy"]["if"])
+    assert ("github.event.action == 'labeled' && github.event.label.name == 'redeploy'"
+            in caller["pr-env-status"]["if"])
+    # The preview writer admits every labeled event except `deploy-to-dev`.
+    writer = jobs("build-deploy.yml")["deploy-pr-env"]["if"]
+    assert "(github.event.action != 'labeled' || github.event.label.name != 'deploy-to-dev')" in writer
+
+
+def test_a_new_revision_stops_the_preview_suite():
+    stop = jobs("dev-build-deploy.yml")["stop-pr-env-tests"]
+    suite = jobs("build-deploy.yml")["integration-tests-pr-env"]
+    assert stop["concurrency"] == suite["concurrency"] == PREVIEW_SUITE_GROUP
+    assert "needs" not in stop
+    assert stop["permissions"] == {}
+    assert "github.event.action == 'synchronize'" in stop["if"]
+    assert "github.event.action == 'unlabeled' && github.event.label.name == 'deploy'" in stop["if"]
+
+
+def test_writers_hold_the_locks_and_superseded_builds_cancel():
+    workflow = jobs("build-deploy.yml")
+    assert workflow["deploy-pr-env"]["concurrency"] == {
+        "group": "${{ github.workflow_ref }}-deploy-pr-env",
+        "cancel-in-progress": False,
+        "queue": "max",
+    }
+    # A PR caller's first attempt cancels a superseded build. A re-run keeps its
+    # original event, which can name an older revision, so it waits instead. Push
+    # callers never cancel.
+    for job_id in ("build", "scan"):
+        assert workflow[job_id]["concurrency"] == {
+            "group": "${{ github.workflow_ref }}-" + job_id + "-${{ inputs.pr-environment && "
+                     "(github.event.action == 'labeled' || github.event.action == 'unlabeled') && "
+                     "github.run_id || 'revision' }}",
+            "cancel-in-progress": "${{ inputs.pr-environment && github.run_attempt == '1' }}",
+        }, job_id
+
+
+GUARD_CASES = {
+    # case: (DEPLOY_LABEL, live PR changes, event labels, skips)
+    "test merge moved only": ("deploy", {}, ["deploy"], False),
+    "head moved": ("deploy", {"head": "newer"}, ["deploy"], True),
+    "closed": ("deploy", {"state": "closed"}, ["deploy"], True),
+    "label removed": ("deploy", {"labels": []}, ["deploy"], True),
+    "mixed case": ("deploy", {"labels": ["Deploy"]}, ["deploy"], False),
+    "pin added": ("deploy", {"labels": ["deploy", "argocd-envs:x"]}, ["deploy"], True),
+    "customer pin removed": ("deploy", {"labels": ["deploy"]}, ["deploy", "customer:example"], True),
+    "fork head": ("deploy", {"repo": "fork/project"}, ["deploy"], True),
+    "deploy-to-dev removed, deploy kept": ("deploy-to-dev", {"labels": ["deploy"]}, ["deploy", "deploy-to-dev"], True),
+    "pin added on the dev lane": ("deploy-to-dev", {"labels": ["deploy-to-dev", "argocd-envs:x"]},
+                                  ["deploy-to-dev"], False),
+}
+
+
+def fake_gh(tmp_path, script):
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\n" + script + "\n")
+    gh.chmod(0o755)
+    return {"PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+
+@pytest.mark.parametrize("case", GUARD_CASES)
+def test_each_queued_deploy_rechecks_the_live_pr(tmp_path, case):
+    label, live, event_labels, skips = GUARD_CASES[case]
+    freshness = jobs("build-deploy.yml")["deploy-pr-env"]["steps"][0]
     live_pr = tmp_path / "pull.json"
     live_pr.write_text(json.dumps({
-        "state": state, "merge_commit_sha": "merge", "head": {"sha": "newest", "repo": {"full_name": "org/project"}},
-        "labels": [{"name": name} for name in labels],
+        "state": live.get("state", "open"),
+        # GitHub recomputes the test merge without a PR event; the guard ignores it.
+        "merge_commit_sha": "recomputed",
+        "head": {"sha": live.get("head", "head"), "repo": {"full_name": live.get("repo", "org/project")}},
+        "labels": [{"name": name} for name in live.get("labels", event_labels)],
     }))
     output = tmp_path / "output"
     output.touch()
-    result = run_shell(freshness["run"], {
-        "PATH": f"{tmp_path}:{os.environ['PATH']}", "LIVE_PR": str(live_pr),
-        "GITHUB_REPOSITORY": "org/project", "GITHUB_EVENT_NAME": "pull_request",
-        "GITHUB_OUTPUT": str(output), "PR_NUMBER": "2", "GITHUB_SHA": merge, "DEPLOY_LABEL": "deploy", "HEAD_SHA": head,
+    result = run_shell(freshness["run"], fake_gh(tmp_path, 'cat "$LIVE_PR"') | {
+        "LIVE_PR": str(live_pr), "GITHUB_REPOSITORY": "org/project", "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_OUTPUT": str(output), "GITHUB_SHA": "tested", "PR_NUMBER": "2", "HEAD_SHA": "head",
+        "DEPLOY_LABEL": label, "EVENT_LABELS": json.dumps(event_labels),
     })
     assert result.returncode == 0, result.stderr
-    assert ("superseded=true" not in output.read_text()) is approved
+    assert ("superseded=true" in output.read_text()) is skips
+    assert ("::warning title=PR changed::" in result.stdout) is skips
+
+
+@pytest.mark.parametrize(("tip", "skips"), [("a" * 40, False), ("b" * 40, True), ("", False)])
+def test_a_push_deploys_only_while_its_commit_is_the_branch_tip(tmp_path, tip, skips):
+    freshness = next(step for step in jobs("build-deploy.yml")["deploy-argocd"]["steps"]
+                     if step.get("id") == "freshness")
+    git = tmp_path / "git"
+    git.write_text('#!/bin/sh\nprintf "%s\\trefs/heads/staging\\n" "$TIP"\n')
+    git.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    result = run_shell(freshness["run"], {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}", "TIP": tip, "GITHUB_EVENT_NAME": "push",
+        "GITHUB_SHA": "a" * 40, "GITHUB_REF_NAME": "staging", "GITHUB_OUTPUT": str(output),
+    })
+    assert result.returncode == 0, result.stderr
+    assert ("superseded=true" in output.read_text()) is skips
+    notice = (f"::notice title=Deploy skipped::{'a' * 40} is no longer the tip of staging (now {tip}). "
+              "That commit's run deploys instead.")
+    assert (notice in result.stdout) is skips
+
+
+def test_a_failed_pr_read_fails_the_deploy_instead_of_writing(tmp_path):
+    freshness = jobs("build-deploy.yml")["deploy-pr-env"]["steps"][0]
+    output = tmp_path / "output"
+    output.touch()
+    result = run_shell(freshness["run"], fake_gh(tmp_path, "exit 1") | {
+        "GITHUB_REPOSITORY": "org/project", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": str(output),
+        "PR_NUMBER": "2", "HEAD_SHA": "head", "DEPLOY_LABEL": "deploy", "EVENT_LABELS": '["deploy"]',
+    })
+    assert result.returncode != 0
+    assert output.read_text() == ""
+
+
+def test_every_writer_runs_one_guard_and_rechecks_after_the_rollout():
+    workflow = jobs("build-deploy.yml")
+    writer = workflow["deploy-pr-env"]
+    freshness = writer["steps"][0]
+    assert freshness["id"] == "freshness"
+    assert freshness["env"]["EVENT_LABELS"] == "${{ toJson(github.event.pull_request.labels.*.name) }}"
+    assert "merge_commit_sha" not in (WORKFLOWS / "build-deploy.yml").read_text()
+    assert writer["env"]["DEPLOY_LABEL"] == "deploy"
+    assert workflow["deploy-argocd"]["env"]["DEPLOY_LABEL"] == "deploy-to-dev"
+    assert freshness in workflow["deploy-argocd"]["steps"]
+    assert all("freshness.outputs.superseded" in step["if"] for step in writer["steps"][1:])
+    argocd = next(step for step in writer["steps"] if step.get("id") == "argocd")
+    assert argocd["uses"].startswith("mindsdb/github-actions/argocd-pr-env-deploy@")
+    record = writer["steps"][-1]
+    assert record["id"] == "rollout"
+    assert record["if"] == "steps.freshness.outputs.superseded != 'true' && steps.argocd.outputs.obsolete != 'true'"
+    assert (record["env"], record["run"]) == (freshness["env"], freshness["run"])
+    assert writer["outputs"]["deployed"] == (
+        "${{ steps.rollout.outcome == 'success' && steps.rollout.outputs.superseded != 'true' }}"
+    )
+
+
+@pytest.mark.parametrize(("labels", "status"), [(["deploy"], "up"), (["Deploy"], "up"), (["deploy-to-dev"], "absent")])
+def test_the_environment_comment_reads_the_deploy_label_in_any_case(tmp_path, labels, status):
+    step = jobs("dev-build-deploy.yml")["pr-env-status"]["steps"][0]
+    live_pr = tmp_path / "pull.json"
+    live_pr.write_text(json.dumps({"state": "open", "head": {"sha": "head"}, "labels": [{"name": n} for n in labels]}))
+    output = tmp_path / "output"
+    output.touch()
+    result = run_shell(step["run"], fake_gh(tmp_path, 'cat "$LIVE_PR"') | {
+        "LIVE_PR": str(live_pr), "GITHUB_REPOSITORY": "org/project", "GITHUB_OUTPUT": str(output),
+        "PR_NUMBER": "2", "HEAD_SHA": "head", "DEPLOYED": "true",
+    })
+    assert result.returncode == 0, result.stderr
+    assert output.read_text() == f"status={status}\n"

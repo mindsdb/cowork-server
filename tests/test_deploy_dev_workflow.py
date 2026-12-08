@@ -46,11 +46,11 @@ def test_a_fork_pr_never_rolls_into_dev():
     assert "github.event.pull_request.head.repo.full_name == github.repository" in condition
     assert "github.event.pull_request.head.repo.full_name == github.repository" in caller["if"]
     assert "github.head_ref != 'staging' && github.head_ref != 'main'" in caller["if"]
-    assert "needs" not in caller  # Occupy the deploy queue at event dispatch.
-    assert caller["concurrency"] == {
-        "group": "pr-build-deploy-${{ github.event.number }}",
-        "cancel-in-progress": False,
-    }
+    # Builds enter their revision groups at run start, in push order.
+    assert "needs" not in caller
+    # A lock on the caller would hold the whole called workflow, so a new revision's
+    # image would wait for the previous rollout. The writers hold the locks.
+    assert "concurrency" not in caller
 
 
 def test_the_rollout_records_the_dev_environment_for_argo_cd():
@@ -83,6 +83,8 @@ def test_rollouts_into_dev_queue_instead_of_cancelling_each_other():
 
     assert "github.event" not in concurrency["group"]
     assert concurrency["cancel-in-progress"] is False
+    # One PR's pending dev deploy must not replace another's.
+    assert concurrency["queue"] == "max"
 
 
 def test_adding_the_label_starts_a_run():
