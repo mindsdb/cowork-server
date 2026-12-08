@@ -170,12 +170,14 @@ def check_startup() -> None:
     """
     if not desktop_sandbox_on():
         return
-    module = "anton.core.backends.appcontainer" if sys.platform == "win32" else "anton.core.backends.seatbelt"
     try:
-        __import__(module)
+        if sys.platform == "win32":
+            from anton.core.backends.appcontainer import AppContainerSandbox  # noqa: F401
+        else:
+            from anton.core.backends.seatbelt import SeatbeltSandbox  # noqa: F401
         from anton.core.session import ChatSessionConfig
     except ImportError as error:
-        raise RuntimeError(f"COWORK_DESKTOP_SANDBOX=on needs an anton with {module}: {error}") from error
+        raise RuntimeError(f"COWORK_DESKTOP_SANDBOX=on needs an anton with the desktop sandbox: {error}") from error
     if "seatbelt_sandbox" not in ChatSessionConfig.__dataclass_fields__:
         raise RuntimeError(
             "COWORK_DESKTOP_SANDBOX=on needs an anton whose ChatSessionConfig takes "
