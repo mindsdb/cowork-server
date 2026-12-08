@@ -1,10 +1,19 @@
-# run-tree-ok: a PR retargeted to staging needs this required check without rerunning the deploy pipeline.
+# run-tree-ok: a required check that must run on every pull request to staging.
+# As a job in dev-build-deploy.yml, it would need a job-level `if:` on the base
+# branch, and GitHub reports a skipped job as a passing check. That pipeline
+# also runs on `labeled` and `unlabeled`, which would restart this suite on
+# every label change.
+#
+# The types leave out `edited`, so a title or body edit never restarts the
+# suite. A pull request retargeted to staging runs nothing until its next push
+# or a reopen. Until then, the check shows as expected, so a ruleset that
+# requires it holds the merge.
 name: macOS unit tests
 
 on:
   pull_request:
     branches: [staging]
-    types: [opened, reopened, synchronize, edited]
+    types: [opened, reopened, synchronize]
 
 permissions:
   contents: read

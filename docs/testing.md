@@ -9,7 +9,7 @@ The macOS artifact includes a live pytest log with case IDs. An individual test 
 | Cohort | Existing command/selection | Execution |
 | --- | --- | --- |
 | Broad PR | Full collection of `tests/ --ignore=tests/integration`, coverage of `cowork` | Four Linux shards, four xdist workers each; aggregate checks complete union and combined coverage |
-| Full macOS unit suite | `tests/ --ignore=tests/integration` | Four xdist workers on every PR to `staging`, including retargets. Cohort `macos-unit` requires both case-insensitive conversation-folder checks, both artifact identity checks, the APFS clone check, and all four Codex private-state cases to pass. |
+| Full macOS unit suite | `tests/ --ignore=tests/integration` | Four xdist workers on every PR to `staging`. Cohort `macos-unit` requires both case-insensitive conversation-folder checks, both artifact identity checks, the APFS clone check, and all four Codex private-state cases to pass. `tests/test_macos_unit_workflow.py` fails when a case that skips everywhere but macOS is missing from that list. |
 | Disposable services | `make test/services`: `tests/ -m "redis_service or postgres_service"` | Serial; real disposable Redis/PostgreSQL, required prerequisites, exclusive Redis failover operations |
 | Desktop export | The export and migration files and native cases listed below, with `-rs` | Serial on each Windows/macOS matrix runner; cohort `desktop-export` |
 | Deployed | `make test/integration`: `tests/integration -m "not production_read_only and not redis_service"` | Existing deployment job; documented here, not profiled by this tooling change |

@@ -78,6 +78,12 @@ def _assert_the_count_stopped_in_time(elapsed: _Elapsed) -> None:
     any machine. A loaded runner can stall the whole process for seconds,
     which adds wall time but no CPU time, so the wall bound is the count's
     cap: an answer that waits that long waited for the count's thread.
+
+    An idle wait adds no CPU time either, so these bounds pass a count whose
+    thread holds ``_READ_LOCK`` idle for up to the cap after its stop. The 2 s
+    wall bounds of ``test_a_slow_answer_past_the_budget_answers_504`` and
+    ``test_a_body_that_trickles_past_the_budget_answers_504`` still catch an
+    idle wait that delays a 504 before the count starts.
     """
     assert elapsed.cpu < 3 and elapsed.wall < PAGE_COUNT_CAP, elapsed
 
