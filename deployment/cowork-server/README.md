@@ -433,7 +433,7 @@ Later commits touched `cowork/principal.py`, so expect conflicts there. The
 revert and its conflict resolution go through review like any other change. A
 revert merged to `staging` deploys through `publish-staging.yml`, which has no
 approval gate. Production takes the revert only from `main`: `publish.yml` then
-waits at the `prod` GitHub Environment for a Devops approval before
+waits at the `prod` GitHub Environment for an Infrastructure approval before
 `build-deploy / deploy` runs. A push to `main` also syncs into `staging`. Unlike
 an image rollback, the revert backs out nothing else, and later deploys keep it.
 
