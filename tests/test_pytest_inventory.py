@@ -362,6 +362,31 @@ def test_double_failure(resource):
         validate_junit(read_report(path), xml)
 
 
+@pytest.mark.parametrize("workers", ["0", "2"])
+def test_subtests_fold_into_their_case_and_a_failed_subtest_fails_the_call(inventory_suite, workers):
+    """Each case keeps one setup, call, and teardown, so the report reconciles with pytest's XML."""
+    root, run = inventory_suite
+    xml = root.parent / f"subtests-{workers}.xml"
+    result, report, path = run("-n", workers, f"--junitxml={xml}", source='''
+import unittest
+class Sample(unittest.TestCase):
+    def test_all_pass(self):
+        for value in (1, 2):
+            with self.subTest(value=value):
+                self.assertTrue(value)
+    def test_one_fails(self):
+        for value in (1, 2):
+            with self.subTest(value=value):
+                self.assertEqual(value, 1)
+''')
+    assert result.returncode == report["completion"]["exitstatus"] == 1
+    phases = {(event["nodeid"].rsplit("::", 1)[1], event["phase"]): event["outcome"] for event in report["phases"]}
+    assert len(report["phases"]) == len(phases) == 6
+    assert phases[("test_all_pass", "call")] == "passed"
+    assert phases[("test_one_fails", "call")] == "failed"
+    validate_junit(read_report(path), xml)
+
+
 def test_invalid_report_values_are_rejected_without_echoing_payload(tmp_path):
     """Malformed artifact content is diagnosed without copying it to CLI output."""
     path = tmp_path / "invalid.json"
