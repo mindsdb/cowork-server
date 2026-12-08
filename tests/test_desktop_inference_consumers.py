@@ -19,7 +19,7 @@ from cowork.db.session import get_open_session
 from cowork.handlers import addon_route, jev_route
 from cowork.handlers.responses import ResponsesHandler
 from cowork.models.setting import Setting
-from cowork.services import providers, quick_edit
+from cowork.services import mindshub_zdr, providers, quick_edit
 from cowork.services.settings import SettingService
 
 
@@ -148,7 +148,9 @@ async def test_recommended_models_reads_both_catalogs_from_the_launch_origin(des
         httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(reply), **kwargs)
     )
     monkeypatch.setattr(providers, "_minds_models_cache", OrderedDict())
-    monkeypatch.setattr(settings_api, "_persist_catalog_maps", lambda *args, **kwargs: None)
+    monkeypatch.setattr(settings_api, "persist_catalog_maps", lambda *args, **kwargs: None)
+    # The ZDR read goes to auth's entitlements, not the catalogs this test checks.
+    monkeypatch.setattr(mindshub_zdr, "zdr_on_for", AsyncMock(return_value=False))
 
     result = await settings_api.recommended_models(FakeRequest(), LOCAL_SCOPE, refresh=True)
 
