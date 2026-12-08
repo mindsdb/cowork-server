@@ -315,18 +315,26 @@ def parse_usage(entitlements: Any, wallet: Any, summary: Any = None) -> MindsHub
     )
 
 
-async def fetch_mindshub_usage(*, bearer_token: str, org_id: str, user_id: str) -> MindsHubUsageView:
+async def fetch_mindshub_usage(
+    *, bearer_token: str, org_id: str, user_id: str, refresh: bool = False
+) -> MindsHubUsageView:
     """The caller's free allowance and their organization's wallet.
 
     Unreachable returns ``reachable=False`` rather than raising: the surfaces
     render nothing and keep whatever they last had.
+
+    ``refresh`` asks MindsHub even while the cached view is fresh, and caches
+    what it answers: a turn that just ended spent allowance the cached view
+    predates. Polls leave it off, so they stay free. A refresh MindsHub can't
+    answer keeps the fresh view it would have replaced, including one a
+    concurrent read cached while this one waited.
     """
     if not bearer_token:
         return MindsHubUsageView()
 
     key = CallerCacheKey.for_caller(org_id=org_id, user_id=user_id, bearer_token=bearer_token)
     cached = _cache.fresh(key)
-    if cached is not None:
+    if cached is not None and not refresh:
         return cached
 
     # get_mindshub_json never raises by contract; return_exceptions keeps one
@@ -339,6 +347,12 @@ async def fetch_mindshub_usage(*, bearer_token: str, org_id: str, user_id: str) 
     )
     entitlements, wallet, summary = (None if isinstance(r, BaseException) else r for r in results)
     view = parse_usage(entitlements, wallet, summary)
+    if not view.reachable:
+        # Re-read after the await: a concurrent read may have cached a good
+        # view while this one waited, and a failure must not replace it.
+        current = _cache.fresh(key)
+        if current is not None:
+            return current
     _cache.put(key, view)
     return view
 

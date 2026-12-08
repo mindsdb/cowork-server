@@ -81,7 +81,7 @@ def turns(monkeypatch):
     ending = SimpleNamespace(reason="completed", acted=True, stopped_by=None, handed_over=None)
 
     class CountingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -424,7 +424,7 @@ def test_a_run_place_is_given_back_when_its_run_ends():
 def _client() -> httpx.AsyncClient:
     from cowork.server import create_app
 
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver")
 
 
 async def _run_now(schedule_id: UUID) -> httpx.Response:
@@ -672,8 +672,11 @@ def test_a_hand_over_outranks_a_finished_turn_but_not_a_failure():
     assert failed.outcome == AttemptOutcome.failed_during_execution
 
 
-def _card(question_id, answer=None):
-    frames = [_sse("response.ask_user", {"question_id": question_id, "prompt": "**Approve this change?**"})]
+def _card(question_id, answer=None, summary=None):
+    asked = {"question_id": question_id, "prompt": "**Approve this change?**"}
+    if summary is not None:
+        asked["summary"] = summary
+    frames = [_sse("response.ask_user", asked)]
     if answer is not None:
         status, values = answer
         frames.append(_sse("response.ask_user_answered", {"question_id": question_id, "status": status, "values": values}))
@@ -683,17 +686,18 @@ def _card(question_id, answer=None):
 @pytest.mark.parametrize(
     ("frames", "refused"),
     [
-        ([], False),
-        (_card("write:a", ("answered", ["approve"])), False),
-        (_card("write:a", ("timeout", [])), True),
-        (_card("write:a", ("answered", ["cancel"])), True),
+        ([], ()),
+        (_card("write:a", ("answered", ["approve"])), ()),
+        (_card("write:a", ("timeout", [])), ("",)),
+        (_card("write:a", ("answered", ["cancel"])), ("",)),
         # Asked, and the turn ended before anyone answered.
-        (_card("write:held:p1:abc"), True),
+        (_card("write:held:p1:abc"), ("",)),
         # One approved card doesn't cover another that wasn't.
-        (_card("write:a", ("answered", ["approve"])) + _card("write:b", ("timeout", [])), True),
+        (_card("write:a", ("answered", ["approve"]), "delete `a.txt`")
+         + _card("write:b", ("timeout", []), "delete `b.txt`"), ("delete `b.txt`",)),
         # A browser step or a plain question isn't write approval.
-        (_card("browser:approve:s1:p1", ("timeout", [])), False),
-        (_card("q1", ("timeout", [])), False),
+        (_card("browser:approve:s1:p1", ("timeout", [])), ()),
+        (_card("q1", ("timeout", [])), ()),
     ],
 )
 def test_a_turn_says_when_a_write_went_unapproved(tmp_path, monkeypatch, frames, refused):
@@ -708,18 +712,37 @@ def test_a_turn_says_when_a_write_went_unapproved(tmp_path, monkeypatch, frames,
 
     asyncio.run(fill())
     monkeypatch.setattr(scheduler, "registry", SimpleNamespace(get=lambda _cid: SimpleNamespace(buffer=buffer)))
-    assert asyncio.run(scheduler._turn_refused_writes("c1")) is refused
-    assert asyncio.run(scheduler._turn_evidence("c1")).writes_refused is refused
+    assert asyncio.run(scheduler._turn_refused_writes("c1")) == refused
+    assert asyncio.run(scheduler._turn_evidence("c1")).refused_writes == refused
 
 
 def test_a_refused_write_stops_a_finished_turn_short_and_outranks_a_limit():
     end = scheduler._classify(scheduler._TurnEvidence(
-        reason="completed", acted=True, writes_refused=True, stopped_by="round_cap",
+        reason="completed", acted=True, refused_writes=("",), stopped_by="round_cap",
     ))
     assert end.outcome == AttemptOutcome.writes_refused
-    assert "needed approval" in end.error
-    failed = scheduler._classify(scheduler._TurnEvidence(reason="error", acted=True, writes_refused=True))
+    assert end.error == scheduler._WRITES_REFUSED_ERROR, "a card that names no change keeps the general text"
+    failed = scheduler._classify(scheduler._TurnEvidence(reason="error", acted=True, refused_writes=("",)))
     assert failed.outcome == AttemptOutcome.failed_during_execution
+
+
+def test_a_refused_write_error_names_the_change_its_card_named():
+    end = scheduler._classify(scheduler._TurnEvidence(
+        reason="completed", acted=True, refused_writes=("delete `report.pdf`",),
+    ))
+    assert end.error.startswith(
+        "Run stopped short: it needed approval to delete `report.pdf`, and nobody approved it while the run "
+        "waited, so it wasn't made."
+    )
+    both = scheduler._classify(scheduler._TurnEvidence(
+        reason="completed", acted=True, refused_writes=("delete `a.txt`", "send the held POST request to x.io"),
+    ))
+    assert "to delete `a.txt`; send the held POST request to x.io," in both.error
+    assert "so they weren't made." in both.error
+    long = scheduler._classify(scheduler._TurnEvidence(
+        reason="completed", acted=True, refused_writes=("delete `" + "x" * 2000 + "`",),
+    ))
+    assert len(long.error) < 700 and "…" in long.error
 
 
 @pytest.mark.parametrize("continued", [False, True])

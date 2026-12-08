@@ -153,16 +153,29 @@ custom API block is deployed, and the producer key bundle
 line from the environment's values file and the environment from
 `CUSTOM_API_ENVIRONMENTS` in the same change.
 
+`deployment.customMcpTurnsEnabled`, rendered as `COWORK_TURN_CUSTOM_MCP_ENABLED`,
+gives a member's org-mode turns the switched-on tools of the custom MCP servers
+they added and opens the web routes under `/api/v1/connectors/custom-mcp`. It
+is `"false"` in `values.yaml` and `"true"` in `values-staging.yaml`;
+`CUSTOM_MCP_ENVIRONMENTS` in `tests/test_chart_values.py` pins which
+environments have it on. Turn it on per environment only after
+auth's custom MCP switch and the inference gateway's are on there, a
+scratchpad image whose anton reads the version 1 `custom_mcp` block is
+deployed, the turn controller passes that block on (one older than the
+change that forwards it drops it without a log line, so turns would run
+without the tools while each still spends a grant and quota), the producer key bundle (`datasource-service-keys`) exists, and
+every model cloud turns offer was checked against a large custom tool set. With it on, the producer mints the
+turn key prefix even when datasource and custom API turns are off. Rollback
+removes the line from the environment's values file and the environment from
+`CUSTOM_MCP_ENVIRONMENTS` in the same change; a member can still remove a stored server through
+`DELETE /api/v1/connectors/custom-mcp/connections/{name}`.
+
 ## Required cluster permissions
 
 In `dev`, `staging` and `prod` this chart renders a NetworkPolicy (`networkPolicy.enabled`
-is true in those values files), so whoever runs the upgrade needs
-`create networkpolicies` in the target namespace. Without it the release fails and
-`--atomic` rolls the whole deploy back. CI runs as
-`system:serviceaccount:infrastructure:<env>-gha-runner`, which holds the verb only
-in the namespaces its deploy role lists. A PR environment renders the base values,
-where the policy is off; its deploy turns the policy on with a parameter of its
-own, and Argo CD creates it there. See the `networkPolicy` block in `values.yaml`
+is true in those values files). Argo CD deploys every environment and creates it. A PR
+environment renders the base values, where the policy is off; its deploy turns the policy
+on with a parameter of its own. See the `networkPolicy` block in `values.yaml`
 for the two selector checks to run alongside it, since getting either one wrong
 drops every real request without failing the release.
 
@@ -189,6 +202,33 @@ These seven routes hand out or write secrets, and only the desktop app calls the
 Other desktop-only routes that hand out or write secrets declare it too, such as `GET` and `POST /api/v1/settings/raw` and the `/api/v1/runtime-credential` routes. A caller that is not on loopback gets 403 `local requests only`. A caller that is, from inside the pod or through a port-forward, gets 403 `not available in org deployments`.
 
 To prove the policy after a rollout, run the forged-header curl from a pod in another namespace and expect a timeout. A port-forward can't observe the policy, for the reason in the `networkPolicy` block of `values.yaml`.
+
+## Request size limits
+
+In MindsHub mode, the cap applies to the entire request body, including all files, form fields, and multipart framing. If `Content-Length` exceeds the cap, the server returns HTTP 413 before reading the body. For a request without a length, the server counts bytes as they arrive. Its 413 response includes a JSON `detail` that names the limit. An upstream proxy can return its own response first.
+
+| Requests | Cap | Name in `cowork/api/body_limits.py` |
+| -- | -- | -- |
+| `POST /api/v1/files/`, `POST /api/v1/projects/{project}/files/upload`, `POST /api/v1/attachments/{project}/{session}/upload` | 500 MiB | `UPLOAD_MAX_BYTES` |
+| `POST /api/v1/skills/upload` | 208 MiB: the skill zip's 200 MB expansion bound plus room for its headers | `SKILL_UPLOAD_MAX_BYTES` |
+| `POST /api/v1/artifacts/workspace/{project}/{artifact}/comment-images` | 5 MiB plus 64 KiB of form framing | `COMMENT_IMAGE_UPLOAD_MAX_BYTES` |
+| Every other request | 32 MiB | `DEFAULT_BODY_MAX_BYTES` |
+
+The ingress annotation `nginx.ingress.kubernetes.io/proxy-body-size: 500m` in `values.yaml` is the largest cap, `UPLOAD_MAX_BYTES`, and the two change together. `tests/test_chart_values.py` pins the annotation in every environment to that cap. A smaller ingress limit would refuse an upload the server takes, with nginx's own page in place of the server's sentence.
+
+File and attachment uploads copy to storage in 1 MiB chunks. In hosted multipart uploads, files larger than 4 KiB spool to disk. The parser accepts up to 1,000 files and limits their form fields and part headers to 1 MiB combined. FastAPI can still read an accepted JSON body into memory up to its request cap. The desktop server omits the hosted request caps.
+
+In every mode, importing a skill returns HTTP 413 if the ZIP central directory exceeds 4 MiB or its `SKILL.md` exceeds 2 MiB. The server checks those limits before opening the directory with the ZIP parser or parsing the Markdown. Stored, Deflate, BZIP2, and LZMA members are supported. An LZMA member returns 413 when both its declared dictionary and its expanded size exceed 16 MiB. Repack that archive with a smaller dictionary or Deflate.
+
+## Memory
+
+
+Each pod runs one uvicorn process with a 1Gi memory limit and request (`resources` in `values.yaml`). The image sets `MALLOC_ARENA_MAX=2` (`Dockerfile`, final stage). Without it, glibc gives each new thread its own malloc arena, up to 8 per CPU the process sees, and a pod sees its node's CPUs rather than its CPU limit. FastAPI's worker threads and `asyncio.to_thread` keep making threads, and each arena keeps the memory its threads freed. On 5 Dec 2026, a prod pod with 15 live threads held 619MB of its 1Gi in 27 thread-arena heaps. Its memory rose at each busy hour, held flat overnight, and reached 96% of the limit two days after its deploy. With two arenas, every thread reuses the same freed memory. On the image's base, a script that ran 12 rounds of 12 short-lived allocating threads ended at 683MB with no bound and at 474MB with `MALLOC_ARENA_MAX=2`, holding the same live objects.
+
+A values file never sets `MALLOC_ARENA_MAX`, since a container env entry replaces the image's. `tests/test_chart_values.py` pins the image's bound and checks that no values file sets it.
+
+To see where a pod's memory sits, read `/proc/1/smaps` in its container. Each heap of a thread arena is an `rw-p` region followed by a `---p` region that together span 64MB, and an arena grows more heaps as it fills. The `[heap]` region is the main arena. `memory.events` in `/sys/fs/cgroup/` counts how often the pod reached its limit (`max`) and how often the kernel killed it (`oom_kill`).
+
 
 ## Probes
 
@@ -325,6 +365,17 @@ on only where mindshub_services runs with `ArtifactWebsites=on`: elsewhere the
 owner's save gets 409 `website_not_enabled` from the upload service. The server
 refuses to start with `on` on an anton without the website mode. Setting it back
 to `off` keeps existing websites re-publishing and only stops new ones.
+
+`COWORK_REMOTE_DOCS` turns docs on in org mode: `/health` reports
+`docs_enabled`, the web app offers docs, and web turns get the doc tools, which
+this server runs for the turn's pod. `values-staging.yaml` sets it to `"true"`;
+dev, prod and PR environments keep the code default `false`, so they offer no
+docs. Turn it on only where the `minds-anton-scratchpad` image runs an anton
+that relays host tools (every release since 2.26.11.29.1) and the
+scratchpad-controller relays them too: otherwise the agent is told to call doc
+tools its pod does not have. It also needs `COWORK_ASK_USER_ENABLED` on (the
+default), because doc tools answer the pod over the stdin only an interactive
+turn keeps open.
 
 Deploy this server only with the capability-aware Cowork client image. An older
 client does not send the expected-organization header and receives 426. The

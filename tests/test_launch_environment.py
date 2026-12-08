@@ -13,6 +13,8 @@ import json
 import os
 import subprocess
 import sys
+import sysconfig
+import venv
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -267,6 +269,10 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
     ),
     _RawRead("cowork/cli.py", "main", "COWORK_EXPORT_RENDER_URL"): (
         "runs before the scrub, to keep the PDF setting the server started with"
+    ),
+    _RawRead("cowork/cli.py", "main", _WHOLE_ENVIRONMENT): (
+        "runs before the scrub: a copy of the environment the server started with, and a pass that drops "
+        "each name load_dotenv added under another spelling of a started name"
     ),
     _RawRead("cowork/common/settings/app_settings.py", "AppSettings", "COWORK_SERVER_OWNER"): (
         "a field default, evaluated at import, before the scrub"
@@ -548,7 +554,7 @@ def test_no_new_raw_read_of_a_scrubbed_variable():
 _LAUNCH = """
 import json, os, subprocess, sys
 import uvicorn
-uvicorn.run = lambda *a, **k: None
+uvicorn.Server.run = lambda self, *a, **k: setattr(self, "started", True)
 import cowork
 from cowork import cli
 cli.main()
@@ -602,3 +608,93 @@ def test_a_local_launch_leaves_no_cowork_or_mindshub_variable_to_its_children(tm
     assert seen["anton_child"] is True
     assert seen["home"] == str(tmp_path / "home")
     assert seen["coding_dir"] == str(tmp_path / "org" / "coding")
+
+
+_PYTHON_ENVIRONMENT_LAUNCH = """
+import subprocess
+import sys
+
+from cowork import cli
+
+def serve(server):
+    subprocess.run(
+        [sys.executable, "-c", '''
+import json
+import os
+
+names = ("VIRTUAL_ENV", "UV_NO_SYNC", "UV_RUN_RECURSION_DEPTH", "PATH", "UV_PROBE_MARKER")
+print("RESULT" + json.dumps({name: os.environ.get(name) for name in names}), flush=True)
+'''],
+        check=True, timeout=15,
+    )
+    server.started = True
+
+cli.uvicorn.Server.run = serve
+cli.main(argv=[])
+"""
+
+
+@pytest.fixture(scope="module")
+def python_launch(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str, str]:
+    if sys.prefix != sys.base_prefix:
+        return sys.executable, sys.prefix, sysconfig.get_path("scripts")
+
+    # The CLI needs a real virtual environment even when pytest was installed globally.
+    prefix = tmp_path_factory.mktemp("server-python")
+    venv.create(prefix, system_site_packages=True)
+    scripts = prefix / ("Scripts" if os.name == "nt" else "bin")
+    python = scripts / ("python.exe" if os.name == "nt" else "python")
+    return str(python), str(prefix), str(scripts)
+
+
+@pytest.mark.parametrize(
+    "launch",
+    ["server-venv", "server-venv-without-path", "server-venv-only-scripts", "other-venv", "packaged"],
+)
+def test_local_launch_passes_user_python_environment_to_children(
+    *, launch: str, tmp_path: Path, python_launch: tuple[str, str, str]
+) -> None:
+    python, prefix, scripts = python_launch
+    user_paths = [str(tmp_path / "user-bin"), "", str(tmp_path / "tools")]
+    dev_path = os.pathsep.join([scripts, *user_paths, os.path.join(scripts, ".")])
+    env = dict(os.environ)
+    for name in ("VIRTUAL_ENV", "UV_NO_SYNC", "UV_RUN_RECURSION_DEPTH", "COWORK_APP_SECRET_STDIN"):
+        env.pop(name, None)
+    env.update(
+        PYTHONPATH=str(_ROOT),
+        COWORK_HOME=str(tmp_path / "home"),
+        PATH=dev_path,
+        UV_PROBE_MARKER="kept",
+    )
+    expected_path = dev_path
+    expected_virtual_env = None
+    if launch.startswith("server-venv"):
+        env["VIRTUAL_ENV"] = prefix
+        expected_path = os.pathsep.join(user_paths)
+        if launch == "server-venv-without-path":
+            del env["PATH"]
+            expected_path = None
+        elif launch == "server-venv-only-scripts":
+            env["PATH"] = scripts
+            expected_path = None
+    elif launch == "other-venv":
+        expected_virtual_env = str(tmp_path / "other-venv")
+        env["VIRTUAL_ENV"] = expected_virtual_env
+    else:
+        expected_path = env["PATH"] = os.pathsep.join(user_paths)
+    if launch != "packaged":
+        env.update(UV_NO_SYNC="1", UV_RUN_RECURSION_DEPTH="1")
+
+    result = subprocess.run(
+        [python, "-c", _PYTHON_ENVIRONMENT_LAUNCH],
+        capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT"))
+    assert json.loads(line[len("RESULT"):]) == {
+        "VIRTUAL_ENV": expected_virtual_env,
+        "UV_NO_SYNC": None,
+        "UV_RUN_RECURSION_DEPTH": None,
+        "PATH": expected_path,
+        "UV_PROBE_MARKER": "kept",
+    }

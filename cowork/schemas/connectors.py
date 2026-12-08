@@ -2,7 +2,7 @@ import re
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cowork.services.connectors.custom_mcp import is_custom_mcp
 
@@ -101,6 +101,25 @@ class OAuthConfig(BaseModel):
         if v not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("redirect_host must be a loopback hostname")
         return v
+
+    # A provider that refuses http redirect URLs (Slack, once the app is
+    # distributed) gets an HTTPS one on the MindsHub auth host instead, which
+    # forwards the browser to the loopback listener on `redirect_port`. The
+    # desktop prefixes the auth host of its own environment, so this is a path.
+    redirect_relay_path: str | None = None
+
+    @field_validator("redirect_relay_path")
+    @classmethod
+    def _validate_redirect_relay_path(cls, v: str | None) -> str | None:
+        if v is not None and not re.fullmatch(r"/v1/oauth/[a-z0-9-]+/desktop-callback", v):
+            raise ValueError("redirect_relay_path must be /v1/oauth/<service>/desktop-callback")
+        return v
+
+    @model_validator(mode="after")
+    def _relay_needs_a_fixed_port(self) -> "OAuthConfig":
+        if self.redirect_relay_path and not self.redirect_port:
+            raise ValueError("redirect_relay_path needs redirect_port: the relay forwards to a fixed port")
+        return self
 
     # Set on the zero-field OAuth method (`browser_oauth_builtin`, or `mcp`
     # for HubSpot) — the service-id slug
@@ -451,6 +470,9 @@ class ConnectionSummaryResponse(BaseModel):
     # connections are left shared, another person's base-vault entry the caller
     # didn't create (LayeredDataVault.is_shared).
     shared: bool = False
+    # A member's custom MCP server in org mode: the address auth stored, which
+    # the web panel shows. None for every other connection.
+    server_url: str | None = None
     # How it was connected ("mcp", "browser_oauth_builtin", ...), and for an
     # MCP connection its tool access ("read" | "write" | "none"), so the card
     # can show the access without fetching each connection's detail.
@@ -543,6 +565,18 @@ class OAuthStartRequest(BaseModel):
     client_id: str = ""
     client_secret: str = ""
     extra_fields: dict[str, str] = Field(default_factory=dict)
+
+
+class OAuthFinishRequest(BaseModel):
+    """The one-time completion id auth put in the finish page's address fragment.
+
+    Only bounded here: auth decides whether it is a valid id and answers any
+    other with 410 ``expired``, so the finish page shows one message for both.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    completion: str = Field(max_length=256)
 
 
 class OAuthStartResponse(BaseModel):

@@ -34,7 +34,6 @@ from urllib.parse import quote
 
 from cowork.desktop_sandbox import build_seatbelt_sandbox
 from cowork.code_sandbox import backends_off_message, build_cell_sandbox, code_sandbox_on
-from cowork.common.minds_tls import minds_ssl_verify
 from cowork.docs.store import DOC_HTML, is_doc_primary
 from cowork.common.paths import (
     O_NOFOLLOW,
@@ -1143,37 +1142,9 @@ def _unpublish_identifier(
     identifier: str, entry: dict, *, api_key: str, publish_url: str
 ) -> None:
     """Revoke one known remote identifier without reopening a local path."""
-    if not api_key:
-        raise ValueError("Unpublishing requires an API key")
-    try:
-        from anton.publisher import unpublish
-    except Exception as exc:
-        from cowork.services.publish import PublisherUnavailable
+    from cowork.services.publish import unpublish_identifier
 
-        raise PublisherUnavailable("Anton publisher is unavailable") from exc
-
-    ssl_verify = minds_ssl_verify()
-    try:
-        unpublish(
-            identifier,
-            api_key=api_key,
-            publish_url=publish_url,
-            ssl_verify=ssl_verify,
-        )
-    except Exception as exc:
-        from cowork.services.publish import classify_upload_error
-
-        classify_upload_error(exc)
-        message = str(exc) or "Unpublishing failed."
-        if "404" in message or "not found" in message.lower():
-            logger.warning(
-                "orphaned_publish identifier=%s url=%s reason=unpublish_404",
-                identifier,
-                entry.get("url", ""),
-            )
-            return
-        logger.exception("Unpublishing failed (identifier=%s)", identifier)
-        raise RuntimeError(f"Unpublishing failed: {message}") from exc
+    unpublish_identifier(identifier, entry, api_key=api_key, publish_url=publish_url)
 
 
 class _PageToTakeDown(NamedTuple):
@@ -2696,17 +2667,24 @@ async def _launch_backend_locked(
     # backend sees only what it declared. Absent on an older anton pin.
     import inspect
 
-    if "ds_env" in inspect.signature(launch_artifact_backend).parameters:
-        env_kwargs = {"ds_env": extra_env}
-    else:
-        env_kwargs = {"extra_env": extra_env}
+    launcher_params = inspect.signature(launch_artifact_backend).parameters
+    launch_kwargs: dict = {"ds_env": extra_env} if "ds_env" in launcher_params else {"extra_env": extra_env}
+    # The preview only needs the backend up. Without reuse, a preview that
+    # waited on anton's folder lock behind the agent's launch would stop the
+    # backend the agent has just started and returned. Where projects are
+    # partitioned the proxy trusts only backends this server launched, so
+    # those keep starting their own. Absent on an older anton pin.
+    if "reuse_running" in launcher_params and (
+        scope is None or not scope.partitioned_for(PersonalResource.PROJECTS)
+    ):
+        launch_kwargs["reuse_running"] = True
 
     result = await launch_artifact_backend(
         slug=slug,
         artifact_folder=artifact_dir,
         scratchpad_pool=pool,
         tracked_backends=_LAUNCHED_BACKENDS.setdefault(str(project_root), {}),
-        **env_kwargs,
+        **launch_kwargs,
         health_timeout=45.0,
     )
     if isinstance(result, str):
@@ -2729,6 +2707,8 @@ async def _launch_backend_locked(
         # successful write.
         logger.warning("Could not persist backend port to metadata: %s", exc)
 
+    if result.get("reused"):
+        return BackendStatus(running=True, detail="already_running", port=new_port)
     logger.info(
         "Auto-launched artifact backend via anton helper: slug=%s port=%d pid=%s",
         slug, new_port, result.get("pid"),
