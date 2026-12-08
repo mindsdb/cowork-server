@@ -207,12 +207,15 @@ def _parse_plan(payload: Any) -> Optional[MindsHubPlan]:
             return None
         windows.append(MindsHubPlanWindow(window=name, percent_used=percent, resets_at=resets_at))
 
+    # A non-bool reads as absent rather than failing the block.
+    use_balance = plan.get("use_balance_beyond_plan")
     return MindsHubPlan(
         tier=tier,
         status=status,
         renews_at=renews_at,
         cancel_at_period_end=cancel_at_period_end,
         windows=windows,
+        use_balance_beyond_plan=use_balance if isinstance(use_balance, bool) else None,
     )
 
 

@@ -750,6 +750,7 @@ def test_the_plan_wire_shape_is_camel_case_and_carries_no_dollars(monkeypatch):
             {"window": "5h", "percentUsed": 42, "resetsAt": "2026-11-19T18:00:00Z"},
             {"window": "7d", "percentUsed": 10, "resetsAt": "2026-11-24T09:00:00Z"},
         ],
+        "useBalanceBeyondPlan": None,
     }
     # The free allowance still reads beside it.
     assert body["freeTokens"]["percentRemaining"] == 64.0
@@ -762,6 +763,7 @@ def test_a_free_org_gets_the_free_plan_with_no_windows(calls):
 
     assert body["plan"] == {
         "tier": "free", "status": "active", "renewsAt": None, "cancelAtPeriodEnd": False, "windows": [],
+        "useBalanceBeyondPlan": None,
     }
 
 
@@ -786,6 +788,20 @@ def test_a_canceling_plan_and_a_null_reset_pass_through(calls):
 
     assert (view.tier, view.status, view.cancel_at_period_end) == ("pro", "past_due", True)
     assert view.windows[1].resets_at is None
+
+
+@pytest.mark.parametrize(("value", "expected"), [(True, True), (False, False), ("no", None), (_ABSENT, None)])
+def test_the_balance_beyond_plan_setting_passes_through(calls, value, expected):
+    # ENG-4707: absent (an older auth) or malformed reads as None, and never fails the block.
+    plan = copy.deepcopy(PLAN_ENTITLEMENTS["plan"])
+    if value is not _ABSENT:
+        plan["use_balance_beyond_plan"] = value
+    calls.answers[svc.ENTITLEMENTS_PATH] = _with_plan(plan)
+
+    view = _fetch()
+
+    assert view.plan.use_balance_beyond_plan is expected
+    assert view.model_dump(by_alias=True)["plan"]["useBalanceBeyondPlan"] is expected
 
 
 def _plan_with(**changes):

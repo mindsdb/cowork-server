@@ -115,6 +115,8 @@ class MindsHubPlan(CamelResponse):
     renews_at: Optional[str] = None
     cancel_at_period_end: bool = False
     windows: list[MindsHubPlanWindow] = []
+    # ENG-4707's "Use my balance beyond my plan"; None when auth predates it.
+    use_balance_beyond_plan: Optional[bool] = None
 
 
 class MindsHubUsageView(CamelResponse):
