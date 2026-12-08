@@ -138,16 +138,16 @@ def build_seatbelt_sandbox(
     """
     if not desktop_sandbox_on():
         return None
+    home = cowork_home()
     if sys.platform == "win32":
         from anton.core.backends.appcontainer import AppContainerSandbox as Sandbox
 
-        denied = _windows_denied_roots(cowork_home())
+        denied = _windows_denied_roots(home)
     else:
         from anton.core.backends.seatbelt import SeatbeltSandbox as Sandbox
 
-        denied = _denied_roots(cowork_home())
+        denied = _denied_roots(home)
 
-    home = cowork_home()
     private = home / PRIVATE_DIR_NAME
     private.mkdir(parents=True, exist_ok=True)
     read_only = [Path(path) for path in read_only_dirs if Path(path).is_dir()]
