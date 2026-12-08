@@ -1008,7 +1008,7 @@ def resolve_artifact_path(
     raise FileNotFoundError("Artifact is not in a known artifacts directory")
 
 
-def _artifact_root_for(path: Path, *, scope: TenantScope | None) -> Path:
+def _artifact_root_for(path: Path, *, scope: TenantScope | None, container: Path | None = None) -> Path:
     """Climb from an artifact file to the folder that holds its
     `metadata.json` — the artifact root.
 
@@ -1022,14 +1022,14 @@ def _artifact_root_for(path: Path, *, scope: TenantScope | None) -> Path:
     (`<base>/.anton/artifacts/`) so a metadata-less tree can't send us
     climbing into the rest of the disk. Falls back to `path.parent`.
     """
-    containers = {str(d.resolve()) for d in _scan_artifact_dirs(scope=scope)}
+    containers = {container.resolve()} if container else {d.resolve() for d in _scan_artifact_dirs(scope=scope)}
     current = path.parent.resolve()
     while True:
         if (current / "metadata.json").is_file():
             return current
         # Stop at a container root (its direct children are the artifact
         # roots — it has no metadata.json of its own) or the fs root.
-        if str(current) in containers or current.parent == current:
+        if current in containers or current.parent == current:
             return path.parent.resolve()
         current = current.parent
 
@@ -2149,7 +2149,9 @@ def preview_artifact(path: Path) -> dict:
     return preview
 
 
-async def mount_preview(path: Path, *, scope: TenantScope | None) -> dict:
+async def mount_preview(
+    path: Path, *, scope: TenantScope | None, source: ProjectArtifacts | None = None
+) -> dict:
     """Register an artifact for iframe preview.
 
     ``path`` is already resolved inside ``scope``'s artifacts roots; ``scope``
@@ -2168,7 +2170,7 @@ async def mount_preview(path: Path, *, scope: TenantScope | None) -> dict:
     # primary file's parent — fullstack apps keep their frontend in a
     # `static/` subdir. Resolve it explicitly for all backend lookups so
     # we read the `port` from the root, not from `static/`.
-    root = _artifact_root_for(path, scope=scope)
+    root = _artifact_root_for(path, scope=scope, container=source.base if source else None)
 
     # Backend+frontend artifacts: detect them by a `port` field in the
     # root's metadata.json. The iframe will load through our proxy
@@ -2209,7 +2211,12 @@ async def mount_preview(path: Path, *, scope: TenantScope | None) -> dict:
         # reach us.
         root_token = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
         _PREVIEW_MOUNTS[root_token] = root
-        backend = await _ensure_backend_running(root, backend_port, scope=scope)
+        if source is None:
+            backend = await _ensure_backend_running(root, backend_port, scope=scope)
+        else:
+            backend = await _ensure_backend_running(
+                root, backend_port, scope=scope, project_root=source.trusted_anchor
+            )
         return {
             "kind": "proxy",
             "token": root_token,
@@ -2236,7 +2243,10 @@ async def mount_preview(path: Path, *, scope: TenantScope | None) -> dict:
         "token": token,
         "entry": path.name,
         "relUrl": f"/artifacts/preview-asset/{token}/{path.name}",
-        "serveUrl": serve_url_for(path, scope=scope),
+        "serveUrl": serve_url_for(
+            path, scope=scope, artifacts_base=source.base if source else None,
+            project_name=source.project_name if source else None,
+        ),
         # Route through _published_url_for so a soft-deleted (published=False)
         # record reports an empty URL — matching the artifact grid and the
         # fullstack branch, instead of surfacing a dead 4nton.ai link.
@@ -2528,7 +2538,7 @@ def _resolve_project_root(artifact_dir: Path, *, scope: TenantScope | None) -> P
 
 
 async def _ensure_backend_running(
-    artifact_dir: Path, port: int, *, scope: TenantScope | None
+    artifact_dir: Path, port: int, *, scope: TenantScope | None, project_root: Path | None = None
 ) -> BackendStatus:
     """Bring up the artifact's backend if it isn't already listening.
 
@@ -2549,7 +2559,8 @@ async def _ensure_backend_running(
     slug = artifact_dir.name
     # The project root first, so nothing about the port is reported for an
     # artifact outside the caller's own projects.
-    project_root = _resolve_project_root(artifact_dir, scope=scope)
+    if project_root is None:
+        project_root = _resolve_project_root(artifact_dir, scope=scope)
     if project_root is None:
         return BackendStatus(running=False, detail="Artifact is not in a registered project.", port=0)
     if _backend_answers(project_root=project_root, slug=slug, port=port, scope=scope):

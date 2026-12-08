@@ -432,3 +432,54 @@ def test_serve_finds_a_stale_rows_project_in_the_projects_root(projects_root, tm
 
     assert served.status_code == 200, served.text
     assert "moved with the root" in served.text
+
+
+async def test_preview_mount_uses_the_adopted_project_for_its_backend(engine, tmp_path, monkeypatch):
+    from starlette.requests import Request
+    from cowork.api.v1.endpoints import artifacts as routes
+    from cowork.services import artifacts
+
+    folder = tmp_path / "Sales QA"
+    folder.mkdir()
+    session = _scoped(engine)
+    ProjectService(session).create_project("Sales report", path=folder)
+    artifact = _artifacts_dir(folder) / "summary"
+    primary = artifact / "static" / "index.html"
+    primary.parent.mkdir(parents=True)
+    primary.write_text("<p>Sales</p>")
+    (artifact / "metadata.json").write_text('{"port": 12345}')
+
+    async def query(fn, *, scope):
+        assert scope == session.scope
+        return fn(session)
+
+    def answers(*, project_root, slug, port, scope):
+        assert project_root == folder.resolve()
+        assert (slug, port, scope) == ("summary", 12345, session.scope)
+        return True
+
+    monkeypatch.setattr(routes, "run_db", query)
+    monkeypatch.setattr(artifacts, "_backend_answers", answers)
+    request = Request({"type": "http", "scheme": "http", "server": ("localhost", 8000),
+                       "path": "/", "headers": [], "query_string": b""})
+    result = await routes.preview_mount_endpoint(routes._PathBody(path=str(primary)), request, session.scope)
+    assert result["kind"] == "proxy"
+    assert result["backendRunning"]
+    assert result["artifactDir"] == str(artifact)
+
+
+def test_adopted_preview_requires_a_registered_real_file(engine, tmp_path):
+    from cowork.api.v1.endpoints.artifacts import _adopted_preview_file
+    from cowork.services.artifact_roots import plan_scope_roots
+
+    project = tmp_path / "reports"
+    project.mkdir()
+    session = _scoped(engine)
+    ProjectService(session).create_project("reports", path=project)
+    base = _artifacts_dir(project)
+    outside = _artifacts_dir(tmp_path / "unregistered") / "index.html"
+    outside.write_text("other")
+    (base / "linked.html").symlink_to(outside)
+    plan = plan_scope_roots(session)
+    assert _adopted_preview_file(str(outside), plan) is None
+    assert _adopted_preview_file(str(base / "linked.html"), plan) is None

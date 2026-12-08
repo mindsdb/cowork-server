@@ -1331,17 +1331,41 @@ async def preview_artifact(scope: ScopeDep, path: str = Query(...)):
         raise HTTPException(status_code=500, detail="Could not read artifact") from e
 
 
+def _adopted_preview_file(path: str, plan: RootsPlan) -> tuple[Path, ProjectArtifacts] | None:
+    """Match a desktop card to a real file under its registered external folder."""
+    from cowork.services.artifact_identity import opened_artifact_root
+
+    requested = Path(path)
+    if not requested.is_absolute() or ".." in requested.parts:
+        return None
+    for source in readable_sources(plan):
+        if not source.external or not requested.is_relative_to(source.base):
+            continue
+        try:
+            with opened_artifact_root(source):
+                if requested.resolve(strict=True) == requested and _is_single_named_file(requested):
+                    return requested, source
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
 @router.post("/preview-mount", dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))])
 async def preview_mount_endpoint(req: _PathBody, request: Request, scope: ScopeDep):
+    source = None
     try:
         artifact = resolve_artifact_path(req.path, scope=scope)
     except FileNotFoundError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+        plan = await run_db(plan_scope_roots, scope=scope)
+        match = await run_in_threadpool(_adopted_preview_file, req.path, plan) if plan.adopted else None
+        if match is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+        artifact, source = match
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     _refuse_a_second_name(artifact)
     try:
-        payload = await mount_preview(artifact, scope=scope)
+        payload = await mount_preview(artifact, scope=scope, source=source)
     except BackendPreviewRefused as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:
