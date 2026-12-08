@@ -687,6 +687,22 @@ def anton_responses_ready(monkeypatch):
 
 
 @pytest.fixture
+def isolated_settings_database(monkeypatch, tmp_path):
+    """Give mounted settings routes a fresh database for their global and tenant rows."""
+    import cowork.db.session as db_session
+    from cowork.common.settings.user_settings import invalidate_user_settings_cache
+
+    engine = db_session._create_engine(db_uri=f"sqlite:///{tmp_path / 'settings.db'}")
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setitem(db_session._engines, db_session.settings.database.uri, engine)
+    invalidate_user_settings_cache()
+    yield
+    invalidate_user_settings_cache()
+    db_session._session_factories.pop(id(engine), None)
+    engine.dispose()
+
+
+@pytest.fixture
 def one_connection_pool(monkeypatch):
     """Point the app at a pool of one connection, and make POOL_TIMEOUT 2 s.
 
