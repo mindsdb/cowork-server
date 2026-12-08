@@ -618,7 +618,7 @@ A_ADMIN = {**A, "X-User-Roles": "manage-organization"}
 B_ADMIN = {**B, "X-User-Roles": "manage-organization"}
 
 
-def test_settings_writes_are_org_isolated(client):
+def test_settings_writes_are_org_isolated(client, isolated_settings_database):
     # org A's admin stores a provider credential
     assert client.put("/api/v1/settings/openai_api_key", json={"value": "sk-A"}, headers=A_ADMIN).status_code == 200
     # org B must NOT resolve it (reads fall back to global rows only, never A's org row)
