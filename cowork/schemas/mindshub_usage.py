@@ -119,6 +119,22 @@ class MindsHubPlan(CamelResponse):
     use_balance_beyond_plan: Optional[bool] = None
 
 
+class MindsHubBillingAccess(CamelResponse):
+    """What the caller may do with the organization's wallet, from entitlements/me's ``permissions``.
+
+    auth gates each wallet write on its own permission, and a custom role can
+    hold one without the others (top up alone, say), so a client reads these
+    rather than ``is_billing_owner``, which only says owner or admin.
+    """
+
+    # organization.billing.topup: add funds, and pay unpaid usage invoices.
+    top_up: bool = False
+    # organization.billing.payment_methods.manage: add or replace the card.
+    manage_payment_methods: bool = False
+    # organization.billing.auto_recharge.manage: turn auto top up on or change it.
+    manage_auto_top_up: bool = False
+
+
 class MindsHubUsageView(CamelResponse):
     """Everything the usage surfaces need, in one round trip.
 
@@ -136,6 +152,12 @@ class MindsHubUsageView(CamelResponse):
     balance: Optional[MindsHubBalance] = None
     auto_top_up: Optional[MindsHubAutoTopUp] = None
     credit_spend: Optional[MindsHubCreditSpend] = None
-    # entitlements/me's ``wallet.can_consume``, which every member gets. Only the
-    # client's availability re-check reads it; it never drives UI.
+    # entitlements/me's ``wallet.can_consume``, which every member gets. Clients
+    # read it as whether the wallet can pay when the caller gets no balance, and
+    # Cowork reads its presence as the sign that entitlements/me answered. Fill
+    # it from entitlements/me alone, never from the wallet read.
     wallet_can_consume: Optional[bool] = None
+    # None when entitlements/me did not answer, or answered with no role (the
+    # caller is not a member, or auth could not resolve the membership), so a
+    # client keeps its older rule.
+    billing_access: Optional[MindsHubBillingAccess] = None

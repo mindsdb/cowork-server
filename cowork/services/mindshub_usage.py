@@ -32,6 +32,7 @@ from cowork.schemas.mindshub_usage import (
     PLAN_WINDOWS,
     MindsHubAutoTopUp,
     MindsHubBalance,
+    MindsHubBillingAccess,
     MindsHubCreditSpend,
     MindsHubFreeTokens,
     MindsHubPlan,
@@ -302,6 +303,31 @@ def _wallet_can_consume(entitlements: Any) -> Optional[bool]:
     return wallet["can_consume"]
 
 
+_TOP_UP = "organization.billing.topup"
+_MANAGE_PAYMENT_METHODS = "organization.billing.payment_methods.manage"
+_MANAGE_AUTO_TOP_UP = "organization.billing.auto_recharge.manage"
+
+
+def _billing_access(entitlements: Any) -> Optional[MindsHubBillingAccess]:
+    """The caller's wallet permissions from entitlements/me, or None when it says nothing about them.
+
+    auth sends ``org_role`` null and an empty list when the caller is not a
+    member of the organization, or when it could not resolve the membership.
+    Neither says what the caller may do, so both are None too.
+    """
+    if not isinstance(entitlements, dict) or entitlements.get("org_role") is None:
+        return None
+    permissions = entitlements.get("permissions")
+    if not isinstance(permissions, list):
+        return None
+    held = {p for p in permissions if isinstance(p, str)}
+    return MindsHubBillingAccess(
+        top_up=_TOP_UP in held,
+        manage_payment_methods=_MANAGE_PAYMENT_METHODS in held,
+        manage_auto_top_up=_MANAGE_AUTO_TOP_UP in held,
+    )
+
+
 def parse_usage(entitlements: Any, wallet: Any, summary: Any = None) -> MindsHubUsageView:
     """Turn the auth bodies into one view. Any body may be None."""
     if entitlements is None and wallet is None and summary is None:
@@ -315,6 +341,7 @@ def parse_usage(entitlements: Any, wallet: Any, summary: Any = None) -> MindsHub
         auto_top_up=_parse_auto_top_up(wallet),
         credit_spend=_parse_credit_spend(summary, wallet),
         wallet_can_consume=_wallet_can_consume(entitlements),
+        billing_access=_billing_access(entitlements),
     )
 
 
