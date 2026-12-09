@@ -278,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
     check = subparsers.add_parser("check")
     check.add_argument("report", type=Path)
     check.add_argument("--junit", type=Path)
+    check.add_argument("--require-passed", action="append", default=[], metavar="NODEID",
+                       help="Require every pytest phase of this native case to pass without xfail.")
     comparison = subparsers.add_parser("compare")
     comparison.add_argument("base", type=Path)
     comparison.add_argument("candidate", type=Path)
@@ -291,7 +293,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "check":
             report = read_report(args.report)
-            validate(report)
+            events = validate(report)
+            for nodeid in args.require_passed:
+                phases = events.get(nodeid, [])
+                passed = {p.phase for p in phases if p.outcome == "passed" and not p.xfail}
+                _require(passed == {"setup", "call", "teardown"}, f"Required case did not pass: {nodeid}")
             if args.junit:
                 validate_junit(report, args.junit)
             print(summary(report))

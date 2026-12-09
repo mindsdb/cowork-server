@@ -111,7 +111,7 @@ def test_foreign_host_never_reaches_the_agent(auth_off):
         assert handler.call_count == 1
 
 
-def test_foreign_host_changes_no_setting(auth_off):
+def test_foreign_host_changes_no_setting(auth_off, isolated_settings_database):
     # The settings list masks keys, so it can't show an overwrite; watch the write itself.
     from cowork.api.v1.endpoints import settings as settings_endpoints
 

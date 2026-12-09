@@ -105,6 +105,7 @@ from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_bl
 from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
+from cowork.turnqueue.schedule_tools import RemoteScheduleTools, start_remote_schedule_tools
 from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
 from cowork.schemas.responses import (
     Content,
@@ -180,7 +181,8 @@ from cowork.services import product_permissions
 from cowork.services.product_permissions import (
     ProductPermissionDenied, ProductPermissionUnavailable, require_product_permission,
 )
-from cowork.services.memory import apply_turn_memory, build_turn_memory
+from cowork.services.memory import TurnMemoryWrite, apply_turn_memory, build_turn_memory, turn_memory_write
+from cowork.services.memory_compaction import start_compaction
 from cowork.services.projects import ProjectNotFoundError, ProjectService, is_comparison_sandbox
 from cowork.services.queued_repairs import QueuedRepairs
 from cowork.services.settings import SettingService
@@ -530,12 +532,13 @@ class _TurnStart:
     conversation_id: UUID
     turn_id: int
     # The gate's history: user and assistant rows, oldest first, at most
-    # ANSWER_HISTORY_MESSAGES. Empty when the turn's shape or an
-    # always-on skill skips the gate, and None when the history or always-on
-    # read failed, which sends the turn to the agent.
+    # ANSWER_HISTORY_MESSAGES. Empty when the turn's shape skips the gate or
+    # an always-on turn shows no first take, and None when the history or
+    # always-on read failed, which sends the turn to the agent.
     gate_rows: list[Message] | None
     # Whether an always-on skill reaches the turn (has_always_on_skills),
     # which sends it to the agent: the gate's answer would not follow it.
+    # Its history is still read when it shows a first take.
     always_on_skills: bool = False
     # An always-on row exists and the gate could run: whether one reaches the
     # turn takes its SKILL.md, read after this unit on the file store's
@@ -1068,8 +1071,9 @@ class ResponsesHandler:
             ),
             scope=self.scope,
         )
+        first_take = bool(request.stream) and self.interactive and start.settings.first_take_enabled
         if start.always_on_unread:
-            start = await self._settle_always_on(start)
+            start = await self._settle_always_on(start, read_history=first_take)
         has_files = start.attached_files
         if not has_files and start.project_path and start.gate_rows is not None and not start.always_on_skills:
             has_files = await self._project_has_files(start.project_path)
@@ -1135,7 +1139,7 @@ class ResponsesHandler:
                     is_comparison_side=start.comparison_pin is not None,
                     is_pinned_schedule=self.schedule_id is not None and request.model is not None,
                     trace_metadata=trace_metadata,
-                    first_take=bool(request.stream) and self.interactive,
+                    first_take=first_take,
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
                     doc_open=_turn_has_doc(request, remote_docs=remote_docs),
                 )
@@ -1492,8 +1496,8 @@ class ResponsesHandler:
         # this is a stable per-conversation index for the buffer file.
         turn_id = conversation_service.message_count(conversation)
 
-        # Shape checks first, then the always-on skills: a turn the gate
-        # cannot route skips the history read, as _route_request skips the gate.
+        # Shape checks first, then the always-on skills: a turn whose shape the
+        # gate cannot route skips the history read, as _route_request skips the gate.
         has_non_text_input = any(block.get("type") != "text" for block in harness_input)
         gate_rows: list[Message] | None = []
         always_on_unread = False
@@ -1535,11 +1539,12 @@ class ResponsesHandler:
             comparison_pin=comparison_pin,
         )
 
-    async def _settle_always_on(self, start: _TurnStart) -> _TurnStart:
+    async def _settle_always_on(self, start: _TurnStart, *, read_history: bool) -> _TurnStart:
         """``start`` once its always-on read is done: whether an always-on
         skill reaches the turn, which parses SKILL.md and so runs as a unit on
-        the file store's threads (run_efs_unit), then, when none does, the
-        gate's history in a database unit, as _read_turn_start reads it."""
+        the file store's threads (run_efs_unit), then the gate's history in a
+        database unit, as _read_turn_start reads it. A turn an always-on skill
+        reaches reads its history only for the first take (`read_history`)."""
         reaches = await run_efs_unit(
             partial(self._reads_always_on_skills, conversation_id=start.conversation_id), scope=self.scope
         )
@@ -1547,12 +1552,12 @@ class ResponsesHandler:
             # The read failed: the turn goes to the agent as when the history
             # read fails.
             return replace(start, gate_rows=None, always_on_unread=False)
-        if reaches:
+        if reaches and not read_history:
             return replace(start, gate_rows=[], always_on_skills=True, always_on_unread=False)
         gate_rows = await run_db(
             partial(self._read_gate_rows, conversation_id=start.conversation_id), scope=self.scope
         )
-        return replace(start, gate_rows=gate_rows, always_on_unread=False)
+        return replace(start, gate_rows=gate_rows, always_on_skills=reaches, always_on_unread=False)
 
     def _reads_always_on_rows(self, session: ScopedSession, *, conversation_id: UUID) -> bool | None:
         """Whether any skill_access row of the org is always on in MindsHub
@@ -1672,8 +1677,10 @@ class ResponsesHandler:
 
         `gate_rows` is the history handle()'s first unit read for the gate
         (see _TurnStart). `has_always_on_skills` delegates the turn without a
-        gate call: an always-on skill applies to every answer, and only the
-        agent's prompt carries it. `has_files` goes to decide_route.
+        gate or Jev call: an always-on skill applies to every answer, and only
+        the agent's prompt carries it. With `first_take`, the take still
+        starts and the key is minted for the turn to reuse; without it,
+        nothing is minted. `has_files` goes to decide_route.
 
         The composer's per-conversation model pick (`request.model`) is
         deliberately not passed down: it drives Anton's turn, not the gate
@@ -1693,7 +1700,7 @@ class ResponsesHandler:
         )
         if reason:
             return RouteDecision(route=DELEGATED_AGENTIC, reason=reason), None
-        if has_always_on_skills:
+        if has_always_on_skills and not first_take:
             return RouteDecision(route=DELEGATED_AGENTIC, reason="always_on_skills"), None
         if gate_rows is None:
             # The history read failed. Like any other gate failure, the turn
@@ -1754,6 +1761,10 @@ class ResponsesHandler:
                             },
                             ui_locale=self.ui_locale,
                         )
+                    if has_always_on_skills:
+                        # The take is a placeholder, never saved, so it may
+                        # ignore the skill; the gate's answer may not.
+                        return RouteDecision(route=DELEGATED_AGENTIC, reason="always_on_skills"), turn_llm
                     trace_token = set_trace_context(TraceContext(
                         session_id=str(conversation_id),
                         harness=self.harness_name,
@@ -2798,9 +2809,10 @@ class ResponsesHandler:
         conv_id: UUID,
         entries: list,
         principal: Principal | None,
-    ) -> None:
+    ) -> TurnMemoryWrite | None:
         """Apply what the pod asked to remember, re-anchoring the conversation
         first (like persist(): one deleted mid-turn must not write memory).
+        Returns where the entries went, None when nothing was written.
 
         Honours the user's memory settings the way the desktop harness does:
         memory disabled, or the mode "off", writes nothing. A settings read that
@@ -2809,7 +2821,7 @@ class ResponsesHandler:
         Never fails the turn — a lost memory is recoverable, a lost reply isn't.
         """
         if not entries:
-            return
+            return None
         try:
             settings = get_user_settings(session.scope)
             if memory_reads_off(memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode):
@@ -2858,8 +2870,10 @@ class ResponsesHandler:
                 )
             logger.info("[responses] applied %d memory entr(ies) for conversation %s",
                         applied, conv_id)
+            return turn_memory_write(entries, project.id)
         except Exception:
             logger.exception("[responses] failed to apply memory", extra=log_context(conversation_id=conv_id))
+            return None
 
     @staticmethod
     def _read_remote_turn_inputs(
@@ -3057,6 +3071,7 @@ class ResponsesHandler:
         failure: dict = {}
         # The pod's doc tools, run here, when the request's remote_docs gives them.
         doc_tools: RemoteDocTools | None = None
+        schedule_tools: RemoteScheduleTools | None = None
         # Resolved once, up front — not left for stream_remote_replies to mint
         # internally on a None — so every failure branch below (classified or
         # not) can attach the SAME id a support/log lookup would use. Each of
@@ -3422,7 +3437,7 @@ class ResponsesHandler:
                 await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
 
         async def replies_as_stream_events():
-            nonlocal turn_artifacts, doc_tools
+            nonlocal turn_artifacts, doc_tools, schedule_tools
             from anton.core.llm.provider import StreamTaskProgress, StreamTextDelta
             from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
             from cowork.services.task_objects import (
@@ -3504,6 +3519,21 @@ class ResponsesHandler:
                     creator=artifacts.creator,
                     files=seed.files,
                 )
+            # Every change to a scheduled task waits on a card the user confirms,
+            # so the tools exist only where someone can: not in a scheduled run
+            # (a task must not rewrite itself unattended) or with questions off.
+            # Channel turns never come through this handler.
+            if self.interactive and self.schedule_id is None and get_app_settings().ask_user_enabled:
+                schedule_tools = start_remote_schedule_tools(
+                    scope=scope,
+                    correlation_id=corr,
+                    conversation_id=str(conv_id),
+                    project_id=UUID(seed.workspace.project_id) if seed.workspace is not None else None,
+                )
+            host_tools = [
+                *(doc_tools.specs if doc_tools is not None else ()),
+                *(schedule_tools.specs if schedule_tools is not None else ()),
+            ]
             # A pod left without its doc tools gets what a turn without docs gets:
             # the typed text, without the doc blocks that tell it to call them.
             pod_input = question if remote_docs and doc_tools is None and question else input_text
@@ -3555,8 +3585,9 @@ class ResponsesHandler:
                 # viewer (ENG-4227); the producer sends it only with
                 # interactive, whose stdin the answer comes back on.
                 preview_checks=self.interactive and self.schedule_id is None,
-                # The doc tools this server runs for the pod (cowork/docs/remote.py).
-                host_tools=doc_tools.specs if doc_tools is not None else None,
+                # The tools this server runs for the pod: docs (cowork/docs/remote.py)
+                # and scheduled tasks (cowork/turnqueue/schedule_tools.py).
+                host_tools=host_tools or None,
                 # This handler serves the cowork UI (scheduled turns show
                 # there too), which renders a tool's message whether or
                 # not it can answer questions. Channel turns build their
@@ -3606,7 +3637,9 @@ class ResponsesHandler:
                         open_questions.clear()
                     if step == HOST_TOOL_CALL_STEP:
                         # Runs as a task of its own, so this loop goes on reading Stop and liveness.
-                        if doc_tools is not None:
+                        if schedule_tools is not None and data.get("tool") in schedule_tools.names:
+                            schedule_tools.runner.start(data)
+                        elif doc_tools is not None:
                             # The turn end records nothing for a workspace that is not
                             # persistent, so a write would go unclaimed: refuse it at once
                             # rather than let the pod wait out its timeout. Reads still run.
@@ -3689,10 +3722,14 @@ class ResponsesHandler:
                 elif kind == "turn_completed":
                     # `break`, not `return`: the record/publish/card block
                     # below must still run on a clean finish.
+                    if schedule_tools is not None:
+                        schedule_tools.close()
                     completed_cleanly = True
                     pod_touched = tracked_artifacts_from_reply(data)
                     break
                 elif kind == "turn_failed":
+                    if schedule_tools is not None:
+                        schedule_tools.close()
                     if await _remote_cancel_confirmed(data.get("error"), corr):
                         cause = await _remote_cancel_cause(corr)
                         if cause == STALLED_CANCEL_REASON:
@@ -3847,6 +3884,8 @@ class ResponsesHandler:
 
             await run_to_completion(fail())
         except asyncio.CancelledError:
+            if schedule_tools is not None:
+                schedule_tools.close()
             if lifecycle.discarded:
                 # Same reasoning as _run_turn's discarded branch — see there.
                 # The artifacts the pod wrote are still recorded, as the
@@ -3906,6 +3945,9 @@ class ResponsesHandler:
             if doc_tools is not None:
                 # Whichever way the turn ended, nothing more goes to its pod.
                 doc_tools.runner.close()
+            if schedule_tools is not None:
+                # An open confirmation card stops waiting: nothing unconfirmed is saved.
+                schedule_tools.close()
             await _seal_unterminated_buffer(
                 buffer, lifecycle, conv_id, request_id=corr
             )
@@ -4791,7 +4833,8 @@ async def save_turn_memory(
     """Apply what a remote turn's pod asked to remember, in a unit on the
     file store's threads (run_efs_unit), as it arrives: the memory store
     lives on the file store. The browser and the channel producers both save
-    memory here.
+    memory here. A save that wrote starts compaction of the tiers it wrote to,
+    when COWORK_TURN_MEMORY_COMPACTION_ENABLED is on.
 
     Never fails the turn: a lost memory is recoverable, a lost reply isn't.
     A pool that frees no connection, or a file store that frees no slot,
@@ -4801,7 +4844,7 @@ async def save_turn_memory(
     if not entries:
         return
     try:
-        await run_efs_unit(
+        written = await run_efs_unit(
             partial(
                 ResponsesHandler._persist_turn_memory,
                 conv_id=conv_id, entries=entries, principal=principal,
@@ -4813,10 +4856,21 @@ async def save_turn_memory(
             "[responses] no database connection or file store slot freed in time to apply a turn's memory",
             extra=log_context(request_id=request_id, conversation_id=conv_id),
         )
+        return
     except Exception:
         logger.exception(
             "[responses] failed to apply memory",
             extra=log_context(request_id=request_id, conversation_id=conv_id),
+        )
+        return
+    if written is not None and TurnQueueSettings().memory_compaction_enabled:
+        start_compaction(
+            scope=scope,
+            principal=principal,
+            turn_correlation_id=request_id or str(uuid4()),
+            project_id=written.project_id,
+            personal_entries=written.personal,
+            project_entries=written.project,
         )
 
 

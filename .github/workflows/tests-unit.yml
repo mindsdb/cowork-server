@@ -2,6 +2,11 @@ name: Unit Tests
 
 on:
   workflow_call:
+    inputs:
+      reuse-staging:
+        description: The caller verified every broad, native, and service result on the same tree
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,6 +17,7 @@ defaults:
 
 jobs:
   collect-tests:
+    if: ${{ !inputs.reuse-staging }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -148,26 +154,35 @@ jobs:
     steps:
       - name: Require the complete broad execution
         env:
+          REUSE: ${{ inputs.reuse-staging }}
           COLLECTION_RESULT: ${{ needs.collect-tests.result }}
           SHARDS_RESULT: ${{ needs.unit-test-shards.result }}
           MANIFEST_RESULT: ${{ needs.builtin-skills-manifest.result }}
         run: |
-          test "$COLLECTION_RESULT" = success
-          test "$SHARDS_RESULT" = success
+          set -euo pipefail
           test "$MANIFEST_RESULT" = success
+          if [[ "$REUSE" == true ]]; then
+            [[ "$COLLECTION_RESULT" == skipped && "$SHARDS_RESULT" == skipped ]]
+          else
+            [[ "$COLLECTION_RESULT" == success && "$SHARDS_RESULT" == success ]]
+          fi
 
       - uses: actions/checkout@v5
+        if: ${{ !inputs.reuse-staging }}
 
       - name: Setup uv
+        if: ${{ !inputs.reuse-staging }}
         uses: astral-sh/setup-uv@v7
         with:
           version: "0.11.30"
           python-version: "3.12"
 
       - name: Install dependencies
+        if: ${{ !inputs.reuse-staging }}
         run: uv sync --locked --group dev
 
       - name: Download collection and shard evidence
+        if: ${{ !inputs.reuse-staging }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: test-inventory-broad-*-${{ github.run_id }}-*
@@ -175,13 +190,14 @@ jobs:
           merge-multiple: false
 
       - name: Verify broad union and report combined coverage
+        if: ${{ !inputs.reuse-staging }}
         run: >-
           uv run --locked python -m scripts.test_shards aggregate
           --inputs "$RUNNER_TEMP/test-inventory/inputs"
           --output "$RUNNER_TEMP/test-inventory/broad"
 
       - name: Upload combined evidence
-        if: failure()
+        if: failure() && !inputs.reuse-staging
         uses: actions/upload-artifact@v7.0.2
         with:
           name: test-inventory-broad-${{ github.run_id }}-${{ github.run_attempt }}
@@ -190,6 +206,8 @@ jobs:
           retention-days: 14
 
   export-tests-desktop:
+    name: export-tests-desktop (${{ matrix.os }})
+    if: ${{ !inputs.reuse-staging }}
     # The desktop app runs on Windows and macOS. On Windows a pinned folder has
     # no directory descriptor and the export's path-segment checks are the
     # only guard on which file it reads, and the Windows lxml wheel bundles a
@@ -206,8 +224,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        include:
+          - os: windows-latest
+            native-case: tests/test_project_file_import.py::test_on_windows_a_file_open_elsewhere_refuses_the_import_and_changes_nothing
+          - os: macos-latest
+            native-case: ""
     runs-on: ${{ matrix.os }}
+    env:
+      NATIVE_CASE: ${{ matrix.native-case }}
     timeout-minutes: 30
     steps:
       - name: Keep line endings as committed
@@ -255,6 +279,7 @@ jobs:
           tests/test_skill_upload_limits.py::test_an_md_upload_past_the_skill_md_bound_answers_413_and_one_at_it_imports
           tests/test_skill_upload_limits.py::test_a_zip_whose_skill_md_is_at_the_bound_imports
           tests/test_skill_upload_limits.py::test_plain_upload_stages_the_original_bytes_at_the_limit
+          ${NATIVE_CASE:+"$NATIVE_CASE"}
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"
           --junitxml="$TEST_REPORT_DIR/junit.xml"
@@ -264,9 +289,10 @@ jobs:
         run: >-
           uv run python scripts/test_inventory.py check
           "$TEST_REPORT_DIR/inventory.json" --junit "$TEST_REPORT_DIR/junit.xml"
+          ${NATIVE_CASE:+--require-passed "$NATIVE_CASE"}
 
       - name: Upload test evidence
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
           name: test-inventory-desktop-export-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
