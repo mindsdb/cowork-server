@@ -420,7 +420,7 @@ def test_a_linked_projects_root_reaches_no_one_elses_artifacts(two_people, monke
     dash, notes = two_people
     monkeypatch.setattr(
         "cowork.services.publish.desktop_publish_credential",
-        lambda: ("publish-key", "https://publish.example"),
+        lambda *, take_down=False: ("publish-key", "https://publish.example"),
     )
     client = _client()
     bob_projects = _general(BOB).parent
@@ -615,7 +615,7 @@ def test_an_artifact_holding_a_hard_link_can_still_be_deleted(two_people, monkey
     project's own `.env` stays."""
     monkeypatch.setattr(
         "cowork.services.publish.desktop_publish_credential",
-        lambda: ("publish-key", "https://publish.example"),
+        lambda *, take_down=False: ("publish-key", "https://publish.example"),
     )
     _dash, notes = two_people
     general = _general(ALICE)
@@ -786,7 +786,7 @@ def test_delete_by_path_reaches_only_the_owner(two_people, monkeypatch):
     _dash, notes = two_people
     monkeypatch.setattr(
         "cowork.services.publish.desktop_publish_credential",
-        lambda: ("publish-key", "https://publish.example"),
+        lambda *, take_down=False: ("publish-key", "https://publish.example"),
     )
     client = _client()
 
@@ -805,7 +805,7 @@ def test_the_operator_view_cannot_delete_a_persons_artifact_by_id(two_people, mo
     dash, _notes = two_people
     monkeypatch.setattr(
         "cowork.services.publish.desktop_publish_credential",
-        lambda: ("publish-key", "https://publish.example"),
+        lambda *, take_down=False: ("publish-key", "https://publish.example"),
     )
     client = _client()
     artifact_id = _artifact_id(dash)
@@ -866,7 +866,7 @@ def test_publish_routes_resolve_only_the_callers_own_artifact(two_people, monkey
     primary = str(dash / "index.html")
     monkeypatch.setattr(
         "cowork.services.publish._resolve_publish_endpoint",
-        lambda _settings: ("https://publish.example", "publish-key"),
+        lambda _settings, *, take_down=False: ("https://publish.example", "publish-key"),
     )
     monkeypatch.setattr(
         "anton.publisher.list_versions",

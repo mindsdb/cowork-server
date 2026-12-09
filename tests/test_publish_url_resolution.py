@@ -7,14 +7,22 @@ setting is replaced by it. Non-prod endpoints keep their own api host.
 """
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
 from pydantic import SecretStr
 
 from cowork import app_secret
-from cowork.services import publish
+from cowork.api.v1.endpoints import artifacts as artifact_routes
+from cowork.api.v1.endpoints import publish as publish_routes
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.scoped import LOCAL_SCOPE
+from cowork.services import artifacts, publish
+from cowork.services.artifacts import ProjectArtifacts
 from cowork.services.providers import normalize_publish_url, publish_url_for_endpoint
+from cowork.services.published_page_ownership import protects_publisher
+from _self_hosted import enable_self_hosted
 from tests._launch_handoff import GOOD
 
 
@@ -175,9 +183,6 @@ def test_explicit_default_port_and_default_port_are_the_same_provider_origin(mon
 
 @pytest.fixture
 def self_hosted(monkeypatch):
-    from _self_hosted import enable_self_hosted
-    from cowork.common.settings.app_settings import get_app_settings
-
     monkeypatch.delenv("ANTON_PUBLISH_URL", raising=False)
     enable_self_hosted(monkeypatch)
     get_app_settings.cache_clear()
@@ -185,20 +190,25 @@ def self_hosted(monkeypatch):
     get_app_settings.cache_clear()
 
 
+def _operator_token() -> str:
+    return get_app_settings().publish_token.get_secret_value().strip()
+
+
 def test_self_hosted_without_a_publish_url_names_no_publisher(self_hosted):
     assert publish._resolve_publish_endpoint(_settings()) == ("", "")
+
+
+def test_self_hosted_without_a_publish_url_takes_down_where_pages_went_before(self_hosted):
+    assert publish._resolve_publish_endpoint(_settings(), take_down=True) == ("https://view.mindshub.ai", _operator_token())
 
 
 @pytest.mark.parametrize("env_url, setting_url", [("http://publisher-api:8081", ""), ("", "http://publisher-api:8081")])
 def test_self_hosted_publishes_where_the_operator_says_with_the_publish_token(
     self_hosted, monkeypatch, env_url, setting_url
 ):
-    from cowork.common.settings.app_settings import get_app_settings
-
     monkeypatch.setenv("ANTON_PUBLISH_URL", env_url)
-    token = get_app_settings().publish_token.get_secret_value().strip()
     assert publish._resolve_publish_endpoint(_settings(publish_url=setting_url)) == (
-        "http://publisher-api:8081", token,
+        "http://publisher-api:8081", _operator_token(),
     )
 
 
@@ -207,7 +217,10 @@ def test_self_hosted_publishes_where_the_operator_says_with_the_publish_token(
     lambda: publish.list_versions("/nowhere/page.html", scope=None),
     lambda: publish.activate_version("/nowhere/page.html", "abc", scope=None),
     lambda: publish.unpublish_identifier("report", {}, api_key="key", publish_url=""),
-], ids=["publish", "versions", "rollback", "take-down"])
+    lambda: publish.unpublish_identifier(
+        "report", {"url": "https://publisher.internal/a/report"}, api_key="key", publish_url="https://view.mindshub.ai",
+    ),
+], ids=["publish", "versions", "rollback", "take-down", "take-down-of-a-page-not-on-mindshub"])
 def test_self_hosted_without_a_publish_url_refuses_naming_the_setting(self_hosted, monkeypatch, call):
     monkeypatch.setattr(publish, "get_user_settings", lambda *a, **k: _settings())
     monkeypatch.setattr("anton.publisher.unpublish", lambda *a, **k: pytest.fail("reached the publisher"))
@@ -216,8 +229,6 @@ def test_self_hosted_without_a_publish_url_refuses_naming_the_setting(self_hoste
 
 
 def test_desktop_without_a_publish_url_still_derives_the_host(monkeypatch):
-    from cowork.common.settings.app_settings import get_app_settings
-
     monkeypatch.delenv("ANTON_PUBLISH_URL", raising=False)
     monkeypatch.delenv("COWORK_DEPLOYMENT_KIND", raising=False)
     get_app_settings.cache_clear()
@@ -229,20 +240,16 @@ def test_desktop_without_a_publish_url_still_derives_the_host(monkeypatch):
 
 
 def test_an_empty_publish_url_protects_no_publisher(personal_deployment):
-    from cowork.services.published_page_ownership import protects_publisher
-
     assert protects_publisher("") is False
     assert protects_publisher("http://publisher-api:8081") is True
 
 
 FULL_ID = "11111111111141118111111111111111"
+MINDSHUB_PAGE = "https://view.mindshub.ai/a/remote-id"
+OWN_PUBLISHER_PAGE = "https://publisher.internal/a/remote-id"
 
 
-def _artifact(tmp_path, *, published: bool):
-    import json
-
-    from cowork.services.artifacts import ProjectArtifacts
-
+def _artifact(tmp_path, *, published: bool, url: str = MINDSHUB_PAGE):
     project = tmp_path / "project"
     folder = project / ".anton" / "artifacts" / "draft"
     folder.mkdir(parents=True)
@@ -250,7 +257,7 @@ def _artifact(tmp_path, *, published: bool):
     (folder / "index.html").write_text("<html></html>")
     if published:
         (folder / ".published.json").write_text(
-            json.dumps({"index.html": {"report_id": "remote-id", "published": True, "url": "https://view.mindshub.ai/x"}})
+            json.dumps({"index.html": {"report_id": "remote-id", "published": True, "url": url}})
         )
     source = ProjectArtifacts(
         base=project / ".anton" / "artifacts", project_id="project-1", project_name=project.name,
@@ -260,22 +267,39 @@ def _artifact(tmp_path, *, published: bool):
 
 
 async def _delete(source):
-    from cowork.db.scoped import LOCAL_SCOPE
-    from cowork.services import artifacts
-
-    publish_url, api_key = publish._resolve_publish_endpoint(_settings())
+    publish_url, api_key = publish._resolve_publish_endpoint(_settings(), take_down=True)
     await artifacts.delete_artifact_from_source(
         source=source, folder_name="draft", expected_artifact_id=FULL_ID,
         api_key=api_key, publish_url=publish_url, scope=LOCAL_SCOPE,
     )
 
 
+@pytest.fixture
+def taken_down(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        "anton.publisher.unpublish",
+        lambda identifier, *, api_key, publish_url, **_kw: sent.append((identifier, api_key, publish_url)) or {},
+    )
+    return sent
+
+
 @pytest.mark.parametrize("trusted", [False, True], ids=["local", "identity-headers"])
-async def test_self_hosted_without_a_publish_url_keeps_a_published_artifact(self_hosted, request, monkeypatch, tmp_path, trusted):
+async def test_self_hosted_without_a_publish_url_takes_a_mindshub_page_down_there(
+    self_hosted, request, taken_down, tmp_path, trusted
+):
     if trusted:
         request.getfixturevalue("personal_deployment")
-    monkeypatch.setattr("anton.publisher.unpublish", lambda *a, **k: pytest.fail("reached the publisher"))
     source, folder = _artifact(tmp_path, published=True)
+    await _delete(source)
+    assert taken_down == [("remote-id", _operator_token(), "https://view.mindshub.ai")]
+    assert not folder.exists()
+
+
+async def test_self_hosted_without_a_publish_url_keeps_a_page_not_on_mindshub(self_hosted, monkeypatch, tmp_path):
+    monkeypatch.setattr(publish, "get_user_settings", lambda *a, **k: _settings())
+    monkeypatch.setattr("anton.publisher.unpublish", lambda *a, **k: pytest.fail("reached the publisher"))
+    source, folder = _artifact(tmp_path, published=True, url=OWN_PUBLISHER_PAGE)
     with pytest.raises(ValueError, match="ANTON_PUBLISH_URL"):
         await _delete(source)
     assert folder.exists()
@@ -287,40 +311,37 @@ async def test_self_hosted_without_a_publish_url_deletes_a_never_published_artif
     assert not folder.exists()
 
 
-async def test_self_hosted_with_a_publish_url_takes_the_page_down_there_with_the_token(self_hosted, monkeypatch, tmp_path):
-    from cowork.common.settings.app_settings import get_app_settings
-
+async def test_self_hosted_with_a_publish_url_takes_the_page_down_there_with_the_token(
+    self_hosted, monkeypatch, taken_down, tmp_path
+):
     monkeypatch.setenv("ANTON_PUBLISH_URL", "http://publisher-api:8081")
-    sent = []
-    monkeypatch.setattr(
-        "anton.publisher.unpublish",
-        lambda identifier, *, api_key, publish_url, **_kw: sent.append((identifier, api_key, publish_url)) or {},
-    )
-    source, folder = _artifact(tmp_path, published=True)
+    source, folder = _artifact(tmp_path, published=True, url=OWN_PUBLISHER_PAGE)
     await _delete(source)
-    token = get_app_settings().publish_token.get_secret_value().strip()
-    assert sent == [("remote-id", token, "http://publisher-api:8081")]
+    assert taken_down == [("remote-id", _operator_token(), "http://publisher-api:8081")]
     assert not folder.exists()
 
 
+@pytest.fixture
+def by_path(monkeypatch):
+    def use(source):
+        monkeypatch.setattr(publish, "get_user_settings", lambda *a, **k: _settings())
+        monkeypatch.setattr(artifacts, "_scan_artifact_dirs", lambda *, scope: [source.base])
+        monkeypatch.setattr(publish, "_scan_artifact_dirs", lambda *, scope: [source.base])
+    return use
+
+
 @pytest.mark.parametrize("published", [False, True], ids=["never-published", "published"])
-def test_self_hosted_path_delete_without_a_publish_url(self_hosted, monkeypatch, tmp_path, published):
-    from fastapi import HTTPException
-
-    from cowork.api.v1.endpoints import artifacts as artifact_routes
-    from cowork.db.scoped import LOCAL_SCOPE
-    from cowork.services import artifacts
-
+def test_self_hosted_path_delete_without_a_publish_url(self_hosted, by_path, taken_down, tmp_path, published):
     source, folder = _artifact(tmp_path, published=published)
-    monkeypatch.setattr(publish, "get_user_settings", lambda *a, **k: _settings())
-    monkeypatch.setattr(artifacts, "_scan_artifact_dirs", lambda *, scope: [source.base])
-    monkeypatch.setattr(publish, "_scan_artifact_dirs", lambda *, scope: [source.base])
-    monkeypatch.setattr("anton.publisher.unpublish", lambda *a, **k: pytest.fail("reached the publisher"))
-    if published:
-        with pytest.raises(HTTPException) as refused:
-            artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, path=str(folder))
-        assert refused.value.status_code == 400 and "ANTON_PUBLISH_URL" in refused.value.detail
-        assert folder.exists()
-    else:
-        artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, path=str(folder))
-        assert not folder.exists()
+    by_path(source)
+    artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, path=str(folder))
+    assert taken_down == ([("remote-id", _operator_token(), "https://view.mindshub.ai")] if published else [])
+    assert not folder.exists()
+
+
+def test_self_hosted_stop_sharing_without_a_publish_url(self_hosted, by_path, taken_down, tmp_path):
+    source, folder = _artifact(tmp_path, published=True)
+    by_path(source)
+    result = publish_routes.unpublish_artifact(LOCAL_SCOPE, path=str(folder / "index.html"))
+    assert result["takenDown"] is True
+    assert taken_down == [("remote-id", _operator_token(), "https://view.mindshub.ai")]

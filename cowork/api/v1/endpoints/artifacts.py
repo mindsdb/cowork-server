@@ -1018,7 +1018,7 @@ async def take_down_credential(scope: TenantScope) -> tuple[str, str]:
     from cowork.services.artifact_publish_key import PublishKey
     from cowork.services.publish import _resolve_publish_endpoint
 
-    publish_url, api_key = _resolve_publish_endpoint(await run_on_unit_threads(get_user_settings))
+    publish_url, api_key = _resolve_publish_endpoint(await run_on_unit_threads(get_user_settings), take_down=True)
     if not _org_mode():
         return publish_url, api_key
     if not scope or not scope.org_id or not scope.user_id:
@@ -1535,7 +1535,6 @@ async def proxy(token: str, rel_path: str, request: Request, scope: ScopeDep):
 def delete_artifact_endpoint(scope: ScopeDep, path: str = Query(...)):
     try:
         from cowork.services.publish import (
-            PublishUrlMissing,
             desktop_artifact_and_base,
             desktop_publish_credential,
         )
@@ -1544,11 +1543,7 @@ def delete_artifact_endpoint(scope: ScopeDep, path: str = Query(...)):
         # Credential resolved after the path so an unresolvable artifact still
         # reports 404 rather than "configure your API key". Only needed at all
         # because delete unpublishes first.
-        try:
-            api_key, publish_url = desktop_publish_credential()
-        except PublishUrlMissing:
-            # No publisher: a live page refuses at its take-down, anything else deletes.
-            api_key, publish_url = "", ""
+        api_key, publish_url = desktop_publish_credential(take_down=True)
         _delete_artifact(
             found.artifact, artifacts_base=found.artifacts_base,
             api_key=api_key, publish_url=publish_url, scope=scope,
