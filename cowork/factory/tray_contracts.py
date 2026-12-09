@@ -7,7 +7,7 @@ into the writer's terminal as the user's own input. cowork's
 the same names, and a test on each side pins them.
 """
 
-from typing import Literal, Self
+from typing import Literal, Self, get_args
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
@@ -16,28 +16,35 @@ from cowork.factory.ask_records import Harness
 from cowork.factory.contract import TRAY_LINE_MAX, TRAY_NOTE_MAX_CHARS, TRAY_RECENT_PROMPTS, TRAY_SEND_MAX_NOTES
 from cowork.factory.library_contracts import ANCHOR_QUOTE_PART, Anchor
 
-#: Where a send stands. ``read`` is recorded when the writer's UserPromptSubmit
+#: Where a send stands. ``queued`` is a send that waits in desktop main's
+#: queue for the writer's tab, untyped: the sidecar keeps its message parts,
+#: and ``reason`` holds its ``TrayHoldReason``. Its notes stay out of the tray
+#: while it waits, and a release moves it to ``sending``. ``read`` is recorded
+#: when the writer's UserPromptSubmit
 #: holds the send's whole message, and the tray shows the writer working on the notes for
 #: it, with no line of its own. ``next_step`` is a send typed while the writer
 #: worked, which Claude Code passes on at its next step: a send whose whole
 #: message arrived in a queued prompt stays ``next_step`` until that prompt's
 #: queue drains. ``returned`` is a send desktop main didn't type, or one the
 #: user took back: its notes are back in the tray, and ``reason`` says why.
-TraySendState = Literal["sending", "typed", "next_step", "read", "answered", "returned", "resolved"]
+TraySendState = Literal["sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved"]
 
 #: The states the tray's Sent tab counts and lists as open.
-TRAY_OPEN_STATES: frozenset[TraySendState] = frozenset({"sending", "typed", "next_step", "read", "answered"})
+TRAY_OPEN_STATES: frozenset[TraySendState] = frozenset({"sending", "queued", "typed", "next_step", "read", "answered"})
 
-#: Why a send typed nothing. The window turns each code into its own words.
-#: ``stale_passage``, ``no_writer`` and ``harness_not_supported`` are 422
-#: refusals of the send; the others return the notes to the tray.
+#: Why a send typed nothing, or waits in desktop main's queue. The window
+#: turns each code into its own words. ``stale_passage``, ``no_writer`` and
+#: ``harness_not_supported`` are 422 refusals of the send; a
+#: ``TrayHoldReason`` holds a ``queued`` send; the others return the notes to
+#: the tray.
 TrayReason = Literal[
     # The writer waits on the user.
     "needs_you",
     # The writer's state takes no typed input yet, or its hooks don't reach
     # the sidecar, so its state can't be trusted.
     "no_input_state",
-    # The user stopped the writer.
+    # The writer exited in a way Resume can continue, Interrupted or Failed,
+    # and waits for the user's Resume.
     "stopped",
     # The user pressed a printable key in the writer's tab since its last
     # prompt, or while the send typed.
@@ -83,7 +90,25 @@ TrayReason = Literal[
     # lists with Resolve and Back to tray, as desktop main allows for one tab;
     # Resolve or Back to tray on one of them in the Sent tab frees one.
     "open_sends_limit",
+    # The user's Remove took a queued send out of desktop main's queue. It
+    # typed nothing, and the sidecar closes it for good.
+    "removed_by_user",
+    # Cowork quit or restarted while the send was queued. It typed nothing,
+    # and the sidecar closes it for good.
+    "restarted",
+    # Cowork signed out or switched accounts while the send was queued. It
+    # typed nothing, and the sidecar closes it for good.
+    "switched_accounts",
 ]
+
+#: The reasons a queued send carries: the sidecar's own answer of the
+#: writer's state (``needs_you``, ``no_input_state``, ``stopped``), or what
+#: desktop main's own checks held it for just before Cowork would type.
+TrayHoldReason = Literal["needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused"]
+
+#: Why desktop main took a queued send out of its queue unsent, which
+#: returns its notes to the tray and closes it for good.
+TrayRemovedReason = Literal["removed_by_user", "restarted", "switched_accounts"]
 
 #: The returned sends a resubmit of Cowork's message may still read
 #: (``TraySendRow.closed`` is false for them while the writer's launch that
@@ -103,14 +128,20 @@ TRAY_REOPENABLE_KEPT = 10
 #: Cowork types: the writer waits on the user, or the list reads it busy while
 #: the sidecar's answer said idle. ``writer_paused`` comes from the tab's own
 #: state: Factory froze it, or a code writer's worktree authority is not
-#: authorized or did not answer. ``open_sends_limit`` holds a send that would
-#: take the tab past the open sends desktop main allows for one tab, counting
-#: only the sends in ``TRAY_OPEN_STATES``, which the Sent tab lists with
-#: Resolve and Back to tray. A returned send that may still read never
-#: counts: at most ``TRAY_REOPENABLE_KEPT`` of them stay open per writer.
+#: authorized or did not answer. ``stopped`` comes with a new send that joins
+#: desktop main's queue behind a send the sidecar holds as ``stopped``.
+#: ``open_sends_limit`` holds a send that would take the tab past the open
+#: sends desktop main allows for one tab, counting only the sends in
+#: ``TRAY_OPEN_STATES``, which the Sent tab lists with Resolve and Back to
+#: tray. A returned send that may still read never counts: at most
+#: ``TRAY_REOPENABLE_KEPT`` of them stay open per writer. A reason that is
+#: also a ``TrayHoldReason`` (every one but ``not_delivered`` and
+#: ``open_sends_limit``) holds a ``sending`` send as ``queued`` in desktop
+#: main's queue, or changes the reason of a send that is already ``queued``;
+#: ``not_delivered`` and ``open_sends_limit`` return it.
 TrayQueuedReason = Literal[
     "unsent_text", "input_not_clear", "not_delivered", "needs_you", "no_input_state", "writer_paused",
-    "open_sends_limit",
+    "open_sends_limit", "stopped",
 ]
 
 #: What the writer's screen showed of its turn just before desktop main asked
@@ -148,7 +179,9 @@ TrayTakeBackEvidence = Literal["queued", "fresh", "restored", "stopped"]
 #: The ``detail`` codes of the tray routes' 404, 409 and 422 refusals, beside
 #: the 422 reasons above. ``delivery_pending`` refuses a Resolve while desktop
 #: main may still be typing, and ``page_check_failed`` a send whose page file
-#: couldn't be checked for an outside edit.
+#: couldn't be checked for an outside edit. ``send_queued`` refuses a Resolve
+#: or Back to tray on a ``queued`` send, which desktop main may be typing, and
+#: ``send_not_queued`` a release or a notes edit of a send that isn't queued.
 TrayRefusal = Literal[
     "not_found",
     "request_conflict",
@@ -158,6 +191,8 @@ TrayRefusal = Literal[
     "delivery_pending",
     "page_check_failed",
     "invalid_argument",
+    "send_queued",
+    "send_not_queued",
 ]
 
 #: The harnesses a page's writer can run, as its launch names them
@@ -176,16 +211,23 @@ TrayWriterHarness = Harness
 #: stop or restore row resolves it. Claude Code 2.1.337 folds a queued
 #: message into the running turn only after its UserPromptSubmit hooks end,
 #: so the sidecar folds no prompt that holds the send while the row shows
-#: (``tray_turns``). Neither changes the send.
-TrayDeliveryResult = Literal["written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done"]
+#: (``tray_turns``). Neither changes the send. ``queued`` holds the send in
+#: desktop main's queue for a ``TrayHoldReason``, or returns it for any other
+#: ``TrayQueuedReason``. ``tab_gone`` and ``removed`` also take a ``queued``
+#: send out of the queue: ``removed`` only a queued one, with its
+#: ``TrayRemovedReason``.
+TrayDeliveryResult = Literal["written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done", "removed"]
 
 #: The delivery results that report something desktop main's mirror saw
 #: after the send's Enter, at the time ``TrayDelivery.at`` says.
 _TIMED_RESULTS: frozenset[TrayDeliveryResult] = frozenset({"taken_back", "hooks_running", "hooks_done"})
 
 #: How a send reached desktop main: ``to_type`` names the tab and the parts to
-#: type, and ``held`` means the sidecar returned the notes with ``reason``.
-TrayDelivered = Literal["to_type", "held"]
+#: type; ``queued`` means the sidecar holds the send, with its parts, with
+#: ``reason``, and desktop main keeps it in its queue; and ``held`` means the
+#: sidecar returned the notes with ``reason``, which happens only for
+#: ``tab_gone``.
+TrayDelivered = Literal["to_type", "queued", "held"]
 
 #: A part of the typed message: the user's words, typed as keys, or a fenced
 #: passage of the page's text, typed as one bracketed paste.
@@ -352,22 +394,23 @@ class TraySendAnswer(BaseModel):
     #: The writer's harness, which sets the typing rules for Codex.
     harness: Literal["claude_code", "codex_tab"]
     delivered: TrayDelivered
-    #: Set when ``delivered`` is ``held``.
+    #: Set when ``delivered`` is ``queued``, a ``TrayHoldReason``, or ``held``.
     reason: TrayReason | None = None
-    #: The writer's state when the sidecar answered: ``working`` makes a typed
-    #: send ``next_step``.
+    #: The writer's state when the sidecar answered ``to_type``: ``working``
+    #: makes a typed send ``next_step``. None with any other answer.
     writer_state: Literal["idle", "working"] | None = None
-    #: Empty when ``delivered`` is ``held``.
+    #: The message, for ``to_type`` and for ``queued``; empty when
+    #: ``delivered`` is ``held``.
     parts: list[TrayPart] = Field(default_factory=list)
     #: False when the message carries only the send id, and the writer reads
     #: the notes with ``tray_read``.
     inline: bool = True
     #: A dialog in the writer's tab opened an ask since its latest prompt, and
     #: the user answered it there, so a lone digit in its input may be that
-    #: dialog's answer, not a draft.
+    #: dialog's answer, not a draft. Read only for ``to_type``.
     asked_since_prompt: bool = False
     #: The writer's latest prompts in its launch, newest first, at most
-    #: ``TRAY_RECENT_PROMPTS``. Empty when the answer holds the send.
+    #: ``TRAY_RECENT_PROMPTS``. Empty unless ``delivered`` is ``to_type``.
     recent_prompts: list[TrayPrompt] = Field(default_factory=list, max_length=TRAY_RECENT_PROMPTS)
 
 
@@ -386,8 +429,10 @@ class TrayDelivery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     result: TrayDeliveryResult
-    #: Required when ``result`` is ``queued``.
-    reason: TrayQueuedReason | None = None
+    #: Required when ``result`` is ``queued``, a ``TrayQueuedReason``, and
+    #: when it is ``removed``, a ``TrayRemovedReason``; refused with any other
+    #: result.
+    reason: TrayQueuedReason | TrayRemovedReason | None = None
     #: When the user's take-back key reached desktop main, or, with
     #: ``restored`` or ``stopped`` evidence, when its mirror first drew the
     #: restore or the stop row; for ``hooks_running`` and ``hooks_done``, when
@@ -415,11 +460,21 @@ class TrayDelivery(BaseModel):
     #: as it stands, and only ends the turn of the prompt that holds its
     #: message when the evidence says Claude Code runs nothing of it.
     evidence: TrayTakeBackEvidence | None = None
+    #: The user's Send now typed the send, which counts one ``redirect`` on
+    #: the send's first move to ``typed`` or ``next_step``. Allowed only when
+    #: ``result`` is ``written``.
+    send_now: bool = False
 
     @model_validator(mode="after")
     def _fields_match_the_result(self) -> Self:
-        if (self.result == "queued") != (self.reason is not None):
-            raise ValueError("a reason comes with a queued report, and only with it")
+        if (self.result in ("queued", "removed")) != (self.reason is not None):
+            raise ValueError("a reason comes with a queued or removed report, and only with it")
+        if self.result == "queued" and self.reason not in get_args(TrayQueuedReason):
+            raise ValueError("a queued report gives one of desktop main's queued reasons")
+        if self.result == "removed" and self.reason not in get_args(TrayRemovedReason):
+            raise ValueError("a removed report gives the reason desktop main took the send out of its queue")
+        if self.send_now and self.result != "written":
+            raise ValueError("send_now comes only with a written report")
         if (self.result in _TIMED_RESULTS) != (self.at is not None):
             raise ValueError("a time comes with a take-back or hooks report, and only with it")
         if self.evidence is not None and self.result != "taken_back":
@@ -427,6 +482,16 @@ class TrayDelivery(BaseModel):
         if (self.result == "written") != (self.entered_at is not None):
             raise ValueError("Cowork's Enter comes with a written report, and only with it")
         return self
+
+
+class TraySendRowNote(BaseModel):
+    """One note a queued send carries, for Edit and Copy as Markdown: its
+    passage, the user's words and the line the reader resolved it on."""
+
+    note_id: str
+    anchor: Anchor
+    note: str | None
+    line: int
 
 
 class TraySendRow(BaseModel):
@@ -469,7 +534,42 @@ class TraySendRow(BaseModel):
     #: for the turns alone until that prompt is read or has left the box and
     #: the queue (``TrayDelivery.evidence``).
     closed: bool
+    #: The send's notes, in its note order, only while it is ``queued``;
+    #: empty otherwise.
+    notes: list[TraySendRowNote] = Field(default_factory=list)
 
 
 class TraySendList(BaseModel):
     sends: list[TraySendRow]
+
+
+class TrayRelease(BaseModel):
+    """Desktop main's check of a queued send just before it would type it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: The writer's screen just before the check; None when it can't tell.
+    #: The sidecar ignores a read of any session other than the send's own.
+    screen: TrayScreenRead | None = None
+    #: The user's Send now: type whatever the writer's state, except while
+    #: it waits on the user (``needs_you``) or its terminal is gone.
+    send_now: bool = False
+
+
+class TrayNoteEdit(BaseModel):
+    """The user's new words for one note of a queued send. Its passage stays."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    note_id: str = Field(min_length=1)
+    #: None, or words that are only white space, make the note a highlight.
+    note: str | None = Field(default=None, max_length=TRAY_NOTE_MAX_CHARS)
+
+
+class TrayNotesEdit(BaseModel):
+    """Desktop main's Edit of a queued send's notes. Each note named must be
+    one the send carries, named once; a note not named keeps its words."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    notes: list[TrayNoteEdit] = Field(max_length=TRAY_SEND_MAX_NOTES)

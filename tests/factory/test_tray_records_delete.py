@@ -43,6 +43,8 @@ from tests.factory.tray_setup import (
 #: Every state a send may still change in, with what the delete leaves:
 #: its state, its reason, and whether its notes come back to the tray.
 CLOSES = {
+    # Desktop main's queue holds it; its next release is refused, and desktop main drops it.
+    "queued": ("returned", "not_delivered", True),
     "sending": ("returned", "not_delivered", True),
     "typed": ("returned", "not_delivered", True),
     "next_step": ("returned", "not_delivered", True),
@@ -57,8 +59,11 @@ CLOSES = {
 
 def _open_send(*, state: str, factory_home, library_api, page_id: str, capability, start: datetime) -> dict:
     """A send to the writer in ``state``, the writer's turn ``p-1`` started at ``start``."""
-    if state == "sending":
+    if state in ("sending", "queued"):
+        if state == "queued":
+            set_state(db_uri=factory_home.db_uri, state="needs_you")
         answer = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)])
+        assert answer.json()["delivered"] == ("queued" if state == "queued" else "to_type")
         return answer.json()
     if state == "read_no_reply":
         answer = _read_at_a_fresh_prompt(factory_home=factory_home, library_api=library_api, page_id=page_id,

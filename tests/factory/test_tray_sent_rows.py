@@ -148,8 +148,10 @@ def test_a_returned_send_keeps_its_row_until_newer_sends_carry_each_of_its_notes
 
 
 def test_a_newer_send_held_before_any_typing_leaves_the_returned_row(*, factory_home, library_api, page, writer):
-    """A send the writer's state held typed nothing, so it gives the writer no notes and lists no row of
-    its own. The older return keeps its row, which still says the writer may already hold the notes."""
+    """A send the writer's state held waits in desktop main's queue with the note, so the older return's
+    row leaves the Sent tab while it waits. Removed from the queue, it typed nothing, so it gives the
+    writer no notes and lists no row of its own. The older return's row comes back, and still says the
+    writer may already hold the notes."""
     note = add_note(client=library_api, page_id=page)
     at = datetime.now(UTC) + timedelta(seconds=1)
     older = _typed(library_api=library_api, page_id=page, notes=[note])
@@ -157,16 +159,19 @@ def test_a_newer_send_held_before_any_typing_leaves_the_returned_row(*, factory_
 
     set_state(db_uri=factory_home.db_uri, state="needs_you")
     held = send(client=library_api, page_id=page, notes=[note]).json()
-    assert (held["delivered"], held["reason"]) == ("held", "needs_you")
+    assert (held["delivered"], held["reason"]) == ("queued", "needs_you")
+    assert _sent_tab(library_api=library_api, page_id=page) == [(held["send_id"], "queued", "needs_you", 1)]
+    _report(library_api=library_api, send_id=held["send_id"], body={"result": "removed", "reason": "removed_by_user"})
     assert _sent_tab(library_api=library_api, page_id=page) == [(older, "returned", "stopped_by_hook", 1)]
 
 
-def test_a_returned_row_leaves_while_a_newer_send_of_its_note_is_sending_and_comes_back_when_it_is_held(
+def test_a_returned_row_leaves_while_a_newer_send_of_its_note_is_open_and_comes_back_when_it_is_removed(
     *, library_api, page, writer,
 ):
     """A newer send carries the note from its ``sending`` on, so the note leaves the tray and the older
-    return's row leaves the Sent tab. Desktop main then holds that send before any typing, which gives
-    the note back to the tray and the writer nothing, so the older row comes back."""
+    return's row leaves the Sent tab. Desktop main then holds that send in its queue before any typing,
+    and the send keeps the note. Its removal from the queue gives the note back to the tray and the
+    writer nothing, so the older row comes back."""
     note = add_note(client=library_api, page_id=page)
     older = _typed(library_api=library_api, page_id=page, notes=[note])
     _back(library_api=library_api, send_id=older)
@@ -175,6 +180,8 @@ def test_a_returned_row_leaves_while_a_newer_send_of_its_note_is_sending_and_com
     assert _sent_tab(library_api=library_api, page_id=page) == [(newer["send_id"], "sending", None, 1)]
 
     _report(library_api=library_api, send_id=newer["send_id"], body={"result": "queued", "reason": "input_not_clear"})
+    assert _sent_tab(library_api=library_api, page_id=page) == [(newer["send_id"], "queued", "input_not_clear", 1)]
+    _report(library_api=library_api, send_id=newer["send_id"], body={"result": "removed", "reason": "removed_by_user"})
     assert _sent_tab(library_api=library_api, page_id=page) == [(older, "returned", "taken_back_by_user", 1)]
 
 

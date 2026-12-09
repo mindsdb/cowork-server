@@ -349,8 +349,10 @@ def _named_sends(*, session: Session, started: TurnStarted, prompt: str) -> Sequ
 def _read(
     *, session: Session, started: TurnStarted, relayed_at: datetime | None,
 ) -> tuple[TurnStarted, list[FactoryEvent]]:
-    """Read and label the sends the prompt ``started`` holds. ``relayed_at``
-    is when the sidecar answers the prompt's hook, its receipt by default."""
+    """Read and label the sends the prompt ``started`` holds, and label the
+    text send it carries as typed (``send_records.typed_record_labels``).
+    ``relayed_at`` is when the sidecar answers the prompt's hook, its
+    receipt by default."""
     prompt = started.data.prompt
     if not prompt:
         return started, []
@@ -443,11 +445,16 @@ def _read(
             ))
     if restored is not None:
         changes.append(restored)
+    # send_records imports tray, which imports this module.
+    from cowork.factory.send_records import typed_record_labels
+
+    labels.extend(typed_record_labels(session=session, started=started, at=at))
     if not labels:
         return started, changes
     # The send's labels name what Cowork typed: the user's notes and the
-    # page's fenced text. A span desktop main's input receipt gave the same
-    # text says less, as one that reads the fence as typed.
+    # page's fenced text, and a text send's words the user typed in Chat or
+    # the coordinator's panel. A span desktop main's input receipt gave the
+    # same text says less, as one that reads the fence as typed.
     kept = [span for span in started.data.spans if not any(
         span.start < label.end and label.start < span.end for label in labels
     )]
@@ -897,14 +904,39 @@ def return_undrainable_sends(*, session: Session, end: FactoryEvent, row: Factor
 
 def return_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datetime) -> None:
     """At a quit of Cowork that stores no end of the writer's launch, as
-    when the writer is idle, return the sends no prompt can read anymore,
-    as ``return_undrainable_sends`` does: Claude Code's input and queue go
-    with its process."""
+    when the writer is idle, return the writer's queued sends with
+    ``restarted`` (``return_queued_sends_at_quit``), and the sends no prompt
+    can read anymore, as ``return_undrainable_sends`` does: Claude Code's
+    input and queue go with its process."""
     assert launch.session_id is not None
+    return_queued_sends_at_quit(session=session, launch=launch, at=at)
     _return_undrainable(
         session=session, session_id=launch.session_id, user_id=launch.user_id, project_id=launch.project_id,
         before=UNSTORED_SEQ, at=at,
     )
+
+
+def return_queued_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datetime) -> None:
+    """At any quit of Cowork, return each of the writer's ``queued`` sends
+    with ``restarted``, which closes it for good, and its notes come back to
+    the tray. Desktop main types nothing more after a quit and reports
+    nothing, so this is the backstop its read of the queued sends at the
+    next app run's start would otherwise be (``FACTORY_QUEUED_SENDS_PATH``).
+    Every quit runs it: one that stores no end of the launch
+    (``return_sends_at_quit``), one that stores the writer's ``interrupted``,
+    and one at a Stopped writer, which stores nothing."""
+    assert launch.session_id is not None
+    with _join(session=session, join="quit"):
+        sends = _writer_sends(
+            session=session, session_id=launch.session_id, user_id=launch.user_id, project_id=launch.project_id,
+            matching=LibraryTraySendRow.state == "queued",
+        )
+        for send in sends:
+            return_send(send=send, reason="restarted", at=at)
+            session.add(send)
+        session.flush()
+        for send in sends:
+            append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
 
 
 def close_sends_at_records_delete(*, session: Session, session_id: str, user_id: str) -> None:
@@ -917,7 +949,9 @@ def close_sends_at_records_delete(*, session: Session, session_id: str, user_id:
     saved its page in the reading turn, so the writer has its notes, and
     they stay with the send, which the Sent tab lists with its reply. Every
     other open send returns with ``not_delivered``, and its notes come back
-    to the tray: a ``sending``, ``typed`` or ``next_step`` one, which no
+    to the tray: a ``queued`` one, which desktop main drops from its queue
+    when its next release is refused with ``send_not_queued``, a
+    ``sending``, ``typed`` or ``next_step`` one, which no
     prompt read, and a ``read`` one, which no answer settled and whose prompt
     a user's hook may still put back in the input. The writer may get those
     notes twice, and the window's words for that reason tell the person to

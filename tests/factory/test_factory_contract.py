@@ -9,7 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
-from cowork.factory import ask_records, contract, hook_inputs, tray, tray_contracts
+from cowork.factory import ask_records, contract, hook_inputs, send_record_contracts, tray, tray_contracts
 from cowork.factory.events import TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
 
@@ -93,6 +93,11 @@ def test_the_mirrored_tray_values():
     assert contract.DIALOG_PROMPT_GRACE_SECONDS == 2
     assert contract.TRAY_DRAIN_MARGIN_SECONDS == 2
     assert contract.TRAY_SENDING_TIMEOUT_SECONDS == 120
+    assert contract.FACTORY_TRAY_RELEASE_PATH == "/api/v1/factory/library/tray/sends/{send_id}/release"
+    assert contract.FACTORY_TRAY_SEND_NOTES_PATH == "/api/v1/factory/library/tray/sends/{send_id}/notes"
+    assert contract.FACTORY_SEND_RECORDS_PATH == "/api/v1/factory/send-records"
+    assert contract.FACTORY_SEND_RECORD_PATH == "/api/v1/factory/send-records/{record_id}"
+    assert contract.FACTORY_QUEUED_SENDS_PATH == "/api/v1/factory/queued-sends"
     # The tray's sweep returns a lost send on the mirrored clock.
     assert tray.TRAY_SENDING_TIMEOUT == timedelta(seconds=contract.TRAY_SENDING_TIMEOUT_SECONDS)
 
@@ -101,16 +106,21 @@ def test_the_tray_literals_and_bodies():
     """The send states, reasons and body fields the window and desktop main
     read under these names."""
     assert get_args(tray_contracts.TraySendState) == (
-        "sending", "typed", "next_step", "read", "answered", "returned", "resolved",
+        "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved",
     )
     assert get_args(tray_contracts.TrayReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "tab_gone",
         "stale_passage", "no_writer", "harness_not_supported", "input_not_clear", "not_delivered", "taken_back",
         "writer_paused", "taken_back_by_user", "stopped_by_hook", "open_sends_limit",
+        "removed_by_user", "restarted", "switched_accounts",
     )
+    assert get_args(tray_contracts.TrayHoldReason) == (
+        "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
+    )
+    assert get_args(tray_contracts.TrayRemovedReason) == ("removed_by_user", "restarted", "switched_accounts")
     assert get_args(tray_contracts.TrayQueuedReason) == (
         "unsent_text", "input_not_clear", "not_delivered", "needs_you", "no_input_state", "writer_paused",
-        "open_sends_limit",
+        "open_sends_limit", "stopped",
     )
     assert tray_contracts.TRAY_REOPENABLE_REASONS == {"taken_back"}
     assert tray_contracts.TRAY_REOPENABLE_KEPT == 10
@@ -118,31 +128,38 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayTakeBackEvidence) == ("queued", "fresh", "restored", "stopped")
     assert get_args(tray_contracts.TrayRefusal) == (
         "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
-        "delivery_pending", "page_check_failed", "invalid_argument",
+        "delivery_pending", "page_check_failed", "invalid_argument", "send_queued", "send_not_queued",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
     # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
     assert get_args(tray_contracts.TrayWriterHarness) == get_args(ask_records.Harness)
     assert get_args(tray_contracts.TrayDeliveryResult) == (
-        "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done",
+        "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done", "removed",
     )
-    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "held")
+    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "queued", "held")
     assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
-    assert tray_contracts.TRAY_OPEN_STATES == {"sending", "typed", "next_step", "read", "answered"}
+    assert tray_contracts.TRAY_OPEN_STATES == {"sending", "queued", "typed", "next_step", "read", "answered"}
     assert sorted(tray_contracts.TraySendAnswer.model_fields) == [
         "agent_name", "asked_since_prompt", "delivered", "harness", "inline", "parts", "reason", "recent_prompts",
         "send_id", "session_id", "writer_state",
     ]
     assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
-    assert sorted(tray_contracts.TrayDelivery.model_fields) == ["at", "entered_at", "evidence", "reason", "result"]
+    assert sorted(tray_contracts.TrayDelivery.model_fields) == [
+        "at", "entered_at", "evidence", "reason", "result", "send_now",
+    ]
+    assert sorted(tray_contracts.TrayRelease.model_fields) == ["screen", "send_now"]
+    assert sorted(tray_contracts.TrayNotesEdit.model_fields) == ["notes"]
+    assert sorted(tray_contracts.TrayNoteEdit.model_fields) == ["note", "note_id"]
+    assert sorted(tray_contracts.TraySendRowNote.model_fields) == ["anchor", "line", "note", "note_id"]
     assert sorted(tray_contracts.TraySendRequest.model_fields) == ["notes", "page_id", "screen", "to"]
     assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
     assert sorted(tray_contracts.TrayNoteList.model_fields) == ["notes", "returned", "writer"]
     assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id"]
     assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "reason", "returned_at", "send_id"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
-        "agent_name", "answered_at", "answered_version", "closed", "created_at", "note_count", "page_id",
-        "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "session_id", "state", "updated_at",
+        "agent_name", "answered_at", "answered_version", "closed", "created_at", "note_count", "notes",
+        "page_id", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "session_id", "state",
+        "updated_at",
     ]
     assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
     with pytest.raises(ValidationError):
@@ -157,7 +174,7 @@ def test_the_tray_literals_and_bodies():
             {"note_id": "n", "resolved_version": 1, "line": contract.TRAY_LINE_MAX + 1},
         )
     with pytest.raises(ValidationError):
-        tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": "stopped"})
+        tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": "tab_gone"})
     note = {"note_id": "n", "resolved_version": 1, "line": 1}
     assert tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [note]}).screen is None
     for turn in ("idle", "working"):
@@ -210,6 +227,104 @@ def test_the_tray_literals_and_bodies():
     assert entered.entered_at is not None and entered.entered_at.tzinfo is not None
     with pytest.raises(ValidationError):
         tray_contracts.TrayDelivery.model_validate({"result": "written", "entered_at": "2026-12-06T09:00:04"})
+
+
+def test_the_queue_s_tray_bodies():
+    """A removed report names why desktop main took the send out of its
+    queue, a queued one keeps desktop main's queued reasons, and Send now
+    rides only a written report."""
+    for reason in get_args(tray_contracts.TrayRemovedReason):
+        assert tray_contracts.TrayDelivery.model_validate({"result": "removed", "reason": reason}).reason == reason
+    for reason in get_args(tray_contracts.TrayQueuedReason):
+        assert tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": reason}).reason == reason
+    for refused in (
+        {"result": "removed"},
+        {"result": "removed", "reason": "unsent_text"},
+        {"result": "queued", "reason": "removed_by_user"},
+        {"result": "tab_gone", "reason": "restarted"},
+        {"result": "queued", "reason": "unsent_text", "send_now": True},
+        {"result": "removed", "reason": "restarted", "send_now": True},
+    ):
+        with pytest.raises(ValidationError):
+            tray_contracts.TrayDelivery.model_validate(refused)
+    written = {"result": "written", "entered_at": "2026-12-06T09:00:04.900Z", "send_now": True}
+    assert tray_contracts.TrayDelivery.model_validate(written).send_now is True
+    assert tray_contracts.TrayRelease.model_validate({}) == tray_contracts.TrayRelease(screen=None, send_now=False)
+    with pytest.raises(ValidationError):
+        tray_contracts.TrayRelease.model_validate({"send_now": True, "reason": "needs_you"})
+    edit = {"note_id": "tn_1", "note": "x" * contract.TRAY_NOTE_MAX_CHARS}
+    assert tray_contracts.TrayNotesEdit.model_validate({"notes": [edit]}).notes[0].note == edit["note"]
+    assert tray_contracts.TrayNotesEdit.model_validate({"notes": [{"note_id": "tn_1", "note": None}]})
+    for refused in (
+        {"notes": [{"note_id": "", "note": "x"}]},
+        {"notes": [{"note_id": "tn_1", "note": "x" * (contract.TRAY_NOTE_MAX_CHARS + 1)}]},
+        {"notes": [{"note_id": "tn_1", "note": "x", "anchor": {}}]},
+        {"notes": [{"note_id": f"tn_{index}", "note": "x"} for index in range(contract.TRAY_SEND_MAX_NOTES + 1)]},
+    ):
+        with pytest.raises(ValidationError):
+            tray_contracts.TrayNotesEdit.model_validate(refused)
+
+
+def test_the_send_record_literals_and_bodies():
+    """The send record's literals and bodies desktop main writes and reads under these names."""
+    records = send_record_contracts
+    assert get_args(records.SendBox) == ("chat_view", "dock")
+    assert get_args(records.SendRecordState) == ("queued", "written", "tab_gone", "removed")
+    assert get_args(records.SendRecordReason) == (
+        "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
+        "removed_by_user", "restarted", "switched_accounts", "not_delivered",
+    )
+    assert get_args(records.SendRecordRefusal) == (
+        "not_found", "send_record_closed", "invalid_argument", "harness_not_supported",
+    )
+    assert records.SEND_RECORD_TEXT_MAX_CHARS == contract.TRAY_TYPED_MAX_CHARS
+    assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
+    assert sorted(records.SendRecordWrite.model_fields) == [
+        "box", "entered_at", "reason", "screen", "send_now", "session_id", "state", "text",
+    ]
+    assert sorted(records.SendRecordRow.model_fields) == [
+        "agent_name", "box", "created_at", "reason", "record_id", "session_id", "state", "text", "updated_at",
+        "written_at",
+    ]
+    assert sorted(records.SendRecordAnswer.model_fields) == [
+        "asked_since_prompt", "delivered", "harness", "recent_prompts", "record", "writer_state",
+    ]
+    assert sorted(records.SendRecordList.model_fields) == ["records"]
+    assert sorted(records.QueuedSends.model_fields) == ["records", "tray"]
+    base = {"session_id": "s", "box": "chat_view"}
+    accepted = [
+        {**base, "state": "queued", "text": "x" * records.SEND_RECORD_TEXT_MAX_CHARS},
+        {**base, "state": "queued", "text": "go", "send_now": True, "screen": {"session_id": "s", "turn": "idle"}},
+        {**base, "state": "written", "entered_at": "2026-12-09T09:00:00.120Z", "send_now": True},
+        {**base, "state": "tab_gone"},
+        *({**base, "state": "removed", "reason": reason}
+          for reason in ("removed_by_user", "restarted", "switched_accounts", "not_delivered")),
+    ]
+    for body in accepted:
+        records.SendRecordWrite.model_validate(body)
+    for refused in (
+        {**base, "state": "queued"},
+        {**base, "state": "queued", "text": ""},
+        {**base, "state": "queued", "text": "x" * (records.SEND_RECORD_TEXT_MAX_CHARS + 1)},
+        {**base, "state": "written", "text": "go", "entered_at": "2026-12-09T09:00:00Z"},
+        {**base, "state": "written"},
+        {**base, "state": "written", "entered_at": "2026-12-09T09:00:00"},
+        {**base, "state": "queued", "text": "go", "entered_at": "2026-12-09T09:00:00Z"},
+        {**base, "state": "removed"},
+        {**base, "state": "removed", "reason": "needs_you"},
+        {**base, "state": "queued", "text": "go", "reason": "restarted"},
+        {**base, "state": "queued", "text": "go", "reason": "not_delivered"},
+        {**base, "state": "tab_gone", "reason": "not_delivered"},
+        {**base, "state": "tab_gone", "send_now": True},
+        {**base, "state": "removed", "reason": "restarted", "send_now": True},
+        {**base, "state": "tab_gone", "screen": {"session_id": "s", "turn": "idle"}},
+        {**base, "state": "queued", "text": "go", "box": "sidebar"},
+        {**base, "state": "queued", "text": "go", "session_id": ""},
+        {**base, "state": "queued", "text": "go", "record_id": "rec_1"},
+        {**base, "state": "queued", "text": "\ud800"},
+    ):
+        with pytest.raises(ValidationError):
+            records.SendRecordWrite.model_validate(refused)
 
 
 def test_end_agents_window_routes_serve_the_mirrored_paths():

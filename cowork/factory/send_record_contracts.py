@@ -1,0 +1,158 @@
+"""The records of text sends and their route bodies.
+
+A text send is the user's text from Chat (box ``chat_view``) or the
+coordinator's panel (box ``dock``), which desktop main keeps in a hosted
+tab's queue and types into that tab as the user's own input. Desktop main
+makes each record's id and writes its state; the sidecar answers each write
+with the writer's state, keeps the text only while the record is queued, and
+labels the prompt that carried the written text as typed
+(``send_records.typed_record_labels``). cowork's
+``src/shared/factory-contract.ts`` mirrors every literal and body here under
+the same names, and a test on each side pins them.
+"""
+
+from typing import Literal, Self
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from cowork.factory.contract import TRAY_RECENT_PROMPTS, TRAY_TYPED_MAX_CHARS
+from cowork.factory.tray_contracts import TrayPrompt, TrayScreenRead, TraySendRow
+
+#: The box a text send came from: Chat or the coordinator's panel.
+SendBox = Literal["chat_view", "dock"]
+
+#: Where a text send stands. ``queued`` waits in desktop main's queue and
+#: keeps its text; ``written`` is typed and entered; ``tab_gone`` and
+#: ``removed`` closed unsent. Every state but ``queued`` is final.
+SendRecordState = Literal["queued", "written", "tab_gone", "removed"]
+
+#: Why a record holds or closed: the sidecar's answer of the writer's state
+#: on a queued record (``needs_you``, ``no_input_state``, ``stopped``), the
+#: other holds as ``TrayHoldReason`` names them, and on a removed record,
+#: why desktop main took it out of its queue: the user's Remove, a restart,
+#: a sign-out or account switch, or ``not_delivered``, when Cowork's typing
+#: stopped after its first key.
+SendRecordReason = Literal[
+    "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
+    "removed_by_user", "restarted", "switched_accounts", "not_delivered",
+]
+
+#: The reasons a ``removed`` write gives.
+_REMOVED_REASONS: frozenset[SendRecordReason] = frozenset(
+    {"removed_by_user", "restarted", "switched_accounts", "not_delivered"},
+)
+
+#: The ``detail`` codes of the send-record route's refusals, which also go
+#: in ``ERROR_CODE_HEADER``. ``not_found`` is 404: a session the owner
+#: doesn't hold, or a write other than ``queued`` on a record that doesn't
+#: exist. ``send_record_closed`` is 409: a write on a record that is no
+#: longer queued and doesn't repeat its final state. ``invalid_argument``
+#: and ``harness_not_supported`` are 422.
+SendRecordRefusal = Literal["not_found", "send_record_closed", "invalid_argument", "harness_not_supported"]
+
+#: The most characters a text send carries: ``TRAY_TYPED_MAX_CHARS``, the
+#: typing module's cap. Mirrored in cowork's src/shared/factory-contract.ts.
+SEND_RECORD_TEXT_MAX_CHARS = TRAY_TYPED_MAX_CHARS
+
+#: A send record id as desktop main makes it. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+SEND_RECORD_ID_PATTERN = r"^rec_[0-9a-f]{32}$"
+
+
+class SendRecordWrite(BaseModel):
+    """Desktop main's write of a text send. Each field below comes with the
+    states it names and with no other, so a write that mixes two states up
+    is refused as ``invalid_argument``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: SendRecordState
+    #: The hosted tab the text goes to. It must stay the record's session
+    #: after the first write.
+    session_id: str = Field(min_length=1)
+    #: It must stay the record's box after the first write.
+    box: SendBox
+    #: The text to type, required with ``queued`` and refused otherwise.
+    text: str | None = Field(default=None, min_length=1, max_length=SEND_RECORD_TEXT_MAX_CHARS)
+    #: Why desktop main took the record out of its queue: required with
+    #: ``removed``, and refused otherwise.
+    reason: SendRecordReason | None = None
+    #: The writer's screen just before the write; only with ``queued``.
+    screen: TrayScreenRead | None = None
+    #: With ``queued``, the user's Send now asks for a send-now answer; with
+    #: ``written``, it counts one ``redirect`` on the record's first move to
+    #: ``written``. Refused with any other state.
+    send_now: bool = False
+    #: When desktop main pressed Cowork's Enter on the text: required with
+    #: ``written``, and refused otherwise.
+    entered_at: AwareDatetime | None = None
+
+    @field_validator("text")
+    @classmethod
+    def _encodable(cls, value: str | None) -> str | None:
+        if value is not None:
+            value.encode("utf-8")
+        return value
+
+    @model_validator(mode="after")
+    def _fields_match_the_state(self) -> Self:
+        if (self.state == "queued") != (self.text is not None):
+            raise ValueError("text comes with a queued write, and only with it")
+        if (self.state == "removed") != (self.reason is not None):
+            raise ValueError("a reason comes with a removed write, and only with it")
+        if self.reason is not None and self.reason not in _REMOVED_REASONS:
+            raise ValueError("a removed write gives why desktop main took the record out of its queue")
+        if self.screen is not None and self.state != "queued":
+            raise ValueError("a screen read comes only with a queued write")
+        if self.send_now and self.state not in ("queued", "written"):
+            raise ValueError("send_now comes only with a queued or written write")
+        if (self.state == "written") != (self.entered_at is not None):
+            raise ValueError("Cowork's Enter comes with a written write, and only with it")
+        return self
+
+
+class SendRecordRow(BaseModel):
+    """One text send as the sidecar keeps it."""
+
+    record_id: str
+    session_id: str
+    agent_name: str
+    box: SendBox
+    state: SendRecordState
+    reason: SendRecordReason | None
+    #: The text, only while the record is ``queued``.
+    text: str | None
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    #: When desktop main pressed Cowork's Enter on the text.
+    written_at: AwareDatetime | None
+
+
+class SendRecordAnswer(BaseModel):
+    """The sidecar's answer to a write. A ``queued`` write that leaves the
+    record queued answers ``queued`` with the writer's hold in the record's
+    ``reason``, or ``to_type`` with the writer's state; every other write,
+    and a queued write the writer's gone terminal closed, answers None."""
+
+    record: SendRecordRow
+    delivered: Literal["to_type", "queued"] | None = None
+    harness: Literal["claude_code", "codex_tab"]
+    #: Set with ``to_type``: ``working`` makes the typed text ``next_step``.
+    writer_state: Literal["idle", "working"] | None = None
+    #: Read only for ``to_type``, as ``TraySendAnswer`` carries them.
+    asked_since_prompt: bool = False
+    recent_prompts: list[TrayPrompt] = Field(default_factory=list, max_length=TRAY_RECENT_PROMPTS)
+
+
+class SendRecordList(BaseModel):
+    records: list[SendRecordRow]
+
+
+class QueuedSends(BaseModel):
+    """Every one of the owner's sends that waits in desktop main's queue, for
+    its read at the first sidecar ready of an app run: the ``queued`` tray
+    sends, with their notes, and the ``queued`` send records, with their
+    text, each list oldest first."""
+
+    tray: list[TraySendRow]
+    records: list[SendRecordRow]

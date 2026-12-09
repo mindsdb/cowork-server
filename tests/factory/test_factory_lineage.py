@@ -21,7 +21,7 @@ from cowork.factory.lineage import FactoryMigrationFailed
 from cowork.factory.models import FACTORY_METADATA, FactoryModel
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "9983229dba77"
+FACTORY_HEAD = "b4e7d2a91c06"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -724,7 +724,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_work_item_repositories", "factory_work_item_prompts", "factory_pull_requests", "asks", "factory_project_linear_teams",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
-        "library_tray_notes", "library_tray_sends", "library_tray_send_notes",
+        "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
         "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports",
         "factory_session_rows", "factory_mail", "engine_adapter_cursor", "engine_adapter_windows",
         "factory_library_views", "factory_library_work_item_filters", "factory_agents_views",
@@ -1157,14 +1157,15 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
     """FACTORY.md's rollback: downgrading the lineage to ``3f6c2a9d8e14`` and then to
     ``3f6c2a9d8e14@-1`` leaves ``825d18dd80a9`` as the one head, drops
     ``factory_mindshub_reads`` and keeps every other table. The Library tray's revision
-    ``e3005ebe55c5`` comes after ``3f6c2a9d8e14`` in the chain, so the first downgrade also
-    drops the tray's three tables. The next upgrade creates each of them again with no row."""
+    ``e3005ebe55c5`` and the send records' ``b4e7d2a91c06`` come after ``3f6c2a9d8e14`` in the
+    chain, so the first downgrade also drops the tray's three tables and ``factory_send_records``.
+    The next upgrade creates each of them again with no row."""
     from alembic import command
     from sqlalchemy import inspect
 
     from cowork.factory.connection_rules import migration_engine
 
-    tray_tables = {"library_tray_notes", "library_tray_sends", "library_tray_send_notes"}
+    tray_tables = {"library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records"}
     engine = migration_engine(db_uri=factory_home.db_uri)
     try:
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1196,14 +1197,15 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
 def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables(factory_home):
     """FACTORY.md's rollback of the cost lines: downgrading the lineage to ``91ce472d89ce``, the
     revision below them, leaves it as the one head and drops ``factory_work_item_rollups.cost_line``.
-    The Library tray's revisions sit above the cost lines, so the same downgrade drops the tray's three
-    tables. The next upgrade adds the column and creates each table again with no row."""
+    The Library tray's revisions and the send records' sit above the cost lines, so the same downgrade
+    drops the tray's three tables and ``factory_send_records``. The next upgrade adds the column and
+    creates each table again with no row."""
     from alembic import command
     from sqlalchemy import inspect
 
     from cowork.factory.connection_rules import migration_engine
 
-    tray_tables = {"library_tray_notes", "library_tray_sends", "library_tray_send_notes"}
+    tray_tables = {"library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records"}
     engine = migration_engine(db_uri=factory_home.db_uri)
 
     def rollup_columns(connection) -> set[str]:
@@ -1237,7 +1239,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
 
 def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(factory_home):
     """A send stored at the published tray head gets the number of notes it carries, and the
-    downgrade drops the column alone."""
+    downgrade drops the column, and the send records' table above it."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -1287,7 +1289,8 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             assert "note_count" not in {column["name"] for column in inspect(connection).get_columns(
                 "library_tray_sends",
             )}
-            assert set(inspect(connection).get_table_names()) == tables
+            # The send records' revision sits above the note count's.
+            assert set(inspect(connection).get_table_names()) == tables - {"factory_send_records"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:
         engine.dispose()

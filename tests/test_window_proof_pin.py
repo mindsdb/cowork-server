@@ -164,6 +164,19 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/tray/sends/{send_id}/take_back", ("POST",)): (
         "return a Library tray send's notes to the tray and close the send for good on the person's behalf"
     ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/release", ("POST",)): (
+        "move a queued Library tray send to typing, so its notes go into the writer's terminal as the person's input"
+    ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/notes", ("POST",)): (
+        "rewrite the person's words in a queued Library tray send's notes before they are typed"
+    ),
+    ("/api/v1/factory/send-records/{record_id}", ("PUT",)): (
+        "record the person's text from Chat or the coordinator's panel queued, typed or removed, and count a Send now "
+        "as the person's redirect"
+    ),
+    ("/api/v1/factory/queued-sends", ("GET",)): (
+        "read the person's queued sends, their notes and the text they typed in Chat or the coordinator's panel"
+    ),
     ("/api/v1/factory/asks/{ask_id}/answer", ("POST",)): "answer a Factory ask on the person's behalf",
     ("/api/v1/factory/sessions/{session_id}/close-request/keep", ("POST",)): (
         "refuse, on the person's behalf, an agent's request that the person end it"
@@ -949,6 +962,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Rule cards add the source and Undo routes and both submitted-input methods.
     # Moving a Library page to the Trash, its Restore and Restore file act for the person.
     # The Library tray's six writes act as the person.
+    # The send queue's release, notes edit and send-record write act as the person, and its start read
+    # reads the person's queued words.
     # The Factory's branch prefix, branch check and branch creation add three.
     # Changing or removing a kind, resetting it, and changing or removing a harness default act for the owner.
     # A Library action and its Undo each change the user's page records.
@@ -958,7 +973,7 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Cloning a repository writes a new folder wherever the person picked, and
     # stopping a clone ends one the window started.
     # Deleting one agent's records and deleting all of them add two.
-    assert len(proof_routes) <= 211, (
+    assert len(proof_routes) <= 215, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
