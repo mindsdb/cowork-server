@@ -769,6 +769,9 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # the proof, puts it there.
     ("/api/v1/docs/", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/docs/{project_ref}/{artifact_id}/images", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
+    # Writes the sent blocks as Markdown and HTML for the person's clipboard;
+    # nothing is stored. A POST only because the blocks ride in the body.
+    ("/api/v1/docs/{project_ref}/{artifact_id}/clipboard", ("POST",)): CHANGES_NOTHING,
     # Projects and their files. Upload writes only top-level names that don't
     # start with a dot, so it can't reach .anton/.
     ("/api/v1/projects/{project_id}", ("PATCH",)): CHANGES_THE_PERSONS_OWN_WORK,

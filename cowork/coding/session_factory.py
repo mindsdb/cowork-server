@@ -364,56 +364,57 @@ class CodingSessionFactory:
                 "Plan mode is available on this computer; choose Build for a connected computer"
                 if factory_workspace is None else "A Factory agent runs only on this computer"
             )
-        control_snapshot = self.control.create_task_run(
-            task_id=session_id,
-            title=task_title(request.prompt),
-            prompt=request.prompt,
-            project=project,
-            requested_resource_ids=request.resource_ids,
-            computer_id=self.control.local_computer.id if runs_only_here or request.repository_setup is not None else request.computer_id,
-            engine_id=engine_id,
-            repository_setup=request.repository_setup,
-            standalone_computer_id=self.control.local_computer.id if project is None else None,
-            factory_start_pending=factory_workspace is not None,
-        )
-        runs_locally = control_snapshot.computer.id == self.control.local_computer.id
-        explicit_mode = request.explicit_workspace_mode
-        moved_from_busy_folder = False
-        try:
-            org_mode = _org_mode()
-            if factory_workspace and runs_locally and not org_mode and factory_workspace.uses_managed_folders():
-                # Factory already prepared these isolated folders. Code must use
-                # them directly instead of preparing another checkout.
-                workspace_mode = WorkspaceMode.in_place
-            else:
-                workspace_mode = resolve_workspace_mode(
-                    explicit_mode,
-                    (request.workspace_mode if request.workspace_mode_is_default else None)
-                    or (project.default_workspace_mode if project else None),
-                    runs_locally=runs_locally,
-                    org_mode=org_mode,
-                )
-            if workspace_mode == WorkspaceMode.in_place and request.repository_setup is not None:
-                if explicit_mode is not None:
-                    raise ValueError("Branch choices start an isolated worktree; choose Worktree")
-                # The project default is a preference; branch choices need a worktree.
-                workspace_mode = WorkspaceMode.worktree
-        except ValueError:
-            self._discard_unstarted_run(run_id=control_snapshot.run.id, factory_owned=factory_workspace is not None)
-            raise
-        if not runs_locally:
-            return self._create_remote_session(
-                session_id,
-                request,
-                project,
-                engine_id,
-                model,
-                capabilities.adapter_version,
-                control_snapshot,
-                code_skills,
-                reasoning_effort,
-                workspace_mode,
+        with self.control.leases_held():
+            control_snapshot = self.control.create_task_run(
+                task_id=session_id,
+                title=task_title(request.prompt),
+                prompt=request.prompt,
+                project=project,
+                requested_resource_ids=request.resource_ids,
+                computer_id=self.control.local_computer.id if runs_only_here or request.repository_setup is not None else request.computer_id,
+                engine_id=engine_id,
+                repository_setup=request.repository_setup,
+                standalone_computer_id=self.control.local_computer.id if project is None else None,
+                factory_start_pending=factory_workspace is not None,
             )
+            runs_locally = control_snapshot.computer.id == self.control.local_computer.id
+            explicit_mode = request.explicit_workspace_mode
+            moved_from_busy_folder = False
+            try:
+                org_mode = _org_mode()
+                if factory_workspace and runs_locally and not org_mode and factory_workspace.uses_managed_folders():
+                    # Factory already prepared these isolated folders. Code must use
+                    # them directly instead of preparing another checkout.
+                    workspace_mode = WorkspaceMode.in_place
+                else:
+                    workspace_mode = resolve_workspace_mode(
+                        explicit_mode,
+                        (request.workspace_mode if request.workspace_mode_is_default else None)
+                        or (project.default_workspace_mode if project else None),
+                        runs_locally=runs_locally,
+                        org_mode=org_mode,
+                    )
+                if workspace_mode == WorkspaceMode.in_place and request.repository_setup is not None:
+                    if explicit_mode is not None:
+                        raise ValueError("Branch choices start an isolated worktree; choose Worktree")
+                    # The project default is a preference; branch choices need a worktree.
+                    workspace_mode = WorkspaceMode.worktree
+            except ValueError:
+                self._discard_unstarted_run(run_id=control_snapshot.run.id, factory_owned=factory_workspace is not None)
+                raise
+            if not runs_locally:
+                return self._create_remote_session(
+                    session_id,
+                    request,
+                    project,
+                    engine_id,
+                    model,
+                    capabilities.adapter_version,
+                    control_snapshot,
+                    code_skills,
+                    reasoning_effort,
+                    workspace_mode,
+                )
         try:
             # Preparation runs in the background, so reject a folder it would
             # refuse now, while the composer can still show the error.
