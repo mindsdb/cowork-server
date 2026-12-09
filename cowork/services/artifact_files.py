@@ -187,9 +187,7 @@ def split_relative_path(*, text: str, skip_dot_segments: bool = False) -> tuple[
     )
     if not parts or not all(_is_plain_segment(segment=segment) for segment in parts):
         raise ArtifactFileRefused(OmittedReason.TRAVERSAL, "segment is not a plain name")
-    # Each segment is already one plain name, so ``basename`` changes nothing.
-    # Snyk counts a returned path leaf as a sanitizer.
-    return tuple(os.path.basename(segment) for segment in parts)
+    return parts
 
 
 def relative_file_parts(value: str) -> tuple[str, ...]:
