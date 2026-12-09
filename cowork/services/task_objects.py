@@ -204,14 +204,6 @@ class TaskObjectService:
         dest_base = _artifacts_base(dest)
         dest_base.mkdir(parents=True, exist_ok=True)
         org_mode = self._org_mode
-        # Lazy, like artifact_ownership below. With live apps on, an app's
-        # shares, received mark and launches name its folder by project and
-        # slug, so they follow the folder.
-        from cowork.code_sandbox import live_apps_on
-
-        live_apps = live_apps_on()
-        if live_apps:
-            from cowork.services.live_apps import follow_moved_app
         creator = str(conversation.created_by) if conversation.created_by else None
         src_root = None
         resolutions: dict = {}
@@ -219,7 +211,6 @@ class TaskObjectService:
             # Lazy: artifact_ownership imports this module back (lazily too).
             from cowork.services.artifact_ownership import (
                 project_root_source,
-                rekey_artifact_owner,
                 resolve_artifact_owners,
             )
 
@@ -249,35 +240,128 @@ class TaskObjectService:
                         source.id, row.ref, resolution.state,
                     )
                     continue
-            dest_slug = self._unique_slug(dest_base, row.ref, conversation.id)
             try:
-                shutil.move(str(src_folder), str(dest_base / dest_slug))
-            except OSError:
+                dest_slug = self._move_artifact_folder(source, dest, row.ref, suffix_id=conversation.id)
+            except (OSError, ValueError):
                 logger.warning("Could not move artifact %r to project %r", row.ref, dest.name, exc_info=True)
                 continue
             if org_mode:
                 rekeys.append((row.ref, dest_slug))
             moved_folders.append((src_folder, dest_base / dest_slug))
-            if live_apps:
-                follow_moved_app(
-                    self.session,
-                    partition_id=str(source.org_id),
-                    source_project_id=source.id,
-                    old_slug=row.ref,
-                    dest_project_id=dest.id,
-                    new_slug=dest_slug,
-                )
             row.project_id = dest.id
             row.ref = dest_slug
             self.session.add(row)
             moved += 1
         self.session.commit()
+        self._follow_moved_folders(
+            source,
+            dest,
+            src_root=src_root,
+            rekeys=rekeys,
+            moved_folders=moved_folders,
+            actor=str(self.session.scope.user_id or creator),
+            conversation_id=conversation.id,
+        )
+        return moved
+
+    def give_back_artifact(self, source: Project, dest: Project, slug: str) -> str | None:
+        """Move one artifact folder of ``source``'s shared root into ``dest``,
+        its owner's own project (ENG-4943 give-back), keeping what follows a
+        task's move: the owner record, the location and sort-time rows, the
+        index rows and the published page's link. The caller checked who
+        owns it. Returns its slug in ``dest``, or None when there was no
+        folder to move.
+        """
+        from cowork.common.paths import is_child_name
+
+        if not is_child_name(slug):
+            return None
+        src_folder = _artifacts_base(source) / slug
+        if not src_folder.is_dir() or src_folder.is_symlink():
+            return None
+        dest_base = _artifacts_base(dest)
+        dest_base.mkdir(parents=True, exist_ok=True)
+        dest_slug = self._move_artifact_folder(source, dest, slug, suffix_id=dest.id)
+        for row in self.session.exec(
+            self.session.select(TaskObject).where(
+                TaskObject.project_id == source.id,
+                TaskObject.kind == KIND_ARTIFACT,
+                TaskObject.ref == slug,
+            )
+        ).all():
+            row.project_id = dest.id
+            row.ref = dest_slug
+            self.session.add(row)
+        self.session.commit()
+        src_root = None
+        if self._org_mode:
+            from cowork.services.artifact_ownership import project_root_source
+
+            src_root = project_root_source(source)
+        self._follow_moved_folders(
+            source,
+            dest,
+            src_root=src_root,
+            rekeys=[(slug, dest_slug)] if self._org_mode else [],
+            moved_folders=[(src_folder, dest_base / dest_slug)],
+            actor=str(self.session.scope.user_id),
+            conversation_id=None,
+        )
+        return dest_slug
+
+    def _move_artifact_folder(self, source: Project, dest: Project, slug: str, *, suffix_id: UUID) -> str:
+        """Move ``slug``'s folder from ``source``'s artifacts into ``dest``'s
+        under a free slug, and return that slug. With live apps on, an app's
+        shares, received mark and launches name its folder by project and
+        slug, so they follow it. Raises OSError when the folder can't move,
+        and ValueError for a slug that isn't one folder name."""
+        from cowork.common.paths import is_child_name
+
+        # Checked beside the move, as every destructive path helper does:
+        # callers pass a resolved folder name, but this joins it to a path.
+        if not is_child_name(slug):
+            raise ValueError(f"not an artifact folder name: {slug!r}")
+        dest_base = _artifacts_base(dest)
+        dest_slug = self._unique_slug(dest_base, slug, suffix_id)
+        shutil.move(str(_artifacts_base(source) / slug), str(dest_base / dest_slug))
+        from cowork.code_sandbox import live_apps_on
+
+        if live_apps_on():
+            from cowork.services.live_apps import follow_moved_app
+
+            follow_moved_app(
+                self.session,
+                partition_id=str(source.org_id),
+                source_project_id=source.id,
+                old_slug=slug,
+                dest_project_id=dest.id,
+                new_slug=dest_slug,
+            )
+        return dest_slug
+
+    def _follow_moved_folders(
+        self,
+        source: Project,
+        dest: Project,
+        *,
+        src_root,
+        rekeys: list[tuple[str, str]],
+        moved_folders: list[tuple[Path, Path]],
+        actor: str,
+        conversation_id: UUID | None,
+    ) -> None:
+        """What follows artifact folders moved from ``source`` to ``dest``:
+        their location and sort-time rows, the destination's held root, their
+        published pages' links and their owner records. Each step on its own,
+        logged and left to the location checks when it fails."""
+        src_base = _artifacts_base(source)
+        dest_base = _artifacts_base(dest)
         # Each moved folder's location row follows it (org mode). Plain values
         # for the log line, as the owner rekeys below keep.
         if rekeys:
             from cowork.services.artifact_locations import move_locations
 
-            source_id, dest_id, conversation_id = source.id, dest.id, conversation.id
+            source_id, dest_id = source.id, dest.id
             try:
                 move_locations(self.session, project_id=source_id, moved=dict(rekeys), to_project_id=dest_id)
             except Exception:
@@ -335,10 +419,11 @@ class TaskObjectService:
         # After the index commit: each rekey commits on its own, and must not
         # commit a half-applied batch of index rows along with it.
         if rekeys:
-            actor = str(self.session.scope.user_id or creator)
+            from cowork.services.artifact_ownership import rekey_artifact_owner
+
             # Plain values: a failed rekey commit expires every loaded row,
             # and reading one back needs the session the failure broke.
-            dest_id, dest_name, conversation_id = dest.id, dest.name, conversation.id
+            dest_id, dest_name = dest.id, dest.name
             for old_slug, new_slug in rekeys:
                 try:
                     rekey_artifact_owner(
@@ -359,7 +444,6 @@ class TaskObjectService:
                     # The next rekey and the caller's own writes need a
                     # usable session.
                     self.session.rollback()
-        return moved
 
     @staticmethod
     def _unique_slug(dest_base: Path, slug: str, conversation_id: UUID) -> str:

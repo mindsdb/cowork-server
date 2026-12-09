@@ -2431,6 +2431,12 @@ def publish_artifact(
                 # folder with no editable source.
                 "published_revision_id": published_revision_id,
                 "published": True,
+                # The address above is the one the upload service hands out
+                # now: its link where it has one. An entry without this field
+                # predates the check, and autopublish publishes it once more
+                # so an address from before the artifact hosts becomes the
+                # app's link (artifact_autopublish.has_current_link).
+                "link_checked": True,
                 **owner_side,
             }
             if password_hash:
@@ -2441,7 +2447,16 @@ def publish_artifact(
             _write_published_map(published_json, published_map)
             if chosen is not None and owner_save:
                 record_owner_choice(
-                    key=_rule_key(canonical_artifact_key, entry), choice=chosen, scope=org_scope
+                    key=_rule_key(canonical_artifact_key, entry),
+                    choice=chosen,
+                    scope=org_scope,
+                    # "Only me": other members of its project don't see it
+                    # in the app either (ENG-4943).
+                    owner_only=(
+                        chosen.access_mode is AccessMode.RESTRICTED
+                        and audience is not None
+                        and audience.names_nobody
+                    ),
                 )
             recipients = (
                 notify_within(notify, audience)

@@ -14,6 +14,7 @@ from uuid import UUID
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.build_info import account_kwargs, supported_kwargs, surface_kwarg
+from cowork.desktop_sandbox import build_seatbelt_sandbox
 from cowork.code_sandbox import (
     build_cell_sandbox,
     code_sandbox_on,
@@ -2375,14 +2376,21 @@ class AntonHarness:
                 ),
             ]
             read_only_dirs += anton_settings.skills_extra_roots
-            read_only_dirs += [Path(row.path).parent for row in attachment_rows or () if row.path]
+            attachment_dirs = [Path(row.path).parent for row in attachment_rows or () if row.path]
             # None with the sandbox off, and then not passed at all. Built in a
             # worker thread: it lists every person's partition and opens the
             # session's folders, file work that would otherwise hold the event
             # loop and every request on it. to_thread copies the context, so
             # the settings scope still applies there.
             cell_sandbox = await asyncio.to_thread(
-                build_cell_sandbox, scope=turn_scope, project_dir=base, read_only_dirs=read_only_dirs,
+                build_cell_sandbox, scope=turn_scope, project_dir=base,
+                read_only_dirs=[*read_only_dirs, *attachment_dirs],
+            )
+            # The desktop's Seatbelt sandbox for the same spawns, None when it
+            # is off; never with the Landlock policy.
+            seatbelt_sandbox = None if cell_sandbox is not None else await asyncio.to_thread(
+                build_seatbelt_sandbox, project_dir=base, read_only_dirs=read_only_dirs,
+                attachment_dirs=attachment_dirs,
             )
             # None with live apps off, for a turn that names nobody with an
             # email, or on a comparison side, and then not passed at all.
@@ -2450,6 +2458,7 @@ class AntonHarness:
                 # This harness rebuilds the session every message, so the verifier
                 # latch has to outlive it or a persistent failure diagnoses each time.
                 **supported_kwargs(ChatSessionConfig, shared_verifier_latch=True),
+                **supported_kwargs(ChatSessionConfig, scheduled_run=scheduled and not interactive),
                 # Whether the client renders a tool's message to the user (the
                 # brief when the agent acts first); without it the tool hands
                 # the content to the agent. Dropped by an anton without the field.
@@ -2504,6 +2513,9 @@ class AntonHarness:
                 # refuses the sandbox on an anton without the field, and a
                 # dropped policy would run every cell unlocked.
                 **({"cell_sandbox": cell_sandbox} if cell_sandbox is not None else {}),
+                # Passed directly too: startup refuses COWORK_DESKTOP_SANDBOX=on
+                # on an anton without the field.
+                **({"seatbelt_sandbox": seatbelt_sandbox} if seatbelt_sandbox is not None else {}),
                 # Passed directly as well: create_app refuses live apps on an
                 # anton whose ChatSessionConfig takes no live_app_host.
                 **({"live_app_host": live_app_host} if live_app_host is not None else {}),

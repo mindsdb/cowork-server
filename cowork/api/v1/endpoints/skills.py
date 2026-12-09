@@ -346,7 +346,9 @@ def _org_access_fields(
         # Only the caller's own address is known here; the app names anyone
         # else's id through GET /hub/people/?ids=.
         owner=SkillOwner(
-            id=owner_id, email=viewer.email if viewer.owns(owner_id) and viewer.email else None
+            id=owner_id,
+            email=viewer.email if viewer.owns(owner_id) and viewer.email else None,
+            is_owner=viewer.owns(owner_id),
         ),
     )
 
