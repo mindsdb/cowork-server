@@ -9,7 +9,7 @@ from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
 
-from cowork.coding.approvals import ApprovalBroker, read_only_refusal
+from cowork.coding.approvals import ApprovalBroker, ApprovalOutcome, read_only_refusal
 from cowork.coding.questions import QuestionBroker
 from cowork.coding.service_questions import CodingQuestionOperations
 from cowork.coding.service_planning import CodingPlanningOperations
@@ -18,7 +18,9 @@ from cowork.coding.context import (
     validate_directories,
 )
 from cowork.coding.contracts import (
+    APPROVAL_RESOLVED,
     ApprovalDecision,
+    ApprovalRecordData,
     CodingEvent,
     CodingSession,
     EngineCapabilities,
@@ -26,6 +28,7 @@ from cowork.coding.contracts import (
     EventType,
     PendingApproval,
     PermissionMode,
+    QueuedInstruction,
     SessionPage,
     SessionStatus,
     SessionUpdateRequest,
@@ -36,7 +39,8 @@ from cowork.coding.contracts import (
     WorkspaceModeOptions,
     WorkspaceUsagePage,
 )
-from cowork.coding.control_errors import StateConflict
+from cowork.coding.control_errors import CardNoLongerPending, StateConflict
+from cowork.db.scoped import ScopedSession
 from cowork.coding.control_models import TERMINAL_RUN_STATUSES, CodeTask, RunStatus, TaskRun
 from cowork.coding.control_service import ControlPlaneService
 from cowork.coding.control_store import ControlPlaneStore
@@ -64,6 +68,7 @@ from cowork.coding.service_delivery import CodingDeliveryOperations
 from cowork.coding.service_terminals import CodingTerminalOperations
 from cowork.coding.service_turns import CodingTurnOperations
 from cowork.coding.service_workspace_files import CodingWorkspaceFilesOperations
+from cowork.coding.project_activity import project_activity
 from cowork.coding.session_factory import CodingSessionFactory
 from cowork.coding.session_lifecycle import SessionLifecycleOperations
 from cowork.coding.shells import shell_inventory
@@ -102,9 +107,12 @@ class CodingService(
         workspaces: WorkspaceManager | None = None,
         control_store: ControlPlaneStore | None = None,
         expiry_interval_seconds: float = EXPIRY_INTERVAL_SECONDS,
+        factory_db_uri: str | None = None,
     ) -> None:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
+        #: The desktop's factory store, resolved once at start; None elsewhere.
+        self.factory_db_uri = factory_db_uri
         self.registry = registry or engine_registry
         self.store = store or CodingStore(root)
         self.workspaces = workspaces or WorkspaceManager(root)
@@ -133,8 +141,12 @@ class CodingService(
         )
         self.playbooks = PlaybookService(root, self.project_store, self.workspaces.git)
         self.skill_runtime = SkillRuntimeResolver(self.skill_library)
+        from cowork.factory.engine_branch_use import register_engine_service
+        from cowork.factory.worktree_ports import code_port_allocator
+
         self.project_workspaces = ProjectWorkspaceManager(
             self.workspaces, repository_credentials=local_repository_credentials, computer_id=self.control.local_computer.id,
+            ports=code_port_allocator(db_uri=factory_db_uri),
         )
         self.delivery = ProjectDeliveryService(self.workspaces.git)
         self._lock = threading.RLock()
@@ -145,14 +157,17 @@ class CodingService(
         self._maintenance_roots: dict[str, frozenset[Path]] = {}
         self.approvals = ApprovalBroker(
             self._approval_opened, self._approval_closed,
-            lambda session_id: self.store.load_session(session_id).command_approval_grants,
+            self._active_command_grants,
             is_read_only=lambda session_id: (
                 self.store.load_session(session_id).permission_mode == PermissionMode.read_only
             ),
-            on_refuse=lambda session_id, pending: self._emit(session_id, read_only_refusal(pending)),
+            on_refuse=lambda session_id, pending: self._emit(session_id, read_only_refusal(
+                pending, factory_reads_only=self.store.load_session(session_id).factory_reads_only,
+            )),
         )
         self.questions = QuestionBroker(self._question_opened, self._question_closed)
-        self.runtimes = RuntimeManager(root, self.registry, self._engine_request)
+        self.runtimes = RuntimeManager(root, self.registry, self._requests_for_session, factory_db_uri=factory_db_uri)
+        register_engine_service(self)
         self.retention = WorkspaceRetention(
             store=self.store,
             workspaces=self.workspaces,
@@ -205,7 +220,6 @@ class CodingService(
             self.get_session,
             self._emit,
             self._lock,
-            lambda session_id: session_id in self._running,
         )
         self.remote = RemoteExecutionCoordinator(
             self.control,
@@ -244,29 +258,22 @@ class CodingService(
             self.get_session,
             self._emit,
             self.run_next_queued,
+            self._deliver_pending_steer,
+            factory_db_uri=factory_db_uri,
         )
         sessions_by_run: dict[str, CodingSession] = {}
         for session in self.store.list_sessions():
-            try:
-                project = self.projects.get(session.project_id) if session.project_id else None
-            except (KeyError, ValueError) as exc:
-                logger.warning(
-                    "Coding task %s references an unavailable project %s: %s",
-                    session.id,
-                    session.project_id,
-                    exc,
-                )
-                project = None
             if session.computer_id in self.control.retired_local_computer_ids:
                 session.computer_id = self.control.local_computer.id
                 self.store.save_session(session, touch_updated_at=False)
-            snapshot = self.control.migrate_session(session, project)
+            snapshot = self.control.migrate_session(session, self.project_store)
             if not session.task_id or not session.run_id or not session.computer_id:
                 session.task_id = snapshot.task.id
                 session.run_id = snapshot.run.id
                 session.computer_id = snapshot.computer.id
                 session.runtime_epoch = snapshot.run.epoch
-                session.resource_ids = [item.resource_id for item in snapshot.workspaces]
+                if not session.resource_ids:
+                    session.resource_ids = [item.resource_id for item in snapshot.workspaces]
                 self.store.save_session(session, touch_updated_at=False)
             sessions_by_run[snapshot.run.id] = session
             self.project_workspaces.restore_ports(session.id, session.allocated_ports)
@@ -281,6 +288,15 @@ class CodingService(
             daemon=True,
         )
         self._expiry_thread.start()
+        from cowork.factory.engine_asks import EngineAsks
+        from cowork.factory.engine_events import EngineEventAdapter
+
+        self.engine_events = EngineEventAdapter(
+            db_uri=factory_db_uri, store=self.store,
+            observe_ask=EngineAsks(approvals=self.approvals, questions=self.questions).observe,
+        ) if factory_db_uri else None
+        if self.engine_events is not None:
+            self.engine_events.start()
 
     def _rebind_retired_local_projects(self) -> None:
         """Point project folders recorded against a retired local computer at the live one."""
@@ -400,7 +416,10 @@ class CodingService(
     def list_sessions(self, include_archived: bool = False) -> SessionPage:
         sessions = self.store.list_sessions()
         visible = sessions if include_archived else [item for item in sessions if not item.archived]
-        return SessionPage(items=[self._control_view(item) for item in visible])
+        ids = self.project_store.saved_ids((item.project_id, item.created_at) for item in visible if item.project_id)
+        return SessionPage(items=[
+            self._control_view(item, project_id=ids.get((item.project_id, item.created_at))) for item in visible
+        ])
 
     def get_session(self, session_id: str) -> CodingSession:
         try:
@@ -423,6 +442,15 @@ class CodingService(
             if run.computer_id != local_id:
                 continue
             session = sessions_by_run.get(run.id)
+            # A Factory start claims the task ID before its approval is consumed.
+            # Recovery runs before its adapter starts reading local events.
+            legacy_placeholder = (
+                session is not None and session.factory_owned and not session.workspace_path
+                and session.status in (SessionStatus.running, SessionStatus.interrupted)
+                and run.started_at is None and run.status not in TERMINAL_RUN_STATUSES
+            )
+            if (run.factory_start_pending or legacy_placeholder) and self._discard_unprepared_factory_start(run):
+                continue
             if run.status not in TERMINAL_RUN_STATUSES:
                 run = self.control.store.update_run(
                     run.id, lambda current: close_abandoned_local_run(current, local_id, session),
@@ -433,6 +461,19 @@ class CodingService(
                 self._record_startup_interruption(session, run)
             elif run.status in TERMINAL_RUN_STATUSES and session.status.value != run.status.value:
                 self.store.update_session(session.id, lambda current: finish_turn(current, SessionStatus(run.status.value)))
+
+    def _discard_unprepared_factory_start(self, run: TaskRun) -> bool:
+        from cowork.factory.engine_launch import recover_unprepared_engine_launch
+
+        if not self.factory_db_uri or not recover_unprepared_engine_launch(
+            db_uri=self.factory_db_uri, session_id=run.task_id, pending=run.factory_start_pending,
+        ):
+            return False
+        if not run.factory_start_pending:
+            self.control.store.update_run(run.id, lambda current: setattr(current, "factory_start_pending", True))
+        self.store.delete_session(run.task_id, missing_ok=True)
+        self.control.store.delete_task(run.task_id)
+        return True
 
     def _record_startup_interruption(self, session: CodingSession, run: TaskRun) -> None:
         message = "The app stopped before the task workspace was ready. Start the task again."
@@ -459,8 +500,13 @@ class CodingService(
             mark_interrupted,
         )
 
-    def _control_view(self, session: CodingSession) -> CodingSession:
+    def _control_view(self, session: CodingSession, *, project_id: str | None = None) -> CodingSession:
         """Project canonical Task Run state onto the compatibility session."""
+        session = self.skill_runtime.session_view(session)
+        if session.project_id:
+            project_id = project_id or self.project_store.resolve_saved_id(session.project_id, session.created_at)
+            if project_id != session.project_id:
+                session = session.model_copy(update={"project_id": project_id})
 
         if not session.run_id:
             return session
@@ -485,10 +531,19 @@ class CodingService(
             "last_error": run.last_error or session.last_error,
         })
 
+    def project_has_tasks(self, project_id: str, *, session: ScopedSession | None = None) -> bool:
+        try:
+            records = [*self.store.list_sessions(strict=True), *self.control.store.list_tasks(strict=True)]
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise StateConflict("Could not verify this project's coding tasks. Try again before removing it.") from exc
+        refs = ((item.project_id, item.created_at) for item in records if item.project_id)
+        return project_id in self.project_store.saved_ids(refs, session=session).values()
+
     def delete_project(self, project_id: str) -> None:
-        task_count = sum(1 for item in self.store.list_sessions() if item.project_id == project_id)
-        self.projects.delete(project_id, task_count)
-        self.playbooks.cleanup(project_id)
+        canonical_id = self.project_store.canonical_id(project_id)
+        with project_activity(canonical_id, deleting=True):
+            self.projects.delete(canonical_id, self.project_has_tasks(canonical_id))
+            self.playbooks.cleanup(canonical_id)
 
     def delete_session(self, session_id: str) -> None:
         session = self.get_session(session_id)
@@ -692,9 +747,15 @@ class CodingService(
             with self._maintenance_session(
                 session_id,
                 "Wait for the active turn to finish before changing task controls",
+                writes_workspace=False,
             ) as session:
                 if self.runtimes.terminal_is_running(session_id):
                     raise RuntimeError("Stop the task terminal before changing task controls")
+                if session.factory_reads_only and updates.permission_mode not in {None, PermissionMode.read_only}:
+                    # Factory starts an agent that writes no code in Read only. In
+                    # build task mode, nothing else keeps it from writing in a
+                    # project folder it works in place.
+                    raise ValueError("A Factory agent that writes no code stays Read only")
                 values = updates.model_dump(exclude_none=True)
                 # None is a real effort (the model's own default), so an explicit null clears it.
                 if "reasoning_effort" in updates.model_fields_set and updates.reasoning_effort is None:
@@ -705,6 +766,13 @@ class CodingService(
                 if getattr(next_permission, "value", next_permission) == "full_access":
                     values["network_access"] = True
                 self.runtimes.close_locked(session_id)
+                if self.engine_events is not None and self.engine_events.owns(session_id=session_id):
+                    from cowork.factory.engine_event_map import settings_event
+
+                    changed = settings_event(task=session, values=values)
+                    if changed is not None:
+                        self.store.append_event(session_id, changed, lambda current: self._apply_config_update(current, values))
+                        return self.store.load_session(session_id)
                 return self.store.update_session(
                     session_id,
                     lambda current: self._apply_config_update(current, values),
@@ -734,7 +802,7 @@ class CodingService(
         if not session.project_id or not session.task_id:
             raise WorkspaceError("This task is not linked to a Code Project")
         project = self.projects.get(session.project_id)
-        task = self.control.refresh_task_commands(session.task_id, project)
+        task = self.control.refresh_task_commands(session.task_id, project, project_store=self.project_store)
         self._push_commands_to_active_lease(session, task)
         # The snapshot holds only the resources in the task's scope, so its
         # commands are exactly the ones this task can be offered.
@@ -809,6 +877,8 @@ class CodingService(
         self.prepare_shutdown()
         self.runtimes.close_all()
         self._expiry_thread.join(timeout=1)
+        if self.engine_events is not None:
+            self.engine_events.close()
 
     def prepare_shutdown(self) -> int:
         """Checkpoint active turns before the desktop terminates the sidecar tree."""
@@ -816,58 +886,107 @@ class CodingService(
             active_sessions = list(self._running)
             for running in self._running.values():
                 running.cancel_requested = True
+            interrupted = self.turns.interrupt(active_sessions)
         for session_id in active_sessions:
             try:
                 try:
                     self.questions.cancel_session(session_id)
                 finally:
-                    self.approvals.cancel_session(session_id)
+                    self.approvals.cancel_session(session_id, shutdown=True)
             except Exception:
                 # Shutdown must continue releasing the remaining tasks and
                 # runtimes even if one persisted approval cannot be updated.
                 logger.exception("Could not cancel pending input while shutting down task %s", session_id)
-        return self.turns.interrupt(active_sessions)
+        return interrupted
+
+    def _require_active_approval_turn(self, *, session_id: str) -> None:
+        running = self._running.get(session_id)
+        if running is None or running.cancel_requested:
+            raise RuntimeError("This turn is no longer accepting approvals")
+
+    def _active_command_grants(self, session_id: str) -> list[str]:
+        # A request held behind a question may reach the broker after Stop.
+        # Check under the same lock Stop uses before consulting remembered rules.
+        with self._lock:
+            self._require_active_approval_turn(session_id=session_id)
+            return self.store.load_session(session_id).command_approval_grants
 
     def _approval_opened(self, session_id: str, pending: PendingApproval) -> None:
-        self._emit(
-            session_id,
-            CodingEvent(
-                type=EventType.approval,
-                title=pending.title,
-                text=pending.detail,
-                phase="pending",
-                data={
-                    "approvalId": pending.id,
-                    "kind": pending.kind,
-                    "cwd": pending.cwd,
-                    "risk": pending.risk,
-                    "scope": pending.scope,
-                    "allowSession": pending.allow_session,
-                },
-            ),
-            lambda current: self._open_approval(current, pending),
+        event = CodingEvent(
+            type=EventType.approval,
+            title=pending.title,
+            text=pending.detail,
+            phase="pending",
+            data=ApprovalRecordData(
+                approval_id=pending.id, kind=pending.kind, cwd=pending.cwd, risk=pending.risk, scope=pending.scope,
+                allow_session=pending.allow_session, command_only=pending.command_only,
+            ).record(),
         )
+        # A turn finishes and releases its slot under the same lock. The
+        # pending card must be written while this turn still owns the slot.
+        with self._lock:
+            self._require_active_approval_turn(session_id=session_id)
+            self._emit(session_id, event, lambda current: self._open_approval(current, pending))
 
     def _approval_closed(
-        self, session_id: str, pending: PendingApproval, decision: ApprovalDecision,
+        self, session_id: str, pending: PendingApproval, outcome: ApprovalOutcome,
         command_grant: str | None = None,
     ) -> None:
+        system_outcome = not isinstance(outcome, ApprovalDecision)
+
         def close_and_remember(current: CodingSession) -> None:
+            if current.pending_approval is None or current.pending_approval.id != pending.id:
+                if system_outcome:
+                    return
+                raise CardNoLongerPending("approval is no longer pending")
             self._close_approval(current)
             if command_grant and command_grant not in current.command_approval_grants:
                 current.command_approval_grants = [*current.command_approval_grants[-255:], command_grant]
 
-        self._emit(
-            session_id,
-            CodingEvent(
+        if outcome == "cancelled":
+            # Stop's own deny reads as a deny in the Chat. Its status tells the
+            # Factory's adapter that no one answered (EngineAsks._approval_resolved).
+            event = CodingEvent(
                 type=EventType.approval,
-                title="Approval resolved",
-                text=decision.value.replace("_", " ").capitalize(),
+                title=APPROVAL_RESOLVED,
+                text=ApprovalDecision.deny.value.capitalize(),
                 phase="completed",
-                data={"approvalId": pending.id, "decision": decision.value},
-            ),
-            close_and_remember,
-        )
+                data=ApprovalRecordData(
+                    approval_id=pending.id, decision=ApprovalDecision.deny.value, status="cancelled",
+                ).record(),
+                source_event_id=f"approval-cancelled:{pending.id}",
+            )
+        elif system_outcome:
+            # The desktop renders failed command results in the task's history.
+            # A completed approval is folded into the work it authorized.
+            event = CodingEvent(
+                type=EventType.command_result,
+                title=f"Approval {outcome}",
+                text={
+                    "expired": "The approval expired without an answer. Codex declined the requested action.",
+                    "withdrawn": "This approval is no longer active. The requested action was not approved.",
+                    "failed": "Cowork could not start the approval timer. The requested action was not approved.",
+                }[outcome],
+                phase="failed",
+                data=ApprovalRecordData(approval_id=pending.id, status=outcome).record(),
+                source_event_id=f"approval-{outcome}:{pending.id}",
+            )
+        else:
+            event = CodingEvent(
+                type=EventType.approval,
+                title=APPROVAL_RESOLVED,
+                text=outcome.value.replace("_", " ").capitalize(),
+                phase="completed",
+                data=ApprovalRecordData(approval_id=pending.id, decision=outcome.value).record(),
+            )
+        try:
+            self._emit(session_id, event, close_and_remember)
+        except OSError:
+            if not system_outcome:
+                raise
+            # append_event can write history before saving the cleared card.
+            # The source_event_id makes one retry safe at either point.
+            self._emit(session_id, event, close_and_remember)
 
     def _emit(
         self,
@@ -880,7 +999,9 @@ class CodingService(
             self.control.sync_session(self.store.load_session(session_id))
         except InvalidRunTransition as exc:
             logger.error("Could not synchronize Task Run state for coding task %s: %s", session_id, exc)
-        except (KeyError, StateConflict):
+        except (KeyError, StateConflict, OSError):
+            # The event and session are already durable. The next event
+            # reconciles the Task Run against the latest saved session.
             logger.exception("Could not synchronize Task Run state for coding task %s", session_id)
         return stored
 
@@ -892,7 +1013,7 @@ class CodingService(
     @staticmethod
     def _close_approval(session: CodingSession) -> None:
         session.pending_approval = None
-        if session.status == SessionStatus.awaiting_approval:
+        if session.status == SessionStatus.awaiting_approval and session.pending_question is None:
             session.status = SessionStatus.running
 
     @staticmethod
@@ -928,8 +1049,10 @@ class CodingService(
         active_turn_error: str,
         *,
         touches_source: bool = False,
+        fork_while_awaiting_approval: bool = False,
+        writes_workspace: bool = True,
     ) -> Iterator[CodingSession]:
-        """Reserve an idle task for a potentially slow lifecycle operation.
+        """Reserve a task for a potentially slow lifecycle operation.
 
         The reservation also covers every folder the operation may change that
         another task can work in: an in-place task's folders, and the source
@@ -938,7 +1061,16 @@ class CodingService(
         """
         with self._lock:
             session = self.get_session(session_id)
-            if session_id in self._running:
+            running = self._running.get(session_id)
+            if fork_while_awaiting_approval and session.pending_approval is not None:
+                if (
+                    session.engine_id != "codex" or self._is_remote(session)
+                    or session.status != SessionStatus.awaiting_approval or not session.engine_session_id
+                    or session.pending_question is not None
+                    or running is None or running.cancel_requested
+                ):
+                    raise RuntimeError(active_turn_error)
+            elif running is not None:
                 raise RuntimeError(active_turn_error)
             if session_id in self._maintenance:
                 raise RuntimeError("This coding task is already being updated")
@@ -949,7 +1081,11 @@ class CodingService(
             self._maintenance.add(session_id)
             self._maintenance_roots[session_id] = roots
         try:
-            yield session
+            from cowork.factory.engine_branch_use import engine_workspace_use
+
+            # Only an operation that writes the folder needs the branch's worktree.
+            with engine_workspace_use(db_uri=self.factory_db_uri if writes_workspace else None, task=session):
+                yield session
         finally:
             with self._lock:
                 self._maintenance.discard(session_id)
@@ -959,9 +1095,16 @@ class CodingService(
 _coding_service_lock = threading.Lock()
 
 
+def desktop_coding_root() -> Path:
+    """The desktop's Code store, shared by its runtime and pre-start readers."""
+    return Path(get_app_settings().coding.root_dir)
+
+
 @lru_cache(maxsize=1)
 def _cached_coding_service() -> CodingService:
-    return CodingService(Path(get_app_settings().coding.root_dir))
+    from cowork.factory.engine_mcp import desktop_engine_store
+
+    return CodingService(desktop_coding_root(), factory_db_uri=desktop_engine_store())
 
 
 def get_coding_service() -> CodingService:
@@ -970,6 +1113,44 @@ def get_coding_service() -> CodingService:
     # that marks the other's local computer offline.
     with _coding_service_lock:
         return _cached_coding_service()
+
+
+def desktop_project_has_tasks(project_id: str, session: ScopedSession) -> bool:
+    """A chat-only desktop can delete a Project without starting a coding runtime."""
+    root = desktop_coding_root()
+    for directory in (root / "sessions", root / "control"):
+        try:
+            directory.stat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise StateConflict("Could not verify this project's coding tasks. Try again before removing it.") from exc
+        break
+    else:
+        return False
+    return get_coding_service().project_has_tasks(project_id, session=session)
+
+
+def running_coding_service() -> CodingService | None:
+    """The coding service when this process already started it, else None.
+
+    For a caller that changes the Code store only when it is there, such as
+    a records delete, which must not start a runtime to remove a task.
+    """
+    with _coding_service_lock:
+        if not _cached_coding_service.cache_info().currsize:
+            return None
+        return _cached_coding_service()
+
+
+def close_cached_coding_service() -> None:
+    """A server that never served Code mode has no coding runtime to close."""
+    with _coding_service_lock:
+        if not _cached_coding_service.cache_info().currsize:
+            return
+        service = _cached_coding_service()
+        _cached_coding_service.cache_clear()
+    service.close_all()
 
 
 get_coding_service.cache_clear = _cached_coding_service.cache_clear  # type: ignore[attr-defined]

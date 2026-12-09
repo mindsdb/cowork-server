@@ -1,0 +1,415 @@
+"""Exercise the native, nonrecursive watcher and the counts a reconnecting Library reads."""
+
+import asyncio
+import sqlite3
+from contextlib import asynccontextmanager, suppress
+from uuid import uuid4
+
+import pytest
+from sqlalchemy.exc import OperationalError
+
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory import library_watcher
+from cowork.factory.library import get_page, write_page
+from cowork.factory.library_action_contracts import LibraryActionRequest
+from cowork.factory.library_actions import apply_action, undo_action
+from cowork.factory.lineage import run_factory_migrations
+
+
+async def _until(check, *, timeout=5):
+    async with asyncio.timeout(timeout):
+        while not check():
+            await asyncio.sleep(0.04)
+
+
+@asynccontextmanager
+async def _running(*, home):
+    task = asyncio.create_task(library_watcher.watch_library(db_uri=home.db_uri))
+    try:
+        await _until(lambda: home.db_uri in library_watcher._active, timeout=30)
+        watcher = library_watcher._active[home.db_uri]
+        await _until(lambda: bool(watcher.entries or watcher.stops), timeout=30)
+        yield watcher
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.fixture
+def watched_home(factory_home, monkeypatch):
+    memory = factory_home.home / "memory"
+    memory.mkdir()
+    monkeypatch.setenv("COWORK_MEMORY_DIR", str(memory))
+    monkeypatch.setenv("COWORK_FACTORY_OWNER_USER_ID", "owner")
+    get_app_settings.cache_clear()
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    return factory_home
+
+
+def _page(*, home, project="alpha", kind="findings"):
+    written = write_page(db_uri=home.db_uri, owner_user_id="owner", project_id=project,
+                         session_id="start-12", flow_agent="start_work", harness="claude_code",
+                         work_item_id="wi_12", kind=kind, title=f"Clock test {kind}", markdown="original")
+    ((relative,),) = home.rows(sql="SELECT path FROM library_pages WHERE page_id=?", parameters=(written.page_id,))
+    return written.page_id, home.home / "library" / project / relative
+
+
+def _versions(*, home, page_id):
+    return home.rows(sql="SELECT version FROM page_versions WHERE page_id=? ORDER BY version", parameters=(page_id,))
+
+
+@pytest.mark.asyncio
+async def test_native_editor_save_and_new_folder_open_only_registered_names(watched_home, monkeypatch):
+    home = watched_home
+    page, path = _page(home=home)
+    seen = []
+    check_page = library_watcher.check_page_file
+
+    def observed_check(*, db_uri, page_id, notify):
+        seen.append(page_id)
+        return check_page(db_uri=db_uri, page_id=page_id, notify=notify)
+
+    monkeypatch.setattr(library_watcher, "check_page_file", observed_check)
+    async with _running(home=home) as watcher:
+        await _until(lambda: bool(seen))
+        seen.clear()
+        checkout = path.parent / "checkout"
+        checkout.mkdir()
+        (checkout / "nested.md").write_text("unregistered")
+        (path.parent / "notes.md").write_text("unregistered")
+        images = path.parent.parent / "images"
+        images.mkdir()
+        (images / "plot.png").write_bytes(b"image")
+        await _until(lambda: {"checkout", "notes.md"} <= watcher.entries[path.parent])
+        assert seen == []
+        assert _versions(home=home, page_id=page) == [(1,)]
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text("atomic edit")
+        tmp.replace(path)
+        await _until(lambda: _versions(home=home, page_id=page) == [(1,), (2,)])
+        second, second_path = _page(home=home, kind="plan")
+        second_path.write_text("new folder edit")
+        await _until(lambda: _versions(home=home, page_id=second) == [(1,), (2,)])
+        assert _versions(home=home, page_id=page) == [(1,), (2,)]
+        assert seen and set(seen) <= {page, second}
+
+
+@pytest.mark.asyncio
+async def test_bulk_trash_and_undo_refresh_watched_pages_and_recover_outside_edits(watched_home):
+    home = watched_home
+    pages = [_page(home=home, kind=kind) for kind in ("findings", "plan")]
+    request = LibraryActionRequest(
+        request_id=uuid4(), project_id="alpha", action="trash",
+        pages=[{"page_id": page, "head_version": 1} for page, _ in pages],
+    )
+    async with _running(home=home) as watcher:
+        await _until(lambda: all(watcher.pages.get(path) == page for page, path in pages))
+        apply_action(db_uri=home.db_uri, owner="owner", request=request)
+        await _until(lambda: all(path not in watcher.pages for _, path in pages))
+        for page, path in pages:
+            path.write_text("edited in Trash")
+            assert _versions(home=home, page_id=page) == [(1,)]
+        undo_action(db_uri=home.db_uri, owner="owner", project="alpha", action_id=request.request_id)
+        await _until(lambda: all(_versions(home=home, page_id=page) == [(1,), (2,)] for page, _ in pages))
+        for page, path in pages:
+            assert watcher.pages[path] == page
+            assert get_page(db_uri=home.db_uri, owner_user_id="owner", page_id=page).body_markdown == "edited in Trash"
+
+
+@pytest.mark.asyncio
+async def test_watch_resumes_when_a_registered_folder_returns_and_the_store_writer_clears(watched_home, monkeypatch):
+    home = watched_home
+    page, path = _page(home=home)
+    away = home.home / "folder-away"
+    path.parent.rename(away)
+    check = library_watcher.check_page_file
+    blocked = []
+
+    def busy_once(*, db_uri, page_id, notify):
+        if not blocked:
+            blocked.append(page_id)
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise OperationalError(None, None, error)
+        return check(db_uri=db_uri, page_id=page_id, notify=notify)
+
+    monkeypatch.setattr(library_watcher, "check_page_file", busy_once)
+    task = asyncio.create_task(library_watcher.watch_library(db_uri=home.db_uri))
+    try:
+        await _until(lambda: home.db_uri in library_watcher._active, timeout=30)
+        watcher = library_watcher._active[home.db_uri]
+        await _until(lambda: path.parent in watcher.missing_page_folders, timeout=30)
+        (away / path.name).write_text("edited outside while the folder was away")
+        away.rename(path.parent)
+        await _until(lambda: len(_versions(home=home, page_id=page)) == 2)
+        assert blocked == [page]
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_only_over_limit_project_stops_once_memory_stays_live_and_restart_recovers(watched_home, monkeypatch):
+    home = watched_home
+    page, path = _page(home=home)
+    other, other_path = _page(home=home, project="beta")
+    monkeypatch.setattr(library_watcher, "LIBRARY_WATCH_ENTRY_LIMIT", 2)
+    slot = home.home / "memory" / "rules.md"
+    def slot_count():
+        return home.rows(sql="SELECT count(*) FROM factory_memory_slot_versions WHERE slot='rules'")[0][0]
+
+    async with _running(home=home) as watcher:
+        (path.parent / "one").touch()
+        await _until(lambda: len(watcher.entries.get(path.parent, ())) == 2)
+        assert library_watcher.watcher_status(db_uri=home.db_uri, owner="owner", project_id="alpha") is None
+        (path.parent / ".second").touch()
+        await _until(lambda: path.parent not in watcher.roots and "alpha" in watcher.stops)
+        status = library_watcher.watcher_status(db_uri=home.db_uri, owner="owner", project_id="alpha")
+        assert status and (status.entries, status.largest_folder) == (3, "findings")
+        assert library_watcher.watcher_status(db_uri=home.db_uri, owner="another", project_id="alpha") is None
+        assert library_watcher.watcher_status(db_uri=home.db_uri, owner="owner", project_id="beta") is None
+        path.write_text("edit while stopped")
+        slot.write_text("outside slot edit")
+        other_path.write_text("edit in other project")
+        await _until(lambda: slot_count() == 1 and len(_versions(home=home, page_id=other)) == 2)
+        assert _versions(home=home, page_id=page) == [(1,)]
+        assert get_page(db_uri=home.db_uri, owner_user_id="owner", page_id=page).body_markdown == "edit while stopped"
+        (path.parent / ".second").unlink()
+        (path.parent / "one").unlink()
+        assert home.rows(sql="""SELECT source, project_id, json_extract(data,'$.entries'),
+                         json_extract(data,'$.largest_folder') FROM factory_events WHERE kind='library.watcher_stopped'""") == [
+            ("sidecar", "alpha", 3, "findings")]
+    slot.write_text("offline slot edit")
+    async with _running(home=home) as restarted:
+        assert restarted.stops == {}
+        await _until(lambda: slot_count() == 2)
+        path.write_text("watch resumed")
+        await _until(lambda: len(_versions(home=home, page_id=page)) == 3)
+
+
+def _configured(*, home, monkeypatch, initial=()):
+    def subscription(*_, **__):
+        yield set(initial)
+        while True:
+            yield set()
+
+    monkeypatch.setattr(library_watcher, "watch", subscription)
+    watcher = library_watcher.LibraryWatcher(db_uri=home.db_uri)
+    watcher._configure()
+    return watcher
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_snapshot_and_older_events_never_stop_a_project_below_the_limit(watched_home, monkeypatch, replacement):
+    home = watched_home
+    page, path = _page(home=home)
+    monkeypatch.setattr(library_watcher, "LIBRARY_WATCH_ENTRY_LIMIT", 2)
+    folder = path.parent
+    if replacement:
+        watcher = _configured(home=home, monkeypatch=monkeypatch)
+        watcher.replaced_roots.add(folder)
+    else:
+        watcher = library_watcher.LibraryWatcher(db_uri=home.db_uri)
+
+    def subscribe(*_, **__):
+        transient = folder / "scratch"
+        transient.touch()
+        first_batch = {(library_watcher.Change.added, str(transient))}
+        transient.unlink()
+        (folder / "permanent").touch()
+        yield first_batch
+        while True:
+            yield set()
+
+    monkeypatch.setattr(library_watcher, "watch", subscribe)
+    watcher._configure()
+    assert watcher.entries[folder] == {path.name, "permanent"}
+    assert watcher.stops == {}
+    assert _versions(home=home, page_id=page) == [(1,)]
+
+
+def test_case_only_rename_matches_the_volume_and_leaves_distinct_files_alone(watched_home, monkeypatch):
+    home = watched_home
+    page, path = _page(home=home)
+    watcher = _configured(home=home, monkeypatch=monkeypatch)
+    alternate = path.with_name(path.name.upper())
+    on_same_volume_name = alternate.exists()
+    if on_same_volume_name:
+        path.rename(alternate)
+    alternate.write_text("outside edit")
+    watcher._process(changes={(library_watcher.Change.modified, str(alternate))})
+    assert len(_versions(home=home, page_id=page)) == (2 if on_same_volume_name else 1)
+    if on_same_volume_name:
+        alternate.write_text("later edit")
+        watcher._process(changes={(library_watcher.Change.modified, str(alternate))})
+        assert len(_versions(home=home, page_id=page)) == 3
+
+
+def test_batch_keeps_latest_observed_body_and_only_notifies_for_a_state_change(watched_home, monkeypatch):
+    home = watched_home
+    page, path = _page(home=home)
+    watcher = _configured(home=home, monkeypatch=monkeypatch)
+    wakes = []
+    monkeypatch.setattr(library_watcher.notifier_for(db_uri=home.db_uri), "publish_state_change", lambda: wakes.append(1))
+    for body in ("first completed save", "second completed save"):
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(body)
+        temporary.replace(path)
+    event = {(library_watcher.Change.modified, str(path))}
+    watcher._process(changes=event)
+    watcher._process(changes=event)
+    assert get_page(db_uri=home.db_uri, owner_user_id="owner", page_id=page).body_markdown == "second completed save"
+    assert _versions(home=home, page_id=page) == [(1,), (2,)]
+    assert wakes == [1]
+    path.write_bytes(b"\xff")
+    watcher._process(changes=event)
+    watcher._process(changes=event)
+    assert wakes == [1, 1]
+    path.write_text("second completed save")
+    watcher._process(changes=event)
+    assert wakes == [1, 1, 1]
+
+
+def test_missing_notifications_recover_registered_edits_and_direct_counts(watched_home, monkeypatch):
+    home = watched_home
+    page, path = _page(home=home)
+    watcher = _configured(home=home, monkeypatch=monkeypatch)
+    assert watcher.entries[path.parent] == {path.name}
+    monkeypatch.setattr(library_watcher, "LIBRARY_WATCH_ENTRY_LIMIT", 2)
+    direct = path.parent / "checkout"
+    direct.mkdir()
+    (direct / "nested").write_text("ignored")
+    path.write_text("missed native event")
+    watcher._audit(now=1)
+    assert watcher.entries[path.parent] == {path.name, "checkout"}
+    assert _versions(home=home, page_id=page) == [(1,), (2,)]
+
+    def unexpected_listing(*args, **kwargs):
+        pytest.fail("An idle folder was enumerated")
+
+    with monkeypatch.context() as quiet:
+        quiet.setattr(library_watcher, "dir_scandir", unexpected_listing)
+        watcher._audit(now=10)
+    (path.parent / "another").touch()
+    watcher._audit(now=31)
+    assert watcher.stops["alpha"].entries == 3
+
+
+def test_transient_open_retries_the_registered_file_and_terminal_refusals_stay_quiet(watched_home, monkeypatch):
+    import errno
+
+    home = watched_home
+    page, path = _page(home=home)
+    watcher = _configured(home=home, monkeypatch=monkeypatch)
+    event = {(library_watcher.Change.modified, str(path))}
+    path.write_text("recover when reopened")
+    with monkeypatch.context() as busy:
+        def exhausted(**_):
+            raise OSError(errno.EMFILE, "temporarily out of handles")
+        busy.setattr(library_watcher, "check_page_file", exhausted)
+        watcher._process(changes=event)
+        first = watcher.retry_files[path][1]
+        watcher._process(changes=event)
+        assert watcher.retry_files[path][1] > first
+    watcher._process(changes=event)
+    assert path not in watcher.retry_files
+    assert _versions(home=home, page_id=page) == [(1,), (2,)]
+    path.write_bytes(b"\xff")
+    watcher._process(changes=event)
+    assert path not in watcher.retry_files
+
+
+def test_registration_wakes_only_its_store_and_skips_stopped_projects(watched_home, monkeypatch):
+    home = watched_home
+    _, path = _page(home=home)
+    watcher = _configured(home=home, monkeypatch=monkeypatch)
+    watcher.stops["alpha"] = library_watcher.WatcherStopStatus(entries=10_001, largest_folder="findings")
+    other = library_watcher.LibraryWatcher(db_uri="sqlite:///" + str(home.home / "other.db"))
+    monkeypatch.setitem(library_watcher._active, home.db_uri, watcher)
+    monkeypatch.setitem(library_watcher._active, other.db_uri, other)
+    library_watcher.refresh_watch_targets(db_uri=home.db_uri, path=path)
+    assert not watcher.refresh.is_set() and not other.refresh.is_set()
+    library_watcher.refresh_watch_targets(db_uri=home.db_uri)
+    assert watcher.refresh.is_set() and not other.refresh.is_set()
+
+
+def test_idle_audit_has_a_bounded_fair_rotation(watched_home, monkeypatch):
+    from collections import deque
+
+    watcher = _configured(home=watched_home, monkeypatch=monkeypatch)
+    folder = next(iter(watcher.roots))
+    paths = [folder / f"registered-{n}" for n in range(1000)]
+    watcher.audit_files = deque(paths)
+    watcher.file_stamps.update(dict.fromkeys(paths))
+    inspected = []
+
+    def absent(*, folder, name):
+        inspected.append(folder.path / name)
+        return None
+
+    monkeypatch.setattr(library_watcher, "child_stamp", absent)
+    watcher._audit(now=1)
+    assert inspected == paths[:32]
+    watcher._audit(now=2)
+    assert inspected == paths[:64]
+
+
+def test_refused_root_does_not_reconfigure_other_live_watches(watched_home, monkeypatch):
+    import errno
+    from contextlib import contextmanager
+
+    home = watched_home
+    _, first = _page(home=home)
+    second_page, second = _page(home=home, project="beta")
+    watcher = _configured(home=home, monkeypatch=monkeypatch)
+    open_root = watcher._page_folder
+
+    @contextmanager
+    def open_available_folder(*, folder):
+        if folder == first.parent:
+            raise OSError(errno.EACCES, "folder is not readable")
+        with open_root(folder=folder) as pinned:
+            yield pinned
+
+    with monkeypatch.context() as patch:
+        patch.setattr(watcher, "_page_folder", open_available_folder)
+        second.write_text("another live folder")
+        for tick in (1, 2):
+            watcher._audit(now=tick)
+        assert watcher.unavailable_roots == {first.parent}
+        assert not watcher.refresh.is_set()
+        assert _versions(home=home, page_id=second_page) == [(1,), (2,)]
+    watcher._audit(now=3)
+    assert watcher.refresh.is_set()
+    assert watcher.replaced_roots == {first.parent}
+
+
+@pytest.mark.skipif(library_watcher.os.name == "nt", reason="a backslash is a POSIX filename character")
+def test_configured_library_and_adopted_project_may_have_a_backslash(watched_home, factory_work_item_project, monkeypatch):
+    from uuid import UUID
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.factory.write_path import write_transaction
+    from cowork.models.project import Project
+
+    home = watched_home
+    configured = home.home / "library\\files"
+    adopted = home.home / "adopted\\project"
+    tier = adopted / ".anton" / "memory"
+    tier.mkdir(parents=True)
+    monkeypatch.setenv("COWORK_LIBRARY_DIR", str(configured))
+    get_app_settings.cache_clear()
+    with write_transaction(db_uri=home.db_uri) as session:
+        project = session.get_one(Project, UUID(factory_work_item_project))
+        project.path = str(adopted)
+    page, default_path = _page(home=home)
+    path = configured / default_path.relative_to(home.home / "library")
+    watcher = _configured(home=home, monkeypatch=monkeypatch)
+    assert tier in watcher.roots and path.parent in watcher.roots
+    path.write_text("ordinary page")
+    slot = tier / "rules.md"
+    slot.write_text("ordinary slot")
+    watcher._process(changes={(library_watcher.Change.modified, str(path)), (library_watcher.Change.added, str(slot))})
+    assert len(_versions(home=home, page_id=page)) == 2
+    assert home.rows(sql="SELECT slot,version FROM factory_memory_slot_versions") == [("rules", 1)]

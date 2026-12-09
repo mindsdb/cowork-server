@@ -3,9 +3,13 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
+from cowork.factory.input_contracts import EngineSubmission
+from cowork.factory.engine_branch_use import engine_workspace_use
+from cowork.factory.prompt_origins import save_engine_input
 from cowork.coding.context import EngineFailure, classify_engine_failure, safe_engine_error
 from cowork.coding.contracts import CodingEvent, CodingSession, EventType, SessionStatus
 from cowork.coding.engines.base import (
@@ -39,16 +43,18 @@ class RunningTurn:
     interruption_requested: bool = False
     # Reserves a new task while its workspace prepares, before any engine exists.
     preparing: bool = False
+    # A /compact's turn, which the engine refuses to steer.
+    compaction: bool = False
     # The task was deleted while preparing; its thread releases what it made.
     delete_requested: threading.Event = field(default_factory=threading.Event)
-    pending_steers: list[tuple[str, tuple[EngineInputReference, ...]]] = field(default_factory=list)
+    pending_steers: list[tuple[str, tuple[EngineInputReference, ...], EngineSubmission | None]] = field(default_factory=list)
 
     def route_steer(
         self,
         prompt: str,
         attachments: tuple[EngineInputReference, ...],
         *,
-        require_ready: bool,
+        require_ready: bool, factory_input: EngineSubmission | None = None,
     ) -> tuple[EngineSession | None, str]:
         """Resolve a steer against the runtime state without leaking its startup race."""
         if require_ready and (self.engine is None or not self.turn_id):
@@ -57,7 +63,7 @@ class RunningTurn:
             if self.engine is None:
                 raise RuntimeError("Coding agent state is inconsistent")
             return self.engine, self.turn_id
-        self.pending_steers.append((prompt, attachments))
+        self.pending_steers.append((prompt, attachments, factory_input))
         return None, ""
 
 
@@ -161,6 +167,8 @@ class TurnExecutor:
         get_session: Callable[[str], CodingSession],
         emit: Callable[..., CodingSession],
         run_next_queued: Callable[[str, EngineCredentials], CodingSession],
+        deliver_pending_steer: Callable[[CodingSession, EngineSession, str, str, tuple[EngineInputReference, ...], EngineSubmission | None], None],
+        factory_db_uri: str | None = None,
     ) -> None:
         self._runtimes = runtimes
         self._store = store
@@ -169,6 +177,8 @@ class TurnExecutor:
         self._get_session = get_session
         self._emit = emit
         self._run_next_queued = run_next_queued
+        self._deliver_pending_steer = deliver_pending_steer
+        self._factory_db_uri = factory_db_uri
 
     def execute(
         self,
@@ -179,14 +189,18 @@ class TurnExecutor:
         attachments: tuple[EngineInputReference, ...] = (),
         review: bool = False,
         goal_resume: bool = False,
+        *, factory_input: EngineSubmission | None = None,
+        compaction: bool = False,
     ) -> None:
         engine_session: EngineSession | None = None
         turn_id = ""
         finished_status: SessionStatus | None = None
         reservation_released = False
         model = ""
+        branch_use = ExitStack()
         try:
             session = self._get_session(session_id)
+            branch_use.enter_context(engine_workspace_use(db_uri=self._factory_db_uri, task=session))
             model = session.model
             engine_session = self._runtimes.open(session, credentials)
             self._store.update_session(
@@ -201,34 +215,43 @@ class TurnExecutor:
                 goal_objective,
                 review,
                 goal_resume,
+                compaction,
             )
-            self._store.update_session(
-                session_id,
-                lambda current: record_active_turn(current, turn_id),
-            )
-            cancel_requested, pending_steers = self._activate_turn(session_id, turn_id)
+            if factory_input and self._factory_db_uri:
+                save_engine_input(db_uri=self._factory_db_uri, session_id=session_id, submission=factory_input,
+                                  turn_id=turn_id, prompt=prompt)
+            cancel_requested, pending_steers = self._activate_turn(session, turn_id, compaction=compaction)
             if cancel_requested:
                 engine_session.cancel(turn_id)
             else:
-                for pending_prompt, pending_attachments in pending_steers:
-                    engine_session.steer(turn_id, pending_prompt, pending_attachments)
+                for pending_prompt, pending_attachments, pending_origin in pending_steers:
+                    self._deliver_pending_steer(session, engine_session, turn_id, pending_prompt, pending_attachments, pending_origin)
 
-            status, terminal_event, error_text = self._collect_events(session_id, engine_session, turn_id)
-            if self._interruption_requested(session_id):
-                status = SessionStatus.interrupted
-                terminal_event = None
-            finished_status = status
-            finish: Callable[[CodingSession], None] = lambda current: finish_turn(current, status)
-            if status == SessionStatus.failed and terminal_event is not None:
-                failure = classify_engine_failure(error_text or terminal_event.text, credentials, model)
-                terminal_event = terminal_event.model_copy(
-                    update={"text": failure.message, "data": {**terminal_event.data, **failure.event_data()}},
-                )
-                finish = lambda current: fail_turn(current, False, failure.message)
-            # Make the terminal status and turn-slot release one observable
-            # transition. Otherwise the UI can see "Completed" and offer
-            # fork/archive immediately while the reservation still rejects it.
+            status, terminal_event, error_text = self._collect_events(
+                session_id, engine_session, turn_id, start_recorded=session.factory_owned,
+            )
             with self._state_lock:
+                if self._interruption_requested(session_id):
+                    status = SessionStatus.interrupted
+                    terminal_event = None
+                elif session.factory_owned:
+                    # The engine can report "completed" after the user pressed Stop.
+                    # Keep the resolved outcome available when Factory replays this turn.
+                    if terminal_event is None:
+                        terminal_event = CodingEvent(type=EventType.session, title="Turn finished", turn_id=turn_id,
+                                                     phase="completed")
+                    terminal_event.data = {**terminal_event.data, "factory_terminal_status": status.value}
+                finished_status = status
+                finish: Callable[[CodingSession], None] = lambda current: finish_turn(current, status)
+                if status == SessionStatus.failed and terminal_event is not None:
+                    failure = classify_engine_failure(error_text or terminal_event.text, credentials, model)
+                    terminal_event = terminal_event.model_copy(
+                        update={"text": failure.message, "data": {**terminal_event.data, **failure.event_data()}},
+                    )
+                    finish = lambda current: fail_turn(current, False, failure.message)
+                # Make the terminal status and turn-slot release one observable
+                # transition. Otherwise the UI can see "Completed" and offer
+                # fork/archive immediately while the reservation still rejects it.
                 if terminal_event is not None:
                     self._emit(session_id, terminal_event, finish)
                 else:
@@ -243,7 +266,7 @@ class TurnExecutor:
                         # state is no longer safe to reuse. Closing the owned
                         # runtime also terminates commands that could otherwise
                         # continue after Cowork has marked the turn failed.
-                        self._runtimes.close_session(session_id)
+                        self._runtimes.close_session(session_id, expected_runtime=engine_session)
                     except Exception:
                         # Preserve the original, user-visible turn failure. A
                         # Codex adapter has its own process watchdog as the
@@ -258,8 +281,9 @@ class TurnExecutor:
             if not reservation_released:
                 with self._state_lock:
                     self._running.pop(session_id, None)
-            if engine_session is not None:
-                self._runtimes.discard_if_closed(session_id, engine_session)
+            with branch_use:
+                if engine_session is not None:
+                    self._runtimes.discard_if_closed(session_id, engine_session)
             if finished_status == SessionStatus.completed:
                 self._continue_queue(session_id, credentials)
 
@@ -295,14 +319,29 @@ class TurnExecutor:
 
     def _activate_turn(
         self,
-        session_id: str,
+        session: CodingSession,
         turn_id: str,
-    ) -> tuple[bool, list[tuple[str, tuple[EngineInputReference, ...]]]]:
+        *, compaction: bool,
+    ) -> tuple[bool, list[tuple[str, tuple[EngineInputReference, ...], EngineSubmission | None]]]:
+        def activate(current: CodingSession) -> None:
+            record_active_turn(current, turn_id)
+
         with self._state_lock:
-            reserved = self._running.get(session_id)
-            if reserved is None:
-                raise RuntimeError("coding turn was cancelled before it started")
+            reserved = self._running.get(session.id)
+            if reserved is None or reserved.interruption_requested:
+                # The native start may return after shutdown checkpointed this
+                # task. The exception path closes the runtime without reopening it.
+                raise RuntimeError("coding turn was interrupted before it started")
             reserved.turn_id = turn_id
+            if session.factory_owned:
+                # Some engines return the turn ID without sending turn/started.
+                # Stop now must see the same ID that cancel() will validate.
+                self._store.append_event(session.id, CodingEvent(
+                    type=EventType.session, title="Agent started", phase="started", turn_id=turn_id,
+                    data={"command": "compact"} if compaction else {},
+                ), activate)
+            else:
+                self._store.update_session(session.id, activate)
             return reserved.cancel_requested, list(reserved.pending_steers)
 
     @staticmethod
@@ -313,7 +352,10 @@ class TurnExecutor:
         goal_objective: str | None,
         review: bool,
         goal_resume: bool,
+        compaction: bool,
     ) -> str:
+        if compaction:
+            return engine_session.start_compaction()
         if goal_resume:
             return engine_session.resume_goal()
         if goal_objective:
@@ -327,6 +369,7 @@ class TurnExecutor:
         session_id: str,
         engine_session: EngineSession,
         turn_id: str,
+        *, start_recorded: bool,
     ) -> tuple[SessionStatus, CodingEvent | None, str]:
         """Stream the turn's events; return its terminal status, the terminal event and the last error text."""
         buffer = EventBuffer(lambda event: self._emit(session_id, event))
@@ -334,11 +377,14 @@ class TurnExecutor:
         terminal_event: CodingEvent | None = None
         error_text = ""
         for event in engine_session.events(turn_id):
+            if (start_recorded and event.type == EventType.session and event.title == "Agent started"
+                    and event.phase == "started" and event.turn_id in (None, turn_id)):
+                continue
             if event.type == EventType.session and event.data.get("status"):
                 final_status = str(event.data["status"])
                 terminal_event = event
             else:
-                if event.type == EventType.error and event.text:
+                if event.type == EventType.error and event.text and event.data.get("willRetry") is not True:
                     error_text = event.text
                 buffer.add(event)
         buffer.flush()
@@ -376,7 +422,10 @@ class TurnExecutor:
 
     def _continue_queue(self, session_id: str, credentials: EngineCredentials) -> None:
         try:
-            self._run_next_queued(session_id, credentials)
+            # An approval answered during a fork can finish the parent turn
+            # before the fork releases its maintenance reservation.
+            with self._runtimes.session_lock(session_id):
+                self._run_next_queued(session_id, credentials)
         except Exception as exc:  # noqa: BLE001 - queued work must fail visibly without killing the worker.
             self._emit(
                 session_id,

@@ -5,6 +5,8 @@ from typing import Any
 
 REDACTED = "[redacted]"
 MAX_SANITIZED_CHARS = 128 * 1024
+MAX_SANITIZED_ITEMS = 100
+MAX_SANITIZED_STRING_CHARS = 8_192
 MAX_REDACTION_INPUT_CHARS = 256 * 1024
 _SENSITIVE_KEY_WORDS = r"(?:authorization|api.?key|token|password|secret|credential|cookie)"
 _SENSITIVE_KEY = re.compile(_SENSITIVE_KEY_WORDS, re.IGNORECASE)
@@ -30,7 +32,15 @@ def redact_text(value: str, secrets: tuple[str, ...] = ()) -> str:
 
 def sanitize(value: object) -> Any:
     """Bound and redact untrusted engine payloads before persistence or UI."""
-    return _sanitize(value, 0, [MAX_SANITIZED_CHARS])
+    sanitized, _ = sanitize_with_remaining_budget(value)
+    return sanitized
+
+
+def sanitize_with_remaining_budget(value: object) -> tuple[Any, int]:
+    """Return the normal redacted payload and its unused aggregate budget."""
+    budget = [MAX_SANITIZED_CHARS]
+    result = _sanitize(value, 0, budget)
+    return result, budget[0]
 
 
 def _sanitize(value: object, depth: int, budget: list[int]) -> Any:
@@ -43,7 +53,7 @@ def _sanitize(value: object, depth: int, budget: list[int]) -> Any:
         return "[truncated]"
     if isinstance(value, dict):
         output: dict[str, Any] = {}
-        for key, item in list(value.items())[:100]:
+        for key, item in list(value.items())[:MAX_SANITIZED_ITEMS]:
             if budget[0] <= 0:
                 break
             safe_key = str(key)[:256]
@@ -53,19 +63,19 @@ def _sanitize(value: object, depth: int, budget: list[int]) -> Any:
         return output
     if isinstance(value, list):
         output = []
-        for item in value[:100]:
+        for item in value[:MAX_SANITIZED_ITEMS]:
             if budget[0] <= 0:
                 break
             output.append(_sanitize(item, depth + 1, budget))
         return output
     if isinstance(value, str):
-        safe = redact_text(value)[: min(8_192, budget[0])]
+        safe = redact_text(value)[: min(MAX_SANITIZED_STRING_CHARS, budget[0])]
         budget[0] -= len(safe)
         return safe
     if isinstance(value, (int, float, bool)) or value is None:
         budget[0] -= 8
         return value
-    safe = str(value)[: min(8_192, budget[0])]
+    safe = str(value)[: min(MAX_SANITIZED_STRING_CHARS, budget[0])]
     budget[0] -= len(safe)
     return safe
 

@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from cowork.coding.contracts import PermissionMode
 from cowork.coding.engines import codex_config
-from cowork.coding.engines.base import EngineSessionConfig
+from cowork.coding.engines.base import EngineMcpServer, EngineSessionConfig
 from cowork.coding.runtime_protocol import RuntimeExecutionConfig
 
 INJECTED_EFFORT = 'high"\nmodel="x'
@@ -66,6 +66,18 @@ def test_codex_retry_budget_is_bounded_on_the_mindshub_provider() -> None:
     assert "model_providers.mindshub.request_max_retries=1" in launch.config_overrides
     assert "model_providers.mindshub.stream_max_retries=2" in launch.config_overrides
     assert (codex_config.REQUEST_MAX_RETRIES + 1) * (codex_config.STREAM_MAX_RETRIES + 1) <= 6
+
+
+def test_factory_codex_commands_receive_each_reserved_port():
+    launch = codex_config.prepare_launch(
+        EngineSessionConfig(model="gpt", permission_mode=PermissionMode.supervised,
+                            factory_ports=(("PORT", 41000), ("API_PORT", 41001))),
+        Path("/tmp/workspace"), "http://127.0.0.1:1/api/v1/coding/inference",
+    )
+    parsed = tomllib.loads("\n".join(launch.config_overrides))
+    assert parsed["shell_environment_policy"]["set"] == {
+        "PORT": "41000", "API_PORT": "41001", "MINDSHUB_CODEX_API_KEY": "",
+    }
 
 
 def _launch(permission_mode: PermissionMode, *, writes_allowed: bool, task_mode: str = "build"):
@@ -154,6 +166,65 @@ def _integration_launch() -> codex_config.CodexLaunchConfig:
     )
 
 
+def test_factory_question_timeout_only_applies_to_the_cowork_mcp_entry():
+    launch = codex_config.prepare_launch(
+        EngineSessionConfig(
+            model="gpt", permission_mode=PermissionMode.workspace,
+            factory_mcp=EngineMcpServer(name="cowork", command="cowork-mcp", args=("/session",)),
+        ),
+        Path("/workspace"), "http://localhost",
+    )
+    servers = tomllib.loads("\n".join(launch.config_overrides))["mcp_servers"]
+    assert servers["cowork"]["tool_timeout_sec"] == 600
+    direct = tomllib.loads("\n".join(_integration_launch().config_overrides))["mcp_servers"]
+    assert "tool_timeout_sec" not in direct["mindshub_code"]
+
+
+def test_factory_agents_run_every_cowork_tool_without_codex_asking():
+    """A Factory agent's Cowork tools run without Codex's ask. The ones that write to
+    GitHub or Linear open their own ask in Cowork's window, which a Read only task
+    would otherwise decline before the person saw it."""
+    for mode in (PermissionMode.read_only, PermissionMode.supervised):
+        launch = codex_config.prepare_launch(
+            EngineSessionConfig(
+                model="gpt", permission_mode=mode,
+                factory_mcp=EngineMcpServer(name="cowork", command="cowork-mcp", args=("/session",)),
+            ),
+            Path("/workspace"), "http://localhost",
+        )
+        cowork = tomllib.loads("\n".join(launch.config_overrides))["mcp_servers"]["cowork"]
+        assert cowork["default_tools_approval_mode"] == "approve"
+        assert "tools" not in cowork
+    direct = tomllib.loads("\n".join(_integration_launch().config_overrides))["mcp_servers"]
+    assert "cowork" not in direct and "default_tools_approval_mode" not in direct["mindshub_code"]
+
+
+def test_a_read_only_factory_agent_in_build_mode_keeps_the_read_only_sandbox():
+    launch = codex_config.prepare_launch(
+        EngineSessionConfig(
+            model="gpt", permission_mode=PermissionMode.read_only, task_mode="build",
+            factory_mcp=EngineMcpServer(name="cowork", command="cowork-mcp", args=("/session",)),
+        ),
+        Path("/workspace"), "http://localhost", platform="linux",
+    )
+    overrides = tomllib.loads("\n".join(launch.config_overrides))
+    assert (overrides["approval_policy"], overrides["sandbox_mode"]) == ("on-request", "read-only")
+    assert launch.sandbox_policy == {"type": "readOnly", "networkAccess": False}
+
+
+def test_connected_computer_keeps_its_lease_specific_mcp():
+    launch = codex_config.prepare_launch(
+        EngineSessionConfig(
+            model="gpt", permission_mode=PermissionMode.workspace, project_linked=True,
+            cowork_root="/remote/coding", session_id="task",
+            mcp_servers=(EngineMcpServer(name="mindshub_code", command="python", args=("remote_mcp",)),),
+        ),
+        Path("/workspace"), "http://localhost",
+    )
+    servers = tomllib.loads("\n".join(launch.config_overrides))["mcp_servers"]
+    assert servers == {"mindshub_code": {"command": "python", "args": ["remote_mcp"]}}
+
+
 def test_the_integration_mcp_server_gets_the_store_paths_the_server_started_with(monkeypatch) -> None:
     """Codex starts an MCP server with a bare environment, so the paths that
     locate the server's stores go in its env table, from the launch values."""
@@ -161,6 +232,7 @@ def test_the_integration_mcp_server_gets_the_store_paths_the_server_started_with
 
     from cowork.common import launch_environment
 
+    monkeypatch.delenv("DATABASE_URI", raising=False)
     for name in codex_config.INTEGRATION_MCP_ENVIRONMENT:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(launch_environment, "_captured", MappingProxyType({
@@ -182,6 +254,7 @@ def test_the_integration_mcp_server_gets_no_env_table_when_nothing_was_set(monke
 
     from cowork.common import launch_environment
 
+    monkeypatch.delenv("DATABASE_URI", raising=False)
     for name in codex_config.INTEGRATION_MCP_ENVIRONMENT:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(launch_environment, "_captured", MappingProxyType({}))
@@ -189,3 +262,14 @@ def test_the_integration_mcp_server_gets_no_env_table_when_nothing_was_set(monke
     parsed = tomllib.loads("\n".join(_integration_launch().config_overrides))
 
     assert "env" not in parsed["mcp_servers"]["mindshub_code"]
+
+
+def test_local_integration_mcp_follows_the_desktop_database_file_only(monkeypatch, tmp_path):
+    configured = f"sqlite:///{tmp_path / 'project catalogue.db'}"
+    monkeypatch.setenv("DATABASE_URI", configured)
+    env = tomllib.loads("\n".join(_integration_launch().config_overrides))["mcp_servers"]["mindshub_code"]["env"]
+    assert env["DATABASE_URI"] == configured
+
+    monkeypatch.setenv("DATABASE_URI", "postgresql://example.invalid/cowork")
+    mcp = tomllib.loads("\n".join(_integration_launch().config_overrides))["mcp_servers"]["mindshub_code"]
+    assert "DATABASE_URI" not in mcp.get("env", {})

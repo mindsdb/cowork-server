@@ -1,0 +1,421 @@
+"""Exercise the installed bridge as a harness would, including a socket restart."""
+
+import ast
+import asyncio
+import hashlib
+import http.client
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
+
+from cowork.factory import contract, hook_listener, mcp_bridge
+
+pytestmark = pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="desktop Unix socket")
+
+
+def session_folder(*, home: Path) -> Path:
+    folder = home / "factory" / "sessions" / "start-12"
+    folder.mkdir(parents=True, mode=0o700)
+    token_file = folder / "tokens.json"
+    token_file.write_text(json.dumps({"hooks": "other-purpose", "mcp": "fixture-mcp"}))
+    token_file.chmod(0o600)
+    return folder
+
+
+def exchange(*, folder: Path, body: bytes, expected_digest: str | None = None) -> bytes:
+    return mcp_bridge.Message(body=body).exchange(
+        folder=folder, expected_digest=expected_digest, deadline=time.monotonic() + mcp_bridge.CONNECT_SECONDS,
+        client_id="b" * 32,
+    )
+
+
+def test_shim_is_stable_executable_and_retargets_a_new_checkout(tmp_path, monkeypatch):
+    home = tmp_path / "data folder"
+    home.mkdir()
+    hook_listener.install_mcp_shim(home=home)
+    shim = home / "bin" / "cowork-mcp"
+    original = shim.read_text()
+    assert " -I -S " in original and os.access(shim, os.X_OK)
+    new_path = tmp_path / "the user's updated checkout" / "new.py"
+    monkeypatch.setattr(mcp_bridge, "__file__", str(new_path))
+    hook_listener.install_mcp_shim(home=home)
+    assert shim.read_text() != original
+    assert os.access(shim, os.X_OK)
+    new_path.parent.mkdir()
+    new_path.write_text("import json, sys; print(json.dumps(sys.argv))")
+    check = subprocess.run([shim, "session folder"], capture_output=True, check=True, timeout=5)
+    assert json.loads(check.stdout) == [str(new_path), "session folder"]
+
+
+async def test_one_bridge_forwards_bytes_recovers_and_preserves_notifications(tmp_path):
+    folder = session_folder(home=tmp_path)
+    hook_listener.install_mcp_shim(home=tmp_path)
+    app = FastAPI()
+    requests = []
+    token_status = 200
+    expected_token = "fixture-mcp"
+
+    @app.post("/mcp")
+    async def mcp(request: Request):
+        data = await request.body()
+        requests.append(data)
+        assert "X-Cowork-MCP-Started-At" not in request.headers
+        assert request.headers["X-Cowork-MCP-Token"] == expected_token
+        if token_status != 200:
+            return Response("private diagnostics", status_code=token_status)
+        message = json.loads(data)
+        if "id" not in message:
+            return Response(status_code=202)
+        return Response(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {}}, indent=2))
+
+    listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+    process = await asyncio.create_subprocess_exec(
+        tmp_path / "bin" / "cowork-mcp", folder,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def read():
+        return json.loads(await asyncio.wait_for(process.stdout.readline(), timeout=3))
+
+    ping = b'{ "jsonrpc" : "2.0", "id":1, "method":"ping" }'
+    note = b'{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    try:
+        process.stdin.write(note + b"\n" + ping + b"\n")
+        assert await read() == {"jsonrpc": "2.0", "id": 1, "result": {}}
+        assert requests == [note, ping]
+        for token_status in (401, 403):
+            process.stdin.write(ping + b"\n")
+            result = await read()
+            assert result["error"] == {"code": -32000, "message": f"Cowork MCP returned HTTP {token_status}"}
+            assert result["id"] == 1
+        await listener.stop()
+        process.stdin.write(ping + b"\n")
+        await process.stdin.drain()
+        await asyncio.sleep(0.15)
+        token_status = 200
+        listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+        assert await read() == {"jsonrpc": "2.0", "id": 1, "result": {}}
+        expected_token = "restored-hosted-token"
+        (folder / "tokens.json").write_text(json.dumps({"mcp": expected_token}))
+        process.stdin.write(ping + b"\n")
+        assert await read() == {"jsonrpc": "2.0", "id": 1, "result": {}}
+        assert requests == [note, ping, ping, ping, ping, ping]
+        process.stdin.close()
+        assert await asyncio.wait_for(process.wait(), timeout=3) == 0
+        assert await process.stderr.read() == b""
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        await listener.stop()
+
+
+async def test_dispatched_tool_can_outlive_the_connection_budget(tmp_path, monkeypatch):
+    folder = session_folder(home=tmp_path)
+    monkeypatch.setattr(mcp_bridge, "CONNECT_SECONDS", 0.05)
+    app = FastAPI()
+    tool_waiting = asyncio.Event()
+    ping_seen = asyncio.Event()
+
+    @app.post("/mcp")
+    async def answer(request: Request):
+        message = await request.json()
+        if message["method"] == "tools/call":
+            tool_waiting.set()
+            await asyncio.wait_for(ping_seen.wait(), timeout=3)
+            await asyncio.sleep(0.15)
+        else:
+            await asyncio.wait_for(tool_waiting.wait(), timeout=3)
+            ping_seen.set()
+        return {"jsonrpc": "2.0", "id": message["id"], "result": {}}
+
+    listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+    try:
+        request = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mail_wait"}}'
+        ping = b'{"jsonrpc":"2.0","id":2,"method":"ping"}'
+        source = io.BytesIO(request + b"\n" + ping + b"\n")
+        output = io.BytesIO()
+        await asyncio.to_thread(mcp_bridge.main, folder=folder, source=source, output=output)
+        assert [json.loads(line) for line in output.getvalue().splitlines()] == [
+            {"jsonrpc": "2.0", "id": 2, "result": {}},
+            {"jsonrpc": "2.0", "id": 1, "result": {}},
+        ]
+    finally:
+        await listener.stop()
+
+
+def test_lost_response_to_tool_call_is_never_replayed(tmp_path, monkeypatch):
+    folder = session_folder(home=tmp_path)
+    client, server = socket.socketpair()
+    body = b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"append"}}'
+    connections = []
+
+    def connect(*, factory, deadline):
+        connections.append(factory)
+        return client
+
+    def lost_response(self):
+        raise http.client.RemoteDisconnected()
+
+    with client, server:
+        monkeypatch.setattr(mcp_bridge, "_connect", connect)
+        monkeypatch.setattr(http.client.HTTPConnection, "getresponse", lost_response)
+        result = json.loads(exchange(folder=folder, body=body))
+        assert result["id"] == 2 and "error" in result
+        assert server.recv(4096).endswith(body)
+        assert connections == [tmp_path / "factory"]
+
+
+async def test_question_reconnects_with_the_same_identity_after_a_restart(tmp_path, monkeypatch):
+    folder = session_folder(home=tmp_path)
+    monkeypatch.setattr(mcp_bridge, "CONNECT_SECONDS", 4.0)
+    app = FastAPI()
+    opened = asyncio.Event()
+    attempts = []
+    starts = []
+
+    @app.post("/mcp")
+    async def mcp(request: Request):
+        data = await request.json()
+        identity = (request.headers["X-Cowork-MCP-Client"], data["id"])
+        attempts.append((identity, request.headers.get("X-Cowork-MCP-Retry")))
+        starts.append(float(request.headers["X-Cowork-MCP-Started-At"]))
+        if len(attempts) == 1:
+            opened.set()
+            await asyncio.Event().wait()
+        if len(attempts) == 2:
+            return Response(status_code=401)  # The desktop is still registering this tab.
+        if len(attempts) == 3:
+            return Response(status_code=503)
+        return {"jsonrpc": "2.0", "id": data["id"], "result": {"answer": "keep both"}}
+
+    body = b'{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ask_user"}}'
+    listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+    before = time.time()
+    pending = asyncio.create_task(asyncio.to_thread(exchange, folder=folder, body=body))
+    try:
+        await asyncio.wait_for(opened.wait(), 2)
+        await listener.stop()
+        listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+        assert json.loads(await asyncio.wait_for(pending, 5))["result"] == {"answer": "keep both"}
+        assert attempts == [(("b" * 32, 5), marker) for marker in (None, "1", "1", "1")]
+        assert len(set(starts)) == 1 and before <= starts[0] <= time.time()
+    finally:
+        await listener.stop()
+
+
+@pytest.mark.parametrize("explicit_cancel", [True, False])
+async def test_cancellation_reaches_a_question_with_every_tool_slot_occupied(tmp_path, monkeypatch, explicit_cancel):
+    folder = session_folder(home=tmp_path)
+    monkeypatch.setattr(mcp_bridge, "MAX_IN_FLIGHT", 1)
+    app = FastAPI()
+    opened = asyncio.Event()
+    released = asyncio.Event()
+    clients = []
+
+    @app.post("/mcp")
+    async def mcp(request: Request):
+        data = await request.json()
+        clients.append(request.headers["X-Cowork-MCP-Client"])
+        if data["method"] == ("notifications/cancelled" if explicit_cancel else mcp_bridge.QUESTION_DISCONNECTED):
+            assert data["params"]["requestId"] == 7
+            released.set()
+            return Response(status_code=202)
+        opened.set()
+        await asyncio.wait_for(released.wait(), 3)
+        return {"jsonrpc": "2.0", "id": 7, "result": {}}
+
+    listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+    reader, writer = os.pipe()
+    try:
+        with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", buffering=0) as stream:
+            output = io.BytesIO()
+            bridge = asyncio.create_task(asyncio.to_thread(mcp_bridge.main, folder=folder, source=source, output=output))
+            stream.write(b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ask_user"}}\n')
+            await asyncio.wait_for(opened.wait(), 2)
+            if explicit_cancel:
+                stream.write(b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}\n')
+            stream.close()
+            await asyncio.wait_for(bridge, 4)
+            assert json.loads(output.getvalue())["result"] == {}
+            assert len(clients) == 2 and clients[0] == clients[1]
+    finally:
+        await listener.stop()
+
+
+async def test_question_receipt_is_retried_after_stdout_flush_and_immediate_client_exit(tmp_path):
+    folder = session_folder(home=tmp_path)
+    app = FastAPI()
+    flushed = threading.Event()
+    attempts = []
+
+    class Output(io.BytesIO):
+        def flush(self):
+            super().flush()
+            flushed.set()
+
+    output = Output()
+    client_id = None
+
+    @app.post("/mcp")
+    async def mcp(request: Request):
+        nonlocal client_id
+        message = await request.json()
+        assert request.headers[mcp_bridge.QUESTION_RECEIPTS_SUPPORTED] == "1"
+        if message["method"] == mcp_bridge.QUESTION_DELIVERED:
+            assert message["params"] == {"requestId": 7, "receipt": "receipt-fixture"}
+            assert request.headers["X-Cowork-MCP-Client"] == client_id
+            assert flushed.is_set() and json.loads(output.getvalue())["result"] == {"answer": "choice"}
+            attempts.append(message["method"])
+            return Response(status_code=503 if len(attempts) == 1 else 202)
+        assert message["method"] == "tools/call"
+        client_id = request.headers["X-Cowork-MCP-Client"]
+        return JSONResponse({"jsonrpc": "2.0", "id": 7, "result": {"answer": "choice"}},
+                            headers={mcp_bridge.QUESTION_RECEIPT_HEADER: "receipt-fixture"})
+
+    listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+    reader, writer = os.pipe()
+    try:
+        with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", buffering=0) as stream:
+            bridge = asyncio.create_task(asyncio.to_thread(mcp_bridge.main, folder=folder, source=source, output=output))
+            stream.write(b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ask_user"}}\n')
+            assert await asyncio.to_thread(flushed.wait, 3)
+            stream.close()
+            await asyncio.wait_for(bridge, 3)
+            assert attempts == [mcp_bridge.QUESTION_DELIVERED] * 2
+    finally:
+        await listener.stop()
+
+
+def test_untrusted_peer_or_nonprivate_token_never_receives_a_credential(tmp_path, monkeypatch):
+    home = tmp_path / ("long" * 26)
+    folder = session_folder(home=home)
+    token_file = folder / "tokens.json"
+    token_file.chmod(0o644)
+    request = b'{"id":10,"method":"ping","jsonrpc":"2.0"}'
+    assert "error" in json.loads(exchange(folder=folder, body=request))
+    token_file.chmod(0o600)
+    with tempfile.TemporaryDirectory(dir="/tmp") as short, socket.socket(socket.AF_UNIX) as impostor:
+        path = Path(short) / "impostor.sock"
+        impostor.bind(str(path))
+        impostor.listen(1)
+        (home / "factory" / mcp_bridge.SOCKET_POINTER).write_text(str(path) + "\n")
+        monkeypatch.setattr(mcp_bridge, "peer_uid", lambda peer: os.geteuid() + 1)
+        assert "error" in json.loads(exchange(folder=folder, body=request))
+        peer, _ = impostor.accept()
+        with peer:
+            assert peer.recv(1) == b""
+
+
+def test_engine_bridge_checks_its_own_fingerprint_before_dispatch(tmp_path, monkeypatch):
+    folder = session_folder(home=tmp_path)
+    digest = hashlib.sha256(b"fixture-mcp").hexdigest()
+    assert mcp_bridge._token(folder=folder, expected_digest=digest) == "fixture-mcp"
+    (folder / "tokens.json").write_text(json.dumps({"mcp": "replacement", "runtime_owned": True}))
+    monkeypatch.setattr(mcp_bridge, "_connect", lambda **kwargs: pytest.fail("unexpected dispatch"))
+    request = b'{"jsonrpc":"2.0","method":"ping","id":7}'
+    result = json.loads(exchange(folder=folder, body=request, expected_digest=digest))
+    assert result["id"] == 7 and result["error"]["code"] == -32000
+    hosted = json.loads(exchange(folder=folder, body=request))
+    assert hosted["id"] == 7 and hosted["error"]["code"] == -32000
+
+
+@pytest.mark.parametrize(("body", "declared_size"), [
+    (b'{"jsonrpc":', 36),
+    (b"", 36),
+    (b"", 0),
+    (b'{"jsonrpc":', 11),
+])
+def test_incomplete_or_empty_http_response_answers_the_original_request(tmp_path, monkeypatch, body, declared_size):
+    folder = session_folder(home=tmp_path)
+    client, server = socket.socketpair()
+    request = b'{"jsonrpc":"2.0","method":"ping","id":9}'
+    with client, server:
+        server.settimeout(3)
+        server.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {declared_size}\r\n\r\n".encode() + body)
+        server.shutdown(socket.SHUT_WR)
+        monkeypatch.setattr(mcp_bridge, "_connect", lambda **kwargs: client)
+        response = json.loads(exchange(folder=folder, body=request))
+        assert response["id"] == 9 and response["error"]["code"] == -32000
+        assert server.recv(4096).endswith(request)
+
+
+def test_pending_calls_each_get_a_connection_deadline_and_excess_work_is_refused(tmp_path, monkeypatch):
+    folder = session_folder(home=tmp_path)
+    monkeypatch.setattr(mcp_bridge, "MAX_IN_FLIGHT", 2)
+    busy = threading.Event()
+    both_connecting = threading.Barrier(2, timeout=3)
+    deadlines = []
+    arrivals = iter((100.0, 101.0, 102.0))
+    monkeypatch.setattr(mcp_bridge, "time", SimpleNamespace(monotonic=arrivals.__next__))
+
+    class Output(io.BytesIO):
+        def flush(self):
+            if b"Cowork MCP is busy" in self.getvalue():
+                busy.set()
+            super().flush()
+
+    def offline(*, factory, deadline):
+        deadlines.append(deadline)
+        both_connecting.wait()
+        if not busy.wait(timeout=3):
+            raise AssertionError("the bridge stalled on a pending connection")
+        raise TimeoutError()
+
+    monkeypatch.setattr(mcp_bridge, "_connect", offline)
+    messages = [json.dumps({"jsonrpc": "2.0", "id": index, "method": "ping"}).encode() for index in range(3)]
+    output = Output()
+    mcp_bridge.main(folder=folder, source=io.BytesIO(b"\n".join(messages) + b"\n"), output=output)
+    results = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert results[0]["id"] == 2 and "busy" in results[0]["error"]["message"]
+    assert {result["id"] for result in results[1:]} == {0, 1}
+    assert sorted(deadlines) == [100.0 + mcp_bridge.CONNECT_SECONDS, 101.0 + mcp_bridge.CONNECT_SECONDS]
+
+
+@pytest.mark.parametrize("size", [103, 104])
+def test_socket_discovery_uses_launch_path_bytes_and_ignores_stale_short_home_pointer(tmp_path, size):
+    with tempfile.TemporaryDirectory(dir="/tmp") as short:
+        # A short spelling can point to a much longer physical path on macOS.
+        alias = Path(short) / "home"
+        alias.symlink_to(tmp_path, target_is_directory=True)
+        padding = size - len(os.fsencode(alias / "factory" / mcp_bridge.SOCKET_NAME)) - 1
+        factory = alias / ("é" * (padding // 2) + "x" * (padding % 2)) / "factory"
+        factory.mkdir(parents=True)
+        default = factory / mcp_bridge.SOCKET_NAME
+        assert len(os.fsencode(default)) == size
+        target = Path(short) / "previous-listener.sock"
+        (factory / mcp_bridge.SOCKET_POINTER).write_text(str(target) + "\n")
+        assert mcp_bridge._socket_path(factory=factory) == (default if size == 103 else target)
+
+
+def test_bridge_uses_only_standard_library_modules():
+    tree = ast.parse(Path(mcp_bridge.__file__).read_bytes())
+    modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name.split(".")[0] for alias in node.names)
+        if isinstance(node, ast.ImportFrom):
+            modules.add(node.module.split(".")[0])
+    assert not modules - sys.stdlib_module_names
+
+
+def test_the_bridge_reads_the_token_file_the_contract_names(tmp_path):
+    """The bridge keeps literals so it starts on the standard library alone; they must match the contract."""
+    folder = tmp_path / "session"
+    folder.mkdir(mode=0o700)
+    token_file = folder / contract.SESSION_TOKENS_FILE
+    token_file.write_text(json.dumps({contract.MCP_TOKEN_KEY: "contract-token"}))
+    token_file.chmod(0o600)
+    assert mcp_bridge._token(folder=folder, expected_digest=None) == "contract-token"

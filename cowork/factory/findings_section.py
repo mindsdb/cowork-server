@@ -1,0 +1,124 @@
+"""Read the "Needs your word" section of a findings page.
+
+This is the only parser of the section. It follows the rule the built-in
+findings skill states (``cowork/skills_builtin/findings-format/SKILL.md``,
+"Cowork reads the section by this rule"), and its tests run over the skill's
+sample pages in ``tests/factory/fixtures/findings_pages``.
+
+The read is one pass over the page's lines, so a 2 MB page with thousands of
+unclosed fences or comments reads in linear time.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+SECTION_HEADING = "## Needs your word"
+#: The line Cowork writes under an item when the user answers it in the Inbox.
+ANSWER_PREFIX = "  **Answer (user):**"
+
+_ITEM = re.compile(r"- \[(q[1-9][0-9]*)\] (.*)")
+#: A backtick fence's opening line holds no other backtick, as CommonMark has it, so ```code``` is inline code.
+_FENCE_OPEN = re.compile(r" {0,3}(?:(`{3,})[^`]*|(~{3,}).*)")
+_LEVEL_1_OR_2_HEADING = re.compile(r" {0,3}#{1,2}(?:[ \t]|$)")
+_COMMENT_OPEN = re.compile(r" {0,3}<!--")
+_COMMENT_CLOSE = "-->"
+#: A line ends at CRLF, a lone CR or LF, as the reader and the editor count lines.
+_LINE_BREAK = re.compile(r"(\r\n|\r|\n)")
+
+
+@dataclass(frozen=True)
+class NeedsYourWordItem:
+    key: str
+    #: The item's line on the page, counted from 1.
+    line: int
+    text: str
+    answered: bool
+
+
+def page_lines(markdown: str) -> list[str]:
+    """The page's lines as the window numbers them: split at each CRLF, lone CR or LF, without the break."""
+    return _LINE_BREAK.split(markdown)[0::2]
+
+
+def _fence_marker(line: str) -> str | None:
+    match = _FENCE_OPEN.fullmatch(line)
+    return (match.group(1) or match.group(2)) if match else None
+
+
+def _closes(line: str, marker: str) -> bool:
+    """A fence closes only at a line of the same character, at least as long, indented at most three spaces."""
+    stripped = line.rstrip(" \t")
+    body = stripped.lstrip(" ")
+    if len(stripped) - len(body) > 3 or len(body) < len(marker):
+        return False
+    return body == marker[0] * len(body)
+
+
+def read_needs_your_word(markdown: str) -> list[NeedsYourWordItem]:
+    """The section's items in page order, each open or answered.
+
+    A key the page repeats counts once, at its first item.
+    """
+    items: list[NeedsYourWordItem] = []
+    keys: set[str] = set()
+    fence: str | None = None
+    in_comment = False
+    in_section = False
+    seen_section = False
+    # The item an answer line below it would close, until the next item or the section's end.
+    current: int | None = None
+    for number, line in enumerate(page_lines(markdown), start=1):
+        if fence is not None:
+            if _closes(line, fence):
+                fence = None
+            continue
+        if in_comment:
+            if _COMMENT_CLOSE in line:
+                in_comment = False
+            continue
+        marker = _fence_marker(line)
+        if marker is not None:
+            fence = marker
+            continue
+        comment = _COMMENT_OPEN.match(line)
+        if comment is not None:
+            # A comment that closes on its own line hides only that line.
+            in_comment = line.find(_COMMENT_CLOSE, comment.end()) < 0
+            continue
+        if in_section:
+            if _LEVEL_1_OR_2_HEADING.match(line):
+                # Only the first section counts, so the read ends here.
+                break
+            item = _ITEM.fullmatch(line)
+            if item is not None:
+                current = None
+                key, text = item.group(1), item.group(2).strip(" \t")
+                if text and key not in keys:
+                    keys.add(key)
+                    items.append(NeedsYourWordItem(key=key, line=number, text=text, answered=False))
+                    current = len(items) - 1
+            elif current is not None and line.startswith(ANSWER_PREFIX):
+                answered = items[current]
+                items[current] = NeedsYourWordItem(key=answered.key, line=answered.line, text=answered.text, answered=True)
+                current = None
+        elif not seen_section and line == SECTION_HEADING:
+            in_section = seen_section = True
+    return items
+
+
+def answer_line(text: str) -> str:
+    """The answer as one line under its item. A line break in the answer becomes a space, so no line of the
+    answer can open a fence or start an item below it."""
+    return f"{ANSWER_PREFIX} {' '.join(text.split())}"
+
+
+def with_answer(markdown: str, *, item_line: int, text: str) -> str:
+    """The page with the answer line inserted right under the item on ``item_line``, ended as the item's line is."""
+    parts = _LINE_BREAK.split(markdown)
+    lines, breaks = parts[0::2], parts[1::2]
+    index = item_line - 1
+    breaks.insert(index, breaks[index] if index < len(breaks) else "\n")
+    lines.insert(item_line, answer_line(text))
+    return "".join(line + brk for line, brk in zip(lines, [*breaks, ""], strict=True))

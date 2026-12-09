@@ -1,83 +1,278 @@
-"""Capability tokens: bearer credentials that open one narrow door for one session.
-
-The server mints a token for one ``purpose`` and the session that owns it,
-hands the raw value once to the process that needs it, and keeps only the
-token's SHA-256 hash. A route that serves one purpose checks a presented token
-with ``verify``, and the owner revokes its tokens when the session ends.
-
-The store lives in this process's memory, so every token dies with the server.
-
-Purposes:
-
-- ``inference``: a Code mode engine session's credential for the loopback
-  inference proxy (``/api/v1/coding/inference/...``). The coding runtime
-  manager (cowork.coding.runtime.RuntimeManager) mints one per engine session
-  and revokes it when that session closes.
-"""
+"""In-memory registry of the SHA-256 hashes of session capability tokens."""
 
 from __future__ import annotations
 
 import hashlib
 import secrets
 import threading
-from dataclasses import dataclass
-from typing import Literal
+import time
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal
 
-CapabilityPurpose = Literal["inference"]
+from cowork.common.settings.app_settings import get_app_settings
+
+if TYPE_CHECKING:
+    from cowork.factory.events import FlowAgent, Harness
+
+CapabilityPurpose = Literal["hooks", "mcp", "telemetry", "inference"]
+HOSTED_REVOKE_GRACE_SECONDS = 10
+
+
+@dataclass(frozen=True)
+class SessionScope:
+    """The store and launch that own a Factory capability."""
+
+    db_uri: str
+    user_id: str
+    project_id: str
+    work_item_id: str | None
+    harness: Harness
+    flow_agent: FlowAgent
+    launch_mode: Literal["own_login", "mindshub"] | None
+    # Sequence of the launcher's session.launching event.
+    launch_seq: int | None = None
+
+
+@dataclass(frozen=True)
+class AnthropicTab:
+    task_id: str
+    grant_generation: int
 
 
 @dataclass(frozen=True)
 class CapabilityRecord:
-    """What an issued token may do, and which session owns it."""
-
     purpose: CapabilityPurpose
     session_id: str
+    # Code mode also runs outside Factory, with engine tokens minted in this process.
+    scope: SessionScope | None = None
+    expires_at: float | None = None
+    runtime_owned: bool = field(default=False, repr=False, compare=False)
+    # Keyword-only, so a positional record of the fields above never fills it.
+    anthropic_tab: AnthropicTab | None = field(default=None, kw_only=True)
+
+
+@dataclass(frozen=True)
+class _HostedLaunch:
+    seq: int
+    expires_at: float | None = None
 
 
 _lock = threading.Lock()
-# SHA-256 of each live token, never the token itself.
 _records: dict[bytes, CapabilityRecord] = {}
+_denied_hosted_inference: set[tuple[str, str]] = set()
+# A close must survive expiry of the last hash, including a close that arrives
+# before desktop main has restored any hashes. Keep one generation per session.
+_hosted_launches: dict[tuple[str, str], _HostedLaunch] = {}
 
 
-def _digest(*, token: str) -> bytes:
+def token_digest(*, token: str) -> bytes:
     return hashlib.sha256(token.encode("utf-8")).digest()
 
 
-def mint(*, purpose: CapabilityPurpose, session_id: str) -> str:
-    """Issue a token for ``purpose``, owned by ``session_id``, and return it.
-    The raw value is returned once; the store keeps only its hash."""
+def mint(
+    *, purpose: CapabilityPurpose, session_id: str, scope: SessionScope | None = None,
+    lifetime: ExitStack | None = None, anthropic_tab: AnthropicTab | None = None,
+) -> str:
+    """Issue a token and give its owner the raw value once."""
     token = secrets.token_urlsafe(32)
-    with _lock:
-        _records[_digest(token=token)] = CapabilityRecord(purpose=purpose, session_id=session_id)
+    digest = token_digest(token=token)
+    if scope is None:
+        with _lock:
+            if anthropic_tab is not None:
+                _remove_tab(session_id)
+            _records[digest] = CapabilityRecord(
+                purpose=purpose, session_id=session_id, runtime_owned=lifetime is not None,
+                anthropic_tab=anthropic_tab,
+            )
+    else:
+        register_hashes(session_id=session_id, scope=scope, hashes={purpose: digest}, runtime_owned=lifetime is not None)
+    if lifetime is not None:
+        lifetime.callback(_revoke_digest, digest=digest)
     return token
 
 
-def verify(*, token: str | None, purpose: CapabilityPurpose) -> CapabilityRecord | None:
-    """The record of a live token issued for ``purpose``, or None.
+class HashConflict(ValueError):
+    """A digest is already bound to another session or purpose."""
 
-    The store is keyed by each token's SHA-256 hash, so a lookup's timing
-    depends on the hash of the presented value, never on how close it came to
-    a live token. A token issued for another purpose answers None.
+
+class LaunchClosed(Exception):
+    """A later launch or the end of the restore grace period superseded this registration."""
+
+
+def register_hashes(
+    *, session_id: str, scope: SessionScope, hashes: dict[CapabilityPurpose, bytes], runtime_owned: bool = False,
+) -> set[CapabilityPurpose]:
+    """Atomically install one hash per supplied purpose, replacing its old value.
+
+    Return the registered purposes. A definite entitlement denial omits hosted
+    inference from a mixed restore. Invalid data or a hash conflict rejects the
+    whole request. A retry or rotation inherits this launch's original deadline.
     """
+    if len(set(hashes.values())) != len(hashes) or any(len(digest) != 32 for digest in hashes.values()):
+        raise HashConflict("each purpose requires a distinct SHA-256 hash")
+    with _lock:
+        now = time.monotonic()
+        launch_key = (scope.db_uri, session_id)
+        launch = None
+        if scope.launch_seq is not None and scope.harness in ("claude_code", "codex_tab"):
+            launch = _hosted_launches.get(launch_key)
+            if launch is None or scope.launch_seq > launch.seq:
+                launch = _HostedLaunch(scope.launch_seq)
+            elif scope.launch_seq < launch.seq or (launch.expires_at is not None and launch.expires_at <= now):
+                raise LaunchClosed
+        registered = set(hashes)
+        if "inference" in hashes and scope.harness != "codex_engine":
+            if (scope.harness, scope.launch_mode) != ("claude_code", "mindshub"):
+                raise PermissionError("this launch cannot use hosted inference")
+            if (scope.db_uri, scope.user_id) in _denied_hosted_inference:
+                registered.remove("inference")
+                if not registered:
+                    raise PermissionError("hosted inference is unavailable")
+        for purpose, digest in hashes.items():
+            prior = _records.get(digest)
+            if prior and (prior.expires_at is None or prior.expires_at > now) and (
+                prior.session_id != session_id or prior.scope != scope or prior.purpose != purpose
+            ):
+                raise HashConflict("a hash already has another owner or purpose")
+        for key, row in list(_records.items()):
+            if row.expires_at is not None and row.expires_at <= now:
+                del _records[key]
+            elif row.scope is not None and row.scope.db_uri == scope.db_uri and row.session_id == session_id:
+                superseded = (
+                    launch is not None and row.scope.harness in ("claude_code", "codex_tab")
+                    and row.scope.launch_seq != launch.seq
+                )
+                if superseded or (row.purpose in registered and key != hashes[row.purpose]):
+                    del _records[key]
+        if launch is not None:
+            _hosted_launches[launch_key] = launch
+        expires_at = launch.expires_at if launch else None
+        for purpose in registered:
+            _records.setdefault(hashes[purpose], CapabilityRecord(purpose, session_id, scope, expires_at, runtime_owned))
+        return registered
+
+
+def lookup(*, token: str | None, db_uri: str | None) -> CapabilityRecord | None:
+    """Resolve a live digest only in its issuing store. None selects standalone engine tokens."""
     if not token:
         return None
+    digest = token_digest(token=token)
     with _lock:
-        found = _records.get(_digest(token=token))
-    if found is None or found.purpose != purpose:
-        return None
-    return found
+        row = _records.get(digest)
+        if row is None or (row.scope.db_uri if row.scope else None) != db_uri:
+            return None
+        if row.expires_at is not None and row.expires_at <= time.monotonic():
+            del _records[digest]
+            return None
+        return row
+
+
+def verify(*, token: str | None, purpose: CapabilityPurpose, anthropic: bool = False) -> CapabilityRecord | None:
+    """Check an existing standalone engine credential, separate from Factory launches."""
+    found = lookup(token=token, db_uri=None)
+    return found if found is not None and found.purpose == purpose and (found.anthropic_tab is not None) == anthropic else None
 
 
 def revoke(*, token: str) -> bool:
-    """Revoke one token. Returns whether it was live."""
-    with _lock:
-        return _records.pop(_digest(token=token), None) is not None
+    """Revoke one token. Returns whether it was registered."""
+    return _revoke_digest(digest=token_digest(token=token))
 
 
-def revoke_session(*, session_id: str) -> int:
-    """Revoke every token ``session_id`` owns. Returns how many were live."""
+def _revoke_digest(*, digest: bytes) -> bool:
     with _lock:
-        owned = [stored for stored, record in _records.items() if record.session_id == session_id]
-        for stored in owned:
-            del _records[stored]
+        return _records.pop(digest, None) is not None
+
+
+def revoke_session(
+    *, session_id: str, db_uri: str | None = None, launch_seq: int | None = None, engine_only: bool = False,
+    include_runtime_owned: bool = True, anthropic: bool = False,
+) -> int:
+    """End a launch. RuntimeManager's local engine close also ends its Factory capabilities."""
+    if anthropic:
+        with _lock:
+            return _remove_tab(session_id)
+    active_store = db_uri if db_uri is not None else get_app_settings().database.uri
+    with _lock:
+        deadline = time.monotonic() + HOSTED_REVOKE_GRACE_SECONDS
+        include_hosted = db_uri is not None and not engine_only
+        if include_hosted:
+            launch_key = (active_store, session_id)
+            current = _hosted_launches.get(launch_key)
+            hosted_seq = current.seq if launch_seq is None and current is not None else launch_seq
+            if hosted_seq is not None:
+                if current and current.seq > hosted_seq:
+                    return 0
+                if current and current.seq == hosted_seq and current.expires_at is not None:
+                    deadline = current.expires_at
+                _hosted_launches[launch_key] = _HostedLaunch(hosted_seq, deadline)
+        owned = []
+        for digest, row in _records.items():
+            if row.session_id != session_id or row.anthropic_tab is not None:
+                continue
+            if row.runtime_owned and not include_runtime_owned:
+                continue
+            if launch_seq is not None and (row.scope is None or row.scope.launch_seq != launch_seq):
+                continue
+            if row.scope is None:
+                if db_uri is None:
+                    owned.append((digest, row))
+            elif row.scope.db_uri == active_store and (include_hosted or row.scope.harness == "codex_engine"):
+                owned.append((digest, row))
+        for digest, row in owned:
+            if row.scope and row.scope.harness in ("claude_code", "codex_tab"):
+                if row.expires_at is None:
+                    _records[digest] = replace(row, expires_at=deadline)
+            else:
+                del _records[digest]
+        return len(owned)
+
+
+def set_hosted_inference_entitlement(*, db_uri: str, user_id: str, enabled: bool) -> None:
+    """Apply a definite entitlement answer; a failed read leaves the last answer in force."""
+    with _lock:
+        key = (db_uri, user_id)
+        if enabled:
+            _denied_hosted_inference.discard(key)
+            return
+        _denied_hosted_inference.add(key)
+        for digest, row in list(_records.items()):
+            if (row.purpose == "inference" and row.scope and row.scope.harness == "claude_code"
+                    and (row.scope.db_uri, row.scope.user_id) == key):
+                del _records[digest]
+
+
+def live_hook_sessions(*, db_uri: str) -> set[str]:
+    """Sessions still able to submit hooks in this store, for pruning the receiver's retry keys."""
+    with _lock:
+        now = time.monotonic()
+        return {
+            row.session_id for row in _records.values()
+            if row.purpose == "hooks" and row.scope and row.scope.db_uri == db_uri
+            and (row.expires_at is None or row.expires_at > now)
+        }
+
+
+def _remove_tab(session_id: str) -> int:
+    owned = [key for key, row in _records.items() if row.session_id == session_id and row.anthropic_tab is not None]
+    for key in owned:
+        del _records[key]
     return len(owned)
+
+
+def has_anthropic_tab(*, session_id: str) -> bool:
+    """Whether this process holds a Claude tab record for the session, current or retired.
+
+    The store is in memory, so a sidecar restart leaves none.
+    """
+    with _lock:
+        return any(row.session_id == session_id and row.anthropic_tab is not None for row in _records.values())
+
+
+def has_anthropic_grant(*, session_id: str, grant_generation: int) -> bool:
+    with _lock:
+        return any(
+            row.session_id == session_id and row.anthropic_tab is not None
+            and row.anthropic_tab.grant_generation == grant_generation
+            for row in _records.values()
+        )

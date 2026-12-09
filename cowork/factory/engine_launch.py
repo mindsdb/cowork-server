@@ -1,0 +1,175 @@
+"""Consume a recorded go and attach a Codex task to its prepared Factory work item."""
+
+import logging
+import time
+from importlib.metadata import PackageNotFoundError, version
+from typing import Protocol
+
+from sqlmodel import select
+
+from cowork.coding.contracts import CodingSession, SessionCreateRequest, TaskMode, WorkspaceMode
+from cowork.coding.service_turns import FolderBusy
+from cowork.coding.session_factory import FactoryTaskWorkspace
+from cowork.coding.workspace import WorkspaceError
+from cowork.factory.branch_worktrees import WorktreeHeld
+from cowork.factory.contract import GoCheckAnswer, GoCheckRequest
+from cowork.factory.go_records import GoPick, engine_go_holds, engine_task_mode
+from cowork.factory.launches import (
+    GoRefused, PermissionChanged, approved_launch, fail_launch, reinstall_mcp_shim_if_missing, use_go_in_transaction,
+)
+from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactoryWorktree
+from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction
+from cowork.factory.starter_skills import starter_skill_names
+from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
+from cowork.factory.worktrees import SessionNotFound, WorktreeRefused, engine_workspaces, release_worktrees, session_worktree_lock
+from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
+
+logger = logging.getLogger(__name__)
+
+
+class EngineTaskCreator(Protocol):
+    def __call__(self, *, body: SessionCreateRequest, factory_workspace: FactoryTaskWorkspace) -> CodingSession: ...
+
+
+def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTaskCreator, deadline: float) -> GoCheckAnswer:
+    def check_deadline() -> None:
+        if time.monotonic() >= deadline:
+            raise GoRefused(status_code=503, detail="go_check_late")
+
+    check_deadline()
+    try:
+        reinstall_mcp_shim_if_missing()
+    except OSError:
+        raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
+    try:
+        harness_version = version("openai-codex-cli-bin")
+    except PackageNotFoundError:
+        harness_version = None
+    answer = None
+
+    def bind() -> None:
+        nonlocal answer
+        # The coding store already holds the first prompt. The background engine
+        # starts only after this callback returns, and its adapter waits for the writer.
+        with write_transaction(db_uri=db_uri) as session:
+            issued = use_go_in_transaction(
+                session=session, request=request.model_copy(update={"harness_version": harness_version}), memory_md="",
+            )
+            check_deadline()
+        if not isinstance(issued, GoCheckAnswer):
+            # A first agent's refusal committed its write above: its ask closed,
+            # or the Start box's card reopened for a changed kind.
+            notifier_for(db_uri=db_uri).publish()
+            raise GoRefused(status_code=409, detail=issued)
+        answer = issued
+
+    def start_failed() -> None:
+        nonlocal answer
+        if answer is not None:
+            fail_launch(db_uri=db_uri, session_id=request.session_id, reason="spawn_failed",
+                        ask_id=request.ask_id, harness="codex_engine")
+            answer = None
+
+    with session_worktree_lock(request.session_id), writer_lock(db_uri=db_uri):
+        check_deadline()
+        with read_transaction(db_uri=db_uri) as session:
+            row, pick, item = approved_launch(session=session, request=request)
+            # Only the coordinator launches on no work item, and it runs on Claude Code.
+            assert item is not None
+            skill_names = starter_skill_names(item.work_kind, pick.flow_agent)
+            try:
+                folders = engine_workspaces(
+                    session=session, owner=row.user_id, session_id=request.session_id, item=item,
+                    flow_agent=pick.flow_agent, allow_failed_setup=request.allow_failed_setup,
+                )
+            except (WorktreeRefused, WorktreeHeld):
+                raise GoRefused(status_code=409, detail="engine_worktree_not_ready") from None
+            body = SessionCreateRequest(
+                project_id=item.project_id, prompt=row.go_start_line, engine_id="codex", model=pick.model,
+                task_mode=codex_task_mode(pick.flow_agent), workspace_mode=WorkspaceMode.in_place,
+                permission_mode=engine_task_mode(pick=pick),
+                reasoning_effort=pick.effort,
+            )
+        try:
+            create_task(
+                body=body, factory_workspace=FactoryTaskWorkspace(
+                    session_id=request.session_id, folders=folders, skill_names=skill_names, db_uri=db_uri,
+                    before_start=bind, start_failed=start_failed,
+                    permission_mode=body.permission_mode, writes_code=pick.flow_agent not in NO_CODE_AGENTS,
+                ),
+            )
+        except GoRefused:
+            raise
+        except FolderBusy:
+            # Code runs one in-place task per folder: another agent is working in one of these.
+            start_failed()
+            raise GoRefused(status_code=409, detail="folder_busy") from None
+        except Exception as error:
+            bound = answer is not None
+            # Thread start itself can fail after the go commits. End that launch
+            # and reopen the ask before the caller receives a retryable refusal.
+            start_failed()
+            # Code mode checks the Project's mode again before the go binds. A
+            # mode changed since the read above refuses the go, as the go check
+            # does, so the card opens again on the current mode.
+            if not bound and not _go_still_holds(db_uri=db_uri, row=row, pick=pick):
+                raise PermissionChanged(row.opened_seq) from None
+            logger.warning("Failed to start Factory engine task %s (%s)", request.session_id, type(error).__name__)
+            raise GoRefused(status_code=409, detail="engine_start_failed") from None
+    assert answer is not None
+    notifier_for(db_uri=db_uri).publish()
+    return answer
+
+
+def codex_task_mode(flow_agent: FlowAgent) -> TaskMode:
+    """The Codex task mode an engine agent starts in.
+
+    Codex's plan collaboration mode keeps the model from calling Cowork's tools,
+    so an agent that writes no code runs in build mode, held to reading by its
+    Read only sandbox and a permission setting nobody can change. An agent that
+    writes code plans first.
+    """
+    return "build" if flow_agent in NO_CODE_AGENTS else "plan"
+
+
+def _go_still_holds(*, db_uri: str, row: AskRow, pick: GoPick) -> bool:
+    with read_transaction(db_uri=db_uri) as session:
+        return engine_go_holds(session=session, project_id=row.project_id, pick=pick)
+
+
+def recover_unprepared_engine_launch(*, db_uri: str, session_id: str, pending: bool) -> bool:
+    """Undo a start that failed or was interrupted before its Code task could run."""
+    with writer_lock(db_uri=db_uri):
+        with read_transaction(db_uri=db_uri) as db:
+            state = last_launch_state_in_transaction(session=db, session_id=session_id)
+            if state is None:
+                # An unused go retries with the same task ID and folders. Older
+                # Code runs lack a pending marker, so verify their reservation.
+                return pending or db.exec(select(FactoryWorktree.id).where(
+                    FactoryWorktree.session_id == session_id,
+                ).limit(1)).first() is not None
+            launch, active = state
+            if launch.harness != "codex_engine":
+                return False
+            ask_id = db.exec(select(AskRow.ask_id).where(AskRow.launch_session_id == session_id)).first()
+            cancelled = db.get(FactoryLaunchCancellation, session_id) is not None
+        if active and ask_id is not None:
+            fail_launch(db_uri=db_uri, session_id=session_id, reason="spawn_failed", ask_id=ask_id, harness="codex_engine")
+        elif not cancelled:
+            return False
+    # A reopened ask gets a fresh session ID. Release the old folders after
+    # giving up the writer, in the same lock order as ordinary preparation.
+    try:
+        release_worktrees(db_uri=db_uri, owner_user_id=launch.user_id, session_id=session_id, expected_seq=launch.seq)
+    except LaunchSequenceError:
+        # A replacement launch now owns the reservation.
+        return False
+    except SessionNotFound:
+        pass
+    except (OSError, WorkspaceError):
+        # The ask is already reopened. Keep its unstarted Code claim so the
+        # next startup retries cleanup even for an already cancelled launch.
+        logger.warning("Deferred Factory workspace cleanup for session %s", session_id, exc_info=True)
+        return False
+    return True

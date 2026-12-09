@@ -20,6 +20,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
 from cowork.db.session import get_open_session
+from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS
 from cowork.harnesses.anton_harness import harness
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
@@ -30,6 +31,7 @@ from cowork.services.skill_links import sync_turn_skill_links
 from cowork.services.skills import BUILTIN_SKILL_SLUGS, SkillService, link_turn_skills
 from tests._turns import built_turn
 
+CHAT_BUILTINS = BUILTIN_SKILL_SLUGS - FACTORY_SKILL_SLUGS
 DEPLOYMENT = "5f0c7d2e-8b1a-4c3e-9d4f-2a6b8c0e1f3a"
 SUB_A = "11111111-1111-4111-8111-111111111111"
 SUB_B = "22222222-2222-4222-8222-222222222222"
@@ -134,7 +136,8 @@ def test_each_turn_links_only_the_askers_own_skills(stack):
     assert "probe-a-skill" not in _links(b_skills)
     # Every link points into the asker's own store, builtins included: a
     # person's first turn seeds their read-only copies, as a remote turn does.
-    assert set(BUILTIN_SKILL_SLUGS) <= set(_links(b_skills))
+    assert CHAT_BUILTINS <= _links(b_skills).keys()
+    assert FACTORY_SKILL_SLUGS.isdisjoint(_links(b_skills))
     assert {target.parent for target in _links(b_skills).values()} == {b_store}
     assert {target.parent for target in _links(a_skills).values()} == {a_store}
 
@@ -185,7 +188,8 @@ def test_a_link_that_cannot_be_made_does_not_stop_the_turn(stack):
     link_turn_skills(scope=ALICE, project_name="general", skills_dir=blocked)
 
     assert not (blocked / "docx").is_symlink()
-    assert set(BUILTIN_SKILL_SLUGS) - {"docx"} <= set(_links(blocked))
+    assert CHAT_BUILTINS - {"docx"} <= _links(blocked).keys()
+    assert FACTORY_SKILL_SLUGS.isdisjoint(_links(blocked))
 
 
 def test_sync_alone_removes_every_unwanted_link(tmp_path):
@@ -252,7 +256,8 @@ async def test_a_persons_turn_reads_their_own_skills_from_their_project(monkeypa
         b_project = Path(turn.project.path)
         assert turn.config.settings.skills_root == b_project / "skills"
         assert "probe-a-skill" not in _links(b_project / "skills")
-        assert set(BUILTIN_SKILL_SLUGS) <= set(_links(b_project / "skills"))
+        assert CHAT_BUILTINS <= _links(b_project / "skills").keys()
+        assert FACTORY_SKILL_SLUGS.isdisjoint(_links(b_project / "skills"))
 
 
 async def test_a_shared_projects_folder_is_never_rewritten_by_a_persons_turn(monkeypatch, stack):

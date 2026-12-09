@@ -1,0 +1,219 @@
+"""The documented Claude hook fields that become durable Factory events."""
+
+import json
+from datetime import UTC, datetime
+
+import pytest
+
+from cowork.capability_tokens import CapabilityRecord, SessionScope
+from cowork.factory.claude_hook_mapping import map_observation
+from cowork.factory.event_stream import bounded_data
+from cowork.factory.hook_inputs import HOOK_INPUT
+from cowork.factory.hooks import ReceivedHook
+
+
+def observation(kind, *, login="own_login", **fields):
+    scope = SessionScope(
+        db_uri="sqlite://", user_id="owner", project_id="project", work_item_id="item",
+        harness="claude_code", flow_agent="build", launch_mode=login, launch_seq=11,
+    )
+    return ReceivedHook(
+        capability=CapabilityRecord(purpose="hooks", session_id="cowork-session", scope=scope),
+        payload=HOOK_INPUT.validate_python({
+            "session_id": "claude-conversation", "prompt_id": "prompt", "hook_event_name": kind, **fields,
+        }),
+        received_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+
+def test_prompt_is_scoped_to_the_launch_and_keeps_no_claim_about_which_characters_were_typed():
+    hook = observation("UserPromptSubmit", prompt="The tool says done.")
+    event = map_observation(hook, turn_index=3, opened_by="start_line")
+    assert (event.kind, event.data.turn_index, event.data.opened_by) == ("turn.started", 3, "start_line")
+    assert (event.data.prompt, event.data.spans) == ("The tool says done.", [])
+    assert (event.session_id, event.harness_session_id, event.prompt_id) == ("cowork-session", "claude-conversation", "prompt")
+    assert (event.user_id, event.project_id, event.work_item_id, event.harness) == ("owner", "project", "item", "claude_code")
+    assert (event.at, event.source, event.source_event_id) == (hook.received_at, "hook", None)
+
+
+def test_stop_carries_the_reply_and_only_the_documented_background_and_cron_summaries():
+    hook = observation(
+        "Stop", last_assistant_message="Reading finished.",
+        background_tasks=[{"type": "shell", "command": "a private command"}, {"type": "subagent"}],
+        session_crons=[{"recurring": False, "prompt": "a private prompt"}, {"recurring": True}],
+    )
+    event = map_observation(hook, turn_index=7)
+    assert event.kind == "turn.ended"
+    assert event.data.model_dump() == {
+        "turn_index": 7, "reason": "stop", "reply": "Reading finished.",
+        "background_tasks": {"count": 2, "types": ["shell", "subagent"]},
+        "session_crons": {"count": 2, "recurring": True},
+    }
+
+
+@pytest.mark.parametrize(("reason", "source", "via", "user_stop"), [
+    ("stop", "user", "terminal", True), ("permission_denied", "user", "terminal", False),
+    ("stop", "client", "terminal", False), ("stop", None, "terminal", False), ("stop", "user", "client", False),
+])
+def test_an_interrupt_ends_the_turn_it_names(reason, source, via, user_stop):
+    """Claude Code fires Interrupt, and no Stop, when the user's Esc or
+    Ctrl+C stops the running turn. Only the user's own key in the terminal
+    on a running turn, not on a dialog, is a user stop, as desktop main's
+    claimStopKey reads it."""
+    hook = observation("Interrupt", reason=reason, source=source, via=via)
+    event = map_observation(hook, turn_index=4)
+    assert (event.kind, event.prompt_id, event.at, event.source) == ("turn.ended", "prompt", hook.received_at, "hook")
+    expected = {"turn_index": 4, "reason": "interrupt"} | ({"user_stop": True} if user_stop else {})
+    assert event.data.model_dump(exclude_none=True) == expected
+
+
+@pytest.mark.parametrize(("kind", "fields", "event_kind", "data"), [
+    ("SubagentStart", {"agent_id": "a", "agent_type": "Explore"}, "subagent.started", {"agent_id": "a", "agent_type": "Explore"}),
+    ("PreCompact", {"trigger": "manual", "custom_instructions": "private"}, "compacted", {"trigger": "manual"}),
+    ("Notification", {"notification_type": "idle_prompt", "message": "private"}, "waiting.user", {"marked_new": False}),
+    ("Notification", {"notification_type": "quota_auto_resume_fired", "message": "private"}, "limit.resumed", {}),
+    ("Notification", {"notification_type": "quota_auto_resume_stale", "message": ""}, "limit.resume_needed", {"notification_type": "quota_auto_resume_stale"}),
+    ("Notification", {"notification_type": "quota_auto_resume_disabled", "message": ""}, "limit.resume_needed", {"notification_type": "quota_auto_resume_disabled"}),
+])
+def test_observation_kinds(kind, fields, event_kind, data):
+    event = map_observation(observation(kind, **fields), turn_index=1)
+    assert (event.kind, event.data.model_dump()) == (event_kind, data)
+
+
+@pytest.mark.parametrize(("source", "mapped"), [
+    ("command", True), ("picker", True), ("auto", False), ("resume", False), ("sdk", False), ("future", False),
+])
+def test_only_interactive_model_switches_count_as_user_interventions(source, mapped):
+    event = map_observation(observation("PostModelSwitch", source=source, from_model="a", to_model="b"), turn_index=1)
+    if mapped:
+        assert event.kind == "model.changed"
+        assert event.data.model_dump() == {"by": "tab", "from_model": "a", "to_model": "b"}
+    else:
+        assert event is None
+
+
+@pytest.mark.parametrize(("error", "login", "kind"), [
+    ("rate_limit", "own_login", "limit.reached"), ("rate_limit", "mindshub", "failed"),
+    ("api_error", "own_login", "failed"), ("api_error", "mindshub", "failed"),
+])
+def test_stop_failure_uses_the_launch_mode(error, login, kind):
+    event = map_observation(observation("StopFailure", error=error, login=login, error_details="private"), turn_index=1)
+    assert event.kind == kind
+    if kind == "failed":
+        assert event.data.reason == error
+    assert "private" not in event.model_dump_json()
+
+
+@pytest.mark.parametrize(("name", "fields"), [
+    ("SubagentStop", {"agent_id": "a", "agent_type": "Explore", "last_assistant_message": "done"}),
+    ("PostCompact", {"trigger": "auto", "compact_summary": "done"}),
+    ("PermissionRequest", {"tool_name": "Read", "tool_input": {}}),
+    ("Elicitation", {"mcp_server_name": "tool", "message": "question"}),
+    ("Notification", {"notification_type": "permission_prompt", "message": "question"}),
+])
+def test_unmapped_observations_have_no_event(name, fields):
+    assert map_observation(observation(name, **fields), turn_index=1) is None
+
+
+def test_ordinary_tool_keeps_its_input_and_uses_the_shared_utf8_bound_and_redaction():
+    hook = observation(
+        "PostToolUse", tool_use_id="r1", tool_name="Read", tool_input={"path": "guide.md"},
+        tool_response="Authorization: Bearer sk-test-123\n" + "🙂" * 3000,
+    )
+    event = map_observation(hook, turn_index=1)
+    assert (event.kind, event.source_event_id, event.data.tool_use_id) == ("tool.used", "r1", "r1")
+    assert event.data.input == {"path": "guide.md"}
+    assert event.data.success
+    output = bounded_data(event=event)["output"]
+    assert output.startswith("Authorization: Bearer [redacted]\n🙂")
+    assert "sk-test-123" not in output and output.endswith("🙂")
+    assert 8192 - 3 <= len(output.encode()) <= 8192
+    assert "from_agent" not in event.data.model_dump()
+
+
+def test_a_subagents_or_teammates_tool_is_marked_as_an_agents():
+    """A teammate's or a subagent's tool step folds no queued prompt into the writer's turn."""
+    hook = observation(
+        "PostToolUse", tool_use_id="t1", tool_name="Bash", tool_input={"command": "touch k9-busy.txt"},
+        tool_response="", agent_id="aworker2-abf942eec50562f7", agent_type="worker2",
+    )
+    assert map_observation(hook, turn_index=1).data.model_dump()["from_agent"] is True
+
+
+@pytest.mark.parametrize(("fields", "data"), [
+    ({}, {}),
+    ({"agent_id": "aworker2-abf942eec50562f7", "agent_type": "worker2"}, {"from_agent": True}),
+])
+def test_a_tool_batch_keeps_only_its_arrival_and_whether_an_agent_ran_it(fields, data):
+    """The writer's batch folds a queued prompt into its turn, and a subagent's or a teammate's folds none."""
+    hook = observation("PostToolBatch", **fields, tool_calls=[{"tool_name": "Bash", "tool_input": {"command": "ls"}}])
+    event = map_observation(hook, turn_index=2)
+    assert (event.kind, event.prompt_id, event.at, event.source) == ("tool.batch", "prompt", hook.received_at, "hook")
+    assert event.data.model_dump() == data
+    assert "ls" not in event.model_dump_json()
+
+
+@pytest.mark.parametrize("kind", ["PostToolUse", "PostToolUseFailure"])
+def test_private_command_and_its_echo_are_omitted_from_tool_history(kind):
+    marker = "example-fixture-value"
+    result = {"tool_response": marker} if kind == "PostToolUse" else {"error": marker}
+    hook = observation(kind, tool_name="Bash", tool_use_id="private-command",
+                       tool_input={"command": f"redis-cli -a {marker} PING"}, **result)
+    event = map_observation(hook, turn_index=1)
+    assert event.data.input == {"command": "[redacted]"}
+    assert event.data.output == "[redacted]"
+    assert marker not in event.model_dump_json()
+
+
+def test_structured_and_failed_ordinary_tools_keep_their_result():
+    fields = {"tool_use_id": "r", "tool_name": "Read", "tool_input": {"path": "file"}}
+    success = map_observation(observation("PostToolUse", **fields, tool_response={"text": "Grüße"}), turn_index=1)
+    assert json.loads(success.data.output) == {"text": "Grüße"}
+    failure = map_observation(observation("PostToolUseFailure", **fields, error="missing file"), turn_index=1)
+    assert (failure.data.success, failure.data.output, failure.source_event_id) == (False, "missing file", "r")
+
+
+def test_native_question_stores_each_answer_length_even_if_answers_reappear_in_option_or_annotation_text():
+    answers = {"First?": "Green🟢", "Second?": "teal, indigo"}
+    hook = observation(
+        "PostToolUse", tool_name="AskUserQuestion", tool_use_id="ask",
+        tool_input={"answers": answers, "questions": [{"options": [{"label": answers["First?"]}]}]},
+        tool_response={"answers": answers, "annotations": {"free_text": answers["Second?"]}},
+    )
+    event = map_observation(hook, turn_index=1)
+    counts = {"answer_chars": [6, 12]}
+    assert event.data.input == counts and json.loads(event.data.output) == counts
+    assert all(answer not in event.model_dump_json() for answer in answers.values())
+
+
+@pytest.mark.parametrize("encoding", ["direct", "content", "blocks", "structured", "json"])
+def test_cowork_question_counts_the_answer_in_an_mcp_result(encoding):
+    answer = "A🟢é"
+    result = {"answer": answer, "answered_in": "inbox"}
+    block = {"type": "text", "text": json.dumps(result)}
+    forms = {
+        "direct": result, "content": {"content": [block]}, "blocks": [block],
+        "structured": {"structuredContent": result, "content": [block]}, "json": json.dumps(result),
+    }
+    hook = observation(
+        "PostToolUse", tool_name="mcp__cowork__ask_user", tool_use_id="q", tool_input={"options": [answer]},
+        tool_response=forms[encoding],
+    )
+    event = map_observation(hook, turn_index=1)
+    assert event.data.input == {"answer_chars": []}
+    assert json.loads(event.data.output) == {"answer_chars": [3]}
+    assert answer not in event.model_dump_json()
+
+
+@pytest.mark.parametrize("tool", ["AskUserQuestion", "mcp__cowork__ask_user"])
+@pytest.mark.parametrize("success", [True, False])
+def test_free_form_response_or_failure_cannot_echo_an_answer(tool, success):
+    answer = "SENSITIVE-ANSWER"
+    fields = {"tool_name": tool, "tool_use_id": "q", "tool_input": {"answer": answer}}
+    echo = f"Diagnostic includes {answer} and another private string"
+    hook = (observation("PostToolUse", **fields, tool_response=echo) if success
+            else observation("PostToolUseFailure", **fields, error=echo))
+    event = map_observation(hook, turn_index=2)
+    assert event.data.success == success
+    assert json.loads(event.data.output) == event.data.input == {"answer_chars": [len(answer)]}
+    assert "private string" not in event.model_dump_json() and answer not in event.model_dump_json()

@@ -28,6 +28,7 @@ from cowork.common.settings.app_settings import (
     get_export_pdf_settings,
 )
 from cowork.dev_setup import run_dev_setup
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 
 # Long enough for in-flight requests to finish, short enough that a supervisor
 # never has to escalate to SIGKILL.
@@ -81,6 +82,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         except app_secret.LaunchHandoffError as error:
             raise SystemExit(f"{app_secret.SERVER_REFUSAL_PREFIX}{error}") from None
     started_with = {name: os.environ.get(name) for name in (EXPORT_PDF_ENGINE_VAR, EXPORT_RENDER_URL_VAR)}
+    started_with[FACTORY_OWNER_USER_ID_VAR] = spawned.get(FACTORY_OWNER_USER_ID_VAR)
     # Found once, so the lines checked below come from the file loaded here.
     # No file found is "", which loads nothing.
     dotenv_path = find_dotenv()
@@ -97,8 +99,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     for name in dropped:
         del os.environ[name]
     launch_switches.record_dropped_names(names=dropped)
-    # Whatever reads these variables from here on sees the PDF settings the
-    # server started with, as does the copy the scrub below captures.
+    # Keep the PDF settings and Factory owner supplied by the launcher.
+    # A value added by load_dotenv cannot supply either.
     for name, value in started_with.items():
         if value is None:
             os.environ.pop(name, None)

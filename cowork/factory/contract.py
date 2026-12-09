@@ -1,0 +1,1007 @@
+"""Names and strings the sidecar shares with desktop main.
+
+The suffixes, ``FACTORY_NEWER_REFUSAL``, ``RestoreMarker``, the redirect
+route's path and its two bodies, the Library size limits, both
+Library creation paths, End agent's close check and keep paths, the tray's
+routes and limits, the records routes with their refusals' statuses, their
+cleanup failure's detail and their marker, the store layout's folder names,
+the quarantine bucket's prefix and the variable that names the process's own
+bucket are mirrored, under the same names, in cowork's
+``src/shared/factory-contract.ts``.
+``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``.
+Change both sides together. Desktop main shows the last stderr line that starts
+with ``SERVER_REFUSAL_PREFIX`` after a failed start (``serverStartRefusal`` in
+cowork's ``src/main/update-logic.ts``), so the other lines here reach the dev
+without a mirror.
+"""
+
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Annotated, Literal, Self, get_args
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+from cowork.app_secret import SERVER_REFUSAL_PREFIX
+from cowork.factory.work_item_contracts import FlowAgent
+
+# The Factory MCP question hold and the Codex engine's cowork tool timeout.
+ASK_USER_TIMEOUT_SECONDS = 600
+
+#: The reason ``AskBroker.answer`` gives with a 409 when the agent no longer
+#: waits on the Inbox's answer: its own view settled the ask first
+#: (``moved_on``), or the sidecar lost its wait (``hold_lost``).
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+AnswerRefusal = Literal["moved_on", "hold_lost"]
+
+#: Every reason the sidecar writes when it withdraws a Codex engine's ask
+#: that no one answered: the engine's own closes, a Stop, a quit, a lost
+#: hold, and the session events that end the agent's wait. The desktop
+#: labels each one.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+EngineWithdrawal = Literal[
+    "Agent withdrew the request", "Approval could not start", "Agent withdrew the question", "Agent interrupted",
+    "Cowork restarted", "Hold lost", "Agent ended", "Agent relaunched", "Agent failed",
+]
+
+#: The backup sits beside the database as its file name plus this suffix, so
+#: ``cowork.db`` backs up to ``cowork.db.factory-backup``.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_BACKUP_SUFFIX = ".factory-backup"
+
+#: The backup is written to ``<database file name>`` plus this suffix first
+#: and then renamed over the backup (``backup_temp_path`` in
+#: ``cowork.factory.backup``). A start cut off midway can leave it, and it
+#: holds every record, so a records delete removes it with the backup, and so
+#: does desktop main for each store Delete all marks.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_BACKUP_TEMP_SUFFIX = ".factory-backup.tmp"
+
+#: Desktop main writes ``<database file name>`` plus this suffix when it
+#: restores the backup, before the restored copy replaces the database.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+RESTORE_MARKER_SUFFIX = ".restored"
+
+#: Desktop main copies the backup to ``<database file name>`` plus this
+#: suffix, then renames that copy over the database. A start that applies
+#: another store's records marker reads whether it is there
+#: (``cowork.factory.records_delete``). Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+RESTORE_TEMP_SUFFIX = ".factory-restore.tmp"
+
+#: Before that rename, desktop main moves each of SQLite's companion files
+#: aside, to its own name plus this suffix, so ``cowork.db-wal`` goes to
+#: ``cowork.db-wal.factory-restore-old``. A set-aside file means the swap
+#: began. Mirrored in cowork's src/shared/factory-contract.ts.
+SET_ASIDE_SUFFIX = ".factory-restore-old"
+
+#: SQLite's companion files beside a database, which the restore sets aside.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+SQLITE_COMPANION_SUFFIXES = ("-journal", "-wal", "-shm")
+
+#: What follows ``SERVER_REFUSAL_PREFIX`` on the line the sidecar writes when
+#: the database holds a factory revision this build doesn't ship. Desktop main
+#: matches lines that start with the prefix and this text.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_NEWER_REFUSAL = "factory data is from a newer factory-m0 commit"
+
+
+class RestoreMarker(BaseModel):
+    """The JSON body desktop main writes to ``<database file name>`` plus
+    ``RESTORE_MARKER_SUFFIX`` when it restores the backup, before the
+    restored copy replaces the database.
+
+    Mirrored in cowork's src/shared/factory-contract.ts, whose
+    ``restoreMarkerJson`` writes ``restored_at`` as ISO 8601 in UTC. The
+    sidecar reads only whether the marker exists (``cowork.factory.epoch``),
+    never its body.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    restored_at: AwareDatetime
+
+
+#: Desktop main sets this header on the proved window's request while its
+#: current account still owns the running sidecar's store.
+#: Mirrored in cowork's src/shared/server-launch.ts.
+FACTORY_SIGNED_IN_HEADER = "X-Cowork-Factory-Signed-In"
+
+#: Mirrored in cowork's src/shared/factory-contract.ts. Identifies the desktop's recorded launch.
+LAUNCH_SEQ_HEADER = "X-Cowork-Launch-Seq"
+
+#: Desktop main's durable position in the active store's notification stream.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_NOTIFIER_CURSOR_PATH = "/api/v1/factory/notifier/cursor"
+
+
+class NotifierCursor(BaseModel):
+    """The stream position desktop main validates in cowork's src/main/factory/notifier-stream.ts."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, from_attributes=True)
+
+    epoch: int = Field(ge=0)
+    last_notified_seq: int = Field(ge=0)
+
+
+#: The most UTF-8 bytes one Library page version holds. ``library_write``
+#: refuses a longer body, and the window's intake refuses a text file over it.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LIBRARY_MAX_BODY_BYTES = 2 * 1024 * 1024
+
+#: Maximum direct entries across a project's page folders before its page watches stop.
+#: Mirrored in the desktop Library contract.
+LIBRARY_WATCH_ENTRY_LIMIT = 10_000
+
+#: Maximum Unicode code points in the title sent by the window.
+LIBRARY_MAX_TITLE_CHARS = 512
+
+#: Where the window adds a page to the Library. Desktop main adds
+#: ``FACTORY_SIGNED_IN_HEADER`` to a POST here (cowork's
+#: src/main/server-token-listener.ts).
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_LIBRARY_PAGES_PATH = "/api/v1/factory/library/pages"
+FACTORY_LIBRARY_ATTACHMENT_PATH = FACTORY_LIBRARY_PAGES_PATH + "/attachment"
+FACTORY_LIBRARY_ATTACHMENT_AVAILABILITY_PATH = FACTORY_LIBRARY_ATTACHMENT_PATH + "/availability"
+
+#: The Library tray's routes. The window adds, lists and removes notes, and
+#: resolves a send or takes it back to the tray (Back to tray); desktop main
+#: alone posts a send and its delivery, with the window's proof and the
+#: launch's app secret. Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_TRAY_PATH = "/api/v1/factory/library/tray"
+FACTORY_TRAY_NOTES_PATH = FACTORY_TRAY_PATH + "/notes"
+FACTORY_TRAY_NOTE_PATH = FACTORY_TRAY_NOTES_PATH + "/{note_id}"
+FACTORY_TRAY_SEND_PATH = FACTORY_TRAY_PATH + "/send"
+FACTORY_TRAY_SENDS_PATH = FACTORY_TRAY_PATH + "/sends"
+FACTORY_TRAY_DELIVERY_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/delivery"
+FACTORY_TRAY_RESOLVE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/resolve"
+FACTORY_TRAY_TAKE_BACK_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/take_back"
+
+#: The longest message desktop main types into a Claude Code tab. A longer set
+#: types only the send id, and the writer reads the notes with ``tray_read``.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+TRAY_TYPED_MAX_CHARS = 16_000
+
+#: The most code points in one note's text. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+TRAY_NOTE_MAX_CHARS = 4_000
+
+#: The most notes one send carries. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+TRAY_SEND_MAX_NOTES = 200
+
+#: The highest source line a send names for a note, which keeps the stored
+#: line inside SQLite's integer range. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+TRAY_LINE_MAX = 10_000_000
+
+#: The most prompts a send's answer lists in ``recent_prompts``. Mirrored in
+#: cowork's src/shared/factory-contract.ts.
+TRAY_RECENT_PROMPTS = 20
+
+#: A prompt the user submitted, or Claude Code's idle reminder, closes a
+#: Claude Code tab's open dialog only when the dialog opened at least this
+#: long before the hook reached the sidecar. A prompt queued while a
+#: permission dialog's hook was in flight, or an idle reminder sent just
+#: before a teammate's dialog opened, therefore never closes the dialog it
+#: raced, and nobody can read a dialog, close it and submit a prompt this
+#: fast. Mirrored in cowork's src/shared/factory-contract.ts.
+DIALOG_PROMPT_GRACE_SECONDS = 2
+
+#: A take-back key that reached desktop main less than this long after a
+#: queued prompt's ``drained_at`` still counts as before the drain.
+#: ``drained_at`` is when the sidecar answers the Stop's hook, and Claude
+#: Code drains its queue only after all its Stop hooks return, the user's
+#: own included, which can be later. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+TRAY_DRAIN_MARGIN_SECONDS = 2
+
+#: Where desktop main posts an Enter on a typed line in an agent's Terminal.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_REDIRECTS_PATH = "/api/v1/factory/sessions/{session_id}/redirects"
+
+
+class RedirectSent(BaseModel):
+    """The body desktop main posts to ``FACTORY_REDIRECTS_PATH``: when the user
+    pressed Enter, and nothing else. The line's text never leaves desktop main.
+
+    Mirrored in cowork's src/shared/factory-contract.ts, which writes ``at``
+    as ISO 8601 in UTC.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    at: AwareDatetime
+
+
+class RedirectCounted(BaseModel):
+    """The route's answer. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    #: False when the session has no record or wasn't Working at ``at``.
+    recorded: bool
+
+
+def factory_newer_refusal_line(*, commit: str, revision: str) -> str:
+    """The one stderr line a build writes when it refuses a database that a
+    newer ``factory-m0`` commit migrated."""
+    return (
+        f"{SERVER_REFUSAL_PREFIX}{FACTORY_NEWER_REFUSAL}: {commit} (revision {revision}). "
+        "Update this checkout to the newest factory-m0 commit and run make dev again."
+    )
+
+
+def factory_migration_failed_line(*, revision: str, error_class: str) -> str:
+    """The one stderr line a failed factory migration writes. It names the
+    revision and the exception's class, never its message or row values."""
+    return f"{SERVER_REFUSAL_PREFIX}factory migration {revision} failed: {error_class}"
+
+
+def factory_backup_failed_line(*, error_class: str) -> str:
+    """The one stderr line a start writes when it can't write the backup. It
+    names the exception's class, never its message, which can carry a path."""
+    return f"{SERVER_REFUSAL_PREFIX}factory backup failed: {error_class}"
+
+
+def foreign_key_check_failed_line(*, step: str, tables: list[str]) -> str:
+    """The one stderr line a start writes when ``PRAGMA foreign_key_check``
+    returns rows as the app's chain commits. It names the step that ran and
+    the tables, never a row's values."""
+    return (
+        f"{SERVER_REFUSAL_PREFIX}{step} failed: rows in {', '.join(tables)} "
+        "have a foreign key that names no row"
+    )
+
+
+#: The window creates a work item and approves its first agent. Mirrored in cowork src/shared/factory-contract.ts.
+FACTORY_WORK_ITEMS_PATH = "/api/v1/factory/work-items"
+
+#: The coordinator's panel: POST starts the Cowork project's coordinator from
+#: the start card, and GET reads whether one runs. Mirrored in cowork
+#: src/shared/factory-contract.ts.
+FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
+
+#: Harnesses the Start box in this build can launch.
+StartHarness = Literal["claude_code", "codex_engine"]
+
+#: Effort values supported by the hosted Claude Start box, mirrored in cowork src/shared/factory-contract.ts.
+ClaudeStartEffort = Literal["low", "medium", "high", "xhigh", "max"]
+
+#: Codex's effort values: on Codex 0.173.0 every model offers ``low`` to
+#: ``max``, and most add ``ultra``. They bound a ``codex_tab`` proposal's
+#: effort and the ``recommended_effort`` a coordinator's ``session_propose``
+#: suggests for Codex. A Codex engine Start takes the levels its model
+#: advertises instead, any effort of the ``ReasoningEffort`` shape.
+CodexEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
+
+#: The agent a work item's first Start launches, by its kind of work: PR
+#: review for ``pr_review``, and Start work for every other kind.
+FirstAgent = Literal["start_work", "pr_review"]
+
+#: The agents a work item's first Start launches. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+FIRST_AGENTS: frozenset[FlowAgent] = frozenset(get_args(FirstAgent))
+
+#: The 409 ``reason`` of a coordinator start, and the go check's ``detail``,
+#: while the user's coordinator for the project is open. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+COORDINATOR_RUNNING = "coordinator_running"
+
+#: What End agent's confirm reads before the user ends an agent
+#: (``cowork.factory.session_end.CloseCheck``).
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_CLOSE_CHECK_PATH = "/api/v1/factory/sessions/{session_id}/close-check"
+
+#: The user's Cancel on an agent's own request to end: the agent keeps running.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_CLOSE_KEEP_PATH = "/api/v1/factory/sessions/{session_id}/close-request/keep"
+
+#: Delete one agent's records, from its row in Agents. Answers 204, or 409
+#: ``agent_running`` while the agent runs, or 404 ``unknown_agent`` for a
+#: session that isn't one of the signed-in account's agents. Like
+#: ``FACTORY_RECORDS_PATH``, it answers 401 ``signed_in_account_required``
+#: without a signed-in account, 403 ``WindowProof.REFUSAL`` without the
+#: window proof, and 500 ``RECORDS_DELETE_CLEANUP_FAILED`` once the delete
+#: committed and a step after the commit failed, which a retry finishes.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_RECORDS_PATH = "/api/v1/factory/sessions/{session_id}/records"
+
+#: Delete all of the signed-in user's records in the running store, from
+#: Settings. Desktop main calls it, and then marks the user's other stores.
+#: Answers 204, or 500 ``RECORDS_DELETE_CLEANUP_FAILED`` once the delete
+#: committed and a step after the commit failed, which a retry finishes. It
+#: answers 401 and 403 as ``SESSION_RECORDS_PATH`` does.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_RECORDS_PATH = "/api/v1/factory/records"
+
+#: The ``detail`` of both records routes' 500 when the delete committed and a
+#: step after the commit failed: the scrub (``VACUUM`` and the truncating
+#: checkpoint), an engine agent's file step, or a backup's removal. The
+#: records are gone, and a retry of the same delete runs those steps again. A
+#: failure before or during the commit answers an ordinary 500, with nothing
+#: deleted. The 500 also carries it in ``ERROR_CODE_HEADER``. Desktop main
+#: reads that header for ``SESSION_RECORDS_PATH``, where it sees the delete
+#: complete without its body, and the body's detail for
+#: ``FACTORY_RECORDS_PATH``, where it sends the request. On either, it drops
+#: the Terminal output of the agents the delete covered, as on a 204.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+RECORDS_DELETE_CLEANUP_FAILED = "records_delete_cleanup_failed"
+
+#: The response header that names an answer's code: both records routes
+#: answer ``RECORDS_DELETE_CLEANUP_FAILED`` in it, and Code's routes and the
+#: worktree reacquire route answer ``EngineRecordsDeleted.code``
+#: (``cowork.coding.control_errors``) in it. Code's routes
+#: (``cowork.api.v1.endpoints.coding``) name it by its literal value.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+ERROR_CODE_HEADER = "X-MindsHub-Error-Code"
+
+#: The ``detail`` of the two refusals of ``SESSION_RECORDS_PATH``'s own
+#: check. The 401 and the 403 that both records routes answer come from their
+#: guards, and their details aren't among these.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+RecordsDeleteRefusal = Literal[
+    # 409: the agent is still running; End or Stop it first.
+    "agent_running",
+    # 404: no agent with that id belongs to the signed-in user.
+    "unknown_agent",
+]
+
+#: The HTTP status each ``RecordsDeleteRefusal`` comes with, and no other.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+RECORDS_DELETE_REFUSAL_STATUS: Mapping[RecordsDeleteRefusal, int] = MappingProxyType(
+    {"agent_running": 409, "unknown_agent": 404},
+)
+
+#: Desktop main writes this file beside a store's database when Delete all
+#: deletes the user's records in another store. Each start of the account,
+#: before it serves, applies its own store's marker and then the marker of
+#: each of the account's other stores (``apply_pending_records_delete_at_start``
+#: in ``cowork.factory.records_delete``). Another store's marker applies in
+#: place once that store stands at the starting build's heads. A store no
+#: process serves again, which is a quarantine bucket other than the one
+#: ``PROCESS_QUARANTINE_BUCKET_ENV`` names or a store whose marker says
+#: ``served_again`` false, has it applied on a migrated copy when it is
+#: behind those heads. Any other store behind them keeps it for a start of
+#: its own. A store newer than the starting build, or one desktop main still
+#: owes a restore, keeps it too, and a store the factory lineage never ran on
+#: holds no records, so its marker goes. The served store's marker goes once
+#: its delete committed and its scrub came out clean. Another store's goes
+#: once its delete and every step after it succeeded, its engine agents'
+#: Code tasks and Codex's scrub included.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+PENDING_RECORDS_DELETE_MARKER = ".pending-records-delete"
+
+#: Desktop main names a quarantine bucket, the folder in the account's
+#: ``orgs`` folder that a desktop process makes when it can't name the
+#: organization (``orgStoreRoot`` in cowork's src/main/account-data.ts), with
+#: this prefix and random hex. No later process serves it. A start applies
+#: such a bucket's records marker on a migrated copy when the bucket is behind
+#: this build's heads (``cowork.factory.records_delete``).
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+QUARANTINE_PREFIX = "_unresolved-"
+
+#: The folder in an account's root, which is the sidecar's ``COWORK_HOME``,
+#: that holds each organization's store, ``orgs/<id>``, quarantine buckets
+#: included (``ORGS_DIR`` in cowork's src/main/account-data.ts). A start walks
+#: it to apply the account's other stores' records markers
+#: (``cowork.factory.records_delete``).
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+ORGS_FOLDER = "orgs"
+
+#: A store's Code root, in the store's folder. Desktop main's ``orgStoreEnv``
+#: (cowork's src/main/account-data.ts) sets ``COWORK_CODING_DIR`` to it, and
+#: the account root's default Code root is the same folder. Applying another
+#: store's records marker removes a deleted engine agent's Code task under it.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+STORE_CODING_FOLDER = "coding"
+
+#: The environment variable in which desktop main names, to every sidecar it
+#: spawns, the folder of the quarantine bucket its own process makes
+#: (``QUARANTINE_ACCOUNT`` in cowork's src/main/account-data.ts), whether or
+#: not that folder exists yet. That process can serve its bucket again, and
+#: its updater's trial start of a new build can roll back to a build that
+#: would refuse a bucket the trial start migrated. So a start treats that
+#: bucket as an organization's store, whose marker waits while it is behind
+#: this build's heads (``cowork.factory.records_delete``). With the variable
+#: unset, no bucket is that process's own.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+PROCESS_QUARANTINE_BUCKET_ENV = "COWORK_PROCESS_QUARANTINE_BUCKET"
+
+
+class PendingRecordsDelete(BaseModel):
+    """The JSON body of ``PENDING_RECORDS_DELETE_MARKER``.
+
+    Mirrored in cowork's src/shared/factory-contract.ts, whose
+    ``pendingRecordsDeleteJson`` writes ``requested_at`` as ISO 8601 in UTC.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The Factory user whose records the store deletes.
+    user_id: str = Field(min_length=1, max_length=255)
+    #: When the person asked. The store deletes the records of the sessions it
+    #: had by then, and a session that started later keeps its records.
+    requested_at: AwareDatetime
+    #: Whether a process can serve the store again. Desktop main writes False
+    #: for a store under ``orgs/<id>`` whose id is not among the person's
+    #: organizations, when it could read them. The server then treats the
+    #: store as it treats a quarantine bucket: its engine agents lose their
+    #: Code tasks whatever their state, since none of them runs again, and a
+    #: store behind this build's heads has its marker applied on a migrated
+    #: copy. The bucket that ``PROCESS_QUARANTINE_BUCKET_ENV`` names stays an
+    #: organization's store whatever this says, and the server ignores it at
+    #: the account root, which serves again. A marker without the field
+    #: comes from a build that predates it.
+    served_again: bool = True
+
+
+# --- The Claude Code launch -------------------------------------------------
+#
+# Desktop main is the only caller of these routes. Each takes the loopback
+# desktop guard, the single-user guard and the launch's app secret, which the
+# sidecar holds only after the launch hand-off. Every name below is mirrored
+# under the same name in cowork's src/shared/factory-contract.ts, and both
+# sides pin the values in a test.
+
+# Desktop main mirrors the stop routes and the stored session ID bound in src/shared/factory-contract.ts.
+STOP_NOW_PATH = "/api/v1/factory/agents/stop"
+STOP_ALL_NOW_PATH = "/api/v1/factory/agents/stop-all"
+STOP_READY_PATH = "/api/v1/factory/agents/stop-ready"
+STOP_OBSERVATION_PATH = "/api/v1/factory/agents/stop-observation"
+STOP_SESSION_ID_MAX_CHARS = 255
+
+# --- Claude Code's agent list -------------------------------------------------
+#
+# Desktop main polls ``claude agents --json`` for the Claude Code processes it
+# launched and posts what it saw here with the bearer token. The route approves
+# nothing, so it takes no window proof. Each name below is mirrored under the
+# same name in cowork's src/shared/factory-contract.ts.
+
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+AGENT_VIEW_PATH = "/api/v1/factory/agent-view"
+#: The most sessions one poll reports. Mirrored in cowork's src/shared/factory-contract.ts.
+AGENT_VIEW_SESSIONS_MAX = 256
+#: The longest ``waiting_for`` one row carries. Mirrored in cowork's src/shared/factory-contract.ts.
+AGENT_VIEW_WAITING_FOR_MAX_CHARS = 200
+
+#: A row's ``status`` in ``claude agents --json``. Mirrored in cowork's
+#: src/shared/factory-contract.ts (``AGENT_VIEW_STATUSES``).
+AgentViewStatus = Literal["busy", "waiting", "idle"]
+
+
+class AgentViewRow(BaseModel):
+    """The agent list's row for one process. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: AgentViewStatus
+    #: What the agent waits for, such as ``permission prompt``; None unless it waits.
+    waiting_for: str | None = Field(default=None, max_length=AGENT_VIEW_WAITING_FOR_MAX_CHARS)
+
+
+class AgentViewSession(BaseModel):
+    """One running Claude Code process desktop main launched, and its row.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(min_length=1, max_length=STOP_SESSION_ID_MAX_CHARS)
+    #: The seq of the process's recorded ``session.launching`` event.
+    launch_seq: int = Field(ge=0)
+    pid: int = Field(gt=0)
+    #: When desktop main spawned the process, which can come long after the
+    #: launch's go check, as when the worktree's setup runs first.
+    spawned_at: AwareDatetime
+    #: None when the agent list had no row with this pid, as while Claude
+    #: Code shows its folder-trust prompt.
+    row: AgentViewRow | None
+
+
+class AgentViewPoll(BaseModel):
+    """The body desktop main posts to ``AGENT_VIEW_PATH``. A session absent
+    from ``sessions`` was not observed, and the sidecar changes nothing for it.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: When desktop main started this poll.
+    polled_at: AwareDatetime
+    sessions: list[AgentViewSession] = Field(max_length=AGENT_VIEW_SESSIONS_MAX)
+
+    @model_validator(mode="after")
+    def _each_session_once(self) -> Self:
+        if len({session.session_id for session in self.sessions}) != len(self.sessions):
+            raise ValueError("a poll names each session once")
+        return self
+
+
+class AgentViewTurn(BaseModel):
+    """A matched, listed session's current turn, which desktop main's Stop
+    binds its key to. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True)
+
+    session_id: str
+    turn_index: int | None
+    #: Claude Code's own session id for the current conversation.
+    harness_session_id: str | None
+
+
+class AgentViewAnswer(BaseModel):
+    """The route's answer: one entry per body session that matched a live
+    hosted Claude Code tab and had a row. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True)
+
+    sessions: list[AgentViewTurn]
+
+
+#: The go check: is this ask's go recorded and unused? A yes marks it used.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+GO_CHECK_PATH = "/api/v1/factory/launches/go"
+
+#: A step after the go check's yes failed: end the launch and reopen the ask.
+#: ``{session_id}`` is Cowork's session id from the go check.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LAUNCH_FAILED_PATH = "/api/v1/factory/launches/{session_id}/failed"
+
+#: The tab-to-session row: PUT after the spawn.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+HOSTED_TAB_PATH = "/api/v1/factory/hosted-tabs/{session_id}"
+
+#: The process exited: clear the pid, and close the row unless Cowork quits.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+HOSTED_TAB_EXIT_PATH = "/api/v1/factory/hosted-tabs/{session_id}/exit"
+HOSTED_TAB_VISIBILITY_PATH = "/api/v1/factory/hosted-tabs/{session_id}/visibility"
+REPAIR_MCP_SHIM_PATH = "/api/v1/factory/launches/repair-mcp-shim"
+
+#: End an agent for good, after the user's yes on End agent's confirm.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_END_PATH = "/api/v1/factory/sessions/{session_id}/end"
+
+#: The session folder's token file, and the key cowork-mcp's bridge reads its
+#: token from. Desktop main writes the file for a hosted session, and
+#: ``engine_mcp`` for an engine session. ``mcp_bridge`` keeps its own
+#: literals, since it runs on the standard library alone, and a test pins
+#: them to these. Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_TOKENS_FILE = "tokens.json"
+MCP_TOKEN_KEY = "mcp"
+
+#: The MCP server name a session's config gives Cowork's tools, so Claude Code
+#: names them ``mcp__cowork__<tool>``. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+COWORK_MCP_SERVER = "cowork"
+
+#: Cowork's MCP tools that write outside Cowork, to GitHub or Linear. Each opens
+#: its own Reaches other people ask. A hosted session's settings also ask before
+#: each one and allow every other Cowork tool, and an engine session's Codex
+#: config approves every Cowork tool, so a test fails when a tool in
+#: ``mcp_tools.TOOLS`` can write outside Cowork, or destroy, and is missing
+#: here. Mirrored in cowork's src/shared/factory-contract.ts.
+COWORK_WRITE_TOOLS = ("pr_create_draft", "linear_issue_create")
+
+#: Where a hosted session's OTLP exporter sends, which adds ``/v1/logs`` and
+#: ``/v1/metrics``. Mirrored in cowork's src/shared/factory-contract.ts.
+OTLP_PATH = "/api/v1/factory/otlp"
+
+#: The ``detail`` of the go check's refusals. 403 ``app_secret_required``
+#: comes from the app-secret check and is not repeated here.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+GoRefusal = Literal[
+    # 404: no such ask, or no go recorded on it.
+    "go_not_found",
+    # 409: the go already started a launch.
+    "go_used",
+    # 409: Auto recorded the go with no click on a Claude · your sign-in pick.
+    "go_auto_own_login",
+    # 409: the go's pick is a harness or launch mode this build can't launch.
+    "go_unsupported",
+    "go_invalid_origin",
+    "go_work_item_closed",
+    "go_cancelled",
+    "mcp_shim_unavailable",
+    "go_changed",
+    "engine_worktree_not_ready",
+    "engine_start_failed",
+    # 409: another agent is working in one of the Codex engine's in-place
+    # folders, such as a Project's listed folder. A go after it ends starts.
+    "folder_busy",
+    # 404: the coordinator's Cowork project is gone.
+    "project_not_found",
+    # 409: the user's coordinator for the project is open. Two coordinator
+    # starts recorded before the first one launched reach it at the second go.
+    "coordinator_running",
+]
+
+#: The ``detail`` of a Start's 422 refusals for the Library page it names as
+#: ``update_page_id`` (``cowork.factory.library_update.check_update_page``).
+#: Neither refusal makes anything.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+StartRefusal = Literal[
+    # A missing page, another owner's or Project's page, a page outside the
+    # nine analysis kinds, or a page in the Trash.
+    "update_page_not_found",
+    # The Start's text no longer holds the page's ``library:`` address.
+    "update_page_not_in_text",
+]
+
+class RepositoryWithoutRemoteDetail(BaseModel):
+    """The 422 ``detail`` of a work-item create or edit that selects a repository with no remote, which a branch
+    and PR need (``cowork.factory.work_item_repositories.RepositoryWithoutRemote``). The Start box never selects a
+    repository, so it never gets this refusal."""
+
+    code: Literal["repository_without_remote"] = "repository_without_remote"
+    message: str
+    repository: str
+
+
+#: Why a launch ended after the go check's yes.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LaunchFailedReason = Literal[
+    # The go check timed out or its answer couldn't be read, so desktop main
+    # can't tell whether the yes was written; a launch it wrote is ended.
+    "go_check_unanswered",
+    "start_line_refused",
+    "model_refused",
+    "effort_refused",
+    "permission_mode_refused",
+    "agent_writes_code",
+    # A Build or Debug go whose branch step didn't run for that work item and agent.
+    "branch_missing",
+    "worktree_failed",
+    # A Project's port name would replace a variable the agent needs.
+    "port_name_reserved",
+    "tokens_failed",
+    "config_unreadable",
+    "files_failed",
+    "spawn_failed",
+]
+
+#: Claude Code's ``--permission-mode`` values a go can pick for one agent.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+PermissionModeFlag = Literal["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]
+
+#: A model id a go may pass as ``--model``: a letter, then letters, digits,
+#: ``.``, ``-``, ``_``, ``:``, ``[`` and ``]``. The sidecar refuses another
+#: one when it records the go, and desktop main checks it again before the
+#: spawn. Mirrored in cowork's src/shared/factory-contract.ts.
+MODEL_ID_PATTERN = r"^[A-Za-z][A-Za-z0-9._:\[\]-]{0,255}$"
+ModelId = Annotated[str, StringConstraints(pattern=MODEL_ID_PATTERN)]
+
+#: Cowork's session id: desktop main mints a lowercase UUID4 before the go
+#: check, and it names the session's folder, tokens and HostedTab row.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_ID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+SessionIdText = Annotated[str, StringConstraints(pattern=SESSION_ID_PATTERN)]
+
+#: The longest ask id the go check takes. Desktop main refuses a longer one
+#: before it asks. Mirrored in cowork's src/shared/factory-contract.ts.
+ASK_ID_MAX_CHARS = 256
+
+#: How long a go check may run and still write its yes. A go check past it
+#: writes nothing and answers 503 ``go_check_late``. It stays below
+#: GO_CHECK_TIMEOUT_SECONDS, so a yes never commits after desktop main stops
+#: waiting and reports the launch failed. A relaunch keeps the same budget
+#: and answers 503 ``relaunch_late``. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+GO_CHECK_BUDGET_SECONDS = 10
+
+#: How long desktop main waits for the go check's answer. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+GO_CHECK_TIMEOUT_SECONDS = 15
+
+#: The oldest Claude Code release whose permission asks the Inbox answers. It is
+#: the first release whose desktop command hook passed the live first-answer
+#: checks: a hook allow or deny that arrives after the terminal's answer, while
+#: the tool runs or after the turn ends, changes nothing. Raise it when a release
+#: changes the hook's behavior, after the checks run on it. Desktop main warns at
+#: launch below it. Mirrored in cowork's src/shared/factory-contract.ts.
+CLAUDE_CODE_INBOX_ANSWERS_VERSION = "2.1.337"
+
+
+#: Whether the launch writes Cowork's telemetry block into the session's
+#: settings.json (``cowork``) or leaves it out because the user already
+#: exports telemetry (``user_exporter``). Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+TelemetryChoice = Literal["cowork", "user_exporter"]
+
+#: ``claude --version`` as desktop main parsed it, such as ``2.1.336``.
+HarnessVersionText = Annotated[str, StringConstraints(min_length=1, max_length=64)]
+
+
+class GoCheckRequest(BaseModel):
+    """The go check's body. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ask_id: str = Field(min_length=1, max_length=ASK_ID_MAX_CHARS)
+    session_id: SessionIdText
+    #: Desktop main reads it before the check, so ``session.launching`` records it.
+    telemetry: TelemetryChoice
+    #: The version desktop main read before the check, for the session record;
+    #: None when it couldn't read one, which doesn't stop the launch.
+    harness_version: HarnessVersionText | None
+    #: The exact proposal opening approved by this caller, when supplied.
+    expected_opened_seq: int | None = Field(default=None, strict=True, gt=0)
+    harness: StartHarness = "claude_code"
+    #: The user chose Start anyway after the prepared workspace reported a setup failure.
+    allow_failed_setup: bool = Field(default=False, strict=True)
+    #: Known effort exported in the Claude process environment, supplied by desktop main.
+    shell_effort_override: ClaudeStartEffort | None = None
+
+
+#: A skill folder's name in the session's ``plugin/skills``. Mirrored in
+#: cowork's src/shared/factory-contract.ts.
+PLUGIN_SKILL_NAME_PATTERN = r"^[a-z0-9][a-z0-9-]{0,63}$"
+PluginSkillName = Annotated[str, StringConstraints(pattern=PLUGIN_SKILL_NAME_PATTERN)]
+
+#: The most skills one go check answer carries. Desktop main refuses an answer
+#: with more, so every launch would fail. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+PLUGIN_SKILLS_MAX = 32
+
+
+class PluginSkill(BaseModel):
+    """One skill the sidecar packages for every hosted session's ``plugin/``:
+    desktop main writes ``markdown`` to ``plugin/skills/<name>/SKILL.md``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: PluginSkillName
+    markdown: str
+
+
+class GoCheckAnswer(BaseModel):
+    """The go check's yes: the pick the user clicked Start on, and what desktop
+    main needs to build the launch. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True)
+
+    session_id: str
+    #: The seq of the ``session.launching`` event this yes appended; desktop
+    #: main sends it as ``X-Cowork-Launch-Seq`` when it registers the tokens.
+    launch_seq: int
+    #: Unique among the project's open launches; passed as ``--name``.
+    name: str
+    flow_agent: FlowAgent
+    #: None only for the coordinator, which runs for its Cowork project and on no work item.
+    work_item_id: str | None
+    harness: StartHarness
+    #: ``own_login`` on Claude Code, and None on a Codex engine session.
+    launch_mode: Literal["own_login"] | None
+    model: str | None
+    effort: str | None
+    ultracode: bool
+    mode: Literal["manual", "auto"]
+    #: None keeps the user's own Claude Code setting: no flag.
+    permission_mode: PermissionModeFlag | None
+    start_line: str
+    #: ``memory.md``'s text, composed by the sidecar.
+    memory_md: str
+    #: The skills the session's ``plugin/`` holds, from the Factory built-ins.
+    plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
+
+    @model_validator(mode="after")
+    def _only_the_coordinator_has_no_work_item(self) -> Self:
+        if (self.flow_agent == "coordinator") != (self.work_item_id is None):
+            raise ValueError("the coordinator launches on no work item, and every other agent on one")
+        return self
+
+
+class LaunchFailedRequest(BaseModel):
+    """Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    reason: LaunchFailedReason
+    ask_id: str | None = Field(default=None, min_length=1, max_length=ASK_ID_MAX_CHARS)
+    expected_opened_seq: int | None = Field(default=None, strict=True, gt=0)
+
+
+AskIdText = Annotated[str, StringConstraints(min_length=1, max_length=ASK_ID_MAX_CHARS)]
+
+
+class SessionEndRequest(BaseModel):
+    """The optional body of a POST to ``SESSION_END_PATH``, which desktop
+    main's ``endSession`` sends (cowork's src/main/factory/launch-client.ts).
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The ids of the open asks End agent's confirm named, from the close
+    #: check's ``open_asks``. The end compares them as a set with the asks it
+    #: would withdraw, and writes nothing when they differ. None ends without
+    #: comparing: the window sends it when its close check failed.
+    ask_ids: list[AskIdText] | None = None
+
+
+class HostedTabSpawned(BaseModel):
+    """The row's launch fields, sent once the pty host reports the pid.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    harness_session_id: SessionIdText
+    pid: int = Field(gt=0)
+    cwd: str = Field(min_length=1)
+    #: The sidecar's worktree id of the working folder; None for a Project's
+    #: own folder, which no worktree route made.
+    worktree: str | None
+    #: The other repositories' worktree paths, each passed as ``--add-dir``.
+    extra_dirs: list[str]
+    resume_effort: str | None
+    permission_pick: PermissionModeFlag | None
+
+
+class HostedTabExit(BaseModel):
+    """Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: True while Cowork quits: the row stays open, so a restore resumes it.
+    quitting: bool
+    exit_code: int | None = None
+    pid: int | None = Field(default=None, gt=0)
+
+
+class HostedTabVisibility(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tab_open: bool
+
+
+#: Where an agent is in its run, as ``session_state.reduce_session`` names it
+#: on the agent's row. Mirrored in cowork's src/shared/factory-contract.ts.
+SessionState = Literal[
+    "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
+    "limit_reached", "idle", "stopping", "stopped", "interrupted", "failed", "done",
+]
+
+#: The hosted Claude Code agents desktop main brings back when it starts:
+#: each one whose newest launch is still open, a closed tab's agent included.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+HOSTED_TABS_RESTORABLE_PATH = "/api/v1/factory/hosted-tabs/restorable"
+
+#: Start a hosted agent's process again on its recorded conversation, as a
+#: new launch of the same session. The request names the session's newest
+#: launch in ``X-Cowork-Launch-Seq``. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+HOSTED_TAB_RELAUNCH_PATH = "/api/v1/factory/hosted-tabs/{session_id}/relaunch"
+
+#: The relaunch's 412 names the session's newest launch seq in this header,
+#: so desktop main can retry, on that launch, a relaunch whose answer it
+#: lost. Mirrored in cowork's src/shared/factory-contract.ts.
+NEWEST_LAUNCH_SEQ_HEADER = "X-Cowork-Newest-Launch-Seq"
+
+#: Why desktop main relaunches an agent. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+RelaunchIntent = Literal[
+    # Desktop main's start brings back an agent whose process ended with Cowork.
+    "restore",
+    # The user's Resume on an agent whose process exited while Cowork ran.
+    "resume",
+    # The user reopens an agent whose launch ended, End agent's included.
+    "reopen",
+]
+
+#: The ``detail`` of the relaunch's refusals. 412 and 428 come from the
+#: launch-sequence check, 403 ``app_secret_required`` from the app-secret
+#: check and 503 ``relaunch_late`` from the write's budget
+#: (``GO_CHECK_BUDGET_SECONDS``), and none is repeated here. Mirrored in
+#: cowork's src/shared/factory-contract.ts.
+RelaunchRefusal = Literal[
+    # 404: no launcher launch for the session, or one of another account, and
+    # no agent row of the account's.
+    "session_not_found",
+    # 409: the session's harness is not Claude Code.
+    "relaunch_unsupported",
+    # 409: a failed launch or End agent cancelled the session's launch for good.
+    "launch_cancelled",
+    # 409: the intent's own check refused the session's newest launch, or the
+    # session has no tab row or agent row to relaunch from, or a records delete
+    # removed the closed launch of the account's agent row.
+    "not_restorable",
+    "not_resumable",
+    "not_reopenable",
+    # 409: a code-writing agent a go approved no longer holds its branch
+    # folders, as when another agent's Start took them.
+    "branch_not_held",
+    # 409: the tab row's conversation is no session id ``--resume`` takes.
+    "conversation_unknown",
+    # 503: the shim the session's ``mcp.json`` starts can't be repaired.
+    "mcp_shim_unavailable",
+]
+
+
+class RestorableTab(BaseModel):
+    """One agent the restorable list names. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str
+    #: The session's newest launch, which the relaunch names in ``X-Cowork-Launch-Seq``.
+    launch_seq: int
+    #: The stable name the agent's row shows.
+    name: str
+    flow_agent: FlowAgent
+    work_item_id: str | None
+    #: None for the coordinator, which works on no work item.
+    work_item_title: str | None
+    #: The coordinator's project label; None for every other agent.
+    project_label: str | None
+    #: The agent's state when its process ended with Cowork, from its row.
+    state: SessionState
+    tab_open: bool
+    #: The process the row last recorded; a crash leaves it set.
+    pid: int | None
+    harness_session_id: str | None
+
+
+class RestorableTabs(BaseModel):
+    """Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tabs: list[RestorableTab]
+
+
+class RelaunchRequest(BaseModel):
+    """The relaunch's body. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    intent: RelaunchIntent
+    #: As ``GoCheckRequest`` takes them, for the new ``session.launching``.
+    harness_version: HarnessVersionText | None
+    telemetry: TelemetryChoice
+    #: Known effort exported in the Claude process environment, supplied by desktop main.
+    shell_effort_override: ClaudeStartEffort | None = None
+
+
+class RelaunchAnswer(BaseModel):
+    """What desktop main needs to start the agent again. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str
+    #: The seq of the ``session.launching`` event the relaunch appended.
+    launch_seq: int
+    name: str
+    flow_agent: FlowAgent
+    work_item_id: str | None
+    #: The conversation ``--resume`` reopens.
+    harness_session_id: SessionIdText
+    cwd: str
+    worktree: str | None
+    extra_dirs: list[str]
+    #: The agent's current pick, for a fresh session in place of an empty
+    #: conversation. None also when the pick's model is no model id ``--model`` takes.
+    model: ModelId | None
+    effort: ClaudeStartEffort | None
+    ultracode: bool
+    #: The effort a resume passes; None once the agent reported another level,
+    #: or when the recorded value is not a Claude Code start effort.
+    resume_effort: ClaudeStartEffort | None
+    #: The model a resume passes. ``--resume`` takes the model of the
+    #: conversation's last reply, so a model the user picked with ``/model``
+    #: after the last turn is lost without it. It is the agent's current model
+    #: while no turn of the conversation that started after that pick has
+    #: replied, and None otherwise, so the resume keeps the conversation's own
+    #: model. None also when the model is no model id ``--model`` takes.
+    resume_model: ModelId | None
+    #: The ``--permission-mode`` the go picked for this agent.
+    permission_pick: PermissionModeFlag | None
+    #: The last mode a hook reported; None when it is not a ``--permission-mode`` value.
+    permission_mode: PermissionModeFlag | None
+    #: True when the session's newest conversation holds no history: none yet,
+    #: or a first start or a ``/clear`` with no turn since. Desktop main then
+    #: starts a fresh session instead of ``--resume``. A ``/resume`` or
+    #: ``/branch`` is never empty.
+    conversation_empty: bool
+    memory_md: str
+    plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
+    tab_open: bool
+    #: The ports the session reserved with its branch folders, by variable
+    #: name, which the new process gets in its environment as the go's did.
+    ports: dict[str, int] = Field(default_factory=dict)

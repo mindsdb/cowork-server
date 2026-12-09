@@ -619,6 +619,9 @@ B_ADMIN = {**B, "X-User-Roles": "manage-organization"}
 
 
 def test_settings_writes_are_org_isolated(client, isolated_settings_database):
+    # Every org reads global rows by design, so a global key left by another
+    # test in the shared database would read as B's own.
+    assert _setting(client, B, "openai_api_key")["is_set"] is False, "a global openai_api_key row is left in the database"
     # org A's admin stores a provider credential
     assert client.put("/api/v1/settings/openai_api_key", json={"value": "sk-A"}, headers=A_ADMIN).status_code == 200
     # org B must NOT resolve it (reads fall back to global rows only, never A's org row)

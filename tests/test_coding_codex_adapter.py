@@ -6,13 +6,14 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from cowork.coding.contracts import PERMISSION_LABELS, EventType, ExtensionInventory, PermissionMode
 from cowork.coding.engines import codex as codex_module
-from cowork.coding.engines import codex_config, codex_events
+from cowork.coding.engines import codex_config, codex_events, codex_skills
 from cowork.coding.engines.base import (
     EngineCredentials,
     EngineInputReference,
@@ -26,6 +27,66 @@ from cowork.coding.redaction import sanitize
 def test_mindshub_responses_base_url_is_normalized_once() -> None:
     assert codex_config.responses_base_url("https://api.mindshub.ai") == "https://api.mindshub.ai/v1"
     assert codex_config.responses_base_url("https://api.mindshub.ai/v1/") == "https://api.mindshub.ai/v1"
+
+
+def test_child_connection_forks_source_and_discards_only_its_new_thread(tmp_path, monkeypatch):
+    from openai_codex.client import CodexClient
+
+    client = Mock(spec=CodexClient)
+    client._proc = None
+    client.request.return_value = SimpleNamespace(data=[])
+    client.thread_fork.return_value.thread.id = "new-child"
+    client.next_notification.side_effect = OSError("end of test stream")
+    monkeypatch.setattr("openai_codex.client.CodexClient", lambda **_: client)
+    monkeypatch.setattr(codex_module, "model_catalog", lambda *_: contextlib.nullcontext(None))
+    child = codex_module.CodexEngineSession(
+        cowork_root=tmp_path, workspace=tmp_path,
+        config=EngineSessionConfig(
+            model="test-model", permission_mode=PermissionMode.supervised, fork_from_thread_id="live-parent",
+            session_id="child-task", skill_roots=(), inference_api_key="child-capability",
+            inference_base_url="http://127.0.0.1:1",
+        ),
+        credentials=EngineCredentials(minds_url="", minds_api_key="test-key"),
+        existing_session_id=None, approval_handler=lambda *_: {"decision": "decline"},
+    )
+    try:
+        source, params = client.thread_fork.call_args.args
+        assert source == "live-parent" and child.session_id == "new-child"
+        assert params["cwd"] == str(tmp_path) and params["deferGoalContinuation"] is True
+        client.thread_start.assert_not_called()
+        client.thread_resume.assert_not_called()
+        child.discard_unpublished_fork(child.session_id)
+        assert client.request.call_args.args == ("thread/delete", {"threadId": "new-child"})
+    finally:
+        child.close()
+
+
+@pytest.mark.parametrize(("task_mode", "collaboration"), [("build", "default"), ("plan", "plan")])
+def test_only_a_plan_task_sends_codex_plan_mode(tmp_path, monkeypatch, task_mode, collaboration) -> None:
+    """Plan mode's instructions tell the model not to act, so a build task must not carry them."""
+    from openai_codex.client import CodexClient
+
+    client = Mock(spec=CodexClient)
+    client._proc = None
+    client.request.return_value = SimpleNamespace(data=[])
+    client.thread_start.return_value.thread.id = "thread"
+    client.next_notification.side_effect = OSError("end of test stream")
+    monkeypatch.setattr("openai_codex.client.CodexClient", lambda **_: client)
+    monkeypatch.setattr(codex_module, "model_catalog", lambda *_: contextlib.nullcontext(None))
+    session = codex_module.CodexEngineSession(
+        cowork_root=tmp_path, workspace=tmp_path,
+        config=EngineSessionConfig(
+            model="test-model", permission_mode=PermissionMode.read_only, task_mode=task_mode, session_id="task",
+            skill_roots=(), inference_api_key="capability", inference_base_url="http://127.0.0.1:1",
+        ),
+        credentials=EngineCredentials(minds_url="", minds_api_key="test-key"),
+        existing_session_id=None, approval_handler=lambda *_: {"decision": "decline"},
+    )
+    try:
+        session.start_turn("Read the work item")
+        assert client.turn_start.call_args.kwargs["params"]["collaborationMode"]["mode"] == collaboration
+    finally:
+        session.close()
 
 
 def test_permission_mode_maps_to_codex_approval_policy() -> None:
@@ -562,14 +623,14 @@ def test_code_and_user_skill_roots_use_current_codex_rpc_name(monkeypatch, tmp_p
     user_skill_root.mkdir(parents=True)
     monkeypatch.setenv("CODEX_HOME", str(user_skill_root.parent))
     monkeypatch.setattr(
-        codex_module,
+        codex_config,
         "get_app_settings",
         lambda: SimpleNamespace(skill=SimpleNamespace(root_dir=str(cowork_skill_root))),
     )
     engine_session = object.__new__(codex_module.CodexEngineSession)
     engine_session._client = FakeClient()
 
-    engine_session._register_skill_roots()
+    engine_session._register_skill_roots(codex_skills.extra_skill_roots(None))
 
     assert code_skill_root.is_dir()
     assert not cowork_skill_root.exists()
@@ -593,18 +654,88 @@ def test_explicitly_empty_task_skill_snapshot_does_not_reload_global_code_skills
     user_skill_root.mkdir(parents=True)
     monkeypatch.setenv("CODEX_HOME", str(user_skill_root.parent))
     monkeypatch.setattr(
-        codex_module,
+        codex_config,
         "get_app_settings",
         lambda: SimpleNamespace(skill=SimpleNamespace(root_dir=str(cowork_skill_root))),
     )
     engine_session = object.__new__(codex_module.CodexEngineSession)
     engine_session._client = FakeClient()
-    engine_session._skill_roots = ()
-
-    engine_session._register_skill_roots()
+    engine_session._register_skill_roots(codex_skills.extra_skill_roots(()))
 
     assert not code_skill_root.exists()
     assert calls == [("skills/extraRoots/set", {"extraRoots": [str(user_skill_root)]})]
+
+
+def test_legacy_code_skill_root_keeps_personal_skills_and_excludes_factory_copies(monkeypatch, tmp_path: Path) -> None:
+    code_root = tmp_path / "code-skills"
+    for folder, metadata in [("docs", ""), ("my-review", 'metadata:\n  cowork.builtin: "review-own-pr"\n')]:
+        skill = code_root / folder
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            f"---\nname: {folder}\ndescription: A personal skill.\n{metadata}---\nMy instructions.",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(
+        codex_config, "get_app_settings",
+        lambda: SimpleNamespace(skill=SimpleNamespace(root_dir=str(tmp_path / "skills"))),
+    )
+    user_root = tmp_path / "codex" / "skills"
+    native_marked = user_root / "nested" / "marked" / "SKILL.md"
+    native_marked.parent.mkdir(parents=True)
+    native_marked.write_bytes((code_root / "my-review" / "SKILL.md").read_bytes())
+    (user_root / "nested" / "SKILL.md").write_bytes((code_root / "docs" / "SKILL.md").read_bytes())
+    monkeypatch.setenv("CODEX_HOME", str(user_root.parent))
+    assert codex_skills.extra_skill_roots(None) == [code_root, user_root]
+    assert codex_skills.extra_skill_roots([str(tmp_path / "snapshot")]) == [tmp_path / "snapshot", user_root]
+    monkeypatch.setattr(codex_module.codex_config, "user_skills_root", lambda: code_root)
+    assert codex_skills.extra_skill_roots(None) == [code_root]
+
+    policy = codex_skills.NativeSkillPolicy(user_root.parent, tmp_path / "task", tmp_path, frozenset())
+    found = [code_root / name / "SKILL.md" for name in ("docs", "my-review")] + [native_marked]
+    client = Mock()
+    client.request.return_value = SimpleNamespace(data=[SimpleNamespace(skills=[
+        _codex_skill(path.parent.name, path, "user") for path in found
+    ])])
+    policy.refresh(client)
+    assert policy.hidden == {code_root / "my-review" / "SKILL.md", native_marked}
+
+
+def test_skill_inventory_omits_a_marked_copy_before_grouping_same_name_skills(tmp_path: Path) -> None:
+    root = tmp_path / "snapshot"
+    allowed = _codex_skill("review", root / "review" / "SKILL.md", "user")
+    personal = tmp_path / "personal" / "review" / "SKILL.md"
+    marked = _codex_skill("review", personal, "user")
+    marked.enabled = False
+    inventory = ExtensionInventory()
+    add_extension_response(inventory, "skills", SimpleNamespace(data=[SimpleNamespace(skills=[marked, allowed])]),
+                           skill_roots=[root], hidden_skill_paths=frozenset({personal}))
+    [entry] = inventory.skills
+    assert entry.path == str(root / "review" / "SKILL.md") and not entry.supersedes
+
+
+def test_personal_skill_discovery_follows_visible_directory_aliases_once(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "user" / "skills"
+    shared = tmp_path / "shared"
+    marker = '---\nname: copy\ndescription: Private copy.\nmetadata:\n  cowork.builtin: "small-fix"\n---\n'
+    for directory in (root, root / ".system", shared):
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_text(marker, encoding="utf-8")
+    try:
+        (root / "alias").symlink_to(shared, target_is_directory=True)
+        (shared / "cycle").symlink_to(root, target_is_directory=True)
+    except OSError:
+        pytest.skip("Creating directory aliases requires local symlink support")
+    monkeypatch.setenv("CODEX_HOME", str(root.parent))
+    assert codex_skills.extra_skill_roots(()) == [root]
+    # Native discovery normalizes aliases and omits dot-prefixed descendants.
+    paths = [root / "SKILL.md", (root / "alias" / "SKILL.md").resolve()]
+    policy = codex_skills.NativeSkillPolicy(root.parent, tmp_path / "task", tmp_path, frozenset())
+    client = Mock()
+    client.request.return_value = SimpleNamespace(data=[SimpleNamespace(skills=[
+        _codex_skill(path.parent.name, path, "user") for path in paths
+    ])])
+    policy.refresh(client)
+    assert policy.hidden == set(paths)
 
 
 def test_nested_codex_error_maps_to_safe_text() -> None:
@@ -760,6 +891,7 @@ def test_cancel_arms_watchdog_before_interrupt_rpc(monkeypatch) -> None:
     engine_session._client = FakeClient()
     engine_session._session_id = "session-1"
     engine_session._cancel_watchdogs = {}
+    engine_session._last_finished_turn = None
     engine_session._cancel_lock = codex_module.threading.Lock()
     engine_session._goal_states = {}
     monkeypatch.setattr(codex_module.threading, "Thread", FakeThread)
@@ -770,6 +902,10 @@ def test_cancel_arms_watchdog_before_interrupt_rpc(monkeypatch) -> None:
 
     assert order == ["watchdog", "interrupt", "interrupt"]
     assert engine_session._cancel_watchdogs["turn-1"] is watchdog
+    engine_session._finish_cancel_watchdog("turn-1")
+    engine_session.cancel("turn-1")
+    assert engine_session._cancel_watchdogs == {}
+    assert order == ["watchdog", "interrupt", "interrupt"]
 
 
 def _cancellable_session(client) -> codex_module.CodexEngineSession:
@@ -778,9 +914,13 @@ def _cancellable_session(client) -> codex_module.CodexEngineSession:
     engine_session._session_id = "session-1"
     engine_session._catalog_resources = contextlib.ExitStack()
     engine_session._cancel_watchdogs = {}
+    engine_session._last_finished_turn = None
     engine_session._cancel_lock = codex_module.threading.Lock()
     engine_session._goal_states = {}
+    engine_session._compaction_states = {}
     engine_session._closed = codex_module.threading.Event()
+    engine_session._close_lock = threading.Lock()
+    engine_session._on_closed = None
     engine_session._secrets = ()
     engine_session._terminal_handlers = {"terminal-1": lambda *_args: None}
     engine_session._terminal_lock = codex_module.threading.Lock()
@@ -830,6 +970,28 @@ def test_slow_cooperative_cancel_keeps_terminals_and_session_alive(monkeypatch) 
     assert not engine_session.is_closed
     assert set(engine_session._terminal_handlers) == {"terminal-1"}
     assert engine_session._cancel_watchdogs == {}
+
+
+def test_idle_sdk_disconnect_closes_resources_then_notifies_runtime_owner() -> None:
+    closed = []
+
+    class DisconnectedClient:
+        _proc = None
+
+        def next_notification(self):
+            raise EOFError("app-server closed stdout")
+
+        def close(self):
+            closed.append("client")
+
+    runtime = _cancellable_session(DisconnectedClient())
+    runtime._catalog_resources.callback(closed.append, "catalog")
+    runtime._on_closed = closed.append
+    runtime._route_global_notifications()
+    runtime.close()
+
+    assert runtime.is_closed
+    assert closed == ["client", "catalog", runtime]
 
 
 def test_unacknowledged_interrupt_terminates_turn_processes_before_closing(monkeypatch) -> None:
@@ -921,11 +1083,110 @@ def test_resume_goal_registers_routing_before_reactivating_the_goal(monkeypatch)
     engine_session._client = FakeClient()
     engine_session._session_id = "session-1"
     engine_session._goal_states = {}
+    engine_session._skill_policy = Mock()
     monkeypatch.setattr(engine_session, "goal_status", lambda: {"objective": "Ship", "status": "paused"})
 
     assert engine_session.resume_goal() == "goal-turn-2"
     assert order == ["reserve", "route", "activate", "wait"]
     assert engine_session._goal_states["goal-turn-2"] is state
+
+
+def _codex_notification(method: str, params: dict):
+    """A notification typed as the SDK's reader types it."""
+    from openai_codex.generated.notification_registry import NOTIFICATION_MODELS
+    from openai_codex.models import Notification
+
+    return Notification(method=method, payload=NOTIFICATION_MODELS[method].model_validate(params))
+
+
+def _compaction_turn(turn_id: str) -> list:
+    """What Codex sends for a /compact: its own turn, holding one contextCompaction item."""
+    item = {"id": "compaction-item", "type": "contextCompaction"}
+    return [
+        _codex_notification("turn/started", {"threadId": "session-1", "turn": {"id": turn_id, "items": [], "status": "inProgress"}}),
+        _codex_notification("item/started", {"threadId": "session-1", "turnId": turn_id, "item": item, "startedAtMs": 1}),
+        _codex_notification("item/completed", {"threadId": "session-1", "turnId": turn_id, "item": item, "completedAtMs": 2}),
+        _codex_notification("turn/completed", {"threadId": "session-1", "turn": {"id": turn_id, "items": [], "status": "completed"}}),
+    ]
+
+
+class _RoutedCompactionClient:
+    """The SDK's own router, fed the way its reader thread feeds it.
+
+    Codex starts the compaction's turn while thread/compact/start is still in
+    flight, so the turn's first events reach the router before the answer.
+    """
+
+    def __init__(self, *, sent_before_answer: list) -> None:
+        from openai_codex._message_router import MessageRouter
+
+        self.router = MessageRouter()
+        self.sent_before_answer = sent_before_answer
+        self.compactions: list[str] = []
+
+    def register_goal_operation(self, thread_id: str):
+        return self.router.register_goal(thread_id)
+
+    def unregister_goal_operation(self, state) -> None:
+        self.router.unregister_goal(state)
+
+    def next_goal_notification(self, state):
+        return state.next_notification()
+
+    def thread_compact(self, thread_id: str) -> None:
+        self.compactions.append(thread_id)
+        for notification in self.sent_before_answer:
+            self.router.route_notification(notification)
+
+
+def test_a_compaction_streams_the_turn_codex_starts_for_it() -> None:
+    sent = _compaction_turn("compact-turn")
+    client = _RoutedCompactionClient(sent_before_answer=sent[:2])
+    engine_session = _cancellable_session(client)
+
+    turn_id = engine_session.start_compaction()
+    for notification in sent[2:]:
+        client.router.route_notification(notification)
+    events = list(engine_session.events(turn_id))
+
+    assert turn_id == "compact-turn"
+    assert client.compactions == ["session-1"]
+    assert [(event.title, event.phase, event.turn_id) for event in events] == [
+        ("Agent started", "started", "compact-turn"),
+        ("Context compaction", "started", "compact-turn"),
+        ("Context compaction", "completed", "compact-turn"),
+        ("Task completed", "completed", "compact-turn"),
+    ]
+    assert events[0].data == {"command": "compact"}
+    assert [event.data.get("trigger") for event in events[1:3]] == ["manual", "manual"]
+    assert events[-1].data == {"status": "completed"}
+    # The thread route is released, so Codex accepts the next prompt's turn/start.
+    assert not client.router.has_goal("session-1")
+    assert engine_session._compaction_states == {}
+
+
+def test_the_sdk_drops_a_turn_nobody_registered_once_it_completes() -> None:
+    """Why start_compaction registers the thread route before it sends the request."""
+    from openai_codex._message_router import MessageRouter
+
+    router = MessageRouter()
+    for notification in _compaction_turn("compact-turn"):
+        router.route_notification(notification)
+    router.register_turn("compact-turn")
+
+    assert router._turn_notifications["compact-turn"].empty()
+
+
+def test_a_compaction_codex_never_starts_releases_the_thread_route(monkeypatch) -> None:
+    monkeypatch.setattr(codex_module, "_COMPACTION_START_TIMEOUT_SECONDS", 0.01)
+    client = _RoutedCompactionClient(sent_before_answer=[])
+    engine_session = _cancellable_session(client)
+
+    with pytest.raises(RuntimeError, match="Timed out waiting for Codex to start compacting"):
+        engine_session.start_compaction()
+
+    assert not client.router.has_goal("session-1")
+    assert engine_session._compaction_states == {}
 
 
 def test_goal_steer_retries_with_the_server_reported_active_turn() -> None:
@@ -1061,10 +1322,11 @@ def test_user_terminal_is_not_restricted_by_agent_permissions() -> None:
     engine_session._client = FakeClient()
     engine_session._closed = codex_module.threading.Event()
     engine_session._terminal_workspace = Path("/tmp/preview")
+    engine_session._config_path = Path("/tmp/codex-home/config.toml")
     engine_session._sandbox_policy = {"type": "readOnly", "networkAccess": False}
     engine_session._terminal_handlers = {"process-1": lambda *_args: None}
     engine_session._terminal_lock = codex_module.threading.Lock()
-    engine_session._terminal_commands = set()
+    engine_session._persistent_commands = set()
     engine_session._secrets = ()
     exits: list[tuple[int | None, str | None]] = []
 
@@ -1169,8 +1431,9 @@ def test_a_finished_turn_reaps_its_command_trees_but_keeps_codex_helpers(monkeyp
     session._cancel_watchdogs = {}
     session._cancel_lock = threading.Lock()
     session._goal_states = {}
+    session._compaction_states = {}
     session._mcp_servers = (("node", ("mcp.js",)),)
-    session._terminal_commands = {("/bin/bash", "--login")}
+    session._persistent_commands = {("/bin/bash", "--login")}
 
     reaped: list[tuple[int | None, object]] = []
     monkeypatch.setattr(codex_module, "terminate_command_trees", lambda pid, *, protected: reaped.append((pid, protected)) or 3)
@@ -1234,11 +1497,12 @@ def test_terminal_tabs_are_marked_so_a_finished_turn_leaves_them_running(tmp_pat
     session = object.__new__(CodexEngineSession)
     session._client = FakeClient()
     session._terminal_workspace = tmp_path
+    session._config_path = tmp_path / "codex-home" / "config.toml"
     session._terminal_handlers = {}
     session._terminal_lock = threading.Lock()
     session._secrets = ()
     session._closed = threading.Event()
-    session._terminal_commands = set()
+    session._persistent_commands = set()
     exits: list[tuple[int | None, str | None]] = []
 
     session._run_terminal("terminal-7", 120, 40, TerminalShellPreference.bash, lambda code, error: exits.append((code, error)))
@@ -1247,5 +1511,84 @@ def test_terminal_tabs_are_marked_so_a_finished_turn_leaves_them_running(tmp_pat
     assert method == "command/exec"
     assert params["processId"] == "terminal-7"
     assert params["env"][TERMINAL_ENV_MARKER] == "terminal-7"
-    assert tuple(params["command"]) in session._terminal_commands
+    assert params["env"]["CODEX_HOME"] == str(tmp_path / "codex-home")
+    assert tuple(params["command"]) in session._persistent_commands
     assert exits == [(0, None)]
+
+
+def test_windows_setup_persists_to_the_operator_home(monkeypatch, tmp_path: Path) -> None:
+    from openai_codex.client import CodexConfig
+
+    native = Mock()
+    native.request.return_value = SimpleNamespace(started=True)
+    make_client = Mock(return_value=native)
+    monkeypatch.setattr("openai_codex.client.CodexClient", make_client)
+    monkeypatch.setattr(codex_module, "os", SimpleNamespace(name="nt"))
+    session = object.__new__(codex_module.CodexEngineSession)
+    session._client = Mock(config=CodexConfig(env={"CODEX_HOME": str(tmp_path / "task-profile")}))
+    session._config_path = tmp_path / "durable" / "config.toml"
+    session._windows_setup_client = None
+    session._closed = threading.Event()
+    session._close_lock = threading.Lock()
+    session._workspace = tmp_path
+    session.platform_status = Mock(return_value=SimpleNamespace())
+    with contextlib.ExitStack() as session._catalog_resources:
+        assert session.setup_windows_sandbox().setup_started
+        assert session.setup_windows_sandbox().setup_started
+        native.initialize.assert_called_once()
+        assert make_client.call_args.kwargs["config"].env["CODEX_HOME"] == str(tmp_path / "durable")
+        assert native.request.call_args.args == ("windowsSandbox/setupStart", {"mode": "elevated", "cwd": str(tmp_path)})
+    native.close.assert_called_once()
+
+def test_live_skill_controls_recover_failed_reload_and_missing_operator_config(tmp_path):
+    home = tmp_path / "codex"
+    home.mkdir()
+    source = home / "config.toml"
+    source.write_text('[[skills.config]]\nname = "ordinary"\nenabled = false\n', encoding="utf-8")
+    profile = tmp_path / "task"
+    policy = codex_skills.NativeSkillPolicy(home, profile, tmp_path, frozenset())
+    client = Mock()
+    result = SimpleNamespace(data=[])
+    client.request.return_value = result
+    for invalid in ("incomplete = ", "skills = []", "[[skills.config]]\nenabled = 42"):
+        source.write_text(invalid, encoding="utf-8")
+        policy.refresh(client)
+    assert all(call.args[0] == "skills/list" for call in client.request.call_args_list)
+    source.unlink()
+    client.request.side_effect = [result, OSError("temporary write error")]
+    with pytest.raises(OSError, match="temporary write error"):
+        policy.refresh(client)
+    client.request.side_effect = None
+    policy.refresh(client)
+    assert client.request.call_args_list[-2].args == (
+        "config/batchWrite", {"edits": [{"keyPath": "skills.config", "value": [], "mergeStrategy": "replace"}],
+                              "reloadUserConfig": True},
+    )
+    assert not source.exists()
+
+
+def test_windows_profile_relinks_replaced_operator_files_and_removes_uninstalled_ones(tmp_path, monkeypatch):
+    import sys
+
+    if sys.platform != "win32":
+        # Exercise Windows' hardlink behavior on POSIX too. Directory junctions
+        # stand in for the corresponding directory symlinks here.
+        monkeypatch.setitem(sys.modules, "_winapi", SimpleNamespace(
+            CreateJunction=lambda source, dest: Path(dest).symlink_to(source, target_is_directory=True),
+        ))
+    monkeypatch.setattr(codex_skills, "sys", SimpleNamespace(platform="win32"))
+    home = tmp_path / "codex"
+    home.mkdir()
+    profile = tmp_path / "task"
+    guide = home / "AGENTS.md"
+    guide.write_text("first", encoding="utf-8")
+    codex_skills.NativeSkillPolicy(home, profile, tmp_path, frozenset())
+    assert (profile / guide.name).samefile(guide)
+    replacement = home / "replacement"
+    replacement.write_text("second", encoding="utf-8")
+    replacement.replace(guide)
+    codex_skills.NativeSkillPolicy(home, profile, tmp_path, frozenset())
+    assert (profile / guide.name).samefile(guide)
+    guide.unlink()
+    codex_skills.NativeSkillPolicy(home, profile, tmp_path, frozenset())
+    assert not (profile / guide.name).exists()

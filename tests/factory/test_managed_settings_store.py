@@ -1,0 +1,88 @@
+"""Read the last managed settings received even when one Claude clock runs behind the other."""
+
+import json
+
+import pytest
+from alembic import command
+
+from cowork.factory.connection_rules import migration_engine
+from cowork.factory.lineage import factory_alembic_config, factory_script, run_factory_migrations
+from cowork.factory.otlp_observations import Observation
+from cowork.factory.otlp_store import ingest_logs, last_received_managed_settings
+from cowork.factory.write_path import read_transaction
+from tests.factory.test_measurement_timing import when
+from tests.factory.test_otlp_store import launch, tab as claude_tab
+
+tab = claude_tab
+
+
+def report(*, capability, second, sequence, switches, truncated=False):
+    ingest_logs(capability=capability, observations=[Observation(
+        kind="managed_settings_resolved", at=when(second), attributes=switches,
+        settings_sequence=sequence, settings_truncated=truncated,
+    )])
+
+
+def last(*, store, user_id="owner"):
+    with read_transaction(db_uri=store.db_uri) as db:
+        row = last_received_managed_settings(session=db, user_id=user_id)
+        if row is None:
+            return None
+        return row.session_id, row.settings, row.settings_truncated
+
+
+def test_last_received_follows_admission_order_across_launches_but_ignores_replays(tab):
+    store, first = tab
+    other = launch(store, first.scope.project_id, session_id="other-tab")
+    report(capability=first, second=30, sequence=1, switches={"allowManagedHooksOnly": True})
+    assert last(store=store) == (first.session_id, {"allowManagedHooksOnly": True}, False)
+    report(capability=other, second=1, sequence=7, switches={"disableAllHooks": False})
+    report(capability=first, second=30, sequence=1, switches={"allowManagedHooksOnly": True})
+    report(capability=first, second=1, sequence=8, switches={"allowManagedModsOnly": True})
+    assert last(store=store) == (other.session_id, {"disableAllHooks": False}, False)
+    assert last(store=store, user_id="other-owner") is None
+    report(capability=first, second=30, sequence=2, switches={}, truncated=True)
+    assert last(store=store) == (first.session_id, {}, True)
+
+
+def test_tied_settings_keep_the_same_first_observation_in_both_readers(tab):
+    store, capability = tab
+    observations = [
+        Observation(kind="managed_settings_resolved", at=when(1), attributes={"disableAllHooks": blocked})
+        for blocked in (True, False)
+    ]
+    ingest_logs(capability=capability, observations=observations)
+    ingest_logs(capability=capability, observations=list(reversed(observations)))
+    assert last(store=store) == (capability.session_id, {"disableAllHooks": True}, False)
+    assert store.rows(sql="SELECT cause FROM factory_claude_hook_policies") == [("all_hooks_off",)]
+
+
+@pytest.mark.parametrize("second_snapshot", [False, True])
+def test_upgrade_keeps_legacy_settings_without_inventing_receipt_order(tab, second_snapshot):
+    store, first = tab
+    report(capability=first, second=1, sequence=1, switches={"disableAllHooks": True})
+    expected = {first.session_id: ({"disableAllHooks": True}, None)}
+    if second_snapshot:
+        other = launch(store, first.scope.project_id, session_id="other-tab")
+        report(capability=other, second=1, sequence=1, switches={"disableAllHooks": False})
+        expected[other.session_id] = ({"disableAllHooks": False}, None)
+
+    engine = migration_engine(db_uri=store.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, factory_script().get_revision("1fe29c6f08ab").down_revision)
+    finally:
+        engine.dispose()
+    run_factory_migrations(db_uri=store.db_uri)
+    legacy = store.rows(sql="SELECT session_id, settings, receipt_order FROM factory_claude_managed_settings")
+    assert {sid: (json.loads(settings), receipt) for sid, settings, receipt in legacy} == expected
+    assert last(store=store) == (None if second_snapshot else (first.session_id, {"disableAllHooks": True}, False))
+    # Even when receipt order is unknown across launches, each has its own dated policy.
+    policies = dict(store.rows(sql="SELECT session_id, cause FROM factory_claude_hook_policies"))
+    assert policies == {sid: "all_hooks_off" if switches["disableAllHooks"] else None
+                        for sid, (switches, _) in expected.items()}
+
+    report(capability=first, second=1, sequence=2, switches={"disableAllHooks": False})
+    assert last(store=store) == (first.session_id, {"disableAllHooks": False}, False)

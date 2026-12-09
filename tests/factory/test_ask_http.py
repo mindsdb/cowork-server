@@ -1,0 +1,179 @@
+"""Desktop HTTP outcomes using a test-owned store, window, and adapter."""
+
+import asyncio
+import base64
+
+import httpx
+import pytest
+from pydantic import TypeAdapter
+from sqlalchemy.exc import OperationalError
+
+from cowork import app_secret, capability_tokens
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.ask_broker import AskHold, get_ask_broker
+from cowork.factory.ask_records import Ask, AskQuestion, Grant
+from cowork.factory.event_stream import events_after
+from cowork.factory.lineage import run_factory_migrations
+from cowork.server import create_app
+from tests.factory._findings_pages import store_findings_page
+
+HANDOFF = app_secret.LaunchHandoff(app_secret="a" * 64, auth_token="b" * 64, window_proof="c" * 64)
+BEARER = {"Authorization": "Bearer " + HANDOFF.auth_token}
+WINDOW = {**BEARER, app_secret.WINDOW_PROOF_HEADER: HANDOFF.window_proof}
+PATH = "/api/v1/factory/asks/permission/answer"
+ALLOW = {"decision": "allow_once"}
+
+
+class CountingHold(AskHold):
+    def __init__(self):
+        self.answers = []
+
+    def deliver(self, *, answer):
+        self.answers.append(answer)
+
+    def release(self):
+        pass
+
+
+@pytest.fixture
+def sidecar(factory_home, monkeypatch):
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.setattr(app_secret, "_handoff", HANDOFF)
+    monkeypatch.setattr(capability_tokens, "_records", {})
+    get_app_settings.cache_clear()
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    return create_app()
+
+
+def open_permission(*, db_uri):
+    hold = CountingHold()
+    broker = get_ask_broker(db_uri=db_uri)
+    broker.open(ask=Ask(ask_id="permission", summary="Run the tests?", kind="permission",
+                        grant=Grant(type="command", command="make test"),
+                        session_id="agent", harness="claude_code", answerable_in=["inbox", "tab"]),
+                hold=hold, user_id="owner", project_id="project", source="hook", tool_name="Bash")
+    return hold
+
+
+@pytest.mark.parametrize("purpose", ["hooks", "mcp"])
+async def test_refusal_keeps_target_open_and_attributes_only_authenticated_caller(sidecar, factory_home, purpose):
+    uri = factory_home.db_uri
+    hold = open_permission(db_uri=uri)
+    scope = capability_tokens.SessionScope(db_uri=uri, user_id="owner", project_id="other-project",
+                                          work_item_id="other-work", harness="claude_code",
+                                          flow_agent="review", launch_mode="own_login")
+    token = capability_tokens.mint(purpose=purpose, session_id="other-agent", scope=scope)
+    agent = {"Authorization": "Bearer " + token}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=sidecar), base_url="http://127.0.0.1:8769") as client:
+        assert (await client.post(PATH, json=ALLOW)).status_code == 401
+        for path in (PATH.replace("permission", "unknown"), PATH):
+            for headers in (agent, BEARER):
+                response = await client.post(path, headers=headers, content=b"bad json")
+                assert response.status_code == 403
+                assert response.headers["X-Cowork-Reason"] == "window_proof_required"
+        state = await client.get("/api/v1/factory/state", headers=BEARER)
+        ask, = state.json()["open_asks"]
+        assert ask["ask_id"] == "permission" and ask["refused_at"]
+        assert ask["sent_at"] is None and hold.answers == []
+        denied = [r for r in events_after(db_uri=uri, after=0) if r.kind == "security.denied"]
+        assert [(r.session_id, r.project_id) for r in denied] == [
+            ("other-agent", "other-project"), ("other-agent", "other-project"), (None, "project"),
+        ]
+        responses = await asyncio.gather(*(client.post(PATH, headers=WINDOW, json=ALLOW) for _ in range(2)))
+        assert sorted(r.status_code for r in responses) == [200, 409]
+        assert all(r.json()["sent_at"] for r in responses)
+        assert len(hold.answers) == 1
+        get_ask_broker(db_uri=uri).confirm(ask_id="permission")
+        late = await client.post(PATH, json=ALLOW, headers=WINDOW)
+        assert late.status_code == 409 and late.json() == {"state": "answered"}
+        assert len(hold.answers) == 1
+
+
+async def test_wrong_kind_lost_hold_and_unheld_question(sidecar, factory_home):
+    broker = get_ask_broker(db_uri=factory_home.db_uri)
+    open_permission(db_uri=factory_home.db_uri)
+    store_findings_page(db_uri=factory_home.db_uri, page_id="report", owner="owner", project="project")
+    broker.open(ask=Ask(ask_id="page", summary="Choose a suite", kind="question",
+                        questions=[AskQuestion(text="Which suite?")], answerable_in=["inbox"],
+                        page_id="report", item_key="q1", line=3),
+                user_id="owner", project_id="project", source="sidecar")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=sidecar), base_url="http://127.0.0.1:8769") as client:
+        page = PATH.replace("permission", "page")
+        assert (await client.post(page, headers=WINDOW, json=ALLOW)).status_code == 422
+        assert (await client.post(page, headers=WINDOW, content=b"bad json")).status_code == 422
+        response = await client.post(page, headers=WINDOW, json={"answers": [{"index": 0, "text": "unit"}]})
+        assert response.status_code == 200 and response.json() == {"ask_id": "page", "state": "answered"}
+        broker.release(ask_id="permission")
+        lost = await client.post(PATH, headers=WINDOW, json=ALLOW)
+        assert lost.status_code == 409 and lost.json() == {"reason": "hold_lost"}
+
+
+async def test_storage_failure_preserves_the_window_refusal(sidecar, factory_home, monkeypatch, caplog):
+    from cowork.factory import credentials
+
+    hold = open_permission(db_uri=factory_home.db_uri)
+
+    def unavailable(**kwargs):
+        raise OperationalError(None, None, RuntimeError("unavailable"))
+
+    monkeypatch.setattr(credentials, "record_window_refusal", unavailable)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=sidecar), base_url="http://127.0.0.1:8769") as client:
+        response = await client.post(PATH, headers=BEARER, json=ALLOW)
+        assert response.status_code == 403 and response.headers["X-Cowork-Reason"] == "window_proof_required"
+        assert hold.answers == []
+        assert any(getattr(record, "operation", None) == "record_window_refusal" for record in caplog.records)
+
+
+async def test_encoded_ids_share_the_window_route_and_audit_the_correct_ask(sidecar, factory_home):
+    broker = get_ask_broker(db_uri=factory_home.db_uri)
+    target = "report/✓?section#2"
+    segment = "~" + base64.urlsafe_b64encode(target.encode()).decode().rstrip("=")
+    store_findings_page(db_uri=factory_home.db_uri, page_id="page", owner="owner", project="project", keys=("q1", "q2"))
+    for ask_id, key in ((target, "q1"), (segment, "q2")):
+        broker.open(ask=Ask(ask_id=ask_id, kind="question", summary="Which suite?", answerable_in=["inbox"],
+                            questions=[AskQuestion(text="Which suite?")], page_id="page", item_key=key),
+                    user_id="owner", project_id="project", source="sidecar")
+    path = PATH.replace("permission", segment)
+    encoded = path + "?id_encoding=base64url"
+    answer = {"answers": [{"index": 0, "text": "unit"}]}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=sidecar), base_url="http://127.0.0.1:8769") as client:
+        assert (await client.post(encoded, headers=BEARER, json=answer)).status_code == 403
+        state = (await client.get("/api/v1/factory/state", headers=BEARER)).json()
+        rows = {row["ask_id"]: row for row in state["open_asks"]}
+        assert rows[target]["refused_at"] and rows[segment]["refused_at"] is None
+        assert (await client.post(encoded, headers=WINDOW, json=answer)).json()["ask_id"] == target
+        assert (await client.post(path, headers=WINDOW, json=answer)).json()["ask_id"] == segment
+        invalid = PATH.replace("permission", "~a") + "?id_encoding=base64url"
+        assert (await client.post(invalid, headers=BEARER, content=b"invalid")).status_code == 403
+        assert (await client.post(invalid, headers=WINDOW, json=answer)).status_code == 422
+    denied, = [e for e in events_after(db_uri=factory_home.db_uri, after=0) if e.kind == "security.denied"]
+    assert denied.data["route"] == "/api/v1/factory/asks/{ask_id}/answer"
+    closed = [e for e in events_after(db_uri=factory_home.db_uri, after=0) if e.kind == "ask.answered"]
+    assert [e.data["opened_seq"] for e in closed] == [rows[target]["opened_seq"], rows[segment]["opened_seq"]]
+
+
+def test_openapi_publishes_the_answer_shapes(sidecar):
+    route = sidecar.openapi()["paths"]["/api/v1/factory/asks/{ask_id}/answer"]["post"]
+    body = route["requestBody"]
+    content = body["content"]["application/json"]
+    permission, question, handoff, plan, first, not_now, proposal, rules, retry = content["schema"]["anyOf"]
+    assert first["required"] == ["decision", "opened_seq", "pick", "memory_level"]
+    assert "start_line" not in first["properties"] and "start_line" in proposal["properties"]
+    assert plan["properties"]["decision"]["const"] == "approve_review_edits"
+    from cowork.factory.start_box import FactoryProposalAnswer
+    first_start = TypeAdapter(FactoryProposalAnswer).validate_python(content["examples"]["first_start"]["value"])
+    assert first_start.memory_level == "normal"
+    assert body["required"] and permission["required"] == ["decision"]
+    assert permission["properties"]["decision"]["enum"] == ["allow_once", "allow_rule", "deny"]
+    assert proposal["required"] == ["decision", "opened_seq", "pick"]
+    assert handoff["required"] == ["decision", "opened_seq"]
+    assert handoff["properties"]["decision"]["enum"] == ["start", "not_now", "sign_off", "send_back", "rerun"]
+    for start in (first, proposal):
+        assert start["properties"]["pick"]["required"] == ["model", "effort", "ultracode"]
+    assert not_now["required"] == ["decision", "opened_seq"]
+    assert not_now["properties"]["decision"]["const"] == "not_now"
+    assert rules["properties"]["items"]["items"]["required"] == ["index", "decision"]
+    assert retry["required"] == ["retry"] and retry["properties"]["retry"]["const"] is True
+    assert question["required"] == ["answers"]
+    item = question["properties"]["answers"]["items"]
+    assert item["required"] == ["index"] and set(item["properties"]) == {"index", "values", "text"}

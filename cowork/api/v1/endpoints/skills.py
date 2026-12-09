@@ -17,7 +17,7 @@ from cowork.db.scoped import (
     get_tenant_scope,
 )
 from cowork.db.units import run_efs_unit
-from cowork.models.skill import Skill
+from cowork.models.skill import Skill, is_factory_skill
 from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.principal import Principal, caller_bearer, get_principal
 from cowork.schemas.skills import (
@@ -38,6 +38,7 @@ from cowork.services.shared_resources import (
     SharedResourceAccess,
 )
 from cowork.services.skills import (
+    FactorySkillUnavailable,
     SharedSkillsBusyError,
     SkillAlreadyExistsError,
     SkillOrigin,
@@ -183,10 +184,9 @@ def _skill_response(
     shared = visible.shared
     viewer = service.viewer if service.org_sharing else None
     rule: SkillAccessRule | None = None
-    snapshot = access.listed_snapshot(SKILL, skill.name, snapshots)
-    if visible.origin is SkillOrigin.MANAGED:
-        # The operator's managed skill: built-in and read-only for every
-        # caller, and authored by nobody here.
+    snapshot = None if visible.origin is SkillOrigin.PACKAGED else access.listed_snapshot(SKILL, skill.name, snapshots)
+    if visible.origin in (SkillOrigin.MANAGED, SkillOrigin.PACKAGED):
+        # Operator-managed and shipped entries are read-only and have no local author.
         creator_id = None
         builtin = True
         can_change = False
@@ -213,8 +213,8 @@ def _skill_response(
         pending = snapshot is not None and snapshot.pending
         creator_id = access.creator_id_of(snapshot)
         if viewer is not None:
-            rule = service.access_rule(skill)
-        builtin = is_builtin_skill(skill.name)
+            rule = service.access_rule(skill, packaged=visible.packaged)
+        builtin = visible.packaged
         theirs = not service.may_change(skill)
         may_change = (
             access.has_trusted_actor and viewer.can_edit(rule)
@@ -223,7 +223,7 @@ def _skill_response(
         )
         can_change = (
             not pending
-            and not (builtin and _builtins_immutable(access.session.scope))
+            and not (is_builtin_skill(skill.name) and _builtins_immutable(access.session.scope))
             # Generated from the org's branding; only its per-person switch
             # (PUT /skills/{slug}/me) is the caller's.
             and not service.is_brand_guidelines(skill.name)
@@ -236,15 +236,15 @@ def _skill_response(
         shared = shared or theirs
     audience = _org_access_fields(visible, viewer=viewer, rule=rule)
     return SkillResponse(
-        id=skill.id,
-        label=skill.label,
+        id=visible.catalog_id,
+        label=visible.catalog_id,
         name=skill.display_name,
         description=skill.description,
         instructions=skill.instructions,
         created_at=skill.created_at,
         updated_at=skill.updated_at,
         enabled=skill.enabled,
-        enabled_for_me=skill.name not in service.off_for_me(),
+        enabled_for_me=(visible.setting_slug or visible.catalog_id) not in service.off_for_me(),
         can_disable_for_everyone=can_change and not builtin,
         visible_to_others=_visible_to_others(visible, service=service, viewer=viewer, rule=rule),
         projects=skill.projects,
@@ -254,6 +254,7 @@ def _skill_response(
             fallback_modified_at=skill.updated_at,
         ),
         is_builtin=builtin,
+        factory_only=visible.origin is SkillOrigin.PACKAGED or is_factory_skill(skill.metadata),
         shared=shared,
         capabilities=SkillCapabilities(
             can_edit=can_change,
@@ -264,7 +265,11 @@ def _skill_response(
             # refuse it, saying why, when the caller submits.
             can_share=(
                 visible.origin is SkillOrigin.OWN
-                and not is_builtin_skill(skill.name)
+                and (
+                    not is_builtin_skill(skill.name)
+                    or service.has_stored_factory_identity(skill.name)
+                    or (visible.shared and not builtin)
+                )
                 and not service.is_brand_guidelines(skill.name)
                 and (
                     viewer.can_manage_sharing(rule)
@@ -292,8 +297,7 @@ def _visible_to_others(
     or the org, or one of a store every person reads (skills left shared on
     a deployment that trusts identity headers). False for the caller's own
     private skill, whose switch is its global ``enabled``."""
-    skill = visible.skill
-    if visible.origin is not SkillOrigin.OWN or is_builtin_skill(skill.name) or visible.shared:
+    if visible.origin is not SkillOrigin.OWN or visible.shared:
         return True
     if viewer is not None and rule is not None:
         if not viewer.owns(rule.owner_user_id):
@@ -301,7 +305,7 @@ def _visible_to_others(
         effective = viewer.effective(rule)
         return effective.broad or bool(effective.allowed_user_ids)
     changer = service._changer
-    return changer is not None and changer.deployment_wide
+    return visible.packaged or (changer is not None and changer.deployment_wide)
 
 
 class SkillAudienceFields(NamedTuple):
@@ -321,10 +325,7 @@ def _org_access_fields(
     Managed skills, and packaged built-ins in an org store, read as shared
     with everyone and owned by nobody. Outside MindsHub mode every other
     skill is the caller's own bucket with no audience set."""
-    skill = visible.skill
-    if visible.origin is SkillOrigin.MANAGED or (
-        viewer is not None and is_builtin_skill(skill.name)
-    ):
+    if visible.origin is SkillOrigin.MANAGED or (visible.origin is SkillOrigin.PACKAGED and viewer is not None):
         return SkillAudienceFields(
             access=SkillAccessView(org_allowed=True), section=SkillSection.ORG, owner=SkillOwner()
         )
@@ -736,6 +737,8 @@ def _get_skill(
     service = SkillService(scoped.scope, viewer=viewer, session=scoped)
     try:
         visible = service.get_visible_skill(skill_id)
+    except FactorySkillUnavailable as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Packaged skill is unavailable.") from e
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     return _skill_response(

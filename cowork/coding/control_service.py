@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import platform
 import secrets
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING, Literal
 from cowork.coding.connector_delegation import ConnectorDelegationService
 from cowork.coding.repository_setup_models import TaskRepositorySetup
 from cowork.coding.contracts import CodingSession, SessionStatus, TaskCapability, utc_now
+from cowork.coding.computer_identity import local_computer_id
 from cowork.coding.control_errors import RuntimeAuthenticationError, StaleRuntimeEvent, StateConflict, WaitStopped
 from cowork.coding.control_models import (
     RUNTIME_PROTOCOL_VERSION,
@@ -61,6 +63,10 @@ from cowork.coding.security_audit import record_security_event
 
 if TYPE_CHECKING:
     from cowork.coding.contracts import TaskWorkspace
+    from cowork.coding.project_store import CodeProjectStore
+
+
+logger = logging.getLogger(__name__)
 
 
 _OFFLINE_AFTER = timedelta(seconds=35)
@@ -312,6 +318,9 @@ class ControlPlaneService:
         engine_id: str,
         standalone_computer_id: str | None = None,
         repository_setup: TaskRepositorySetup | None = None,
+        owner_project_id: str | None = None,
+        execution_project_saved_at: datetime | None = None,
+        factory_start_pending: bool = False,
     ) -> TaskControlSnapshot:
         with self._lock:
             return self._create_task_run(
@@ -324,6 +333,9 @@ class ControlPlaneService:
                 engine_id=engine_id,
                 standalone_computer_id=standalone_computer_id,
                 repository_setup=repository_setup,
+                owner_project_id=owner_project_id,
+                execution_project_saved_at=execution_project_saved_at,
+                factory_start_pending=factory_start_pending,
             )
 
     def _create_task_run(
@@ -337,6 +349,9 @@ class ControlPlaneService:
         engine_id: str,
         standalone_computer_id: str | None,
         repository_setup: TaskRepositorySetup | None = None,
+        owner_project_id: str | None = None,
+        execution_project_saved_at: datetime | None = None,
+        factory_start_pending: bool = False,
     ) -> TaskControlSnapshot:
         scope = TaskResourceScope(
             all_project_resources=requested_resource_ids is None,
@@ -358,7 +373,8 @@ class ControlPlaneService:
             title=title,
             prompt=prompt,
             engine_id=engine_id,
-            project_id=project.id if project else None,
+            project_id=owner_project_id or (project.id if project else None),
+            execution_project_saved_at=execution_project_saved_at,
             resource_scope=scope,
             execution_project=self.execution_project_snapshot(project, resources),
             repository_setup=repository_setup,
@@ -367,6 +383,7 @@ class ControlPlaneService:
             id=f"run-{uuid.uuid4().hex}",
             task_id=task.id,
             computer_id=selected.id,
+            factory_start_pending=factory_start_pending,
         )
         workspaces = [ExecutionWorkspace(
             id=f"workspace-{uuid.uuid4().hex}",
@@ -404,7 +421,9 @@ class ControlPlaneService:
             computer_id,
         )
 
-    def refresh_task_commands(self, task_id: str, project: CodeProject) -> CodeTask:
+    def refresh_task_commands(
+        self, task_id: str, project: CodeProject, *, project_store: CodeProjectStore | None = None
+    ) -> CodeTask:
         """Copy the project's current commands onto a task's frozen resource snapshot.
 
         Only ``commands`` move. The resources a task may touch, and the paths,
@@ -418,17 +437,24 @@ class ControlPlaneService:
             task = self.store.get_task(task_id)
             if task.execution_project is None:
                 raise ValueError("This task has no saved Code Project to update")
-            if task.project_id != project.id:
+            owner_id = task.project_id
+            old_resources: dict[str, str] = {}
+            if owner_id is not None and project_store is not None:
+                old_resources = project_store.saved_resource_ids(
+                    task.execution_project.id, task.execution_project_saved_at or task.created_at
+                )
+                owner_id = project_store.resolve_saved_id(owner_id, task.created_at)
+            if owner_id != project.id:
                 raise ValueError("That project does not belong to this task")
             live = {resource.id: resource for resource in project.resources}
-            resources = [
-                resource.model_copy(update={
-                    "commands": [command.model_copy(deep=True) for command in live[resource.id].commands],
-                })
-                if resource.id in live
-                else resource
-                for resource in task.execution_project.resources
-            ]
+            resources = []
+            for resource in task.execution_project.resources:
+                current = live.get(old_resources.get(resource.id, resource.id))
+                if current is not None:
+                    resource = resource.model_copy(update={
+                        "commands": [command.model_copy(deep=True) for command in current.commands],
+                    })
+                resources.append(resource)
             # Re-validate rather than model_copy: the ``folders`` projection that
             # command execution reads is rebuilt by the model validator only.
             task.execution_project = CodeProject.model_validate({
@@ -504,33 +530,62 @@ class ControlPlaneService:
             released.append(self.store.save_workspace(workspace))
         return released
 
-    def migrate_session(self, session: CodingSession, project: CodeProject | None) -> TaskControlSnapshot:
+    def _task_from_saved_session(self, session: CodingSession, projects: CodeProjectStore) -> CodeTask:
         task_id = session.task_id or session.id
-        run_id = session.run_id or f"run-{session.id}"
-        computer_id = session.computer_id or self.local_computer.id
+        saved_id = session.project_id
+        owner_id = projects.resolve_saved_id(saved_id, session.created_at) if saved_id else None
+        try:
+            task = self.store.get_task(task_id)
+        except KeyError:
+            task = CodeTask(
+                id=task_id, title=session.title, engine_id=session.engine_id,
+                source_contexts=session.source_contexts, deliveries=session.deliveries,
+            )
+        else:
+            # Preserve an existing frozen snapshot. An earlier backfill used the raw UUID
+            # after import, which can give the task a different owner from its own session.
+            if not saved_id or task.project_id != saved_id or owner_id == saved_id:
+                return task
+            if projects.resolve_saved_id(saved_id, task.created_at) == owner_id:
+                return task
+
+        project = None
+        if owner_id is not None:
+            try:
+                project = projects.get(owner_id)
+            except (KeyError, ValueError) as exc:
+                logger.warning("Coding task %s references an unavailable project %s: %s", session.id, saved_id, exc)
         resource_ids = session.resource_ids or [item.folder_id for item in session.workspaces]
-        if project and not resource_ids:
-            resource_ids = [item.id for item in project.resources]
+        old_ids = projects.saved_resource_ids(saved_id, session.created_at) if project and saved_id else {}
+        if project and not resource_ids and not session.scope_all_project_resources:
+            resource_ids = list(old_ids) or [item.id for item in project.resources]
         scope = TaskResourceScope(
             all_project_resources=session.scope_all_project_resources,
             resource_ids=[] if session.scope_all_project_resources else resource_ids,
         )
-        try:
-            task = self.store.get_task(task_id)
-        except KeyError:
-            task = self.store.save_task(CodeTask(
-                id=task_id,
-                title=session.title,
-                engine_id=session.engine_id,
-                project_id=session.project_id,
-                resource_scope=scope,
-                execution_project=self.execution_project_snapshot(
-                    project,
-                    self.scoped_resources(project, scope),
-                ),
-                source_contexts=session.source_contexts,
-                deliveries=session.deliveries,
-            ))
+        if project is not None and old_ids:
+            # Keep the IDs used by the saved workspaces. A folder merge can add
+            # resources from other projects, even when the old task selected "all".
+            live = {resource.id: resource for resource in project.resources}
+            selected = old_ids if scope.all_project_resources else scope.resource_ids
+            resources = []
+            for old_id in selected:
+                resource = live.pop(old_ids[old_id], None) if old_id in old_ids else None
+                if resource is not None:
+                    resources.append(resource.model_copy(update={"id": old_id}))
+            project = project.model_copy(update={"id": saved_id})
+            task.execution_project_saved_at = session.created_at
+        else:
+            resources = self.scoped_resources(project, scope)
+        task.project_id = owner_id
+        task.resource_scope = scope
+        task.execution_project = self.execution_project_snapshot(project, resources)
+        return self.store.save_task(task)
+
+    def migrate_session(self, session: CodingSession, projects: CodeProjectStore) -> TaskControlSnapshot:
+        task = self._task_from_saved_session(session, projects)
+        run_id = session.run_id or f"run-{session.id}"
+        computer_id = session.computer_id or self.local_computer.id
         try:
             run = self.store.get_run(run_id)
         except KeyError:
@@ -924,7 +979,7 @@ class ControlPlaneService:
         )
 
     def _register_local(self, capabilities: ComputerCapabilities) -> Computer:
-        identifier = self._local_computer_id()
+        identifier = local_computer_id(self.root)
         name = self._read_local_computer_name() or self._computer_name(platform.node())
         try:
             existing = self.store.get_computer(identifier)
@@ -1012,33 +1067,6 @@ class ControlPlaneService:
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
-
-    def _local_computer_id(self) -> str:
-        path = self.root / "control" / "local-computer-id"
-        try:
-            value = path.read_text(encoding="utf-8").strip()
-            if value:
-                return value
-        except FileNotFoundError:
-            pass
-        value = f"computer-{uuid.uuid4().hex}"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-        try:
-            temp.write_text(value + "\n", encoding="utf-8")
-            try:
-                # Linking fails if the id already exists, so a concurrent
-                # first start adopts the winner's id instead of minting a
-                # second local computer.
-                os.link(temp, path)
-            except FileExistsError:
-                existing = path.read_text(encoding="utf-8").strip()
-                if existing:
-                    return existing
-                os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
-        return value
 
     @staticmethod
     def _computer_name(value: str) -> str:

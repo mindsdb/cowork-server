@@ -3,9 +3,10 @@ from __future__ import annotations
 import os
 import re
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from cowork.coding.contracts import PermissionMode, TerminalShellPreference
 from cowork.coding.engines.base import EngineInputReference, EngineSessionConfig
@@ -14,6 +15,8 @@ from cowork.coding.shells import resolve_shell, shell_environment
 from cowork.common.launch_environment import launch_value
 from cowork.common.private_stores import private_stores
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.engine_branch_use import grant_factory_branch_writes
+from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS
 
 #: The variable the Codex app-server reads its inference credential from
 #: (``model_providers.mindshub.env_key``). On the desktop it holds the
@@ -53,12 +56,12 @@ class CodexLaunchConfig:
     thread_params: dict[str, Any]
 
 
-def persistent_home(cowork_root: Path) -> Path:
+def persistent_home(cowork_root: Path, *, factory: bool = False) -> Path:
     """Keep Codex thread state with Cowork so task IDs survive app restarts."""
-    return cowork_root / "codex-home"
+    return cowork_root / ("factory-codex-home" if factory else "codex-home")
 
 
-def prepare_home(*, cowork_root: Path) -> Path:
+def prepare_home(*, cowork_root: Path, factory: bool = False) -> Path:
     """Create the persistent Codex home with mode 0700, and return it.
 
     Codex keeps thread rollouts there, and its shell snapshot, which records
@@ -67,16 +70,54 @@ def prepare_home(*, cowork_root: Path) -> Path:
     every session's snapshot. The mode is set at every start, so a home an
     earlier start created with the default mode is closed too.
     """
-    home = persistent_home(cowork_root)
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    home.chmod(0o700)
+    home = persistent_home(cowork_root, factory=factory)
+    shared_home = persistent_home(cowork_root)
+    for directory in {home, shared_home}:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.chmod(0o700)
+    if factory:
+        # Codex can find older rollouts by filename when they have no SQLite
+        # record. Share only history, never configuration, trust or plugins.
+        for name in ("sessions", "archived_sessions"):
+            history = shared_home.resolve() / name
+            history.mkdir(mode=0o700, exist_ok=True)
+            link_history(link=home / name, history=history)
     return home
+
+
+def link_history(*, link: Path, history: Path) -> None:
+    """Link ``link`` to the shared ``history`` folder, so a Codex home finds the rollouts kept there.
+
+    A directory symlink, or a junction on a standard Windows account, which
+    can't create a symlink without Developer Mode (winerror 1314). A link
+    already there is kept when it points at ``history``. Raises RuntimeError
+    when anything else holds the name, and the OSError of any other refusal.
+    """
+    try:
+        link.symlink_to(history, target_is_directory=True)
+    except OSError as error:
+        if sys.platform == "win32" and getattr(error, "winerror", None) == 1314:
+            import _winapi
+
+            try:
+                _winapi.CreateJunction(str(history), str(link))
+            except FileExistsError:
+                pass
+        elif not isinstance(error, FileExistsError):
+            raise
+        if not (link.is_symlink() or link.is_junction()) or link.resolve() != history:
+            raise RuntimeError("A Codex home has a conflicting history directory.") from None
 
 
 def user_skills_root() -> Path:
     """Locate skills installed for the user's regular Codex environment."""
     codex_home = os.environ.get("CODEX_HOME")
     return (Path(codex_home).expanduser() if codex_home else Path.home() / ".codex") / "skills"
+
+
+def legacy_code_skills_root() -> Path:
+    """Desktop Code's store for sessions created before skill snapshots."""
+    return Path(get_app_settings().skill.root_dir).expanduser().parent / "code-skills"
 
 
 def client_environment(
@@ -166,6 +207,13 @@ def sandbox_policy(
 
 PERMISSIONS_PROFILE = "cowork"
 
+#: How Codex approves the Factory's cowork MCP server's tools. Cowork's server
+#: checks each tool against the agent's role, and a tool that writes to GitHub
+#: or Linear opens its own Reaches other people ask in Cowork's window, so Codex
+#: runs every cowork tool without an ask of its own. A Read only task declines
+#: every Codex ask, which would stop that tool before the person saw its ask.
+FACTORY_MCP_TOOLS_APPROVAL: Final = "approve"
+
 
 def uses_permissions_profile(permission_mode: PermissionMode, platform: str | None = None) -> bool:
     """Whether the task's sandbox is a profile that keeps it out of Cowork's own state.
@@ -205,9 +253,45 @@ def permissions_profile(
     ]
 
 
-def task_private_rules(config: EngineSessionConfig, workspace: Path) -> tuple[dict[str, str], tuple[str, ...]]:
+def private_workspace_roots() -> tuple[set[Path], set[Path]]:
+    """Where no task may pick its workspace: Cowork's private homes and Code mode's own storage, and the private
+    stores no grant opens."""
     roots = {*private_roots(), Path(get_app_settings().coding.root_dir).expanduser().resolve()}
     protected = {path.expanduser().resolve() for path in private_stores()}
+    return roots, protected
+
+
+def within(*, path: Path, roots: Iterable[Path]) -> bool:
+    """Whether the resolved ``path`` is, or is inside, one of ``roots``: by name, or by file identity, so another
+    spelling of a root on a case-insensitive disk, such as ``~/.COWORK-FACTORY``, counts too."""
+    roots = list(roots)
+    if any(path.is_relative_to(root) for root in roots):
+        return True
+    identities = set()
+    for root in roots:
+        try:
+            found = os.stat(root)
+        except OSError:
+            continue
+        identities.add((found.st_dev, found.st_ino))
+    for folder in (path, *path.parents):
+        try:
+            found = os.stat(folder)
+        except OSError:
+            continue
+        if (found.st_dev, found.st_ino) in identities:
+            return True
+    return False
+
+
+def inside_private_storage(*, path: str | Path) -> bool:
+    """Whether ``task_private_rules`` refuses ``path`` as a workspace Cowork doesn't manage."""
+    roots, protected = private_workspace_roots()
+    return within(path=Path(path).expanduser().resolve(), roots=(*roots, *protected))
+
+
+def task_private_rules(config: EngineSessionConfig, workspace: Path) -> tuple[dict[str, str], tuple[str, ...]]:
+    roots, protected = private_workspace_roots()
     if config.worker_storage_root:
         roots.add(Path(config.worker_storage_root).resolve())
     granted: set[Path] = set()
@@ -240,7 +324,7 @@ def task_private_rules(config: EngineSessionConfig, workspace: Path) -> tuple[di
         # The same rule works for all cache checkouts. Git only needs their
         # metadata, and the private-tree rules deny unrelated caches entirely.
         cache_rules = deny_other_children(repositories / "*", {".git"})
-        home = persistent_home(root)
+        home = persistent_home(root, factory=config.factory_mcp is not None)
         granted.update((home / "shell_snapshots", home / "skills"))
         snapshot = root / "skill-library" / "snapshots" / config.session_id
         if task_id and any(Path(path).resolve() == snapshot for path in config.skill_roots or ()):
@@ -248,10 +332,16 @@ def task_private_rules(config: EngineSessionConfig, workspace: Path) -> tuple[di
         if config.skill_roots is None:
             granted.add(Path(get_app_settings().skill.root_dir).expanduser().resolve().parent / "code-skills")
 
+    factory_reads = set()
+    if config.factory_mcp and config.permission_mode == PermissionMode.read_only:
+        factory_reads.update(map(Path, config.factory_workspaces))
+        granted.update(factory_reads)
+    grant_factory_branch_writes(config, granted, managed)
+    allowed_workspaces = managed | factory_reads
     for path in (workspace, *map(Path, config.additional_dirs)):
         selected = path.resolve()
-        if any(selected.is_relative_to(store) for store in protected) or (
-            selected not in managed and any(selected.is_relative_to(root) for root in roots)
+        if within(path=selected, roots=protected) or (
+            selected not in allowed_workspaces and within(path=selected, roots=roots)
         ):
             raise ValueError("Choose a workspace outside Cowork's private storage")
     rules = private_filesystem(roots, granted, protected)
@@ -404,6 +494,7 @@ def prepare_launch(
         # doesn't limit reads, so an agent can read another session's token.
         # That token opens the same inference routes as the agent's own, for
         # as long as that session runs, a same-user read the design accepts.
+        *(f"shell_environment_policy.set.{name}={toml_string(str(port))}" for name, port in config.factory_ports),
         f"shell_environment_policy.set.{INFERENCE_KEY_ENV}={toml_string('')}",
     ]
     if config.reasoning_effort:
@@ -412,14 +503,8 @@ def prepare_launch(
         overrides.append(f"service_tier={toml_string(config.service_tier)}")
     if config.personality and config.personality != "none":
         overrides.append(f"personality={toml_string(config.personality)}")
-    if config.mcp_servers:
-        for server in config.mcp_servers:
-            safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", server.name)
-            overrides.extend([
-                f"mcp_servers.{safe_name}.command={toml_string(server.command)}",
-                f"mcp_servers.{safe_name}.args={toml_array(server.args)}",
-            ])
-    elif config.project_linked and config.session_id and config.cowork_root:
+    servers = (config.factory_mcp,) if config.factory_mcp else config.mcp_servers
+    if not servers and config.project_linked and config.session_id and config.cowork_root:
         overrides.extend([
             f"mcp_servers.mindshub_code.command={toml_string(sys.executable)}",
             "mcp_servers.mindshub_code.args=" + toml_array((
@@ -438,6 +523,41 @@ def prepare_launch(
             value = launch_value(name)
             if value is not None:
                 overrides.append(f"mcp_servers.mindshub_code.env.{name}={toml_string(value)}")
+        configured_db = launch_value("DATABASE_URI")
+        if configured_db and configured_db.startswith("sqlite:///"):
+            from sqlalchemy.engine import URL
+            from cowork.db.session import sqlite_database_file
+
+            # Only forward an ordinary desktop file path. A server database URL
+            # may embed credentials and the MCP's arguments are visible locally.
+            database_file = sqlite_database_file(db_uri=configured_db)
+            if database_file is not None and not str(database_file).startswith("file:"):
+                file_uri = URL.create("sqlite", database=str(database_file.resolve()))
+                overrides.append(f"mcp_servers.mindshub_code.env.DATABASE_URI={toml_string(str(file_uri))}")
+    if config.factory_mcp:
+        # Configured peers merge across Codex layers. The Factory home keeps
+        # direct Code configuration separate, and untrusted project layers
+        # cannot supply MCP servers. Plugins, Apps and skill installations can
+        # also register peers independently of the mcp_servers table.
+        workspace_key = toml_string(str(workspace.resolve()))
+        overrides.extend([
+            "project_root_markers=[]",
+            f'projects={{ {workspace_key} = {{ trust_level = "untrusted" }} }}',
+            "features.apps=false",
+            "features.plugins=false",
+            "features.skill_mcp_dependency_install=false",
+            "mcp_servers.cowork.enabled=true",
+            "mcp_servers.cowork.required=true",
+            "mcp_servers.cowork.startup_timeout_sec=30",
+            f"mcp_servers.cowork.tool_timeout_sec={ASK_USER_TIMEOUT_SECONDS}",
+            f"mcp_servers.cowork.default_tools_approval_mode={toml_string(FACTORY_MCP_TOOLS_APPROVAL)}",
+        ])
+    for server in servers:
+        safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", server.name)
+        overrides.extend([
+            f"mcp_servers.{safe_name}.command={toml_string(server.command)}",
+            f"mcp_servers.{safe_name}.args={toml_array(server.args)}",
+        ])
     thread_params = {
         "cwd": str(workspace),
         "model": config.model,
@@ -449,8 +569,13 @@ def prepare_launch(
     }
     if resolved_policy is not None:
         thread_params["sandbox"] = resolved_sandbox
-    if config.developer_instructions:
-        thread_params["developerInstructions"] = config.developer_instructions
+    instructions = config.developer_instructions
+    if config.factory_mcp:
+        # Saved Code tasks may describe a different connector in their original setup instructions.
+        factory_instruction = "In this Factory session, read GitHub and Linear through the cowork MCP server."
+        instructions = "\n\n".join(filter(None, (instructions, factory_instruction)))
+    if instructions:
+        thread_params["developerInstructions"] = instructions
     return CodexLaunchConfig(
         approval_policy=resolved_approval,
         approvals_reviewer=resolved_reviewer,

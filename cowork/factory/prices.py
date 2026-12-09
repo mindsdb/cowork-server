@@ -1,0 +1,182 @@
+"""Price a settled model request, and name the model that answered it in a
+failover, in the transaction that first records it."""
+
+from collections.abc import Iterable
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
+from sqlmodel import Session
+
+from cowork.factory.measurement_contracts import Effort, Tokens
+from cowork.factory.price_catalog import PriceEntry
+from cowork.factory.price_store import current_prices
+
+CONCEALED_TIERS = frozenset({"mindshub_air", "mindshub_blaze", "jev"})
+UnpricedReason = Literal["no_row", "price_ambiguous", "fast_tier"]
+
+
+class PricingRequest(BaseModel):
+    """Observed usage with the payment route and the model reported by the reply."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    route: Literal["mindshub", "claude_own_sign_in"]
+    model: str | None
+    requested_model: str | None = None
+    tokens: Tokens
+    cost_usd: Annotated[Decimal, Field(ge=0, allow_inf_nan=False)] | None = None
+    speed: Literal["normal", "fast"] | None = None
+    effort: Effort | None = None
+    search_calls: NonNegativeInt = 0
+
+
+class RequestPrice(BaseModel):
+    """The three fields written onto a request once, including why it was unpriced."""
+
+    model_config = ConfigDict(frozen=True)
+
+    usd_list: int | None
+    price_source: Literal["mindshub_catalog", "vendor_estimate", "unpriced"]
+    unpriced_reason: UnpricedReason | None = None
+
+
+def _unpriced(*, reason: UnpricedReason) -> RequestPrice:
+    return RequestPrice(usd_list=None, price_source="unpriced", unpriced_reason=reason)
+
+
+def _catalog_cost(*, tokens: Tokens, entry: PriceEntry) -> RequestPrice:
+    long = (
+        entry.long_context_from_tokens is not None
+        and tokens.input_total > entry.long_context_from_tokens
+    )
+    lanes = (
+        (
+            tokens.input_uncached,
+            entry.usd_per_mtok_input_long if long else entry.usd_per_mtok_input,
+        ),
+        (
+            tokens.output,
+            entry.usd_per_mtok_output_long if long else entry.usd_per_mtok_output,
+        ),
+        (
+            tokens.cache_read,
+            entry.usd_per_mtok_cache_read_long
+            if long
+            else entry.usd_per_mtok_cache_read,
+        ),
+        (
+            tokens.cache_writes,
+            entry.usd_per_mtok_cache_write_long
+            if long
+            else entry.usd_per_mtok_cache_write_5m,
+        ),
+    )
+    # One USD per million tokens equals one micro-USD per token. Catalog rows use
+    # the five-minute rate for every cache write and exclude the inference
+    # service's search.
+    micros = Decimal(0)
+    for count, rate in lanes:
+        if count:
+            if rate is None:
+                return _unpriced(reason="no_row")
+            micros += count * rate
+    return RequestPrice(
+        usd_list=int(micros.to_integral_value(rounding=ROUND_HALF_UP)),
+        price_source="mindshub_catalog",
+    )
+
+
+def requested_entry(*, entries: dict[str, PriceEntry], requested: str) -> PriceEntry | None:
+    """The entry a request's ``requested_model`` names: the exact key first, then
+    the first entry, in auth's catalog order, that accepts the spelling."""
+    if requested in entries:
+        return entries[requested]
+    wanted = requested.strip().casefold()
+    for entry in entries.values():
+        if any(alias.strip().casefold() == wanted for alias in entry.accepted_aliases):
+            return entry
+    return None
+
+
+def failover_model(*, session: Session, request: PricingRequest) -> str | None:
+    """The model that answered a MindsHub request in place of the model its
+    requested alias names in the current catalog, or None.
+
+    The request writer calls this once, as the request settles, and stores the
+    answer: a later catalog can map the alias to another model, which says
+    nothing about this request. A request on the user's own Claude sign-in,
+    which MindsHub never served, names none, and so does an alias the catalog
+    doesn't hold, which can't say which model it names.
+    """
+    requested, served = request.requested_model, request.model
+    if request.route != "mindshub" or requested is None or served is None or served == requested:
+        return None
+    # A request names an alias, which its own model answers: "sonnet" by
+    # claude-sonnet-5-5. Any other model is a failover.
+    entry = requested_entry(entries=current_prices(session=session), requested=requested)
+    if entry is None or served in (entry.model, entry.alias):
+        return None
+    return served
+
+
+def _eligible_entry(
+    *, entries: dict[str, PriceEntry], request: PricingRequest
+) -> PriceEntry | None:
+    """Match only the requested alias and the fallbacks the inference service may try for it."""
+    if request.model is None:
+        return None
+    candidates: Iterable[PriceEntry]
+    if request.route == "claude_own_sign_in":
+        candidates = (row for row in entries.values() if row.provider == "anthropic")
+    elif request.requested_model is None:
+        if request.model in CONCEALED_TIERS:
+            return entries.get(request.model)
+        candidates = entries.values()
+    else:
+        requested = requested_entry(entries=entries, requested=request.requested_model)
+        if requested is None:
+            return None
+        candidates = (
+            entries[alias]
+            for alias in (requested.alias, *requested.fallbacks)
+            if alias in entries
+        )
+
+    for row in candidates:
+        if row.model == request.model or (
+            request.route == "mindshub"
+            and row.alias in CONCEALED_TIERS
+            and row.alias == request.model
+        ):
+            return row
+    return None
+
+
+def price_request(*, session: Session, request: PricingRequest) -> RequestPrice:
+    """Call on first insert, with the request writer's session and its current prices."""
+    if request.route == "claude_own_sign_in" and request.cost_usd is not None:
+        micros = request.cost_usd * 1_000_000
+        return RequestPrice(
+            usd_list=int(micros.to_integral_value(rounding=ROUND_HALF_UP)),
+            price_source="vendor_estimate",
+        )
+    if request.speed == "fast":
+        return _unpriced(reason="fast_tier")
+
+    entries = current_prices(session=session)
+    entry = _eligible_entry(entries=entries, request=request)
+    if entry is None:
+        return _unpriced(reason="no_row")
+    # A concealed tier's reported alias identifies the exact price row, even
+    # when its hidden backing model shares a name with a differently priced row.
+    if entry.alias in CONCEALED_TIERS and entry.alias == request.model:
+        return _catalog_cost(tokens=request.tokens, entry=entry)
+    # A reply identifies a model by name. Even a matching alias cannot
+    # disambiguate two different price schedules published under that name.
+    metadata = {"alias", "model", "provider", "accepted_aliases", "fallbacks", "source", "source_url"}
+    schedule = entry.model_dump(exclude=metadata)
+    for row in entries.values():
+        if row.model == entry.model and row.model_dump(exclude=metadata) != schedule:
+            return _unpriced(reason="price_ambiguous")
+    return _catalog_cost(tokens=request.tokens, entry=entry)

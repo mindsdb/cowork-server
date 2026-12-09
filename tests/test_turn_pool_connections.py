@@ -861,6 +861,8 @@ async def test_a_remote_channel_turn_reads_its_seed_and_saves_its_memory_in_a_po
     second connection while it holds the only one: the seed is read, the
     memory is applied and the reply comes back. Without the snapshot, the
     seed read ends in the pool's timeout."""
+    # This turn saves memory, which is off by default.
+    monkeypatch.setenv("MEMORY_MODE", "autopilot")
     import cowork.turnqueue.remote_turn as remote_turn_mod
     from cowork.common.settings.user_settings import use_settings_scope
     from cowork.handlers.responses import ResponsesHandler
@@ -1372,6 +1374,8 @@ async def test_a_remote_answer_holds_no_connection_while_the_pod_answers(monkeyp
     are awaited. The memory, compaction and artifact the pod reports are
     saved, and every checkout, the end-of-turn artifact index included, runs
     off the event loop's thread, one per thread."""
+    # This turn saves memory, which is off by default.
+    monkeypatch.setenv("MEMORY_MODE", "autopilot")
     _turns_go_to_the_remote_backend(monkeypatch)
     engine = _app_engine()
     pool = engine.pool

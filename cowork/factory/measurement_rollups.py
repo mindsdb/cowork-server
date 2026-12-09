@@ -1,0 +1,528 @@
+"""Increment each affected measurement total inside the transaction that accepts its input."""
+
+from datetime import datetime
+from typing import Any
+
+import sqlalchemy as sa
+from anton.core.mcp.names import parse_namespaced_tool_name
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.orm import defer
+from sqlmodel import Session, col
+
+from cowork.factory import measurement_rollup_tables as tables
+from cowork.factory.measurement_contracts import (
+    InterventionKind,
+    RequestRecord,
+    RunRollup,
+    Slice,
+    SubagentUse,
+    Tokens,
+    TurnRecord,
+    TurnRollup,
+    WorkItemRollup,
+)
+from cowork.factory.models import FactoryConversationRecordRow, FactorySessionRecordRow, MeasurementClock
+from cowork.factory.work_item_contracts import SourceLink
+
+
+def _one(session, table, **key):
+    return session.execute(sa.select(table).filter_by(**key)).mappings().one_or_none()
+
+
+def _increment(session, table, key, *, counts=None, values=None):
+    fields = {name: table.c[name] + delta for name, delta in (counts or {}).items()}
+    session.execute(sa.update(table).filter_by(**key).values(**fields, **(values or {})))
+
+
+def update_work_item_rollup(*, session: Session, work_item_id: str, counts=None, values=None) -> None:
+    """Change a work item's rollup and save its cost line in the same write.
+
+    Every write to ``factory_work_item_rollups`` comes through here, so a closed
+    work item's saved line keeps up with its records
+    (``tests/factory/test_work_item_cost.py`` fails on any other write site).
+    """
+    # Imported here: work_item_cost reads the rollup through this module.
+    from cowork.factory.work_item_cost import save_cost_line
+
+    _increment(session, tables.items, {"work_item_id": work_item_id}, counts=counts, values=values)
+    save_cost_line(session=session, work_item_id=work_item_id)
+
+
+def _plus(left, right):
+    """Add named counters without modifying a JSON object held by the ORM."""
+    return {name: left.get(name, 0) + right.get(name, 0) for name in left.keys() | right.keys()}
+
+
+def ensure_session_rollups(*, session: Session, session_id: str) -> None:
+    """Initialize totals even for a new session with no measured turns."""
+    from cowork.factory.records import _joined_work_item, source_ref_without_title
+
+    record = session.get(FactorySessionRecordRow, session_id)
+    if record is None:
+        raise ValueError("measurement requires a Factory session record")
+    item = _joined_work_item(session=session, session_id=session_id, work_item_id=record.work_item_id)
+    if item is not None and (item.owner_user_id != record.user_id or item.project_id != record.project_id):
+        item = None
+    created = session.execute(
+        insert(tables.runs)
+        .values(
+            session_id=session_id,
+            work_item_id=record.work_item_id if item is not None else None,
+            work_kind=record.work_kind,
+            interventions=record.interventions,
+        )
+        .on_conflict_do_nothing()
+    ).rowcount
+    if not created or item is None:
+        return
+
+    sources = [
+        source_ref_without_title(source=SourceLink.model_validate(source)).model_dump()
+        for source in item.sources
+    ]
+    key = {"work_item_id": record.work_item_id}
+    session.execute(
+        insert(tables.items)
+        .values(
+            **key,
+            started_at=record.started_at,
+            work_kind=item.work_kind,
+        )
+        .on_conflict_do_nothing()
+    )
+    totals = _one(session, tables.items, **key)
+    update_work_item_rollup(
+        session=session,
+        work_item_id=record.work_item_id,
+        counts={"redos": int(record.redo_of is not None)},
+        values={
+            "work_kind": item.work_kind,
+            "source_refs": sources,
+            "started_at": min(record.started_at, totals.started_at),
+            "interventions": _plus(totals.interventions, record.interventions),
+        },
+    )
+
+
+def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
+    """Recount a work item's totals and its item slices from the run rollups it still has.
+
+    A records delete calls this once per work item, after it removed the
+    item's runs (``records_delete._delete_sessions``). Each counter is the
+    sum over the item's remaining runs, as the increments made it, so
+    ``usd_priced`` and ``unpriced_requests`` stay exact to the micro-USD.
+    ``outcome`` and ``finished_at`` stay as stored. Only
+    ``pr_records._project`` writes them, from the item's pull request
+    records, at each poll, and no records delete removes a pull request
+    record, so a recount from those records gives the stored values. No
+    other code writes either one, and the work item has no Close that does.
+    ``first_estimate`` has no writer yet, so it stays as stored too. The
+    change that adds its writer also recounts it here, from the runs the item
+    still has. With no run left the counters go to zero and the row stays, so
+    a later pull request read still finds it. The totals go in last, through
+    ``update_work_item_rollup``, so a closed item's cost line is saved again
+    from the recounted rollup.
+
+    The upgrade's backfill recounts the same totals and slices for an item it
+    attributed wrongly (``alembic/measurement_backfill._rebuild_item_contributions``),
+    so a new item counter goes into both.
+    """
+    if _one(session, tables.items, work_item_id=work_item_id) is None:
+        return
+    runs, record = tables.runs, FactorySessionRecordRow
+    contributors = session.execute(
+        sa.select(
+            runs.c.working_seconds, runs.c.waiting_on_person_seconds, runs.c.usd_priced, runs.c.unpriced_requests,
+            runs.c.interventions, runs.c.findings, record.redo_of, record.started_at,
+        )
+        .join(record, col(record.session_id) == runs.c.session_id)
+        .where(runs.c.work_item_id == work_item_id)
+    ).all()
+    interventions: dict[str, int] = {}
+    findings: dict[str, int] = {}
+    reports = 0
+    for run in contributors:
+        interventions = _plus(interventions, run.interventions)
+        if run.findings is not None:
+            reports += 1
+            findings = _plus(findings, run.findings)
+    values: dict[str, Any] = {
+        "working_seconds": sum(run.working_seconds for run in contributors),
+        "waiting_on_person_seconds": sum(run.waiting_on_person_seconds for run in contributors),
+        "usd_priced": sum(run.usd_priced for run in contributors),
+        "unpriced_requests": sum(run.unpriced_requests for run in contributors),
+        "redos": sum(run.redo_of is not None for run in contributors),
+        "interventions": interventions,
+        "findings": findings if reports else None,
+        "finding_reports": reports,
+    }
+    if contributors:
+        values["started_at"] = min(run.started_at for run in contributors)
+
+    slices = tables.slices
+    session.execute(sa.delete(slices).filter_by(**_scope("item", work_item_id)))
+    run_slice = slices.alias("run_slice")
+    dimensions = ["maker", "model", "effort"]
+    # The generated usd_list follows from the copied counters and is never written.
+    counters = [column.name for column in slices.c if not column.primary_key and column.computed is None]
+    totals = (
+        sa.select(
+            sa.literal("item"), sa.literal(work_item_id), sa.literal(-1),
+            *(run_slice.c[name] for name in dimensions),
+            *(sa.func.sum(run_slice.c[name]) for name in counters),
+        )
+        .select_from(run_slice.join(runs, runs.c.session_id == run_slice.c.scope_id))
+        .where(run_slice.c.scope == "run", run_slice.c.turn_index == -1, runs.c.work_item_id == work_item_id)
+        .group_by(*(run_slice.c[name] for name in dimensions))
+    )
+    session.execute(sa.insert(slices).from_select(["scope", "scope_id", "turn_index", *dimensions, *counters], totals))
+    update_work_item_rollup(session=session, work_item_id=work_item_id, values=values)
+
+
+def _ensure_turn(session: Session, session_id: str, turn_index: int):
+    key = {"session_id": session_id, "turn_index": turn_index}
+    session.execute(insert(tables.turns).values(**key).on_conflict_do_nothing())
+    return _one(session, tables.turns, **key)
+
+
+def _context(session: Session, session_id: str):
+    run = _one(session, tables.runs, session_id=session_id)
+    if run is None:
+        ensure_session_rollups(session=session, session_id=session_id)
+        run = _one(session, tables.runs, session_id=session_id)
+    return run
+
+
+def measurement_work_item_id(*, session: Session, session_id: str) -> str | None:
+    return session.scalar(sa.select(tables.runs.c.work_item_id).where(tables.runs.c.session_id == session_id))
+
+
+def set_work_item_outcome(
+    *, session: Session, work_item_id: str, outcome: str | None, finished_at: datetime | None,
+) -> None:
+    """Set a work item's outcome and save its cost line in the same write."""
+    update_work_item_rollup(
+        session=session, work_item_id=work_item_id, values={"outcome": outcome, "finished_at": finished_at},
+    )
+
+
+def _accumulate_groups(session: Session, table, keys: list[dict], counters: dict):
+    """Use the dimension's composite primary key for the same upsert on every request."""
+    statement = insert(table)
+    statement = statement.on_conflict_do_update(
+        index_elements=list(table.primary_key.columns),
+        set_={name: table.c[name] + statement.excluded[name] for name in counters},
+    )
+    session.execute(statement, [{**key, **counters} for key in keys])
+
+
+def _scope(scope: str, owner: str, turn_index: int = -1) -> dict:
+    return {"scope": scope, "scope_id": owner, "turn_index": turn_index}
+
+
+def _add_slices(session: Session, request: RequestRecord, item_id: str | None, cost: dict):
+    scopes = [_scope("turn", request.session_id, request.turn_index), _scope("run", request.session_id)]
+    if item_id is not None:
+        scopes.append(_scope("item", item_id))
+    dims = dict(maker=request.maker, model=request.model, effort=request.effort or "")
+    _accumulate_groups(
+        session,
+        tables.slices,
+        [{**scope, **dims} for scope in scopes],
+        {
+            **request.tokens.model_dump(),
+            **cost,
+            "requests": 1,
+            "errors": int(request.status == "error"),
+            "working_seconds": request.working_seconds,
+        },
+    )
+    if request.maker != "subagent":
+        return
+    group = dict(
+        session_id=request.session_id,
+        agent_type=request.agent_type or "unknown",
+        model=request.model,
+        effort=request.effort or "",
+    )
+    first = 0
+    if request.agent_id is not None:
+        first = session.execute(
+            insert(tables.subagent_ids)
+            .values(
+                **group,
+                agent_id=request.agent_id,
+            )
+            .on_conflict_do_nothing()
+        ).rowcount
+    _accumulate_groups(
+        session,
+        tables.subagents,
+        [group],
+        {
+            **request.tokens.model_dump(),
+            **cost,
+            "requests": 1,
+            "runs": first,
+        },
+    )
+
+
+def _record_model_use(session: Session, record: FactorySessionRecordRow, request: RequestRecord) -> None:
+    """Refresh the public model list only when a new pair or an earlier first use changes it."""
+    pairs = tables.model_first_use
+    observe = insert(pairs).values(
+        session_id=request.session_id, model=request.model, effort=request.effort or "", began_at=request.began_at,
+    )
+    connection = session.connection()
+    changed = connection.execute(observe.on_conflict_do_update(
+        index_elements=list(pairs.primary_key.columns),
+        set_={"began_at": observe.excluded.began_at},
+        where=observe.excluded.began_at < pairs.c.began_at,
+    )).rowcount
+    ordered = (
+        sa.select(pairs.c.model, pairs.c.effort)
+        .where(pairs.c.session_id == request.session_id)
+        .order_by(pairs.c.began_at, sa.literal_column("rowid"))
+        .subquery()
+    )
+    models = sa.select(sa.func.json_group_array(sa.func.json_object(
+        "model", ordered.c.model, "effort", sa.func.nullif(ordered.c.effort, ""),
+    ))).scalar_subquery()
+    # A repeat skips the ordered subquery while the statement count stays fixed.
+    records = FactorySessionRecordRow.__table__
+    connection.execute(sa.update(records).where(
+        records.c.session_id == request.session_id, sa.literal(changed) != 0,
+    ).values(models=models))
+    if changed:
+        session.expire(record, ["models"])
+
+
+def add_request(*, session: Session, request: RequestRecord) -> None:
+    """Apply one newly settled request to the session and each affected dimension."""
+    run = _context(session, request.session_id)
+    turn = _ensure_turn(session, request.session_id, request.turn_index)
+    cost = {"usd_priced": request.usd_list or 0, "unpriced_requests": int(request.usd_list is None)}
+    _add_slices(session, request, run.work_item_id, cost)
+    # After close, the turn clock already credited all its work, including the unsettled tail.
+    seconds = 0 if turn.closed else request.working_seconds
+    _increment(
+        session,
+        tables.turns,
+        {"session_id": request.session_id, "turn_index": request.turn_index},
+        counts={"working_seconds": seconds},
+    )
+    _increment(
+        session,
+        tables.runs,
+        {"session_id": request.session_id},
+        counts={
+            **cost,
+            "working_seconds": seconds,
+            "background_seconds": request.working_seconds if request.maker != "session" else 0,
+        },
+    )
+    record = session.get(FactorySessionRecordRow, request.session_id, options=[defer(FactorySessionRecordRow.models)])
+    _sync_findings(session, run, record)
+    _record_model_use(session, record, request)
+    record.working_seconds += seconds
+    record.usd_unpriced_requests += cost["unpriced_requests"]
+    record.usd_list = None if record.usd_unpriced_requests else run.usd_priced + cost["usd_priced"]
+    record.record_version += 1
+    if run.work_item_id is not None:
+        # After the model list, which a "harness default" line reads.
+        update_work_item_rollup(
+            session=session, work_item_id=run.work_item_id, counts={**cost, "working_seconds": seconds},
+        )
+    conversation = FactoryConversationRecordRow.__table__
+    session.execute(
+        sa.update(conversation)
+        .filter_by(
+            session_id=request.session_id,
+            index=request.conversation_index,
+        )
+        .values(
+            input_tokens=conversation.c.input_tokens + request.tokens.input_total,
+            usd_list=conversation.c.usd_list + request.usd_list,
+            record_version=conversation.c.record_version + 1,
+        )
+    )
+
+
+def add_turn(*, session: Session, turn: TurnRecord, vendor_turn_usd: int | None = None) -> None:
+    """Replace the open turn's provisional credit with the final clock exactly once."""
+    run = _context(session, turn.session_id)
+    totals = _ensure_turn(session, turn.session_id, turn.turn_index)
+    if totals.closed:
+        return
+    delta = turn.working_seconds - totals.working_seconds
+    counts = {"working_seconds": delta, "waiting_on_person_seconds": turn.waiting_on_person_seconds}
+    _increment(
+        session,
+        tables.runs,
+        {"session_id": turn.session_id},
+        counts={
+            **counts,
+            "idle_gap_seconds": turn.idle_gap_seconds,
+            "turns": 1,
+        },
+        values={"compactions": _plus(run.compactions, turn.compactions.model_dump())},
+    )
+    _increment(
+        session,
+        tables.turns,
+        {"session_id": turn.session_id, "turn_index": turn.turn_index},
+        values={
+            "working_seconds": turn.working_seconds,
+            "closed": True,
+            "vendor_turn_usd": vendor_turn_usd,
+        },
+    )
+    if run.work_item_id is not None:
+        update_work_item_rollup(session=session, work_item_id=run.work_item_id, counts=counts)
+    record = session.get(FactorySessionRecordRow, turn.session_id)
+    _sync_findings(session, run, record)
+    record.working_seconds += delta
+    record.record_version += 1
+
+
+def credit_closed_work(session: Session, clock: MeasurementClock, seconds: float) -> None:
+    """Reclassify idle time after a buffered Claude export identifies activity inside a closed turn."""
+    session_key = {"session_id": clock.session_id}
+    _increment(session, tables.turns, {**session_key, "turn_index": clock.turn_index}, counts={"working_seconds": seconds})
+    _increment(session, tables.runs, session_key, counts={"working_seconds": seconds, "idle_gap_seconds": -seconds})
+    work_item_id = measurement_work_item_id(session=session, session_id=clock.session_id)
+    if work_item_id is not None:
+        update_work_item_rollup(session=session, work_item_id=work_item_id, counts={"working_seconds": seconds})
+    record = session.get(FactorySessionRecordRow, clock.session_id, options=[defer(FactorySessionRecordRow.models)])
+    record.working_seconds += seconds
+    record.record_version += 1
+
+
+def _sync_findings(session, run, record: FactorySessionRecordRow) -> None:
+    """Replace this session's contribution when a review or verify step reports findings."""
+    if run.findings == record.findings:
+        return
+    _increment(session, tables.runs, {"session_id": record.session_id}, values={"findings": record.findings})
+    if run.work_item_id is None:
+        return
+    key = {"work_item_id": run.work_item_id}
+    item = _one(session, tables.items, **key)
+    removed = {name: -n for name, n in (run.findings or {}).items()}
+    findings = _plus(_plus(item.findings or {}, removed), record.findings or {})
+    reports = item.finding_reports + int(record.findings is not None) - int(run.findings is not None)
+    update_work_item_rollup(
+        session=session, work_item_id=run.work_item_id,
+        values={"findings": findings if reports else None, "finding_reports": reports},
+    )
+
+
+def add_background(*, session: Session, session_id: str, seconds: float) -> None:
+    _context(session, session_id)
+    _increment(session, tables.runs, {"session_id": session_id}, counts={"background_seconds": seconds})
+
+
+def tool_counter_name(name: str) -> str:
+    """Collapse a harness or registered connector tool name before keeping a counter."""
+    return "mcp" if name.startswith(("mcp__", "mcp.")) or parse_namespaced_tool_name(name=name) else name
+
+
+def adjust_tool(*, session: Session, session_id: str, turn_index: int, name: str,
+                count: int, failures: int | None) -> None:
+    run = _context(session, session_id)
+    turn = _ensure_turn(session, session_id, turn_index)
+    for table, row, key in (
+        (tables.turns, turn, {"session_id": session_id, "turn_index": turn_index}),
+        (tables.runs, run, {"session_id": session_id}),
+    ):
+        calls = dict(row.tool_calls)
+        calls[name] = calls.get(name, 0) + count
+        if not calls[name]:
+            del calls[name]
+        total_failures = row.tool_failures if failures is None else (row.tool_failures or 0) + failures
+        _increment(session, table, key, values={"tool_calls": calls, "tool_failures": total_failures})
+
+
+def add_tool(*, session: Session, session_id: str, turn_index: int, name: str, failed: bool | None) -> None:
+    adjust_tool(session=session, session_id=session_id, turn_index=turn_index, name=tool_counter_name(name),
+                count=1, failures=int(failed) if failed is not None else None)
+
+
+def add_intervention(*, session: Session, session_id: str, kind: InterventionKind) -> None:
+    run = _context(session, session_id)
+    _increment(
+        session,
+        tables.runs,
+        {"session_id": session_id},
+        values={"interventions": _plus(run.interventions, {kind: 1})},
+    )
+    if run.work_item_id is not None:
+        key = {"work_item_id": run.work_item_id}
+        item = _one(session, tables.items, **key)
+        update_work_item_rollup(
+            session=session, work_item_id=run.work_item_id, values={"interventions": _plus(item.interventions, {kind: 1})},
+        )
+
+
+def _fields(model, row) -> dict[str, Any]:
+    return {key: value for key, value in row.items() if key in model.model_fields}
+
+
+def _dimension(model, row):
+    values = _fields(model, row)
+    values["tokens"] = Tokens(**_fields(Tokens, row))
+    values["effort"] = row.effort or None
+    return model(**values)
+
+
+def _slices(session: Session, scope: dict) -> list[Slice]:
+    query = (
+        sa.select(tables.slices)
+        .filter_by(**scope)
+        .order_by(tables.slices.c.maker, tables.slices.c.model, tables.slices.c.effort)
+    )
+    return [_dimension(Slice, row) for row in session.execute(query).mappings()]
+
+
+def get_turn_rollup(*, session: Session, session_id: str, turn_index: int) -> TurnRollup | None:
+    key = {"session_id": session_id, "turn_index": turn_index}
+    row = _one(session, tables.turns, **key)
+    clock = session.get(MeasurementClock, (session_id, turn_index))
+    if row is None and clock is None:
+        return None
+    slices = _slices(session, _scope("turn", session_id, turn_index))
+    working = clock.working if clock is not None else row.working_seconds
+    return TurnRollup(
+        **_fields(TurnRollup, row or key), slices=slices,
+        unattributed_working_seconds=max(0.0, working - sum(part.working_seconds for part in slices)),
+    )
+
+
+def get_run_rollup(*, session: Session, session_id: str) -> RunRollup | None:
+    row = _one(session, tables.runs, session_id=session_id)
+    if row is None:
+        return None
+    groups = (
+        sa.select(tables.subagents)
+        .filter_by(session_id=session_id)
+        .order_by(tables.subagents.c.agent_type, tables.subagents.c.model, tables.subagents.c.effort)
+    )
+    return RunRollup(
+        **_fields(RunRollup, row),
+        slices=_slices(session, _scope("run", session_id)),
+        subagents=[_dimension(SubagentUse, group) for group in session.execute(groups).mappings()],
+    )
+
+
+def get_work_item_rollup(*, session: Session, work_item_id: str) -> WorkItemRollup | None:
+    row = _one(session, tables.items, work_item_id=work_item_id)
+    if row is None:
+        return None
+    sessions = (
+        sa.select(tables.runs.c.session_id).filter_by(work_item_id=work_item_id).order_by(tables.runs.c.session_id)
+    )
+    return WorkItemRollup(
+        **_fields(WorkItemRollup, row),
+        slices=_slices(session, _scope("item", work_item_id)),
+        session_ids=list(session.scalars(sessions)),
+    )

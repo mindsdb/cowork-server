@@ -158,6 +158,7 @@ dependencies = [
     # Used to terminate the complete coding-agent subprocess tree on both
     # macOS and Windows; killing only the app-server can orphan commands.
     "psutil>=7.0",
+    "pywin32>=312; sys_platform == 'win32'",
     "psycopg[binary]>=3.2",
     # psycopg 3 is what the code targets, but the hosted DB URIs come from the
     # shared mindsdb DB stack, which mints every service's URI as bare
@@ -215,6 +216,7 @@ dependencies = [
     # dependency rather than an extra because the server image installs none.
     "microsoft-teams-api>=2.1.1; sys_platform == 'linux'",
     "msal>=1.37.0; sys_platform == 'linux'",
+    "watchfiles==1.3.0",
 ]
 
 [project.urls]
@@ -273,6 +275,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
+addopts = "-p tests.factory_connection_rules_off"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [

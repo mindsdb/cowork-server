@@ -1,0 +1,148 @@
+"""The current opening and agent selection for a work item's first Start."""
+
+from typing import Literal, get_args
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from sqlmodel import Session, col, select
+
+from cowork.coding.contracts import PermissionMode, ReasoningEffort
+from cowork.factory.ask_broker import reopen_launch_ask
+from cowork.factory.ask_records import Proposal
+from cowork.factory.contract import ClaudeStartEffort, FirstAgent, ModelId, StartHarness
+from cowork.factory.go_records import GoPick
+from cowork.factory.kind_of_work import resolve_start_prefill
+from cowork.factory.kind_pick_contract import StartPrefill
+from cowork.factory.models import AskRow, FactoryEventRow
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind
+
+FIRST_AGENT_LABELS: dict[FirstAgent, str] = {agent: FLOW_AGENT_LABELS[agent] for agent in get_args(FirstAgent)}
+
+
+class FactoryStartPick(BaseModel):
+    """The picks a window's Start sends. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: ModelId | None
+    effort: ReasoningEffort | None
+    ultracode: StrictBool
+    harness: StartHarness = "claude_code"
+    # Both permission fields are left out at their defaults, so a click from an
+    # older window still hashes to its stored digest and reads back unchanged.
+    #: "Ask in the Inbox for this agent".
+    ask_first: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    #: Codex engine only: the permission mode the next-agent ask showed for the agent (its ``permission``'s
+    #: ``engine_mode``). None from a window that showed none.
+    engine_permission_mode: PermissionMode | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def validate_harness_pick(self) -> "FactoryStartPick":
+        if self.harness == "claude_code" and self.effort is not None and self.effort not in get_args(ClaudeStartEffort):
+            raise ValueError("Unsupported Claude effort")
+        if self.harness == "codex_engine" and self.ultracode:
+            raise ValueError("Ultracode is a Claude setting")
+        if self.harness == "claude_code" and self.engine_permission_mode is not None:
+            raise ValueError("The engine permission mode is a Codex engine setting")
+        return self
+
+    @property
+    def launch_mode(self) -> Literal["own_login"] | None:
+        return "own_login" if self.harness == "claude_code" else None
+
+    def go_pick(self, *, flow_agent: FlowAgent) -> GoPick:
+        """The go this click records for ``flow_agent``. Ask in the Inbox starts Claude Code with
+        ``--permission-mode default``; the go records the Codex engine's mode as the ask showed it."""
+        return GoPick(
+            flow_agent=flow_agent, harness=self.harness, launch_mode=self.launch_mode, model=self.model,
+            effort=self.effort, ultracode=self.ultracode, mode="manual",
+            permission_mode="default" if self.ask_first and self.harness == "claude_code" else None,
+            ask_first=self.ask_first, engine_permission_mode=self.engine_permission_mode,
+        )
+
+
+class FactoryFirstStart(BaseModel):
+    work_item_id: str
+    ask_id: str
+    opened_seq: int
+    original_opening: bool
+    work_kind: WorkKind
+    flow_agent: FirstAgent
+    state: Literal["open", "approved", "used"]
+    pick: FactoryStartPick
+    opening: StartPrefill | None = Field(default=None, exclude_if=lambda value: value is None)
+    session_id: str | None
+
+
+class FactoryLaunchOpening(FactoryFirstStart):
+    """The exact opening whose recorded approval the launcher may consume."""
+
+    flow_agent: FlowAgent
+    start_line: str
+
+
+def first_start_row(*, session: Session, owner: str, work_item_id: str) -> AskRow | None:
+    return session.exec(select(AskRow).where(
+        AskRow.user_id == owner, AskRow.work_item_id == work_item_id, col(AskRow.start_request_digest).is_not(None),
+    )).one_or_none()
+
+
+def is_original_opening(*, session: Session, row: AskRow) -> bool:
+    # Recording a go clears the row's failure reason. Its opening event keeps
+    # that reason even if a second click accepts all the same settings.
+    opening = session.get(FactoryEventRow, row.opened_seq)
+    if opening is None or opening.kind != "ask.opened" or opening.data.get("ask_id") != row.ask_id:
+        return False
+    if "launch_failure_reason" in opening.data:
+        return opening.data["launch_failure_reason"] is None
+    # An older bounded preview could omit the reason after a large proposal.
+    first_seq = session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.user_id == row.user_id, FactoryEventRow.work_item_id == row.work_item_id,
+        FactoryEventRow.kind == "ask.opened", col(FactoryEventRow.data)["ask_id"].as_string() == row.ask_id,
+    ).order_by(col(FactoryEventRow.seq)).limit(1)).first()
+    return first_seq == row.opened_seq
+
+
+def first_agent(kind: WorkKind) -> FirstAgent:
+    return "pr_review" if kind == "pr_review" else "start_work"
+
+
+def update_page_instruction(page_id: str) -> str:
+    """The start line's words that send an agent started to update Library page ``page_id`` to that page."""
+    return (f"update Library page {page_id}: read it with library_read, and save a new version with "
+            "library_write, its page_id and the base_version you read.")
+
+
+def first_proposal(*, item: WorkItem, pick: FactoryStartPick, update_page_id: str | None = None) -> Proposal:
+    assert item.work_kind is not None
+    agent = first_agent(item.work_kind)
+    label = FIRST_AGENT_LABELS[agent]
+    kind = item.work_kind.replace("_", " ")
+    # A Start that names a Library page has its agent update that page, not write a new one.
+    then = update_page_instruction(update_page_id) if update_page_id else "save your findings with library_write."
+    return Proposal(
+        work_item_id=item.id, work_kind=item.work_kind, flow_agent=agent,
+        start_line=(f"{label} on work item {item.number} ({kind}). Read it with work_item_get for {item.id}, "
+                    f"follow the Factory skills for your kind and agent, and {then}"),
+        launch_mode=pick.launch_mode, repositories=item.repositories,
+        working_folder="", **pick.model_dump(),
+    )
+
+
+def displayed_pick(fields: dict) -> FactoryStartPick:
+    return FactoryStartPick.model_validate({key: fields[key] for key in FactoryStartPick.model_fields if key in fields})
+
+
+def reopen_for_kind(*, session: Session, item: WorkItem) -> None:
+    row = first_start_row(session=session, owner=item.owner_user_id, work_item_id=item.id)
+    if row is None or row.state not in ("open", "answered") or row.go_used_at is not None:
+        return
+    assert item.work_kind is not None
+    opening = resolve_start_prefill(
+        session=session, owner=item.owner_user_id, project_id=item.project_id, work_kind=item.work_kind,
+    )
+    row.start_opening = opening.model_dump(mode="json")
+    proposal = first_proposal(
+        item=item, pick=displayed_pick(opening.prefill.model_dump()), update_page_id=row.update_page_id,
+    )
+    row.summary = FIRST_AGENT_LABELS[proposal.flow_agent]
+    reopen_launch_ask(session=session, row=row, reason="work_kind_changed", proposal=proposal)

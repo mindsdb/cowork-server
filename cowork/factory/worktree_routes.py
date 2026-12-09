@@ -1,0 +1,300 @@
+"""Desktop main prepares, transfers, restores and removes Factory working folders.
+
+Setup runs the Project's commands in the user's repositories with the
+environment the caller sends. So each route takes desktop main's bearer token
+even on a server started with authentication off, where no token exists and
+every request is refused (``FactoryBearerTokenMiddleware``). Each also takes
+the window proof, and runs only on a server that holds a launch hand-off:
+without one the proof checks nothing, and agent code that read the token from
+cowork home's ``.env`` could call these routes.
+"""
+
+from functools import partial
+from typing import Annotated, Literal, Self
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints, model_validator
+
+from cowork import app_secret
+from cowork.coding.control_errors import EngineRecordsDeleted
+from cowork.coding.workspace import WorkspaceError
+from cowork.factory.branch_names import is_factory_branch_key
+from cowork.factory import branch_worktrees
+from cowork.factory.contract import ERROR_CODE_HEADER
+from cowork.factory.write_path import read_transaction
+from cowork.api.v1.endpoints.guards import require_single_user
+from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.session_launches import LaunchSequenceError
+from cowork.factory.setup_threads import off_the_shared_threads
+from cowork.factory.token_routes import LaunchSequence, RegistrationStore
+from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.work_items import WorkItemNotFound
+from cowork.factory.worktrees import (
+    PreparedFolders,
+    RefusalCode,
+    SessionNotFound,
+    WorktreeNotFound,
+    WorktreeRefused,
+    prepare_worktrees,
+    release_worktrees,
+    remove_worktree,
+    restore_worktrees,
+)
+
+
+def _session_name(value: str) -> str:
+    if is_factory_branch_key(value):
+        raise ValueError("This name is reserved for branch worktrees")
+    return value
+
+
+SessionId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,128}$"), AfterValidator(_session_name)]
+#: A name the OS can set: not empty, with no "=" and no NUL.
+EnvironmentName = Annotated[str, StringConstraints(min_length=1, pattern=r"^[^=\x00]+$")]
+EnvironmentValue = Annotated[str, StringConstraints(pattern=r"^[^\x00]*$")]
+
+router = APIRouter(
+    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof)), Depends(require_single_user)],
+)
+
+
+class PrepareRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: SessionId
+    #: Null only for the coordinator, which works on no work item. Its open
+    #: launch names its project, and it gets each of the project's repositories.
+    work_item_id: str | None
+    flow_agent: FlowAgent
+    retry_setup: bool = False
+    part_label: str | None = None
+    ask_id: str | None = None
+    opened_seq: int | None = None
+    expected_holder_session_id: SessionId | None = None
+    env: dict[EnvironmentName, EnvironmentValue]
+
+    @model_validator(mode="after")
+    def _only_the_coordinator_has_no_work_item(self) -> Self:
+        if (self.flow_agent == "coordinator") != (self.work_item_id is None):
+            raise ValueError("the coordinator prepares on no work item, and every other agent on one")
+        return self
+
+
+class PreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ask_id: str
+    opened_seq: int
+    work_item_id: str
+    flow_agent: FlowAgent
+    part_label: str | None = None
+
+
+class ReacquireRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: SessionId
+    expected_holder_session_id: SessionId | None
+
+
+class Acquired(BaseModel):
+    acquired: bool
+
+
+class Held(BaseModel):
+    """The 409 when another agent holds the branch's folder or the opening moved on."""
+
+    error: branch_worktrees.HeldCode
+    #: The holding agents' names, set only for ``worktree_held``.
+    held_by: str | None
+    holder_session_id: str | None
+
+
+class RestoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: SessionId
+    env: dict[EnvironmentName, EnvironmentValue]
+
+
+class ReleaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: SessionId
+
+
+class Removed(BaseModel):
+    removed: bool
+
+
+class Released(BaseModel):
+    #: The IDs of the folders removed by this call.
+    removed: list[str]
+
+
+class WorktreeRefusal(BaseModel):
+    """The 422 a refused prepare or restore answers."""
+
+    error: RefusalCode
+    git: str | None
+
+
+class WorktreeMissing(BaseModel):
+    """The 404 for a work item, session or worktree the owner doesn't have."""
+
+    error: Literal["work_item_not_found", "session_not_found", "worktree_not_found"]
+
+
+_REFUSALS = {409: {"model": Held}, 404: {"model": WorktreeMissing}, 422: {"model": WorktreeRefusal}}
+
+def _owner() -> str:
+    # Unlike edit_work_item, these routes don't ask for X-Cowork-Factory-Signed-In:
+    # a local factory has no signed-in account to check.
+    owner = factory_owner_user_id()
+    if owner is None or app_secret.held_handoff() is None:
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    return owner
+
+
+def _refusal(error: WorktreeRefused) -> JSONResponse:
+    return JSONResponse(status_code=422, content=WorktreeRefusal(error=error.code, git=error.git).model_dump())
+
+
+def _missing(error: Literal["work_item_not_found", "session_not_found", "worktree_not_found"]) -> JSONResponse:
+    return JSONResponse(status_code=404, content=WorktreeMissing(error=error).model_dump())
+
+
+def _held(error: branch_worktrees.WorktreeHeld) -> JSONResponse:
+    return JSONResponse(status_code=409, content=Held(
+        error=error.code, held_by=error.holder.held_by, holder_session_id=error.holder.holder_session_id,
+    ).model_dump())
+
+
+#: Reacquire also answers 409 for a Codex · MindsHub agent whose records were deleted (``_records_deleted``).
+_REACQUIRE_REFUSALS = {**_REFUSALS, 409: {"model": Held, "description": (
+    "Another agent holds the branch's folder or the opening moved on. For a Codex · MindsHub agent whose records "
+    'were deleted, the body holds only "detail", and X-MindsHub-Error-Code is records_deleted.'
+)}}
+
+
+def _records_deleted(error: EngineRecordsDeleted) -> JSONResponse:
+    """The refusal Code's routes answer for the same agent (``cowork.api.v1.endpoints.coding._http_error``)."""
+    return JSONResponse(status_code=409, content={"detail": str(error)}, headers={ERROR_CODE_HEADER: error.code})
+
+
+@router.post("/worktrees/preview", response_model=branch_worktrees.WorktreePreview, responses=_REFUSALS)
+async def preview(body: PreviewRequest, db_uri: RegistrationStore):
+    try:
+        return await off_the_shared_threads(partial(branch_worktrees.preview, db_uri=db_uri, owner=_owner(), **body.model_dump()))
+    except WorkItemNotFound:
+        return _missing("work_item_not_found")
+    except branch_worktrees.WorktreeHeld as error:
+        return _held(error)
+    except WorktreeRefused as error:
+        return _refusal(error)
+    except WorkspaceError as error:
+        return _refusal(WorktreeRefused("checkout_failed", str(error)))
+
+
+@router.get("/worktrees/authority/{session_id}", response_model=branch_worktrees.Authority,
+            responses={404: {"model": WorktreeMissing}})
+def authority(session_id: SessionId, db_uri: RegistrationStore):
+    try:
+        with read_transaction(db_uri=db_uri) as session:
+            return branch_worktrees.authority(session=session, db_uri=db_uri, owner=_owner(), session_id=session_id)
+    except SessionNotFound:
+        return _missing("session_not_found")
+
+
+@router.post("/worktrees/reacquire", response_model=Acquired, responses=_REACQUIRE_REFUSALS)
+async def reacquire(body: ReacquireRequest, db_uri: RegistrationStore):
+    """Give a stopped or idle agent its branch's folders back, stopping the idle agent that holds them.
+
+    A Codex · MindsHub agent whose records were deleted gets 409 with
+    ``X-MindsHub-Error-Code: records_deleted``, as Code answers its turns,
+    and the holder keeps the folders.
+    """
+    try:
+        await off_the_shared_threads(partial(
+            branch_worktrees.reacquire, db_uri=db_uri, owner=_owner(), session_id=body.session_id,
+            expected=body.expected_holder_session_id,
+        ))
+        return Acquired(acquired=True)
+    except EngineRecordsDeleted as error:
+        return _records_deleted(error)
+    except WorktreeRefused as error:
+        return _refusal(error)
+    except WorkspaceError as error:
+        return _refusal(WorktreeRefused("checkout_failed", str(error)))
+    except branch_worktrees.WorktreeHeld as error:
+        return _held(error)
+    except SessionNotFound:
+        return _missing("session_not_found")
+
+
+@router.post("/worktrees", response_model=PreparedFolders, responses=_REFUSALS)
+async def prepare(body: PrepareRequest, db_uri: RegistrationStore) -> PreparedFolders | JSONResponse:
+    owner = _owner()
+    try:
+        return await off_the_shared_threads(partial(
+            prepare_worktrees, db_uri=db_uri, owner_user_id=owner, session_id=body.session_id,
+            work_item_id=body.work_item_id, flow_agent=body.flow_agent, environment=body.env, retry_setup=body.retry_setup,
+            part_label=body.part_label, ask_id=body.ask_id, opened_seq=body.opened_seq,
+            expected_holder_session_id=body.expected_holder_session_id,
+        ))
+    except WorkItemNotFound:
+        return _missing("work_item_not_found")
+    except SessionNotFound:
+        return _missing("session_not_found")
+    except WorktreeRefused as error:
+        return _refusal(error)
+    except WorkspaceError as error:
+        return _refusal(WorktreeRefused("checkout_failed", str(error)))
+    except branch_worktrees.WorktreeHeld as error:
+        return _held(error)
+
+
+@router.post("/worktrees/restore", response_model=PreparedFolders, responses=_REFUSALS)
+async def restore(body: RestoreRequest, db_uri: RegistrationStore) -> PreparedFolders | JSONResponse:
+    owner = _owner()
+    try:
+        return await off_the_shared_threads(partial(
+            restore_worktrees, db_uri=db_uri, owner_user_id=owner, session_id=body.session_id, environment=body.env,
+        ))
+    except branch_worktrees.WorktreeHeld as error:
+        return _held(error)
+    except (SessionNotFound, WorkItemNotFound):
+        return _missing("session_not_found")
+    except WorkspaceError as error:
+        return _refusal(WorktreeRefused("checkout_failed", str(error)))
+    except WorktreeRefused as error:
+        return _refusal(error)
+
+
+@router.post("/worktrees/release", response_model=Released, responses={
+    404: {"model": WorktreeMissing}, 412: {"description": "Obsolete launch"}, 428: {"description": "Launch sequence required"},
+})
+def release(body: ReleaseRequest, db_uri: RegistrationStore, launch_seq: LaunchSequence = None) -> Released | JSONResponse:
+    """Release the agent's ports and branch holds, or remove its private detached folders."""
+    owner = _owner()
+    try:
+        return Released(removed=release_worktrees(
+            db_uri=db_uri, owner_user_id=owner, session_id=body.session_id, expected_seq=launch_seq,
+        ))
+    except LaunchSequenceError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from None
+    except SessionNotFound:
+        return _missing("session_not_found")
+
+
+@router.delete("/worktrees/{worktree_id}", response_model=Removed, responses={404: {"model": WorktreeMissing}, 409: {"model": Held}})
+def remove(worktree_id: str, db_uri: RegistrationStore) -> Removed | JSONResponse:
+    owner = _owner()
+    try:
+        return Removed(removed=remove_worktree(db_uri=db_uri, owner_user_id=owner, worktree_id=worktree_id))
+    except branch_worktrees.WorktreeHeld as error:
+        return _held(error)
+    except WorktreeNotFound:
+        return _missing("worktree_not_found")

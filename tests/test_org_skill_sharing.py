@@ -236,7 +236,7 @@ def _share(
 
 def _listed(org, user: str, viewer: SkillViewer) -> dict[str, dict]:
     listing = _await(skills_ep.list_skills(org.as_(user).scope, _principal(user), viewer))
-    return {s["id"]: s for s in listing["skills"] if s["id"] not in BUILTIN_SKILL_SLUGS}
+    return {skill["id"]: skill for skill in listing["skills"] if not skill["isBuiltin"]}
 
 
 def _refused(call, status: int, detail: str | None = None) -> None:
@@ -264,6 +264,101 @@ def _store_rule(org, slug: str, rule: SkillAccessRule) -> None:
     session = org.as_(ALICE)
     stage_access(session, slug, rule)
     session.commit()
+
+
+@pytest.mark.parametrize("actor", [ALICE, ADMIN], ids=["owner", "administrator"])
+def test_preexisting_grants_can_be_withdrawn_independently_of_the_factory_package(org, actor):
+    _legacy_skill(org.as_(ALICE).scope, "docs", body="Our private documentation.")
+    _attributed(org, "docs", ALICE)
+    _store_rule(org, "docs", SkillAccessRule(owner_user_id=ALICE, allowed_team_ids=(TEAM_ENG,)))
+    package = "cowork-factory:docs"
+
+    def get(user, skill_id):
+        return skills_ep._get_skill(
+            org.as_(user), skill_id=skill_id, principal=_principal(user),
+            viewer=_viewer(user, teams=(TEAM_ENG,)),
+        )
+
+    owner = get(ALICE, "docs")
+    assert not owner["isBuiltin"] and not owner["canEdit"] and owner["capabilities"]["canShare"]
+    assert "factoryOnly" not in owner
+    assert get(BOB, "docs")["declarative"].strip() == "Our private documentation."
+    _refused(lambda: _share(org, BOB, "docs", allowed_team_ids=[]), 403)
+    shipped = get(BOB, package)
+    assert shipped["id"] == shipped["label"] == package
+    assert shipped["isBuiltin"] and not shipped["capabilities"]["canShare"]
+    assert shipped["factoryOnly"] is True
+    assert shipped["attribution"]["createdBy"] is None
+    assert shipped["declarative"] != owner["declarative"]
+    assert _me(org, BOB, package, False)["enabledForMe"] is False
+    assert get(BOB, "docs")["enabledForMe"] is True
+    assert "docs" in _turn(org, BOB, _viewer(BOB, teams=(TEAM_ENG,)))
+    _refused(lambda: _share(org, ADMIN, package, admin=True, org_allowed=False), 403)
+
+    _share(org, actor, "docs", admin=actor == ADMIN, allowed_team_ids=[])
+    _refused(lambda: get(BOB, "docs"), 404)
+    assert "docs" not in _turn(org, BOB, _viewer(BOB, teams=(TEAM_ENG,)))
+    assert get(BOB, package)["declarative"] == shipped["declarative"]
+    assert get(ALICE, "docs")["declarative"] == owner["declarative"]
+
+
+def test_factory_packaged_read_failure_retries_before_marking_legacy_access_complete(org, monkeypatch):
+    from cowork.services.skill_access import _backfilled
+
+    db = org.as_(ALICE)
+    _legacy_skill(db.scope, "docs")
+    service = SkillService(db.scope, viewer=_viewer(ALICE), session=db)
+    service.ensure_builtin_skills()
+    package_dir = skills_module.BUILTIN_SKILLS_DIR / "docs"
+    read_bytes = type(package_dir).read_bytes
+    skills_module._packaged_factory_skill.cache_clear()
+
+    def unreadable(path):
+        if path == package_dir / "SKILL.md":
+            raise OSError("temporarily unavailable")
+        return read_bytes(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(package_dir), "read_bytes", unreadable)
+        service.list_visible_skills()
+        assert not _backfilled(db)
+        assert _row(org, "docs") is None
+
+    fresh = SkillService(db.scope, viewer=_viewer(ALICE), session=db)
+    entries = {entry.catalog_id for entry in fresh.list_visible_skills()}
+    assert {"docs", "cowork-factory:docs"} <= entries
+    assert _backfilled(db) and _row(org, "docs").org_allowed
+
+
+def test_org_catalog_classifies_each_shipped_store_copy_once(org, monkeypatch):
+    db = org.as_(ALICE)
+    SkillService(db.scope).ensure_builtin_skills()
+    skills_ep._list_skills(db, principal=_principal(ALICE), viewer=_viewer(ALICE))
+    comparisons = []
+    compare = SkillService._matches_factory_files
+
+    def count(service, slug, expected):
+        comparisons.append(slug)
+        return compare(service, slug, expected)
+
+    monkeypatch.setattr(SkillService, "_matches_factory_files", count)
+    listed = skills_ep._list_skills(db, principal=_principal(ALICE), viewer=_viewer(ALICE))
+    assert "cowork-factory:docs" in {entry["id"] for entry in listed["skills"]}
+    assert sorted(comparisons) == sorted(skills_module.FACTORY_SKILL_SLUGS)
+
+
+def test_existing_shipped_skill_url_and_switch_address_the_same_packaged_entry(org):
+    db = org.as_(ALICE)
+    SkillService(db.scope).ensure_builtin_skills()
+    stage_enabled_for_me(db, "docs", False)
+    db.commit()
+    old = skills_ep._get_skill(db, skill_id="docs", principal=_principal(ALICE), viewer=_viewer(ALICE))
+    package = skills_ep._get_skill(db, skill_id="cowork-factory:docs", principal=_principal(ALICE), viewer=_viewer(ALICE))
+    assert old == package
+    assert old["enabledForMe"] is False
+    assert _me(org, ALICE, "cowork-factory:docs", True)["enabledForMe"] is True
+    assert _off_rows(org, ALICE) == set()
+    assert _me(org, ALICE, "docs", False)["enabledForMe"] is False
 
 
 # ── the table ────────────────────────────────────────────────────────────────
@@ -2131,7 +2226,7 @@ def test_the_stored_rule_read_lets_a_database_failure_through(org, monkeypatch):
     assert asyncio.run(sharing_ep.stored_sharing_rule("missing", org.as_(ALICE).scope, viewer)) is None
     assert asyncio.run(sharing_ep.stored_sharing_rule("Not A Slug", org.as_(ALICE).scope, viewer)) is None
 
-    def database_down(self, skill):
+    def database_down(self, skill, *, packaged=None):
         raise OperationalError("SELECT", {}, Exception("database is down"))
 
     monkeypatch.setattr(SkillService, "access_rule", database_down)
@@ -3328,7 +3423,7 @@ def test_off_for_me_is_one_persons_alone(org):
 
 def test_a_builtin_turns_off_for_one_person(org):
     SkillService(org.as_(ALICE).scope).ensure_builtin_skills()
-    builtin = sorted(BUILTIN_SKILL_SLUGS)[0]
+    builtin = "pdf"
     assert builtin in _turn(org, BOB)
 
     out = _me(org, BOB, builtin, False)

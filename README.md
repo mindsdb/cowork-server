@@ -4,6 +4,30 @@ FastAPI backend for [MindsHub Cowork](https://github.com/mindsdb/cowork). Manage
 
 This repo is the **Python backend**. The **frontend** (Electron shell + React SPA) lives in a separate repo: [`mindsdb/cowork`](https://github.com/mindsdb/cowork). They are developed and released independently. At runtime, the frontend spawns `cowork-server` as a local sidecar and communicates over HTTP (`127.0.0.1:26866`).
 
+The local Factory sidecar saves outside edits to Library pages and memory slots as versions. [Library watcher and file limits](FACTORY.md#factory-library)
+
+When the agent list shows a Claude Code agent working without its expected hooks, Factory checks the managed settings in effect for that launch. If the organization blocks Cowork’s hooks, the agent’s permission prompts open in its terminal. Turns during the gap are marked incomplete. Requests reported through telemetry still count toward cost. A valid hook restores full watch.
+
+When a Codex engine agent reconnects, its chat shows the notice. Factory keeps the agent in its current state and leaves its open asks available. If you quit Cowork mid-turn, the agent shows Interrupted when you reopen Cowork. Send a follow-up to resume it.
+
+Each Factory work item saves a cost line once its outcome is set, and `uv run python -m cowork.factory.queries cost-per-task --db <store>/cowork.db` reports cost per finished work item by kind of work and model, from one store or from several stores' cost line files. [Cost per finished work item](FACTORY.md#cost-per-finished-work-item)
+
+On the `factory-m0` branch, work-item agents load their kind, role and shared skills from the [built-in catalog](cowork/skills_builtin/README.md). The [Factory launch guide](FACTORY.md#launching-claude-code-from-a-go) describes the hosted plugin and engine launches.
+
+Factory gives the work item’s branch a worktree in every repository it selects, and each Build part’s branch one in the part’s repositories. Build, Debug, and Review on one branch share its folders and hand them to the next agent when idle. The sidecar reserves each writing agent’s named development ports across restarts and records which repository and branch it acquired. [Branch worktrees and ports](FACTORY.md#branch-worktrees-and-ports)
+
+Factory stores each signed-in user’s kind-of-work rows and per-harness preferences locally. The desktop can update, remove, or reset a kind at `/api/v1/factory/kind-of-work/{work_kind}` (reset uses `POST` on the `/reset` suffix). The optional `project_id` selects a project override. Removing an override reveals the user’s all-projects row. Removing that row keeps the kind selectable and leaves it removed across restarts.
+
+The desktop reads personal harness preferences from `GET /api/v1/factory/default-picks` and edits a line with `PUT` or `DELETE` on its harness family. Both Codex paths share one line. Start uses the first usable kind row, then the Code Project default for the MindsHub Codex engine, then the selected harness’s personal preference, and finally the harness default. Each settings write requires the signed-in desktop window’s proof.
+
+In Factory, Cmd+K searches the signed-in desktop account’s work items by number or title, agents by name or work item, Library pages by title, and agent messages by subject. The window reads up to 25 matches per group from `GET /api/v1/search/factory` with its window proof. A numeric query such as `12` or `#12` puts the exact work item first. Closed items remain searchable across projects.
+
+## Factory Library
+
+The local Factory sidecar stores Library reminder times in SQLite. It returns due pages unread at startup and while the app runs. The desktop can apply one action to selected pages and undo the changes together. Both operations require the window’s proof. Protected project pages stay in place when a selection moves to Trash.
+
+Each open question in a findings page's "Needs your word" section is one Inbox ask, up to ten open on a page. `cowork/factory/findings_section.py` reads the section by the rule the built-in findings skill states, and `cowork/factory/findings_asks.py` brings the page's asks in line with every new version. A question whose key leaves the page, or that gets an answer line by any path but the Inbox, is withdrawn. A moved question keeps its ask at its new line. Moving the page to the Trash withdraws its asks, and Restore opens them again. Only the window's answer route answers such an ask. The answer goes under the question as a new version by the user, and the page's writer gets a notice that names the page and the question's key. A page question never joins its writer's queue of asks, so any of them answers first. A writer's save based on a version before that answer gets the answer written back under the question as one more version by the user.
+
 ## Quick Start
 
 Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
@@ -652,6 +676,8 @@ The three writes declare `WindowProof`. In MindsHub mode a write also takes the 
 A project also keeps Code mode's settings in nullable `code_*` columns: connections, environment, skill sources, playbook, default engine, model, reasoning effort, permission mode and workspace mode. NULL reads as `CodeProject`'s default. No route writes them yet, and `/projects` responses leave them out.
 
 ### Code mode tasks on local and remote computers
+
+When a desktop Codex task asks for approval, choose `/fork` in the command palette to start a child from the parent’s history and working changes. The child gets its own workspace and permissions. You can work in the child, return to the parent, and answer the original approval. Stop any running terminals before forking. If the fork would share the parent’s checkout, finish the active turn first. An unanswered approval expires after one hour. The task history shows “Approval expired” and Codex declines the action.
 
 The desktop computer advertises `max_concurrent_runs: null`. Code mode can start or fork another task while other local tasks are running. A remote worker can advertise a numeric limit. The bundled worker advertises one. Omitting the field or sending null allows the server to assign more tasks regardless of how many are active. Workers with a fixed capacity should send that number at registration.
 

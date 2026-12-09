@@ -1,0 +1,78 @@
+"""Settings picks and the resolved opening returned to the Factory Start box."""
+
+from typing import Literal, Self
+
+from pydantic import BaseModel, ConfigDict, StrictBool, field_validator, model_validator
+
+from cowork.factory.ask_records import Harness
+from cowork.factory.contract import ModelId
+from cowork.factory.events import Effort, HarnessPick, LaunchMode, PrefillSource
+from cowork.factory.work_item_contracts import WorkKind
+
+# Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_KIND_OF_WORK_PATH = "/api/v1/factory/kind-of-work"
+FACTORY_START_PREFILL_PATH = FACTORY_KIND_OF_WORK_PATH + "/prefill"
+FACTORY_DEFAULT_PICKS_PATH = "/api/v1/factory/default-picks"
+DefaultFamily = Literal["claude_code", "codex", "anton"]
+CODEX_START_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
+class DefaultPickWrite(BaseModel):
+    """Editable fields common to a kind and the user's harness default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: ModelId | None = None
+    effort: Effort | None = None
+    ultracode: StrictBool = False
+
+    def _check_claude_options(self, harness: str, launch_mode: LaunchMode | None = None) -> None:
+        if harness != "claude_code" and (self.ultracode or launch_mode is not None):
+            raise ValueError("Only Claude Code takes a Claude path or Ultracode")
+
+
+class UserDefaultPick(DefaultPickWrite):
+    harness: DefaultFamily
+
+    @model_validator(mode="after")
+    def _check_harness(self) -> Self:
+        self._check_claude_options(self.harness)
+        return self
+
+
+class KindPickWrite(DefaultPickWrite):
+    harness: Harness
+    launch_mode: LaunchMode | None = None
+    mode: Literal["manual", "auto"]
+
+    @model_validator(mode="after")
+    def _check_harness(self) -> Self:
+        self._check_claude_options(self.harness, self.launch_mode)
+        if self.harness == "claude_code" and self.launch_mode is None:
+            raise ValueError("Choose a Claude path")
+        return self
+
+
+class KindOfWorkPick(HarnessPick):
+    """One user's picks for a kind, optionally scoped to one Project."""
+
+    id: str
+    owner_user_id: str
+    project_id: str | None
+    work_kind: WorkKind
+
+
+class StartPrefill(BaseModel):
+    """The opening shown to the user before any edits in the Start box."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    prefill: HarnessPick
+    prefill_source: PrefillSource
+
+    @field_validator("prefill")
+    @classmethod
+    def _codex_start_effort(cls, pick: HarnessPick) -> HarnessPick:
+        if pick.harness == "codex_engine" and pick.effort is not None and pick.effort not in CODEX_START_EFFORTS:
+            raise ValueError("Unsupported Codex Start effort")
+        return pick

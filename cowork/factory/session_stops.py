@@ -1,0 +1,320 @@
+"""Reduce a user's stop against the turn and desktop dispatch that it belongs to."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict
+
+from cowork.factory.events import Stopped, StoppedData
+from cowork.factory.models import FactoryEventRow
+
+if TYPE_CHECKING:
+    from cowork.factory.session_state import SessionProjection
+
+
+StopPhase = Literal[
+    "pending_ask", "pending_tool", "pending_limit", "ready", "claimed", "authorized", "dispatched",
+    "force_offered", "force_claimed", "force_authorized", "forced", "awaiting_confirmation",
+]
+
+
+class StopAttempt(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    phase: StopPhase
+    requested_at: AwareDatetime
+    phase_at: AwareDatetime | None = None
+    sent_at: AwareDatetime | None = None
+    turn_index: int | None
+    deferred: bool
+    harness_session_id: str | None = None
+    tool_use_id: str | None = None
+    tool_name: str | None = None
+    # An adapter can finish the tool by ending its turn instead of publishing tool.used.
+    allowed_tool: bool = False
+    # Keep journal offsets rather than copying potentially sensitive adapter payloads.
+    held_end_seq: int | None = None
+    confirmation_seq: int | None = None
+
+
+_PENDING = {"pending_ask", "pending_tool", "pending_limit"}
+_DELIVERED = {"dispatched", "force_offered", "force_claimed", "force_authorized", "forced", "awaiting_confirmation"}
+_PREVIOUS_PHASE = {
+    "claimed": "ready", "authorized": "claimed", "dispatched": "authorized", "force_offered": "dispatched",
+    "force_claimed": "force_offered", "force_authorized": "force_claimed", "forced": "force_authorized",
+}
+_GAP_LINES = {"no_row": "stop_no_row", "dialog": "stop_dialog", "unconfirmed": "stop_unconfirmed"}
+
+
+def _phase(*, row: SessionProjection, attempt: StopAttempt, phase: StopPhase, event: FactoryEventRow) -> SessionProjection:
+    changes = {"phase": phase, "phase_at": event.at}
+    if phase == "dispatched" and attempt.sent_at is None:
+        changes["sent_at"] = event.at
+    if phase == "awaiting_confirmation" and attempt.sent_at is None:
+        # The engine may have accepted the request before the HTTP reply was lost.
+        changes["sent_at"] = event.at
+    attempt = attempt.model_copy(update=changes)
+    if attempt.id in row.past_stops:
+        return row.model_copy(update={"past_stops": {**row.past_stops, attempt.id: attempt}})
+    line, action = "stopping_now", None
+    if phase == "force_offered":
+        line, action = "stop_force_offered", "force_stop"
+    elif phase in {"pending_ask", "pending_tool"}:
+        line, action = "stop_pending_ask", "stop_now"
+    elif phase == "pending_limit":
+        line = "stop_pending_limit"
+    elif phase == "awaiting_confirmation":
+        line = "stop_codex_unconfirmed" if row.harness == "codex_tab" else "stop_unconfirmed"
+    return row.model_copy(update={
+        "stop_attempt": attempt, "stop_pending": "now" if phase in _PENDING else None,
+        "line_code": line, "action_code": action, "last_signal_at": max(row.last_signal_at, event.at),
+    })
+
+
+def forget_stop(row: SessionProjection, attempt: StopAttempt, *, line: str | None = None) -> SessionProjection:
+    if attempt.id in row.past_stops:
+        remaining = dict(row.past_stops)
+        del remaining[attempt.id]
+        return row.model_copy(update={"past_stops": remaining})
+    return row.model_copy(update={
+        "stop_attempt": None, "stop_pending": None, "line_code": line or row.line_code,
+        "action_code": None if line else row.action_code,
+    })
+
+
+def _request(*, row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    if event.source not in {"window", "sidecar"} or event.data.get("how") != "now":
+        return row
+    attempt_id = event.data.get("attempt_id")
+    if not isinstance(attempt_id, str) or not attempt_id:
+        return row
+    if row.stop_attempt is not None:
+        if (event.data.get("interrupt_pending") is True and row.stop_attempt.id == attempt_id
+                and row.stop_attempt.phase in {"pending_ask", "pending_tool"}):
+            return _phase(row=row, attempt=row.stop_attempt, phase="ready", event=event)
+        return row
+    if row.state not in {"working", "idle", "waiting_outside", "needs_you", "limit_reached", "stopping"}:
+        return row
+    phase: StopPhase = {"needs_you": "pending_ask", "limit_reached": "pending_limit"}.get(row.state, "ready")
+    attempt = StopAttempt(
+        id=attempt_id, phase=phase, turn_index=row.stop_turn_index, harness_session_id=row.harness_session_id,
+        requested_at=event.at, deferred=phase in _PENDING,
+    )
+    return _phase(row=row, attempt=attempt, phase=phase, event=event)
+
+
+def _feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAttempt) -> SessionProjection:
+    if event.source not in {"window", "sidecar"}:
+        return row
+    if event.kind == "stopped":
+        if attempt.phase not in _DELIVERED and row.state not in {"idle", "waiting_outside"}:
+            return row
+        if attempt.sent_at and event.at < attempt.sent_at:
+            return row
+        turn_index = event.data.get("turn_index")
+        if turn_index is not None and attempt.turn_index is not None and turn_index != attempt.turn_index:
+            return row
+        historical = attempt.id in row.past_stops
+        row = forget_stop(row, attempt)
+        queued = event.data.get("next_prompt") is True
+        if (historical and not queued) or event.data.get("preserve_current_turn"):
+            return row
+        state = "working" if queued else "stopped"
+        return row.model_copy(update={
+            "state": state, "state_since": event.at if state != row.state else row.state_since,
+            "line_code": "stopped_then_sent" if queued else "stopped", "line_args": type(row.line_args)(),
+            "action_code": None if queued else "resume", "last_signal_at": max(row.last_signal_at, event.at),
+            "background_tasks": 0, "last_stop_sent_at": attempt.sent_at,
+        })
+    outcome = event.data.get("outcome")
+    if outcome == "idle_observed":
+        if attempt.phase in {"force_claimed", "force_authorized"} and attempt.confirmation_seq is None:
+            return row.model_copy(update={"stop_attempt": attempt.model_copy(update={"confirmation_seq": event.seq})})
+        return row
+    if outcome == "awaiting_confirmation" and row.harness in {"codex_tab", "codex_engine"}:
+        if attempt.phase == "dispatched" or (attempt.phase == "authorized" and row.harness == "codex_engine"):
+            return _phase(row=row, attempt=attempt, phase="awaiting_confirmation", event=event)
+        return row
+    if attempt.phase_at is not None:
+        # Desktop sends ISO milliseconds while SQLite keeps microseconds.
+        earliest = attempt.phase_at.replace(microsecond=attempt.phase_at.microsecond // 1000 * 1000)
+        if event.at < earliest:
+            return row
+    if _PREVIOUS_PHASE.get(outcome) == attempt.phase or (
+        outcome == "force_offered" and attempt.phase == outcome and row.line_code != "stop_force_offered"
+    ):
+        if outcome.startswith("force") and row.harness != "claude_code":
+            return row
+        return _phase(row=row, attempt=attempt, phase=outcome, event=event)
+    line = _GAP_LINES.get(outcome)
+    if line is None:
+        return row
+    if outcome == "unconfirmed" and row.harness == "codex_tab":
+        line = "stop_codex_unconfirmed"
+    if attempt.phase in {"claimed", "authorized"}:
+        return forget_stop(row, attempt, line=line)
+    if attempt.phase in _DELIVERED:
+        if attempt.held_end_seq is not None and not (attempt.phase == "force_authorized" and attempt.confirmation_seq):
+            return forget_stop(row, attempt)
+        if attempt.id in row.past_stops:
+            if attempt.phase == "force_authorized":
+                return _phase(row=row, attempt=attempt, phase="dispatched", event=event)
+            return row
+        if attempt.phase in {"force_offered", "force_claimed", "force_authorized"}:
+            # Require two new busy reads after the gap. Never reissue the original Esc.
+            attempt = attempt.model_copy(update={"phase": "dispatched"})
+        return row.model_copy(update={"stop_attempt": attempt, "line_code": line, "action_code": None})
+    return row
+
+
+def _same_conversation(attempt: StopAttempt, event: FactoryEventRow) -> bool:
+    return not (attempt.harness_session_id and event.harness_session_id
+                and attempt.harness_session_id != event.harness_session_id)
+
+
+def signal_attempt(row: SessionProjection, event: FactoryEventRow) -> StopAttempt | None:
+    if event.kind == "turn.ended":
+        for attempt in row.past_stops.values():
+            if attempt.turn_index == event.data.get("turn_index") and _same_conversation(attempt, event):
+                return attempt
+    return row.stop_attempt
+
+
+def _terminal_signal(row: SessionProjection, event: FactoryEventRow) -> bool:
+    if event.kind == "stop.updated" and event.data.get("outcome") == "idle_observed":
+        return row.harness == "claude_code" and event.source in {"window", "sidecar"}
+    if event.kind != "turn.ended":
+        return False
+    reason = event.data.get("reason")
+    if row.harness == "claude_code":
+        return event.source == "agent_view" and reason in {"unknown", "interrupt"}
+    return reason == "interrupt" and event.source == ("engine" if row.harness == "codex_engine" else "hook")
+
+
+def _queued_prompt(row: SessionProjection, attempt: StopAttempt, event: FactoryEventRow) -> bool:
+    return (row.harness == "claude_code" and event.source == "hook" and event.kind == "turn.started"
+            and event.data.get("opened_by") == "user" and attempt.turn_index is not None
+            and event.data.get("turn_index", -1) > attempt.turn_index)
+
+
+def confirmation(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow,
+                 attempt: StopAttempt) -> Stopped | None:
+    if event.at < (attempt.sent_at or attempt.requested_at) or not _same_conversation(attempt, event):
+        return None
+    if (current.harness_session_id and event.harness_session_id and event.harness_session_id != current.harness_session_id):
+        return None
+    watched_idle = event.kind == "stop.updated" and event.data.get("outcome") == "idle_observed"
+    if watched_idle and attempt.phase in {"force_claimed", "force_authorized"}:
+        return None
+    turn = attempt.turn_index if watched_idle else event.data.get("turn_index")
+    same_turn = turn is not None and (attempt.turn_index is None or attempt.turn_index == turn)
+    queued = _queued_prompt(current, attempt, event)
+    completed_tool = (attempt.allowed_tool or (attempt.deferred and attempt.phase in {"ready", "claimed", "pending_tool"}))
+    tool_end = (completed_tool and same_turn and event.kind == "turn.ended" and event.source in {"hook", "engine", "agent_view"}
+                and reduced.state in {"idle", "waiting_outside"})
+    if not tool_end and not (attempt.phase in _DELIVERED and attempt.phase != "force_authorized"
+                              and (queued or ((same_turn or watched_idle) and _terminal_signal(current, event)))):
+        return None
+    historical = attempt.id in reduced.past_stops
+    preserve = (queued and reduced.state != "working") or (
+        historical and (not queued or reduced.turn_index != turn or reduced.stop_attempt is not None)
+    )
+    return Stopped(
+        user_id=event.user_id, project_id=event.project_id, work_item_id=current.work_item_id,
+        session_id=current.session_id, harness=current.harness, harness_session_id=attempt.harness_session_id or event.harness_session_id,
+        source="sidecar" if attempt.deferred else "window", at=event.at, source_event_id=f"stopped:{attempt.id}",
+        data=StoppedData(attempt_id=attempt.id, how="force" if attempt.phase == "forced" and event.at >= (attempt.phase_at or attempt.requested_at) else "now",
+                         turn_index=attempt.turn_index if queued else turn, next_prompt=queued, preserve_current_turn=preserve),
+    )
+
+
+def _permitted_tool(current: SessionProjection, reduced: SessionProjection):
+    return next((ask for seq, ask in current.blocking_asks.items() if seq not in reduced.blocking_asks), None)
+
+
+def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    if event.kind == "stop.requested":
+        return _request(row=current, event=event)
+    if event.kind in {"stop.updated", "stopped"}:
+        attempt = current.stop_by_id(event.data.get("attempt_id"))
+        return _feedback(row=current, event=event, attempt=attempt) if attempt else reduced
+    if event.kind == "conversation.started" and reduced.conversation_count != current.conversation_count:
+        changes = {"past_stops": {}}
+        if current.stop_attempt:
+            changes.update(stop_attempt=None, stop_pending=None, action_code=None,
+                           line_code="stopping_now" if reduced.state == "stopping" else reduced.state)
+        return reduced.model_copy(update=changes)
+    attempt = signal_attempt(current, event)
+    if attempt is None or not _same_conversation(attempt, event):
+        return reduced
+    if event.at < attempt.requested_at:
+        return reduced
+    historical = attempt.id in current.past_stops
+    same_end = event.kind == "turn.ended" and event.data.get("turn_index") == attempt.turn_index
+    if historical:
+        if same_end and not _terminal_signal(current, event) and current.harness != "claude_code":
+            return forget_stop(reduced, attempt)
+        if same_end and attempt.phase in {"authorized", "force_authorized"} and _terminal_signal(current, event):
+            attempt = attempt.model_copy(update={"confirmation_seq": event.seq, "held_end_seq": event.seq})
+            return reduced.model_copy(update={"past_stops": {**reduced.past_stops, attempt.id: attempt}})
+        return reduced
+    if reduced.state in {"done", "interrupted", "failed"}:
+        return forget_stop(reduced, attempt)
+    if event.kind == "turn.started" and reduced.turn_index != current.turn_index:
+        if attempt.phase == "pending_limit":
+            # The user's own prompt may start work, but only limit.resumed releases the pending key.
+            return _phase(row=reduced, attempt=attempt.model_copy(update={"turn_index": reduced.turn_index}),
+                          phase="pending_limit", event=event)
+        if attempt.phase in {"authorized", "force_authorized"} or (current.harness == "codex_engine" and attempt.phase in _DELIVERED):
+            if attempt.confirmation_seq is None and _queued_prompt(current, attempt, event):
+                attempt = attempt.model_copy(update={"confirmation_seq": event.seq})
+            return forget_stop(reduced, attempt).model_copy(update={"past_stops": {**reduced.past_stops, attempt.id: attempt}})
+        if attempt.phase in _DELIVERED and _queued_prompt(current, attempt, event):
+            return reduced
+        return forget_stop(reduced, attempt)
+    allowed = (event.kind == "ask.answered" and event.data.get("decision") in {"allow", "allow_once", "allow_rule"}
+               and current.blocking_asks.keys() != reduced.blocking_asks.keys())
+    if attempt.phase in _DELIVERED or attempt.phase == "authorized":
+        if allowed:
+            return reduced.model_copy(update={"stop_attempt": attempt.model_copy(update={"allowed_tool": True})})
+        if event.kind == "turn.ended" and (same_end or attempt.turn_index is None):
+            if attempt.phase in {"authorized", "force_authorized"} and _terminal_signal(current, event):
+                return reduced.model_copy(update={"stop_attempt": attempt.model_copy(
+                    update={"confirmation_seq": event.seq, "held_end_seq": event.seq},
+                )})
+            natural_hook = current.harness == "claude_code" and event.source == "hook" and event.data.get("reason") in {"stop", "interrupt", "unknown"}
+            if natural_hook and reduced.state in {"idle", "waiting_outside"} and not attempt.allowed_tool:
+                if current.line_code in _GAP_LINES.values():
+                    return forget_stop(reduced, attempt)
+                if event.at >= (attempt.sent_at or attempt.phase_at or attempt.requested_at):
+                    return current.model_copy(update={"stop_attempt": attempt.model_copy(
+                        update={"held_end_seq": attempt.held_end_seq or event.seq},
+                    )})
+            if not _terminal_signal(current, event) and not attempt.allowed_tool and reduced.state in {"idle", "stopped"}:
+                return forget_stop(reduced, attempt)
+        if attempt.phase == "authorized" and reduced.state in {"needs_you", "limit_reached"} and reduced.state != current.state:
+            # The grant became stale before delivery was proved. Hold it to prevent another grant.
+            return reduced
+    else:
+        if attempt.phase == "pending_ask" and current.state == "needs_you" and reduced.state == "working":
+            ask = _permitted_tool(current, reduced) if allowed else None
+            attempt = attempt.model_copy(update={"allowed_tool": allowed, "tool_name": ask.tool_name if ask else None,
+                                                 "tool_use_id": ask.tool_use_id if ask else None})
+            return _phase(row=reduced, attempt=attempt, phase="pending_tool" if allowed else "ready", event=event)
+        if (attempt.phase == "pending_tool" and event.kind == "tool.used" and event.source in {"hook", "engine"}
+                and event.at >= (attempt.phase_at or attempt.requested_at)
+                and (not attempt.tool_use_id or event.data.get("tool_use_id") == attempt.tool_use_id)
+                and (not attempt.tool_name or event.data.get("tool_name") == attempt.tool_name)):
+            return _phase(row=reduced, attempt=attempt, phase="ready", event=event)
+        if attempt.phase == "pending_limit" and event.kind == "limit.resumed" and event.source == "hook" and reduced.state == "working":
+            return _phase(row=reduced, attempt=attempt, phase="ready", event=event)
+        if reduced.state in {"needs_you", "limit_reached"} and reduced.state != current.state:
+            phase = "pending_ask" if reduced.state == "needs_you" else "pending_limit"
+            return _phase(row=reduced, attempt=attempt.model_copy(update={"deferred": True}), phase=phase, event=event)
+        if not attempt.deferred and event.kind == "turn.ended" and reduced.state in {"idle", "waiting_outside", "stopped"}:
+            return forget_stop(reduced, attempt)
+    if reduced.state == current.state and reduced.line_code != current.line_code:
+        return reduced.model_copy(update={"line_code": current.line_code, "action_code": current.action_code})
+    return reduced

@@ -604,7 +604,7 @@ LAYER_JS = r"""
     comments.forEach(function(c){
       if (!c.selector || isClosed(c)) return;
       var el; try { el = document.querySelector(c.selector); } catch (e) { el = null; }
-      if (!el) return;                       // orphaned -> inbox-only ("unanchored")
+      if (!el) return;                       // The Comments panel lists orphaned threads as unanchored.
       live[c.id] = {c: c, el: el};
     });
     // Drop markers whose thread is gone/closed/orphaned.
@@ -681,11 +681,11 @@ LAYER_JS = r"""
     if (syncRAF) return;
     syncRAF = requestAnimationFrame(function(){ syncRAF = 0; syncMarkers(); });
   }
-  // Classify anchored threads for the inbox: 'orphan' (selector no longer
-  // resolves) or 'hidden' (resolves but not currently laid out — e.g. an
-  // inactive slide/tab). 'anchored' is the norm and is NOT reported (absence
-  // == anchored). isShown changes only via mutation/resize, never scroll, so
-  // this is wired to those paths — not the scroll-bound positionMarkers.
+  /* The Comments panel treats a missing anchor state as 'anchored'.
+   * Report 'orphan' when the selector no longer resolves, or 'hidden' when
+   * the element has no layout, such as on an inactive slide or tab.
+   * DOM mutations and resizes can change isShown. Scrolling preserves it.
+   */
   var _lastAnchorSig = '';
   function reportAnchors(){
     var states = {}, sig = [];
@@ -1286,7 +1286,7 @@ LAYER_JS = r"""
     }
     else if (d.type === 'enter-mode') setMode(true);
     else if (d.type === 'exit-mode') { setMode(false); closePop(); }
-    // Any other UI action (inbox, hide, …) discards an in-progress popover.
+    // UI actions such as opening the Comments panel close an in-progress popover.
     else if (d.type === 'close-pop') closePop();
     else if (d.type === 'focus') {
       var c = comments.filter(function(x){ return x.id === d.commentId; })[0];

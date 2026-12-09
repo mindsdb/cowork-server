@@ -1,0 +1,1193 @@
+"""The factory lineage migrates after the app's chain at every start, each on
+its own version table, with one head per lineage."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sqlite3
+
+import pytest
+from alembic.script import ScriptDirectory
+from sqlalchemy import create_engine
+from sqlmodel import SQLModel
+
+from cowork.db import migrations
+from cowork.db.migrations import _alembic_config, run_schema_migrations
+from cowork.dev_setup import run_dev_setup
+from cowork.factory import lineage
+from cowork.factory.backup import backup_path
+from cowork.factory.lineage import FactoryMigrationFailed
+from cowork.factory.models import FACTORY_METADATA, FactoryModel
+
+#: The factory lineage's head. Each new factory revision moves it.
+FACTORY_HEAD = "e3005ebe55c5"
+NEW_APP_REVISION = "9e8d7c6b5a40"
+
+
+def _app_head() -> str:
+    (head,) = ScriptDirectory.from_config(_alembic_config("sqlite://")).get_heads()
+    return head
+
+
+def _add_an_app_revision(*, tmp_path, monkeypatch) -> None:
+    """Point the app's chain at a copy that holds one more revision, as a newer
+    checkout that adds an app revision does. The revision creates ``added_probe``."""
+    app_copy = tmp_path / "app_alembic"
+    shutil.copytree(migrations._script_location(), app_copy, ignore=shutil.ignore_patterns("__pycache__"))
+    (app_copy / "versions" / f"{NEW_APP_REVISION}_added.py").write_text(
+        '"""a revision a newer checkout brought in"""\n'
+        "from alembic import op\n"
+        "import sqlalchemy as sa\n\n"
+        f"revision = {NEW_APP_REVISION!r}\n"
+        f"down_revision = {_app_head()!r}\n"
+        "branch_labels = None\n"
+        "depends_on = None\n\n\n"
+        "def upgrade() -> None:\n"
+        '    op.create_table("added_probe", sa.Column("id", sa.Integer(), primary_key=True))\n\n\n'
+        "def downgrade() -> None:\n"
+        '    op.drop_table("added_probe")\n'
+    )
+    monkeypatch.setattr(migrations, "_script_location", lambda: app_copy)
+
+
+def test_each_lineage_has_one_head():
+    assert len(ScriptDirectory.from_config(_alembic_config("sqlite://")).get_heads()) == 1
+    assert lineage.factory_script().get_heads() == [FACTORY_HEAD]
+
+
+def test_the_factory_lineage_is_one_chain_with_no_join():
+    """Two revisions on one parent leave two heads, and a revision that joins
+    them names a tuple of parents. Either one breaks the chain that stamps of
+    published heads read as the chain up to that head."""
+    script = lineage.factory_script()
+    joins = [
+        revision.revision for revision in script.walk_revisions() if isinstance(revision.down_revision, (tuple, list))
+    ]
+    assert joins == []
+    assert script.get_heads() == [FACTORY_HEAD]
+    assert len(script.get_bases()) == 1
+
+
+def _factory_chain() -> list[str]:
+    """The factory lineage's revisions from its base to its head."""
+    return [revision.revision for revision in reversed(list(lineage.factory_script().walk_revisions()))]
+
+
+#: Each head factory-m0 published, oldest first, with the other revisions that
+#: came out with it. A store stamped at a published head holds exactly the
+#: chain up to that head, so a start applies the rest of the chain and nothing
+#: else. Add a row when factory-m0 publishes a new head.
+PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
+    ("f1f33d061ffb", set()),
+    ("34ce8cd63dfd", set()),
+    ("e8f6c41c2d30", set()),
+    ("b724e18a53c9", {"91bd1ee9a734"}),
+    ("5de9f63b8021", {"3ac16ed1db24"}),
+    ("c619e0527a74", {"a3f69bc21480"}),
+    ("27b8942fa371", set()),
+    ("b54d2631af82", {"fde547c321ab"}),
+    ("26c8220e4250", set()),
+    ("57afeaea861c", set()),
+    ("9a07d75e4f21", {"684b437ca209"}),
+    ("bf61e84a20d9", {"aa09f73c815b"}),
+    ("863f40b5d671", set()),
+    ("c82c4fc193fe", {"e149ee570c33"}),
+    ("fb4bf7e75675", {"05cefcba6201"}),
+    ("1b4e92d78cf0", {"ca6514f5cb7e"}),
+    ("f3231a553462", set()),
+    ("b1a61f009c25", {"b914e657d23c"}),
+    ("6de80791c523", {"ad83942dbe31"}),
+    ("e76ffd10777c", {"6d90470f318a", "e05cd261c9df"}),
+    ("8cb3ad074f26", set()),
+    ("b7f2c8104d96", {"b69318a2efc4", "d4b9c781f6a2"}),
+    ("d46ae7f16144", {"f98a265c3d14"}),
+    ("5d8c21a073bf", set()),
+    ("40e0b0680bfa", set()),
+    ("56817de38c73", {"625ba247c39e"}),
+    ("c6f39bddcce9", set()),
+    ("9eb5813cef6f", {"c75451eb9470"}),
+    ("bc5b137184e2", {"7a9e821c4f06"}),
+    ("ac8d2a9f704b", {"d06c49d85b45"}),
+    ("36799acc299a", {"7ef83cb0d260", "4b02151b0a4c"}),
+    ("9c3e5f1a2b7d", {"815a491c0012"}),
+    ("0584b2e637c0", {"36a851e7bac0", "ec0d2ab4a98f"}),
+    ("c1a4785b6d20", {"1fe29c6f08ab"}),
+    ("2b89218899b9", set()),
+    ("fa5d1dbf79d3", {"b3a911077a01", "b3a911077a02"}),
+    ("7d3e5a1c9b42", set()),
+    ("825d18dd80a9", set()),
+    ("4288dc9d35bd", {"3f6c2a9d8e14"}),
+    ("91ce472d89ce", set()),
+    ("a8a2d513503f", {"2e27ac377fca"}),
+    ("e3005ebe55c5", set()),
+]
+
+
+def test_each_published_head_holds_the_chain_up_to_it():
+    chain = _factory_chain()
+    held = 0
+    for head, published_with in PUBLISHED_HEADS:
+        position = chain.index(head) + 1
+        assert set(chain[held:position]) == published_with | {head}, head
+        held = position
+
+
+@pytest.mark.parametrize("published_head", [head for head, _ in PUBLISHED_HEADS])
+def test_a_store_at_each_published_head_reaches_head_applying_only_what_it_lacks(
+    factory_home, monkeypatch, published_head
+):
+    from alembic import command
+
+    from cowork.factory.connection_rules import migration_engine
+
+    chain = _factory_chain()
+    original_config = lineage.factory_alembic_config
+    configs = []
+
+    def recorded_config():
+        configs.append(original_config())
+        return configs[-1]
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, published_head)
+            assert lineage.factory_heads(connection=connection) == (published_head,)
+        monkeypatch.setattr(lineage, "factory_alembic_config", recorded_config)
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        (start,) = configs
+        assert start.attributes[lineage.APPLIED_REVISIONS_KEY] == chain[chain.index(published_head) + 1:]
+        assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+        tables = {name for name, in factory_home.rows(sql="SELECT name FROM sqlite_master WHERE type='table'")}
+        assert set(FACTORY_METADATA.tables) <= tables
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(("tip", "insert", "read", "expected"), [
+    (
+        "bf61e84a20d9",
+        "INSERT INTO factory_library_views (owner_user_id, unread_only, kind_tab) VALUES ('prior-user', 1, 'findings')",
+        "SELECT owner_user_id, unread_only, kind_tab FROM factory_library_views",
+        ("prior-user", 1, "findings"),
+    ),
+    (
+        "863f40b5d671",
+        "INSERT INTO factory_library_views (owner_user_id, unread_only, kind_tab) VALUES ('prior-user', 1, 'findings')",
+        "SELECT owner_user_id, unread_only, kind_tab FROM factory_library_views",
+        ("prior-user", 1, "findings"),
+    ),
+    (
+        "0584b2e637c0",
+        "INSERT INTO library_action_receipts (owner_user_id, request_id, project_id, action, fingerprint, created_at, changes) "
+        "VALUES ('owner', 'already-applied', 'project', 'trash', 'digest', CURRENT_TIMESTAMP, '[]')",
+        "SELECT request_id, fingerprint FROM library_action_receipts",
+        ("already-applied", "digest"),
+    ),
+    (
+        "9eb5813cef6f",
+        "INSERT INTO library_pages (page_id, owner_user_id, project_id, kind, title, path, "
+        "head_version, open_asks, created_at, updated_at, trashed_at) VALUES "
+        "('trashed', 'owner', 'project', 'findings', 'Findings', 'findings.md', 1, 0, '2026-06-01', '2026-06-02', "
+        "'2026-06-02')",
+        "SELECT page_id, trashed_at FROM library_pages",
+        ("trashed", "2026-06-02"),
+    ),
+    (
+        "bc5b137184e2",
+        "INSERT INTO library_pages (page_id, owner_user_id, project_id, kind, title, path, "
+        "head_version, open_asks, created_at, updated_at, trashed_at) VALUES "
+        "('trashed', 'owner', 'project', 'findings', 'Findings', 'findings.md', 1, 0, '2026-06-01', '2026-06-02', "
+        "'2026-06-02')",
+        "SELECT page_id, trashed_at FROM library_pages",
+        ("trashed", "2026-06-02"),
+    ),
+    (
+        # A page saved at the head published with the update page, and never trashed, keeps no Trash time.
+        "9c3e5f1a2b7d",
+        "INSERT INTO library_pages (page_id, owner_user_id, project_id, kind, title, path, "
+        "head_version, open_asks, created_at, updated_at) VALUES "
+        "('updated', 'owner', 'project', 'findings', 'Findings', 'findings.md', 2, 0, '2026-06-01', '2026-06-02')",
+        "SELECT page_id, trashed_at FROM library_pages",
+        ("updated", None),
+    ),
+    (
+        "36799acc299a",
+        "INSERT INTO factory_user_default_picks (owner_user_id, harness, model, effort, ultracode) "
+        "VALUES ('alex', 'codex', 'previous-model', 'high', 0)",
+        "SELECT owner_user_id, harness, model, effort, ultracode FROM factory_user_default_picks",
+        ("alex", "codex", "previous-model", "high", 0),
+    ),
+    (
+        "bc5b137184e2",
+        "INSERT INTO asks (ask_id, user_id, project_id, source, kind, summary, questions, parts, secret, rules, "
+        "messages_unchecked, changes, files, answerable_in, state, opened_at, handoff) "
+        "VALUES ('sign-off', 'alex', 'alpha', 'sidecar', 'next_agent', 'Review', '[]', '[]', 0, '[]', "
+        "0, '[]', '[]', '[]', 'open', CURRENT_TIMESTAMP, "
+        """'{"kind":"sign_off","flow_agent":"review","report_written":true}')""",
+        "SELECT ask_id, json_extract(handoff, '$.kind'), json_extract(handoff, '$.report_written') FROM asks",
+        ("sign-off", "sign_off", 1),
+    ),
+    (
+        "c6f39bddcce9",
+        "INSERT INTO library_pages (page_id, owner_user_id, project_id, kind, title, path, "
+        "head_version, open_asks, created_at, updated_at, trashed_at) VALUES "
+        "('trashed', 'owner', 'project', 'note', 'Note', 'note.md', 1, 0, '2026-06-01', '2026-06-02', '2026-06-02')",
+        "SELECT page_id, trashed_at FROM library_pages",
+        ("trashed", "2026-06-02"),
+    ),
+    (
+        "9eb5813cef6f",
+        "INSERT INTO factory_dropped_rules (user_id, text_hash) VALUES ('saved-owner', 'existing-rule')",
+        "SELECT user_id, text_hash FROM factory_dropped_rules",
+        ("saved-owner", "existing-rule"),
+    ),
+    (
+        "56817de38c73",
+        "INSERT INTO factory_kind_of_work_seeds (owner_user_id) VALUES ('existing-owner')",
+        "SELECT owner_user_id FROM factory_kind_of_work_seeds",
+        ("existing-owner",),
+    ),
+    (
+        "56817de38c73",
+        "INSERT INTO factory_kind_of_work_picks "
+        "(id, owner_user_id, work_kind, harness, model, effort, ultracode, mode) "
+        "VALUES ('saved', 'owner', 'tests', 'codex_engine', 'project-model', 'high', 0, 'manual')",
+        "SELECT model, effort FROM factory_kind_of_work_picks WHERE id = 'saved'",
+        ("project-model", "high"),
+    ),
+    (
+        "b7f2c8104d96",
+        "INSERT INTO engine_adapter_windows (launch_seq, session_id, after_seq, through_seq) "
+        "VALUES (7, 'running-session', 2, 9)",
+        "SELECT session_id, after_seq, through_seq FROM engine_adapter_windows WHERE launch_seq = 7",
+        ("running-session", 2, 9),
+    ),
+    (
+        "40e0b0680bfa",
+        "INSERT INTO factory_agents_views (owner_user_id, work_item_id, harness, show_cost) "
+        "VALUES ('owner', 'wi_7', 'codex_engine', 1)",
+        "SELECT work_item_id, harness, show_cost FROM factory_agents_views WHERE owner_user_id = 'owner'",
+        ("wi_7", "codex_engine", 1),
+    ),
+    (
+        "56817de38c73",
+        "INSERT INTO factory_kind_of_work_picks "
+        "(id, owner_user_id, project_id, work_kind, harness, model, effort, ultracode, mode) "
+        "VALUES ('override', 'owner', 'project', 'docs', 'codex_engine', 'gpt', 'none', 0, 'manual')",
+        "SELECT project_id, harness, effort FROM factory_kind_of_work_picks WHERE id = 'override'",
+        ("project", "codex_engine", "none"),
+    ),
+    (
+        "ac8d2a9f704b",
+        "INSERT INTO factory_worktrees (owner_user_id, session_id, position, kind, path, created_at, project_id) "
+        "VALUES ('owner', 'coord-1', 0, 'project_folder', '/tmp/project', '2026-12-06 00:00:00', 'project')",
+        "SELECT session_id, kind, project_id, work_item_id FROM factory_worktrees",
+        ("coord-1", "project_folder", "project", None),
+    ),
+])
+def test_upgrades_preserve_published_data(factory_home, tip, insert, read, expected):
+    from alembic import command
+
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, tip)
+            connection.exec_driver_sql(insert)
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        assert factory_home.rows(sql=read) == [expected]
+    finally:
+        engine.dispose()
+
+
+def test_upgrade_removes_only_overrides_for_deleted_projects(factory_home, factory_work_item_project):
+    from uuid import uuid4
+
+    from alembic import command
+
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, "7ef83cb0d260")
+            for row_id, project_id in [
+                ("personal", None), ("valid", factory_work_item_project), ("deleted", str(uuid4())),
+            ]:
+                connection.exec_driver_sql(
+                    "INSERT INTO factory_kind_of_work_picks (id, owner_user_id, project_id, work_kind, harness, ultracode, mode) "
+                    "VALUES (?, 'owner', ?, 'tests', 'codex_engine', 0, 'manual')", (row_id, project_id),
+                )
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        assert factory_home.rows(sql="SELECT id FROM factory_kind_of_work_picks ORDER BY id") == [("personal",), ("valid",)]
+    finally:
+        engine.dispose()
+
+
+def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(factory_home, factory_work_item_project):
+    from alembic import command
+    from sqlalchemy import MetaData, Table, inspect, select
+
+    from cowork.factory.ask_records import Ask, ask_row
+    from cowork.factory.connection_rules import migration_engine
+    from cowork.factory.event_stream import append_in_transaction
+    from cowork.factory.events import HarnessPick, SessionLaunching, SessionLaunchingData
+    from cowork.factory.records import launch_pick
+    from cowork.factory.write_path import write_transaction
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    digest = "8" * 64
+    pending_restore = (
+        '{"harness_session_id":"conversation","at":"2026-12-05T12:00:00Z",'
+        '"prompt_id":null,"data":{"cwd":"/repo"}}'
+    )
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            # Seed through the application at the head published before the notifier.
+            command.upgrade(config, "b7f2c8104d96")
+            # The current models read update_page_id on asks and session records,
+            # which this schema lacks, so the column stands in on both tables for
+            # the seed alone, and the next block drops it again.
+            for table in ("asks", "factory_session_records"):
+                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN update_page_id VARCHAR")
+        # The historical ask schema cannot serve the current broker's relaunch query.
+        # Seed the launch and its session record before adding the historical ask rows below.
+        with write_transaction(db_uri=factory_home.db_uri) as session:
+            pick = HarnessPick(harness="claude_code", launch_mode="own_login", mode="manual")
+            append_in_transaction(session=session, event=SessionLaunching(
+                user_id="owner", project_id=factory_work_item_project, session_id="telemetry",
+                harness="claude_code", source="launcher", data=SessionLaunchingData(
+                    name="Telemetry", flow_agent="start_work", mode="manual", launch=launch_pick(launched=pick),
+                    started_by="user",
+                ),
+            ))
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            for table in ("asks", "factory_session_records"):
+                connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN update_page_id")
+            connection.exec_driver_sql(
+                "INSERT INTO factory_pending_claude_observations "
+                "(session_id, launch_seq, digest, prompt_id, at, observation) "
+                "VALUES ('telemetry', 1, 'digest', 'prompt', CURRENT_TIMESTAMP, '{}')"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO factory_claude_managed_settings (session_id, launch_seq, at, settings) "
+                "VALUES ('telemetry', 1, CURRENT_TIMESTAMP, '{}')"
+            )
+            ask = Ask(ask_id="start-box", kind="next_agent", summary="Start work", answerable_in=["inbox"])
+            row = ask_row(ask=ask, source="sidecar", user_id="owner", project_id="project")
+            row.start_request_digest = digest
+            asks = Table("asks", MetaData(), autoload_with=connection)
+            connection.execute(asks.insert(), row.model_dump(include=set(asks.c.keys())))
+            launch_seq = connection.exec_driver_sql(
+                "SELECT seq FROM factory_events WHERE session_id = 'telemetry' AND kind = 'session.launching'"
+            ).scalar_one()
+            permission = Ask(ask_id="permission", kind="permission", summary="Read file", answerable_in=["tab"],
+                             session_id="telemetry", harness="claude_code")
+            permission_row = ask_row(ask=permission, source="hook", user_id="owner", project_id="project")
+            hook_match = {"launch": launch_seq, "conversation": "conversation", "reported_tool_id": "tool-call"}
+            permission_row.hook_match = hook_match
+            connection.execute(asks.insert(), permission_row.model_dump(include=set(asks.c.keys())))
+            connection.exec_driver_sql(
+                "INSERT INTO factory_claude_hook_receipts (launch_seq, conversation, kind, source_id) "
+                "VALUES (?, 'conversation', 'tool', 'tool-call')", (launch_seq,),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO factory_claude_hook_state "
+                "(session_id, launch_seq, turn_index, last_received_at, expected_restore_id) "
+                "VALUES ('build', 7, 2, CURRENT_TIMESTAMP, 'conversation')"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO factory_hosted_exits (session_id, launch_seq, pid, quitting, at, pending_restore_start) "
+                "VALUES ('build', 7, 42, 1, CURRENT_TIMESTAMP, ?)",
+                (pending_restore,),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO engine_adapter_cursor "
+                "(session_id, last_seq, last_at, turn_index, turn_open, turn_id, cancel_requested) "
+                "VALUES ('engine', 13, '2026-12-05 12:00:00', 2, 1, 'turn-2', 1)"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO engine_adapter_windows (launch_seq, session_id, after_seq, through_seq) "
+                "VALUES (7, 'engine', 11, 15)"
+            )
+            command.upgrade(config, FACTORY_HEAD)
+            connection.exec_driver_sql(
+                "INSERT INTO factory_notifier_cursor (id, epoch, last_notified_seq) "
+                "SELECT id, epoch, last_seq FROM factory_stream"
+            )
+
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_notifier_cursor").scalar_one() == 1
+            # The rollback returns the store to the head published before the notifier,
+            # which drops every revision after it in the chain.
+            command.downgrade(config, "b7f2c8104d96")
+            assert lineage.factory_heads(connection=connection) == ("b7f2c8104d96",)
+            assert not inspect(connection).has_table("factory_notifier_cursor")
+            assert connection.exec_driver_sql(
+                "SELECT start_request_digest FROM asks WHERE ask_id = 'start-box'"
+            ).scalar_one() == digest
+            assert connection.execute(
+                select(asks.c.hook_match).where(asks.c.ask_id == "permission")
+            ).scalar_one() == hook_match
+            assert connection.exec_driver_sql(
+                "SELECT launch_seq, conversation, kind, source_id FROM factory_claude_hook_receipts"
+            ).all() == [(launch_seq, "conversation", "tool", "tool-call")]
+            assert connection.exec_driver_sql(
+                "SELECT session_id, launch_seq, expected_restore_id FROM factory_claude_hook_state"
+            ).all() == [("build", 7, "conversation")]
+            assert connection.exec_driver_sql(
+                "SELECT session_id, launch_seq, pid, pending_restore_start FROM factory_hosted_exits"
+            ).all() == [("build", 7, 42, pending_restore)]
+            assert connection.exec_driver_sql(
+                "SELECT session_id, last_seq, last_at, turn_index, turn_open, turn_id, cancel_requested "
+                "FROM engine_adapter_cursor"
+            ).all() == [("engine", 13, "2026-12-05 12:00:00", 2, 1, "turn-2", 1)]
+            assert connection.exec_driver_sql(
+                "SELECT launch_seq, session_id, after_seq, through_seq FROM engine_adapter_windows"
+            ).all() == [(7, "engine", 11, 15)]
+            assert "base_branch" in {column["name"] for column in inspect(connection).get_columns("factory_worktrees")}
+            assert connection.exec_driver_sql(
+                "SELECT session_id, launch_seq, digest, prompt_id, observation FROM factory_pending_claude_observations"
+            ).all() == [("telemetry", 1, "digest", "prompt", "{}")]
+            assert connection.exec_driver_sql(
+                "SELECT session_id, launch_seq, settings FROM factory_claude_managed_settings"
+            ).all() == [("telemetry", 1, "{}")]
+            assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+    finally:
+        engine.dispose()
+
+
+def test_the_library_update_page_rollback_drops_its_columns_alone_and_upgrades_again(factory_home):
+    """Rolling back the Update with agent revision, once the revisions after it are rolled back,
+    drops its two columns and no table, and the next upgrade adds them again."""
+    from alembic import command
+    from sqlalchemy import MetaData, Table, inspect
+
+    from cowork.factory.ask_records import Ask, ask_row
+    from cowork.factory.connection_rules import migration_engine
+
+    page_id = "pg_" + "a" * 32
+    engine = migration_engine(db_uri=factory_home.db_uri)
+
+    def update_columns(connection) -> set[str]:
+        found = inspect(connection)
+        return {table for table in ("asks", "factory_session_records")
+                if "update_page_id" in {column["name"] for column in found.get_columns(table)}}
+
+    try:
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            ask = Ask(ask_id="start-box", kind="next_agent", summary="Start work", answerable_in=["inbox"])
+            row = ask_row(ask=ask, source="sidecar", user_id="owner", project_id="project")
+            row.update_page_id = page_id
+            asks = Table("asks", MetaData(), autoload_with=connection)
+            connection.execute(asks.insert(), row.model_dump(include=set(asks.c.keys())))
+            head_tables = set(inspect(connection).get_table_names())
+
+            command.downgrade(config, "815a491c0012")
+            assert lineage.factory_heads(connection=connection) == ("815a491c0012",)
+            tables_before_update_rollback = set(inspect(connection).get_table_names())
+            assert update_columns(connection) == {"asks", "factory_session_records"}
+            command.downgrade(config, "815a491c0012@-1")
+            assert lineage.factory_heads(connection=connection) == ("36799acc299a",)
+            assert update_columns(connection) == set()
+            assert set(inspect(connection).get_table_names()) == tables_before_update_rollback
+            assert connection.exec_driver_sql("SELECT ask_id, summary FROM asks").all() == [("start-box", "Start work")]
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert set(inspect(connection).get_table_names()) == head_tables
+            assert update_columns(connection) == {"asks", "factory_session_records"}
+            assert connection.exec_driver_sql("SELECT ask_id, update_page_id FROM asks").all() == [("start-box", None)]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("published_tip", ["d46ae7f16144"])
+def test_upgrade_from_the_published_notifier_head_preserves_its_cursor(factory_home, published_tip):
+    from alembic import command
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, published_tip)
+            connection.exec_driver_sql(
+                "INSERT INTO factory_notifier_cursor (id, epoch, last_notified_seq) VALUES (1, 7, 42)"
+            )
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        assert factory_home.rows(sql="SELECT epoch, last_notified_seq FROM factory_notifier_cursor") == [(7, 42)]
+        assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("tip", ["b1a61f009c25", "f3231a553462"])
+def test_start_and_mail_join_preserves_published_data(factory_home, tip):
+    from alembic import command
+    from sqlalchemy import MetaData, Table, inspect
+
+    from cowork.factory.ask_records import Ask, ask_row
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    start_tip = tip == "b1a61f009c25"
+    digest = "8" * 64
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, tip)
+            ask = Ask(ask_id="prior-ask", kind="next_agent", summary="Start work", answerable_in=["inbox"])
+            row = ask_row(ask=ask, source="sidecar", user_id="owner", project_id="project")
+            stored = row.model_dump(exclude={"start_request_digest", "start_opening", "hook_match"})
+            if start_tip:
+                stored["start_request_digest"] = digest
+            else:
+                connection.exec_driver_sql(
+                    "INSERT INTO factory_mail (id, user_id, project_id, to_session, subject, body, kind, created_at, read_at) "
+                    "VALUES ('prior-mail', 'owner', 'project', 'agent', 'Setup', 'Ready to start', 'notice', "
+                    "'2026-01-01', '2026-01-02')"
+                )
+            connection.execute(Table("asks", MetaData(), autoload_with=connection).insert(), stored)
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            schema = inspect(connection)
+            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            column = next(col for col in schema.get_columns("asks") if col["name"] == "start_request_digest")
+            assert column["nullable"] and column["type"].length == 64
+            assert {idx["name"]: idx["column_names"] for idx in schema.get_indexes("factory_mail")} == {
+                "ix_factory_mail_inbox": ["to_session", "read_at", "created_at"],
+                "ix_factory_mail_sent": ["from_session", "to_session", "created_at"],
+                "ix_factory_mail_chain": ["chain_id", "to_session"],
+            }
+            assert "ck_factory_mail_kind" in {check["name"] for check in schema.get_check_constraints("factory_mail")}
+            assert connection.exec_driver_sql("SELECT ask_id, start_request_digest FROM asks").all() == [
+                ("prior-ask", digest if start_tip else None),
+            ]
+            mail = connection.exec_driver_sql("SELECT id, body, read_at FROM factory_mail").all()
+            assert mail == ([] if start_tip else [("prior-mail", "Ready to start", "2026-01-02")])
+    finally:
+        engine.dispose()
+
+
+def test_the_agents_view_revision_adds_the_failover_column_and_request_indexes_and_its_downgrade_drops_them(
+    factory_home,
+):
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    previous = "5d8c21a073bf"
+    added_indexes = {
+        "ix_factory_request_session_time": ["session_id", "began_at"],
+        "ix_factory_request_served_model": ["session_id", "served_model", "began_at"],
+    }
+    engine = migration_engine(db_uri=factory_home.db_uri)
+
+    def schema() -> tuple[set[str], dict[str, list[str]], bool]:
+        with engine.connect() as connection:
+            found = inspect(connection)
+            columns = {column["name"] for column in found.get_columns("factory_request_records")}
+            indexes = {index["name"]: index["column_names"] for index in found.get_indexes("factory_request_records")}
+            return columns, indexes, found.has_table("factory_agents_views")
+
+    try:
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        columns, indexes, views = schema()
+        assert "served_model" in columns and views
+        assert {name: indexes.get(name) for name in added_indexes} == added_indexes
+
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, previous)
+        columns, indexes, views = schema()
+        assert "served_model" not in columns and not views
+        assert not added_indexes.keys() & indexes.keys()
+        assert indexes["ix_factory_request_turn_time"] == ["session_id", "turn_index", "began_at"]
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+        columns, indexes, views = schema()
+        assert "served_model" in columns and views
+        assert {name: indexes.get(name) for name in added_indexes} == added_indexes
+    finally:
+        engine.dispose()
+
+
+def test_hook_state_upgrade_attributes_only_unambiguous_legacy_process_rows(factory_home):
+    from alembic import command
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, "b1a61f009c25")
+            for seq, session_id in ((1, "original"), (2, "relaunched"), (3, "relaunched")):
+                connection.exec_driver_sql(
+                    """INSERT INTO factory_events
+                       (seq, event_id, schema_version, kind, at, received_at, user_id, project_id, session_id, source, data)
+                       VALUES (?, ?, 1, 'session.launching', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+                               'user', 'project', ?, 'launcher', '{}')""",
+                    (seq, str(seq), session_id),
+                )
+            for session_id in ("original", "relaunched"):
+                connection.exec_driver_sql(
+                    """INSERT INTO factory_hosted_tabs
+                       (tab_id, user_id, project_id, harness, name, flow_agent, cwd, extra_dirs, launch_mode,
+                        ultracode, state, opened_at, tab_open)
+                       VALUES (?, 'user', 'project', 'claude_code', 'tab', 'start_work', '/repo', '[]',
+                               'own_login', 0, 'starting', CURRENT_TIMESTAMP, 1)""",
+                    (session_id,),
+                )
+                connection.exec_driver_sql(
+                    "INSERT INTO factory_hosted_exits (session_id, pid, quitting, at) VALUES (?, 42, 1, CURRENT_TIMESTAMP)",
+                    (session_id,),
+                )
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        for table, key in (("factory_hosted_tabs", "tab_id"), ("factory_hosted_exits", "session_id")):
+            assert factory_home.rows(sql=f"SELECT {key}, launch_seq FROM {table} ORDER BY {key}") == [
+                ("original", 1), ("relaunched", None),
+            ]
+        assert factory_home.rows(sql="SELECT COUNT(*) FROM factory_claude_hook_state") == [(0,)]
+        assert factory_home.rows(sql="SELECT DISTINCT sequence_supplied FROM factory_hosted_exits") == [(0,)]
+    finally:
+        engine.dispose()
+
+
+def test_legacy_restore_migration_preserves_existing_hook_and_exit_receipts(factory_home):
+    from alembic import command
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, "ad83942dbe31")
+            connection.exec_driver_sql(
+                """INSERT INTO factory_claude_hook_state
+                   (session_id, launch_seq, harness_session_id, turn_index, last_received_at)
+                   VALUES ('older', 1, 'conversation', 2, CURRENT_TIMESTAMP)"""
+            )
+            connection.exec_driver_sql(
+                """INSERT INTO factory_hosted_exits (session_id, launch_seq, pid, quitting, at)
+                   VALUES ('older', 1, 42, 1, CURRENT_TIMESTAMP)"""
+            )
+            command.upgrade(config, FACTORY_HEAD)
+            assert connection.exec_driver_sql(
+                "SELECT turn_index, expected_restore_id FROM factory_claude_hook_state"
+            ).all() == [(2, None)]
+            assert connection.exec_driver_sql(
+                "SELECT pid, pending_restore_start FROM factory_hosted_exits"
+            ).all() == [(42, None)]
+            command.downgrade(config, "ad83942dbe31")
+            assert connection.exec_driver_sql("SELECT harness_session_id FROM factory_claude_hook_state").all() == [("conversation",)]
+            assert connection.exec_driver_sql("SELECT pid FROM factory_hosted_exits").all() == [(42,)]
+    finally:
+        engine.dispose()
+
+
+def test_factory_tables_stay_out_of_the_apps_metadata():
+    assert set(FACTORY_METADATA.tables) == {
+        "factory_prompt_submissions", "factory_rule_turns", "factory_dropped_rules",
+        "factory_memory_slot_versions", "factory_memory_rule_quotes",
+        "factory_kind_of_work_picks", "factory_kind_of_work_seeds", "factory_user_default_picks",
+        "factory_lineage_commits", "factory_stream", "factory_events", "factory_notifier_cursor", "factory_code_project_aliases",
+        "factory_code_project_import_files", "factory_code_project_import_state",
+        "factory_price_entries", "factory_price_catalog", "factory_work_items", "factory_work_item_members", "factory_work_item_counters",
+        "factory_work_item_repositories", "factory_work_item_prompts", "factory_pull_requests", "asks", "factory_project_linear_teams",
+        "factory_session_records", "factory_conversation_records", "factory_intervention_records",
+        "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
+        "library_tray_notes", "library_tray_sends", "library_tray_send_notes",
+        "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports",
+        "factory_session_rows", "factory_mail", "engine_adapter_cursor", "engine_adapter_windows",
+        "factory_library_views", "factory_library_work_item_filters", "factory_agents_views",
+        "factory_hosted_tabs", "factory_launch_cancellations", "factory_hosted_exits",
+        "factory_claude_hook_state", "factory_claude_hook_receipts",
+        "factory_claude_hook_policies", "factory_claude_hook_windows",
+        "factory_turn_rollups", "factory_run_rollups", "factory_work_item_rollups",
+        "factory_measurement_slices", "factory_subagent_rollups", "factory_subagent_ids",
+        "factory_request_records", "factory_turn_record_facts", "factory_turn_clocks",
+        "factory_pending_claude_observations", "factory_claude_managed_settings",
+        "factory_claude_tool_receipts", "factory_claude_unkeyed_tool_counts",
+        "factory_pending_requests", "factory_mindshub_reads", "factory_unclaimed_work", "factory_measurement_gaps",
+        "factory_measurement_ask_windows", "factory_model_first_use", "factory_measurement_tool_observations",
+    }
+    assert FactoryModel.metadata is FACTORY_METADATA
+    assert FACTORY_METADATA is not SQLModel.metadata
+    assert not set(FACTORY_METADATA.tables) & set(SQLModel.metadata.tables)
+
+
+def test_a_fresh_database_starts_with_both_lineages_at_head(factory_home):
+    run_dev_setup()
+
+    assert factory_home.rows(sql="SELECT version_num FROM alembic_version") == [(_app_head(),)]
+    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+    (row,) = factory_home.rows(sql='SELECT "commit", public_head, factory_head FROM factory_lineage_commits')
+    assert row == (lineage.checkout_commit(), _app_head(), FACTORY_HEAD)
+    # A fresh database has nothing to back up.
+    assert not backup_path(database=factory_home.database).exists()
+
+
+def test_a_database_at_the_previous_factory_revision_moves_to_the_new_head(factory_home, lineage_copy):
+    run_dev_setup()
+    lineage_copy.add_revision(
+        revision="0a1b2c3d4e5f",
+        down_revision=FACTORY_HEAD,
+        upgrade='op.create_table("factory_probe", sa.Column("id", sa.Integer(), primary_key=True))',
+    )
+
+    run_dev_setup()
+
+    assert factory_home.rows(sql="SELECT version_num FROM alembic_version") == [(_app_head(),)]
+    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [("0a1b2c3d4e5f",)]
+    assert factory_home.rows(sql="SELECT name FROM sqlite_master WHERE name = 'factory_probe'") == [("factory_probe",)]
+    assert factory_home.rows(sql="SELECT factory_head FROM factory_lineage_commits ORDER BY id") == [
+        (FACTORY_HEAD,),
+        ("0a1b2c3d4e5f",),
+    ]
+    assert lineage.factory_script().get_heads() == ["0a1b2c3d4e5f"]
+    # The start had a revision to apply on a database with tables.
+    assert backup_path(database=factory_home.database).exists()
+
+
+def test_observed_tool_reports_upgrade_and_use_an_index_in_a_long_session(factory_home):
+    from alembic import command
+    from sqlalchemy import MetaData, Table
+
+    from cowork.factory.ask_records import Ask, ask_row
+    from cowork.factory.connection_rules import migration_engine
+    from cowork.factory.models import FactoryEventRow
+    from cowork.factory.write_path import write_transaction
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, "b69318a2efc4")
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            ask = Ask(ask_id="previous", kind="permission", summary="Bash", state="answered_in_tab",
+                      answerable_in=["tab"], session_id="session", work_item_id="item", harness="claude_code")
+            db.add(FactoryEventRow(seq=7, event_id="launch", schema_version=1, kind="session.launching",
+                                   at=ask.opened_at, received_at=ask.opened_at, user_id="user", project_id="project",
+                                   session_id="session", harness="claude_code", source="launcher", data={}))
+            row = ask_row(ask=ask, user_id="user", project_id="project", source="hook")
+            row.hook_match = {"launch": 7, "conversation": "conversation", "reported_tool_id": "previous-tool"}
+            historical_asks = Table("asks", MetaData(), autoload_with=db.connection())
+            db.connection().execute(historical_asks.insert(), row.model_dump(include=set(historical_asks.c.keys())))
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        lookup = ("SELECT source_id FROM factory_claude_hook_receipts WHERE launch_seq = ? AND conversation = ? "
+                  "AND kind = ? AND source_id = ?")
+        identity = (7, "conversation", "tool", "previous-tool")
+        with engine.begin() as connection:
+            assert connection.exec_driver_sql(lookup, identity).scalar_one() == "previous-tool"
+            connection.exec_driver_sql(
+                "INSERT INTO factory_claude_hook_receipts (launch_seq, conversation, kind, source_id) VALUES (?, ?, ?, ?)",
+                [(7, "conversation", "tool", str(n)) for n in range(2_000)],
+            )
+            plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + lookup, identity).all()
+            assert any("SEARCH" in detail and "INDEX" in detail for _, _, _, detail in plan)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            launch = db.get(FactoryEventRow, 7)
+            assert launch is not None
+            db.delete(launch)
+        assert factory_home.rows(sql="SELECT count(*) FROM factory_claude_hook_receipts") == [(0,)]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("was_live", [False, True], ids=["bundled", "live"])
+def test_upgrade_preserves_price_history_and_recovers_the_previous_catalog_source(factory_home, was_live):
+    import json
+    from datetime import UTC, datetime
+    from decimal import Decimal
+    from importlib.resources import files
+
+    from alembic import command
+
+    from cowork.factory.connection_rules import migration_engine
+    from cowork.factory.models import FactoryPriceCatalog
+    from cowork.factory.price_store import current_prices, should_seed_snapshot
+    from cowork.factory.write_path import read_transaction
+
+    previous = "91bd1ee9a734"
+    bundle_date = "2026-12-02 00:00:00.000000"
+    next_bundle = datetime(2026, 12, 3, tzinfo=UTC)
+    details = {
+        "provider": "openai", "model": "gpt-6.1-sol", "usd_per_mtok_input": "2.00", "usd_per_mtok_output": "10.00",
+    }
+    history_sql = "SELECT id, alias, effective_from, CAST(details AS BLOB) FROM factory_price_entries ORDER BY id"
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    config = lineage.factory_alembic_config()
+    try:
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, previous)
+            insert_price = (
+                "INSERT INTO factory_price_entries(id, alias, effective_from, details) VALUES (?, 'gpt-sol', ?, ?)"
+            )
+            connection.exec_driver_sql(insert_price, (1, bundle_date, json.dumps(details)))
+            observed_at = bundle_date
+            active_ids = [1]
+            if was_live:
+                observed_at = "2026-12-02 09:30:00.000000"
+                active_ids = [2]
+                live_details = {**details, "usd_per_mtok_input": "8.25"}
+                connection.exec_driver_sql(insert_price, (2, observed_at, json.dumps(live_details)))
+            connection.exec_driver_sql(
+                "INSERT INTO factory_price_catalog(id, observed_at, active_price_ids) VALUES (1, ?, ?)",
+                (observed_at, json.dumps(active_ids)),
+            )
+
+        before = factory_home.rows(sql=history_sql)
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        assert factory_home.rows(sql=history_sql) == before
+        with read_transaction(db_uri=factory_home.db_uri) as session:
+            catalog = session.get(FactoryPriceCatalog, 1)
+            sol = current_prices(session=session)["gpt-sol"]
+            if was_live:
+                assert catalog.publication_time == 0
+                assert not should_seed_snapshot(session=session, snapshot_date=next_bundle)
+                assert sol.accepted_aliases == ()
+                assert sol.usd_per_mtok_input == Decimal("8.25")
+            else:
+                assert catalog.publication_time is None
+                assert should_seed_snapshot(session=session, snapshot_date=next_bundle)
+                assert sol.usd_per_mtok_input == Decimal("2.00")
+                legacy_bundle = files("cowork.factory").joinpath("model-policy-2026-12-02.json")
+                assert sol.accepted_aliases == (("gpt-6.1-sol",) if legacy_bundle.is_file() else ())
+
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.downgrade(config, previous)
+        assert factory_home.rows(sql=history_sql) == before
+    finally:
+        engine.dispose()
+
+
+def test_a_new_app_revision_moves_the_apps_chain_alone_and_keeps_one_head_each(factory_home, tmp_path, monkeypatch):
+    """A newer checkout that adds an app revision: the app's chain moves to it,
+    the factory lineage stays at its head, and each keeps one head. The backup
+    is taken before the app's chain runs, on a start where the factory lineage
+    already ran."""
+    run_dev_setup()
+    old_app_head = _app_head()
+    _add_an_app_revision(tmp_path=tmp_path, monkeypatch=monkeypatch)
+
+    run_dev_setup()
+
+    assert ScriptDirectory.from_config(_alembic_config("sqlite://")).get_heads() == [NEW_APP_REVISION]
+    assert lineage.factory_script().get_heads() == [FACTORY_HEAD]
+    assert factory_home.rows(sql="SELECT version_num FROM alembic_version") == [(NEW_APP_REVISION,)]
+    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+    assert factory_home.rows(sql="SELECT public_head, factory_head FROM factory_lineage_commits ORDER BY id")[-1] == (
+        NEW_APP_REVISION,
+        FACTORY_HEAD,
+    )
+    # The backup holds the database as it was before the app's chain moved.
+    backup = sqlite3.connect(backup_path(database=factory_home.database))
+    try:
+        assert backup.execute("SELECT version_num FROM alembic_version").fetchall() == [(old_app_head,)]
+        assert backup.execute("SELECT name FROM sqlite_master WHERE name = 'added_probe'").fetchall() == []
+    finally:
+        backup.close()
+
+
+def test_a_move_of_the_apps_chain_keeps_its_row_when_the_factory_revision_fails(
+    factory_home, lineage_copy, tmp_path, monkeypatch
+):
+    """The app's chain commits before the factory step runs. When a factory
+    revision then fails, the chain's move still has a row naming the checkout's
+    commit, so an older build's refusal names the commit that moved it."""
+    run_dev_setup()
+    old_app_head = _app_head()
+    _add_an_app_revision(tmp_path=tmp_path, monkeypatch=monkeypatch)
+    lineage_copy.add_revision(
+        revision="5f6a7b8c9d0e",
+        down_revision=FACTORY_HEAD,
+        upgrade='raise RuntimeError("the factory revision fails")',
+    )
+
+    with pytest.raises(FactoryMigrationFailed):
+        run_dev_setup()
+
+    assert factory_home.rows(sql="SELECT version_num FROM alembic_version") == [(NEW_APP_REVISION,)]
+    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+    assert factory_home.rows(
+        sql='SELECT "commit", public_head, factory_head FROM factory_lineage_commits ORDER BY id'
+    ) == [
+        (lineage.checkout_commit(), old_app_head, FACTORY_HEAD),
+        (lineage.checkout_commit(), NEW_APP_REVISION, FACTORY_HEAD),
+    ]
+
+
+def test_a_restart_with_nothing_to_migrate_takes_no_backup_and_records_nothing(factory_home):
+    run_dev_setup()
+    run_dev_setup()
+
+    assert not backup_path(database=factory_home.database).exists()
+    assert len(factory_home.rows(sql="SELECT id FROM factory_lineage_commits")) == 1
+
+
+def test_an_app_database_the_factory_never_ran_on_is_backed_up_and_joins_the_lineage(factory_home):
+    engine = create_engine(factory_home.db_uri)
+    run_schema_migrations(engine, factory_home.db_uri)
+    engine.dispose()
+    assert factory_home.rows(sql="SELECT name FROM sqlite_master WHERE name = 'alembic_version_factory'") == []
+
+    run_dev_setup()
+
+    assert factory_home.rows(sql="SELECT version_num FROM alembic_version") == [(_app_head(),)]
+    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+    assert backup_path(database=factory_home.database).exists()
+
+
+def _write(*, path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+COMMIT_A = "a" * 40
+COMMIT_B = "b" * 40
+
+
+def test_checkout_commit_reads_a_detached_head(tmp_path):
+    _write(path=tmp_path / ".git" / "HEAD", text=COMMIT_A + "\n")
+    assert lineage.checkout_commit(folder=tmp_path) == COMMIT_A
+
+
+def test_checkout_commit_reads_a_loose_branch_ref(tmp_path):
+    _write(path=tmp_path / ".git" / "HEAD", text="ref: refs/heads/factory-m0\n")
+    _write(path=tmp_path / ".git" / "refs" / "heads" / "factory-m0", text=COMMIT_A + "\n")
+    assert lineage.checkout_commit(folder=tmp_path) == COMMIT_A
+
+
+def test_checkout_commit_reads_a_packed_ref(tmp_path):
+    _write(path=tmp_path / ".git" / "HEAD", text="ref: refs/heads/factory-m0\n")
+    _write(path=tmp_path / ".git" / "packed-refs", text=f"# pack-refs\n{COMMIT_B} refs/heads/other\n{COMMIT_A} refs/heads/factory-m0\n")
+    assert lineage.checkout_commit(folder=tmp_path) == COMMIT_A
+
+
+def test_checkout_commit_reads_a_worktree(tmp_path):
+    main = tmp_path / "main" / ".git"
+    _write(path=main / "refs" / "heads" / "feature", text=COMMIT_B + "\n")
+    _write(path=main / "worktrees" / "wt" / "HEAD", text="ref: refs/heads/feature\n")
+    _write(path=main / "worktrees" / "wt" / "commondir", text="../..\n")
+    _write(path=tmp_path / "wt" / ".git", text=f"gitdir: {main / 'worktrees' / 'wt'}\n")
+    assert lineage.checkout_commit(folder=tmp_path / "wt") == COMMIT_B
+
+
+def test_checkout_commit_is_unknown_without_a_checkout(tmp_path):
+    assert lineage.checkout_commit(folder=tmp_path) == lineage.UNKNOWN_COMMIT
+    _write(path=tmp_path / ".git" / "HEAD", text="ref: refs/heads/missing\n")
+    assert lineage.checkout_commit(folder=tmp_path) == lineage.UNKNOWN_COMMIT
+
+
+def test_checkout_commit_accepts_a_sha256_commit(tmp_path):
+    _write(path=tmp_path / ".git" / "HEAD", text="c" * 64 + "\n")
+    assert lineage.checkout_commit(folder=tmp_path) == "c" * 64
+
+
+def test_checkout_head_names_the_ref_and_tells_no_checkout_from_an_unreadable_one(tmp_path):
+    assert lineage.checkout_head(folder=tmp_path) is None
+    _write(path=tmp_path / ".git" / "HEAD", text="ref: refs/heads/factory-m0\n")
+    with pytest.raises(lineage.CheckoutUnreadable):
+        lineage.checkout_head(folder=tmp_path)
+    _write(path=tmp_path / ".git" / "refs" / "heads" / "factory-m0", text="not a commit\n")
+    with pytest.raises(lineage.CheckoutUnreadable):
+        lineage.checkout_head(folder=tmp_path)
+    _write(path=tmp_path / ".git" / "refs" / "heads" / "factory-m0", text=COMMIT_A + "\n")
+    assert lineage.checkout_head(folder=tmp_path) == lineage.CheckoutHead(ref="refs/heads/factory-m0", commit=COMMIT_A)
+    _write(path=tmp_path / ".git" / "HEAD", text=COMMIT_B + "\n")
+    assert lineage.checkout_head(folder=tmp_path) == lineage.CheckoutHead(ref=None, commit=COMMIT_B)
+
+
+def test_the_running_checkout_commit_is_read():
+    commit = lineage.checkout_commit()
+    if not (lineage._CHECKOUT / ".git").exists():
+        assert commit == lineage.UNKNOWN_COMMIT
+        return
+    assert lineage._COMMIT_SHAPE.fullmatch(commit), commit
+    assert os.path.isdir(lineage._CHECKOUT / "cowork")
+
+
+def test_the_apps_autogenerate_proposes_nothing_for_the_factory_tables(factory_home):
+    """The app's autogenerate compare (``alembic check``, through the app's own
+    env.py) against a database a start brought to both heads names no factory
+    table. The app's models already differ from its migrations in a few column
+    types and an index, so the check can report those; only the factory
+    tables must stay out of it."""
+    from alembic import command
+    from alembic.util.exc import AutogenerateDiffsDetected
+
+    run_dev_setup()
+    assert factory_home.rows(sql="SELECT name FROM sqlite_master WHERE name = 'factory_lineage_commits'")
+    # The app's own config, without alembic.ini: env.py runs fileConfig on the
+    # ini, which disables every logger that already exists in this process.
+    config = _alembic_config(factory_home.db_uri)
+
+    try:
+        command.check(config)
+        proposed = ""
+    except AutogenerateDiffsDetected as diffs:
+        proposed = str(diffs)
+
+    assert all(table_name not in proposed for table_name in FACTORY_METADATA.tables)
+    assert lineage.FACTORY_VERSION_TABLE not in proposed
+
+
+def test_factory_autogenerate_preserves_the_cross_lineage_project_key(factory_home):
+    from alembic import command
+
+    run_dev_setup()
+    command.check(lineage.factory_alembic_config())
+
+
+def test_code_project_import_uses_the_factory_backup_and_downgrades_alone(factory_home, tmp_path, monkeypatch):
+    import json
+    import sqlite3
+
+    from alembic import command
+    from sqlalchemy import inspect
+    from sqlmodel import Session
+
+    from cowork.coding.project_import import import_code_projects
+    from cowork.db.session import get_engine
+    from cowork.factory.connection_rules import migration_engine
+    from cowork.factory.event_stream import append_event, stream_position
+    from cowork.factory.events import TurnStarted, TurnStartedData
+    from cowork.models.project import Project
+
+    previous = "34ce8cd63dfd"
+    coding = tmp_path / "coding"
+    catalogue = coding / "projects"
+    catalogue.mkdir(parents=True)
+    monkeypatch.setenv("COWORK_CODING_DIR", str(coding))
+    from cowork.common.settings.app_settings import get_app_settings
+    get_app_settings.cache_clear()
+    run_dev_setup()
+    checkout = tmp_path / "source"
+    checkout.mkdir()
+    with Session(get_engine(factory_home.db_uri), expire_on_commit=False) as raw:
+        project = Project(name="source", display_name="Source", path=str(checkout))
+        raw.add(project)
+        raw.commit()
+        project_id = project.id
+    code_file = catalogue / "old.json"
+    code_file.write_text(json.dumps({
+        "id": "old", "name": "Source", "folders": [{"id": "src", "name": "Source", "path": str(checkout)}],
+    }))
+    original = code_file.read_bytes()
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    config = lineage.factory_alembic_config()
+
+    def downgrade():
+        with engine.begin() as conn:
+            config.attributes["connection"] = conn
+            command.downgrade(config, previous)
+            assert lineage.public_heads(connection=conn) == (_app_head(),)
+            assert lineage.factory_heads(connection=conn) == (previous,)
+            assert not inspect(conn).has_table("factory_code_project_aliases")
+
+    try:
+        event = TurnStarted(
+            user_id="user-1", project_id=str(project_id), session_id="s-1", harness="claude_code", source="hook",
+            data=TurnStartedData(turn_index=0, opened_by="user", prompt="Before the import"),
+        )
+        saved = append_event(db_uri=factory_home.db_uri, event=event).row
+        position = stream_position(db_uri=factory_home.db_uri)
+        downgrade()
+        run_dev_setup()
+        assert import_code_projects() == 1
+        assert factory_home.rows(sql="SELECT legacy_id FROM factory_code_project_aliases") == [("old",)]
+        assert factory_home.rows(sql="PRAGMA foreign_key_check") == []
+        with sqlite3.connect(backup_path(database=factory_home.database)) as backup:
+            assert backup.execute("SELECT version_num FROM alembic_version_factory").fetchall() == [(previous,)]
+            assert backup.execute("SELECT COUNT(*) FROM projects WHERE name='source'").fetchone() == (1,)
+            assert backup.execute("SELECT event_id, seq FROM factory_events").fetchall() == [(saved.event_id, saved.seq)]
+            assert backup.execute("SELECT epoch, last_seq FROM factory_stream").fetchone() == position
+            assert not backup.execute("SELECT name FROM sqlite_master WHERE name='factory_code_project_aliases'").fetchall()
+
+        # The app's parent table and its factory-owned aliases share a physical FK.
+        with engine.connect() as conn:
+            assert inspect(conn).get_foreign_keys("factory_code_project_aliases")[0]["options"]["ondelete"] == "CASCADE"
+        with Session(get_engine(factory_home.db_uri)) as raw:
+            raw.delete(raw.get(Project, project_id))
+            raw.commit()
+        assert factory_home.rows(sql="SELECT legacy_id FROM factory_code_project_aliases") == []
+        assert factory_home.rows(sql="PRAGMA foreign_key_check") == []
+        assert stream_position(db_uri=factory_home.db_uri) == position
+        downgrade()
+        assert stream_position(db_uri=factory_home.db_uri) == position
+        assert factory_home.rows(sql="SELECT event_id FROM factory_events ORDER BY seq") == [(saved.event_id,)]
+    finally:
+        engine.dispose()
+    assert code_file.read_bytes() == original
+
+
+def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_creates_it_empty(factory_home):
+    """FACTORY.md's rollback: downgrading the lineage to ``3f6c2a9d8e14`` and then to
+    ``3f6c2a9d8e14@-1`` leaves ``825d18dd80a9`` as the one head, drops
+    ``factory_mindshub_reads`` and keeps every other table. The Library tray's revision
+    ``e3005ebe55c5`` comes after ``3f6c2a9d8e14`` in the chain, so the first downgrade also
+    drops the tray's three tables. The next upgrade creates each of them again with no row."""
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    tray_tables = {"library_tray_notes", "library_tray_sends", "library_tray_send_notes"}
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            head_tables = set(inspect(connection).get_table_names())
+            assert "factory_mindshub_reads" in head_tables
+            assert tray_tables <= head_tables
+
+            command.downgrade(config, "3f6c2a9d8e14")
+            assert lineage.factory_heads(connection=connection) == ("3f6c2a9d8e14",)
+            command.downgrade(config, "3f6c2a9d8e14@-1")
+
+            assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
+            assert set(inspect(connection).get_table_names()) == head_tables - {"factory_mindshub_reads"} - tray_tables
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert set(inspect(connection).get_table_names()) == head_tables
+            assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_mindshub_reads").scalar() == 0
+            for table in sorted(tray_tables):
+                assert connection.exec_driver_sql(f"SELECT COUNT(*) FROM {table}").scalar() == 0
+    finally:
+        engine.dispose()

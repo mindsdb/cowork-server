@@ -412,16 +412,21 @@ class WindowProof:
     tests/test_window_proof_pin.py.
     """
 
+    REFUSAL = "window_proof_required"
+
+    @classmethod
+    def refusal(cls, *, request: Request) -> HTTPException:
+        """Use the same response and log reason when a scoped credential is refused before routing."""
+        request.state._request_log_reason = cls.REFUSAL
+        return HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=cls.REFUSAL, headers={"X-Cowork-Reason": cls.REFUSAL},
+        )
+
     async def check(self, request: Request) -> None:
         if app_secret.held_handoff() is None:
             return None
         if not app_secret.window_proof_matches(given=request.headers.get(app_secret.WINDOW_PROOF_HEADER)):
-            reason = "window_proof_required"
-            # Names the refusal in the request log (cowork.common.request_logging).
-            request.state._request_log_reason = reason
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail=reason, headers={"X-Cowork-Reason": reason}
-            )
+            raise self.refusal(request=request)
         return None
 
 

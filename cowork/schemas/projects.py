@@ -5,12 +5,14 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
+from cowork.coding.project_models import MAX_PROJECT_RESOURCES, ProjectResource
 from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.shared_resources import ProjectCapabilities, ResourceAttribution
 
 
 class ProjectCreateRequest(CamelRequest):
     name: str
+    repositories: list[ProjectResource] = Field(default_factory=list, max_length=MAX_PROJECT_RESOURCES)
     # A string, not a Path: pydantic coerces "" to Path("."), which is then
     # indistinguishable from a caller who really sent ".". One of those means
     # "no folder chosen" and the other is a relative path to refuse.

@@ -1,0 +1,256 @@
+"""Reserve desktop interrupts in the same transaction that records the user's request."""
+
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Literal
+from uuid import uuid4
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from sqlmodel import Session, col, select
+
+from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS
+from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.events import (
+    StopObservationOutcome, StopRequested, StopRequestedData, Stopped, StoppedData, StopUpdated, StopUpdatedData,
+)
+from cowork.factory.models import FactorySessionRow
+from cowork.factory.notifier import notifier_for
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.write_path import read_transaction, write_transaction
+
+SessionId = Annotated[str, Field(min_length=1, max_length=STOP_SESSION_ID_MAX_CHARS)]
+AttemptId = Annotated[str, Field(min_length=1, max_length=128)]
+StopHarness = Literal["claude_code", "codex_engine", "codex_tab"]
+
+
+class StopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    session_id: SessionId
+    force: bool = False
+    interrupt_pending: bool = False
+
+
+class StopObservation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: SessionId
+    attempt_id: AttemptId
+    outcome: StopObservationOutcome
+    at: AwareDatetime
+    watching: bool = False
+
+
+class StopCommand(BaseModel):
+    session_id: SessionId
+    attempt_id: AttemptId
+    harness: StopHarness
+    force: bool
+    turn_index: int | None
+    harness_session_id: str | None
+    engine_turn_id: str | None
+
+
+class StopWatch(StopCommand):
+    """Reconnect to an issued key. A watch never authorizes another write."""
+    sent_at: AwareDatetime
+    force_offered: bool
+
+
+class StopBatch(BaseModel):
+    commands: list[StopCommand]
+    pending: bool
+    watches: list[StopWatch] = Field(default_factory=list)
+
+
+class NoSuchAgent(Exception):
+    pass
+
+
+class StaleObservation(Exception):
+    pass
+
+
+_PHASE = col(FactorySessionRow.projection)["stop_attempt"]["phase"].as_string()
+_STATE = col(FactorySessionRow.projection)["state"].as_string()
+_ELIGIBLE = ("working", "needs_you", "limit_reached", "waiting_outside", "idle")
+_UNAUTHORIZED = ("claimed", "force_claimed")
+_WATCHABLE = ("dispatched", "force_offered", "forced")
+_PENDING = ("pending_ask", "pending_tool", "pending_limit", "ready", *_UNAUTHORIZED)
+# Only a reservation that has never authorized a write can expire safely.
+_CLAIM_TIMEOUT = timedelta(minutes=1)
+
+
+def _expired(row: SessionProjection, at: datetime) -> bool:
+    attempt = row.stop_attempt
+    return (attempt is not None and attempt.phase in _UNAUTHORIZED
+            and at - (attempt.phase_at or attempt.requested_at) >= _CLAIM_TIMEOUT)
+
+
+def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_only: bool) -> StopBatch:
+    query = select(FactorySessionRow.session_id).where(FactorySessionRow.user_id == owner, _PHASE.in_(_PENDING))
+    pending = session.exec(query.limit(1)).first() is not None
+    watches = []
+    if ready_only:
+        issued = select(FactorySessionRow).where(
+            FactorySessionRow.user_id == owner, _PHASE.in_(_WATCHABLE),
+            col(FactorySessionRow.projection)["harness"].as_string() == "claude_code",
+        )
+        for record in session.exec(issued):
+            row = SessionProjection.model_validate(record.projection)
+            attempt = row.stop_attempt
+            if attempt and attempt.sent_at:
+                watches.append(StopWatch(
+                    session_id=row.session_id, attempt_id=attempt.id, harness=row.harness,
+                    force=attempt.phase == "forced", turn_index=attempt.turn_index,
+                    harness_session_id=attempt.harness_session_id, engine_turn_id=None,
+                    sent_at=(attempt.phase_at or attempt.sent_at) if attempt.phase == "forced" else attempt.sent_at,
+                    force_offered=attempt.phase == "force_offered",
+                ))
+    return StopBatch(commands=commands, pending=pending, watches=watches)
+
+
+def _append(session: Session, record: FactorySessionRow, data: StopRequestedData | StopUpdatedData | StoppedData,
+            *, deferred: bool = False, at: datetime | None = None) -> SessionProjection:
+    row = SessionProjection.model_validate(record.projection)
+    scope = dict(
+        session_id=record.session_id, user_id=record.user_id, project_id=record.project_id,
+        work_item_id=row.work_item_id, harness=row.harness, harness_session_id=row.harness_session_id,
+        source="sidecar" if deferred else "window", at=at,
+    )
+    if isinstance(data, StopRequestedData):
+        event = StopRequested(data=data, **scope)
+    elif isinstance(data, StoppedData):
+        event = Stopped(data=data, **scope)
+    else:
+        event = StopUpdated(data=data, **scope)
+    append_in_transaction(session=session, event=event)
+    return SessionProjection.model_validate(record.projection)
+
+
+def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequest | None, ready_only: bool,
+           at: datetime) -> tuple[StopCommand | None, bool]:
+    row = SessionProjection.model_validate(record.projection)
+    attempt = row.stop_attempt
+    force = request is not None and request.force
+    changed = False
+    if row.awaiting_engine_cancel:
+        # The engine accepted cancellation of this turn. Its event may arrive
+        # after another click or a bulk stop, neither may cancel it again.
+        return None, False
+    if attempt and _expired(row, at):
+        _append(session, record, StopUpdatedData(attempt_id=attempt.id, outcome="unconfirmed"),
+                deferred=attempt.deferred, at=at)
+        return None, True
+    if force:
+        if row.harness != "claude_code" or attempt is None or attempt.phase != "force_offered":
+            return None, False
+    elif not ready_only:
+        if row.state not in _ELIGIBLE and not (row.state == "stopping" and request):
+            return None, False
+        if attempt is not None and not (
+            request and request.interrupt_pending and attempt.phase in {"pending_ask", "pending_tool"}
+        ):
+            return None, False
+        row = _append(session, record, StopRequestedData(
+            attempt_id=attempt.id if attempt else str(uuid4()),
+            interrupt_pending=bool(request and request.interrupt_pending),
+        ), at=at)
+        attempt = row.stop_attempt
+        changed = True
+    if attempt is None or (not force and attempt.phase != "ready"):
+        return None, changed
+    # A records delete leaves idle a row whose agent may still run the turn it was in
+    # (``SessionProjection.deleted_turn_index``), so that agent gets its key, as a Working one does.
+    if row.state in {"idle", "waiting_outside"} and row.deleted_turn_index is None:
+        _append(session, record, StoppedData(attempt_id=attempt.id, how="now"), deferred=attempt.deferred, at=at)
+        return None, True
+    _append(session, record, StopUpdatedData(attempt_id=attempt.id, outcome="force_claimed" if force else "claimed"),
+            deferred=attempt.deferred, at=at)
+    return StopCommand(session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, force=force,
+                       turn_index=attempt.turn_index, harness_session_id=attempt.harness_session_id,
+                       engine_turn_id=row.engine_turn_id if row.harness == "codex_engine" else None), True
+
+
+def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None, ready_only: bool = False) -> StopBatch:
+    """A bulk click enumerates every agent of this owner, including coordinators without work items.
+
+    A repeated click cannot claim a key twice. Ready polling only takes a write lock when there is work.
+    """
+    agents = select(FactorySessionRow).where(FactorySessionRow.user_id == owner)
+    if ready_only:
+        agents = agents.where(_PHASE.in_(("ready", *_UNAUTHORIZED)))
+        with read_transaction(db_uri=db_uri) as reader:
+            at = datetime.now(UTC)
+            candidates = (SessionProjection.model_validate(record.projection) for record in reader.exec(agents))
+            if not any(row.stop_attempt.phase == "ready" or _expired(row, at) for row in candidates):
+                return _batch(reader, owner, [], ready_only=True)
+    elif request:
+        agents = agents.where(FactorySessionRow.session_id == request.session_id)
+    else:
+        agents = agents.where(_STATE.in_(_ELIGIBLE))
+    commands = []
+    changed = False
+    with write_transaction(db_uri=db_uri) as session:
+        rows = session.exec(agents.order_by(FactorySessionRow.session_id)).all()
+        if request and not rows:
+            raise NoSuchAgent
+        at = datetime.now(UTC)
+        for record in rows:
+            command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at)
+            changed |= updated
+            if command:
+                commands.append(command)
+        batch = _batch(session, owner, commands, ready_only=ready_only)
+    if changed:
+        notifier_for(db_uri=db_uri).publish()
+    return batch
+
+
+def observe_stop(*, db_uri: str, owner: str, observation: StopObservation) -> None:
+    with write_transaction(db_uri=db_uri) as session:
+        record = session.get(FactorySessionRow, observation.session_id)
+        if record is None or record.user_id != owner:
+            raise NoSuchAgent
+        row = SessionProjection.model_validate(record.projection)
+        attempt = row.stop_by_id(observation.attempt_id)
+        if attempt is None:
+            raise StaleObservation
+        if attempt != row.stop_attempt and observation.outcome not in {"dispatched", "forced", "awaiting_confirmation", "unconfirmed"}:
+            raise StaleObservation
+        earliest = attempt.sent_at or attempt.requested_at
+        if observation.outcome == "stopped" and attempt.phase == "forced" and attempt.phase_at:
+            earliest = attempt.phase_at
+        # JavaScript serializes milliseconds. A same-millisecond reply can
+        # round below the microsecond timestamp assigned by the event writer.
+        if observation.at < earliest.replace(microsecond=(earliest.microsecond // 1000) * 1000):
+            raise StaleObservation
+        observed_at = max(observation.at, earliest)
+        force_pending = attempt.phase in {"force_claimed", "force_authorized"}
+        if observation.watching and force_pending and observation.outcome != "stopped":
+            # Another controller's Esc watcher cannot revoke an outstanding Force authorization.
+            raise StaleObservation
+        if observation.watching and force_pending:
+            # This read proves the turn ended. Which key caused it depends on
+            # whether Force's actual write preceded the read.
+            data = StopUpdatedData(attempt_id=attempt.id, outcome="idle_observed")
+        elif observation.outcome == "stopped":
+            if row.harness != "claude_code" or attempt.phase not in {*_WATCHABLE, "force_claimed", "force_authorized"}:
+                raise StaleObservation
+            data = StoppedData(attempt_id=attempt.id, how="force" if attempt.phase == "forced" else "now",
+                               turn_index=attempt.turn_index)
+        else:
+            # Delivery receipts may be retried after their HTTP response was
+            # lost. A receipt is read-only once accepted; an authorization is
+            # always single use.
+            if observation.outcome == "dispatched" and attempt.sent_at == observed_at:
+                return
+            if observation.outcome == "forced" and attempt.phase == "forced" and attempt.phase_at == observed_at:
+                return
+            data = StopUpdatedData(attempt_id=attempt.id, outcome=observation.outcome)
+        updated = _append(session, record, data, deferred=attempt.deferred, at=observed_at)
+        if updated == row:
+            if (observation.watching and force_pending and observation.outcome == "stopped" and attempt.confirmation_seq
+                    or observation.outcome in {"no_row", "dialog"} and attempt.phase in _WATCHABLE):
+                session.rollback()
+                return
+            # Roll back the journal entry too. A stale acknowledgement never authorizes a key.
+            raise StaleObservation
+    notifier_for(db_uri=db_uri).publish()

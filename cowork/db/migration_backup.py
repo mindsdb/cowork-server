@@ -137,17 +137,41 @@ def remove_leftover_backup(*, database_file: Path) -> None:
     be checked or removed, and psutil.Error when this process's start time
     can't be read.
     """
+    _remove_backup(database_file=database_file, made_before=psutil.Process().create_time())
+
+
+def remove_backup_after_delete(*, database_file: Path) -> None:
+    """Remove the backup and temp beside *database_file*, whenever they were made.
+
+    Runs after a records delete this process served, so no copy of the
+    deleted rows outlives the delete. This process's start already
+    succeeded, so its own backup is no longer needed for a restore. Like
+    remove_leftover_backup, it removes nothing while the desktop app's
+    restore intent file exists. Raises OSError when a file can't be checked
+    or removed.
+    """
+    _remove_backup(database_file=database_file, made_before=None)
+
+
+def _remove_backup(*, database_file: Path, made_before: float | None) -> None:
+    """Remove the temp and the backup, only those older than *made_before*
+    when it is given, and none while the restore intent exists. Each removal
+    runs whatever the other does, and the first failure raises once both ran."""
     names = migration_backup_names(database_file=database_file)
-    started_at = psutil.Process().create_time()
+    failure: OSError | None = None
     with pinned_dir(database_file.parent) as folder:
         if _exists(folder=folder, name=names.restoring):
             return
         for name in (names.temp, names.backup):
             try:
-                if dir_lstat(folder, name).st_mtime < started_at:
+                if made_before is None or dir_lstat(folder, name).st_mtime < made_before:
                     dir_unlink(folder, name)
             except FileNotFoundError:
                 continue
+            except OSError as error:
+                failure = failure or error
+    if failure is not None:
+        raise failure
 
 
 def failure_reason(*, error: BaseException) -> str:

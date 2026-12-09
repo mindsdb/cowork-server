@@ -132,6 +132,113 @@ ROUTE_OUTSIDE_MESSAGES = (
 #: (path, methods) -> what an agent holding the bearer token could do with
 #: the route if it did not ask for the window proof.
 WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
+    ("/api/v1/factory/library/pages/actions", ("POST",)): "hide, mark read or trash selected pages on the person's behalf",
+    ("/api/v1/factory/library/pages/actions/{action_id}/undo", ("POST",)): "reverse the person's changes to selected pages",
+    ("/api/v1/factory/notifier/cursor", ("PUT",)): "skip notifications that the user's desktop has yet to deliver",
+    ("/api/v1/factory/kind-of-work/{work_kind}", ("PUT",)): "change the harness, model and starting mode for future work",
+    ("/api/v1/factory/kind-of-work/{work_kind}", ("DELETE",)): "remove the user's picks for this kind of work",
+    ("/api/v1/factory/kind-of-work/{work_kind}/reset", ("POST",)): "replace a kind's picks with Factory's shipped values",
+    ("/api/v1/factory/default-picks/{harness}", ("PUT",)): "change the user's harness defaults across their projects",
+    ("/api/v1/factory/default-picks/{harness}", ("DELETE",)): "remove the user's harness defaults across their projects",
+    ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "move another session's Library page to the Trash, where the purge removes it",
+    ("/api/v1/factory/library/pages/{page_id}/restore", ("POST",)): "bring back a Library page the person moved to the Trash",
+    ("/api/v1/factory/library/pages/{page_id}/file", ("POST",)): (
+        "write a page's stored head over a file the person can't open in Cowork"
+    ),
+    ("/api/v1/factory/library/pages/{page_id}/read", ("POST",)): "mark a Library page read on the person's behalf",
+    ("/api/v1/factory/library/pages/{page_id}/unread", ("POST",)): "mark a Library page unread on the person's behalf",
+    ("/api/v1/factory/library/pages/{page_id}/versions/{version}/restore", ("POST",)): (
+        "save a Library page version as the person, so the agent rolls a page back and its history says the person did"
+    ),
+    ("/api/v1/factory/library/tray/notes", ("POST",)): "add a note to a Library tray in the person's words",
+    ("/api/v1/factory/library/tray/notes/{note_id}", ("DELETE",)): "remove a note the person left in a Library tray",
+    ("/api/v1/factory/library/tray/send", ("POST",)): (
+        "type a Library tray's notes into the page writer's terminal as the person's own input"
+    ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/delivery", ("POST",)): (
+        "report a Library tray send typed or held, so the person's notes leave the tray unsent or return to it"
+    ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/resolve", ("POST",)): (
+        "close a Library tray send on the person's behalf"
+    ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/take_back", ("POST",)): (
+        "return a Library tray send's notes to the tray and close the send for good on the person's behalf"
+    ),
+    ("/api/v1/factory/asks/{ask_id}/answer", ("POST",)): "answer a Factory ask on the person's behalf",
+    ("/api/v1/factory/sessions/{session_id}/close-request/keep", ("POST",)): (
+        "refuse, on the person's behalf, an agent's request that the person end it"
+    ),
+    ("/api/v1/factory/sessions/{session_id}/records", ("DELETE",)): (
+        "deletes the person's records, which only the person decides"
+    ),
+    ("/api/v1/factory/records", ("DELETE",)): "deletes the person's records, which only the person decides",
+    ("/api/v1/factory/asks/{ask_id}/undo", ("POST",)): "restore the saved memory from a Factory rule card",
+    ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
+    ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
+    ("/api/v1/factory/projects/{project_id}/connections", ("PATCH",)): (
+        "change which GitHub credentials and Linear team the Project's agents can read"
+    ),
+    ("/api/v1/factory/work-items/{work_item_id}/first-start", ("GET",)): "read the signed-in window’s current first-agent approval and session",
+    ("/api/v1/factory/work-items/{work_item_id}/launch-opening", ("GET",)): "read the window's approved launch and exact start line",
+    ("/api/v1/search/factory", ("GET",)): "search the signed-in user’s work and agent correspondence across projects",
+    ("/api/v1/factory/work-items/{work_item_id}/gate", ("POST",)): "open the hand-off or sign-off for the current agent",
+    ("/api/v1/factory/work-items", ("POST",)): "create a work item and authorize its first agent",
+    ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
+    ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
+        "edit the person's work item and change which repositories and base branches its agents use"
+    ),
+    ("/api/v1/factory/library/pages/attachment/availability", ("GET",)): (
+        "read a project file's presence on behalf of the signed-in Library window"
+    ),
+    ("/api/v1/factory/library/pages/attachment", ("POST",)): (
+        "add a file to the current project and record its Library source page as the user"
+    ),
+    ("/api/v1/factory/library/pages", ("POST",)): (
+        "write a Library page whose version names the person as its author, and so plant text"
+        " that every agent in the Cowork project reads as the person's own source material"
+    ),
+    ("/api/v1/factory/sessions/{session_id}/redirects", ("POST",)): (
+        "count a redirect the person never sent in an agent's session record"
+    ),
+    ("/api/v1/factory/sessions/{session_id}/submitted-input", ("GET",)): (
+        "read the active conversation and exact turn of the person's hosted terminal"
+    ),
+    ("/api/v1/factory/sessions/{session_id}/submitted-input", ("POST",)): (
+        "mark submitted text as keyboard input on the person's behalf"
+    ),
+    ("/api/v1/factory/worktrees", ("POST",)): (
+        "run the Project's setup commands in the person's repositories with an environment it chose"
+    ),
+    ("/api/v1/factory/worktrees/preview", ("POST",)): (
+        "reserve the desktop project's ports and inspect the branch working folder"
+    ),
+    ("/api/v1/factory/worktrees/reacquire", ("POST",)): (
+        "give a stopped agent another agent's worktree and its uncommitted edits"
+    ),
+    ("/api/v1/factory/worktrees/authority/{session_id}", ("GET",)): (
+        "read which agent holds the person's branch working folder"
+    ),
+    ("/api/v1/factory/worktrees/restore", ("POST",)): (
+        "run the Project's setup commands again with an environment it chose"
+    ),
+    ("/api/v1/factory/worktrees/release", ("POST",)): (
+        "remove another agent's working folders, with their uncommitted work, while that agent runs"
+    ),
+    ("/api/v1/factory/worktrees/{worktree_id}", ("DELETE",)): (
+        "remove another agent's working folder, with its uncommitted work, while that agent runs"
+    ),
+    ("/api/v1/factory/branch-prefix", ("PUT",)): (
+        "change the prefix of every branch the person's agents make next, so their work lands under a name it chose"
+    ),
+    ("/api/v1/factory/work-items/{work_item_id}/branch-check", ("POST",)): (
+        "run Git in the person's repositories, against their remotes, with an environment it chose"
+    ),
+    ("/api/v1/factory/work-items/{work_item_id}/branch", ("POST",)): (
+        "make a branch in each of the person's repositories with an environment it chose, and fix the work "
+        "item's branch and repositories"
+    ),
+    ("/api/v1/coding/anthropic/tokens", ("POST",)): "spend the person's paid Claude grant outside their task",
+    ("/api/v1/coding/anthropic/tokens/{session_id}", ("DELETE",)): "end another Claude tab's access",
     # Code mode: answer for the person, or widen a task's own sandbox.
     ("/api/v1/coding/sessions/{session_id}/approvals/{approval_id}", ("POST",)): (
         "decide the approval a Code task waits on, so the agent approves its own command or file change"
@@ -201,13 +308,21 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "change a Code project's folders, commands, environment variables, connections or default "
         "permission mode, which its new tasks take"
     ),
-    ("/api/v1/coding/projects/{project_id}", ("DELETE",)): "delete a Code project",
+    ("/api/v1/coding/projects/{project_id}", ("DELETE",)): "remove the project's Code setup",
+    ("/api/v1/coding/projects/import-notice/consume", ("POST",)): (
+        "dismiss the one-time project import notice before the person sees it"
+    ),
     ("/api/v1/coding/sessions/{session_id}/project-commands/refresh", ("POST",)): (
         "copy a Code project's current commands onto an existing task"
     ),
     ("/api/v1/coding/project-resources/inspect", ("POST",)): (
         "learn whether any path on this computer is a folder or a Git repository"
     ),
+    ("/api/v1/coding/project-resources/clone", ("POST",)): (
+        "clone any repository into a new folder anywhere on this computer, with the person's own Git sign-in "
+        "or a GitHub account they connected, including copying any local repository"
+    ),
+    ("/api/v1/coding/project-resources/clone/{clone_id}/stop", ("POST",)): "stop a clone the window started",
     ("/api/v1/coding/workspace/initialize-git", ("POST",)): "make any folder on this computer a Git repository",
     ("/api/v1/coding/git/identity", ("PUT",)): (
         "set the Git author name and email for commits on this computer where none is set"
@@ -436,6 +551,8 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
 #: the proof, so the route can't ask for it. Every other write route under
 #: CODE_MODE_PREFIX declares WindowProof.
 CODE_MODE_WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
+    ("/api/v1/coding/anthropic/v1/messages", ("POST",)): "a Claude tab presenting its inference capability",
+    ("/api/v1/coding/anthropic/v1/messages/count_tokens", ("POST",)): "a Claude tab presenting its inference capability",
     ("/api/v1/coding/inference/{path:path}", ("GET", "POST")): (
         "the Codex app-server of a local Code task (codex_config.local_inference_base_url), with its "
         "session's inference token, which coding._require_inference_client checks"
@@ -512,10 +629,47 @@ CALLER_WITHOUT_THE_PROOF = (
     "and neither ever holds the proof"
 )
 
+DESKTOP_MAIN_LAUNCH = (
+    "only desktop main calls it, with the launch hand-off's app secret, which the route requires and "
+    "the window never holds, so the window's proof would admit no caller the secret doesn't"
+)
+FACTORY_TELEMETRY_EXPORTER = (
+    "the hosted CLI exports to loopback with its launch-scoped telemetry token and never holds the window proof"
+)
+
 #: (path, methods) -> why a write route outside Code mode doesn't declare
 #: WindowProof. Every other write route outside CODE_MODE_PREFIX declares
 #: it, or is open by design (tests/test_open_by_design_pin.py).
 WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
+    ("/api/v1/factory/library/preferences", ("PATCH",)): CHANGES_A_PREFERENCE,
+    ("/api/v1/factory/agents/preferences", ("PATCH",)): CHANGES_A_PREFERENCE,
+    ("/api/v1/factory/otlp/v1/logs", ("POST",)): FACTORY_TELEMETRY_EXPORTER,
+    ("/api/v1/factory/otlp/v1/metrics", ("POST",)): FACTORY_TELEMETRY_EXPORTER,
+    ("/api/v1/factory/sessions/{session_id}/tokens", ("PUT",)): (
+        "desktop main registers its capability hashes using the loopback bearer for an existing "
+        "hosted launch in this store, including on restart when there is no window gesture"
+    ),
+    ("/api/v1/factory/sessions/{session_id}/tokens", ("DELETE",)): (
+        "desktop main revokes the session's capabilities when its process exits"
+    ),
+    ("/api/v1/factory/agent-view", ("POST",)): (
+        "desktop main posts each poll of Claude Code's agent list every 5 seconds, with no window gesture, "
+        "using the loopback bearer; the route records what the list shows (a trust prompt, missing hooks, "
+        "turns and waits) and approves nothing, since each ask it opens, closes or sends back is answered "
+        "in the Terminal"
+    ),
+    ("/api/v1/factory/agents/stop", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/agents/stop-all", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/agents/stop-ready", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/agents/stop-observation", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/launches/go", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/launches/repair-mcp-shim", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/hosted-tabs/{session_id}/visibility", ("PUT",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/launches/{session_id}/failed", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/hosted-tabs/{session_id}", ("PUT",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/hosted-tabs/{session_id}/exit", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/hosted-tabs/{session_id}/relaunch", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/sessions/{session_id}/end", ("POST",)): DESKTOP_MAIN_LAUNCH,
     # Artifacts.
     ("/api/v1/artifacts/checks/{check_id}", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comment-images", ("POST",)): (
@@ -783,7 +937,26 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     Anton's twins of them (its turns, scheduled tasks, skills, memory and
     publishing) and the other writes the criterion covers are the rest. Both
     walkers put each new write route in it unless the route says why not."""
-    assert len(proof_routes) <= 160, (
+    # Includes both Library creation routes, the organization-pinned key read/revocation and
+    # the Inbox's Cancel on an agent's close request.
+    # Creating a Factory work item approves its first agent on the same click,
+    # and the coordinator's start card approves the coordinator on its click.
+    # Saving the notification cursor acknowledges the desktop's deliveries.
+    # A Library restore saves a version as the person.
+    # Reading a question's conflicting file contents requires the window too.
+    # A later Factory start reads its approved opening; opening a hand-off also needs the window.
+    # Rule cards add the source and Undo routes and both submitted-input methods.
+    # Moving a Library page to the Trash, its Restore and Restore file act for the person.
+    # The Library tray's six writes act as the person.
+    # The Factory's branch prefix, branch check and branch creation add three.
+    # Changing or removing a kind, resetting it, and changing or removing a harness default act for the owner.
+    # A Library action and its Undo each change the user's page records.
+    # The window previews branch handoffs, reads write authority, and reclaims a stopped writer’s folders.
+    # Factory search can read the signed-in person’s work and correspondence across projects.
+    # Cloning a repository writes a new folder wherever the person picked, and
+    # stopping a clone ends one the window started.
+    # Deleting one agent's records and deleting all of them add two.
+    assert len(proof_routes) <= 210, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

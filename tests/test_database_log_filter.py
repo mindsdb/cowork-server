@@ -317,7 +317,7 @@ async def test_a_database_error_at_startup_leaves_no_database_text_in_uvicorns_l
 
     database_error = _sql_error()
 
-    def failing_migrations(engine, db_uri) -> None:
+    def failing_migrations(engine, db_uri, *, before_commit=None) -> None:
         raise database_error
 
     monkeypatch.setattr(dev_setup, "run_schema_migrations", failing_migrations)

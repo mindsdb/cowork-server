@@ -1,0 +1,546 @@
+"""Bind one Claude tab's native permission dialogs to its Factory asks."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from datetime import timedelta
+from threading import Event, Lock
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from pydantic import JsonValue
+from sqlalchemy import or_
+from sqlmodel import Session, col, select
+
+from cowork.coding.redaction import sanitize
+from cowork.factory.ask_answers import PermissionAnswer, WindowAnswer, prepare_opening
+from cowork.factory.ask_broker import AskBroker, AskHold, HoldLost, finish_in_transaction, get_ask_broker, record_opening_in_transaction
+from cowork.factory.ask_records import Ask, AskKind, Grant, HookMatch, TerminalReason
+from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
+from cowork.factory.claude_permission_grants import hook_decision, permission_grant
+from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
+from cowork.factory.hook_inputs import (
+    ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolUse, PostToolUseFailure,
+    SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit,
+)
+from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow
+from cowork.factory.notifier import notifier_for
+
+if TYPE_CHECKING:
+    from sqlmodel.sql.expression import SelectOfScalar
+
+    from cowork.factory.hooks import ReceivedHook
+
+_RELEASE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
+_ELICITATION_NOTICES = {"elicitation_dialog", "elicitation_url_dialog"}
+# A teammate that runs in its own pane opens its permission dialog in the
+# lead's tab with this notification. No PermissionRequest of the tab's own
+# describes it, so its ask stays apart. A teammate that runs in the lead's
+# process sends a PermissionRequest that names its agent and carries the
+# lead's prompt ID.
+_WORKER_NOTICE = "worker_permission_prompt"
+_DIALOG_NOTIFICATIONS = {"permission_prompt", _WORKER_NOTICE, *_ELICITATION_NOTICES}
+_ELICITATION_ORIGINS = {"Elicitation", *_ELICITATION_NOTICES}
+# Claude Code's idle reminder, which it sends only while no dialog is on screen.
+_IDLE_NOTICE = "idle_prompt"
+_PROMPT_GRACE = timedelta(seconds=DIALOG_PROMPT_GRACE_SECONDS)
+
+
+class ClaudePermissions:
+    """One socket's observer. A sent denial stays indexed until the broker releases its hold."""
+
+    def __init__(self, db_uri: str):
+        self.db_uri = db_uri
+        self._denials: dict[tuple[int, str], str] = {}
+        self._lock = Lock()
+
+    def sent_deny(self, key: tuple[int, str], ask_id: str) -> None:
+        with self._lock:
+            self._denials[key] = ask_id
+
+    def clear_deny(self, key: tuple[int, str], ask_id: str) -> None:
+        with self._lock:
+            if self._denials.get(key) == ask_id:
+                del self._denials[key]
+
+    def observe(
+        self, db: Session, hook: ReceivedHook, launch: FactoryEventRow, changes: PermissionChanges,
+        *, exact_prompt_only: bool = False,
+    ) -> None:
+        scope = hook.capability.scope
+        if (scope is None or scope.db_uri != self.db_uri or scope.launch_seq != launch.seq or not scope.work_item_id
+                or (launch.user_id, launch.project_id, launch.harness, launch.work_item_id) != (
+                    scope.user_id, scope.project_id, scope.harness, scope.work_item_id)):
+            return
+        if not _changes_asks(hook.payload):
+            with self._lock:
+                if (launch.seq, hook.payload.session_id) not in self._denials:
+                    return
+        _observe_hook(db, self, hook, launch, changes, exact_prompt_only=exact_prompt_only)
+
+
+@dataclass
+class PermissionChanges:
+    closed: list[str] = field(default_factory=list)
+    opened: bool = False
+    enriched: bool = False
+    wait: PermissionWait | None = None
+
+    def after_commit(self, db_uri: str, *, observed: bool) -> None:
+        """Publish only changes that survived the transaction, under the writer lock."""
+        if self.closed:
+            get_ask_broker(db_uri=db_uri).release_closed(ask_ids=self.closed)
+        if self.wait is not None:
+            self.wait.broker.attach_hold(self.wait.ask_id, self.wait)
+        if self.enriched:
+            notifier_for(db_uri=db_uri).publish_state_change()
+        elif observed or self.opened or self.closed:
+            notifier_for(db_uri=db_uri).publish()
+
+
+def inbox_answers(harness_version: str | None) -> bool:
+    """Whether the Inbox answers this Claude Code release's permission asks.
+
+    The desktop records the bare release, such as "2.1.337". A missing or other
+    reading keeps the ask in the terminal."""
+    release, floor = _release(harness_version), _release(CLAUDE_CODE_INBOX_ANSWERS_VERSION)
+    return release is not None and floor is not None and release >= floor
+
+
+def _release(version: str | None) -> tuple[int, int, int] | None:
+    parts = _RELEASE.fullmatch(version or "")
+    return None if parts is None else (int(parts[1]), int(parts[2]), int(parts[3]))
+
+
+def _changes_asks(payload: ClaudeHook) -> bool:
+    if isinstance(payload, Notification):
+        return payload.notification_type in {*_DIALOG_NOTIFICATIONS, "elicitation_response", _IDLE_NOTICE}
+    return isinstance(payload, (
+        PermissionRequest, Elicitation, PostToolUse, PostToolUseFailure, Stop, StopFailure, Interrupt, SubagentStop,
+        SessionEnd, UserPromptSubmit,
+    ))
+
+
+class PermissionWait(AskHold):
+    """The broker delivers or releases on a worker. Only the original HTTP call awaits this future."""
+
+    def __init__(self, broker: AskBroker, ask_id: str, grant: Grant,
+                 observer: ClaudePermissions, key: tuple[int, str]):
+        self.observer = observer
+        self.key = key
+        self.broker = broker
+        self.ask_id = ask_id
+        self.grant = grant
+        self.released = Event()
+        self.response: Future[dict[str, JsonValue]] = Future()
+
+    def deliver(self, *, answer: WindowAnswer) -> None:
+        if self.response.done() or not isinstance(answer, PermissionAnswer):
+            raise HoldLost
+        if answer.decision == "deny":
+            self.observer.sent_deny(self.key, self.ask_id)
+        self.response.set_result(hook_decision(self.grant, answer))
+
+    def release(self) -> None:
+        self.observer.clear_deny(self.key, self.ask_id)
+        self.released.set()
+        if not self.response.done():
+            self.response.set_result({})
+
+    async def wait(self) -> dict[str, JsonValue]:
+        decision = await asyncio.shield(asyncio.wrap_future(self.response))
+        return {} if self.released.is_set() else decision
+
+    async def disconnect(self) -> None:
+        await asyncio.to_thread(self.broker.release, ask_id=self.ask_id)
+
+
+def _digest(value: str | None) -> str | None:
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest() if value is not None else None
+
+
+def _input_key(payload: ToolHook) -> str:
+    # The native question dialog adds answers after the opening. Its original
+    # questions survive both observations, and the user's answer stays private.
+    fields = payload.tool_input
+    if payload.tool_name == "AskUserQuestion":
+        fields = {key: value for key, value in fields.items() if key != "answers"}
+    canonical = json.dumps([payload.tool_name, fields], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _elicitation_summary(payload: Elicitation) -> str:
+    details = []
+    if payload.mode:
+        details.append(payload.mode)
+    if payload.url:
+        try:
+            host = urlsplit(payload.url).hostname
+        except ValueError:
+            host = None
+        if host:
+            details.append(host)
+    properties = (payload.requested_schema or {}).get("properties")
+    if isinstance(properties, dict):
+        details.extend(field["title"] for field in properties.values()
+                       if isinstance(field, dict) and isinstance(field.get("title"), str))
+    return " · ".join([payload.mcp_server_name, *details])
+
+
+def _dialog_match(row: AskRow, payload: ClaudeHook) -> bool:
+    mark = row.hook_match
+    prompt = _digest(payload.prompt_id)
+    if prompt is not None and mark["prompt"] is not None and prompt != mark["prompt"]:
+        return False
+    form = _digest(getattr(payload, "elicitation_id", None))
+    return form is None or mark.get("form") is None or form == mark["form"]
+
+
+def _response_target(rows: list[AskRow], payload: Notification) -> AskRow | None:
+    forms = [row for row in rows if row.hook_match["origin"] in _ELICITATION_ORIGINS]
+    form_id, prompt = _digest(payload.elicitation_id), _digest(payload.prompt_id)
+    if form_id is not None:
+        exact = [row for row in forms if row.hook_match.get("form") == form_id]
+        if exact:
+            compatible = [row for row in exact if prompt is None or row.hook_match["prompt"] in (None, prompt)]
+            return compatible[0] if len(compatible) == 1 else None
+        # Some openings omit the form ID which appears on the response.
+        # A known prompt can identify one such opening, never a conflicting form.
+        if prompt is None:
+            return None
+        forms = [row for row in forms if row.hook_match.get("form") is None]
+    if prompt is not None:
+        forms = [row for row in forms if row.hook_match["prompt"] == prompt]
+    return forms[0] if len(forms) == 1 else None
+
+
+def _placeholder(rows: list[AskRow], payload: PermissionRequest | Elicitation) -> AskRow | None:
+    origins = _ELICITATION_NOTICES if isinstance(payload, Elicitation) else {"permission_prompt"}
+    candidates = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _writers_own(row: AskRow) -> bool:
+    """Whether the writer's own turn opened the dialog. A teammate's or a
+    subagent's dialog comes with a ``worker_permission_prompt`` notification
+    or with a hook that names its agent."""
+    mark = HookMatch.model_validate(row.hook_match)
+    return mark.origin != _WORKER_NOTICE and not mark.agent
+
+
+def _owners(row: AskRow, payload: ClaudeHook) -> bool:
+    """Whether ``payload`` is a hook of the agent whose dialog ``row`` is:
+    the writer's own for a hook that names no agent, and otherwise the
+    subagent's or the in-process teammate's that it names."""
+    if payload.agent_id is None:
+        return _writers_own(row)
+    return HookMatch.model_validate(row.hook_match).agent_id == _digest(payload.agent_id)
+
+
+def _question(row: AskRow) -> bool:
+    """Whether ``row`` is an AskUserQuestion or ExitPlanMode dialog, whose
+    PermissionRequest comes about 2.6 s before Claude Code 2.1.337 draws it,
+    so a prompt the user submits in that time comes before the dialog."""
+    return row.hook_match["origin"] == "PermissionRequest" and row.kind in ("question", "plan_review")
+
+
+def _ends_with_turn(row: AskRow, payload: Stop | StopFailure | Interrupt | SubagentStop) -> bool:
+    """Whether the end of ``payload``'s turn takes ``row``'s dialog with it.
+    An in-process teammate's PermissionRequest carries the lead's prompt ID,
+    and its dialog stays on screen while the lead's turns end, so only the
+    teammate's own hooks close it."""
+    if not _owners(row, payload):
+        return False
+    return payload.agent_id is not None or payload.prompt_id is None or row.hook_match["prompt"] in (
+        None, _digest(payload.prompt_id),
+    )
+
+
+def _interrupted(row: AskRow) -> None:
+    """Mark ``row``'s dialog as one the user's Esc or Ctrl+C rejected or
+    whose turn it stopped, so no key in the tab answered it."""
+    row.hook_match = HookMatch.model_validate(row.hook_match).model_copy(
+        update={"interrupted": True},
+    ).model_dump(mode="json")
+
+
+def _interrupt_list_closed(db: Session, owned: SelectOfScalar[AskRow], payload: Interrupt) -> None:
+    """Mark the dialogs of the Interrupt's turn that the agent list closed
+    in the tab as ones no key answered. The list reads a row that stopped
+    waiting as an answer and can't tell it from the user's Esc, whose
+    Interrupt can land after the list's next poll. A dialog the user did
+    answer with a key then reads as interrupted, which only makes the tray
+    read a lone digit typed after it as a draft (``tray``)."""
+    rows = db.exec(owned.where(AskRow.state == "answered_in_tab", AskRow.answered_in == "tab")).all()
+    for row in rows:
+        if HookMatch.model_validate(row.hook_match).interrupted or not _ends_with_turn(row, payload):
+            continue
+        closed_by_list = db.exec(select(FactoryEventRow.seq).where(
+            FactoryEventRow.kind == "ask.answered", FactoryEventRow.source == "agent_view",
+            FactoryEventRow.session_id == row.session_id, col(FactoryEventRow.data)["ask_id"].as_string() == row.ask_id,
+        ).limit(1)).first()
+        if closed_by_list is not None:
+            _interrupted(row)
+            db.add(row)
+
+
+def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
+    """Settle only correlated dialogs. The source ID and the resulting receipts commit together."""
+    payload = hook.payload
+    matched = None
+    report_id = None
+    if isinstance(payload, (PostToolUse, PostToolUseFailure)):
+        report_id = _digest(payload.tool_use_id)
+        if rows and payload.prompt_id:
+            key = _input_key(payload)
+            prompt = _digest(payload.prompt_id)
+            # A teammate's later tool report carries the lead's prompt ID of
+            # its own time, which may differ from its request's.
+            matched = next((row for row in rows if row.hook_match["input"] == key and (
+                row.hook_match["prompt"] == prompt or (payload.agent_id is not None and _owners(row, payload))
+            )), None)
+    elif isinstance(payload, Notification) and payload.notification_type == "elicitation_response":
+        matched = _response_target(rows, payload)
+
+    closed = []
+    for row in rows:
+        # A hook received before the reservation cannot confirm the window's answer.
+        sent = row.sent_at is not None and row.sent_at <= hook.received_at
+        reason = ""
+        if isinstance(payload, SessionEnd):
+            reason = "Conversation ended" if payload.reason in ("clear", "resume") else "Agent ended"
+        elif row is matched:
+            if report_id is not None:
+                row.hook_match = dict(row.hook_match, reported_tool_id=report_id)
+            if sent and not (row.decision == "deny" and isinstance(payload, PostToolUse)):
+                reason = "Answer source unconfirmed"
+        elif sent and row.decision == "deny":
+            reason = "Answer source unconfirmed"
+        elif isinstance(payload, (Stop, StopFailure, Interrupt, SubagentStop)):
+            # The turn ended, so the dialogs of its own agent are gone. An
+            # Interrupt whose reason is permission_denied is the user's Esc on
+            # the dialog.
+            if not _ends_with_turn(row, payload):
+                continue
+            if isinstance(payload, Interrupt):
+                _interrupted(row)
+            if sent:
+                reason = "Answer source unconfirmed"
+        elif (isinstance(payload, UserPromptSubmit) and _writers_own(row) and not _question(row)
+              and row.opened_at <= hook.received_at - _PROMPT_GRACE):
+            # The user can't submit a prompt while a dialog has focus, so a
+            # dialog of the writer's own opened well before the prompt is
+            # closed. A prompt the user queued while the dialog's own hook was
+            # in flight says nothing about the dialog, and a question's or a
+            # plan's dialog draws after its hook (``_question``). Claude Code's
+            # payload doesn't tell the user's prompt from a task notification's,
+            # which can start the writer's turn while a teammate's dialog is on
+            # screen, so a teammate's dialog stays open.
+            if sent:
+                reason = "Answer source unconfirmed"
+        elif (isinstance(payload, Notification) and payload.notification_type == _IDLE_NOTICE
+              and row.hook_match["origin"] == _WORKER_NOTICE and row.opened_at <= hook.received_at - _PROMPT_GRACE):
+            # Claude Code sends its idle reminder only while no dialog is on
+            # screen. A teammate in its own pane asks through its
+            # notification and sends no hook of its own that closes the
+            # dialog, so the reminder closes it, as desktop main does. A
+            # reminder sent just before the dialog opened can land after the
+            # dialog's hook, so only a dialog opened at least the grace before
+            # the reminder closes. An in-process teammate's dialog closes at
+            # its own hooks.
+            if sent:
+                reason = "Answer source unconfirmed"
+        else:
+            continue
+        finish_in_transaction(session=db, row=row, state="withdrawn" if reason else "answered_in_tab",
+                              source="hook", reason=reason)
+        closed.append(row.ask_id)
+    return closed
+
+
+def _still_asks(*, db: Session, session_id: str, tool: str) -> bool:
+    """Whether Claude Code kept showing its permission prompt after an Inbox allow for this tool in this session.
+
+    What kept it asking, such as a hook or a setting of the user's, usually outlives a relaunch."""
+    marks = db.exec(select(AskRow.hook_match).where(
+        AskRow.session_id == session_id, AskRow.source == "hook",
+        col(AskRow.hook_match)["terminal_reason"].as_string() == "still_asks",
+    )).all()
+    return any(HookMatch.model_validate(mark).tool == tool for mark in marks)
+
+
+def _receipt_key(payload: ClaudeHook) -> tuple[str, str] | None:
+    if isinstance(payload, (PostToolUse, PostToolUseFailure)):
+        return "tool", payload.tool_use_id
+    if isinstance(payload, Elicitation) and payload.elicitation_id:
+        return "elicitation", payload.elicitation_id
+    if isinstance(payload, Notification) and payload.notification_type == "elicitation_response":
+        if payload.elicitation_id:
+            return "form_response", payload.elicitation_id
+        # A later unkeyed response in the same prompt is indistinguishable from
+        # this notification being replayed. Leave later forms for a keyed report or Stop.
+        return "form_no_id", json.dumps(payload.prompt_id)
+    return None
+
+
+def _observe_hook(
+    db: Session, observer: ClaudePermissions, hook: ReceivedHook, launch: FactoryEventRow, changes: PermissionChanges,
+    *, exact_prompt_only: bool,
+) -> None:
+    scope = hook.capability.scope
+    payload = hook.payload
+    session_id = hook.capability.session_id
+    broker = get_ask_broker(db_uri=observer.db_uri)
+    receipt = None
+    owned = select(AskRow).where(
+        AskRow.session_id == session_id, AskRow.user_id == scope.user_id,
+        AskRow.project_id == scope.project_id, AskRow.work_item_id == scope.work_item_id,
+        AskRow.source == "hook",
+        col(AskRow.hook_match)["launch"].as_integer() == scope.launch_seq,
+    )
+    # Clear and resume end only the previous native conversation.
+    # A real session exit releases every hold in this launch.
+    if not isinstance(payload, SessionEnd) or payload.reason in ("clear", "resume"):
+        owned = owned.where(col(AskRow.hook_match)["conversation"].as_string() == _digest(payload.session_id))
+    if exact_prompt_only:
+        same_prompt = col(AskRow.hook_match)["prompt"].as_string() == _digest(payload.prompt_id)
+        if payload.agent_id is not None:
+            # An agent's late tool report carries the lead's prompt ID of its own time.
+            same_prompt = or_(same_prompt, col(AskRow.hook_match)["agent_id"].as_string() == _digest(payload.agent_id))
+        owned = owned.where(same_prompt)
+    if key := _receipt_key(payload):
+        receipt_kind, event_id = key
+        identity = (scope.launch_seq, _digest(payload.session_id), receipt_kind, _digest(event_id))
+        if db.get(ClaudeHookReceipt, identity) is not None:
+            return
+        receipt = ClaudeHookReceipt(launch_seq=identity[0], conversation=identity[1],
+                                    kind=receipt_kind, source_id=identity[3])
+        if receipt_kind != "elicitation":
+            db.add(receipt)
+        elif db.exec(select(FactoryEventRow.seq).where(
+            FactoryEventRow.source == "hook", FactoryEventRow.session_id == session_id,
+            FactoryEventRow.source_event_id == event_id,
+        )).first() is not None:
+            # Ordinary elicitations carry their stable ID on ask.opened.
+            return
+    rows = list(db.exec(owned.where(AskRow.state == "open").order_by(AskRow.opened_seq)).all())
+    changes.closed = _settle(db, rows, hook)
+    if isinstance(payload, Interrupt):
+        _interrupt_list_closed(db, owned, payload)
+    # The generic notification might have come from a separate sandbox network
+    # dialog in the same turn. One Terminal card must survive the detailed tool's completion.
+    # An ask the window answered leaves none: Claude Code sends that notification for
+    # the dialog an Inbox answer waits on, and the agent list opens a card for any
+    # dialog that still waits (cowork.factory.claude_agent_view).
+    unresolved_notice = any(row.state != "open" and row.hook_match.get("permission_notice") and row.sent_at is None
+                            for row in rows)
+    rows = [row for row in rows if row.state == "open"]
+    kind: AskKind = "permission"
+    grant = None
+    actionable = False
+    tool = None
+    terminal_reason: TerminalReason | None = None
+    origin = payload.hook_event_name
+    if isinstance(payload, PermissionRequest):
+        name = payload.tool_name
+        tool = name if name.isprintable() and name == sanitize(name) else None
+        summary = tool or "Permission"
+        if tool == "AskUserQuestion":
+            kind = "question"
+        elif tool == "ExitPlanMode":
+            kind = "plan_review"
+        else:
+            grant = permission_grant(payload)
+            if tool is not None and _still_asks(db=db, session_id=session_id, tool=tool):
+                # An Inbox allow for this tool left the prompt showing (cowork.factory.claude_agent_view).
+                terminal_reason = "still_asks"
+            actionable = (tool is not None and grant is not None and bool(payload.prompt_id) and terminal_reason is None
+                          and inbox_answers(launch.data.get("harness_version")))
+    elif isinstance(payload, Elicitation):
+        kind = "question"
+        summary = _elicitation_summary(payload)
+    elif isinstance(payload, Notification) and payload.notification_type in _DIALOG_NOTIFICATIONS:
+        origin = payload.notification_type
+        if origin in _ELICITATION_NOTICES:
+            origins = _ELICITATION_ORIGINS
+        elif origin == _WORKER_NOTICE:
+            origins = {_WORKER_NOTICE}
+        else:
+            origins = {"permission_prompt", "PermissionRequest"}
+        matching = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)]
+        if not matching and origin == "permission_prompt" and payload.agent_id is None:
+            # Claude Code reminds the user of an in-process teammate's dialog
+            # about 6 s after it opens, with no agent ID and the lead's prompt
+            # ID of the reminder's own time. Desktop main reads a reminder
+            # while any dialog is open as that dialog's, a pane teammate's too.
+            matching = [
+                row for row in rows if row.hook_match["origin"] in ("PermissionRequest", _WORKER_NOTICE)
+                and not _writers_own(row)
+            ]
+        if matching:
+            own = [row for row in matching if _writers_own(row)]
+            if origin == "permission_prompt" and own and all(row.hook_match["origin"] != "permission_prompt" for row in matching):
+                own[0].hook_match = {**own[0].hook_match, "permission_notice": True}
+            return
+        kind = "question" if origin in _ELICITATION_NOTICES else "permission"
+        summary = "Permission" if kind == "permission" else "MCP"
+    elif isinstance(payload, (PostToolUse, PostToolUseFailure)) and unresolved_notice:
+        origin, summary = "permission_prompt", "Permission"
+        if any(row.hook_match["origin"] == origin and _dialog_match(row, payload) for row in rows):
+            return
+    else:
+        return
+    placeholder = _placeholder(rows, payload) if isinstance(payload, (PermissionRequest, Elicitation)) else None
+    if placeholder is None:
+        # Claude Code's agent list may have shown this wait first. Its card takes the hook's report.
+        placeholder = open_agent_list_ask_in_transaction(db=db, session_id=session_id)
+    ask = Ask(
+        ask_id=placeholder.ask_id if placeholder else str(uuid4()), kind=kind, summary=summary, grant=grant, session_id=session_id,
+        work_item_id=scope.work_item_id, harness=scope.harness, opened_at=hook.received_at,
+        answerable_in=["inbox", "tab"] if actionable else ["tab"],
+    )
+    hold = None
+    if actionable and grant is not None:
+        hold = PermissionWait(broker, ask.ask_id, grant, observer, (scope.launch_seq, payload.session_id))
+    mark = HookMatch(
+        launch=scope.launch_seq, conversation=_digest(payload.session_id), prompt=_digest(payload.prompt_id),
+        form=_digest(getattr(payload, "elicitation_id", None)),
+        input=_input_key(payload) if isinstance(payload, PermissionRequest) else None, origin=origin, tool=tool,
+        terminal_reason=terminal_reason, agent=payload.agent_id is not None, agent_id=_digest(payload.agent_id),
+    )
+    if placeholder is not None:
+        if placeholder.hook_match is not None:
+            # Preserve any identifying information that only the notification supplied.
+            first = HookMatch.model_validate(placeholder.hook_match)
+            mark = mark.model_copy(update={
+                "prompt": mark.prompt or first.prompt, "form": mark.form or first.form,
+                "agent": mark.agent or first.agent, "agent_id": mark.agent_id or first.agent_id,
+                "permission_notice": first.origin == "permission_prompt",
+            })
+        prepared = prepare_opening(ask=ask, tool_name=tool)
+        # An agent list's card becomes this hook's card, which later hooks settle.
+        placeholder.source = "hook"
+        placeholder.kind = prepared.kind
+        placeholder.summary = prepared.summary
+        placeholder.grant = prepared.grant.model_dump(mode="json") if prepared.grant else None
+        placeholder.answerable_in = prepared.answerable_in
+        placeholder.hook_match = mark.model_copy(update={"enriched": True}).model_dump(mode="json")
+        if receipt is not None:
+            db.add(receipt)
+        changes.enriched = True
+        if "inbox" in prepared.answerable_in:
+            changes.wait = hold
+        return
+    admitted, changes.opened = record_opening_in_transaction(
+        db=db, ask=ask, user_id=scope.user_id, project_id=scope.project_id, source="hook", tool_name=tool,
+        launch_seq=scope.launch_seq, source_event_id=payload.elicitation_id if isinstance(payload, Elicitation) else None,
+        hook_match=mark.model_dump(mode="json"),
+    )
+    if changes.opened and admitted is not None and "inbox" in admitted.answerable_in:
+        changes.wait = hold

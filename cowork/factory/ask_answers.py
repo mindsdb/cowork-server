@@ -1,0 +1,211 @@
+"""Validate a window answer against the question or permission it will resolve."""
+
+from __future__ import annotations
+
+import re
+import shlex
+from pathlib import PurePosixPath
+from typing import Literal, NamedTuple
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from cowork.coding.command_approvals import literal_command_prefix
+from cowork.coding.redaction import REDACTED, sanitize
+from cowork.factory.ask_records import Ask, AskQuestion, Grant
+
+
+class AskError(Exception):
+    def __init__(self, *, status_code: int, body: dict) -> None:
+        self.status_code = status_code
+        self.body = body
+        super().__init__(str(body))
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class PermissionAnswer(_Body):
+    decision: Literal["allow_once", "allow_rule", "deny"]
+    rule: str | None = None
+
+
+class AnswerItem(_Body):
+    index: int = Field(ge=0)
+    values: list[str] = Field(default_factory=list)
+    text: str | None = None
+
+    @model_validator(mode="after")
+    def _one_answer(self) -> AnswerItem:
+        if bool(self.values) == (self.text is not None) or (self.text is not None and not self.text.strip()):
+            raise ValueError("Choose options or give an answer")
+        if len(set(self.values)) != len(self.values):
+            raise ValueError("Each option may be selected once")
+        return self
+
+
+class QuestionAnswer(_Body):
+    answers: list[AnswerItem] = Field(min_length=1)
+
+
+WindowAnswer = PermissionAnswer | QuestionAnswer
+
+
+class ValidAnswer(NamedTuple):
+    body: WindowAnswer
+    decision: str | None
+    answer_chars: int | None
+    page_text: str | None
+
+
+#: The longest answer to a Library page's question, in code points. It goes onto the page as one line.
+PAGE_ANSWER_MAX_CHARS = 10_000
+
+
+def invalid_answer() -> AskError:
+    # Pydantic's errors can contain the text a user typed.
+    return AskError(status_code=422, body={"detail": "Invalid answer for this ask"})
+
+
+_INTERPRETER = re.compile(
+    r"(?:sh|bash|dash|ash|zsh|fish|ksh|csh|tcsh|python(?:w|[0-9.]+)?|pypy[0-9.]*|"
+    r"node(?:js)?|deno|bun|ruby|perl|php|lua[0-9.]*|pwsh|powershell|cmd|env|exec|sudo|command)"
+    r"(?:\.exe)?", re.IGNORECASE,
+)
+
+
+def remember_rule(*, ask: Ask) -> str | None:
+    """Only a rule supplied with the grant can be offered to the window.
+
+    A Codex engine's own approval offers none: its "always allow" keeps the
+    prefix the engine proposes, which the window cannot show before the click.
+    """
+    grant = ask.grant
+    if ask.harness in ("codex_tab", "codex_engine") or grant is None or grant.type != "command" or not grant.command or not grant.remember:
+        return None
+    prefix = grant.remember.strip()
+    if prefix.startswith("Bash(") and prefix.endswith(")"):
+        prefix = prefix[5:-1]
+    wildcard = prefix.endswith((":*", " *"))
+    prefix = prefix.removesuffix(":*").removesuffix(" *")
+    try:
+        words = shlex.split(prefix)
+    except ValueError:
+        return None
+    if literal_command_prefix(prefix, words) is None or not re.fullmatch(r"[a-zA-Z0-9./_+-]+", words[0]):
+        return None
+    if _INTERPRETER.fullmatch(PurePosixPath(words[0]).name):
+        return None
+    actual = literal_command_prefix(grant.command, words)
+    if actual is None or (not wildcard and tuple(words) != actual):
+        return None
+    return grant.remember
+
+
+def _usable_details(values: list[str]) -> bool:
+    return bool(values) and all(value.strip() and REDACTED not in value and "[truncated]" not in value for value in values)
+
+
+def actionable_grant(grant: Grant | None) -> bool:
+    if grant is None:
+        return False
+    if grant.type == "file_write":
+        return _usable_details(grant.paths)
+    if grant.type == "network":
+        return _usable_details(grant.hosts)
+    if grant.type == "command":
+        return _usable_details([grant.command or ""])
+    return _usable_details([grant.tool_name or ""]) and _usable_details(
+        ([grant.command] if grant.command else []) + grant.paths + grant.hosts
+    )
+
+
+_DISPLAY_FIELDS = {
+    "summary", "grant", "questions", "plan", "parts", "draft_message", "rules", "memory_change",
+    "proposal", "changes", "files",
+}
+
+
+def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
+    """Bound and redact the durable display, preserving identity and the separately owned answer fields."""
+    grant = ask.grant
+    if grant is not None and tool_name and grant.type in ("mcp_tool", "other"):
+        grant = grant.model_copy(update={"tool_name": tool_name})
+        ask = ask.model_copy(update={"grant": grant})
+    original = ask.model_dump(mode="json", include=_DISPLAY_FIELDS)
+    display = sanitize(original)
+    identity = ask.model_dump(exclude=_DISPLAY_FIELDS)
+    try:
+        safe = Ask.model_validate({**identity, **display})
+    except ValidationError:
+        # A truncated nested model can lack required fields. Keep its identity and a safe native fallback.
+        return Ask.model_validate({**identity, "summary": display.get("summary", ""), "answerable_in": ["tab"]})
+    if safe.grant is not None and remember_rule(ask=safe) is None:
+        safe.grant.remember = None
+    if safe.secret or (
+        safe.kind == "permission" and (
+            not actionable_grant(safe.grant) or original["grant"] != display.get("grant")
+        )
+    ) or (safe.kind == "question" and original["questions"] != display.get("questions")):
+        safe.answerable_in = ["tab"]
+        if safe.grant is not None:
+            safe.grant.remember = None
+    if safe.kind == "question" and "inbox" in safe.answerable_in:
+        if not safe.questions and safe.summary.strip() and safe.summary == ask.summary:
+            safe.questions = [AskQuestion(text=safe.summary)]
+        if not safe.questions or any(not prompt.text.strip() for prompt in safe.questions):
+            safe.answerable_in = ["tab"]
+    return safe
+
+
+def validate_answer(*, ask: Ask, body: object) -> ValidAnswer:
+    try:
+        if ask.kind == "permission":
+            if not actionable_grant(ask.grant):
+                raise invalid_answer()
+            permission = PermissionAnswer.model_validate(body)
+            if permission.decision == "allow_rule":
+                if not permission.rule or permission.rule != remember_rule(ask=ask):
+                    raise invalid_answer()
+            elif permission.rule is not None:
+                raise invalid_answer()
+            return ValidAnswer(permission, permission.decision, None, None)
+        if ask.kind != "question" or ask.secret:
+            raise invalid_answer()
+        question = QuestionAnswer.model_validate(body)
+        # JSON decoders can return lone surrogates that a local adapter or SQLite
+        # cannot encode. Reject them before the broker reserves the answer.
+        for item in question.answers:
+            if item.text is not None:
+                item.text.encode("utf-8")
+    except (ValidationError, UnicodeEncodeError):
+        raise invalid_answer() from None
+
+    by_index = {item.index: item for item in question.answers}
+    if sorted(by_index) != list(range(len(ask.questions))) or len(by_index) != len(question.answers):
+        raise invalid_answer()
+    choices = []
+    texts = []
+    for index, prompt in enumerate(ask.questions):
+        item = by_index[index]
+        if not prompt.multi_select and len(item.values) > 1:
+            raise invalid_answer()
+        if any(value not in {option.label for option in prompt.options} for value in item.values):
+            raise invalid_answer()
+        if item.text is not None and prompt.options and not prompt.is_other:
+            raise invalid_answer()
+        choices.extend(item.values)
+        if item.text is not None:
+            texts.append(item.text)
+    page_text = None
+    if ask.page_id is not None:
+        # The answer goes under the page's item as one line, so it needs words and a bounded length.
+        page_text = "\n".join(texts)
+        if not page_text.split() or len(page_text) > PAGE_ANSWER_MAX_CHARS:
+            raise invalid_answer()
+    return ValidAnswer(
+        question,
+        ", ".join(choices) if choices else None,
+        sum(map(len, texts)) if texts else None,
+        page_text,
+    )

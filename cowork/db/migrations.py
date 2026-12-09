@@ -3,6 +3,7 @@
 import contextlib
 import logging
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -200,8 +201,17 @@ class _SqliteFileState(NamedTuple):
     heads: frozenset[str]
 
 
-def run_schema_migrations(engine: Engine, db_uri: str) -> None:
+def run_schema_migrations(
+    engine: Engine,
+    db_uri: str,
+    *,
+    before_commit: Callable[[sa.Connection], None] | None = None,
+) -> None:
     """Run schema migrations, baselining pre-Alembic local databases.
+
+    *before_commit*, when given, runs on the migration's connection just
+    before its transaction commits, also when nothing was applied. It raising
+    rolls the whole migration back.
 
     A SQLite file migrates on a connection of its own, in one transaction,
     after a copy of the file is taken (_migrate_sqlite_file); *engine* is not
@@ -225,28 +235,35 @@ def run_schema_migrations(engine: Engine, db_uri: str) -> None:
     config = _alembic_config(db_uri)
     database_file = _migrated_sqlite_file(db_uri=db_uri)
     if database_file is not None:
-        _migrate_sqlite_file(config=config, database_file=database_file)
+        _migrate_sqlite_file(config=config, database_file=database_file, before_commit=before_commit)
         return
     if make_url(db_uri).get_backend_name() == "sqlite":
         with engine.connect() as connection:
             with foreign_keys_off(connection.connection.driver_connection), connection.begin():
-                _upgrade_on(config=config, connection=connection)
+                _upgrade_on(config=config, connection=connection, before_commit=before_commit)
         return
     with engine.begin() as connection:
         if connection.dialect.name == "postgresql":
             connection.exec_driver_sql("SET LOCAL statement_timeout = 0")
             connection.exec_driver_sql("SET LOCAL idle_in_transaction_session_timeout = 0")
-        _upgrade_on(config=config, connection=connection)
+        _upgrade_on(config=config, connection=connection, before_commit=before_commit)
 
 
-def _upgrade_on(*, config: Config, connection: sa.Connection) -> None:
+def _upgrade_on(
+    *,
+    config: Config,
+    connection: sa.Connection,
+    before_commit: Callable[[sa.Connection], None] | None,
+) -> None:
     """Stamp, guard, upgrade and rekey on *connection*, in the transaction
-    its caller holds."""
+    its caller holds, then run *before_commit* on it."""
     config.attributes["connection"] = connection
     _stamp_existing_schema(config, connection)
     _assert_db_not_ahead(config, connection)
     command.upgrade(config, "head")
     _rekey_stray_legacy_attachment_rows(connection)
+    if before_commit is not None:
+        before_commit(connection)
 
 
 def _migrated_sqlite_file(*, db_uri: str) -> Path | None:
@@ -258,7 +275,12 @@ def _migrated_sqlite_file(*, db_uri: str) -> Path | None:
     return sqlite_database_file(db_uri=db_uri)
 
 
-def _migrate_sqlite_file(*, config: Config, database_file: Path) -> None:
+def _migrate_sqlite_file(
+    *,
+    config: Config,
+    database_file: Path,
+    before_commit: Callable[[sa.Connection], None] | None,
+) -> None:
     """Migrate a SQLite file in one transaction, backing it up first when a
     migration is pending.
 
@@ -299,7 +321,7 @@ def _migrate_sqlite_file(*, config: Config, database_file: Path) -> None:
         # rules go on while autocommit is still on.
         apply_connection_rules(connection, rules=MIGRATION_RULES)
         connection.autocommit = False
-        _upgrade_in_one_transaction(config=config, connection=connection)
+        _upgrade_in_one_transaction(config=config, connection=connection, before_commit=before_commit)
     finally:
         connection.close()
     if not pending:
@@ -331,7 +353,12 @@ def _read_sqlite_file_state(*, connection: sqlite3.Connection) -> _SqliteFileSta
     return _SqliteFileState(tables=tables, heads=heads)
 
 
-def _upgrade_in_one_transaction(*, config: Config, connection: sqlite3.Connection) -> None:
+def _upgrade_in_one_transaction(
+    *,
+    config: Config,
+    connection: sqlite3.Connection,
+    before_commit: Callable[[sa.Connection], None] | None,
+) -> None:
     """Stamp, upgrade and rekey inside the transaction *connection* holds, then
     commit, or roll back and raise the first error.
 
@@ -356,6 +383,8 @@ def _upgrade_in_one_transaction(*, config: Config, connection: sqlite3.Connectio
                 _stamp_existing_schema(config, migration)
                 command.upgrade(config, "head")
                 _rekey_stray_legacy_attachment_rows(migration)
+                if before_commit is not None:
+                    before_commit(migration)
                 migration.commit()
             except BaseException:
                 # SQLite rolls back by itself after an I/O error, and a second

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 
@@ -73,6 +74,8 @@ def test_github_token_is_never_attached_to_an_insecure_or_private_base_url(tmp_p
         ))
     with pytest.raises(WorkspaceError):
         integration.git_push_credentials(current, f"{base_url}/mindsdb/cowork.git", "github-work")
+    with pytest.raises(WorkspaceError):
+        integration.git_clone_credentials(repository_url=f"{base_url}/mindsdb/cowork.git", connection_name="github-work")
     with pytest.raises(WorkspaceError):
         integration.search(current, WorkItemSearchRequest(provider="github", query="login"))
 
@@ -676,7 +679,12 @@ def test_github_draft_pull_request_retry_reuses_the_task_branch(tmp_path: Path) 
     assert posted == []
 
 
-def test_github_pull_request_status_condenses_review_and_ci_state(tmp_path: Path) -> None:
+@pytest.mark.parametrize("check_status,conclusion,aggregate", [
+    ("completed", "success", "passing"), ("Completed", "Success", "pending"), ("completed", "SUCCESS", "failing"),
+])
+def test_github_pull_request_status_condenses_review_and_ci_state(
+    tmp_path: Path, check_status: str, conclusion: str, aggregate: str,
+) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/pulls/99"):
             return httpx.Response(200, json={
@@ -699,7 +707,7 @@ def test_github_pull_request_status_condenses_review_and_ci_state(tmp_path: Path
         if request.url.path.endswith("/commits/head-sha/check-runs"):
             return httpx.Response(200, json={
                 "check_runs": [{
-                    "name": "test", "status": "completed", "conclusion": "success",
+                    "name": "test", "status": check_status, "conclusion": conclusion,
                     "details_url": "https://github.com/mindsdb/cowork/actions/runs/1",
                 }],
             })
@@ -716,7 +724,7 @@ def test_github_pull_request_status_condenses_review_and_ci_state(tmp_path: Path
 
     assert status.state == "open"
     assert status.review_state == "approved"
-    assert status.ci_state == "passing"
+    assert status.ci_state == aggregate
     assert status.title == "Project delivery"
     assert status.updated_at == "2026-08-24T10:00:00Z"
     assert [(item.name, item.state) for item in status.checks] == [("test", "passing")]
@@ -895,6 +903,50 @@ def test_github_push_credentials_keep_the_token_out_of_the_remote_url(tmp_path: 
     assert "secret" not in credentials.remote_url
     assert credentials.environment["GIT_CONFIG_KEY_0"].endswith(".extraHeader")
     assert credentials.environment["GIT_CONFIG_VALUE_0"].startswith("Authorization: Basic ")
+
+
+def test_github_clone_credentials_come_from_the_picked_account_without_a_project() -> None:
+    integration = service(lambda _: httpx.Response(500), {
+        ("github", "github-work"): {"access_token": "work-secret"},
+        ("github", "github-personal"): {"access_token": "personal-secret"},
+    })
+
+    credentials = integration.git_clone_credentials(
+        repository_url="git@github.com:mindsdb/cowork.git", connection_name="github-personal",
+    )
+
+    assert credentials.remote_url == "https://github.com/mindsdb/cowork.git"
+    assert "secret" not in credentials.remote_url
+    assert credentials.environment == {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.https://github.com/mindsdb/cowork.git.extraHeader",
+        "GIT_CONFIG_VALUE_0": "Authorization: Basic " + base64.b64encode(b"x-access-token:personal-secret").decode(),
+    }
+
+
+@pytest.mark.parametrize("accounts", [
+    {("github", "github-work"): {"access_token": "secret"}},
+    {("github", "github-work"): {"access_token": "secret"}, ("github", "github-personal"): {"access_token": "other"}},
+])
+def test_github_clone_credentials_refuse_an_account_name_that_is_not_connected(accounts: dict) -> None:
+    """The picked name must match exactly, even when one account is the only one connected."""
+    integration = service(lambda _: httpx.Response(500), accounts)
+
+    with pytest.raises(WorkspaceError, match="Choose which GitHub connection"):
+        integration.git_clone_credentials(
+            repository_url="https://github.com/mindsdb/cowork.git", connection_name="github-gone",
+        )
+
+
+def test_github_clone_credentials_refuse_an_account_that_needs_reconnecting() -> None:
+    integration = service(lambda _: httpx.Response(500), {
+        ("github", "github-work"): {"status": "needs_reconnect", "access_token": "old"},
+    })
+
+    with pytest.raises(WorkspaceError, match="Reconnect GitHub"):
+        integration.git_clone_credentials(
+            repository_url="https://github.com/mindsdb/cowork.git", connection_name="github-work",
+        )
 
 
 def test_missing_expired_and_ambiguous_connections_have_actionable_errors(tmp_path: Path) -> None:

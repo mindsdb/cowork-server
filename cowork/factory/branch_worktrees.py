@@ -1,0 +1,750 @@
+"""Checkout and transfer the worktrees that belong to a work item's branches."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import threading
+import weakref
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+from pydantic import AwareDatetime, BaseModel, Field
+from sqlmodel import Session, col, select
+
+from cowork.coding.control_errors import EngineRecordsDeleted, StateConflict
+from cowork.coding.git_transport import is_valid_branch_name
+from cowork.coding.project_models import RepositoryResource
+from cowork.coding.workspace import WorkspaceError, WorkspaceManager
+from cowork.factory import worktrees as wt
+from cowork.factory.ask_records import Proposal
+from cowork.factory.git_worktree_list import checked_out_branches
+from cowork.factory.go_records import GoPick
+from cowork.factory.engine_branch_use import engine_branch_busy, engine_transfer, park_idle_engine
+from cowork.factory.models import (
+    AskRow, FactoryBranchLease, FactoryBranchWorktree, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow,
+    FactoryWorktree, FactoryWorktreePorts,
+)
+from cowork.factory.notifier import notifier_for
+from cowork.factory.records import confirm_session_worktrees
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.stop_commands import StopRequest, claim_stop
+from cowork.factory.work_item_contracts import (
+    CODE_FIRST_AGENTS, ConfirmedWorktree, FlowAgent, WorkItem, WorkItemRepository, public_work_item_id,
+)
+from cowork.factory.work_items import get_work_item_in_transaction, proposal_matches_checkouts, record_part_branch
+from cowork.factory.worktree_ports import acquire_ports, preview_ports, release_ports, saved_preview_ports, session_ports
+from cowork.factory.write_path import read_transaction, write_transaction
+
+logger = logging.getLogger(__name__)
+
+WRITERS = frozenset({"build", "debug", "review"})
+#: A holder in one of these states is between turns, so Start can stop it and take its folder.
+_TRANSFERABLE = frozenset({"idle", "stopped", "interrupted", "failed"})
+#: The most changed files the Start box lists for one repository.
+UNCOMMITTED_LIMIT = 20
+
+#: Why a branch's folder is unavailable. Only ``worktree_held`` names the agents that hold it.
+HeldCode = Literal["worktree_held", "holder_changed", "opening_changed", "worktree_not_acquired", "worktree_not_available"]
+
+
+class Holder(BaseModel):
+    #: The holding agents' names, never a session ID or a code.
+    held_by: str | None = None
+    holder_session_id: str | None = None
+    holder_busy: bool = False
+    #: The holder is idle but runs background tasks, which Start freezes with it.
+    holder_background: bool = False
+    #: When the only holder entered its current state.
+    holder_state_since: AwareDatetime | None = None
+
+
+class WorktreeHeld(Exception):
+    def __init__(self, code: HeldCode, holder: Holder | None = None):
+        super().__init__(code)
+        self.code = code
+        self.holder = holder or Holder()
+
+
+def _held(holder: Holder, fallback: HeldCode) -> WorktreeHeld:
+    """Name the holder when there is one, else say why the folder is unavailable."""
+    return WorktreeHeld("worktree_held" if holder.held_by or holder.holder_session_id else fallback, holder)
+
+
+class UncommittedFiles(BaseModel):
+    repo: str
+    paths: list[str]
+    #: How many changed files the list leaves out.
+    more: int = 0
+
+
+class WorktreePreview(Holder):
+    uncommitted: list[UncommittedFiles] = Field(default_factory=list)
+    ports: dict[str, int] = Field(default_factory=dict)
+
+
+class Authority(Holder):
+    authorized: bool
+
+
+@dataclass
+class Checkout:
+    resource: RepositoryResource
+    repository: WorkItemRepository
+    row: FactoryWorktree
+    branch: str
+    source_dirty: bool = False
+    new_folder: bool = False
+    new_branch_commit: str | None = None
+
+
+_locks_guard = threading.Lock()
+_locks: weakref.WeakValueDictionary[tuple[str, str], threading.RLock] = weakref.WeakValueDictionary()
+
+
+@contextmanager
+def branch_operation_lock(*, db_uri: str, work_item_id: str) -> Iterator[None]:
+    """Serialize a handover with new work on its predecessor, outside SQLite writes."""
+    with _locks_guard:
+        lock = _locks.setdefault((db_uri, work_item_id), threading.RLock())
+    with lock:
+        yield
+
+
+class BranchLease(BaseModel):
+    """One of a session's branch folders: the session's lease, the branch's tree and the folder."""
+
+    lease: FactoryBranchLease
+    tree: FactoryBranchWorktree
+    folder: FactoryWorktree
+
+
+def branch_leases(*, session: Session, session_id: str) -> list[BranchLease]:
+    return [BranchLease(lease=lease, tree=tree, folder=folder) for lease, tree, folder in session.exec(
+        select(FactoryBranchLease, FactoryBranchWorktree, FactoryWorktree)
+        .join(FactoryBranchWorktree, FactoryBranchLease.worktree_id == FactoryBranchWorktree.worktree_id)
+        .join(FactoryWorktree, FactoryBranchWorktree.worktree_id == FactoryWorktree.id)
+        .where(FactoryBranchLease.session_id == session_id)
+        .order_by(FactoryBranchLease.position)
+    ).all()]
+
+
+def _authorized(*, session: Session, session_id: str, leases: list[BranchLease]) -> bool:
+    if leases:
+        return all(entry.tree.holder_session_id == session_id and entry.folder.removed_at is None for entry in leases)
+    record = session.get(FactorySessionRecordRow, session_id)
+    return record is None or record.flow_agent not in WRITERS
+
+
+def has_branch_authority(*, session: Session, session_id: str) -> bool:
+    return _authorized(session=session, session_id=session_id, leases=branch_leases(session=session, session_id=session_id))
+
+
+def approved_writer(*, session: Session, session_id: str, flow_agent: str) -> bool:
+    """Whether the session is a code-writing agent that a go approved, which
+    starts only in the branch folders it holds."""
+    return flow_agent in WRITERS and session.exec(
+        select(AskRow.ask_id).where(AskRow.launch_session_id == session_id).limit(1)
+    ).first() is not None
+
+
+def _projection(session: Session, session_id: str) -> SessionProjection | None:
+    row = session.get(FactorySessionRow, session_id)
+    return SessionProjection.model_validate(row.projection) if row is not None else None
+
+
+def _holder(*, session: Session, db_uri: str | None, trees: Sequence[FactoryBranchWorktree], incoming: str | None) -> Holder:
+    """Who holds these trees besides ``incoming``. Without ``db_uri`` only the names are right: an engine's
+    running operation can't be seen, so ``holder_busy`` is only what the projection says."""
+    ids = sorted({t.holder_session_id for t in trees if t.holder_session_id and t.holder_session_id != incoming})
+    if not ids:
+        return Holder()
+    projections = [_projection(session, key) for key in ids]
+    known = [projection for projection in projections if projection is not None]
+    preparing = session.exec(select(FactoryBranchLease.session_id).where(
+        col(FactoryBranchLease.session_id).in_(ids),
+        col(FactoryBranchLease.confirmed).is_(False),
+        col(FactoryBranchLease.worktree_id).in_([tree.worktree_id for tree in trees]),
+    ).limit(1)).first()
+    return Holder(
+        held_by=", ".join(projection.name for projection in known) or None,
+        holder_session_id=ids[0] if len(ids) == 1 else None,
+        holder_busy=preparing is not None or len(ids) > 1 or len(known) < len(ids) or any(
+            projection.state not in _TRANSFERABLE
+            or (db_uri is not None and projection.harness == "codex_engine"
+                and engine_branch_busy(db_uri=db_uri, session_id=projection.session_id))
+            for projection in known
+        ),
+        holder_background=any(projection.background_tasks > 0 for projection in known),
+        holder_state_since=known[0].state_since if len(ids) == 1 and known else None,
+    )
+
+
+def _park_engine(*, db_uri: str, holder: Holder, expected: str | None) -> None:
+    if not holder.holder_session_id or holder.holder_session_id != expected or holder.holder_busy:
+        return
+    with read_transaction(db_uri=db_uri) as session:
+        projection = _projection(session, expected)
+    if projection is not None and projection.harness == "codex_engine":
+        try:
+            park_idle_engine(db_uri=db_uri, session_id=expected)
+        except StateConflict as exc:
+            raise _held(holder, "holder_changed") from exc
+
+
+@contextmanager
+def _handover(*, db_uri: str, holder: Holder, expected: str | None) -> Iterator[None]:
+    """Close the expected holder's idle engine and keep it from starting work until the transfer commits."""
+    stack = ExitStack()
+    try:
+        stack.enter_context(engine_transfer(db_uri=db_uri, session_id=expected))
+    except StateConflict as exc:
+        raise _held(holder, "holder_changed") from exc
+    with stack:
+        _park_engine(db_uri=db_uri, holder=holder, expected=expected)
+        yield
+
+
+def _stop_and_transfer(*, session: Session, db_uri: str, trees: Sequence[FactoryBranchWorktree], incoming: str,
+                       expected: str | None) -> None:
+    holder = _holder(session=session, db_uri=db_uri, trees=trees, incoming=incoming)
+    if holder.holder_busy or expected != holder.holder_session_id:
+        # Repeated prepare of the same session retains the original hand-off.
+        if all(tree.holder_session_id == incoming for tree in trees) and trees:
+            return
+        raise _held(holder, "holder_changed")
+    if holder.holder_session_id:
+        current = session.get(FactorySessionRow, holder.holder_session_id)
+        if current and current.projection["state"] == "idle":
+            claim_stop(session, current, request=StopRequest(session_id=current.session_id), ready_only=False, at=datetime.now(UTC))
+            if current.projection["state"] != "stopped":
+                raise _held(holder, "holder_changed")
+    for tree in trees:
+        tree.holder_session_id = incoming
+
+
+def authority(*, session: Session, db_uri: str, owner: str, session_id: str) -> Authority:
+    leases = branch_leases(session=session, session_id=session_id)
+    record = session.get(FactorySessionRow, session_id)
+    if (not record or record.user_id != owner) and (not leases or leases[0].folder.owner_user_id != owner):
+        raise wt.SessionNotFound
+    holder = _holder(session=session, db_uri=db_uri, trees=[entry.tree for entry in leases], incoming=session_id)
+    return Authority(**holder.model_dump(), authorized=_authorized(session=session, session_id=session_id, leases=leases))
+
+
+def check_branch_input(*, db_uri: str, session_id: str) -> None:
+    """Refuse work from a session that no longer holds its branch's folders.
+
+    This takes no lock: a hand-off and this check meet in ``engine_branch_use``.
+    """
+    with read_transaction(db_uri=db_uri) as session:
+        leases = branch_leases(session=session, session_id=session_id)
+        if leases:
+            projection = _projection(session, session_id)
+            if projection is not None and projection.state == "done":
+                raise WorktreeHeld("worktree_not_available")
+        if not _authorized(session=session, session_id=session_id, leases=leases):
+            raise WorktreeHeld("worktree_not_acquired")
+
+
+def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None) -> None:
+    with read_transaction(db_uri=db_uri) as session:
+        leases = branch_leases(session=session, session_id=session_id)
+        if not leases or leases[0].folder.owner_user_id != owner:
+            raise wt.SessionNotFound
+        item = public_work_item_id(leases[0].tree.work_item_id)
+    with branch_operation_lock(db_uri=db_uri, work_item_id=item):
+        with read_transaction(db_uri=db_uri) as reader:
+            _, leases = _resumable_leases(session=reader, session_id=session_id, owner=owner)
+            prior = authority(session=reader, db_uri=db_uri, owner=owner, session_id=session_id)
+            reader.expunge_all()
+        if prior.holder_busy or (not prior.authorized and prior.holder_session_id != expected):
+            raise _held(prior, "holder_changed")
+        for entry in leases:
+            verify_folder(manager=wt._manager(), row=entry.folder, branch=entry.tree.branch)
+        with _handover(db_uri=db_uri, holder=prior, expected=expected):
+            with write_transaction(db_uri=db_uri) as session:
+                _reacquire_in_transaction(session=session, db_uri=db_uri, session_id=session_id, owner=owner,
+                                          expected=expected)
+        notifier_for(db_uri=db_uri).publish()
+
+
+def _resumable_leases(*, session: Session, session_id: str, owner: str) -> tuple[FactorySessionRow, list[BranchLease]]:
+    leases = branch_leases(session=session, session_id=session_id)
+    row = session.get(FactorySessionRow, session_id)
+    if (not leases or not row or row.user_id != owner or row.projection["state"] not in {"stopped", "idle", "interrupted"}
+            or any(not entry.lease.confirmed or entry.folder.removed_at for entry in leases)):
+        raise WorktreeHeld("worktree_not_available")
+    if SessionProjection.model_validate(row.projection).engine_thread_deleted:
+        # Code refuses every turn of the agent, so it takes no branch back, and the agent that holds it now keeps
+        # it and is never stopped for it.
+        raise EngineRecordsDeleted()
+    item = get_work_item_in_transaction(session=session, owner_user_id=owner,
+                                        work_item_id=public_work_item_id(leases[0].tree.work_item_id))
+    if item.state not in {"draft", "in_progress"}:
+        raise WorktreeHeld("worktree_not_available")
+    return row, leases
+
+
+def _reacquire_in_transaction(*, session: Session, db_uri: str, session_id: str, owner: str, expected: str | None) -> None:
+    row, leases = _resumable_leases(session=session, session_id=session_id, owner=owner)
+    already_held = _authorized(session=session, session_id=session_id, leases=leases)
+    _stop_and_transfer(session=session, db_uri=db_uri, trees=[entry.tree for entry in leases], incoming=session_id,
+                       expected=expected)
+    if not already_held:
+        saved_ports = session.exec(select(FactoryWorktreePorts.key).where(
+            FactoryWorktreePorts.session_id == session_id,
+        )).first()
+        if saved_ports is None:
+            acquire_ports(session=session, code=wt._project(session, project_id=row.project_id).code,
+                          session_id=session_id, ask_id=None, opened_seq=None)
+        confirm(session=session, session_id=session_id, owner=owner, project_id=row.project_id,
+                work_item_id=public_work_item_id(leases[0].tree.work_item_id), reacquired=True)
+
+
+def confirm(*, session: Session, session_id: str, owner: str, project_id: str, work_item_id: str,
+            reacquired: bool = False) -> None:
+    leases = branch_leases(session=session, session_id=session_id)
+    if not leases or (not reacquired and all(entry.lease.confirmed for entry in leases)):
+        return
+    if not _authorized(session=session, session_id=session_id, leases=leases):
+        raise WorktreeHeld("worktree_not_acquired")
+    item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
+    repos = {repo.resource_id: repo.repo for repo in item.repositories}
+    reacquired_at = datetime.now(UTC) if reacquired else None
+    confirm_session_worktrees(
+        session=session, owner_user_id=owner, session_id=session_id, project_id=project_id, work_item_id=item.id,
+        assignments=[ConfirmedWorktree(repo=repos[entry.tree.resource_id], branch=entry.tree.branch,
+                                       confirmed_at=reacquired_at or entry.lease.acquired_at)
+                     for entry in leases], reacquired=reacquired,
+    )
+    for entry in leases:
+        entry.lease.confirmed = True
+
+
+def _opening(*, session: Session, item: WorkItem, flow_agent: FlowAgent, ask_id: str, opened_seq: int,
+             preparing: bool, part_label: str | None, session_id: str | None = None) -> None:
+    ask = session.get(AskRow, ask_id)
+    if (ask is None or ask.user_id != item.owner_user_id or ask.project_id != item.project_id or ask.work_item_id != item.id
+            or ask.opened_seq != opened_seq or ask.kind != "next_agent" or not ask.proposal
+            or item.state not in {"draft", "in_progress"}):
+        raise WorktreeHeld("opening_changed")
+    proposal = Proposal.model_validate(ask.proposal)
+    if proposal.flow_agent != flow_agent or proposal.part_label != part_label:
+        raise WorktreeHeld("opening_changed")
+    if preparing:
+        if ask.handoff is not None:
+            from cowork.factory.handoffs import current_flow_session
+            if (not proposal_matches_checkouts(proposal, item)
+                    or (ask.go_used_at is None and current_flow_session(session=session, item=item) != ask.session_id)):
+                raise WorktreeHeld("opening_changed")
+        record = session.get(FactorySessionRecordRow, session_id)
+        if (session.get(FactoryLaunchCancellation, session_id) is not None or
+                (record and (ask.launch_session_id != session_id or record.user_id != item.owner_user_id
+                             or record.project_id != item.project_id or record.work_item_id != item.id
+                             or record.flow_agent != flow_agent))):
+            raise WorktreeHeld("opening_changed")
+        if (ask.state != "answered" or ask.decision != "start" or ask.launch_session_id not in {None, session_id}
+                or not ask.go_pick or GoPick.model_validate(ask.go_pick).flow_agent != flow_agent):
+            raise WorktreeHeld("opening_changed")
+    elif ask.state not in {"open", "answered"} or (ask.state == "answered" and ask.decision != "start"):
+        raise WorktreeHeld("opening_changed")
+
+
+def _selection(*, item: WorkItem, flow_agent: FlowAgent, part_label: str | None) -> tuple[str | None, list[WorkItemRepository]]:
+    if flow_agent not in WRITERS:
+        raise wt.WorktreeRefused("checkout_failed", "This agent uses a detached worktree")
+    if part_label is None:
+        return item.branch, item.repositories
+    part = next((entry for entry in item.parts if entry.label == part_label), None)
+    if (flow_agent != "build" or part is None or not part.repository_ids
+            or (item.repositories and not set(part.repository_ids).issubset(repo.resource_id for repo in item.repositories))):
+        raise wt.WorktreeRefused("checkout_failed", "Build's part must name repositories selected for the work item")
+    branch = f"{item.branch}-{part_label}" if item.branch else None
+    if (branch and not is_valid_branch_name(branch)) or part.branch not in (None, branch):
+        raise wt.WorktreeRefused("branch_taken", "The part does not match its work item's branch")
+    return branch, [repo for repo in item.repositories if repo.resource_id in part.repository_ids]
+
+
+def _local_branch(branch: str) -> str:
+    """The full name of the checkout's own branch ``branch``. A writer's new folder checks out that branch, and a
+    Build part's new branch starts at the work item's branch."""
+    return f"refs/heads/{branch}"
+
+
+class WriterStart(BaseModel):
+    """Where a writer starts in its first repository: the branch's folder when it is there, or else a new
+    worktree of the repository's checkout made at ``ref``."""
+
+    repository: WorkItemRepository
+    #: The branch's folder as it is now, uncommitted files included, which the writer inherits.
+    folder: str | None = None
+    #: The ref the new worktree starts at: the full name of the checkout's own branch that ``prepare`` checks out
+    #: or starts a part's branch at, or, before the branch step, the base branch's name, which resolves as
+    #: ``WorkspaceManager.branch_revision`` resolves it.
+    ref: str | None = None
+
+
+def writer_start(*, session: Session, item: WorkItem, flow_agent: FlowAgent, part_label: str | None) -> WriterStart | None:
+    """Where ``prepare`` would put a writer in its first repository if it ran after the writer's Start, read from
+    the database alone, with no Git and no lock. ``item`` is the work item as Start's branch step leaves it, so a
+    work item with no repository passes the ones its branch step takes.
+
+    Before Build's or Debug's branch step makes the work item's branch in that repository, the ref is the
+    repository's base branch, where the branch step makes it. With a remote, the branch step starts at the base
+    branch as it fetches it from that remote then, which can be ahead of the checkout's own base branch. None
+    when ``prepare`` would refuse for want of a repository or of the work item's branch.
+    """
+    try:
+        branch, repos = _selection(item=item, flow_agent=flow_agent, part_label=part_label)
+    except wt.WorktreeRefused:
+        return None
+    if not repos:
+        return None
+    first = repos[0]
+    pair = _trees(session=session, item=item, branch=branch, repos=[first]).get(first.resource_id) if branch else None
+    if pair is not None and pair[1].removed_at is None:
+        return WriterStart(repository=first, folder=pair[1].path)
+    if pair is not None:
+        # Prepare adds a removed folder back on the branch it held.
+        return WriterStart(repository=first, ref=_local_branch(branch))
+    if flow_agent not in CODE_FIRST_AGENTS:
+        # Review runs no branch step, so prepare checks out the work item's branch, and refuses with none.
+        return WriterStart(repository=first, ref=_local_branch(branch)) if branch else None
+    if item.branch is None or first.branch_created_at is None:
+        return WriterStart(repository=first, ref=first.base_branch)
+    # Build's or Debug's folder checks out the work item's branch, and a Build part's new branch starts there.
+    return WriterStart(repository=first, ref=_local_branch(item.branch))
+
+
+def _trees(*, session: Session, item: WorkItem, branch: str | None, repos: list[WorkItemRepository]):
+    pairs = session.exec(
+        select(FactoryBranchWorktree, FactoryWorktree)
+        .join(FactoryWorktree, FactoryBranchWorktree.worktree_id == FactoryWorktree.id)
+        .where(FactoryBranchWorktree.work_item_id == wt._row_number(item), FactoryBranchWorktree.branch == branch,
+               col(FactoryBranchWorktree.resource_id).in_([repo.resource_id for repo in repos]))
+    ).all()
+    return {tree.resource_id: (tree, row) for tree, row in pairs}
+
+
+def _registered_paths(*, manager: WorkspaceManager, source: Path, branch: str) -> set[Path]:
+    listing = manager.git.run(source, "worktree", "list", "--porcelain", "-z").stdout
+    return set(checked_out_branches(listing).get(branch, []))
+
+
+def verify_folder(*, manager: WorkspaceManager, row: FactoryWorktree, branch: str) -> Path:
+    if not row.resource_id or not row.source_path:
+        raise wt.WorktreeRefused("checkout_failed", "Incomplete branch worktree")
+    expected = wt._workspaces_root(manager) / row.session_id / row.resource_id
+    actual = Path(row.path)
+    if actual.resolve() != expected or not actual.is_dir() or row.removed_at:
+        raise wt.WorktreeRefused("checkout_failed", "The branch's working folder is unavailable")
+    # A checkout replaced by another repository must not grant access to that repository's files.
+    source = Path(row.source_path)
+    common = manager.git.run(source, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    root = manager.git.run(actual, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
+                           check=False)
+    current = manager.git.run(actual, "symbolic-ref", "--quiet", "HEAD", check=False)
+    if (root.returncode or list(map(Path, root.stdout.splitlines())) != [expected, Path(common)]
+            or current.stdout.strip() != f"refs/heads/{branch}"):
+        raise wt.WorktreeRefused("checkout_failed", "The working folder no longer holds its recorded branch")
+    if expected not in _registered_paths(manager=manager, source=source, branch=branch):
+        raise wt.WorktreeRefused("checkout_failed", "The working folder no longer holds its recorded branch")
+    return actual
+
+
+def _paths(*, manager: WorkspaceManager, row: FactoryWorktree, branch: str) -> list[str]:
+    return manager.source_change_paths(verify_folder(manager=manager, row=row, branch=branch))
+
+
+def preview(*, db_uri: str, owner: str, work_item_id: str, ask_id: str, opened_seq: int,
+            flow_agent: FlowAgent, part_label: str | None) -> WorktreePreview:
+    """What Start would take over. The Start box asks often, so this holds no branch lock, writes only to
+    save new port numbers, and runs Git outside every transaction."""
+    with read_transaction(db_uri=db_uri) as session:
+        item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
+        _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
+                 preparing=False, part_label=part_label)
+        branch, repos = _selection(item=item, flow_agent=flow_agent, part_label=part_label)
+        pairs = _trees(session=session, item=item, branch=branch, repos=repos)
+        # An unlaunched prepare can be retried after a crash or lost response.
+        # A different session still encounters its exclusive lease at prepare.
+        own_reservation = session.exec(
+            select(FactoryBranchLease.session_id).join(
+                FactoryBranchWorktree, FactoryBranchWorktree.worktree_id == FactoryBranchLease.worktree_id,
+            ).where(FactoryBranchLease.ask_id == ask_id, FactoryBranchLease.opened_seq == opened_seq,
+                    FactoryBranchWorktree.holder_session_id == FactoryBranchLease.session_id,
+                    col(FactoryBranchLease.confirmed).is_(False)).limit(1)
+        ).first()
+        holder = _holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()], incoming=own_reservation)
+        code = wt._project(session, project_id=item.project_id).code
+        ports = saved_preview_ports(session=session, code=code, ask_id=ask_id, opened_seq=opened_seq, part_label=part_label)
+        folders = [(repo.repo, pairs[repo.resource_id][1]) for repo in repos
+                   if repo.resource_id in pairs and pairs[repo.resource_id][1].removed_at is None]
+        session.expunge_all()
+    if ports is None:
+        with write_transaction(db_uri=db_uri) as session:
+            item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
+            _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
+                     preparing=False, part_label=part_label)
+            ports = preview_ports(session=session, code=code, ask_id=ask_id, opened_seq=opened_seq, part_label=part_label)
+    uncommitted = []
+    for repo, folder in folders:
+        if paths := _paths(manager=wt._manager(), row=folder, branch=branch):
+            uncommitted.append(UncommittedFiles(repo=repo, paths=paths[:UNCOMMITTED_LIMIT],
+                                                more=max(0, len(paths) - UNCOMMITTED_LIMIT)))
+    return WorktreePreview(**holder.model_dump(), uncommitted=uncommitted, ports=ports)
+
+
+def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, repository: WorkItemRepository,
+              resource: RepositoryResource, branch: str, part: bool, position: int, removed: FactoryWorktree | None = None) -> Checkout:
+    problem = wt.checkout_problem(resource)
+    if problem:
+        raise wt.WorktreeRefused("checkout_failed", problem)
+    if resource.local_path is None or not item.branch:
+        raise wt.WorktreeRefused("checkout_failed", "The work item's branch or repository folder is missing")
+    info = manager.inspect(resource.local_path)
+    if not info.repository_root:
+        raise wt.WorktreeRefused("checkout_failed", "The selected Project folder is not a Git checkout")
+    source = Path(info.repository_root)
+    # This private identity is stable even if the sidecar exits after git worktree add
+    # but before its row commits. A retry verifies and adopts only that exact checkout.
+    key = "bw_" + hashlib.sha256("\0".join((db_uri, item.owner_user_id, item.id, resource.id, branch)).encode()).hexdigest()
+    root = wt._workspaces_root(manager)
+    wt._private_folders("factory", "worktrees", "workspaces", key)
+    folder = root / key / resource.id
+    if not wt.is_child_name(resource.id) or folder.parent.resolve() != root / key:
+        raise wt.WorktreeRefused("checkout_failed", "The branch's working folder is unavailable")
+    revision = manager.git.run(source, "rev-parse", "--verify", f"refs/heads/{item.branch}^{{commit}}", check=False)
+    if revision.returncode:
+        raise wt.WorktreeRefused("base_branch_missing", wt.git_failure(revision))
+    row = FactoryWorktree(public_id=wt._new_public_id(), owner_user_id=item.owner_user_id, session_id=key,
+                          work_item_id=wt._row_number(item), position=position, kind="worktree", resource_id=resource.id,
+                          source_path=str(source), path=str(folder), commit=revision.stdout.strip(),
+                          base_branch=repository.base_branch, created_at=datetime.now(UTC))
+    if removed is not None:
+        if row.path != removed.path or removed.session_id != key or row.source_path != removed.source_path:
+            raise wt.WorktreeRefused("checkout_failed", "The branch's recorded checkout has moved")
+        row.public_id, row.id = removed.public_id, removed.id
+    result = Checkout(resource=resource, repository=repository, row=row, branch=branch, source_dirty=info.dirty)
+    if os.path.lexists(folder):
+        _paths(manager=manager, row=row, branch=branch)
+        row.commit = manager.git.run(folder, "rev-parse", "--verify", "HEAD").stdout.strip()
+        return result
+    create_part = part and removed is None
+    if create_part:
+        existing = manager.git.run(source, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
+        if existing.returncode == 0:
+            raise wt.WorktreeRefused("branch_taken", f"Branch {branch} already exists outside this part's worktree")
+    added = manager.git.run(source, "worktree", "add", *(("-b", branch) if create_part else ()), "--", str(folder),
+                            _local_branch(item.branch) if create_part else branch, check=False)
+    if added.returncode:
+        registered = _registered_paths(manager=manager, source=source, branch=branch)
+        other = registered - {folder}
+        # A failed checkout hook can leave its new folder/branch registered.
+        owned_branch = folder in registered
+        if os.path.lexists(folder) or owned_branch:
+            wt._discard(manager, session_id=key, name=resource.id, source_path=str(source), path=str(folder))
+        if create_part and owned_branch and not other:
+            manager.git.run(source, "update-ref", "-d", f"refs/heads/{branch}", row.commit, check=False)
+        raise wt.WorktreeRefused("branch_taken" if other else "checkout_failed", wt.git_failure(added))
+    result.new_folder = True
+    result.new_branch_commit = row.commit if create_part else None
+    try:
+        folder.chmod(0o700)
+        row.commit = manager.git.run(folder, "rev-parse", "--verify", "HEAD").stdout.strip()
+    except Exception:
+        _compensate(manager=manager, made=[result])
+        raise
+    return result
+
+
+def _compensate(*, manager: WorkspaceManager, made: list[Checkout]) -> None:
+    for checkout in reversed(made):
+        if not checkout.new_folder:
+            continue
+        row = checkout.row
+        wt._undo(manager, session_id=row.session_id, made=[
+            wt._MadeFolder(name=checkout.resource.id, checkout=row.source_path, path=row.path),
+        ])
+        if checkout.new_branch_commit:
+            source = Path(row.source_path)
+            try:
+                if not _registered_paths(manager=manager, source=source, branch=checkout.branch):
+                    manager.git.run(source, "update-ref", "-d", f"refs/heads/{checkout.branch}", checkout.new_branch_commit)
+            except (WorkspaceError, OSError):
+                logger.warning("Could not remove the unassigned part branch", extra={"branch": checkout.branch}, exc_info=True)
+
+
+def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow_agent: FlowAgent, part_label: str | None,
+            ask_id: str, opened_seq: int, expected: str | None, environment: dict[str, str], retry_setup: bool) -> wt.PreparedFolders:
+    manager = wt._manager()
+    deadline = wt._setup_deadline()
+    with wt.session_worktree_lock(session_id):
+        with branch_operation_lock(db_uri=db_uri, work_item_id=work_item_id):
+            with read_transaction(db_uri=db_uri) as session:
+                item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
+                _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
+                         preparing=True, part_label=part_label, session_id=session_id)
+                branch, repos = _selection(item=item, flow_agent=flow_agent, part_label=part_label)
+                project = wt._project(session, project_id=item.project_id)
+                if not repos:
+                    # Since a work item can run in a Project's plain folders, name why a writer can't.
+                    remote = item.repositories or project.remote_repositories()
+                    raise wt.WorktreeRefused("no_repository_selected" if remote else "no_remote_repository", None)
+                if not branch or not item.branch or not is_valid_branch_name(branch):
+                    raise wt.WorktreeRefused("base_branch_missing", "The work item's branch is missing")
+                pairs = _trees(session=session, item=item, branch=branch, repos=repos)
+                code = project.code
+                leases = branch_leases(session=session, session_id=session_id)
+                if wt._session_rows(session, owner_user_id=owner, session_id=session_id):
+                    raise wt.WorktreeRefused("checkout_failed", "The session already uses a detached workspace")
+                if leases and (len(leases) != len(repos) or any(
+                    entry.lease.ask_id != ask_id or entry.lease.opened_seq != opened_seq or entry.tree.branch != branch
+                    or entry.folder.work_item_id != wt._row_number(item) or entry.folder.resource_id != repo.resource_id
+                    for entry, repo in zip(leases, repos, strict=True)
+                )):
+                    raise wt.WorktreeRefused("checkout_failed", "The session's workspace selection has changed")
+                held = _holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()], incoming=session_id)
+                if leases and any(entry.lease.confirmed and entry.tree.holder_session_id != session_id for entry in leases):
+                    raise _held(held, "worktree_not_acquired")
+                if held.holder_busy or (held.holder_session_id != expected and not leases):
+                    raise _held(held, "holder_changed")
+                session.expunge_all()
+            resources = wt._repositories(code)
+            made: list[Checkout] = []
+            ordered: list[Checkout] = []
+            dirty: dict[str, list[str]] = {}
+            try:
+                for position, repo in enumerate(repos):
+                    resource = resources.get(repo.resource_id)
+                    if resource is None:
+                        raise wt.WorktreeRefused("checkout_failed", "The work item's repository is no longer in the Project")
+                    pair = pairs.get(repo.resource_id)
+                    if pair and pair[1].removed_at is None:
+                        _, row = pair
+                        dirty[repo.resource_id] = _paths(manager=manager, row=row, branch=branch)
+                        checkout = Checkout(resource=resource, repository=repo, row=row, branch=branch,
+                                            source_dirty=wt._source_dirty(manager, row.source_path))
+                    else:
+                        checkout = _checkout(manager=manager, db_uri=db_uri, item=item, repository=repo, resource=resource,
+                                             branch=branch, part=part_label is not None, position=position,
+                                             removed=pair[1] if pair else None)
+                        made.append(checkout)
+                    ordered.append(checkout)
+                with _handover(db_uri=db_uri, holder=held, expected=expected), write_transaction(db_uri=db_uri) as session:
+                    item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
+                    _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
+                             preparing=True, part_label=part_label, session_id=session_id)
+                    if _selection(item=item, flow_agent=flow_agent, part_label=part_label) != (branch, repos):
+                        raise WorktreeHeld("opening_changed")
+                    pairs = _trees(session=session, item=item, branch=branch, repos=repos)
+                    trees = [tree for tree, _ in pairs.values()]
+                    _stop_and_transfer(session=session, db_uri=db_uri, trees=trees, incoming=session_id, expected=expected)
+                    ports = acquire_ports(session=session, code=code, session_id=session_id, ask_id=ask_id,
+                                          opened_seq=opened_seq, part_label=part_label)
+                    if part_label is not None:
+                        record_part_branch(session=session, item=item, label=part_label, branch=branch)
+                    now = datetime.now(UTC)
+                    for pos, checkout in enumerate(ordered):
+                        row = checkout.row
+                        if row.id is None:
+                            session.add(row)
+                            session.flush()
+                            session.add(FactoryBranchWorktree(worktree_id=row.id, work_item_id=wt._row_number(item),
+                                                             resource_id=checkout.resource.id, branch=branch,
+                                                             holder_session_id=session_id))
+                            session.flush()
+                        elif pairs[checkout.resource.id][1].removed_at is not None:
+                            stored = pairs[checkout.resource.id][1]
+                            stored.removed_at, stored.prepared_at, stored.setup = None, None, None
+                            stored.commit = row.commit
+                        if session.get(FactoryBranchLease, (session_id, row.id)) is None:
+                            session.add(FactoryBranchLease(session_id=session_id, worktree_id=row.id, position=pos,
+                                                          ask_id=ask_id, opened_seq=opened_seq, acquired_at=now))
+            except BaseException:
+                # The opening keeps its previewed ports, so Retry offers the numbers the user saw.
+                _compensate(manager=manager, made=made)
+                raise
+        notifier_for(db_uri=db_uri).publish()
+        targets = [wt._Target(row=c.row, resource=c.resource) for c in ordered
+                   if c.row.prepared_at is None or (retry_setup and c.row.setup and not wt.SetupResult.model_validate_json(c.row.setup).ok)]
+        if targets:
+            try:
+                setup = wt._prepare(db_uri=db_uri, manager=manager, code=code, targets=targets, environment=environment,
+                                    deadline=deadline, ports=ports)
+            except Exception:
+                with write_transaction(db_uri=db_uri) as session:
+                    release_in_transaction(session=session, session_id=session_id, owner=owner)
+                raise
+        else:
+            # The same reservation keeps its failed setup until the user chooses Start anyway or Retry.
+            setup = wt._last_setup([c.row for c in ordered])
+            if setup and setup.ok and not leases:
+                setup = None
+        return wt.PreparedFolders(ports=ports, setup=setup, worktrees=[
+            wt.WorktreeEntry(worktree_id=c.row.public_id, path=c.row.path, resource_id=c.resource.id,
+                             commit=c.row.commit, source_dirty=c.source_dirty, reused=c.resource.id in dirty,
+                             uncommitted=dirty.get(c.resource.id, [])) for c in ordered
+        ])
+
+
+def release_in_transaction(*, session: Session, session_id: str, owner: str) -> bool:
+    leases = branch_leases(session=session, session_id=session_id)
+    if not leases or leases[0].folder.owner_user_id != owner:
+        return False
+    for entry in leases:
+        if entry.tree.holder_session_id == session_id:
+            entry.tree.holder_session_id = None
+    release_ports(session=session, session_id=session_id)
+    return True
+
+
+def session_folders(*, session: Session, session_id: str, owner: str) -> list[BranchLease]:
+    leases = branch_leases(session=session, session_id=session_id)
+    if any(entry.folder.owner_user_id != owner for entry in leases):
+        raise wt.SessionNotFound
+    if leases and not _authorized(session=session, session_id=session_id, leases=leases):
+        held = _holder(session=session, db_uri=None, trees=[entry.tree for entry in leases], incoming=session_id)
+        raise _held(held, "worktree_not_acquired")
+    return leases
+
+
+def restored_folders(*, db_uri: str, owner: str, session_id: str) -> wt.PreparedFolders | None:
+    with read_transaction(db_uri=db_uri) as session:
+        folders = session_folders(session=session, session_id=session_id, owner=owner)
+        if not folders:
+            return None
+        ports = session_ports(session=session, session_id=session_id)
+        session.expunge_all()
+    return wt.PreparedFolders(ports=ports, setup=None, worktrees=[
+        wt.WorktreeEntry(worktree_id=entry.folder.public_id, path=entry.folder.path, resource_id=entry.folder.resource_id,
+                         commit=entry.folder.commit, reused=True,
+                         source_dirty=wt._source_dirty(wt._manager(), entry.folder.source_path),
+                         uncommitted=_paths(manager=wt._manager(), row=entry.folder, branch=entry.tree.branch))
+        for entry in folders
+    ])
+
+
+def remove_branch_folder(*, db_uri: str, owner: str, worktree_id: str, item_id: int) -> bool:
+    with branch_operation_lock(db_uri=db_uri, work_item_id=public_work_item_id(item_id)):
+        with read_transaction(db_uri=db_uri) as session:
+            row = session.exec(select(FactoryWorktree).where(FactoryWorktree.public_id == worktree_id)).one_or_none()
+            if not row or row.owner_user_id != owner:
+                raise wt.WorktreeNotFound
+            tree = session.get(FactoryBranchWorktree, row.id)
+            if tree is None:
+                raise wt.WorktreeNotFound
+            if tree.holder_session_id:
+                raise _held(_holder(session=session, db_uri=None, trees=[tree], incoming=None), "worktree_held")
+            if row.removed_at:
+                return True
+            session.expunge(row)
+        wt._remove(wt._manager(), row)
+        wt._mark_removed(db_uri=db_uri, row=row)
+        return True

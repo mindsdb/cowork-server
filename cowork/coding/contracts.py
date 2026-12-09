@@ -4,9 +4,10 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from cowork.coding.redaction import redact_text, sanitize
+from cowork.factory.input_contracts import EngineSubmission, SubmittedInput
 from cowork.coding.questions import PendingQuestion
 from cowork.coding.repository_setup_models import TaskRepositorySetup
 
@@ -275,7 +276,57 @@ class PendingApproval(BaseModel):
     risk: str
     scope: str
     allow_session: bool = False
+    #: Approving runs ``detail`` as written and nothing else (``runs_only_the_command``).
+    command_only: bool = False
     created_at: datetime = Field(default_factory=utc_now)
+
+
+#: The titles of Code's records that open and close an engine approval or
+#: question, and of the marker a Stop writes before it cancels them. The
+#: Factory's engine adapter reads them (cowork/factory/engine_capture.py).
+ANSWER_NEEDED = "Answer needed"
+YOUR_ANSWERS = "Your answers"
+QUESTION_CANCELLED = "Question cancelled"
+APPROVAL_RESOLVED = "Approval resolved"
+STOPPING_TASK = "Stopping task"
+
+
+class ApprovalRecordData(BaseModel):
+    """The data of Code's records of one engine approval.
+
+    The pending record describes the request. The closing record carries the
+    decision, or the status of a close: "expired", "withdrawn" or "failed"
+    when no one decided, and "cancelled" on Stop's own deny.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    approval_id: str = Field(alias="approvalId")
+    kind: str | None = None
+    cwd: str | None = None
+    risk: str | None = None
+    scope: str | None = None
+    allow_session: bool | None = Field(default=None, alias="allowSession")
+    command_only: bool | None = Field(default=None, alias="commandOnly")
+    decision: str | None = None
+    status: str | None = None
+
+    def record(self) -> dict:
+        """The record's data, with only the fields its writer set."""
+        return self.model_dump(by_alias=True, exclude_unset=True)
+
+
+class QuestionRecordData(BaseModel):
+    """The data of Code's records of one engine question; ``status`` is "expired" when the broker's own timer canceled it."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    question_id: str = Field(alias="questionId")
+    status: str | None = None
+
+    def record(self) -> dict:
+        """The record's data, with only the fields its writer set."""
+        return self.model_dump(by_alias=True, exclude_unset=True)
 
 
 class InputReference(BaseModel):
@@ -300,6 +351,7 @@ class InputReference(BaseModel):
 
 
 class QueuedInstruction(BaseModel):
+    factory_input: EngineSubmission | None = None
     id: str
     prompt: str = Field(min_length=1, max_length=200_000)
     attachments: list[InputReference] = Field(default_factory=list, max_length=20)
@@ -316,6 +368,7 @@ class TaskWorkspace(BaseModel):
     base_revision: str | None = None
     base_branch: str | None = None
     task_branch: str | None = None
+    reused_task_branch: bool = Field(default=False, exclude_if=lambda reused: not reused)
     source_dirty: bool = False
 
 
@@ -325,6 +378,7 @@ class SourceComment(BaseModel):
     body: str = Field(default="", max_length=20_000)
     url: str = Field(default="", max_length=8_192)
     created_at: str = Field(default="", max_length=120)
+    body_truncated: bool = Field(default=False, exclude=True)
 
 
 class SourceAttachment(BaseModel):
@@ -345,6 +399,9 @@ class SourceContext(BaseModel):
     author: str = Field(default="", max_length=512)
     comments: list[SourceComment] = Field(default_factory=list, max_length=100)
     attachments: list[SourceAttachment] = Field(default_factory=list, max_length=100)
+    # Factory reports bounded provider reads. Existing Code response models omit these internal flags.
+    comments_truncated: bool = Field(default=False, exclude=True)
+    body_truncated: bool = Field(default=False, exclude=True)
 
 
 class DeliveryRecord(BaseModel):
@@ -397,6 +454,10 @@ class ResolvedSkill(BaseModel):
     version: str | None = None
     content_hash: str
 
+    @property
+    def factory_snapshot(self) -> bool:
+        return self.origin == "built_in" and self.id == f"factory:{self.name}"
+
 
 class TerminalTab(BaseModel):
     id: str = Field(min_length=1, max_length=128)
@@ -414,7 +475,21 @@ class TerminalTab(BaseModel):
         return label
 
 
+def task_runs_only_here(task_mode: TaskMode, *, factory_owned: bool) -> bool:
+    """Plan mode and a Factory agent work only in a workspace on this computer."""
+    return task_mode == "plan" or factory_owned
+
+
+def local_only_reason(task_mode: TaskMode) -> str:
+    """Who a this-computer-only refusal names: Plan mode, or else the Factory agent."""
+    return "Plan mode" if task_mode == "plan" else "A Factory agent"
+
+
 class CodingSession(BaseModel):
+    # Set only by the desktop Factory launcher. A stored task predating it is direct.
+    factory_owned: bool = False
+    # Set by the Factory launcher for an agent that writes no code: its Read only can't change.
+    factory_reads_only: bool = False
     schema_version: int = SCHEMA_VERSION
     id: str
     title: str
@@ -456,7 +531,8 @@ class CodingSession(BaseModel):
     computer_status: Literal["online", "offline", "draining"] | None = None
     computer_is_local: bool = True
     task_capabilities: TaskCapabilities = Field(default_factory=TaskCapabilities)
-    resource_ids: list[str] = Field(default_factory=list, max_length=64)
+    # A full-project snapshot can contain more resources than an explicit selection.
+    resource_ids: list[str] = Field(default_factory=list)
     scope_all_project_resources: bool = True
     runtime_epoch: int = Field(default=1, ge=1)
     project_id: str | None = None
@@ -506,6 +582,10 @@ class CodingSession(BaseModel):
     event_count: int = 0
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+
+    @property
+    def runs_only_here(self) -> bool:
+        return task_runs_only_here(self.task_mode, factory_owned=self.factory_owned)
 
 
 class WorkspaceInspection(BaseModel):
@@ -658,8 +738,13 @@ class SessionRecoverRequest(BaseModel):
 
 
 class TurnRequest(BaseModel):
+    factory_input: SubmittedInput | None = None
     prompt: str = Field(min_length=1, max_length=200_000)
     attachments: list[InputReference] = Field(default_factory=list, max_length=20)
+
+
+class CancelTurnRequest(BaseModel):
+    expected_turn_id: str = Field(min_length=1)
 
 
 class ModeTurnRequest(TurnRequest):

@@ -1,0 +1,432 @@
+"""The Library tray's records and route bodies.
+
+A note holds one anchored passage on a page and the user's words about it. A
+send carries a page's notes to the page's writer, which desktop main types
+into the writer's terminal as the user's own input. cowork's
+``src/shared/factory-contract.ts`` mirrors every literal and body here under
+the same names, and a test on each side pins them.
+"""
+
+from typing import Literal, Self
+from uuid import UUID
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+from cowork.factory.contract import TRAY_LINE_MAX, TRAY_NOTE_MAX_CHARS, TRAY_RECENT_PROMPTS, TRAY_SEND_MAX_NOTES
+from cowork.factory.library_contracts import Anchor
+
+#: Where a send stands. ``read`` is recorded when the writer's UserPromptSubmit
+#: holds the send's whole message, and the tray shows the writer working on the notes for
+#: it, with no line of its own. ``next_step`` is a send typed while the writer
+#: worked, which Claude Code passes on at its next step: a send whose whole
+#: message arrived in a queued prompt stays ``next_step`` until that prompt's
+#: queue drains. ``returned`` is a send desktop main didn't type, or one the
+#: user took back: its notes are back in the tray, and ``reason`` says why.
+TraySendState = Literal["sending", "typed", "next_step", "read", "answered", "returned", "resolved"]
+
+#: The states the tray's Sent tab counts and lists as open.
+TRAY_OPEN_STATES: frozenset[TraySendState] = frozenset({"sending", "typed", "next_step", "read", "answered"})
+
+#: Why a send typed nothing. The window turns each code into its own words.
+#: ``stale_passage``, ``no_writer`` and ``harness_not_supported`` are 422
+#: refusals of the send; the others return the notes to the tray.
+TrayReason = Literal[
+    # The writer waits on the user.
+    "needs_you",
+    # The writer's state takes no typed input yet, or its hooks don't reach
+    # the sidecar, so its state can't be trusted.
+    "no_input_state",
+    # The user stopped the writer.
+    "stopped",
+    # The user pressed a printable key in the writer's tab since its last
+    # prompt, or while the send typed.
+    "unsent_text",
+    # The writer's terminal is gone.
+    "tab_gone",
+    "stale_passage",
+    "no_writer",
+    "harness_not_supported",
+    # The writer's input holds what Cowork must not type after: a shell or
+    # slash command line, a recalled or taken-back line, an open menu, or
+    # words a stopped send left. Send anyway is not offered.
+    "input_not_clear",
+    # Cowork lost track of the send: desktop main typed nothing after the
+    # answer, no delivery report came in time, the writer's launch ended
+    # or relaunched before a prompt read the typed message or its queue
+    # drained, or a records delete of the writer removed the prompts and
+    # turns an unanswered send waited on.
+    "not_delivered",
+    # The user's Up or Ctrl+P took the queued message back into the
+    # writer's input before its queue drained, or less than
+    # TRAY_DRAIN_MARGIN_SECONDS after the drain the sidecar saw, or the
+    # writer's input box held Cowork's message again (``restored``).
+    "taken_back",
+    # Factory paused the writer: Factory froze its tab, or a code writer's
+    # worktree authority is not authorized or did not answer. Desktop main
+    # types nothing. Keys of the user's that still wait to reach the tab hold
+    # the send as ``input_not_clear`` instead.
+    "writer_paused",
+    # The user took the send back with Back to tray. The sidecar closed it
+    # for good, so the writer may get the notes twice if it already read the
+    # message.
+    "taken_back_by_user",
+    # A UserPromptSubmit hook of the user's own answered ``{"continue":
+    # false}`` for Cowork's message, and Claude Code drew "Operation stopped
+    # by hook" instead of running it (``TrayTakeBackEvidence`` ``stopped``).
+    # Claude Code keeps the stopped prompt in the writer's conversation, so
+    # the writer still has the message and may act on these notes, and
+    # sending them again may give it them twice. The sidecar closes the send
+    # for good, as Back to tray does.
+    "stopped_by_hook",
+    # The writer's tab already has as many open sends, the ones the Sent tab
+    # lists with Resolve and Back to tray, as desktop main allows for one tab;
+    # Resolve or Back to tray on one of them in the Sent tab frees one.
+    "open_sends_limit",
+]
+
+#: The returned sends a resubmit of Cowork's message may still read
+#: (``TraySendRow.closed`` is false for them while the writer's launch that
+#: returned them runs): the user's key or a restore put the message back in
+#: the input, and the user can submit it again. Such a send closes for good
+#: once a newer send to the same writer carries any of its notes, or when the
+#: writer holds more than ``TRAY_REOPENABLE_KEPT`` of them, oldest first.
+#: Every other return closes the send for good.
+TRAY_REOPENABLE_REASONS: frozenset[TrayReason] = frozenset({"taken_back"})
+
+#: The most returned sends that may still read (``TRAY_REOPENABLE_REASONS``)
+#: one writer's launch keeps open; the oldest closes for good first.
+TRAY_REOPENABLE_KEPT = 10
+
+#: The reasons desktop main reports with a ``queued`` delivery. ``needs_you``
+#: and ``no_input_state`` come from the agent list's fresh read just before
+#: Cowork types: the writer waits on the user, or the list reads it busy while
+#: the sidecar's answer said idle. ``writer_paused`` comes from the tab's own
+#: state: Factory froze it, or a code writer's worktree authority is not
+#: authorized or did not answer. ``open_sends_limit`` holds a send that would
+#: take the tab past the open sends desktop main allows for one tab, counting
+#: only the sends in ``TRAY_OPEN_STATES``, which the Sent tab lists with
+#: Resolve and Back to tray. A returned send that may still read never
+#: counts: at most ``TRAY_REOPENABLE_KEPT`` of them stay open per writer.
+TrayQueuedReason = Literal[
+    "unsent_text", "input_not_clear", "not_delivered", "needs_you", "no_input_state", "writer_paused",
+    "open_sends_limit",
+]
+
+#: What the writer's screen showed of its turn just before desktop main asked
+#: for a send. ``idle`` only on a positive idle sign, such as "? for
+#: shortcuts" in a normal-mode footer under an empty input, or the finished
+#: turn's row right above the input box. ``working`` only on a positive
+#: running sign. Desktop main sends no screen read when the screen can't
+#: tell, as during a streamed reply in a vim launch or with a draft in the
+#: input.
+TrayScreenTurn = Literal["idle", "working"]
+
+#: What the screen showed at the user's take-back key (``TrayDelivery.evidence``).
+#: ``queued``: Cowork's message still showed queued under the running turn,
+#: as its queued rows or "Press up to edit queued messages". ``fresh``: the
+#: screen showed nothing of the turn after Cowork's prompt, no text row and
+#: no tool row, so the key put the prompt back in the input. Desktop main
+#: reads both with Cowork's known message text marking where its prompt
+#: entry starts and ends. ``restored``: the writer's input box newly holds
+#: Cowork's message, outside a "History n/m" label: its first line, a note's
+#: line, its last line, or a placeholder of one of its pasted parts. Desktop
+#: main watches the box from the send's ``written`` report until the send
+#: leaves the open states and reports each such restore, key or no key, at
+#: the time its mirror first drew it, as when the user's UserPromptSubmit
+#: hook blocks the prompt. ``stopped``: Claude Code drew its "Operation
+#: stopped by hook" row for Cowork's message after its Enter, because a
+#: UserPromptSubmit hook of the user's answered ``{"continue": false}``; the
+#: box stays empty, and the prompt stays in the writer's conversation.
+#: Desktop main reports it at the time its mirror first drew the row, and the
+#: send it stops closes for good. Desktop main keeps reporting each of these
+#: for a send the sidecar closed, until its prompt is read or has left the
+#: box and the queue: such a report changes no send, and the sidecar uses it
+#: only to end the prompt's turn.
+TrayTakeBackEvidence = Literal["queued", "fresh", "restored", "stopped"]
+
+#: The ``detail`` codes of the tray routes' 404, 409 and 422 refusals, beside
+#: the 422 reasons above. ``delivery_pending`` refuses a Resolve while desktop
+#: main may still be typing, and ``page_check_failed`` a send whose page file
+#: couldn't be checked for an outside edit.
+TrayRefusal = Literal[
+    "not_found",
+    "request_conflict",
+    "note_not_in_tray",
+    "delivery_conflict",
+    "send_not_open",
+    "delivery_pending",
+    "page_check_failed",
+    "invalid_argument",
+]
+
+#: The harnesses a page's writer can run, as its launch names them.
+TrayWriterHarness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
+
+#: What desktop main reports after a send's answer said ``to_type``.
+#: ``taken_back`` follows ``written``, at a key in the tab after the send's
+#: Enter that may take the message back into the input: the user's Up or
+#: Ctrl+P, which take a queued prompt back, or an Esc, Ctrl+C or Cowork's
+#: stop key that stops the turn the message started before it shows
+#: anything. An Esc or Ctrl+C with a prompt queued submits the queue
+#: instead (``tray._take_back``). ``hooks_running`` follows ``written`` when
+#: the writer's screen draws Claude Code's "running UserPromptSubmit hooks"
+#: row after the send's Enter, and ``hooks_done`` when that row clears or a
+#: stop or restore row resolves it. Claude Code 2.1.337 folds a queued
+#: message into the running turn only after its UserPromptSubmit hooks end,
+#: so the sidecar folds no prompt that holds the send while the row shows
+#: (``tray_turns``). Neither changes the send.
+TrayDeliveryResult = Literal["written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done"]
+
+#: How a send reached desktop main: ``to_type`` names the tab and the parts to
+#: type, and ``held`` means the sidecar returned the notes with ``reason``.
+TrayDelivered = Literal["to_type", "held"]
+
+#: A part of the typed message: the user's words, typed as keys, or a fenced
+#: passage of the page's text, typed as one bracketed paste.
+TrayPartKind = Literal["typed", "pasted"]
+
+
+class TrayNoteCreate(BaseModel):
+    """The window's body for a new note. A highlight has no ``note``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    page_id: str = Field(min_length=1)
+    anchor: Anchor
+    note: str | None = Field(default=None, max_length=TRAY_NOTE_MAX_CHARS)
+    #: Repeating a create with the same id answers the note it made while
+    #: that note is still in the tray, and makes a new note once it isn't.
+    request_id: UUID
+
+
+class TrayNote(BaseModel):
+    """One note in a page's tray."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    note_id: str
+    page_id: str
+    project_id: str
+    anchor: Anchor
+    note: str | None
+    created_at: AwareDatetime
+
+
+class TrayWriter(BaseModel):
+    """The page's writer, from the page record and its launch."""
+
+    session_id: str
+    agent_name: str
+    harness: TrayWriterHarness
+
+
+class TrayReturned(BaseModel):
+    """The page's latest return that gave back a note still in the tray, by
+    when it returned."""
+
+    send_id: str
+    agent_name: str
+    reason: TrayReason
+    returned_at: AwareDatetime
+
+
+class TrayNoteList(BaseModel):
+    notes: list[TrayNote]
+    writer: TrayWriter | None = None
+    returned: TrayReturned | None = None
+
+
+class TraySendNote(BaseModel):
+    """One note as the reader resolved it on the page's head just before Send."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    note_id: str = Field(min_length=1)
+    resolved_version: int = Field(ge=1)
+    #: The source line of the passage's block on ``resolved_version``.
+    line: int = Field(ge=1, le=TRAY_LINE_MAX)
+
+
+class TrayScreenRead(BaseModel):
+    """What desktop main's mirror of one hosted tab read of its turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: The Cowork session whose tab the mirror read. The sidecar ignores a
+    #: read of any session other than the writer it resolves for the page.
+    session_id: str = Field(min_length=1)
+    turn: TrayScreenTurn
+
+
+class TraySendRequest(BaseModel):
+    """Desktop main's body for a send. The sidecar resolves the recipient from
+    the page record, never from a session the caller names."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    page_id: str = Field(min_length=1)
+    to: Literal["writer"] = "writer"
+    notes: list[TraySendNote] = Field(min_length=1, max_length=TRAY_SEND_MAX_NOTES)
+    #: The writer's screen just before the send; None when the screen can't
+    #: tell, as with no mirror, an unrecognized screen or a Codex tab.
+    screen: TrayScreenRead | None = None
+
+
+class TrayPart(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    kind: TrayPartKind
+    text: str
+
+
+class TrayPrompt(BaseModel):
+    """One of the writer's prompts, from its ``turn.started``."""
+
+    #: When the prompt's hook reached the sidecar, on the same machine clock
+    #: as desktop main, so it never falls before the Enter that submitted it.
+    at: AwareDatetime
+    #: ``prompt_digest`` of the whole prompt, which the hook stored when the
+    #: stream cut the prompt at 8,192 characters, or else of the prompt as
+    #: stored. A prompt the stream stored redacted matches no line desktop
+    #: main saw.
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    #: The prompt's ``turn.started`` came while an earlier turn of the same
+    #: launch ran, a drained turn included, or it carries a ``prompt_id``
+    #: that an earlier prompt or turn end of the launch carried, as under a
+    #: lead turn a teammate's message started. Only the writer's own hooks and
+    #: Cowork's Stop place a turn (``tray_turns``). Claude Code runs
+    #: UserPromptSubmit at Enter even for a prompt it queues under a running
+    #: turn, and Up or Ctrl+P can take such a prompt back into the input
+    #: until its queue drains.
+    queued: bool
+    #: The time of the turn end the queued prompt left the queue at: one
+    #: that drained it into a turn of its own, or one that ended the turn a
+    #: main-agent tool step folded it into. That is a Stop's or an
+    #: Interrupt's ``turn.ended``, a StopFailure's ``failed`` or
+    #: ``limit.reached``, a ``stopped`` that Cowork's Stop records, or the
+    #: sidecar's own end of a drained turn that never ran. A Stop's time is
+    #: when the sidecar answers its hook, and every other end's is when the
+    #: sidecar received it. Claude Code drains its queue only after its Stop
+    #: hooks return, the user's own included, so a take-back key less than
+    #: TRAY_DRAIN_MARGIN_SECONDS after this still counts as before the
+    #: drain. None while none has come, and for a prompt that is not queued.
+    drained_at: AwareDatetime | None
+
+    @model_validator(mode="after")
+    def _drains_only_when_queued(self) -> Self:
+        if self.drained_at is not None and not self.queued:
+            raise ValueError("a prompt that is not queued has no drained_at")
+        return self
+
+
+class TraySendAnswer(BaseModel):
+    """The send's answer to desktop main."""
+
+    send_id: str
+    #: The writer's Cowork session id, which is its hosted tab's id.
+    session_id: str
+    agent_name: str
+    #: The writer's harness, which sets the typing rules for Codex.
+    harness: Literal["claude_code", "codex_tab"]
+    delivered: TrayDelivered
+    #: Set when ``delivered`` is ``held``.
+    reason: TrayReason | None = None
+    #: The writer's state when the sidecar answered: ``working`` makes a typed
+    #: send ``next_step``.
+    writer_state: Literal["idle", "working"] | None = None
+    #: Empty when ``delivered`` is ``held``.
+    parts: list[TrayPart] = Field(default_factory=list)
+    #: False when the message carries only the send id, and the writer reads
+    #: the notes with ``tray_read``.
+    inline: bool = True
+    #: A dialog in the writer's tab opened an ask since its latest prompt, and
+    #: the user answered it there, so a lone digit in its input may be that
+    #: dialog's answer, not a draft.
+    asked_since_prompt: bool = False
+    #: The writer's latest prompts in its launch, newest first, at most
+    #: ``TRAY_RECENT_PROMPTS``. Empty when the answer holds the send.
+    recent_prompts: list[TrayPrompt] = Field(default_factory=list, max_length=TRAY_RECENT_PROMPTS)
+
+
+class TrayStaleNotes(BaseModel):
+    """The body of the 422 ``stale_passage`` refusal: the notes resolved on a
+    version older than the page's head."""
+
+    notes: list[str]
+
+
+class TrayDelivery(BaseModel):
+    """Desktop main's report after it typed the message or held it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    result: TrayDeliveryResult
+    #: Required when ``result`` is ``queued``.
+    reason: TrayQueuedReason | None = None
+    #: When the user's take-back key reached desktop main, or, with
+    #: ``restored`` or ``stopped`` evidence, when its mirror first drew the
+    #: restore or the stop row; for ``hooks_running`` and ``hooks_done``, when
+    #: its mirror first drew the hooks row or saw it resolved. Required when
+    #: ``result`` is ``taken_back``, ``hooks_running`` or ``hooks_done``, and
+    #: refused with any other result.
+    at: AwareDatetime | None = None
+    #: When desktop main pressed Cowork's Enter on the message. Required when
+    #: ``result`` is ``written``, and refused with any other result. A
+    #: take-back key at or after it counts against the prompt that Enter
+    #: submitted, even before that prompt's hook reaches the sidecar.
+    entered_at: AwareDatetime | None = None
+    #: What the writer's screen showed at the take-back key; None when it
+    #: couldn't tell. Allowed only when ``result`` is ``taken_back``. With
+    #: evidence the sidecar returns the send whatever its time rules say,
+    #: unless the key came before the hook of the prompt that now reads the
+    #: send started: the user submitted the message again after it.
+    #: ``restored`` and ``stopped`` return a send from every open state,
+    #: ``answered`` included, ``stopped`` with the reason ``stopped_by_hook``,
+    #: which closes it for good; ``queued`` and ``fresh`` leave an
+    #: ``answered`` send as it stands. A ``restored`` or ``stopped`` report on
+    #: a returned send that is not closed moves its ``taken_back_at`` to the
+    #: later draw, so a prompt whose hook started before the draw never reads
+    #: it. A report on a closed send (``TraySendRow.closed``) answers the send
+    #: as it stands, and only ends the turn of the prompt that holds its
+    #: message when the evidence says Claude Code runs nothing of it.
+    evidence: TrayTakeBackEvidence | None = None
+
+
+class TraySendRow(BaseModel):
+    """One send in a page's Sent tab."""
+
+    send_id: str
+    page_id: str
+    project_id: str
+    session_id: str
+    agent_name: str
+    state: TraySendState
+    reason: TrayReason | None
+    note_count: int
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    read_at: AwareDatetime | None
+    answered_at: AwareDatetime | None
+    resolved_at: AwareDatetime | None
+    #: The reading turn's last reply, redacted and cut as the event stream
+    #: stores a reply.
+    reply: str | None
+    #: A version of the page the writer saved in the reading turn.
+    answered_version: int | None
+    #: The sidecar closed the send for good: it is ``resolved``, or
+    #: ``returned`` for a reason outside ``TRAY_REOPENABLE_REASONS`` (Back to
+    #: tray, ``stopped_by_hook``, ``not_delivered``, ``tab_gone`` or a hold
+    #: before any typing), or ``returned`` in a launch of the writer's that
+    #: has since ended, or a newer send to the writer carried one of its
+    #: notes, or the writer held more than ``TRAY_REOPENABLE_KEPT`` returned
+    #: sends that may still read, or a records delete of the writer closed
+    #: it. No later prompt, restore, key report or
+    #: Stop changes a closed send. Desktop main watches a send from its
+    #: ``written`` report until this is true, and keeps reporting its prompt
+    #: for the turns alone until that prompt is read or has left the box and
+    #: the queue (``TrayDelivery.evidence``).
+    closed: bool
+
+
+class TraySendList(BaseModel):
+    sends: list[TraySendRow]

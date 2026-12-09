@@ -1,0 +1,180 @@
+"""Event-time accounting and durable settlement through the normal Factory writer."""
+
+import asyncio
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from pydantic import TypeAdapter
+
+from cowork.factory.event_stream import append_event
+from cowork.factory.events import FactoryEvent
+from cowork.factory.measurement_contracts import RequestInput
+from cowork.factory.measurement_writer import flush_due_requests
+from cowork.factory.records import record_request
+from cowork.factory.write_path import dispose_engines
+
+START = datetime(2026, 11, 2, 12, tzinfo=UTC)
+EVENT = TypeAdapter(FactoryEvent)
+
+
+def when(seconds: float) -> datetime:
+    return START + timedelta(seconds=seconds)
+
+
+@pytest.fixture
+def store(measurement_store):
+    return measurement_store
+
+
+def emit(store, event_kind, seconds, *, source="hook", **data):
+    event = EVENT.validate_python({
+        "user_id": "owner", "project_id": "project", "session_id": "tab", "harness": "claude_code",
+        "source": source, "kind": event_kind, "at": when(seconds), "data": data,
+    })
+    append_event(db_uri=store.db_uri, event=event)
+
+
+def call(store, name, began, *, received=None, turn=0, **fields):
+    request = RequestInput(
+        session_id="tab", conversation_index=1, turn_index=turn, request_id=name, model="opus",
+        began_at=when(began), route="claude_own_sign_in", cost_usd="0.005", source="otel", **fields,
+    )
+    record_request(db_uri=store.db_uri, request=request, now=when(began if received is None else received))
+
+
+def credited(store):
+    return store.rows(sql="SELECT request_id, working_seconds FROM factory_request_records ORDER BY request_id")
+
+
+def test_parallel_agents_settle_separately_and_claim_foreground_seconds_only_once(store):
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    call(store, "a", 0)
+    call(store, "b", 5, maker="subagent", agent_id="sub", agent_type="Explore")
+    assert credited(store) == []
+    call(store, "c", 10)
+    assert credited(store) == [("a", 5)]
+    emit(store, "turn.ended", 20, turn_index=0, reason="stop")
+
+    # New connections must load the outstanding calls and their original deadline.
+    dispose_engines()
+    assert flush_due_requests(db_uri=store.db_uri, now=when(49)) == 0
+    assert flush_due_requests(db_uri=store.db_uri, now=when(50)) == 2
+    assert credited(store) == [("a", 5), ("b", 5), ("c", 10)]
+    call(store, "d", 15, received=65)
+    assert credited(store) == [("a", 5), ("b", 5), ("c", 10), ("d", 0)]
+    assert store.rows(sql="SELECT SUM(usd_list), SUM(working_seconds) FROM factory_request_records") == [(20_000, 20)]
+
+
+def test_open_asks_and_inactive_gaps_partition_the_wall_clock(store):
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    call(store, "first", 0)
+    emit(store, "ask.opened", 10, ask_id="permission", kind="permission", summary="Continue?", answerable_in=["inbox"])
+    emit(store, "ask.answered", 610, ask_id="permission", answered_in="inbox", decision="allow")
+    emit(store, "tool.used", 1810, tool_name="Read", success=True)
+    emit(store, "turn.ended", 1820, turn_index=0, reason="stop")
+    flush_due_requests(db_uri=store.db_uri, now=when(1850))
+    assert store.rows(sql="SELECT working_seconds, waiting_on_person_seconds, idle_gap_seconds FROM factory_turn_records") == [
+        (20, 600, 1200),
+    ]
+    assert credited(store) == [("first", 20)]
+
+
+def test_only_turn_intersecting_reported_gap_is_incomplete(store):
+    for index, start in enumerate([0, 20, 40]):
+        emit(store, "turn.started", start, turn_index=index, opened_by="user")
+        if index == 1:
+            emit(store, "adapter.degraded", 25, reason="restart", gap=[when(22), when(25)])
+        emit(store, "turn.ended", start + 10, turn_index=index, reason="stop")
+    assert store.rows(sql="SELECT turn_index, complete FROM factory_turn_records ORDER BY turn_index") == [
+        (0, 1), (1, 0), (2, 1),
+    ]
+
+
+def test_late_call_gets_only_previously_unassigned_time_even_when_the_worker_runs_late(store):
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    call(store, "first", 20)
+    emit(store, "turn.ended", 60, turn_index=0, reason="stop")
+    # The worker misses its deadline. Submission settles the first call before
+    # admitting a late one that overlaps it, using the original end at second 60.
+    call(store, "late", 10, received=105)
+    assert credited(store) == [("first", 40), ("late", 10)]
+    call(store, "earliest", 0, received=110)
+    assert credited(store) == [("earliest", 10), ("first", 40), ("late", 10)]
+
+
+def test_a_tool_arriving_during_the_next_turn_counts_in_its_original_turn(store):
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    emit(store, "turn.ended", 10, turn_index=0, reason="stop")
+    emit(store, "turn.started", 20, turn_index=1, opened_by="user")
+    emit(store, "tool.used", 5, tool_name="Read", success=True)
+    emit(store, "turn.ended", 30, turn_index=1, reason="stop")
+    assert store.rows(sql="""
+        SELECT turn_index, COALESCE(json_extract(tool_calls, '$.Read'), 0)
+        FROM factory_turn_rollups ORDER BY turn_index
+    """) == [(0, 1), (1, 0)]
+
+
+def test_session_end_settles_last_call_when_the_turn_hooks_never_arrive(store):
+    call(store, "only", 5)
+    emit(store, "session.ended", 15, reason="end_agent")
+    assert flush_due_requests(db_uri=store.db_uri, now=when(44)) == 0
+    assert flush_due_requests(db_uri=store.db_uri, now=when(45)) == 1
+    assert credited(store) == [("only", 0)]
+    assert store.rows(sql="SELECT COUNT(*) FROM factory_turn_records") == [(0,)]
+
+
+@pytest.mark.parametrize("resolve_first", [False, True])
+def test_delayed_blocking_ask_counts_its_actual_interval_once(store, resolve_first):
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    call(store, "first", 0)
+    emit(store, "tool.used", 20, tool_name="Read", success=True)
+    answer = dict(ask_id="permission", answered_in="inbox", decision="allow")
+    if resolve_first:
+        emit(store, "ask.answered", 30, **answer)
+    emit(store, "ask.opened", 10, ask_id="permission", kind="permission", summary="Continue?", answerable_in=["inbox"])
+    if not resolve_first:
+        emit(store, "ask.answered", 30, **answer)
+    emit(store, "turn.ended", 40, turn_index=0, reason="stop")
+    flush_due_requests(db_uri=store.db_uri, now=when(70))
+    assert store.rows(sql="SELECT working_seconds, waiting_on_person_seconds FROM factory_turn_records") == [(20, 20)]
+    assert credited(store) == [("first", 20)]
+
+
+def test_nonblocking_open_ask_leaves_turn_time_in_work(store):
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    emit(store, "ask.opened", 10, ask_id="proposal", kind="rule_proposal", summary="Use rule?", answerable_in=["inbox"])
+    emit(store, "turn.ended", 40, turn_index=0, reason="stop")
+    assert store.rows(sql="SELECT working_seconds, waiting_on_person_seconds FROM factory_turn_records") == [(40, 0)]
+
+
+def test_delayed_turn_end_discards_the_later_unassigned_interval(store):
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    call(store, "first", 0)
+    emit(store, "tool.used", 20, tool_name="Read", success=True)
+    emit(store, "turn.ended", 10, turn_index=0, reason="stop")
+    flush_due_requests(db_uri=store.db_uri, now=when(40))
+    assert store.rows(sql="SELECT working_seconds, complete FROM factory_turn_records") == [(10, 1)]
+    assert credited(store) == [("first", 10)]
+
+
+@pytest.mark.asyncio
+async def test_restart_worker_settles_persisted_deadline_without_another_event(store, monkeypatch):
+    from cowork.factory.measurement_writer import settle_pending_requests
+
+    monkeypatch.setitem(globals(), "START", datetime.now(UTC) - timedelta(minutes=1))
+
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    call(store, "final", 0)
+    emit(store, "turn.ended", 5, turn_index=0, reason="stop")
+    dispose_engines()
+    worker = asyncio.create_task(settle_pending_requests(db_uri=store.db_uri))
+    try:
+        async with asyncio.timeout(10):
+            while not await asyncio.to_thread(credited, store):
+                await asyncio.sleep(0.05)
+        assert credited(store) == [("final", 5)]
+    finally:
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker

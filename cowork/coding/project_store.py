@@ -1,190 +1,237 @@
 from __future__ import annotations
 
-import json
-import os
-import threading
-import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
+import re
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, nullcontext
+from datetime import datetime
 from pathlib import Path
+from uuid import UUID, uuid4
 
-from cowork.coding.contracts import utc_now
 from cowork.coding.control_errors import StateConflict
-from cowork.coding.project_models import CodeProject
+from cowork.coding.contracts import utc_now
+from cowork.coding.project_identity import (
+    has_desktop_catalogue,
+    lookup_project_alias,
+    preferred_project_alias,
+    project_uuid,
+    resolve_project_id,
+    saved_alias_applies,
+)
+from cowork.coding.project_models import CodeProject, LocalFolderResource, ProjectCodeSettings
+from cowork.common.datetime_utils import ensure_utc
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
+from cowork.db.units import unit_session
+from cowork.factory.models import CodeProjectAlias
+from cowork.models.project import Project
+from cowork.services.project_repositories import ProjectRepositoryService
+from cowork.services.projects import GENERAL_PROJECT, ProjectService, display_label, is_comparison_sandbox
 
 
-_ROOT_LOCKS_GUARD = threading.Lock()
-_ROOT_LOCKS: dict[Path, threading.RLock] = {}
-
-
-def _root_lock(root: Path) -> threading.RLock:
-    """Share one in-process lock across store instances for the same catalogue."""
-
-    key = root.resolve()
-    with _ROOT_LOCKS_GUARD:
-        return _ROOT_LOCKS.setdefault(key, threading.RLock())
-
-
-@dataclass(frozen=True)
-class _JournalEntry:
-    project_id: str
-    before: dict[str, object]
-    stage: str | None
+@contextmanager
+def _desktop_session() -> Iterator[ScopedSession]:
+    if tenant_scope_required():
+        raise PermissionError("Code Projects are available only on a single-user desktop")
+    with unit_session(scope=LOCAL_SCOPE) as session:
+        yield session
 
 
 class CodeProjectStore:
-    """Crash-safe local persistence for the durable Code Project catalogue."""
+    """Code mode's view of the desktop's canonical SQL Projects."""
 
     def __init__(self, root: Path, migration_computer_id: str = "local") -> None:
-        self.root = root / "projects"
-        self.migration_computer_id = migration_computer_id
-        self.root.mkdir(parents=True, exist_ok=True)
-        self._lock = _root_lock(self.root)
-        with self._lock:
-            self._recover_transaction()
-
-    def save(self, project: CodeProject) -> CodeProject:
-        with self._lock:
-            project.updated_at = utc_now()
-            target = self._path(project.id)
-            temp = self.root / f".{project.id}.{uuid.uuid4().hex}.tmp"
-            try:
-                temp.write_text(project.model_dump_json(indent=2) + "\n", encoding="utf-8")
-                os.replace(temp, target)
-            finally:
-                temp.unlink(missing_ok=True)
-            return project
-
-    def create(self, project: CodeProject) -> CodeProject:
-        with self._lock:
-            if self._path(project.id).exists():
-                raise StateConflict("Code Project already exists")
-            return self.save(project)
-
-    def get(self, project_id: str) -> CodeProject:
-        with self._lock:
-            try:
-                raw = json.loads(self._path(project_id).read_text(encoding="utf-8"))
-                return self._load(raw)
-            except FileNotFoundError as exc:
-                raise KeyError("Code Project not found") from exc
-
-    def list(self) -> list[CodeProject]:
-        with self._lock:
-            projects: list[CodeProject] = []
-            for path in self.root.glob("*.json"):
-                try:
-                    projects.append(self._load(json.loads(path.read_text(encoding="utf-8"))))
-                except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                    continue
-            return sorted(projects, key=lambda item: item.updated_at, reverse=True)
-
-    def update(self, project_id: str, operation: Callable[[CodeProject], None]) -> CodeProject:
-        with self._lock:
-            project = self.get(project_id)
-            operation(project)
-            return self.save(project)
-
-    def update_many(self, operations: dict[str, Callable[[CodeProject], None]]) -> list[CodeProject]:
-        """Validate and persist a related set of project edits as one recoverable unit."""
-        with self._lock:
-            projects: list[CodeProject] = []
-            for project_id, operation in operations.items():
-                project = self.get(project_id)
-                operation(project)
-                # Revalidate mutations performed by callers before any file is staged.
-                projects.append(CodeProject.model_validate(project.model_dump(mode="python")))
-            return self._save_many(projects)
-
-    def delete(self, project_id: str) -> None:
-        with self._lock:
-            try:
-                self._path(project_id).unlink()
-            except FileNotFoundError as exc:
-                raise KeyError("Code Project not found") from exc
-
-    def _path(self, project_id: str) -> Path:
-        if not project_id or any(
-            character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
-            for character in project_id
-        ):
-            raise ValueError("invalid Code Project id")
-        return self.root / f"{project_id}.json"
-
-    def _save_many(self, projects: list[CodeProject]) -> list[CodeProject]:
-        if not projects:
-            return []
-        transaction_id = uuid.uuid4().hex
-        journal = self.root / ".transaction.json"
-        journal_temp = self.root / ".transaction.tmp"
-        entries: list[dict[str, object]] = []
-        staged: list[tuple[Path, Path]] = []
-        timestamp = utc_now()
-        try:
-            for project in projects:
-                project.updated_at = timestamp
-                target = self._path(project.id)
-                before = json.loads(target.read_text(encoding="utf-8"))
-                stage = self.root / f".{project.id}.{transaction_id}.tmp"
-                stage.write_text(project.model_dump_json(indent=2) + "\n", encoding="utf-8")
-                entries.append({"project_id": project.id, "before": before, "stage": stage.name})
-                staged.append((stage, target))
-
-            journal_temp.write_text(
-                json.dumps({"schema_version": 1, "entries": entries}, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            os.replace(journal_temp, journal)
-            for stage, target in staged:
-                os.replace(stage, target)
-            journal.unlink()
-        except Exception:
-            if journal.exists():
-                self._recover_transaction()
-            raise
-        finally:
-            journal_temp.unlink(missing_ok=True)
-            for stage, _ in staged:
-                stage.unlink(missing_ok=True)
-        return projects
-
-    def _recover_transaction(self) -> None:
-        journal = self.root / ".transaction.json"
-        try:
-            payload = json.loads(journal.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return
-        if payload.get("schema_version") != 1 or not isinstance(payload.get("entries"), list):
-            raise ValueError("unsupported Code Project transaction journal")
-        entries = [self._journal_entry(entry) for entry in payload["entries"]]
-        for entry in entries:
-            target = self._path(entry.project_id)
-            restore = self.root / f".{entry.project_id}.restore.tmp"
-            restore.write_text(json.dumps(entry.before, indent=2) + "\n", encoding="utf-8")
-            os.replace(restore, target)
-            if entry.stage:
-                (self.root / entry.stage).unlink(missing_ok=True)
-        journal.unlink()
+        self.computer_id = migration_computer_id
 
     @staticmethod
-    def _journal_entry(raw: object) -> _JournalEntry:
-        if not isinstance(raw, dict):
-            raise ValueError("invalid Code Project transaction journal")
-        project_id = raw.get("project_id")
-        before = raw.get("before")
-        stage = raw.get("stage")
-        if (
-            not isinstance(project_id, str)
-            or not isinstance(before, dict)
-            or (stage is not None and (not isinstance(stage, str) or Path(stage).name != stage))
-        ):
-            raise ValueError("invalid Code Project transaction journal")
-        return _JournalEntry(project_id=project_id, before=before, stage=stage)
+    def _find(session: ScopedSession, project_id: str) -> Project | None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", project_id):
+            raise ValueError("invalid Code Project id")
+        resolved = resolve_project_id(session, project_id)
+        project = session.get(Project, resolved) if resolved is not None else None
+        return project if project and not is_comparison_sandbox(project.name) else None
 
-    def _load(self, raw: dict) -> CodeProject:
-        version = raw.get("schema_version", 1)
-        if version not in {1, 2}:
-            raise ValueError(f"unsupported Code Project schema {version}")
-        if version == 1:
-            raw = {**raw, "_migration_computer_id": self.migration_computer_id}
-        return CodeProject.model_validate(raw)
+    @classmethod
+    def _require(cls, session: ScopedSession, project_id: str) -> Project:
+        project = cls._find(session, project_id)
+        if project is None:
+            raise KeyError("Code Project not found")
+        return project
+
+    def canonical_id(self, project_id: str) -> str:
+        with _desktop_session() as session:
+            return str(self._require(session, project_id).id)
+
+    def resolve_saved_id(self, old_id: str, created_at: datetime) -> str:
+        with _desktop_session() as session:
+            alias = lookup_project_alias(session, old_id)
+            if alias and saved_alias_applies(alias, created_at):
+                return str(alias.project_id)
+            identifier = project_uuid(old_id)
+            return str(identifier) if identifier else old_id
+
+    def saved_ids(
+        self, references: Iterable[tuple[str, datetime]], *, session: ScopedSession | None = None
+    ) -> dict[tuple[str, datetime], str]:
+        """Project all stored task references with one read of desktop aliases."""
+        refs = set(references)
+        if not refs:
+            return {}
+        with nullcontext(session) if session is not None else _desktop_session() as db:
+            if db.scope.partitioned or tenant_scope_required() or not has_desktop_catalogue(db):
+                return {ref: ref[0] for ref in refs}
+            aliases = db.exec(db.select(CodeProjectAlias).order_by(CodeProjectAlias.legacy_id)).all()
+            by_id = {row.legacy_id: row for row in aliases}
+            by_uuid = {}
+            for row in aliases:
+                if row.legacy_uuid:
+                    by_uuid.setdefault(row.legacy_uuid, row)
+            result = {}
+            for ref in refs:
+                old_id, created_at = ref
+                identifier = project_uuid(old_id)
+                alias = by_id.get(old_id) or by_uuid.get(identifier)
+                if alias and saved_alias_applies(alias, created_at):
+                    result[ref] = str(alias.project_id)
+                else:
+                    result[ref] = str(identifier) if identifier else old_id
+            return result
+
+    def resolve_legacy_id(self, old_id: str) -> str:
+        with _desktop_session() as session:
+            resolved = resolve_project_id(session, old_id, legacy=True)
+            return str(resolved) if resolved else old_id
+
+    def preferred_legacy_id(self, canonical_id: str) -> str | None:
+        with _desktop_session() as session:
+            project = self._require(session, canonical_id)
+            alias = preferred_project_alias(session, project.id)
+            return alias.legacy_id if alias else None
+
+    def saved_resource_ids(self, old_id: str, created_at: datetime) -> dict[str, str]:
+        with _desktop_session() as session:
+            alias = lookup_project_alias(session, old_id)
+            if alias and ensure_utc(created_at) <= ensure_utc(alias.imported_at):
+                return dict(alias.resource_ids)
+            return {}
+
+    def get_legacy(self, project_id: str) -> CodeProject:
+        return self.get(self.resolve_legacy_id(project_id))
+
+    def get(self, project_id: str) -> CodeProject:
+        with _desktop_session() as session:
+            return ProjectRepositoryService(session).code_project_for(self._require(session, project_id))
+
+    def list(self) -> list[CodeProject]:
+        with _desktop_session() as session:
+            service = ProjectService(session)
+            repositories = ProjectRepositoryService(session)
+            projects = repositories.code_projects_for(service.list_visible_projects())
+            return sorted(projects, key=lambda project: project.updated_at, reverse=True)
+
+    def save(self, project: CodeProject) -> CodeProject:
+        return self._persist(project, create_only=False)
+
+    def create(self, project: CodeProject) -> CodeProject:
+        return self._persist(project, create_only=True)
+
+    def _persist(self, code: CodeProject, *, create_only: bool) -> CodeProject:
+        with _desktop_session() as session:
+            projects = ProjectService(session)
+            repositories = ProjectRepositoryService(session)
+            with projects._name_namespace_lock():
+                row = self._find(session, code.id)
+                allocated = None
+                try:
+                    if row is None:
+                        try:
+                            project_id = UUID(code.id)
+                        except ValueError:
+                            project_id = uuid4()
+                        path = self._available_folder(projects, code)
+                        row = projects.stage_project_create(
+                            code.name, project_id=project_id, path=path, allow_name_collision=True
+                        )
+                        if path is None:
+                            allocated = Path(row.path)
+                        session.flush()
+                        if str(project_id) != code.id:
+                            if not has_desktop_catalogue(session):
+                                raise ValueError("Legacy Code Project IDs require the desktop import catalogue")
+                            session.add(CodeProjectAlias(
+                                legacy_id=code.id, project_id=project_id, resource_ids={}, preferred=True,
+                                collision=False, imported_at=utc_now(),
+                            ))
+                        # Keep the unique display label allocated by the Project.
+                        code = code.model_copy(update={"name": display_label(row)})
+                    elif create_only:
+                        raise StateConflict("Code Project already exists")
+                    else:
+                        repositories.lock_for_change(row)
+                    self._stage(session, row, code)
+                    session.flush()
+                    result = repositories.code_project_for(row)
+                    session.commit()
+                except BaseException:
+                    session.rollback()
+                    if allocated is not None:
+                        projects.discard_allocated_dir(allocated)
+                    raise
+                return result
+
+    def _available_folder(self, projects: ProjectService, project: CodeProject) -> Path | None:
+        for resource in project.resources:
+            if resource.computer_id not in {None, self.computer_id}:
+                continue
+            path = resource.path if isinstance(resource, LocalFolderResource) else resource.local_path
+            if path:
+                folder = Path(path).resolve()
+                if folder.is_dir() and not projects._within_root(folder) and not projects._path_in_use(folder):
+                    return folder
+        return None
+
+    @staticmethod
+    def _stage(session: ScopedSession, row: Project, code: CodeProject) -> None:
+        validated = CodeProject.model_validate(code.model_dump(exclude={"folders"}))
+        if validated.name != display_label(row):
+            if row.name == GENERAL_PROJECT:
+                raise ValueError("Cannot rename the General project")
+            row.display_name = ProjectService(session).resolve_display_label(row, validated.name)
+        for field in ("default_engine_id", "default_model"):
+            value = getattr(validated, field)
+            if len(value) > 255 and value != getattr(row, f"code_{field}"):
+                raise ValueError(f"{field} is limited to 255 characters")
+        row.modified_at = utc_now()
+        ProjectRepositoryService(session).stage_code_project(row, validated)
+
+    def update(self, project_id: str, operation: Callable[[CodeProject], None]) -> CodeProject:
+        return self.update_many({project_id: operation})[0]
+
+    def update_many(self, operations: dict[str, Callable[[CodeProject], None]]) -> list[CodeProject]:
+        """Apply a batch of changes against the locked live rows in one transaction."""
+        with _desktop_session() as session:
+            repo = ProjectRepositoryService(session)
+            with ProjectService(session)._name_namespace_lock():
+                changed = []
+                for project_id, operation in operations.items():
+                    row = self._require(session, project_id)
+                    repo.lock_for_change(row)
+                    code = repo.code_project_for(row)
+                    operation(code)
+                    self._stage(session, row, code)
+                    session.flush()
+                    changed.append(repo.code_project_for(row))
+                session.commit()
+                return changed
+
+    def delete(self, project_id: str) -> None:
+        """Removing Code setup keeps the Project, conversations and folder intact."""
+        with _desktop_session() as session:
+            project = self._require(session, project_id)
+            repo = ProjectRepositoryService(session)
+            repo.lock_for_change(project)
+            repo.stage_resources(project, [])
+            repo.discard_changed_linear_team(project, [])
+            for name in ProjectCodeSettings.model_fields:
+                setattr(project, f"code_{name}", None)
+            project.modified_at = utc_now()
+            session.add(project)
+            repo.refresh_factory_on_commit()

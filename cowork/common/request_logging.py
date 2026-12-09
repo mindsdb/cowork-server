@@ -40,6 +40,15 @@ _REFUSAL_REASONS = frozenset(
         "draft_token_env",
         "draft_token_expired",
         "draft_token_identity",
+        # A Factory route that acts for the signed-in person refused a window
+        # without one (cowork.factory.start_routes.start_owner), a records
+        # delete refused an agent (cowork.factory.contract.RecordsDeleteRefusal),
+        # and a records delete committed and a step after it failed
+        # (cowork.factory.contract.RECORDS_DELETE_CLEANUP_FAILED).
+        "signed_in_account_required",
+        "agent_running",
+        "unknown_agent",
+        "records_delete_cleanup_failed",
     }
 )
 
@@ -140,15 +149,14 @@ class RequestLoggingMiddleware:
             if message["type"] == "http.response.start":
                 status = message["status"]
                 response_headers = message.get("headers", [])
-                message = {
-                    **message,
-                    "headers": [
-                        (k, v)
-                        for k, v in response_headers
-                        if k.lower() != b"x-request-id"
-                    ]
-                    + [(b"x-request-id", request_id.encode("ascii"))],
-                }
+                # An upstream inference response can supply its own request ID.
+                # The bound context still carries the local ID for access logs.
+                if not scope.get("state", {}).get("preserve_upstream_request_id"):
+                    message = {
+                        **message,
+                        "headers": [(k, v) for k, v in response_headers if k.lower() != b"x-request-id"]
+                        + [(b"x-request-id", request_id.encode("ascii"))],
+                    }
             await send(message)
 
         try:

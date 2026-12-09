@@ -11,9 +11,9 @@ from shlex import quote
 
 import pytest
 
-from cowork.coding.contracts import PermissionMode
+from cowork.coding.contracts import PermissionMode, TaskWorkspace, WorkspaceKind
 from cowork.coding.engines import codex_config
-from cowork.coding.engines.base import EngineSessionConfig
+from cowork.coding.engines.base import EngineMcpServer, EngineSessionConfig
 from cowork.coding.project_models import MAX_PROJECT_RESOURCES
 from cowork.common.settings.app_settings import get_app_settings
 
@@ -221,3 +221,85 @@ def test_user_selected_private_directories_cannot_become_workspace_grants(tmp_pa
     private = {"home": home, "vault": home / "data-vault", "sibling": home / "coding/workspaces/another-task"}
     with pytest.raises(ValueError, match="private storage"):
         _launch(tmp_path, monkeypatch, PermissionMode.workspace, additional_dirs=(str(private[selection]),))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+def test_factory_repository_is_read_only_and_other_prepared_folders_stay_private(tmp_path, monkeypatch):
+    from openai_codex.client import CodexClient, CodexConfig
+    from openai_codex.generated.v2_all import CommandExecResponse
+
+    from cowork.factory.worktrees import managed_engine_workspace_paths
+
+    home = _home(tmp_path)
+    monkeypatch.setenv("COWORK_HOME", str(home))
+    monkeypatch.setattr(codex_config, "private_roots", lambda: [home])
+    root = home / "factory" / "worktrees" / "workspaces"
+    source = tmp_path / "source"
+    subprocess.run(["git", "init", "-q", str(source)], check=True)
+    (source / "tracked").write_text("selected\n")
+    subprocess.run(["git", "-C", str(source), "add", "tracked"], check=True)
+    subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                    "-C", str(source), "commit", "-qm", "baseline"], check=True)
+    workspace = root / _TASK / "repo"
+    workspace.parent.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(source), "worktree", "add", "--detach", str(workspace)], check=True)
+    folders = [TaskWorkspace(folder_id="repo", folder_name="repo", source_path=str(workspace),
+                             workspace_path=str(workspace), workspace_kind=WorkspaceKind.direct_folder,
+                             base_revision=subprocess.check_output(["git", "-C", str(workspace), "rev-parse", "HEAD"], text=True).strip())]
+    denied = [root / _TASK / "another-repo" / "data", root / "other-session" / "repo" / "data", home / ".master_key"]
+    for path in denied[:2]:
+        path.parent.mkdir(parents=True)
+        path.write_text("private")
+    config = EngineSessionConfig(
+        model="fixture", permission_mode=PermissionMode.read_only, task_mode="plan", session_id=_TASK,
+        cowork_root=str(home / "coding"), skill_roots=(),
+        factory_workspaces=managed_engine_workspace_paths(_TASK, folders),
+        factory_mcp=EngineMcpServer(name="cowork", command="/usr/bin/false", args=()),
+    )
+    # A Project may also point to an ordinary folder outside Cowork's stores.
+    # The default Projects store remains private even for a Factory launch.
+    external = tmp_path / "external-project"
+    external.mkdir()
+    codex_config.prepare_launch(config, external, "http://127.0.0.1:1")
+    with pytest.raises(ValueError, match="private storage"):
+        codex_config.prepare_launch(config, home / "projects" / "stored-project", "http://127.0.0.1:1")
+    rules, writes = codex_config.task_private_rules(config, workspace)
+    profile = codex_config.permissions_profile(config.permission_mode, private_rules=rules, managed_writes=writes)
+    assert "write" not in tomllib.loads("\n".join(profile))["permissions"]["cowork"]["filesystem"].values()
+    with pytest.raises(ValueError, match="private storage"):
+        codex_config.task_private_rules(config, denied[0].parent)
+    client_home = tmp_path / "codex-home"
+    client_home.mkdir()
+    (client_home / "config.toml").write_text(
+        'cli_auth_credentials_store="file"\nmcp_oauth_credentials_store="file"\n[analytics]\nenabled=false\n'
+    )
+    client = CodexClient(config=CodexConfig(cwd=str(workspace), env={"CODEX_HOME": str(client_home)},
+                                          config_overrides=tuple(profile), client_name="test", client_title="test"))
+    client.start()
+    try:
+        client.initialize()
+        script = "\n".join(["git log -1 --format=%s", "cat tracked", "echo changed > tracked",
+                            *(f"cat {quote(str(path))}" for path in denied)])
+        result = client.request("command/exec", {"cwd": str(workspace), "command": ["/bin/sh", "-c", script],
+                                                "timeoutMs": COMMAND_TIMEOUT_MS}, response_model=CommandExecResponse)
+    finally:
+        client.close()
+    assert result.stdout.splitlines() == ["baseline", "selected"], result.stderr
+    assert (workspace / "tracked").read_text() == "selected\n"
+    for path in denied:
+        assert f"{path}: Operation not permitted" in result.stderr
+
+
+def test_a_case_variant_of_a_private_root_is_inside_private_storage(tmp_path, monkeypatch):
+    root = tmp_path / ".cowork-factory"
+    (root / "projects").mkdir(parents=True)
+    (tmp_path / "outside").mkdir()
+    variant = tmp_path / ".COWORK-FACTORY" / "projects"
+    if not variant.exists():
+        pytest.skip("this disk is case-sensitive")
+    monkeypatch.setattr(codex_config, "private_roots", lambda: [root])
+    assert codex_config.inside_private_storage(path=variant)
+    assert codex_config.inside_private_storage(path=root / "projects")
+    assert not codex_config.inside_private_storage(path=tmp_path / "outside")
+    assert not codex_config.inside_private_storage(path=tmp_path)
+

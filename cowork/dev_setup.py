@@ -12,6 +12,7 @@ from sqlmodel import Session as SQLSession
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.migrations import run_schema_migrations
 from cowork.db.session import get_engine, sqlite_database_file
+from cowork.factory import start as factory_start
 from cowork.models.project import Project
 from cowork.services.projects import GENERAL_PROJECT, GENERAL_PROJECT_ID
 
@@ -54,8 +55,8 @@ def _distribute_skill_links() -> None:
     reconcile_all(SkillService(LOCAL_SCOPE).list_skills())
 
 
-def run_dev_setup() -> None:
-    """Create local schema, seed required base rows, and run migrations."""
+def run_dev_setup() -> str | None:
+    """Migrate and seed the database, returning the prepared local Factory store URI."""
     settings = get_app_settings()
     db_uri = settings.database.uri
 
@@ -64,7 +65,18 @@ def run_dev_setup() -> None:
         database_file.parent.mkdir(parents=True, exist_ok=True)
 
     engine = get_engine(db_uri)
-    run_schema_migrations(engine, db_uri)
+    factory_start.before_public_migrations(db_uri=db_uri)
+    run_schema_migrations(engine, db_uri, before_commit=factory_start.public_foreign_key_check(db_uri=db_uri))
+    factory_start.after_public_migrations(db_uri=db_uri)
+    factory_store = db_uri if database_file is not None and settings.tenancy_mode == "local" else None
+    if factory_store is not None:
+        from cowork.factory.environment import factory_owner_user_id
+        from cowork.factory.kind_of_work import seed_kind_of_work
+        from cowork.factory.price_refresh import seed_prices
+
+        seed_prices(db_uri=db_uri)
+        if owner := factory_owner_user_id():
+            seed_kind_of_work(db_uri=db_uri, owner=owner)
 
     with SQLSession(engine) as session:
         if session.get(Project, GENERAL_PROJECT_ID) is None:
@@ -129,4 +141,6 @@ def run_dev_setup() -> None:
             migrate_skills_to_files(session)
             seed_builtin_skills(session)
             _distribute_skill_links()
+
+    return factory_store
 

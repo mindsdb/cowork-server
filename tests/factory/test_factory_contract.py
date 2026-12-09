@@ -1,0 +1,697 @@
+"""The values desktop main mirrors in cowork's src/shared/factory-contract.ts,
+and the lines the sidecar writes for it. A change to a mirrored value needs
+the same change there."""
+
+from datetime import timedelta
+from typing import get_args
+
+import pytest
+from pydantic import ValidationError
+
+from cowork.app_secret import SERVER_REFUSAL_PREFIX
+from cowork.factory import contract, hook_inputs, tray_contracts
+from cowork.factory.events import TraySendChangedData
+from cowork.factory.library_contracts import PAGE_ID_PATTERN
+
+
+def test_the_mirrored_values():
+    assert contract.FACTORY_BACKUP_SUFFIX == ".factory-backup"
+    assert contract.FACTORY_BACKUP_TEMP_SUFFIX == ".factory-backup.tmp"
+    assert contract.RESTORE_MARKER_SUFFIX == ".restored"
+    assert contract.RESTORE_TEMP_SUFFIX == ".factory-restore.tmp"
+    assert contract.SET_ASIDE_SUFFIX == ".factory-restore-old"
+    assert contract.SQLITE_COMPANION_SUFFIXES == ("-journal", "-wal", "-shm")
+    assert contract.FACTORY_NEWER_REFUSAL == "factory data is from a newer factory-m0 commit"
+    assert SERVER_REFUSAL_PREFIX == "cowork-server: "
+    assert contract.FACTORY_WORK_ITEMS_PATH == "/api/v1/factory/work-items"
+    assert get_args(contract.StartRefusal) == ("update_page_not_found", "update_page_not_in_text")
+    assert PAGE_ID_PATTERN == r"^pg_[0-9a-f]{32}$"
+    assert contract.FACTORY_REDIRECTS_PATH == "/api/v1/factory/sessions/{session_id}/redirects"
+    assert contract.LIBRARY_MAX_BODY_BYTES == 2 * 1024 * 1024
+    assert contract.FACTORY_LIBRARY_PAGES_PATH == "/api/v1/factory/library/pages"
+    assert contract.FACTORY_SIGNED_IN_HEADER == "X-Cowork-Factory-Signed-In"
+    assert contract.SESSION_CLOSE_CHECK_PATH == "/api/v1/factory/sessions/{session_id}/close-check"
+    assert contract.SESSION_CLOSE_KEEP_PATH == "/api/v1/factory/sessions/{session_id}/close-request/keep"
+    assert contract.FACTORY_NOTIFIER_CURSOR_PATH == "/api/v1/factory/notifier/cursor"
+    assert list(contract.NotifierCursor.model_fields) == ["epoch", "last_notified_seq"]
+    assert contract.LAUNCH_SEQ_HEADER == "X-Cowork-Launch-Seq"
+    assert contract.SESSION_RECORDS_PATH == "/api/v1/factory/sessions/{session_id}/records"
+    assert contract.FACTORY_RECORDS_PATH == "/api/v1/factory/records"
+    assert get_args(contract.RecordsDeleteRefusal) == ("agent_running", "unknown_agent")
+    assert contract.PENDING_RECORDS_DELETE_MARKER == ".pending-records-delete"
+    assert contract.QUARANTINE_PREFIX == "_unresolved-"
+    assert contract.ORGS_FOLDER == "orgs"
+    assert contract.STORE_CODING_FOLDER == "coding"
+    assert contract.PROCESS_QUARANTINE_BUCKET_ENV == "COWORK_PROCESS_QUARANTINE_BUCKET"
+    assert dict(contract.RECORDS_DELETE_REFUSAL_STATUS) == {"agent_running": 409, "unknown_agent": 404}
+    assert contract.RECORDS_DELETE_CLEANUP_FAILED == "records_delete_cleanup_failed"
+    assert contract.ERROR_CODE_HEADER == "X-MindsHub-Error-Code"
+
+
+def test_the_account_roots_own_code_root_is_the_mirrored_coding_folder(tmp_path, monkeypatch):
+    """A records delete looks for another store's Code tasks in ``STORE_CODING_FOLDER`` of that store's folder.
+    Desktop main's ``orgStoreEnv`` sets each organization's store's Code root there, and the account root's own
+    Code root, the sidecar's default, is the same folder of ``COWORK_HOME``."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path))
+    monkeypatch.delenv("COWORK_CODING_DIR", raising=False)
+    get_app_settings.cache_clear()
+    try:
+        assert get_app_settings().coding.root_dir == str(tmp_path / contract.STORE_CODING_FOLDER)
+    finally:
+        get_app_settings.cache_clear()
+
+
+def test_the_agent_rows_records_deleted_flag_keeps_its_name_and_type():
+    """cowork's window reads ``records_deleted`` off each Agents row (its inboxModel.ts), and its
+    factory-contract.test.ts checks the same name, type and default against this sidecar. A renamed or dropped
+    field would read as false on every row, so a deleted agent would show its time and cost again."""
+    from cowork.factory.session_state import SessionRow
+
+    field = SessionRow.model_fields["records_deleted"]
+    assert (field.annotation, field.default) == (bool, False)
+    assert field.alias is None and field.serialization_alias is None
+
+
+def test_the_mirrored_tray_values():
+    """The tray's routes and limits, which cowork's
+    src/shared/factory-contract.ts holds under the same names."""
+    assert contract.FACTORY_TRAY_PATH == "/api/v1/factory/library/tray"
+    assert contract.FACTORY_TRAY_NOTES_PATH == "/api/v1/factory/library/tray/notes"
+    assert contract.FACTORY_TRAY_NOTE_PATH == "/api/v1/factory/library/tray/notes/{note_id}"
+    assert contract.FACTORY_TRAY_SEND_PATH == "/api/v1/factory/library/tray/send"
+    assert contract.FACTORY_TRAY_SENDS_PATH == "/api/v1/factory/library/tray/sends"
+    assert contract.FACTORY_TRAY_DELIVERY_PATH == "/api/v1/factory/library/tray/sends/{send_id}/delivery"
+    assert contract.FACTORY_TRAY_RESOLVE_PATH == "/api/v1/factory/library/tray/sends/{send_id}/resolve"
+    assert contract.FACTORY_TRAY_TAKE_BACK_PATH == "/api/v1/factory/library/tray/sends/{send_id}/take_back"
+    assert contract.TRAY_TYPED_MAX_CHARS == 16_000
+    assert contract.TRAY_NOTE_MAX_CHARS == 4_000
+    assert contract.TRAY_SEND_MAX_NOTES == 200
+    assert contract.TRAY_LINE_MAX == 10_000_000
+    assert contract.TRAY_RECENT_PROMPTS == 20
+    assert contract.DIALOG_PROMPT_GRACE_SECONDS == 2
+    assert contract.TRAY_DRAIN_MARGIN_SECONDS == 2
+
+
+def test_the_tray_literals_and_bodies():
+    """The send states, reasons and body fields the window and desktop main
+    read under these names."""
+    assert get_args(tray_contracts.TraySendState) == (
+        "sending", "typed", "next_step", "read", "answered", "returned", "resolved",
+    )
+    assert get_args(tray_contracts.TrayReason) == (
+        "needs_you", "no_input_state", "stopped", "unsent_text", "tab_gone",
+        "stale_passage", "no_writer", "harness_not_supported", "input_not_clear", "not_delivered", "taken_back",
+        "writer_paused", "taken_back_by_user", "stopped_by_hook", "open_sends_limit",
+    )
+    assert get_args(tray_contracts.TrayQueuedReason) == (
+        "unsent_text", "input_not_clear", "not_delivered", "needs_you", "no_input_state", "writer_paused",
+        "open_sends_limit",
+    )
+    assert tray_contracts.TRAY_REOPENABLE_REASONS == {"taken_back"}
+    assert tray_contracts.TRAY_REOPENABLE_KEPT == 10
+    assert get_args(tray_contracts.TrayScreenTurn) == ("idle", "working")
+    assert get_args(tray_contracts.TrayTakeBackEvidence) == ("queued", "fresh", "restored", "stopped")
+    assert get_args(tray_contracts.TrayRefusal) == (
+        "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
+        "delivery_pending", "page_check_failed", "invalid_argument",
+    )
+    assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
+    assert get_args(tray_contracts.TrayDeliveryResult) == (
+        "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done",
+    )
+    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "held")
+    assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
+    assert tray_contracts.TRAY_OPEN_STATES == {"sending", "typed", "next_step", "read", "answered"}
+    assert sorted(tray_contracts.TraySendAnswer.model_fields) == [
+        "agent_name", "asked_since_prompt", "delivered", "harness", "inline", "parts", "reason", "recent_prompts",
+        "send_id", "session_id", "writer_state",
+    ]
+    assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
+    assert sorted(tray_contracts.TrayDelivery.model_fields) == ["at", "entered_at", "evidence", "reason", "result"]
+    assert sorted(tray_contracts.TraySendRequest.model_fields) == ["notes", "page_id", "screen", "to"]
+    assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
+    assert sorted(tray_contracts.TrayNoteList.model_fields) == ["notes", "returned", "writer"]
+    assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id"]
+    assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "reason", "returned_at", "send_id"]
+    assert sorted(tray_contracts.TraySendRow.model_fields) == [
+        "agent_name", "answered_at", "answered_version", "closed", "created_at", "note_count", "page_id",
+        "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "session_id", "state", "updated_at",
+    ]
+    assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
+    with pytest.raises(ValidationError):
+        tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [], "to": "writer"})
+    with pytest.raises(ValidationError):
+        tray_contracts.TraySendRequest.model_validate(
+            {"page_id": "p", "to": "writer", "session_id": "s",
+             "notes": [{"note_id": "n", "resolved_version": 1, "line": 1}]},
+        )
+    with pytest.raises(ValidationError):
+        tray_contracts.TraySendNote.model_validate(
+            {"note_id": "n", "resolved_version": 1, "line": contract.TRAY_LINE_MAX + 1},
+        )
+    with pytest.raises(ValidationError):
+        tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": "stopped"})
+    note = {"note_id": "n", "resolved_version": 1, "line": 1}
+    assert tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [note]}).screen is None
+    for turn in ("idle", "working"):
+        request = {"page_id": "p", "notes": [note], "screen": {"session_id": "s", "turn": turn}}
+        assert tray_contracts.TraySendRequest.model_validate(request).screen == tray_contracts.TrayScreenRead(
+            session_id="s", turn=turn,
+        )
+    for refused in (
+        {"session_id": "s", "turn": "busy"}, {"turn": "idle"}, {"session_id": "", "turn": "idle"},
+        {"session_id": "s", "turn": "idle", "at": "2026-12-06T09:00:05Z"},
+    ):
+        with pytest.raises(ValidationError):
+            tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [note], "screen": refused})
+    # A screen read travels only as a session and its turn.
+    with pytest.raises(ValidationError):
+        tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [note], "screen_turn": "idle"})
+    prompt = {"at": "2026-12-06T09:00:00.120Z", "digest": "0" * 64, "queued": True, "drained_at": None}
+    answer = {"send_id": "s", "session_id": "t", "agent_name": "a", "harness": "claude_code", "delivered": "to_type"}
+    full = tray_contracts.TraySendAnswer.model_validate({**answer, "recent_prompts": [prompt] * contract.TRAY_RECENT_PROMPTS})
+    assert len(full.recent_prompts) == contract.TRAY_RECENT_PROMPTS
+    with pytest.raises(ValidationError):
+        tray_contracts.TraySendAnswer.model_validate(
+            {**answer, "recent_prompts": [prompt] * (contract.TRAY_RECENT_PROMPTS + 1)},
+        )
+    drained = tray_contracts.TrayPrompt.model_validate({**prompt, "drained_at": "2026-12-06T09:00:04Z"})
+    assert drained.drained_at is not None and drained.drained_at.tzinfo is not None
+    assert tray_contracts.TrayPrompt.model_validate({**prompt, "queued": False}).drained_at is None
+    without = [{key: value for key, value in prompt.items() if key != field} for field in ("queued", "drained_at")]
+    for refused in (
+        {**prompt, "digest": "A" * 64}, {**prompt, "digest": "0" * 63}, {**prompt, "at": "2026-12-06T09:00:00"},
+        {**prompt, "drained_at": "2026-12-06T09:00:04"}, {**prompt, "queued": None},
+        # A prompt that is not queued never drains.
+        {**prompt, "queued": False, "drained_at": "2026-12-06T09:00:04Z"},
+        *without,
+    ):
+        with pytest.raises(ValidationError):
+            tray_contracts.TrayPrompt.model_validate(refused)
+    taken = tray_contracts.TrayDelivery.model_validate({"result": "taken_back", "at": "2026-12-06T09:00:05.250Z"})
+    assert taken.at is not None and taken.at.tzinfo is not None and taken.evidence is None
+    for evidence in ("queued", "fresh", "restored", "stopped"):
+        body = {"result": "taken_back", "at": "2026-12-06T09:00:05.250Z", "evidence": evidence}
+        assert tray_contracts.TrayDelivery.model_validate(body).evidence == evidence
+    with pytest.raises(ValidationError):
+        tray_contracts.TrayDelivery.model_validate(
+            {"result": "taken_back", "at": "2026-12-06T09:00:05.250Z", "evidence": "shown"},
+        )
+    with pytest.raises(ValidationError):
+        tray_contracts.TrayDelivery.model_validate({"result": "taken_back", "at": "2026-12-06T09:00:05"})
+    entered = tray_contracts.TrayDelivery.model_validate({"result": "written", "entered_at": "2026-12-06T09:00:04.900Z"})
+    assert entered.entered_at is not None and entered.entered_at.tzinfo is not None
+    with pytest.raises(ValidationError):
+        tray_contracts.TrayDelivery.model_validate({"result": "written", "entered_at": "2026-12-06T09:00:04"})
+
+
+def test_end_agents_window_routes_serve_the_mirrored_paths():
+    """The close check and the keep route answer at the contract's paths, under the factory's mount."""
+    from fastapi.routing import APIRoute
+
+    from cowork.server import create_app
+
+    served = {
+        (route.path, method)
+        for route in create_app().routes if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert (contract.SESSION_CLOSE_CHECK_PATH, "GET") in served
+    assert (contract.SESSION_CLOSE_KEEP_PATH, "POST") in served
+
+
+def test_the_redirect_bodies():
+    """The body desktop main posts holds ``at`` alone, as Date.toISOString()
+    writes it, and the answer holds ``recorded``."""
+    sent = contract.RedirectSent.model_validate_json('{"at":"2026-12-03T09:00:00.120Z"}')
+    assert sent.at.utcoffset() == timedelta(0)
+    with pytest.raises(ValidationError):
+        contract.RedirectSent.model_validate_json('{"at":"2026-12-03T09:00:00.120Z","text":"a line"}')
+    assert contract.RedirectCounted(recorded=False).model_dump_json() == '{"recorded":false}'
+
+
+def test_the_pending_records_delete_body():
+    """The body pendingRecordsDeleteJson writes: the user, Date.toISOString()
+    in UTC with milliseconds, and whether a process serves the store again.
+    Nothing else is accepted."""
+    marker = contract.PendingRecordsDelete.model_validate_json(
+        '{"user_id":"user-1","requested_at":"2026-12-07T04:00:00.000Z"}'
+    )
+    assert marker.user_id == "user-1"
+    assert marker.requested_at.utcoffset() == timedelta(0)
+    # A marker from a build before served_again is a store a process can serve again.
+    assert marker.served_again is True
+    assert contract.PendingRecordsDelete.model_validate_json(
+        '{"user_id":"user-1","requested_at":"2026-12-07T04:00:00.000Z","served_again":false}'
+    ).served_again is False
+    with pytest.raises(ValidationError):
+        contract.PendingRecordsDelete.model_validate_json('{"user_id":"","requested_at":"2026-12-07T04:00:00.000Z"}')
+    with pytest.raises(ValidationError):
+        contract.PendingRecordsDelete.model_validate_json('{"user_id":"u","requested_at":"2026-12-07T04:00:00"}')
+    with pytest.raises(ValidationError):
+        contract.PendingRecordsDelete.model_validate_json(
+            '{"user_id":"u","requested_at":"2026-12-07T04:00:00.000Z","reason":"x"}'
+        )
+
+
+def test_the_restore_marker_body():
+    """The body restoreMarkerJson writes: Date.toISOString(), in UTC with
+    milliseconds."""
+    marker = contract.RestoreMarker.model_validate_json('{"restored_at":"2026-12-01T06:00:00.000Z"}')
+    assert marker.restored_at.utcoffset() == timedelta(0)
+    assert (marker.restored_at.year, marker.restored_at.hour) == (2026, 6)
+
+
+def test_a_restore_marker_without_a_zone_is_refused():
+    with pytest.raises(ValidationError):
+        contract.RestoreMarker.model_validate_json('{"restored_at":"2026-12-01T06:00:00.000"}')
+
+
+def test_the_refusal_line():
+    line = contract.factory_newer_refusal_line(commit="abc123", revision="0a1b2c3d4e5f")
+    assert line == (
+        "cowork-server: factory data is from a newer factory-m0 commit: abc123 (revision 0a1b2c3d4e5f). "
+        "Update this checkout to the newest factory-m0 commit and run make dev again."
+    )
+    assert line.startswith(SERVER_REFUSAL_PREFIX + contract.FACTORY_NEWER_REFUSAL)
+
+
+def test_the_failed_migration_line():
+    assert (
+        contract.factory_migration_failed_line(revision="0a1b2c3d4e5f", error_class="ValueError")
+        == "cowork-server: factory migration 0a1b2c3d4e5f failed: ValueError"
+    )
+
+
+def test_the_failed_backup_line():
+    assert (
+        contract.factory_backup_failed_line(error_class="OperationalError")
+        == "cowork-server: factory backup failed: OperationalError"
+    )
+
+
+def test_the_failed_foreign_key_check_line():
+    assert contract.foreign_key_check_failed_line(
+        step="the start's foreign key check", tables=["messages", "schedule_runs"]
+    ) == (
+        "cowork-server: the start's foreign key check failed: rows in messages, schedule_runs "
+        "have a foreign key that names no row"
+    )
+
+
+def test_stop_routes_match_the_desktop_client():
+    assert contract.STOP_NOW_PATH == "/api/v1/factory/agents/stop"
+    assert contract.STOP_ALL_NOW_PATH == "/api/v1/factory/agents/stop-all"
+    assert contract.STOP_READY_PATH == "/api/v1/factory/agents/stop-ready"
+    assert contract.STOP_OBSERVATION_PATH == "/api/v1/factory/agents/stop-observation"
+    assert contract.STOP_SESSION_ID_MAX_CHARS == 255
+
+
+def test_the_repository_without_remote_detail():
+    """The 422 detail a work-item create or edit sends for a selected repository with no remote."""
+    assert contract.RepositoryWithoutRemoteDetail(message="m", repository="r").model_dump() == {
+        "code": "repository_without_remote", "message": "m", "repository": "r",
+    }
+
+
+def test_the_launch_routes_and_codes():
+    """The Claude Code launch's routes and codes, as desktop main sends and reads them."""
+    assert contract.GO_CHECK_PATH == "/api/v1/factory/launches/go"
+    assert contract.LAUNCH_FAILED_PATH == "/api/v1/factory/launches/{session_id}/failed"
+    assert contract.HOSTED_TAB_PATH == "/api/v1/factory/hosted-tabs/{session_id}"
+    assert contract.HOSTED_TAB_EXIT_PATH == "/api/v1/factory/hosted-tabs/{session_id}/exit"
+    assert contract.SESSION_END_PATH == "/api/v1/factory/sessions/{session_id}/end"
+    assert get_args(contract.GoRefusal) == (
+        "go_not_found", "go_used", "go_auto_own_login", "go_unsupported", "go_invalid_origin",
+        "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "engine_worktree_not_ready",
+        "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running",
+    )
+    assert contract.COORDINATOR_RUNNING in get_args(contract.GoRefusal)
+    assert get_args(contract.LaunchFailedReason) == (
+        "go_check_unanswered", "start_line_refused", "model_refused", "effort_refused", "permission_mode_refused",
+        "agent_writes_code", "branch_missing", "worktree_failed", "port_name_reserved", "tokens_failed", "config_unreadable",
+        "files_failed", "spawn_failed",
+    )
+    assert get_args(contract.PermissionModeFlag) == (
+        "default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions",
+    )
+    assert contract.MODEL_ID_PATTERN == r"^[A-Za-z][A-Za-z0-9._:\[\]-]{0,255}$"
+    assert contract.SESSION_ID_PATTERN == r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    assert contract.ASK_ID_MAX_CHARS == 256
+    assert (contract.GO_CHECK_BUDGET_SECONDS, contract.GO_CHECK_TIMEOUT_SECONDS) == (10, 15)
+    assert contract.PLUGIN_SKILL_NAME_PATTERN == r"^[a-z0-9][a-z0-9-]{0,63}$"
+    assert contract.PLUGIN_SKILLS_MAX == 32
+    assert (contract.SESSION_TOKENS_FILE, contract.MCP_TOKEN_KEY) == ("tokens.json", "mcp")
+    assert contract.COWORK_MCP_SERVER == "cowork"
+    assert contract.COWORK_WRITE_TOOLS == ("pr_create_draft", "linear_issue_create")
+    assert contract.OTLP_PATH == "/api/v1/factory/otlp"
+    assert get_args(contract.TelemetryChoice) == ("cowork", "user_exporter")
+    # The 409 reasons of an Inbox answer the agent no longer waits on.
+    assert get_args(contract.AnswerRefusal) == ("moved_on", "hold_lost")
+    # The go check's flow_agent; cowork's FLOW_AGENTS mirrors it.
+    assert get_args(contract.GoCheckAnswer.model_fields["flow_agent"].annotation) == (
+        "start_work", "build", "review", "debug", "answer", "pr_review", "coordinator",
+    )
+
+
+def test_the_launch_bodies():
+    assert list(contract.GoCheckRequest.model_fields) == [
+        "ask_id", "session_id", "telemetry", "harness_version", "expected_opened_seq",
+        "harness", "allow_failed_setup", "shell_effort_override",
+    ]
+    assert list(contract.GoCheckAnswer.model_fields) == [
+        "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "model",
+        "effort", "ultracode", "mode", "permission_mode", "start_line", "memory_md", "plugin_skills",
+    ]
+    assert list(contract.PluginSkill.model_fields) == ["name", "markdown"]
+    assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
+    assert list(contract.HostedTabSpawned.model_fields) == [
+        "harness_session_id", "pid", "cwd", "worktree", "extra_dirs", "resume_effort", "permission_pick",
+    ]
+    assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid"]
+    assert list(contract.HostedTabVisibility.model_fields) == ["tab_open"]
+    assert list(contract.SessionEndRequest.model_fields) == ["ask_ids"]
+    assert contract.SessionEndRequest.model_validate_json("{}").ask_ids is None
+    assert contract.SessionEndRequest.model_validate_json('{"ask_ids":null}').ask_ids is None
+    assert contract.SessionEndRequest.model_validate_json('{"ask_ids":[]}').ask_ids == []
+    with pytest.raises(ValidationError):
+        contract.SessionEndRequest.model_validate_json('{"ask_ids":[""]}')
+
+
+def test_the_relaunch_routes_and_values():
+    """The restorable list and the relaunch, as desktop main sends and reads them."""
+    from typing import get_args
+
+    assert contract.HOSTED_TABS_RESTORABLE_PATH == "/api/v1/factory/hosted-tabs/restorable"
+    assert contract.HOSTED_TAB_RELAUNCH_PATH == "/api/v1/factory/hosted-tabs/{session_id}/relaunch"
+    assert contract.NEWEST_LAUNCH_SEQ_HEADER == "X-Cowork-Newest-Launch-Seq"
+    assert get_args(contract.RelaunchIntent) == ("restore", "resume", "reopen")
+    assert get_args(contract.RelaunchRefusal) == (
+        "session_not_found", "relaunch_unsupported", "launch_cancelled", "not_restorable", "not_resumable",
+        "not_reopenable", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
+    )
+    assert get_args(contract.SessionState) == (
+        "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
+        "limit_reached", "idle", "stopping", "stopped", "interrupted", "failed", "done",
+    )
+
+
+def test_the_relaunch_bodies():
+    assert list(contract.RestorableTab.model_fields) == [
+        "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "work_item_title", "project_label",
+        "state", "tab_open", "pid", "harness_session_id",
+    ]
+    assert list(contract.RestorableTabs.model_fields) == ["tabs"]
+    assert list(contract.RelaunchRequest.model_fields) == [
+        "intent", "harness_version", "telemetry", "shell_effort_override",
+    ]
+    assert list(contract.RelaunchAnswer.model_fields) == [
+        "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness_session_id", "cwd", "worktree",
+        "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
+        "permission_mode", "conversation_empty", "memory_md", "plugin_skills", "tab_open", "ports",
+    ]
+    assert contract.RelaunchAnswer.model_fields["conversation_empty"].annotation is bool
+    # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,
+    # so each holds only a value those flags take.
+    answer = {
+        "session_id": "s", "launch_seq": 2, "name": "build-1", "flow_agent": "build", "work_item_id": None,
+        "harness_session_id": "3b2f6a9e-1c44-4d5e-9e8a-6f0b2a1c7d55", "cwd": "/work", "worktree": None,
+        "extra_dirs": [], "model": None, "effort": None, "ultracode": False, "resume_effort": "xhigh",
+        "resume_model": None, "permission_pick": None, "permission_mode": None, "conversation_empty": False, "memory_md": "",
+        "plugin_skills": [], "tab_open": True,
+    }
+    assert contract.RelaunchAnswer.model_validate(answer).resume_effort == "xhigh"
+    for field, value in (("harness_session_id", "not-a-session-id"), ("resume_effort", "ultrathink")):
+        with pytest.raises(ValidationError):
+            contract.RelaunchAnswer.model_validate({**answer, field: value})
+    # Desktop main sends every field but the override, which an older desktop leaves out.
+    with pytest.raises(ValidationError):
+        contract.RelaunchRequest.model_validate_json('{"intent":"restore","telemetry":"cowork"}')
+    request = contract.RelaunchRequest.model_validate_json(
+        '{"intent":"restore","harness_version":null,"telemetry":"cowork"}'
+    )
+    assert request.shell_effort_override is None
+
+
+def test_the_relaunch_routes_are_served_at_the_mirrored_paths():
+    from fastapi.routing import APIRoute
+
+    from cowork.server import create_app
+
+    served = {
+        (route.path, method)
+        for route in create_app().routes if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert (contract.HOSTED_TABS_RESTORABLE_PATH, "GET") in served
+    assert (contract.HOSTED_TAB_RELAUNCH_PATH, "POST") in served
+
+
+def test_the_coordinator_values():
+    """The coordinator's values, as cowork's src/shared/factory-contract.ts mirrors them."""
+    from typing import get_args
+
+    from cowork.factory.events import StartedBy
+    from cowork.factory.schemas import FACTORY_API_VERSION
+    from cowork.factory.coordinator import (
+        FactoryCoordinator,
+        FactoryCoordinatorReply,
+        FactoryCoordinatorSession,
+        FactoryCoordinatorStart,
+    )
+    from cowork.factory.handoff_answers import CoordinatorProposalLink, HandoffStart
+    from cowork.factory.start_box import FactoryCoordinatorStartReceipt, FactoryCoordinatorStartRequest
+    from cowork.factory.work_item_contracts import NO_CODE_AGENTS
+    from cowork.factory.worktree_routes import PrepareRequest
+
+    # The coordinator's contract arrived in version 7; test_factory_version.py pins the current one.
+    assert FACTORY_API_VERSION >= 7
+    assert contract.FACTORY_COORDINATOR_PATH == "/api/v1/factory/coordinator"
+    assert contract.COORDINATOR_RUNNING == "coordinator_running"
+    assert NO_CODE_AGENTS == {"start_work", "answer", "pr_review", "coordinator"}
+    assert get_args(StartedBy) == ("user", "flow_step", "proposal", "library_update")
+    assert list(FactoryCoordinatorStartRequest.model_fields) == ["request_id", "project_id", "pick", "memory_level"]
+    assert list(FactoryCoordinatorStartReceipt.model_fields) == ["proposal_ask_id", "name"]
+    assert list(FactoryCoordinator.model_fields) == ["project_id", "name", "coordinator", "replies", "started"]
+    assert list(FactoryCoordinatorSession.model_fields) == ["session_id", "name", "state", "launched_at"]
+    assert list(FactoryCoordinatorReply.model_fields) == ["id", "sender", "subject", "body", "sent_at"]
+    assert list(FactoryCoordinatorStart.model_fields) == [
+        "ask_id", "flow_agent", "work_item_id", "work_item_title", "started_at",
+    ]
+    assert PrepareRequest.model_fields["work_item_id"].is_required()
+    assert list(HandoffStart.model_fields) == [
+        "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal",
+    ]
+    assert list(CoordinatorProposalLink.model_fields) == ["ask_id", "opened_seq"]
+
+
+def test_every_relayed_hook_carries_its_relays_start():
+    """Desktop main's relay adds ``started_at`` to every hook body it posts,
+    the PostToolBatch body it cuts to these fields included. A value that
+    isn't an aware ISO 8601 time reads as unknown and costs nothing."""
+    assert "started_at" in hook_inputs.HookInput.model_fields
+    assert sorted(hook_inputs.PostToolBatch.model_fields) == [
+        "agent_id", "agent_type", "cwd", "hook_event_name", "permission_mode", "prompt_id", "session_id", "started_at",
+    ]
+    body = {"session_id": "conversation", "hook_event_name": "Stop", "last_assistant_message": ""}
+    relayed = hook_inputs.HOOK_INPUT.validate_python({**body, "started_at": "2026-12-06T09:00:04.900Z"})
+    assert relayed.started_at is not None and relayed.started_at.tzinfo is not None
+    for unknown in ("2026-12-06T09:00:04.900", 1765011604900, "soon", None):
+        assert hook_inputs.HOOK_INPUT.validate_python({**body, "started_at": unknown}).started_at is None
+
+
+def test_the_start_pick_and_engine_permission():
+    """A Start pick, and a next-agent ask's engine permission setting and agent folder, as cowork's
+    src/shared/factory-contract.ts and its Inbox ask types mirror them. A pick sends ask_first and
+    engine_permission_mode only when set."""
+    from cowork.factory.ask_records import OpenAsk
+    from cowork.factory.first_start import FactoryStartPick
+    from cowork.factory.permission_contracts import AgentFolder, EnginePermission
+
+    assert list(FactoryStartPick.model_fields) == [
+        "model", "effort", "ultracode", "harness", "ask_first", "engine_permission_mode",
+    ]
+    assert list(EnginePermission.model_fields) == ["engine_mode", "skips_asks"]
+    assert list(AgentFolder.model_fields) == ["path", "base_ref"]
+    assert AgentFolder(path="/work/alpha", base_ref="main").model_dump() == {"path": "/work/alpha", "base_ref": "main"}
+    assert AgentFolder.private().model_dump() == {"path": None, "base_ref": None}
+    with pytest.raises(ValidationError):
+        AgentFolder(path=None, base_ref="main")
+    assert list(OpenAsk.model_fields)[-2:] == ["permission", "agent_folder"]
+    plain = FactoryStartPick(model="gpt", effort=None, ultracode=False, harness="codex_engine")
+    assert plain.model_dump(mode="json") == {"model": "gpt", "effort": None, "ultracode": False, "harness": "codex_engine"}
+    shown = FactoryStartPick.model_validate({**plain.model_dump(), "ask_first": True, "engine_permission_mode": "full_access"})
+    assert shown.model_dump(mode="json") == {**plain.model_dump(mode="json"), "ask_first": True,
+                                             "engine_permission_mode": "full_access"}
+    with pytest.raises(ValidationError):
+        FactoryStartPick.model_validate({**plain.model_dump(), "harness": "claude_code", "engine_permission_mode": "read_only"})
+
+
+def test_the_startable_agents():
+    """A work item's first agents, as cowork's src/shared/factory-contract.ts mirrors them, and the agents a
+    window's Start launches from a sidecar proposal."""
+    from typing import get_args
+
+    from cowork.factory import start_box
+    from cowork.factory.first_start import first_agent
+    from cowork.factory.work_item_contracts import FlowAgent, WorkKind
+
+    assert contract.FIRST_AGENTS == {"start_work", "pr_review"}
+    assert {first_agent(kind) for kind in get_args(WorkKind)} == contract.FIRST_AGENTS
+    assert start_box._STARTABLE_AGENTS == contract.FIRST_AGENTS | {"coordinator"}
+    # A coordinator proposes any agent but itself.
+    assert set(get_args(start_box.ProposableAgent)) == set(get_args(FlowAgent)) - {"coordinator"}
+
+
+def test_the_effort_sets():
+    from typing import get_args
+
+    assert get_args(contract.ClaudeStartEffort) == ("low", "medium", "high", "xhigh", "max")
+    assert get_args(contract.CodexEffort) == ("low", "medium", "high", "xhigh", "max", "ultra")
+
+
+def _go_answer(**fields):
+    return {
+        "session_id": "9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20", "launch_seq": 1, "name": "coord-auth",
+        "flow_agent": "coordinator", "work_item_id": None, "harness": "claude_code", "launch_mode": "own_login",
+        "model": None, "effort": None, "ultracode": False, "mode": "manual", "permission_mode": "default",
+        "start_line": "Coordinate.", "memory_md": "", "plugin_skills": [], **fields,
+    }
+
+
+def test_only_the_coordinator_launches_on_no_work_item():
+    assert contract.GoCheckAnswer.model_validate(_go_answer()).work_item_id is None
+    assert contract.GoCheckAnswer.model_validate(_go_answer(flow_agent="build", work_item_id="wi_1")).work_item_id == "wi_1"
+    for fields in ({"work_item_id": "wi_1"}, {"flow_agent": "build"}):
+        with pytest.raises(ValidationError):
+            contract.GoCheckAnswer.model_validate(_go_answer(**fields))
+
+
+@pytest.mark.parametrize("flow_agent, work_item_id, valid", [
+    ("coordinator", None, True), ("start_work", "wi_1", True), ("coordinator", "wi_1", False), ("answer", None, False),
+])
+def test_only_the_coordinator_prepares_folders_on_no_work_item(flow_agent, work_item_id, valid):
+    from cowork.factory.worktree_routes import PrepareRequest
+
+    body = {"session_id": "session-1", "work_item_id": work_item_id, "flow_agent": flow_agent, "env": {}}
+    if valid:
+        assert PrepareRequest.model_validate(body).work_item_id == work_item_id
+    else:
+        with pytest.raises(ValidationError):
+            PrepareRequest.model_validate(body)
+
+
+def test_a_proposal_answer_is_start_or_not_now():
+    from pydantic import TypeAdapter
+
+    from cowork.factory.start_box import FactoryProposalAnswer, FactoryProposalNotNow, FactoryProposalStart
+
+    answers = TypeAdapter(FactoryProposalAnswer)
+    start = {"decision": "start", "opened_seq": 3, "pick": {"model": None, "effort": None, "ultracode": False},
+             "memory_level": None}
+    assert isinstance(answers.validate_python(start), FactoryProposalStart)
+    assert answers.validate_python({"decision": "not_now", "opened_seq": 3}) == FactoryProposalNotNow(
+        decision="not_now", opened_seq=3,
+    )
+    for body in ({"decision": "not_now", "opened_seq": 3, "pick": start["pick"]}, {"decision": "later", "opened_seq": 3}):
+        with pytest.raises(ValidationError):
+            answers.validate_python(body)
+
+
+def test_the_agent_list_route_and_bodies():
+    """cowork's src/shared/factory-contract.ts mirrors each of these under the same name."""
+    from typing import get_args
+
+    from fastapi.routing import APIRoute
+
+    from cowork.factory.ask_records import TerminalReason
+    from cowork.server import create_app
+
+    assert contract.AGENT_VIEW_PATH == "/api/v1/factory/agent-view"
+    assert (contract.AGENT_VIEW_SESSIONS_MAX, contract.AGENT_VIEW_WAITING_FOR_MAX_CHARS) == (256, 200)
+    assert get_args(contract.AgentViewStatus) == ("busy", "waiting", "idle")
+    # cowork's src/renderer/cowork/factory/asks/types.ts mirrors it as ASK_TERMINAL_REASONS.
+    assert get_args(TerminalReason) == ("still_asks",)
+    assert list(contract.AgentViewPoll.model_fields) == ["polled_at", "sessions"]
+    assert list(contract.AgentViewSession.model_fields) == ["session_id", "launch_seq", "pid", "spawned_at", "row"]
+    assert contract.AgentViewSession.model_fields["session_id"].metadata[-1].max_length == contract.STOP_SESSION_ID_MAX_CHARS
+    assert list(contract.AgentViewRow.model_fields) == ["status", "waiting_for"]
+    assert list(contract.AgentViewAnswer.model_fields) == ["sessions"]
+    assert list(contract.AgentViewTurn.model_fields) == ["session_id", "turn_index", "harness_session_id"]
+    poll = contract.AgentViewPoll.model_validate_json(
+        '{"polled_at":"2026-12-06T09:00:00.000Z","sessions":[{"session_id":"s","launch_seq":3,"pid":42,'
+        '"spawned_at":"2026-12-06T08:59:30.000Z","row":null},{"session_id":"t","launch_seq":4,"pid":43,'
+        '"spawned_at":"2026-12-06T08:00:00.000Z","row":{"status":"waiting","waiting_for":"permission prompt"}}]}'
+    )
+    assert poll.polled_at.utcoffset() == timedelta(0) and poll.sessions[0].row is None
+    assert poll.sessions[0].spawned_at == poll.polled_at - timedelta(seconds=30)
+    for spawned_at in ('', ',"spawned_at":"2026-12-06T08:59:30"'):
+        with pytest.raises(ValidationError):
+            contract.AgentViewPoll.model_validate_json(
+                '{"polled_at":"2026-12-06T09:00:00.000Z","sessions":[{"session_id":"s","launch_seq":3,"pid":42,'
+                f'"row":null{spawned_at}}}]}}'
+            )
+    assert {(route.path, method) for route in create_app().routes if isinstance(route, APIRoute)
+            for method in route.methods} >= {(contract.AGENT_VIEW_PATH, "POST")}
+
+
+@pytest.mark.parametrize("session_id", [
+    "9E4A1B2C-0D3E-4F50-8A61-7B8C9D0E1F20", "9e4a1b2c-0d3e-1f50-8a61-7b8c9d0e1f20", "9e4a1b2c0d3e4f508a617b8c9d0e1f20",
+    "../9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20",
+])
+def test_a_session_id_is_a_lowercase_uuid4(session_id):
+    with pytest.raises(ValidationError):
+        contract.GoCheckRequest(ask_id="ask", session_id=session_id, telemetry="cowork", harness_version=None)
+    assert contract.GoCheckRequest(
+        ask_id="ask", session_id="9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20", telemetry="cowork", harness_version=None,
+    )
+
+
+@pytest.mark.parametrize("name", ["", "Findings", "../findings", "findings/format", "-findings", "f" * 65])
+def test_a_plugin_skill_name_is_one_lowercase_folder(name):
+    with pytest.raises(ValidationError):
+        contract.PluginSkill(name=name, markdown="")
+    assert contract.PluginSkill(name="findings-format", markdown="")
+
+
+def test_a_go_check_ends_before_desktop_main_stops_waiting():
+    """A yes that commits after desktop main's timeout would leave a go used by no running agent."""
+    assert contract.GO_CHECK_BUDGET_SECONDS < contract.GO_CHECK_TIMEOUT_SECONDS
+
+
+def test_the_packaged_skills_fit_one_answer():
+    from cowork.factory.launches import plugin_skills
+
+    skills = plugin_skills(work_kind="small_fix", flow_agent="review")
+    assert 0 < len(skills) <= contract.PLUGIN_SKILLS_MAX
+    with pytest.raises(ValidationError):
+        contract.GoCheckAnswer.model_validate({
+            **_answer_fields(), "plugin_skills": [{"name": f"s{i}", "markdown": ""} for i in range(contract.PLUGIN_SKILLS_MAX + 1)],
+        })
+    assert contract.GoCheckAnswer.model_validate({**_answer_fields(), "plugin_skills": [s.model_dump() for s in skills]})
+
+
+def _answer_fields() -> dict:
+    return {
+        "session_id": "9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20", "launch_seq": 1, "name": "start", "flow_agent": "start_work",
+        "work_item_id": "wi_1", "harness": "claude_code", "launch_mode": "own_login", "model": None, "effort": None,
+        "ultracode": False, "mode": "manual", "permission_mode": None, "start_line": "Start", "memory_md": "",
+    }
+
+
+def test_every_tool_that_can_write_outside_cowork_is_a_write_tool():
+    """A hosted session allows every Cowork tool but the write tools, and an
+    engine session's Codex config approves them all, so a tool that can write
+    outside Cowork, or destroy, and is missing from the list would run with no
+    ask. MCP's defaults count a tool without hints as one that can do both."""
+    from cowork.factory.mcp_tools import TOOLS
+
+    outside_writers = {
+        name for name, tool in TOOLS.items()
+        if not tool.annotations.get("readOnlyHint", False) and (
+            tool.annotations.get("openWorldHint", True) or tool.annotations.get("destructiveHint", True)
+        )
+    }
+    assert outside_writers <= set(contract.COWORK_WRITE_TOOLS)

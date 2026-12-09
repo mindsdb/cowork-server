@@ -33,12 +33,13 @@ import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
+from cowork.coding.guidance_items import is_factory_guidance
 from cowork.common.paths import dir_rmdir, dir_unlink, pinned_dir, safe_join_lexical
 from cowork.common.settings import get_app_settings
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import TenantScope, tenant_scope_required
 from cowork.managed import managed_folder
-from cowork.models.skill import Skill
+from cowork.models.skill import Skill, is_factory_skill
 
 logger = logging.getLogger(__name__)
 
@@ -273,7 +274,12 @@ def reconcile_skill_links(skill: Skill) -> None:
     canon = safe_join_lexical(_canon_root(), skill.name)
     all_projects = _all_projects()
     managed = managed_folder()
-    if not skill.enabled or (managed is not None and skill.name in managed.skill_slugs()):
+    factory_only = is_factory_skill(skill.metadata)
+    if (
+        not skill.enabled
+        or factory_only
+        or (managed is not None and skill.name in managed.skill_slugs())
+    ):
         # A slug the operator's managed folder holds is loaded from that folder,
         # so a same-named store skill must link into no project, or the agent
         # would recall the store copy over the managed one. Treated like a
@@ -289,7 +295,9 @@ def reconcile_skill_links(skill: Skill) -> None:
         try:
             if project.name in desired and canon.exists():
                 _ensure_symlink(link, canon)
-            else:
+            elif not factory_only or (_is_dir_link(link) and link.resolve() == canon.resolve()):
+                # Adding a starter can reserve a name already used in an
+                # adopted repository. Remove only this store's Factory link.
                 _remove_link(link)
         except Exception:
             # Per project, so one folder cannot abort the fan-out. An adopted
@@ -306,9 +314,14 @@ def reconcile_skill_links(skill: Skill) -> None:
 
 def remove_skill_links(slug: str) -> None:
     """Drop the skill's link from every project (used on delete / rename)."""
+    previous_target = safe_join_lexical(_canon_root(), slug).resolve()
     for project in _all_projects():
         try:
-            _remove_link(safe_join_lexical(project.path / "skills", slug))
+            link = safe_join_lexical(project.path / "skills", slug)
+            # The canonical directory may already have moved. Its old link
+            # still resolves lexically, while a project-owned alias points elsewhere.
+            if _is_dir_link(link) and link.resolve() == previous_target:
+                _remove_link(link)
         except Exception:
             logger.warning(
                 "Could not remove skill %r from project %r",
@@ -338,7 +351,7 @@ def project_skill_dirs(skills: list[Skill], *, project_name: str) -> list[tuple[
     managed_slugs = frozenset() if managed is None else managed.skill_slugs()
     found: list[tuple[str, Path]] = []
     for skill in skills:
-        if not skill.enabled:
+        if not skill.enabled or is_factory_skill(skill.metadata):
             continue
         # A slug the managed folder holds is loaded from there; a same-named
         # store skill must never link into the new project.
@@ -358,6 +371,27 @@ def project_skill_dirs(skills: list[Skill], *, project_name: str) -> list[tuple[
         if canon.exists():
             found.append((safe_skill_name, canon))
     return found
+
+
+def ordinary_project_skill_dirs(skills_dir: Path) -> dict[str, Path] | None:
+    """Return the eligible directories if Anton needs a filtered project root."""
+    ordinary = {}
+    needs_filter = False
+    for entry in skills_dir.iterdir():
+        try:
+            if not entry.is_dir():
+                continue
+            document = (entry / "SKILL.md").resolve()
+            if not is_factory_guidance(document.parent, document.name, strict_read=True):
+                ordinary[entry.name] = entry
+                continue
+        except FileNotFoundError:
+            # A directory without a skill document contributes no instructions.
+            continue
+        except (OSError, RuntimeError):
+            logger.warning("Could not inspect project skill %r", entry.name, exc_info=True)
+        needs_filter = True
+    return ordinary if needs_filter else None
 
 
 def sync_turn_skill_links(*, skills_dir: Path, wanted: dict[str, Path]) -> None:

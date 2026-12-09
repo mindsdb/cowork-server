@@ -1,0 +1,207 @@
+"""Factory work-item records and the fields callers can set."""
+
+import re
+from datetime import date
+from typing import Annotated, Literal, get_args
+
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+
+
+FlowAgent = Literal["start_work", "build", "review", "debug", "answer", "pr_review", "coordinator"]
+#: Each flow agent's label, as the Inbox shows it. Mirrored in cowork's
+#: factoryInbox ``agents.<flow_agent>`` strings.
+FLOW_AGENT_LABELS: dict[FlowAgent, str] = {
+    "start_work": "Start work", "build": "Build", "review": "Review", "debug": "Debug", "answer": "Answer",
+    "pr_review": "PR review", "coordinator": "Coordinator",
+}
+#: The agents that write no code: each starts in a detached worktree, so its session has no branch.
+#: Mirrored as NO_CODE_FLOW_AGENTS in cowork's src/shared/factory-contract.ts.
+NO_CODE_AGENTS: frozenset[FlowAgent] = frozenset({"start_work", "answer", "pr_review", "coordinator"})
+#: The agents whose first start makes the work item's branch. cowork's
+#: CODE_FIRST_FLOW_AGENTS (src/shared/factory-contract.ts) holds the same two.
+CODE_FIRST_AGENTS: frozenset[FlowAgent] = frozenset({"build", "debug"})
+WorkKind = Literal[
+    "feature", "small_fix", "debug", "pr_review", "refactor", "tests", "docs",
+    "dependency_update", "security", "ops", "architecture", "general",
+]
+WorkItemState = Literal["draft", "in_progress", "done", "dropped", "combined"]
+#: The states a finished work item ends in: every state but the two open ones.
+CLOSED_WORK_ITEM_STATES: frozenset[WorkItemState] = frozenset(get_args(WorkItemState)) - {"draft", "in_progress"}
+Priority = Annotated[int, Field(strict=True, ge=0, le=4)]
+NonemptyText = Annotated[str, Field(min_length=1)]
+
+
+def _calendar_date(value: object) -> date:
+    """A due date is a calendar date in the window, including across time zones."""
+    if type(value) is date:
+        return value
+    if isinstance(value, str):
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() == value:
+            return parsed
+    raise ValueError("use a calendar date in YYYY-MM-DD form")
+
+
+CalendarDate = Annotated[date, BeforeValidator(_calendar_date)]
+
+
+class WorkItemFields(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SourceLink(WorkItemFields):
+    provider: Literal["linear", "github"]
+    ref: NonemptyText
+    url: NonemptyText
+
+
+class Origin(WorkItemFields):
+    page_id: str | None = None
+    session_id: str | None = None
+    url: str | None = None
+    line: int | None = None
+
+
+class RepositorySelection(WorkItemFields):
+    resource_id: NonemptyText
+    base_branch: str | None = None
+
+
+class WorkItemRepository(WorkItemFields):
+    resource_id: str
+    repo: str
+    base_branch: str
+    branch_created_at: AwareDatetime | None = None
+
+
+class ConfirmedWorktree(WorkItemFields):
+    """The repository and branch this session took, and when checkout or handover succeeded."""
+
+    repo: NonemptyText
+    branch: NonemptyText
+    confirmed_at: AwareDatetime
+
+
+class Part(WorkItemFields):
+    label: str
+    behavior: str
+    repository_ids: list[str]
+    low_hours: float
+    high_hours: float
+    session_id: str | None = None
+    branch: str | None = None
+    ticket_ref: str | None = None
+    state: Literal["proposed", "running", "done", "failed", "merged", "dropped"]
+    agent_step: str | None = None
+
+
+PullRequestState = Literal["draft", "open", "merged", "closed"]
+PullRequestCI = Literal["pending", "passing", "failing", "none"]
+PullRequestLink = Literal["branch", "user"]
+
+
+class PullRequestRef(WorkItemFields):
+    repo: str
+    number: int
+    branch: str
+    session_id: str
+    linked_by: PullRequestLink
+    merge_after: list[str]
+    state: PullRequestState
+    ci: PullRequestCI
+
+
+class SavedPrompt(WorkItemFields):
+    text: str
+    session_id: str
+    saved_at: AwareDatetime
+
+
+class WorkItem(WorkItemFields):
+    id: str
+    number: int
+    item_type: Literal["work_item", "todo"] = "work_item"
+    title: NonemptyText
+    state: WorkItemState = "draft"
+    flow_step: FlowAgent | None = "start_work"
+    agent_step: str | None = None
+    project_id: NonemptyText
+    sources: list[SourceLink] = Field(default_factory=list)
+    origin: Origin | None = None
+    repositories: list[WorkItemRepository] = Field(default_factory=list)
+    work_kind: WorkKind | None = None
+    owner_user_id: NonemptyText
+    session_ids: list[str] = Field(default_factory=list)
+    parts_requested: int | None = None
+    parts: list[Part] = Field(default_factory=list)
+    branch: str | None = None
+    prs: list[PullRequestRef] = Field(default_factory=list)
+    priority: Priority = 0
+    due: CalendarDate | None = None
+    notes_page_id: str | None = None
+    mode: Literal["manual", "auto"] = "manual"
+    prompts: list[SavedPrompt] = Field(default_factory=list)
+    combined_into: str | None = None
+    combined_from: list[str] = Field(default_factory=list)
+    snoozed_until: AwareDatetime | None = None
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    closed_reason: Literal["done", "dropped"] | None = None
+
+
+class WorkItemSummary(WorkItemFields):
+    """One line of a coordinator's work-item list."""
+
+    id: str
+    number: int
+    title: str
+    state: WorkItemState
+    flow_step: FlowAgent | None
+    #: The step the work item's agent last reported, such as ``code``, which
+    #: the UI reads with ``flow_step`` as "Build · Code".
+    agent_step: str | None
+    work_kind: WorkKind | None
+    priority: Priority
+    #: The work item's asks still waiting on the user.
+    open_asks: int
+
+
+class WorkItemCreate(WorkItemFields):
+    """A draft with no explicit repository selection inherits its Project's repositories."""
+
+    title: NonemptyText
+    text: str | None = None
+    work_kind: WorkKind | None = None
+    sources: list[SourceLink] = Field(default_factory=list)
+    repositories: list[RepositorySelection] | None = None
+    priority: Priority = 0
+    due: CalendarDate | None = None
+
+
+class WorkItemPatch(WorkItemFields):
+    title: NonemptyText | None = None
+    work_kind: WorkKind | None = None
+    repositories: list[RepositorySelection] | None = None
+    priority: Priority | None = None
+    due: CalendarDate | None = None
+
+    @field_validator("title", "work_kind", "repositories", "priority", mode="before")
+    @classmethod
+    def require_value_when_present(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("only the due date can be cleared with null")
+        return value
+
+
+def public_work_item_id(row_id: int) -> str:
+    """The public ID of the work item stored under ``row_id``."""
+    return f"wi_{row_id}"
+
+
+def work_item_row_id(*, work_item_id: str) -> int | None:
+    """The row key in a canonical public ID, ``wi_<integer>``, or None for any
+    other text. The bound keeps the number inside SQLite's signed integer key."""
+    match = re.fullmatch(r"wi_([1-9][0-9]{0,18})", work_item_id)
+    if match is None or (row_id := int(match[1])) > 2**63 - 1:
+        return None
+    return row_id

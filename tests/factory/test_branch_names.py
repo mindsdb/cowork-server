@@ -1,0 +1,83 @@
+"""The work item's branch name: the prefix, the ticket id or work item number, and the title's slug."""
+
+import subprocess
+from datetime import UTC, datetime
+
+import pytest
+
+from cowork.factory.branch_names import SLUG_MAX_CHARS, is_valid_prefix, normalize_prefix, proposed_name, title_slug
+from cowork.factory.work_item_contracts import SourceLink, WorkItem
+
+NOW = datetime(2026, 12, 5, tzinfo=UTC)
+LINEAR = SourceLink(provider="linear", ref="ENG-123", url="https://linear.app/acme/issue/ENG-123")
+GITHUB = SourceLink(provider="github", ref="owner/repo#45", url="https://github.com/owner/repo/issues/45")
+
+
+def item(*, number: int = 12, title: str = "Fix the flaky login test", sources: list[SourceLink] | None = None) -> WorkItem:
+    return WorkItem(
+        id=f"wi_{number}", number=number, title=title, project_id="p", owner_user_id="owner",
+        sources=sources or [], created_at=NOW, updated_at=NOW,
+    )
+
+
+def git_accepts(name: str) -> bool:
+    result = subprocess.run(["git", "check-ref-format", "--branch", name], capture_output=True, text=True)
+    return result.returncode == 0 and result.stdout.strip() == name
+
+
+@pytest.mark.parametrize(("work_item", "prefix", "expected"), [
+    (item(), "jdoe", "jdoe/wi-12-fix-the-flaky-login-test"),
+    (item(title="Fix: the  flaky (login) test!!"), "jdoe", "jdoe/wi-12-fix-the-flaky-login-test"),
+    (item(title="Café crème brûlée\nsecond line is ignored"), "jdoe", "jdoe/wi-12-cafe-creme-brulee"),
+    (item(title="修复登录测试"), "jdoe", "jdoe/wi-12"),
+    (item(sources=[GITHUB, LINEAR]), "jdoe", "jdoe/ENG-123-fix-the-flaky-login-test"),
+    (item(number=14, sources=[GITHUB]), "jdoe", "jdoe/wi-14-fix-the-flaky-login-test"),
+    (item(), None, "wi-12-fix-the-flaky-login-test"),
+    (item(), "", "wi-12-fix-the-flaky-login-test"),
+    (item(title="ENG-123", sources=[LINEAR]), "jdoe", "jdoe/ENG-123"),
+    (item(title="eng-123: Fix the login", sources=[LINEAR]), "jdoe", "jdoe/ENG-123-fix-the-login"),
+    (item(), " /alex/ ", "alex/wi-12-fix-the-flaky-login-test"),
+    (item(), "bad..prefix", "wi-12-fix-the-flaky-login-test"),
+    (item(title="Straße, Æsir, Øre, Łódź"), "jdoe", "jdoe/wi-12-strasse-aesir-ore-lodz"),
+    (item(sources=[LINEAR, SourceLink(provider="linear", ref="ENG-9", url="https://linear.app/acme/issue/ENG-9")]),
+     "jdoe", "jdoe/ENG-123-fix-the-flaky-login-test"),
+    (item(), "a" * 251, "wi-12-fix-the-flaky-login-test"),
+])
+def test_the_proposed_name_follows_the_rule_and_passes_git(work_item, prefix, expected):
+    name = proposed_name(item=work_item, prefix=prefix)
+    assert name == expected
+    assert git_accepts(name)
+
+
+def test_a_linear_ref_that_is_no_ticket_id_falls_back_to_the_number():
+    odd = SourceLink(provider="linear", ref="not a ticket", url="https://linear.app/acme/view/x")
+    assert proposed_name(item=item(sources=[odd]), prefix="jdoe") == "jdoe/wi-12-fix-the-flaky-login-test"
+
+
+def test_the_slug_stops_at_50_characters_on_a_word_boundary():
+    title = "Make the scheduler retry every failed delivery with exponential backoff and jitter"
+    slug = title_slug(title, ticket=None)
+    assert slug == "make-the-scheduler-retry-every-failed-delivery"
+    assert len(slug) <= SLUG_MAX_CHARS
+    assert title_slug("a" * 70, ticket=None) == "a" * SLUG_MAX_CHARS
+    # A cut that lands on a hyphen keeps the whole last word.
+    exact = "abcd-" * 10 + "tail"
+    assert title_slug(exact, ticket=None) == ("abcd-" * 10).rstrip("-")
+    assert git_accepts(proposed_name(item=item(title=title), prefix="jdoe"))
+
+
+@pytest.mark.parametrize(("typed", "normalized", "valid"), [
+    ("jdoe", "jdoe", True),
+    ("  jdoe/ ", "jdoe", True),
+    ("/team/jdoe/", "team/jdoe", True),
+    ("", "", True),
+    (" / ", "", True),
+    ("bad..prefix", "bad..prefix", False),
+    ("has space", "has space", False),
+    ("ends.lock", "ends.lock", False),
+])
+def test_a_typed_prefix_is_trimmed_and_checked_as_git_would(typed, normalized, valid):
+    assert normalize_prefix(typed) == normalized
+    assert is_valid_prefix(normalized) is valid
+    if normalized:
+        assert git_accepts(f"{normalized}/x") is valid

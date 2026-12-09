@@ -4,6 +4,7 @@ import base64
 import re
 import socket
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
@@ -26,8 +27,9 @@ from cowork.coding.project_models import (
     SourceContextRequest,
     WorkItemPage,
     WorkItemSearchRequest,
+    WorkItemSummary,
 )
-from cowork.coding.work_discovery import DeveloperWorkDiscovery
+from cowork.coding.work_discovery import DeveloperItemNotFound, DeveloperWorkDiscovery, ProjectSourceOutOfScope
 from cowork.coding.repository_discovery import GitHubRepositoryPage, github_repositories
 from cowork.coding.workspace import WorkspaceError
 from cowork.db.scoped import TenantScope, scope_for_background_context
@@ -56,10 +58,26 @@ class GitPushCredentials:
     remote_url: str
     environment: dict[str, str]
 
+    def fetch_environment(self) -> dict[str, str]:
+        """The Git environment for a clone or fetch with this auth. The auth
+        stays in this process's environment and scoped to ``remote_url``, and
+        Git follows no redirect, so the token never reaches another host or
+        the repository's saved config."""
+        count = int(self.environment.get("GIT_CONFIG_COUNT", "0"))
+        return {
+            **self.environment,
+            "GIT_CONFIG_COUNT": str(count + 1),
+            f"GIT_CONFIG_KEY_{count}": "http.followRedirects",
+            f"GIT_CONFIG_VALUE_{count}": "false",
+        }
+
 
 def local_repository_credentials(project: CodeProject, resource: RepositoryResource) -> GitPushCredentials:
     """Resolve credentials at use time, only on the local desktop execution plane."""
-    if not any(connection.provider == "github" and connection.name == resource.connector_name for connection in project.connections):
+    if not any(
+        connection.provider == "github" and connection.name == resource.connector_name
+        for connection in project.connections
+    ):
         raise WorkspaceError("Add this repository's GitHub connection to the Code Project before starting a task")
     integration = DeveloperIntegrationService(scope_for_background_context())
     try:
@@ -108,16 +126,24 @@ class DeveloperIntegrationService:
             )
         return result
 
-    def read(self, project: CodeProject | None, request: SourceContextRequest) -> SourceContext:
+    def read(
+        self, project: CodeProject | None, request: SourceContextRequest, *,
+        github_origin: str | None = None, linear_team: str | None = None,
+    ) -> SourceContext:
+        scoped = github_origin is not None or linear_team is not None
+        if scoped and project is None:
+            raise ProjectSourceOutOfScope("out_of_scope")
         connection, fields = (
-            self._connection(project, request.provider, request.connection_name)
+            self._connection(project, request.provider, request.connection_name, exact=scoped)
             if project is not None
             else self._account_connection(request.provider, request.connection_name)
         )
         if request.provider == "github":
-            return self._read_github(request, connection, fields)
+            if github_origin is not None:
+                self._check_github_origin(fields=fields, origin=github_origin)
+            return self._read_github(request, connection, fields, scoped=github_origin is not None)
         if request.provider == "linear":
-            return self._read_linear(request, connection, fields)
+            return self._read_linear(request, connection, fields, team=linear_team)
         return self._read_slack(request, connection, fields)
 
     def hosted_mcp_token(self, project: CodeProject, connection: ProjectConnection) -> str | None:
@@ -158,6 +184,28 @@ class DeveloperIntegrationService:
         api, token, host = self._github_credentials(fields)
         return github_repositories(
             self._request, api=api, token=token, host=host, connection_name=connection.name, page=page,
+        )
+
+    def search_project_repositories(
+        self, *, project: CodeProject, connection_name: str, origin: str, repos: list[str],
+        query: str, limit: int, linked_refs: set[str],
+    ) -> list[WorkItemSummary]:
+        _, fields = self._connection(project, "github", connection_name, exact=True)
+        self._check_github_origin(fields=fields, origin=origin)
+        api, token, _ = self._github_credentials(fields)
+        return DeveloperWorkDiscovery(partial(self._request, allow_redirects=False)).project_repositories(
+            api=api, token=token, origin=origin, repos=repos, connection_name=connection_name,
+            query=query, limit=limit, linked_refs=linked_refs,
+        )
+
+    def search_project_team(
+        self, *, project: CodeProject, connection_name: str, team: str, query: str, limit: int,
+        linked_refs: dict[str, set[str]],
+    ) -> list[WorkItemSummary]:
+        _, fields = self._connection(project, "linear", connection_name, exact=True)
+        return DeveloperWorkDiscovery(partial(self._request, allow_redirects=False)).project_team(
+            token=self._linear_authorization(fields=fields), connection_name=connection_name,
+            team=team, query=query, limit=limit, linked_refs=linked_refs,
         )
 
     def _account_connection(
@@ -268,6 +316,17 @@ class DeveloperIntegrationService:
     ) -> GitPushCredentials:
         """Create ephemeral Git HTTP auth without putting a token in argv or persisted state."""
         _, fields = self._connection(project, "github", connection_name)
+        return self._git_credentials(fields=fields, repository_url=repository_url)
+
+    def git_clone_credentials(self, *, repository_url: str, connection_name: str) -> GitPushCredentials:
+        """Git HTTP auth for cloning one repository through the GitHub account
+        the person picked, whether or not a Project holds that account."""
+        _, fields = self._account_connection("github", connection_name)
+        return self._git_credentials(fields=fields, repository_url=repository_url)
+
+    def _git_credentials(self, *, fields: dict[str, Any], repository_url: str) -> GitPushCredentials:
+        """Git HTTP auth for one repository from a GitHub connection's fields,
+        with the token in Git's environment, never in argv or saved config."""
         _, token, host = self._github_credentials(fields)
         if host != "github.com":
             try:
@@ -288,20 +347,40 @@ class DeveloperIntegrationService:
             },
         )
 
+    def project_repository_get(
+        self, *, project: CodeProject, origin: str, repo: str, connection_name: str,
+        path: tuple[str, ...], params: dict[str, str | int] | None = None,
+    ) -> httpx.Response:
+        """GET a resource inside one repository with its exact Project account."""
+        _, fields = self._connection(project, "github", connection_name, exact=True)
+        self._check_github_origin(fields=fields, origin=origin)
+        api, token, host = self._github_credentials(fields)
+        owner, repository = self._github_repository(f"{origin}/{repo}", host)
+        if not all(re.fullmatch(r"[A-Za-z0-9_-]+", part) for part in path):
+            raise WorkspaceError("Invalid GitHub resource path")
+        return self._request(
+            "GET", f"{api}/repos/{owner}/{repository}/{'/'.join(path)}", params=params,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            allow_redirects=False,
+        )
+
     def pull_request_status(
         self,
         project: CodeProject,
         url: str,
         connection_name: str | None = None,
+        *, github_origin: str | None = None,
     ) -> PullRequestStatus:
         """Return the small review/CI summary Code needs for a linked draft."""
-        _, fields = self._connection(project, "github", connection_name)
+        _, fields = self._connection(project, "github", connection_name, exact=github_origin is not None)
+        if github_origin is not None:
+            self._check_github_origin(fields=fields, origin=github_origin)
         api, token, host = self._github_credentials(fields)
         owner, repository, resource, number = self._github_target(url, host)
         if resource != "pulls":
             raise WorkspaceError("The linked GitHub delivery is not a pull request")
         return GitHubPullRequests(
-            self._request,
+            partial(self._request, allow_redirects=github_origin is None),
             api=api,
             token=token,
             host=host,
@@ -309,7 +388,7 @@ class DeveloperIntegrationService:
             repository=repository,
             number=number,
             url=url,
-        ).status()
+        ).status(include_details=github_origin is None)
 
     def pull_request_action(
         self,
@@ -344,10 +423,12 @@ class DeveloperIntegrationService:
         project: CodeProject,
         provider: str,
         requested_name: str | None,
+        *, exact: bool = False,
     ) -> tuple[ProjectConnection, dict[str, Any]]:
         candidates = [item for item in project.connections if item.provider == provider]
         connection = next((item for item in candidates if item.name == requested_name), None) if requested_name else None
-        connection = connection or (candidates[0] if len(candidates) == 1 else None)
+        if connection is None and not exact and len(candidates) == 1:
+            connection = candidates[0]
         provider_label = "GitHub" if provider == "github" else provider.title()
         if connection is None:
             if candidates:
@@ -365,6 +446,7 @@ class DeveloperIntegrationService:
         request: SourceContextRequest,
         connection: ProjectConnection,
         fields: dict[str, Any],
+        *, scoped: bool = False,
     ) -> SourceContext:
         api, token, host = self._github_credentials(fields)
         owner, repository, resource, number = self._github_target(request.url, host)
@@ -373,19 +455,24 @@ class DeveloperIntegrationService:
             "GET",
             f"{api}/repos/{owner}/{repository}/{resource}/{number}",
             headers=headers,
+            allow_redirects=not scoped,
         )
         payload = response.json()
-        comments_payload = self._request(
+        comments_response = self._request(
             "GET",
             f"{api}/repos/{owner}/{repository}/issues/{number}/comments",
             headers=headers,
             params={"per_page": 50},
-        ).json()
+            allow_redirects=not scoped,
+        )
+        comments_payload = comments_response.json()
+        body = str(payload.get("body") or "")
         comments = [
             SourceComment(
                 id=str(item.get("id") or ""),
                 author=str((item.get("user") or {}).get("login") or ""),
                 body=str(item.get("body") or "")[:20_000],
+                body_truncated=len(str(item.get("body") or "")) > 20_000,
                 url=str(item.get("html_url") or ""),
                 created_at=str(item.get("created_at") or ""),
             )
@@ -399,10 +486,12 @@ class DeveloperIntegrationService:
             title=str(payload.get("title") or ""),
             external_id=f"{owner}/{repository}#{number}",
             connection_name=connection.name,
-            body=str(payload.get("body") or ""),
+            body=body[:100_000] if scoped else body,
+            body_truncated=scoped and len(body) > 100_000,
             state=str(payload.get("state") or ""),
             author=str((payload.get("user") or {}).get("login") or ""),
             comments=comments,
+            comments_truncated="next" in comments_response.links or int(payload.get("comments") or 0) > len(comments),
             attachments=self._markdown_attachments(attachment_texts),
         )
 
@@ -411,10 +500,16 @@ class DeveloperIntegrationService:
         request: SourceContextRequest,
         connection: ProjectConnection,
         fields: dict[str, Any],
+        *, team: str | None = None,
     ) -> SourceContext:
         identifier = self._linear_identifier(request.url)
-        token = self._secret(fields, "access_token", "api_key", "token")
-        issue = self._linear_issue(identifier, token)
+        token = (
+            self._linear_authorization(fields=fields) if team is not None
+            else self._secret(fields, "access_token", "api_key", "token")
+        )
+        issue = self._linear_issue(identifier, token, team=team)
+        body = str(issue.get("description") or "")
+        discussion = issue.get("comments") or {}
         return SourceContext(
             provider="linear",
             kind="issue",
@@ -422,7 +517,8 @@ class DeveloperIntegrationService:
             title=str(issue.get("title") or ""),
             external_id=str(issue.get("identifier") or issue.get("id") or identifier),
             connection_name=connection.name,
-            body=str(issue.get("description") or ""),
+            body=body[:100_000] if team is not None else body,
+            body_truncated=team is not None and len(body) > 100_000,
             state=str((issue.get("state") or {}).get("name") or ""),
             author=str((issue.get("creator") or {}).get("name") or ""),
             comments=[
@@ -430,12 +526,14 @@ class DeveloperIntegrationService:
                     id=str(item.get("id") or ""),
                     author=str((item.get("user") or {}).get("name") or ""),
                     body=str(item.get("body") or "")[:20_000],
+                    body_truncated=len(str(item.get("body") or "")) > 20_000,
                     url=str(item.get("url") or ""),
                     created_at=str(item.get("createdAt") or ""),
                 )
-                for item in ((issue.get("comments") or {}).get("nodes") or [])[:50]
+                for item in (discussion.get("nodes") or [])[:50]
                 if isinstance(item, dict)
             ],
+            comments_truncated=bool((discussion.get("pageInfo") or {}).get("hasNextPage")),
             attachments=[
                 SourceAttachment(
                     id=str(item.get("id") or ""),
@@ -447,20 +545,44 @@ class DeveloperIntegrationService:
             ],
         )
 
-    def _linear_issue(self, identifier: str, token: str) -> dict[str, Any]:
+    def _linear_issue(self, identifier: str, token: str, *, team: str | None = None) -> dict[str, Any]:
+        fields = (
+            "id identifier title description url state { name } creator { name } "
+            "comments(first: 50) { pageInfo { hasNextPage } nodes { id body url createdAt user { name } } } "
+            "attachments(first: 50) { nodes { id title url } }"
+        )
+        if team is None:
+            query = f"query CodeIssue($id: String!) {{ issue(id: $id) {{ {fields} }} }}"
+            variables: dict[str, Any] = {"id": identifier}
+        else:
+            query = (
+                "query ProjectIssue($filter: IssueFilter!) { issues(first: 1, filter: $filter, includeArchived: true) { "
+                f"nodes {{ team {{ key }} {fields} }} }} }}"
+            )
+            number = int(identifier.rsplit("-", 1)[1])
+            variables = {"filter": {"team": {"key": {"eq": team}}, "number": {"eq": number}}}
         response = self._request(
             "POST",
             "https://api.linear.app/graphql",
             headers={"Authorization": token, "Content-Type": "application/json"},
-            json={
-                "query": "query CodeIssue($id: String!) { issue(id: $id) { id identifier title description url state { name } creator { name } comments(first: 50) { nodes { id body createdAt user { name } } } attachments(first: 50) { nodes { id title url } } } }",
-                "variables": {"id": identifier},
-            },
+            json={"query": query, "variables": variables},
+            allow_redirects=team is None,
         )
         payload = response.json()
         if payload.get("errors"):
             raise WorkspaceError(str(payload["errors"][0].get("message") or "Linear could not load this issue"))
-        issue = (payload.get("data") or {}).get("issue") or {}
+        data = payload.get("data") or {}
+        if team is not None:
+            nodes = (data.get("issues") or {}).get("nodes")
+            if not isinstance(nodes, list):
+                raise WorkspaceError("Linear returned an incomplete issue lookup")
+            if not nodes:
+                raise DeveloperItemNotFound("Linear could not find this issue")
+            issue = nodes[0]
+            if (issue.get("team") or {}).get("key") != team or issue.get("identifier") != identifier:
+                raise ProjectSourceOutOfScope("out_of_scope")
+        else:
+            issue = data.get("issue") or {}
         if not issue.get("id"):
             raise WorkspaceError("Linear could not find this issue")
         return issue
@@ -606,11 +728,13 @@ class DeveloperIntegrationService:
             path_parts[-1],
         )
 
-    def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
+    def _request(self, method: str, url: str, *, allow_redirects: bool = True, **kwargs) -> httpx.Response:
         try:
             response = self.client.request(method, url, follow_redirects=False, **kwargs)
             hops = 0
             while response.next_request is not None:
+                if not allow_redirects:
+                    raise ProjectSourceOutOfScope("out_of_scope")
                 origin, target = response.request.url, response.next_request.url
                 if (target.scheme, target.host, target.port) != (origin.scheme, origin.host, origin.port):
                     raise WorkspaceError("The connected developer tool redirected to another host")
@@ -624,8 +748,8 @@ class DeveloperIntegrationService:
             raise WorkspaceError("The connected developer tool is currently unavailable") from exc
         if response.status_code in {401, 403}:
             raise WorkspaceError("This connection has expired or lacks permission for that resource")
-        if response.status_code == 404:
-            raise WorkspaceError("The linked developer resource is unavailable or no longer accessible")
+        if response.status_code in {404, 410}:
+            raise DeveloperItemNotFound("The linked developer resource is unavailable or no longer accessible")
         if response.is_error:
             raise WorkspaceError(f"The connected developer tool returned HTTP {response.status_code}")
         return response
@@ -667,6 +791,18 @@ class DeveloperIntegrationService:
         api = "https://api.github.com" if base == "https://github.com" else f"{base}/api/v3"
         token = self._secret(fields, "access_token", "personal_access_token", "token", "api_key")
         return api, token, host
+
+    @staticmethod
+    def _check_github_origin(*, fields: dict[str, Any], origin: str) -> None:
+        base = httpx.URL(str(fields.get("base_url") or fields.get("url") or "https://github.com"))
+        remote = httpx.URL(origin)
+        if (base.scheme, base.host, base.port) != (remote.scheme, remote.host, remote.port):
+            raise ProjectSourceOutOfScope("out_of_scope")
+
+    def _linear_authorization(self, *, fields: dict[str, Any]) -> str:
+        if fields.get("access_token"):
+            return f"Bearer {fields['access_token']}"
+        return self._secret(fields, "api_key", "token")
 
     @staticmethod
     def _github_target(url: str, expected_host: str) -> tuple[str, str, str, str]:

@@ -1,0 +1,333 @@
+"""How factory code writes and reads its records in ``cowork.db``.
+
+Writes go through one connection per database, one at a time under an
+in-process lock, and each opens its transaction with ``BEGIN IMMEDIATE``. That
+takes SQLite's write lock before the first read, so the transaction waits up
+to ``busy_timeout`` for another writer and then never meets
+``SQLITE_BUSY_SNAPSHOT``. Keep each write transaction short: it holds the
+database's one write lock until it ends. Three rules hold for every caller:
+
+- Open one ``write_transaction`` at a time. The writer has one connection.
+  Pass its session to functions that participate in the transaction.
+- Call it from a worker thread (``asyncio.to_thread``), never on the event
+  loop. Its wait for the lock and for ``BEGIN IMMEDIATE`` blocks the thread
+  it runs on.
+- Commit the request session first. A factory write on a thread whose request
+  session holds a flushed write waits ``busy_timeout`` for the write lock that
+  session holds, and then fails with "database is locked".
+
+Reads go through their own connections. Each read opens one deferred
+transaction, so every query in the batch sees the same snapshot; WAL lets it
+run while a write commits. Read in one batch and leave, since an open read
+transaction keeps the WAL from being checkpointed past its snapshot. Reader
+connections run ``PRAGMA query_only=ON``, so a write in a read batch fails at
+once with "attempt to write a readonly database".
+
+Today's request sessions (``cowork.db.session``) keep the driver's legacy
+mode, which opens a transaction at the first write.
+
+A delete whose rows must leave the files, such as a records delete, uses
+``delete_transaction``. Every connection runs ``secure_delete``, so the pages
+it frees are zeroed, but the database and the WAL still hold the older copies
+of those pages until a checkpoint copies the new ones into the database and
+the WAL is truncated. After its commit, ``delete_transaction`` rebuilds the
+database with ``VACUUM``, which drops every free page, also pages freed
+before ``secure_delete`` was on, and then runs that checkpoint, also when
+``VACUUM`` failed.
+
+Usage::
+
+    with write_transaction(db_uri=uri) as session:
+        session.add(record)
+    with read_transaction(db_uri=uri) as session:
+        rows = session.exec(select(Record)).all()
+"""
+
+import logging
+import sqlite3
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import NamedTuple
+
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
+from sqlmodel import Session
+
+from cowork.factory.connection_rules import APP_RULES, install_connection_rules
+
+logger = logging.getLogger(__name__)
+
+#: The pool the readers of one database share.
+READER_POOL_SIZE = 4
+
+#: How many times ``checkpoint_truncate`` asks SQLite to truncate the WAL
+#: while a reader's snapshot holds it, how long each try waits for the
+#: readers, and the pause before each next try. The writer holds the
+#: process's write lock through every try, so each wait is short: a read
+#: batch of this process ends in milliseconds, and a reader that holds the
+#: WAL for longer fails the delete's scrub (``ScrubFailed``) instead of
+#: stalling every factory write.
+CHECKPOINT_ATTEMPTS = 4
+CHECKPOINT_BUSY_TIMEOUT_MS = 250
+CHECKPOINT_RETRY_PAUSE_SECONDS = 0.2
+
+
+class WalCheckpoint(NamedTuple):
+    """The row ``PRAGMA wal_checkpoint`` answers."""
+
+    #: 1 when a reader or another writer kept the checkpoint from finishing.
+    busy: int
+    log_frames: int
+    checkpointed_frames: int
+
+
+class _FactoryEngines:
+    """The writer and readers of one database, created on first use."""
+
+    def __init__(self, *, db_uri: str) -> None:
+        self.write_lock = threading.RLock()
+        self.writer = _engine(db_uri=db_uri, begin="BEGIN IMMEDIATE", pool_size=1)
+        self.readers = _engine(db_uri=db_uri, begin="BEGIN", pool_size=READER_POOL_SIZE)
+        # Registered after the connection rules' listener, so it runs after them.
+        event.listen(self.readers, "connect", _query_only)
+
+    def dispose(self) -> None:
+        self.writer.dispose()
+        self.readers.dispose()
+
+
+def _query_only(dbapi_connection, connection_record) -> None:
+    """Make a reader refuse every write at once. Without it, a write in a read
+    batch commits on a quiet database and fails with "database is locked"
+    only when a writer committed after the batch's snapshot."""
+    dbapi_connection.execute("PRAGMA query_only=ON").close()
+    # SQLite's built-in lower() folds ASCII only. Library searches can match any language.
+    dbapi_connection.create_function("casefold", 1, str.casefold, deterministic=True)
+
+
+def _engine(*, db_uri: str, begin: str, pool_size: int) -> Engine:
+    """An engine whose transactions start with ``begin``.
+
+    The driver is put in autocommit (``isolation_level=None``) so it never
+    issues a BEGIN of its own, and SQLAlchemy's ``begin`` event issues
+    ``begin`` instead; the driver still commits and rolls back.
+    """
+    if not db_uri.startswith("sqlite"):
+        raise ValueError("the factory's write path is for SQLite databases only")
+    engine = create_engine(
+        db_uri,
+        connect_args={"check_same_thread": False, "isolation_level": None},
+        pool_size=pool_size,
+        max_overflow=0,
+        hide_parameters=True,
+    )
+    install_connection_rules(engine=engine, rules=APP_RULES)
+
+    @event.listens_for(engine, "begin")
+    def _begin(connection) -> None:
+        connection.exec_driver_sql(begin)
+
+    return engine
+
+
+_engines: dict[str, _FactoryEngines] = {}
+_engines_lock = threading.Lock()
+
+
+def _engines_for(*, db_uri: str) -> _FactoryEngines:
+    with _engines_lock:
+        engines = _engines.get(db_uri)
+        if engines is None:
+            engines = _engines[db_uri] = _FactoryEngines(db_uri=db_uri)
+        return engines
+
+
+@contextmanager
+def writer_lock(*, db_uri: str) -> Iterator[None]:
+    """Order a launch and its first engine read without keeping a SQL transaction open.
+
+    Hold this across CodingService.create_session and the launch-event
+    commit. write_transaction can take the lock again on the launcher
+    thread. The new task's runtime then reads the committed identity.
+    """
+    with _engines_for(db_uri=db_uri).write_lock:
+        yield
+
+
+@contextmanager
+def write_transaction(*, db_uri: str) -> Iterator[Session]:
+    """A session for one write transaction on ``db_uri``.
+
+    Waits for the process's other factory writer, then opens the transaction
+    with ``BEGIN IMMEDIATE``. Commits when the block returns and rolls back
+    when it raises. Objects stay loaded after the commit.
+
+    Never nest transactions: a second writer connection cannot begin until
+    the first commits. Call it from a worker thread (``asyncio.to_thread``),
+    never on the event loop, since its waits block the thread. Commit the
+    request session first: on a thread whose request session holds a flushed
+    write, it waits ``busy_timeout`` and fails with "database is locked".
+    """
+    engines = _engines_for(db_uri=db_uri)
+    with engines.write_lock:
+        with Session(engines.writer, expire_on_commit=False) as session:
+            with session.begin():
+                yield session
+
+
+class ScrubFailed(Exception):
+    """A ``delete_transaction`` committed, and the scrub after the commit
+    failed: its ``VACUUM`` or its checkpoint raised, or a reader kept the WAL
+    from being truncated (``WalStillHeld``). ``__cause__`` holds the first
+    failure. The rows are gone; a retry of the delete runs the scrub again."""
+
+
+class WalStillHeld(Exception):
+    """A reader kept the WAL from being truncated after a delete, so the WAL,
+    and the database where an earlier checkpoint copied it, still hold the
+    pages the delete freed."""
+
+
+@contextmanager
+def delete_transaction(*, db_uri: str) -> Iterator[Session]:
+    """A ``write_transaction`` for a delete whose rows must leave the files.
+
+    After the commit, still holding the writer, it runs ``VACUUM``, which
+    rebuilds the database without its free pages, and then
+    ``checkpoint_truncate``, which runs also when ``VACUUM`` raised, since the
+    checkpoint alone copies the zeroed pages over the old ones and empties the
+    WAL. A ``VACUUM`` or checkpoint that raises, such as one another
+    connection's write keeps locked or a full disk, and a checkpoint a reader
+    keeps busy, raise ``ScrubFailed`` from the first failure, so the caller
+    knows the delete committed and the deleted text may still be in the files.
+    Same rules as ``write_transaction``: never nest it, and call it from a
+    worker thread.
+    """
+    engines = _engines_for(db_uri=db_uri)
+    with engines.write_lock:
+        with write_transaction(db_uri=db_uri) as session:
+            yield session
+        vacuum_error: Exception | None = None
+        try:
+            _on_the_writer(engines=engines, statement="VACUUM")
+        except Exception as error:
+            vacuum_error = error
+        try:
+            truncated = checkpoint_truncate(db_uri=db_uri)
+        except Exception as error:
+            raise ScrubFailed() from vacuum_error or error
+        if vacuum_error is not None:
+            raise ScrubFailed() from vacuum_error
+        if not truncated:
+            raise ScrubFailed() from WalStillHeld()
+
+
+def checkpoint_truncate(*, db_uri: str) -> bool:
+    """Copy every page in the WAL into the database and truncate the WAL to
+    zero bytes, on the writer's own connection, outside a transaction.
+
+    SQLite truncates only when no reader's snapshot still needs the WAL, and
+    answers busy otherwise, after its busy timeout. This tries
+    ``CHECKPOINT_ATTEMPTS`` times, each waiting ``CHECKPOINT_BUSY_TIMEOUT_MS``
+    at most. Returns False, after logging, when the WAL is still there. A
+    start's own call then leaves it for the next start's checkpoint, which
+    runs before any reader opens, and ``delete_transaction`` raises
+    ``ScrubFailed``.
+    """
+    engines = _engines_for(db_uri=db_uri)
+    with engines.write_lock:
+        for attempt in range(CHECKPOINT_ATTEMPTS):
+            if attempt:
+                time.sleep(CHECKPOINT_RETRY_PAUSE_SECONDS)
+            if not _checkpoint_on_the_writer(engines=engines).busy:
+                return True
+    logger.warning(
+        "A reader kept the WAL from being truncated",
+        extra={"event": "factory_checkpoint_busy"},
+    )
+    return False
+
+
+@contextmanager
+def _writer_driver(*, engines: _FactoryEngines) -> Iterator[sqlite3.Connection]:
+    """The writer's driver connection, in autocommit, as ``VACUUM`` and
+    ``wal_checkpoint`` need; the caller holds ``write_lock``."""
+    pooled = engines.writer.raw_connection()
+    try:
+        yield pooled.driver_connection
+    finally:
+        pooled.close()
+
+
+def _fetch_one(*, driver: sqlite3.Connection, statement: str) -> tuple:
+    cursor = driver.execute(statement)
+    try:
+        return cursor.fetchone() or ()
+    finally:
+        cursor.close()
+
+
+def _on_the_writer(*, engines: _FactoryEngines, statement: str) -> None:
+    """Run ``statement``, such as ``VACUUM``, on the writer's driver connection; the caller holds ``write_lock``."""
+    with _writer_driver(engines=engines) as driver:
+        _fetch_one(driver=driver, statement=statement)
+
+
+def _checkpoint_on_the_writer(*, engines: _FactoryEngines) -> WalCheckpoint:
+    """One ``wal_checkpoint(TRUNCATE)`` on the writer's driver connection,
+    whose wait for a reader is ``CHECKPOINT_BUSY_TIMEOUT_MS`` at most. The
+    connection's own busy timeout comes back afterwards, so its writes still
+    wait as long as its rules say. The caller holds ``write_lock``."""
+    with _writer_driver(engines=engines) as driver:
+        (busy_timeout_ms,) = _fetch_one(driver=driver, statement="PRAGMA busy_timeout")
+        _fetch_one(driver=driver, statement=f"PRAGMA busy_timeout={CHECKPOINT_BUSY_TIMEOUT_MS}")
+        try:
+            return WalCheckpoint(*_fetch_one(driver=driver, statement="PRAGMA wal_checkpoint(TRUNCATE)"))
+        finally:
+            _fetch_one(driver=driver, statement=f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+
+
+@contextmanager
+def read_transaction(*, db_uri: str) -> Iterator[Session]:
+    """A session for one batch of reads on ``db_uri``, all in one snapshot.
+
+    For reads only. Its connections run ``PRAGMA query_only=ON``, so a write
+    here fails at once with "attempt to write a readonly database".
+    """
+    engines = _engines_for(db_uri=db_uri)
+    with Session(engines.readers, expire_on_commit=False) as session:
+        with session.begin():
+            yield session
+
+
+@contextmanager
+def startup_sessions(*, db_uri: str) -> Iterator[tuple[Session, Session]]:
+    """A reader and a BEGIN IMMEDIATE writer owned and closed by one startup.
+
+    Each session may open multiple transactions. The caller borrows no runtime
+    connections, so a setup-only process can close its database after recovery.
+    """
+    engines = _FactoryEngines(db_uri=db_uri)
+    try:
+        with Session(engines.readers) as reader, Session(engines.writer) as writer:
+            yield reader, writer
+    finally:
+        engines.dispose()
+
+
+def dispose_engines_for(*, db_uri: str) -> None:
+    """Close one database's factory connections, as after a start applied another store's records marker."""
+    with _engines_lock:
+        engines = _engines.pop(db_uri, None)
+    if engines is not None:
+        engines.dispose()
+
+
+def dispose_engines() -> None:
+    """Close every factory connection, for tests and shutdown."""
+    with _engines_lock:
+        for engines in _engines.values():
+            engines.dispose()
+        _engines.clear()

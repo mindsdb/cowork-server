@@ -1,0 +1,1189 @@
+"""The Library tray: a page's notes, and the sends that carry them to the page's writer.
+
+The window adds, lists and removes a page's notes, lists its sends, and
+resolves one or takes it back to the tray (Back to tray). Desktop main makes
+a send and reports how its typing went, each key, restore or stop row that
+may have taken the message back, and Claude Code's hooks row after Cowork's
+Enter. Every row belongs to one owner and one Cowork project. A send's
+recipient comes from the page's record, never from the caller.
+
+A note is in the tray until a send that isn't ``returned`` carries it, so a
+returned send gives its notes back without touching them. A send that stays
+in ``sending`` past ``TRAY_SENDING_TIMEOUT`` is lost: the next list of its
+page's notes or sends, or the next send on its page, returns it with
+``not_delivered``. So does the end or relaunch of the writer's launch for a
+send typed into its tab that no prompt read, or whose queued prompt never
+drained, since Claude Code's input and queue go with its process.
+
+A rewind in the writer's tab to a prompt before Cowork's drops a read or
+answered message from the writer's conversation with no hook and no
+restore, so the sidecar can't see it, and the send stays as it is. That
+rewind is the user's own removal of that history, and Back to tray returns
+the send's notes when the user wants them back.
+
+Every refusal is a ``TrayError`` whose code is a ``TrayRefusal`` or, for a
+send refused before it is made, a ``TrayReason``.
+"""
+
+import json
+import logging
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath
+from typing import Literal, NamedTuple
+from uuid import uuid4
+
+from pydantic import BaseModel
+from sqlalchemy import and_, func, or_
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.sql.elements import ColumnElement
+from sqlmodel import Session, col, select
+
+from cowork.factory.contract import TRAY_DRAIN_MARGIN_SECONDS, TRAY_RECENT_PROMPTS
+from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.library import LibraryError, OutsideCheck, check_page_file, owned_page
+from cowork.factory.library_contracts import Anchor
+from cowork.factory.models import (
+    AskRow,
+    FactoryEventRow,
+    FactoryHostedTab,
+    FactorySessionRow,
+    LibraryPageRow,
+    LibraryTrayNoteRow,
+    LibraryTraySendNoteRow,
+    LibraryTraySendRow,
+)
+from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
+from cowork.factory.session_state import SessionProjection, SessionState
+from cowork.factory.tray_contracts import (
+    TRAY_OPEN_STATES,
+    TRAY_REOPENABLE_REASONS,
+    TrayDelivery,
+    TrayDeliveryResult,
+    TrayNote,
+    TrayNoteCreate,
+    TrayNoteList,
+    TrayPrompt,
+    TrayReason,
+    TrayRefusal,
+    TrayReturned,
+    TrayScreenRead,
+    TrayScreenTurn,
+    TraySendAnswer,
+    TraySendRequest,
+    TraySendRow,
+    TrayTakeBackEvidence,
+    TrayWriter,
+)
+from cowork.factory.tray_joins import (
+    DRAWN_EVIDENCE,
+    ReadingPrompt,
+    close_carried_returns,
+    closed_for_good,
+    note_count,
+    reading_prompt,
+    return_taken_back,
+    send_changed,
+    taken_back_before_relay,
+)
+from cowork.factory.tray_phantoms import end_phantom_turn, end_restored_turn
+from cowork.factory.tray_message import PAGE_TEXT_LABEL, TrayMessageNote, build_message, prompt_digest, tray_text
+from cowork.factory.tray_turns import UNSTORED_SEQ, LaunchTurns, Place, launch_events, launch_of, placed_after
+from cowork.factory.write_path import read_transaction, write_transaction
+
+logger = logging.getLogger(__name__)
+
+#: The reasons a send is refused with 422 before it is made.
+TraySendRefusal = Literal["stale_passage", "no_writer", "harness_not_supported"]
+
+#: What the writer's state answers a send: type it, noting whether the
+#: writer is idle or working, or hold it with a reason.
+WriterAnswer = Literal["idle", "working", "needs_you", "no_input_state", "stopped", "tab_gone"]
+
+#: Each Agents state's answer. ``working`` holds with ``needs_you`` while an
+#: ask is open, and ``done`` answers ``no_input_state`` while its terminal
+#: still runs.
+STATE_ANSWERS: dict[SessionState, WriterAnswer] = {
+    "starting": "no_input_state",
+    "waiting_on_trust": "needs_you",
+    "waiting_on_approval": "needs_you",
+    "working": "working",
+    "needs_you": "needs_you",
+    "waiting_outside": "no_input_state",
+    "limit_reached": "no_input_state",
+    "idle": "idle",
+    "stopping": "no_input_state",
+    "stopped": "stopped",
+    "interrupted": "stopped",
+    "failed": "stopped",
+    "done": "tab_gone",
+}
+
+#: How long a send may stay in ``sending`` before the tray takes it for lost.
+TRAY_SENDING_TIMEOUT = timedelta(seconds=120)
+
+#: A take-back key less than this after a queued prompt's drain still counts
+#: as before it.
+_DRAIN_MARGIN = timedelta(seconds=TRAY_DRAIN_MARGIN_SECONDS)
+
+#: A ``tray_read`` part's budget, in tokens as ``estimated_tokens`` counts
+#: them on the text the tool sends.
+TRAY_READ_PART_TOKENS = 8_000
+_CURSOR_PREFIX = "c_"
+#: The longest cursor ``tray_read`` takes. A send carries at most
+#: ``TRAY_SEND_MAX_NOTES`` notes, so a real cursor is far shorter.
+TRAY_READ_CURSOR_MAX_CHARS = 16
+TRAY_READ_NOTICE = (
+    f"quote, end_quote, prefix and suffix are the page's text. {PAGE_TEXT_LABEL}"
+    " note is the user's own words about the passage."
+)
+
+
+class TrayError(LibraryError):
+    """A tray refusal. The routes answer each code with its own status."""
+
+    def __init__(self, *, code: TrayRefusal | TraySendRefusal) -> None:
+        super().__init__(code)
+        self.code: TrayRefusal | TraySendRefusal = code
+
+
+class TrayStale(TrayError):
+    """The notes the reader resolved on a version older than the page's head."""
+
+    def __init__(self, *, note_ids: list[str]) -> None:
+        super().__init__(code="stale_passage")
+        self.note_ids = note_ids
+
+
+class TrayReadNote(BaseModel):
+    page_id: str
+    version: int
+    line: int
+    quote: str
+    end_quote: str | None
+    prefix: str
+    suffix: str
+    note: str | None
+
+
+class TrayRead(BaseModel):
+    """One part of a send's notes, as ``tray_read`` returns it."""
+
+    #: A send carries no summary of its own yet, and every send asks the
+    #: writer to discuss the notes.
+    summary: str | None = None
+    intent: Literal["discuss", "start_line"] = "discuss"
+    notice: str = TRAY_READ_NOTICE
+    notes: list[TrayReadNote]
+    #: The cursor of the next part; None on the last.
+    next: str | None
+
+
+class _PageWriter(NamedTuple):
+    """The page's writer and its newest launch."""
+
+    writer: TrayWriter
+    launch: FactoryEventRow
+    #: Whether the launch is still open.
+    active: bool
+
+
+class _Recipient(NamedTuple):
+    session_id: str
+    agent_name: str
+    launch: FactoryEventRow
+    answer: WriterAnswer
+
+
+def writer_answer(
+    *, projection: SessionProjection, terminal_running: bool, screen: TrayScreenTurn | None = None,
+) -> WriterAnswer:
+    """What the writer's Agents row answers a send. A row whose hooks don't
+    all reach the sidecar can't be trusted to say the writer takes input,
+    except when the only unknown is a sidecar restart and the writer's own
+    screen, ``screen``, reads idle: the row then waits only for the
+    writer's next hook, and no ask or other hold of its stands. A restart
+    keeps an earlier cause of the row's watch, such as hooks that never
+    reach the sidecar (``session_state``), so its cause names the restart
+    only when the restart alone made the state unknown."""
+    if projection.watch_level != "full":
+        restarted = projection.watch_cause == "sidecar_restarted" and not projection.blocking_asks
+        if restarted and screen == "idle" and STATE_ANSWERS[projection.state] in ("idle", "working"):
+            return "idle"
+        return "no_input_state"
+    answer = STATE_ANSWERS[projection.state]
+    if answer == "working" and projection.blocking_asks:
+        return "needs_you"
+    if answer == "tab_gone" and terminal_running:
+        return "no_input_state"
+    return answer
+
+
+def _require_utf8(*, texts: Sequence[str | None]) -> None:
+    try:
+        for text in texts:
+            if text is not None:
+                text.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise TrayError(code="invalid_argument") from error
+
+
+def _owned_page(*, session: Session, owner_user_id: str, page_id: str, trashed: bool = False) -> LibraryPageRow:
+    """The owner's listed page, and with ``trashed`` one in the Trash too:
+    a page moved to the Trash keeps its tray and its open sends, which the
+    window still lists, and which a list still returns once lost."""
+    for in_trash in (False, True) if trashed else (False,):
+        try:
+            return owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=in_trash)
+        except LibraryError:
+            continue
+    raise TrayError(code="not_found")
+
+
+def _carried(*, not_carrying: frozenset[str] = frozenset({"returned"})) -> ColumnElement[bool]:
+    """A send in a state outside ``not_carrying`` carries the note: by
+    default, a send that isn't returned."""
+    return select(LibraryTraySendNoteRow.note_id).join(
+        LibraryTraySendRow, col(LibraryTraySendRow.send_id) == col(LibraryTraySendNoteRow.send_id),
+    ).where(
+        LibraryTraySendNoteRow.note_id == LibraryTrayNoteRow.note_id,
+        col(LibraryTraySendRow.state).not_in(sorted(not_carrying)),
+    ).exists()
+
+
+#: The send states in which a repeated note request still answers the note:
+#: a returned send gave it back, and a send still ``sending`` may yet return
+#: it, so a second note made then would duplicate it in the tray.
+_REQUEST_ANSWERS_IN = frozenset({"returned", "sending"})
+
+
+def _note(*, row: LibraryTrayNoteRow) -> TrayNote:
+    return TrayNote(
+        note_id=row.note_id, page_id=row.page_id, project_id=row.project_id,
+        anchor=Anchor.model_validate(row.anchor), note=row.note, created_at=row.created_at,
+    )
+
+
+def create_note(*, db_uri: str, owner_user_id: str, create: TrayNoteCreate) -> TrayNote:
+    """Add a note to its page's tray. A repeat of the same request answers
+    the note it made while that note is still in the tray, or rides a send
+    still in ``sending``, which may yet bring it back. Once a send typed it,
+    or the user removed it, the repeat makes a new note: the window keeps a
+    passage's request id while the page stays open, so it repeats the id for
+    a later highlight on that passage."""
+    anchor = create.anchor
+    note = create.note if create.note is not None and create.note.strip() else None
+    _require_utf8(texts=(anchor.quote, anchor.end_quote, anchor.prefix, anchor.suffix, note))
+    if anchor.page_id != create.page_id:
+        raise TrayError(code="invalid_argument")
+    stored_anchor = anchor.model_dump(mode="json")
+    with write_transaction(db_uri=db_uri) as session:
+        page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=create.page_id)
+        made = session.exec(select(LibraryTrayNoteRow).where(
+            LibraryTrayNoteRow.owner_user_id == owner_user_id, LibraryTrayNoteRow.request_id == str(create.request_id),
+            ~_carried(not_carrying=_REQUEST_ANSWERS_IN),
+        ).order_by(col(LibraryTrayNoteRow.created_at).desc(), col(LibraryTrayNoteRow.note_id).desc())).first()
+        if made is not None:
+            if (made.page_id, made.anchor, made.note) != (page.page_id, stored_anchor, note):
+                raise TrayError(code="request_conflict")
+            return _note(row=made)
+        if anchor.version > page.head_version:
+            raise TrayError(code="invalid_argument")
+        row = LibraryTrayNoteRow(
+            note_id=f"tn_{uuid4().hex}", owner_user_id=owner_user_id, project_id=page.project_id,
+            page_id=page.page_id, request_id=str(create.request_id), anchor=stored_anchor, note=note,
+            created_at=datetime.now(UTC),
+        )
+        session.add(row)
+        return _note(row=row)
+
+
+def _return_lost_sends(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
+    """Return with ``not_delivered`` each of the page's sends that stayed in
+    ``sending`` past ``TRAY_SENDING_TIMEOUT``, and each ``typed`` send that
+    no prompt held that long after its latest written report, so its notes
+    come back to the tray. Claude Code runs UserPromptSubmit at the Enter of
+    a prompt typed into an idle writer, so such a send never reached the
+    prompt, unless a dialog that fires no hook holds the message, which
+    desktop main reports by repeating ``written`` (``record_delivery``). The
+    return closes the send for good (``closed_for_good``): a prompt that
+    holds its message later reads nothing, its notes stay in the tray, and
+    the writer may get them twice. A page with no lost send takes no writer
+    lock.
+
+    The return rides on a list or a send as a side job: when the store can't
+    take it, as with a writer lock another process holds, it is logged, the
+    send stays out until the next list or send returns it, and the call it
+    rides on goes on."""
+
+    def lost(*, now: datetime) -> tuple[ColumnElement[bool], ...]:
+        return (
+            LibraryTraySendRow.owner_user_id == owner_user_id, LibraryTraySendRow.page_id == page_id,
+            or_(LibraryTraySendRow.state == "sending", and_(
+                LibraryTraySendRow.state == "typed", col(LibraryTraySendRow.reading_turn_index).is_(None),
+            )),
+            col(LibraryTraySendRow.updated_at) < now - TRAY_SENDING_TIMEOUT,
+        )
+
+    with read_transaction(db_uri=db_uri) as session:
+        if session.exec(select(LibraryTraySendRow.send_id).where(*lost(now=datetime.now(UTC))).limit(1)).first() is None:
+            return
+    try:
+        with write_transaction(db_uri=db_uri) as session:
+            now = datetime.now(UTC)
+            returned = session.exec(select(LibraryTraySendRow).where(*lost(now=now))).all()
+            for send in returned:
+                send.state = "returned"
+                send.reason = "not_delivered"
+                send.entered_at = None
+                send.updated_at = now
+                session.add(send)
+                session.flush()
+                append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
+    except OperationalError as error:
+        logger.warning(
+            "Could not return a page's lost tray sends",
+            extra={"event": "factory_tray_return_lost_failed", "page_id": page_id, "error_class": type(error).__name__},
+        )
+        return
+    if returned:
+        notifier_for(db_uri=db_uri).publish()
+
+
+def _page_writer(*, session: Session, page: LibraryPageRow) -> _PageWriter | None:
+    """The page's writer and its newest launch, when that launch is in the
+    page's own account and Cowork project; None for a page with no writer."""
+    session_id = page.writer_session_id
+    state = last_launch_state_in_transaction(session=session, session_id=session_id) if session_id else None
+    if session_id is None or state is None or (state[0].user_id, state[0].project_id) != (
+        page.owner_user_id, page.project_id,
+    ):
+        return None
+    launch, active = state
+    names = agent_names(
+        session=session, user_id=page.owner_user_id, project_id=page.project_id, session_ids=[session_id],
+    )
+    writer = TrayWriter(session_id=session_id, agent_name=names.get(session_id, session_id), harness=launch.harness)
+    return _PageWriter(writer=writer, launch=launch, active=active)
+
+
+def _last_return(*, session: Session, owner_user_id: str, page_id: str, in_tray: Sequence[str]) -> TrayReturned | None:
+    """The page's latest return that gave back a note still in the tray, by
+    when it returned. A send the tray took for lost after a newer send went
+    out still says why its notes came back. A return whose notes went out
+    again, or were removed, says nothing."""
+    if not in_tray:
+        return None
+    latest = session.exec(select(LibraryTraySendRow).join(
+        LibraryTraySendNoteRow, col(LibraryTraySendNoteRow.send_id) == col(LibraryTraySendRow.send_id),
+    ).where(
+        LibraryTraySendRow.owner_user_id == owner_user_id, LibraryTraySendRow.page_id == page_id,
+        LibraryTraySendRow.state == "returned", col(LibraryTraySendNoteRow.note_id).in_(in_tray),
+    ).order_by(col(LibraryTraySendRow.updated_at).desc(), col(LibraryTraySendRow.send_id).desc()).limit(1)).first()
+    if latest is None:
+        return None
+    return TrayReturned(
+        send_id=latest.send_id, agent_name=latest.agent_name, reason=latest.reason, returned_at=latest.updated_at,
+    )
+
+
+def list_notes(*, db_uri: str, owner_user_id: str, page_id: str) -> TrayNoteList:
+    """The page's notes still in the tray, oldest first, with the page's
+    writer and the latest return that gave back one of them. A page in the
+    Trash still lists its tray."""
+    _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=page_id)
+    with read_transaction(db_uri=db_uri) as session:
+        page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, trashed=True)
+        rows = session.exec(select(LibraryTrayNoteRow).where(
+            LibraryTrayNoteRow.owner_user_id == owner_user_id, LibraryTrayNoteRow.page_id == page_id, ~_carried(),
+        ).order_by(col(LibraryTrayNoteRow.created_at), col(LibraryTrayNoteRow.note_id))).all()
+        writer = _page_writer(session=session, page=page)
+        return TrayNoteList(
+            notes=[_note(row=row) for row in rows], writer=writer.writer if writer else None,
+            returned=_last_return(
+                session=session, owner_user_id=owner_user_id, page_id=page_id, in_tray=[row.note_id for row in rows],
+            ),
+        )
+
+
+def delete_note(*, db_uri: str, owner_user_id: str, note_id: str) -> None:
+    """Remove a note from the tray. A note an open or resolved send carries stays."""
+    with write_transaction(db_uri=db_uri) as session:
+        row = session.get(LibraryTrayNoteRow, note_id) if note_id.isascii() else None
+        if row is None or row.owner_user_id != owner_user_id:
+            raise TrayError(code="not_found")
+        carried = session.exec(select(LibraryTrayNoteRow.note_id).where(
+            LibraryTrayNoteRow.note_id == note_id, _carried(),
+        )).first()
+        if carried is not None:
+            raise TrayError(code="note_not_in_tray")
+        session.delete(row)
+
+
+def _tray_notes(*, session: Session, page: LibraryPageRow, note_ids: Sequence[str]) -> dict[str, LibraryTrayNoteRow]:
+    rows = session.exec(select(LibraryTrayNoteRow).where(
+        col(LibraryTrayNoteRow.note_id).in_(note_ids), LibraryTrayNoteRow.owner_user_id == page.owner_user_id,
+        LibraryTrayNoteRow.page_id == page.page_id, ~_carried(),
+    )).all()
+    found = {row.note_id: row for row in rows}
+    if len(found) != len(note_ids):
+        raise TrayError(code="note_not_in_tray")
+    return found
+
+
+def _writer_answer(
+    *, session: Session, page: LibraryPageRow, launch: FactoryEventRow, active: bool, screen: TrayScreenTurn | None,
+) -> WriterAnswer:
+    """The answer of the writer's state, read from its Agents row and its
+    hosted tab, which must belong to the writer's open launch, and from its
+    screen, ``screen``, as ``writer_answer`` reads it. A tab the user closed
+    still has its running terminal, so it takes the send."""
+    if not active:
+        return "tab_gone"
+    tab = session.get(FactoryHostedTab, launch.session_id)
+    row = session.get(FactorySessionRow, launch.session_id)
+    owner = (page.owner_user_id, page.project_id)
+    if tab is None or tab.launch_seq != launch.seq or (tab.user_id, tab.project_id) != owner:
+        return "no_input_state"
+    if row is None or (row.user_id, row.project_id) != owner:
+        return "no_input_state"
+    return writer_answer(
+        projection=SessionProjection.model_validate(row.projection),
+        terminal_running=tab.pid is not None and tab.closed_at is None, screen=screen,
+    )
+
+
+def _recipient(*, session: Session, page: LibraryPageRow, screen: TrayScreenRead | None) -> _Recipient:
+    """The page's writer as a send's recipient. A send types only into a
+    Claude Code writer; a Codex tab keeps its typing rules in
+    ``tray_message`` for the build that types into it.
+
+    ``screen`` counts only when it read the writer's own tab. When it reads
+    idle, the send first ends a drained turn no hook confirmed
+    (``tray_phantoms``)."""
+    found = _page_writer(session=session, page=page)
+    if found is None:
+        raise TrayError(code="no_writer")
+    if found.writer.harness != "claude_code":
+        raise TrayError(code="harness_not_supported")
+    turn = screen.turn if screen is not None and screen.session_id == found.writer.session_id else None
+    if turn == "idle":
+        end_phantom_turn(session=session, launch=found.launch)
+    return _Recipient(
+        session_id=found.writer.session_id, agent_name=found.writer.agent_name, launch=found.launch,
+        answer=_writer_answer(session=session, page=page, launch=found.launch, active=found.active, screen=turn),
+    )
+
+
+def _latest_prompt(*, session: Session, launch: FactoryEventRow) -> Place | None:
+    """The writer's latest ``turn.started`` of its own hooks in ``launch``, by
+    the events' own times and then their order in the stream; None before its
+    first prompt. The agent list's turn events place no prompt."""
+    found = session.exec(select(FactoryEventRow.at, FactoryEventRow.seq).where(
+        *launch_events(launch=launch), FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
+    ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
+    return None if found is None else Place(at=found[0], seq=found[1])
+
+
+def _recent_prompts(*, session: Session, launch: FactoryEventRow) -> list[TrayPrompt]:
+    """The writer's latest ``TRAY_RECENT_PROMPTS`` prompts in ``launch``, each
+    from a ``turn.started`` that holds its prompt, newest first by the events'
+    own times and then their order in the stream.
+
+    A prompt's digest is the one the hook stored for the whole prompt when
+    the stream cut it (``prompt_digest`` on its ``turn.started``), and
+    otherwise that of the prompt as stored. Whether Claude Code queued the
+    prompt, and when its queue drained, come from ``LaunchTurns``."""
+    data = col(FactoryEventRow.data)
+    found = session.exec(select(
+        FactoryEventRow.at, data["turn_index"].as_integer(), data["prompt"].as_string(), data["prompt_digest"].as_string(),
+    ).where(
+        *launch_events(launch=launch), FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
+        data["prompt"].as_string().is_not(None),
+    ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(TRAY_RECENT_PROMPTS)).all()
+    turns = LaunchTurns(session=session, launch=launch)
+    prompts = []
+    for at, turn_index, prompt, stored in found:
+        queue = turns.place(turn_index=turn_index)
+        prompts.append(TrayPrompt(
+            at=at, digest=stored or prompt_digest(text=prompt), queued=queue.queued, drained_at=queue.drained_at,
+        ))
+    return prompts
+
+
+def _asked_since_prompt(*, session: Session, launch: FactoryEventRow, prompt: Place | None) -> bool:
+    """Whether a dialog in the writer's tab opened an ask in ``launch`` after
+    its latest prompt, and the user answered it there, placed by the
+    ``ask.opened`` event's own time and then its order in the stream. A lone
+    digit typed since then may answer that dialog rather than start a draft.
+
+    Only an ask the writer's hooks opened (``source`` ``hook``: a permission,
+    plan, question or form dialog) counts. An ``ask_user`` call that Claude
+    Code canceled is also closed as answered in the tab, but Claude Code
+    cancels it when the user presses Esc, so no key went to a dialog. For
+    the same reason an ask an Interrupt closed doesn't count: the user's Esc
+    or Ctrl+C rejected the dialog or stopped its turn
+    (``claude_permission_asks``). An ask answered in the window leaves no
+    key in the tab, and ``waiting.user`` is Claude Code's idle reminder, not
+    a dialog, so neither counts."""
+    asks = select(AskRow.ask_id).join(FactoryEventRow, col(FactoryEventRow.seq) == col(AskRow.opened_seq)).where(
+        *launch_events(launch=launch), FactoryEventRow.kind == "ask.opened", AskRow.session_id == launch.session_id,
+        AskRow.user_id == launch.user_id, AskRow.project_id == launch.project_id, AskRow.source == "hook",
+        AskRow.answered_in == "tab", col(AskRow.hook_match)["interrupted"].as_boolean().is_not(True),
+    )
+    if prompt is not None:
+        asks = asks.where(placed_after(place=prompt))
+    return session.exec(asks.limit(1)).first() is not None
+
+
+#: The page checks that leave the file uncompared with the head, by the
+#: ``error_class`` the refusal logs: a pending write that couldn't publish,
+#: a file over the size limit or not valid UTF-8, which no version can
+#: keep, and a file that a symbolic link replaced, which the Library never
+#: reads through.
+_UNCHECKED: dict[OutsideCheck, str] = {
+    "pending": "pending_write", "too_large": "file_too_large", "link": "file_link", "not_text": "file_not_text",
+}
+
+
+def _check_page_for_a_send(*, db_uri: str, page_id: str) -> None:
+    """Keep an edit made to the page's file outside Cowork as the head, so a
+    passage read before it is stale. When the check can't run, the send is
+    refused: the file may no longer hold the passage."""
+    failure: str | None
+    try:
+        failure = _UNCHECKED.get(check_page_file(db_uri=db_uri, page_id=page_id))
+    except (OSError, OperationalError) as error:
+        failure = type(error).__name__
+    if failure is not None:
+        logger.warning(
+            "A tray send could not check its page's file",
+            extra={"event": "factory_tray_page_check_failed", "page_id": page_id, "error_class": failure},
+        )
+        raise TrayError(code="page_check_failed")
+
+
+def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> TraySendAnswer:
+    """Make a send of the page's notes to its writer. A writer whose state
+    takes no input holds the send, and its notes stay in the tray. A screen
+    of the writer's tab that read idle first ends a drained turn no hook
+    confirmed (``tray_phantoms``)."""
+    note_ids = [note.note_id for note in request.notes]
+    if len(set(note_ids)) != len(note_ids):
+        raise TrayError(code="invalid_argument")
+    with read_transaction(db_uri=db_uri) as session:
+        _owned_page(session=session, owner_user_id=owner_user_id, page_id=request.page_id)
+    _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=request.page_id)
+    _check_page_for_a_send(db_uri=db_uri, page_id=request.page_id)
+    with write_transaction(db_uri=db_uri) as session:
+        page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=request.page_id)
+        rows = _tray_notes(session=session, page=page, note_ids=note_ids)
+        if any(note.resolved_version > page.head_version for note in request.notes):
+            raise TrayError(code="invalid_argument")
+        stale = [note.note_id for note in request.notes if note.resolved_version < page.head_version]
+        if stale:
+            raise TrayStale(note_ids=stale)
+        recipient = _recipient(session=session, page=page, screen=request.screen)
+        send_id = f"snd_{uuid4().hex}"
+        to_type = recipient.answer in ("idle", "working")
+        message = build_message(
+            send_id=send_id, page_id=page.page_id, file_name=PurePosixPath(page.path).name,
+            harness="claude_code", notes=[
+                TrayMessageNote(anchor=Anchor.model_validate(rows[note.note_id].anchor), note=rows[note.note_id].note,
+                                line=note.line)
+                for note in request.notes
+            ],
+        ) if to_type else None
+        # Desktop main reads these only when it types.
+        asked = to_type and _asked_since_prompt(
+            session=session, launch=recipient.launch, prompt=_latest_prompt(session=session, launch=recipient.launch),
+        )
+        recent = _recent_prompts(session=session, launch=recipient.launch) if to_type else []
+        now = datetime.now(UTC)
+        send = LibraryTraySendRow(
+            send_id=send_id, owner_user_id=owner_user_id, project_id=page.project_id, page_id=page.page_id,
+            session_id=recipient.session_id, agent_name=recipient.agent_name, harness="claude_code",
+            work_item_id=page.work_item_id, state="sending" if to_type else "returned",
+            reason=None if to_type else recipient.answer, writer_state=recipient.answer if to_type else None,
+            inline=message.inline if message else True,
+            parts=[part.model_dump() for part in message.parts] if message else [],
+            spans=[span.model_dump() for span in message.spans] if message else [],
+            created_at=now, updated_at=now,
+        )
+        session.add(send)
+        session.flush()
+        session.add_all(
+            LibraryTraySendNoteRow(
+                send_id=send_id, note_id=note.note_id, position=position, resolved_version=note.resolved_version,
+                line=note.line,
+            )
+            for position, note in enumerate(request.notes)
+        )
+        session.flush()
+        append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
+    notifier_for(db_uri=db_uri).publish()
+    return TraySendAnswer(
+        send_id=send_id, session_id=recipient.session_id, agent_name=recipient.agent_name,
+        harness="claude_code", delivered="to_type" if to_type else "held", reason=send.reason,
+        writer_state=send.writer_state, parts=message.answer_parts() if message else [],
+        inline=send.inline, asked_since_prompt=asked, recent_prompts=recent,
+    )
+
+
+def _owned_send(*, session: Session, owner_user_id: str, send_id: str) -> LibraryTraySendRow:
+    send = session.get(LibraryTraySendRow, send_id) if send_id.isascii() else None
+    if send is None or send.owner_user_id != owner_user_id:
+        raise TrayError(code="not_found")
+    return send
+
+
+def _closed(*, session: Session, send: LibraryTraySendRow) -> bool:
+    """Whether the sidecar closed ``send`` for good (``closed_for_good``),
+    against its writer's newest launch."""
+    if send.state not in ("returned", "resolved"):
+        return False
+    latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
+    return closed_for_good(send=send, launch=latest[0] if latest else None, active=latest is not None and latest[1])
+
+
+def _send_row(*, send: LibraryTraySendRow, count: int, closed: bool) -> TraySendRow:
+    return TraySendRow(
+        send_id=send.send_id, page_id=send.page_id, project_id=send.project_id, session_id=send.session_id,
+        agent_name=send.agent_name, state=send.state, reason=send.reason, note_count=count,
+        created_at=send.created_at, updated_at=send.updated_at, read_at=send.read_at,
+        answered_at=send.answered_at, resolved_at=send.resolved_at, reply=send.reply,
+        answered_version=send.answered_version, closed=closed,
+    )
+
+
+def _change(
+    *, db_uri: str, owner_user_id: str, send_id: str, change: Callable[..., bool], at: datetime | None = None,
+) -> TraySendRow:
+    """Run ``change`` on the owner's send, in the write transaction it is
+    given. When it returns True the send changed, and its event is stored
+    with it, at ``at`` when the change happened before the report of it. The
+    answer says whether the sidecar closed the send for good."""
+    with write_transaction(db_uri=db_uri) as session:
+        send = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
+        changed = change(session=session, send=send)
+        if changed:
+            send.updated_at = datetime.now(UTC)
+            session.add(send)
+            session.flush()
+            append_in_transaction(
+                session=session, event=send_changed(session=session, send=send, source="window", at=at),
+            )
+        row = _send_row(
+            send=send, count=note_count(session=session, send_id=send.send_id),
+            closed=_closed(session=session, send=send),
+        )
+    if changed:
+        notifier_for(db_uri=db_uri).publish()
+    return row
+
+
+#: The delivery results that report something desktop main's mirror saw
+#: after the send's Enter, at the time ``at`` says.
+_TIMED_RESULTS: frozenset[TrayDeliveryResult] = frozenset({"taken_back", "hooks_running", "hooks_done"})
+
+
+def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: TrayDelivery) -> TraySendRow:
+    """Desktop main's report on a send it was to type. Written types the
+    send; queued and tab_gone return it, and its notes go back to the tray.
+    A ``written`` send carries its notes to the writer, so it closes for good
+    each returned send of the same writer that may still read and carries
+    one of them (``close_carried_returns``).
+
+    A send whose whole message the writer's prompt hook already found keeps
+    its state, and the report is recorded; so does a send the user took back
+    before the report of its typing landed. A send the sidecar closed for
+    good (``closed_for_good``), as the tray's sweep closes a send it took for
+    lost, takes no report: every report answers it as it stands, so desktop
+    main stops retrying, and its notes stay in the tray. A ``taken_back``
+    report on a closed send only ends the turn of the prompt that holds its
+    message (``_end_closed_send_turn``). The same report again answers the
+    send as it stands, and a different one is refused. Desktop main repeats
+    ``written`` while the writer's screen shows Cowork's message waiting in
+    a dialog that fires no hook: each repeat restarts a ``typed`` send's
+    ``TRAY_SENDING_TIMEOUT`` while no prompt holds it, with no change event,
+    so the send returns only once the repeats stop and no prompt read it.
+    ``taken_back`` follows the report of the typing, under ``_take_back``'s
+    rules. ``hooks_running`` and ``hooks_done`` record on an open send when
+    the writer's screen drew and cleared Claude Code's hooks row after
+    Cowork's Enter (``_record_hooks``), and change nothing else."""
+    if delivery.result == "queued" and delivery.reason is None:
+        raise TrayError(code="invalid_argument")
+    if (delivery.result in _TIMED_RESULTS) != (delivery.at is not None):
+        raise TrayError(code="invalid_argument")
+    if delivery.evidence is not None and delivery.result != "taken_back":
+        raise TrayError(code="invalid_argument")
+    if (delivery.result == "written") != (delivery.entered_at is not None):
+        raise TrayError(code="invalid_argument")
+    if delivery.result in ("hooks_running", "hooks_done"):
+        assert delivery.at is not None
+        hooks_at = delivery.at
+        running = delivery.result == "hooks_running"
+
+        def hooks(*, session: Session, send: LibraryTraySendRow) -> bool:
+            if send.state in TRAY_OPEN_STATES:
+                _record_hooks(send=send, at=hooks_at, running=running)
+                session.add(send)
+            return False
+
+        return _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=hooks)
+    if delivery.at is not None:
+        taken_at = delivery.at
+        evidence = delivery.evidence
+        ended: list[bool] = []
+
+        def take_back(*, session: Session, send: LibraryTraySendRow) -> bool:
+            if _closed(session=session, send=send):
+                ended.append(_end_closed_send_turn(session=session, send=send, at=taken_at, evidence=evidence))
+                return False
+            return _take_back(session=session, send=send, at=taken_at, evidence=evidence)
+
+        # The key's time places the take-back against the writer's turns (``tray_turns``).
+        row = _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=take_back, at=taken_at)
+        if any(ended):
+            # The closed send's prompt turn ended with no change to the send.
+            notifier_for(db_uri=db_uri).publish()
+        return row
+    reason: TrayReason | None = {"written": None, "queued": delivery.reason, "tab_gone": "tab_gone"}[delivery.result]
+
+    def deliver(*, session: Session, send: LibraryTraySendRow) -> bool:
+        if _closed(session=session, send=send):
+            return False
+        if send.delivery_result is not None:
+            if (send.delivery_result, send.delivery_reason) != (delivery.result, reason):
+                raise TrayError(code="delivery_conflict")
+            if delivery.result == "written" and send.state == "typed" and send.reading_turn_index is None:
+                # The message still waits in the writer's tab.
+                send.updated_at = datetime.now(UTC)
+                session.add(send)
+            return False
+        # A returned send that is not closed came back at a take-back or a restore.
+        taken_back = send.state == "returned"
+        held_by_prompt = send.reading_turn_index is not None
+        if not held_by_prompt and not taken_back and send.state != "sending":
+            raise TrayError(code="delivery_conflict")
+        send.delivery_result = delivery.result
+        send.delivery_reason = reason
+        if taken_back:
+            return False
+        send.entered_at = delivery.entered_at
+        if delivery.result == "written":
+            close_carried_returns(session=session, send=send)
+        if held_by_prompt:
+            reading = reading_prompt(session=session, send=send)
+            began = None if reading is None else reading.began
+            if not taken_back_before_relay(send=send, key=send.taken_back_at, began=began):
+                return False
+            # The user's key between this Enter and the relay of the prompt
+            # that read the send put that prompt back in the input.
+            assert send.taken_back_at is not None
+            return_taken_back(session=session, send=send, taken_at=send.taken_back_at, evidence=None)
+            return True
+        if delivery.result == "written":
+            send.state = "next_step" if send.writer_state == "working" else "typed"
+            send.reason = None
+        else:
+            send.state = "returned"
+            if send.reason == reason:
+                return False
+            send.reason = reason
+        return True
+
+    return _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=deliver)
+
+
+def _record_hooks(*, send: LibraryTraySendRow, at: datetime, running: bool) -> None:
+    """Keep the latest time desktop main's mirror drew Claude Code's
+    "running UserPromptSubmit hooks" row after Cowork's Enter (``running``),
+    or saw it clear or resolved by a stop or restore row. A report that is
+    older than the one kept is a retry and changes nothing. The send keeps
+    them until it returns: ``tray_turns`` folds no queued prompt that holds
+    the send while the row shows."""
+    if running:
+        send.hooks_running_at = at if send.hooks_running_at is None else max(send.hooks_running_at, at)
+    else:
+        send.hooks_done_at = at if send.hooks_done_at is None else max(send.hooks_done_at, at)
+
+
+def _writer_works(*, session: Session, send: LibraryTraySendRow, at: datetime) -> bool:
+    """Whether a turn of the send's writer, in its newest launch, ran at ``at``."""
+    launch = launch_of(session=session, session_id=send.session_id, seq=UNSTORED_SEQ)
+    return launch is not None and LaunchTurns(session=session, launch=launch).runs_at(place=Place(at=at, seq=UNSTORED_SEQ))
+
+
+def _restored(*, session: Session, send: LibraryTraySendRow, reading: ReadingPrompt) -> bool:
+    """Whether the send's reading turn ended in a way that put its prompt
+    back in Claude Code's input (``LaunchTurns.restores``)."""
+    assert send.reading_turn_index is not None
+    launch = launch_of(session=session, session_id=send.session_id, seq=UNSTORED_SEQ)
+    if launch is None or launch.seq > reading.place.seq:
+        return False
+    return LaunchTurns(session=session, launch=launch).restores(turn_index=send.reading_turn_index, prompt=reading.place)
+
+
+#: The send states a take-back with each kind of the screen's evidence
+#: returns. Only the input box that holds Cowork's message, or the stop row
+#: the user's hook drew for it, returns an ``answered`` send: an outside edit
+#: may have answered a send the key put back (``library``), and a reply may
+#: have come from an unrelated prompt.
+_EVIDENCE_RETURNS: dict[TrayTakeBackEvidence, frozenset[str]] = {
+    "queued": frozenset({"sending", "typed", "next_step", "read"}),
+    "fresh": frozenset({"sending", "typed", "next_step", "read"}),
+    "restored": TRAY_OPEN_STATES,
+    "stopped": TRAY_OPEN_STATES,
+}
+
+
+def _end_put_back_turn(
+    *, session: Session, send: LibraryTraySendRow, reading: ReadingPrompt, at: datetime, alone: bool,
+    queued_only: bool = False,
+) -> bool:
+    """End the send's reading turn, whose prompt the user's key at ``at``
+    put back in the input, or with ``queued_only`` took back out of Claude
+    Code's queue (``end_restored_turn``). Whether it ended it."""
+    launch = launch_of(session=session, session_id=send.session_id, seq=UNSTORED_SEQ)
+    if launch is None or launch.seq > reading.place.seq:
+        return False
+    assert send.reading_turn_index is not None
+    return end_restored_turn(
+        session=session, launch=launch, turn_index=send.reading_turn_index, prompt=reading.place, at=at, alone=alone,
+        queued_only=queued_only,
+    )
+
+
+def _end_closed_send_turn(
+    *, session: Session, send: LibraryTraySendRow, at: datetime, evidence: TrayTakeBackEvidence | None,
+) -> bool:
+    """End the turn of the prompt that holds the message of a send closed for
+    good, as Back to tray closes a read one, when desktop main's report at
+    ``at`` says Claude Code runs nothing of that prompt: the screen drew it
+    back in the input box or drew the stop row for it, a stop key put it back
+    before its turn showed anything (``fresh``, alone), or Up took it back
+    out of Claude Code's queue (``queued``, while it still waits there). The
+    send stays as it is (``end_restored_turn``). A report that came before
+    that prompt's hook began belongs to an earlier prompt. The report's time
+    and evidence are kept, so a prompt whose hook began before it and lands
+    later is the one it took back (``tray_joins``); a send the end of its
+    writer's launch closed keeps none, since its prompt went with the
+    process. Whether it stored a turn end."""
+    if evidence is None:
+        return False
+    if (send.state == "returned" and send.reason in TRAY_REOPENABLE_REASONS and send.closed_at is None) or (
+        send.taken_back_at is not None and at <= send.taken_back_at
+    ):
+        return False
+    send.taken_back_at = at
+    send.taken_back_evidence = evidence
+    session.add(send)
+    reading = reading_prompt(session=session, send=send)
+    if reading is None or (reading.began is not None and at < reading.began):
+        return False
+    return _end_put_back_turn(
+        session=session, send=send, reading=reading, at=at, alone=evidence == "fresh",
+        queued_only=evidence == "queued",
+    )
+
+
+def _take_back(
+    *, session: Session, send: LibraryTraySendRow, at: datetime, evidence: TrayTakeBackEvidence | None = None,
+) -> bool:
+    """Return a send the user took back at ``at``: the user's key, or with
+    ``restored`` evidence the time desktop main's mirror first drew Cowork's
+    message back in the input box, key or no key, as when the user's
+    UserPromptSubmit hook blocks the prompt. With ``stopped`` evidence, the
+    user's UserPromptSubmit hook answered ``{"continue": false}`` and Claude
+    Code drew its "Operation stopped by hook" row for the message at ``at``:
+    the send returns with ``stopped_by_hook`` from any open state, and its
+    reading turn ends as a restored report ends it, since Claude Code runs
+    nothing of the prompt and fires no Stop for it. Claude Code keeps that
+    prompt in the writer's conversation, so the return closes the send for
+    good. A ``restored`` report on a returned send that is not closed moves
+    its ``taken_back_at`` to the draw, so a prompt whose hook started before
+    the draw never reads the send, and a ``stopped`` report on it closes it
+    with ``stopped_by_hook``. The caller answers a send closed for good as it
+    stands.
+
+    With the screen's ``evidence`` at the key, a ``sending``, ``typed``,
+    ``next_step`` or ``read`` send returns whatever the rules below say,
+    which errs toward sending its notes twice, and with ``restored`` so does
+    an ``answered`` one. A key that came before the hook of the prompt that
+    reads the send started took back an earlier prompt, and the user
+    submitted the message again after it, as a retried report of that key
+    shows: it returns nothing and ends nothing. With ``fresh`` or
+    ``restored`` evidence the key put Cowork's prompt back in the input, so
+    the send's reading turn also ends when it has no end and no main-agent
+    tool step since its prompt, and for ``fresh``, runs alone
+    (``end_restored_turn``): no hook reports that, when the key cancels a
+    UserPromptSubmit hook that still runs or Claude Code has no Interrupt
+    hook. A prompt whose hook started before the key and lands after this
+    report ends its own turn as it lands (``tray_joins``).
+
+    Without evidence, the key returns: one typed for a working
+    writer whose typing report hasn't landed, a ``typed`` send no prompt
+    holds while the writer works, a ``next_step`` send, a ``read`` send whose
+    queued prompt drained less than ``TRAY_DRAIN_MARGIN_SECONDS`` before
+    ``at``, since Claude Code drains its queue only after its Stop hooks
+    return, and a ``read`` send whose reading turn the user's own Esc or
+    Ctrl+C ended before the main agent took a tool step, with nothing
+    queued, which puts the prompt back in the input. A message Claude Code
+    queued while the running turn's own UserPromptSubmit hook ran gets no
+    hook until its queue drains, so a ``typed`` send no prompt holds may sit
+    in that queue. The sidecar sees no streamed text, so a take-back after
+    text but before a tool step returns notes the writer may have read,
+    which errs toward sending them twice. The key takes back the prompt that
+    holds the send's whole message when it came at or after that prompt and
+    the prompt was queued, or the turn stopped as above: a prompt Claude
+    Code didn't queue ran at its Enter. It takes the prompt back too when it
+    came at or after Cowork's Enter (``entered_at``) and before the sidecar
+    answered the prompt's hook, since Claude Code puts the prompt back in its
+    input then (``taken_back_before_relay``), unless the prompt's hook started
+    after the key. A key on a ``sending`` or ``typed`` send that no prompt
+    holds yet is kept for that prompt's read. Its notes
+    come back to the tray, and a later prompt stamped at or after ``at``
+    that holds its whole message reads it as any returned send, so it can be
+    taken back again. Every other send answers as it stands.
+
+    Desktop main reports the user's Esc or Ctrl+C at once, and Claude Code's
+    Interrupt hook for it lands about 100 ms later. So a ``read`` send keeps
+    a key at or after its prompt in ``taken_back_at``, and the Interrupt that
+    ends its reading turn returns it if that stop puts the prompt back
+    (``tray_joins``)."""
+    if evidence in DRAWN_EVIDENCE and send.state == "returned" and send.reason in TRAY_REOPENABLE_REASONS and (
+        send.taken_back_at is not None and send.taken_back_at < at
+    ):
+        # The box held the message again, or the stop row drew, after the
+        # key or the draw that returned it, so a prompt whose hook started
+        # before this draw is the one it put back. A restore leaves the send
+        # as it is; a stop row says the writer has the message, which closes it.
+        send.taken_back_at = at
+        send.taken_back_evidence = evidence
+        session.add(send)
+        if evidence != "stopped":
+            return False
+        send.reason = "stopped_by_hook"
+        return True
+    if evidence is not None and send.state in _EVIDENCE_RETURNS[evidence]:
+        reading = reading_prompt(session=session, send=send)
+        if reading is not None and reading.began is not None and at < reading.began:
+            return False
+        if evidence != "queued" and reading is not None:
+            _end_put_back_turn(session=session, send=send, reading=reading, at=at, alone=evidence == "fresh")
+        return_taken_back(
+            session=session, send=send, taken_at=at, evidence=evidence,
+            reason="stopped_by_hook" if evidence == "stopped" else "taken_back",
+        )
+        return True
+    typing = send.state == "sending" and send.writer_state == "working"
+    unheld = send.state == "typed" and send.reading_turn_index is None and _writer_works(session=session, send=send, at=at)
+    if not typing and not unheld and send.state not in ("next_step", "read"):
+        if send.state in ("sending", "typed") and send.reading_turn_index is None and (
+            send.entered_at is None or send.entered_at <= at
+        ):
+            # The prompt Cowork's Enter submitted may not have reached the
+            # sidecar yet: its read returns the send (``taken_back_before_relay``).
+            send.taken_back_at = at
+            session.add(send)
+        return False
+    reading = reading_prompt(session=session, send=send)
+    if taken_back_before_relay(send=send, key=at, began=None if reading is None else reading.began):
+        return_taken_back(session=session, send=send, taken_at=at, evidence=None)
+        return True
+    restored = (
+        send.state == "read" and reading is not None and at >= (reading.began or reading.place.at)
+        and _restored(session=session, send=send, reading=reading)
+    )
+    if reading is not None and not restored:
+        earlier = at < (reading.began or reading.place.at)
+        drained = reading.drained_at is not None and reading.drained_at + _DRAIN_MARGIN <= at
+        if earlier or not reading.queued or drained:
+            # The key took back an earlier prompt, which the user submitted
+            # again, the prompt ran at its Enter, or its queue had drained.
+            # A key after the prompt may still be the stop whose Interrupt
+            # puts the prompt back, and one before it may have come after
+            # Cowork's Enter, which the typing report tells.
+            if (send.state == "read" and not earlier) or (earlier and send.delivery_result is None):
+                send.taken_back_at = at
+                session.add(send)
+            return False
+    if send.state == "read" and not restored and (reading is None or reading.drained_at is None):
+        return False
+    return_taken_back(session=session, send=send, taken_at=at, evidence=None)
+    return True
+
+
+def resolve_send(*, db_uri: str, owner_user_id: str, send_id: str) -> TraySendRow:
+    """Close an open send. A send in ``sending`` waits for its delivery
+    report, so its notes can still come back; a resolved send answers as it
+    stands."""
+
+    def resolve(*, session: Session, send: LibraryTraySendRow) -> bool:
+        if send.state == "resolved":
+            return False
+        if send.state == "sending":
+            raise TrayError(code="delivery_pending")
+        if send.state not in TRAY_OPEN_STATES:
+            raise TrayError(code="send_not_open")
+        send.state = "resolved"
+        send.resolved_at = datetime.now(UTC)
+        return True
+
+    return _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=resolve)
+
+
+def take_back_send(*, db_uri: str, owner_user_id: str, send_id: str) -> TraySendRow:
+    """Back to tray: return an open send's notes to the tray with the reason
+    ``taken_back_by_user``, and close the send for good, so no later prompt,
+    restore, key report or Stop changes it. A writer that already read the
+    message may get the notes twice. A send in ``sending`` waits for its
+    delivery report, as Resolve does, and a send taken back this way answers
+    as it stands. The send keeps its reading turn, so a restore drawn for its
+    prompt still ends that turn (``_end_closed_send_turn``), and the Sent tab
+    keeps listing it (``list_sends``)."""
+
+    def take_back(*, session: Session, send: LibraryTraySendRow) -> bool:
+        if (send.state, send.reason) == ("returned", "taken_back_by_user"):
+            return False
+        if send.state == "sending":
+            raise TrayError(code="delivery_pending")
+        if send.state not in TRAY_OPEN_STATES:
+            raise TrayError(code="send_not_open")
+        send.state = "returned"
+        send.reason = "taken_back_by_user"
+        return True
+
+    return _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=take_back)
+
+
+def _listed(*, open_only: bool) -> ColumnElement[bool]:
+    """The sends a page's list holds: with ``open_only``, every send that may
+    still change, which desktop main's watch reads (the open states, and a
+    returned send that the sidecar has not closed for good, which
+    ``list_sends`` checks against the writer's launch); and otherwise every
+    send the Sent tab shows (the open states, resolved sends and sends the
+    user took back with Back to tray)."""
+    open_state = col(LibraryTraySendRow.state).in_(TRAY_OPEN_STATES)
+    if open_only:
+        return or_(open_state, and_(
+            LibraryTraySendRow.state == "returned", col(LibraryTraySendRow.reason).in_(TRAY_REOPENABLE_REASONS),
+            col(LibraryTraySendRow.closed_at).is_(None),
+        ))
+    return or_(open_state, LibraryTraySendRow.state == "resolved", and_(
+        LibraryTraySendRow.state == "returned", LibraryTraySendRow.reason == "taken_back_by_user",
+    ))
+
+
+def list_sends(*, db_uri: str, owner_user_id: str, page_id: str, open_only: bool) -> list[TraySendRow]:
+    """The page's sends, newest first. With ``open_only``, the sends that may
+    still change: the open sends, and each returned send the sidecar has not
+    closed for good (``closed_for_good``), which desktop main still watches,
+    since the user can submit its message again. A returned send drops out of
+    it once a newer send carries one of its notes, or once the writer holds
+    more than ``TRAY_REOPENABLE_KEPT`` such sends (``tray_joins``), which
+    ends desktop main's watch of it. Otherwise the sends the
+    Sent tab lists: the open sends, the resolved ones and the ones the user
+    took back with Back to tray. A send that came back any other way is not
+    listed there: its notes are back in the tray. A page in the Trash still
+    lists its sends, so the window can see and resolve them, and the list
+    returns the lost ones."""
+    _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=page_id)
+    with read_transaction(db_uri=db_uri) as session:
+        _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, trashed=True)
+        sends = session.exec(select(LibraryTraySendRow).where(
+            LibraryTraySendRow.owner_user_id == owner_user_id, LibraryTraySendRow.page_id == page_id,
+            _listed(open_only=open_only),
+        ).order_by(col(LibraryTraySendRow.created_at).desc(), col(LibraryTraySendRow.send_id).desc())).all()
+        launches = {
+            session_id: last_launch_state_in_transaction(session=session, session_id=session_id)
+            for session_id in {send.session_id for send in sends if send.state in ("returned", "resolved")}
+        }
+
+        def closed(send: LibraryTraySendRow) -> bool:
+            latest = launches.get(send.session_id)
+            return closed_for_good(send=send, launch=latest[0] if latest else None, active=bool(latest and latest[1]))
+
+        rows = [(send, closed(send)) for send in sends]
+        if open_only:
+            rows = [(send, is_closed) for send, is_closed in rows if not is_closed]
+        counts = dict(session.exec(select(LibraryTraySendNoteRow.send_id, func.count()).where(
+            col(LibraryTraySendNoteRow.send_id).in_([send.send_id for send, _ in rows]),
+        ).group_by(col(LibraryTraySendNoteRow.send_id))).all())
+        return [_send_row(send=send, count=counts.get(send.send_id, 0), closed=is_closed) for send, is_closed in rows]
+
+
+def _cursor_position(*, cursor: str | None) -> int:
+    if cursor is None:
+        return 0
+    digits = cursor.removeprefix(_CURSOR_PREFIX)
+    if (len(cursor) > TRAY_READ_CURSOR_MAX_CHARS or not cursor.startswith(_CURSOR_PREFIX) or not digits.isascii()
+            or not digits.isdigit()):
+        raise TrayError(code="invalid_argument")
+    return int(digits)
+
+
+def estimated_tokens(*, text: str) -> float:
+    """A token estimate for ``text``: a quarter token for each ASCII
+    character, one for each other character of the Basic Multilingual Plane,
+    and two for each character past it."""
+    tokens = 0.0
+    for char in text:
+        point = ord(char)
+        tokens += 0.25 if point < 0x80 else 1 if point <= 0xFFFF else 2
+    return tokens
+
+
+def _sent_tokens(*, value: BaseModel) -> float:
+    """The estimated tokens of ``value`` as ``tray_read`` sends it: JSON with
+    no ASCII escapes, as ``TRAY_READ`` asks ``Tool.respond`` for."""
+    return estimated_tokens(text=json.dumps(value.model_dump(mode="json"), ensure_ascii=False))
+
+
+#: The ", " ``json.dumps`` puts between two notes of a part.
+_NOTE_SEPARATOR_TOKENS = estimated_tokens(text=", ")
+
+
+def read_send_notes(
+    *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, send_id: str, cursor: str | None,
+) -> TrayRead | None:
+    """One part of a send's notes, for its recipient alone; None for anyone
+    else and for a send that doesn't exist. A part holds at least one note,
+    and otherwise no more than ``TRAY_READ_PART_TOKENS`` of the text the
+    tool sends."""
+    start = _cursor_position(cursor=cursor)
+    with read_transaction(db_uri=db_uri) as session:
+        send = session.get(LibraryTraySendRow, send_id) if send_id.isascii() else None
+        if send is None or (send.owner_user_id, send.project_id, send.session_id) != (
+            owner_user_id, project_id, session_id,
+        ):
+            return None
+        carried = session.exec(select(LibraryTraySendNoteRow, LibraryTrayNoteRow).join(
+            LibraryTrayNoteRow, col(LibraryTrayNoteRow.note_id) == col(LibraryTraySendNoteRow.note_id),
+        ).where(LibraryTraySendNoteRow.send_id == send_id).order_by(col(LibraryTraySendNoteRow.position))).all()
+    if start > len(carried) or (start == len(carried) and start > 0):
+        raise TrayError(code="invalid_argument")
+    notes: list[TrayReadNote] = []
+    used = 0.0
+    for index, (link, row) in enumerate(carried[start:], start=start):
+        anchor = Anchor.model_validate(row.anchor)
+        note = TrayReadNote(
+            page_id=row.page_id, version=link.resolved_version, line=link.line,
+            quote=tray_text(text=anchor.quote),
+            end_quote=None if anchor.end_quote is None else tray_text(text=anchor.end_quote),
+            prefix=tray_text(text=anchor.prefix), suffix=tray_text(text=anchor.suffix),
+            note=None if row.note is None else tray_text(text=row.note),
+        )
+        size = _sent_tokens(value=note)
+        # The part as sent if it ends with this note: its envelope, its notes
+        # and the ", " between each two of them.
+        ends_here = TrayRead(notes=[], next=f"{_CURSOR_PREFIX}{index + 1}" if index + 1 < len(carried) else None)
+        whole = _sent_tokens(value=ends_here) + used + size + _NOTE_SEPARATOR_TOKENS * len(notes)
+        if notes and whole > TRAY_READ_PART_TOKENS:
+            break
+        notes.append(note)
+        used += size
+    end = start + len(notes)
+    return TrayRead(notes=notes, next=f"{_CURSOR_PREFIX}{end}" if end < len(carried) else None)

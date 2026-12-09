@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
 
 # DeliveryRecord and SourceContext remain available from this long-standing
 # public model module for compatibility with existing callers.
@@ -17,7 +19,7 @@ from cowork.coding.contracts import (  # noqa: F401
     ReasoningEffort,
     WorkspaceMode,
 )
-from cowork.coding.git_transport import validate_git_source
+from cowork.coding.git_transport import SCP_REMOTE, is_local_git_source, validate_git_source
 from cowork.coding.skill_models import ProjectSkillSource
 
 # MindsHub Inference exposes GPT 5.6 Sol through the stable ``gpt`` catalogue
@@ -104,6 +106,37 @@ class ProjectFolder(BaseModel):
     commands: list[ProjectCommand] = Field(default_factory=list, max_length=32)
 
 
+_LEGACY_FOLDERS = TypeAdapter(list[ProjectFolder])
+
+
+# A clone's id, which its stop route names too.
+CLONE_ID_PATTERN = r"^[A-Za-z0-9_-]+$"
+CLONE_ID_MAX_LENGTH = 120
+
+
+class RepositoryClone(BaseModel):
+    """The window's request to clone a repository into a new folder inside
+    ``parent_path``. A repository picked from a GitHub account names that
+    account in ``connector_name`` and clones through it."""
+
+    id: str = Field(min_length=1, max_length=CLONE_ID_MAX_LENGTH, pattern=CLONE_ID_PATTERN)
+    source_url: str = Field(min_length=1, max_length=8_192)
+    parent_path: str = Field(min_length=1, max_length=32_768)
+    connector_name: str | None = Field(default=None, min_length=1, max_length=512)
+
+    @field_validator("source_url")
+    @classmethod
+    def _inert_transport(cls, value: str) -> str:
+        return validate_git_source(value)
+
+
+class CloneStop(BaseModel):
+    """The answer to stopping a clone: whether a clone with that id was
+    running and is now being stopped."""
+
+    stopped: bool
+
+
 class RepositoryResource(BaseModel):
     kind: Literal["repository"] = "repository"
     id: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
@@ -115,11 +148,29 @@ class RepositoryResource(BaseModel):
     # Older projects inferred connector_name for delivery. Only an explicit
     # picker choice opts into using it for clone/fetch; preserve legacy Git auth.
     use_connector_for_clone: bool = False
+    # A temporarily unassigned picker resource resumes its clone preference on rebind.
+    resume_connector_for_clone: bool = Field(default=False, exclude_if=lambda value: not value)
     local_path: str | None = Field(default=None, max_length=32_768)
     computer_id: str | None = Field(default=None, max_length=128)
     default_branch: str | None = Field(default=None, max_length=255)
     checkout_strategy: Literal["worktree", "clone"] = "worktree"
     commands: list[ProjectCommand] = Field(default_factory=list, max_length=32)
+
+    def clone_preference_after(self, changes: dict, *, replacement: bool = False) -> dict:
+        """Keep the picker's preference while this same repository is temporarily unassigned."""
+        remote = changes.get("source_url", self.source_url)
+        same_remote = (remote or "").strip() == (self.source_url or "").strip()
+        account = changes.get("connector_name", self.connector_name)
+        # A full Code settings save echoes the inactive flag for a suspended picker.
+        # Older clients may omit the resume marker when saving an unassigned row.
+        suspended_snapshot = replacement and same_remote and self.resume_connector_for_clone and (
+            changes.get("resume_connector_for_clone") is True
+            or ("resume_connector_for_clone" not in changes and not account)
+        )
+        if "use_connector_for_clone" in changes and not suspended_snapshot:
+            return {"use_connector_for_clone": changes["use_connector_for_clone"], "resume_connector_for_clone": False}
+        preferred = same_remote and (self.use_connector_for_clone or self.resume_connector_for_clone)
+        return {"use_connector_for_clone": bool(account) and preferred, "resume_connector_for_clone": not account and preferred}
 
     @model_validator(mode="after")
     def require_source(self) -> RepositoryResource:
@@ -131,10 +182,13 @@ class RepositoryResource(BaseModel):
             raise ValueError("a local-only repository must identify its computer")
         if self.source_url:
             self.source_url = validate_git_source(self.source_url)
-        if self.source_url and not self.repository:
-            provider, identity = repository_identity(self.source_url)
-            self.provider = provider
-            self.repository = identity
+            # Older rows derived from a non-git SSH user kept the whole SCP
+            # remote as their repository. A separately supplied identity wins.
+            if not self.repository or (
+                self.repository == self.source_url.removesuffix(".git").rstrip("/")
+                and SCP_REMOTE.fullmatch(self.source_url)
+            ):
+                self.provider, self.repository = repository_identity(self.source_url)
         return self
 
 
@@ -154,23 +208,59 @@ ProjectResource = Annotated[
 
 # The longest name a Code project takes. A project's display name can be
 # longer, so a CodeProject built from a project cuts it to this.
-CODE_PROJECT_NAME_MAX_LEN = 120
+CODE_PROJECT_NAME_MAX_LEN = 255
 
 # The most repositories and folders one project holds, a Code project's and a
 # project's own rows alike (cowork.services.project_repositories).
 MAX_PROJECT_RESOURCES = 24
 
 
+def _remote_location(*, source_url: str) -> tuple[str, str, str]:
+    """A remote URL without surrounding space, trailing slashes or a ``.git``
+    suffix, and the host and repository path it names. ``git@host:path``,
+    ``ssh://user@host:port/path`` and ``https://host/path`` give the same
+    host and path."""
+    normalized = source_url.strip().rstrip("/").removesuffix(".git")
+    if remote := SCP_REMOTE.fullmatch(normalized):
+        host, path = remote.groups()
+    else:
+        parsed = urlparse(normalized)
+        host, path = parsed.hostname or "", parsed.path
+    return normalized, host, path.lstrip("/")
+
+
+def same_repository(*, first: str, second: str) -> bool:
+    """Whether two Git sources name the same repository.
+
+    Remotes compare by host and path, both case-insensitively, ignoring the
+    transport, the user, the port, a ``.git`` suffix and trailing slashes.
+    Local paths compare by the folder they resolve to, a path to a ``.git``
+    folder naming the checkout that holds it. A remote never matches a path.
+    """
+    if is_local_git_source(first) or is_local_git_source(second):
+        return is_local_git_source(first) and is_local_git_source(second) and (
+            _checkout_folder(path=first) == _checkout_folder(path=second)
+        )
+    _, first_host, first_path = _remote_location(source_url=first.casefold())
+    _, second_host, second_path = _remote_location(source_url=second.casefold())
+    # A path such as ``team/app/.git`` keeps a slash once its suffix is gone.
+    first_key = (first_host, first_path.rstrip("/"))
+    second_key = (second_host, second_path.rstrip("/"))
+    return all(first_key) and first_key == second_key
+
+
+def _checkout_folder(*, path: str) -> str:
+    """The folder a local Git source resolves to, as this computer compares paths."""
+    resolved = os.path.realpath(path.strip())
+    if os.path.basename(resolved) == ".git":
+        resolved = os.path.dirname(resolved)
+    return os.path.normcase(resolved)
+
+
 def repository_identity(source_url: str) -> tuple[Literal["github", "gitlab", "bitbucket", "git"], str]:
     """Return a stable provider and repository identity without credentials."""
 
-    normalized = source_url.strip().removesuffix(".git").rstrip("/")
-    if normalized.startswith("git@") and ":" in normalized:
-        host, path = normalized[4:].split(":", 1)
-    else:
-        parsed = urlparse(normalized)
-        host = parsed.hostname or ""
-        path = parsed.path.lstrip("/")
+    normalized, host, path = _remote_location(source_url=source_url)
     provider: Literal["github", "gitlab", "bitbucket", "git"] = "git"
     if host.casefold() in {"github.com", "www.github.com"}:
         provider = "github"
@@ -213,6 +303,34 @@ class ProjectConnection(BaseModel):
     provider: Literal["github", "linear", "slack"]
     name: str = Field(min_length=1, max_length=512)
     label: str = Field(default="", max_length=512)
+
+
+def selected_linear_connection(connections: Sequence[ProjectConnection]) -> str | None:
+    names = [item.name for item in connections if item.provider == "linear"]
+    return names[0] if len(names) == 1 else None
+
+
+def repository_connections(
+    resources: list[ProjectResource],
+    connections: list[ProjectConnection],
+    previous_resources: Sequence[ProjectResource] = (),
+) -> list[ProjectConnection]:
+    """Attach accounts explicitly picked for new or changed repository bindings."""
+    def bindings(items: Sequence[ProjectResource]) -> dict[str, str]:
+        return {
+            item.id: item.connector_name for item in items
+            if isinstance(item, RepositoryResource) and item.provider == "github"
+            and item.use_connector_for_clone and item.connector_name
+        }
+
+    previous = bindings(previous_resources)
+    attached = {connection.name for connection in connections if connection.provider == "github"}
+    result = list(connections)
+    for resource_id, name in bindings(resources).items():
+        if name != previous.get(resource_id) and name not in attached:
+            result.append(ProjectConnection(provider="github", name=name, label=name))
+            attached.add(name)
+    return result
 
 
 class PlaybookReference(BaseModel):
@@ -277,8 +395,8 @@ class ProjectCodeSettings(BaseModel):
     """Code mode's settings for a project, apart from its resources.
 
     The fields, types, defaults and rules are CodeProject's own, so a
-    project's stored settings always build a CodeProject. The engine and model
-    ids also stop at the 255 characters their project columns hold.
+    project's stored settings always build a CodeProject. Old Code Projects
+    could hold longer model and engine IDs than a new request accepts.
     tests/test_project_repositories.py pins each default against CodeProject's.
     """
 
@@ -286,8 +404,8 @@ class ProjectCodeSettings(BaseModel):
     environment: ProjectEnvironment = Field(default_factory=ProjectEnvironment)
     skill_sources: list[ProjectSkillSource] = Field(default_factory=list, max_length=24)
     playbook: PlaybookReference | None = None
-    default_engine_id: str = Field(default="codex", max_length=255)
-    default_model: str = Field(default="gpt", max_length=255)
+    default_engine_id: str = "codex"
+    default_model: str = "gpt"
     default_reasoning_effort: ReasoningEffort | None = None
     permission_mode: PermissionMode = PermissionMode.supervised
     default_workspace_mode: WorkspaceMode | None = None
@@ -305,12 +423,13 @@ class ProjectCodeSettings(BaseModel):
 
 class CodeProject(BaseModel):
     schema_version: int = 2
+    settings_revision: str | None = Field(default=None, exclude_if=lambda value: value is None)
     id: str
     name: str = Field(min_length=1, max_length=CODE_PROJECT_NAME_MAX_LEN)
-    resources: list[ProjectResource] = Field(min_length=1, max_length=MAX_PROJECT_RESOURCES)
+    resources: list[ProjectResource] = Field(default_factory=list)
     # Compatibility projection used by the existing workspace/review layer.
     # New durable code must use ``resources`` as its source of truth.
-    folders: list[ProjectFolder] = Field(default_factory=list, max_length=24)
+    folders: list[ProjectFolder] = Field(default_factory=list)
     playbook: PlaybookReference | None = None
     skill_sources: list[ProjectSkillSource] = Field(default_factory=list, max_length=24)
     connections: list[ProjectConnection] = Field(default_factory=list, max_length=24)
@@ -333,14 +452,12 @@ class CodeProject(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def migrate_legacy_folders(cls, value):
-        if not isinstance(value, dict) or value.get("resources") or not value.get("folders"):
+        if not isinstance(value, dict) or "resources" in value or not value.get("folders"):
             return value
         value = dict(value)
         computer_id = value.pop("_migration_computer_id", None) or "local"
-        folders = [
-            folder.model_dump(mode="python") if isinstance(folder, ProjectFolder) else folder
-            for folder in value["folders"]
-        ]
+        folders = _LEGACY_FOLDERS.validate_python(value["folders"])
+        value["folders"] = folders
         # A legacy base branch is repository metadata. Preserve that signal in
         # the first typed representation instead of projecting every folder to
         # ``LocalFolderResource`` and irreversibly dropping it before the
@@ -350,16 +467,16 @@ class CodeProject(BaseModel):
                 **(
                     {
                         "kind": "repository",
-                        "local_path": folder["path"],
-                        "default_branch": folder.get("base_branch"),
+                        "local_path": folder.path,
+                        "default_branch": folder.base_branch,
                     }
-                    if folder.get("base_branch")
-                    else {"kind": "local_folder", "path": folder["path"]}
+                    if folder.base_branch
+                    else {"kind": "local_folder", "path": folder.path}
                 ),
-                "id": folder["id"],
-                "name": folder["name"],
+                "id": folder.id,
+                "name": folder.name,
                 "computer_id": computer_id,
-                "commands": folder.get("commands", []),
+                "commands": folder.commands,
             }
             for folder in folders
         ]
@@ -380,14 +497,14 @@ class CodeProject(BaseModel):
 
 
 class ProjectCreateRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
-    resources: list[ProjectResource] | None = Field(default=None, min_length=1, max_length=MAX_PROJECT_RESOURCES)
-    folders: list[ProjectFolder] | None = Field(default=None, min_length=1, max_length=24)
+    name: str = Field(min_length=1, max_length=CODE_PROJECT_NAME_MAX_LEN)
+    resources: list[ProjectResource] | None = Field(default=None, max_length=MAX_PROJECT_RESOURCES)
+    folders: list[ProjectFolder] | None = Field(default=None, max_length=MAX_PROJECT_RESOURCES)
     connections: list[ProjectConnection] = Field(default_factory=list, max_length=24)
     environment: ProjectEnvironment = Field(default_factory=ProjectEnvironment)
     skill_sources: list[ProjectSkillSource] = Field(default_factory=list, max_length=24)
-    default_engine_id: str = "codex"
-    default_model: str = "gpt"
+    default_engine_id: str = Field(default="codex", max_length=255)
+    default_model: str = Field(default="gpt", max_length=255)
     # None means "use the model's own default"; tasks may still override it.
     default_reasoning_effort: ReasoningEffort | None = None
     permission_mode: PermissionMode = PermissionMode.supervised
@@ -396,19 +513,21 @@ class ProjectCreateRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_resources(self) -> ProjectCreateRequest:
-        if bool(self.resources) == bool(self.folders):
-            raise ValueError("provide exactly one project resource list")
+        if self.resources is not None and self.folders is not None:
+            raise ValueError("provide only one project resource list")
         return self
 
 
 class ProjectUpdateRequest(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=120)
-    folders: list[ProjectFolder] | None = Field(default=None, min_length=1, max_length=24)
-    resources: list[ProjectResource] | None = Field(default=None, min_length=1, max_length=MAX_PROJECT_RESOURCES)
+    expected_settings_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    name: str | None = Field(default=None, min_length=1, max_length=CODE_PROJECT_NAME_MAX_LEN)
+    folders: list[ProjectFolder] | None = None
+    resources: list[ProjectResource] | None = None
     playbook: PlaybookReference | None = None
     connections: list[ProjectConnection] | None = Field(default=None, max_length=24)
     environment: ProjectEnvironment | None = None
     skill_sources: list[ProjectSkillSource] | None = Field(default=None, max_length=24)
+    # Updates compare with the stored values so an imported longer ID can be echoed.
     default_engine_id: str | None = None
     default_model: str | None = None
     default_reasoning_effort: ReasoningEffort | None = None
@@ -423,6 +542,7 @@ class ProjectUpdateRequest(BaseModel):
 
 
 class ProjectPage(BaseModel):
+    unified_projects: bool = True
     items: list[CodeProject]
 
 
@@ -588,6 +708,10 @@ class PullRequestStatus(BaseModel):
     checks: list[PullRequestCheck] = Field(default_factory=list, max_length=200)
     feedback: list[PullRequestFeedback] = Field(default_factory=list, max_length=200)
     detail: str = ""
+    # Read by the Factory connector contract. Code mode keeps its existing wire shape.
+    head_branch: str = Field(default="", exclude=True)
+    base_branch: str = Field(default="", exclude=True)
+    reviews: list[dict[str, str]] = Field(default_factory=list, exclude=True)
 
 
 class DeliveryPlanItem(BaseModel):

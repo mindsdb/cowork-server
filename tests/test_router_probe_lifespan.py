@@ -1,19 +1,119 @@
 """The lifespan's background work: the self-hosted router probe runs after
 bootstrap without delaying readiness, the loop watchdog runs while the
-server serves, and the shared root is resolved before the server serves."""
+server serves, the shared root is resolved before the server serves, and a
+start with a factory store reads the checkout once."""
 
 import asyncio
+import functools
 import os
 import signal
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import SecretStr
 
 from cowork import server
 from cowork.services import router_probe
 from cowork.streaming import registry
+
+
+@pytest.mark.parametrize("tenancy, enabled", [("local", True), ("local", False), ("org", True)])
+async def test_factory_hook_listener_and_configured_price_refresh_lifespan(boot, monkeypatch, tenancy, enabled):
+    app, _, _ = boot(tenancy=tenancy)
+    key = SecretStr("fixture") if enabled else None
+    settings = server.get_app_settings().model_copy(update={"factory_statsig_client_key": key})
+    monkeypatch.setattr(server, "get_app_settings", lambda: settings)
+    listener = AsyncMock()
+    start_listener = AsyncMock(return_value=listener if tenancy == "local" else None)
+    monkeypatch.setattr(server, "start_hook_listener", start_listener)
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def refresh(*, db_uri, key):
+        assert db_uri == settings.database.uri
+        assert key == settings.factory_statsig_client_key
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr("cowork.factory.price_refresh.refresh_prices_daily", refresh)
+    async with server.lifespan(app):
+        start_listener.assert_awaited_once_with(app)
+        listener.stop.assert_not_awaited()
+        if tenancy == "local" and enabled:
+            await asyncio.wait_for(started.wait(), 1)
+            assert not stopped.is_set()
+    if tenancy == "local":
+        listener.stop.assert_awaited_once_with()
+    assert stopped.is_set() == (tenancy == "local" and enabled)
+
+
+async def test_a_start_with_a_factory_store_reads_the_checkout_once(boot, monkeypatch, tmp_path, factory_store):
+    """The start reads the checkout before a pull can move it away from the
+    code this process loaded."""
+    from cowork.factory import ask_broker, checkout, lineage
+
+    app, _order, _probe = boot()
+    monkeypatch.setattr(server, "run_dev_setup", lambda: factory_store)
+    monkeypatch.setattr(ask_broker, "get_ask_broker", lambda *, db_uri: SimpleNamespace(recover=lambda: None))
+    monkeypatch.setattr(checkout, "checkout_head", functools.partial(lineage.checkout_head, folder=tmp_path))
+    checkout.read_checkout_revision.cache_clear()
+    try:
+        async with server.lifespan(app):
+            assert checkout.read_checkout_revision.cache_info().currsize == 1
+    finally:
+        checkout.read_checkout_revision.cache_clear()
+
+
+@pytest.mark.parametrize("signed_in", [True, False])
+async def test_factory_pr_worker_runs_on_start_and_drains_on_shutdown(boot, monkeypatch, signed_in, factory_store):
+    from cowork.factory import ask_broker, environment, pr_worker
+
+    app, _, _ = boot()
+    uri = factory_store
+    monkeypatch.setattr(server, "run_dev_setup", lambda: uri)
+    monkeypatch.setattr(ask_broker, "get_ask_broker", lambda *, db_uri: SimpleNamespace(recover=lambda: None))
+    monkeypatch.setattr(environment, "factory_owner_user_id", lambda: "owner" if signed_in else None)
+    entered = asyncio.Event()
+    drained = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def poll(*, db_uri, stop):
+        assert db_uri == uri
+        loop.call_soon_threadsafe(entered.set)
+        if stop.wait(timeout=5):
+            drained.set()
+
+    monkeypatch.setattr(pr_worker, "poll_prs_once", poll)
+    async with server.lifespan(app):
+        if signed_in:
+            await asyncio.wait_for(entered.wait(), 3)
+    assert entered.is_set() is signed_in
+    assert drained.is_set() is signed_in
+
+
+@pytest.fixture
+def factory_store(tmp_path):
+    """A migrated Factory store, as run_dev_setup prepares one: the start reads
+    Factory tables, which the suite's shared database doesn't hold."""
+    from sqlmodel import SQLModel
+
+    from cowork.db import session as db_session
+    from cowork.factory import lineage, write_path
+
+    uri = f"sqlite:///{tmp_path / 'factory.db'}"
+    cached = set(db_session._engines)
+    SQLModel.metadata.create_all(db_session.get_engine(uri))
+    lineage.run_factory_migrations(db_uri=uri)
+    yield uri
+    write_path.dispose_engines()
+    for engine_uri in set(db_session._engines) - cached:
+        db_session._engines.pop(engine_uri).dispose()
 
 
 @pytest.fixture

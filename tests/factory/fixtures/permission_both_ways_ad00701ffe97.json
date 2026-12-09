@@ -1,0 +1,101 @@
+{
+  "commit": "ad00701ffe975a693bdff5b123190585f22f9ddb",
+  "runs": [
+    {
+      "agent": "start_work",
+      "project_mode": "read_only",
+      "shown": null,
+      "runs": "read_only",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "build",
+      "project_mode": "read_only",
+      "shown": null,
+      "runs": "supervised",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "review",
+      "project_mode": "read_only",
+      "shown": null,
+      "runs": "supervised",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "start_work",
+      "project_mode": "supervised",
+      "shown": null,
+      "runs": "read_only",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "build",
+      "project_mode": "supervised",
+      "shown": null,
+      "runs": "supervised",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "review",
+      "project_mode": "supervised",
+      "shown": null,
+      "runs": "supervised",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "start_work",
+      "project_mode": "workspace",
+      "shown": null,
+      "runs": "read_only",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "build",
+      "project_mode": "workspace",
+      "shown": null,
+      "runs": "supervised",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "review",
+      "project_mode": "workspace",
+      "shown": null,
+      "runs": "supervised",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "start_work",
+      "project_mode": "full_access",
+      "shown": null,
+      "runs": "read_only",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "build",
+      "project_mode": "full_access",
+      "shown": null,
+      "runs": "supervised",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "review",
+      "project_mode": "full_access",
+      "shown": null,
+      "runs": "supervised",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    }
+  ]
+}

@@ -1,0 +1,843 @@
+"""A Factory engine task is created through the proved Start and existing launch routes."""
+
+import asyncio
+import json
+import logging
+import shutil
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from typing import get_args
+from uuid import UUID, uuid4
+
+import pytest
+
+from cowork.api.v1.endpoints import coding
+from cowork.coding import service as coding_service
+from cowork.coding.contracts import PermissionMode, SessionCreateRequest, SessionStatus
+from cowork.coding.engines.base import SteerOutcome
+from cowork.coding.project_models import LocalFolderResource, RepositoryResource
+from cowork.coding import service_turns, skill_runtime
+from cowork.coding.workspace import WorkspaceManager
+from cowork.common.settings import user_settings
+from cowork.db import session as db_session
+from cowork.factory import engine_launch
+from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.events import ReasonData, SessionEnded
+from cowork.factory.go_records import GoPick, engine_task_mode
+from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
+from cowork.factory.models import KindOfWorkRow
+from cowork.factory.records import read_interventions, read_session_record
+from cowork.factory.session_rows import read_session_state
+from cowork.factory.snapshot import read_factory_state
+from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS, starter_skill_names
+from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
+from cowork.factory.work_items import get_work_item
+from cowork.factory.write_path import write_transaction, writer_lock
+from cowork.models.project import Project
+from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, WINDOW, check
+from tests.factory import test_start_box
+from tests.factory.test_start_box import START
+from tests.factory.test_worktrees import git, make_repository, snapshot
+from tests.support.coding.service_fakes import CREDS, FakeEngine, FakeSession, service_with, wait_for_status, wait_for_steerable_turn
+
+
+# Use the same HTTP and Start fixtures as the desktop launcher tests.
+api = test_start_box.api
+body = test_start_box.body
+
+
+@pytest.fixture
+def local_engine(api, factory_home, tmp_path, monkeypatch, native_windows_factory_listener):
+    monkeypatch.setattr(db_session.settings.database, "uri", factory_home.db_uri)
+    engine = FakeEngine()
+    engine.id = "codex"
+    service = service_with(tmp_path, engine, factory_db_uri=factory_home.db_uri)
+    settings = SimpleNamespace(coding_agent_engine="codex", coding_agent_model="gpt")
+    monkeypatch.setattr(coding, "_service", lambda: service)
+    monkeypatch.setattr(coding, "_settings", lambda *_: settings)
+    monkeypatch.setattr(coding, "_credentials", lambda _: CREDS)
+    monkeypatch.setattr(coding, "_model_levels", lambda _: None)
+    monkeypatch.setattr(coding_service, "get_coding_service", lambda: service)
+    monkeypatch.setattr(user_settings, "get_user_settings", lambda *_: settings)
+    yield service, engine
+    service.close_all()
+
+
+async def _start(*, client, body, effort="ultra", model="gpt"):
+    body = {**body, "pick": {"harness": "codex_engine", "model": model, "effort": effort, "ultracode": False}}
+    response = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize(("agent", "own_skill"), [("build", "kickoff-ticket"), ("review", "review-own-pr")])
+def test_code_writing_agent_snapshot_pins_only_its_starter_bundle(agent, own_skill, tmp_path, monkeypatch):
+    resolver = service_with(tmp_path, FakeEngine()).skill_runtime
+    expected = {"small-fix", own_skill, "cowork-review", "findings-format"}
+    packaged = tmp_path / "packaged"
+    for name in expected:
+        shutil.copytree(skill_runtime.BUILTIN_SKILLS_DIR / name, packaged / name)
+    monkeypatch.setattr(skill_runtime, "BUILTIN_SKILLS_DIR", packaged)
+
+    session_id = str(uuid4())
+    names = starter_skill_names("small_fix", agent)
+    resolution = resolver.resolve(session_id, None, factory_skill_names=names)
+    [root] = map(Path, resolution.roots)
+    assert {folder.name for folder in root.iterdir()} == expected
+    assert {item.name for item in resolution.items} == expected
+    assert all(item.version and item.content_hash and item.origin == "built_in" for item in resolution.items)
+    packaged_file = packaged / own_skill / "SKILL.md"
+    pinned = packaged_file.read_bytes()
+    packaged_file.unlink()
+    assert (root / own_skill / "SKILL.md").read_bytes() == pinned
+
+    # A second launch sees the broken package, and cannot publish a partial snapshot.
+    second_id = str(uuid4())
+    with pytest.raises(ValueError, match=own_skill):
+        resolver.resolve(second_id, None, factory_skill_names=names)
+    assert not (resolver.snapshots / second_id).exists()
+    assert not (resolver.snapshots / f".{second_id}.next").exists()
+
+
+def test_each_engine_agent_starts_in_the_mode_its_work_needs():
+    """Plan mode's instructions keep a model from calling Cowork's tools, so an
+    agent that writes no code reads in build mode, Read only in every Project
+    mode; one that writes code plans first."""
+    assert {agent: engine_launch.codex_task_mode(agent) for agent in get_args(FlowAgent)} == {
+        "start_work": "build", "answer": "build", "pr_review": "build", "coordinator": "build",
+        "build": "plan", "review": "plan", "debug": "plan",
+    }
+    for agent in NO_CODE_AGENTS:
+        for mode in PermissionMode:
+            for ask_first in (False, True):
+                pick = GoPick(flow_agent=agent, harness="codex_engine", mode="manual", engine_permission_mode=mode, ask_first=ask_first)
+                assert engine_task_mode(pick=pick) == PermissionMode.read_only
+
+
+async def _prepare(*, client, receipt, session_id, flow_agent="start_work"):
+    response = await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
+        "work_item_id": receipt["id"], "session_id": session_id, "flow_agent": flow_agent, "env": {},
+    })
+    assert response.status_code == 200, response.text
+    return [Path(entry["path"]) for entry in response.json()["worktrees"]]
+
+
+def _go(*, receipt, session_id):
+    return {
+        "ask_id": receipt["proposal_ask_id"], "session_id": session_id, "harness": "codex_engine",
+        "telemetry": "cowork", "harness_version": None,
+    }
+
+
+async def test_hosted_start_hands_a_general_item_to_an_engine_answer(api, body, local_engine, factory_home):
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    first, answer_id = str(uuid4()), str(uuid4())
+    async with api as client:
+        created = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "work_kind": "general"})
+        assert created.status_code == 201, created.text
+        receipt = created.json()
+        work = FACTORY_WORK_ITEMS_PATH + "/" + receipt["id"]
+        started = await check(client, session_id=first, ask_id=receipt["proposal_ask_id"])
+        assert started.status_code == 200, started.text
+        gate = await client.post(work + "/gate", headers=START, json={})
+        assert gate.status_code == 201, gate.text
+        ask_id = gate.json()["gate_ask_id"]
+        [(seq,)] = factory_home.rows(sql="SELECT opened_seq FROM asks WHERE ask_id = ?", parameters=(ask_id,))
+        line = "Answer the question. Read it with work_item_get."
+        approved = await client.post(f"/api/v1/factory/asks/{ask_id}/answer", headers=START, json={
+            "decision": "start", "opened_seq": seq, "start_line": line,
+            "pick": {"harness": "codex_engine", "model": "gpt", "effort": None, "ultracode": False},
+        })
+        assert approved.status_code == 200, approved.text
+        recover = work + "/launch-opening"
+        assert (await client.get(recover, headers=BEARER)).status_code == 403
+        assert (await client.get(recover, headers=START, params={"ask_id": "unrelated"})).status_code == 404
+        opening = (await client.get(recover, headers=START)).json()
+        assert (opening["ask_id"], opening["flow_agent"], opening["state"], opening["start_line"]) == (
+            ask_id, "answer", "approved", line,
+        )
+        await _prepare(client=client, receipt=receipt, session_id=answer_id, flow_agent="answer")
+        go = {**_go(receipt=receipt, session_id=answer_id), "ask_id": ask_id, "expected_opened_seq": seq}
+        started = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert started.status_code == 200, started.text
+        task = await asyncio.to_thread(wait_for_status, service, answer_id, SessionStatus.completed)
+        assert (task.task_mode, task.permission_mode.value, task.factory_reads_only) == ("build", "read_only", True)
+        assert engine.configs[0].factory_mcp.name == "cowork"
+        record = read_session_record(db_uri=factory_home.db_uri, session_id=answer_id)
+        assert (record.started_by, record.flow_agent, record.attempt, record.redo_of) == ("flow_step", "answer", 1, None)
+        used = (await client.get(recover, headers=START, params={"ask_id": ask_id})).json()
+        assert (used["state"], used["session_id"]) == ("used", answer_id)
+        duplicate = await client.post(GO_CHECK_PATH, headers=DESKTOP, json={**go, "session_id": str(uuid4())})
+        assert (duplicate.status_code, duplicate.json()["detail"]) == (409, "go_used")
+
+
+@pytest.mark.parametrize("shown", [None, "full_access"])
+@pytest.mark.parametrize(("kind", "agent"), [("small_fix", "start_work"), ("pr_review", "pr_review"), ("general", "answer")])
+async def test_an_agent_that_writes_no_code_runs_read_only_on_a_full_access_project(
+    api, body, local_engine, factory_home, kind, agent, shown,
+):
+    """Start work, PR review and Answer write no code, so they run read only whatever mode their Project or
+    their window holds."""
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        project = session.get(Project, UUID(body["project_id"]))
+        project.code_permission_mode = "full_access"
+        session.add(project)
+    pick = {"harness": "codex_engine", "model": "gpt", "effort": None, "ultracode": False}
+    if shown:
+        pick["engine_permission_mode"] = shown
+    session_id = str(uuid4())
+    async with api as client:
+        if agent == "answer":
+            created = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "work_kind": kind})
+            receipt = created.json()
+            assert (await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])).status_code == 200
+            gate = await client.post(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/gate", headers=START, json={})
+            ask_id = gate.json()["gate_ask_id"]
+            [(seq,)] = factory_home.rows(sql="SELECT opened_seq FROM asks WHERE ask_id = ?", parameters=(ask_id,))
+            approved = await client.post(f"/api/v1/factory/asks/{ask_id}/answer", headers=START, json={
+                "decision": "start", "opened_seq": seq, "pick": pick,
+            })
+            assert approved.status_code == 200, approved.text
+            go = {**_go(receipt=receipt, session_id=session_id), "ask_id": ask_id, "expected_opened_seq": seq}
+        else:
+            response = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "work_kind": kind, "pick": pick})
+            assert response.status_code == 201, response.text
+            receipt = response.json()
+            go = _go(receipt=receipt, session_id=session_id)
+        await _prepare(client=client, receipt=receipt, session_id=session_id, flow_agent=agent)
+        started = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert started.status_code == 200, started.text
+        assert started.json()["flow_agent"] == agent
+        task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+    assert (task.task_mode, task.permission_mode.value) == ("build", "read_only")
+    assert (engine.configs[-1].task_mode, engine.configs[-1].permission_mode.value) == ("build", "read_only")
+
+
+@pytest.mark.parametrize(("kind", "edits", "runtime_model", "runtime_effort"), [
+    ("general", {}, "project-model", "high"),
+    ("tests", {"model": "edited-model"}, "edited-model", "medium"),
+    ("general", {"model": None}, "gpt", "high"),
+    ("general", {"effort": None}, "project-model", None),
+    ("general", {"model": None, "effort": None}, "gpt", None),
+])
+async def test_engine_runs_the_approved_start_pick(
+    api, body, local_engine, factory_home, kind, edits, runtime_model, runtime_effort,
+):
+    service, _ = local_engine
+    session_id = str(uuid4())
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        project = session.get(Project, UUID(body["project_id"]))
+        project.code_default_model = "project-model"
+        project.code_default_reasoning_effort = "high"
+        session.add(project)
+    async with api as client:
+        response = await client.get(FACTORY_START_PREFILL_PATH, headers=START, params={
+            "work_kind": kind, "project_id": body["project_id"], "harness": "codex_engine",
+        })
+        assert response.status_code == 200, response.text
+        opening = response.json()
+        source = "kind_of_work_table" if kind == "tests" else "project_default"
+        assert opening["prefill_source"] == source
+        pick = {key: opening["prefill"][key] for key in ("harness", "model", "effort", "ultracode")}
+        pick.update(edits)
+        response = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "work_kind": kind, "opening": opening, "pick": pick,
+        })
+        assert response.status_code == 201, response.text
+        receipt = response.json()
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        go = {**_go(receipt=receipt, session_id=session_id), "shell_effort_override": "low"}
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert response.status_code == 200, response.text
+        assert (response.json()["model"], response.json()["effort"]) == (pick["model"], pick["effort"])
+        task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+        assert (task.model, task.reasoning_effort) == (runtime_model, runtime_effort)
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert (record.launch.prefill_source, record.launch.prefill.model_dump()) == (source, opening["prefill"])
+    assert record.launch.took == ("own_pick" if edits else "prefill")
+    assert record.launch.launched.model_dump() == {**opening["prefill"], **edits}
+
+
+@pytest.mark.parametrize("repo_count", [0, 2])
+async def test_engine_launch_runs_in_its_prepared_folders_and_direct_code_stays_direct(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, repo_count, owned_logger,
+):
+    service, engine = local_engine
+    slot_log = owned_logger("cowork.harnesses.memory.adapter", level=logging.WARNING)
+    repo_paths = []
+    for name in ("frontend", "backend")[:repo_count]:
+        repo = make_repository(tmp_path, name)
+        add_work_item_project_resources(RepositoryResource(
+            id=name, name=name, source_url=f"https://github.com/example/{name}", local_path=str(repo),
+            default_branch="staging",
+        ))
+        repo_paths.append((repo, snapshot(repo)))
+    project_folder = factory_home.home / "projects" / "alpha"
+    project_folder.mkdir(parents=True, exist_ok=True)
+    slot = project_folder / ".anton" / "memory" / "rules.md"
+    slot.parent.mkdir(parents=True)
+    slot.write_text("## Never\n- Never push unreviewed changes.\n")
+    invalid_slot = slot.with_name("lessons.md")
+    invalid_slot.write_bytes(b"\xff")
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        go = _go(receipt=receipt, session_id=session_id)
+        missing = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert (missing.status_code, missing.json()["detail"]) == (409, "engine_worktree_not_ready")
+        paths = await _prepare(client=client, receipt=receipt, session_id=session_id)
+        refused = await client.post(GO_CHECK_PATH, headers=WINDOW, json=go)
+        assert refused.status_code == 403
+        first, duplicate = sorted(await asyncio.gather(*(
+            client.post(GO_CHECK_PATH, headers=DESKTOP, json=go) for _ in range(2)
+        )), key=lambda r: r.status_code)
+        assert first.status_code == 200, first.text
+        assert (duplicate.status_code, duplicate.json()["detail"]) == (409, "go_used")
+        launch = first.json()
+        assert (launch["harness"], launch["launch_mode"], launch["session_id"]) == ("codex_engine", None, session_id)
+        stale_release = await client.post("/api/v1/factory/worktrees/release", headers=WINDOW, json={"session_id": session_id})
+        assert stale_release.status_code == 428
+        assert all(path.is_dir() for path in paths)
+        task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+        assert task.factory_owned and task.project_id == body["project_id"]
+        assert {item.name for item in task.resolved_skills} == {"small-fix", "start-work", "findings-format"}
+        assert (task.task_mode, task.permission_mode.value, task.reasoning_effort, task.factory_reads_only) == (
+            "build", "read_only", "ultra", True,
+        )
+        assert [Path(task.workspace_path), *map(Path, task.additional_dirs)] == paths
+        assert "Never push unreviewed changes." in engine.configs[0].developer_instructions
+        assert invalid_slot.read_bytes() == b"\xff"
+        diagnostics = [json.loads(line) for line in slot_log.output().splitlines()]
+        assert any(event.get("message") == "Skipping memory slot with invalid UTF-8"
+                   and event.get("slot") == "lessons.md" for event in diagnostics)
+        assert "call memory_propose once" in engine.configs[0].developer_instructions
+        assert engine.opened_workspaces == [str(paths[0])]
+        # With no repository, the Project's folder sits in the Cowork home, so the agent gets a private folder.
+        assert list(engine.configs[0].factory_workspaces) == [str(path) for path in paths]
+        assert (engine.configs[0].factory_mcp.name, engine.configs[0].task_mode) == ("cowork", "build")
+        for path, (repo, before) in zip(paths, repo_paths, strict=bool(repo_count)):
+            assert git(path, "branch", "--show-current") == ""
+            assert git(path, "rev-parse", "HEAD") == git(repo, "rev-parse", "staging")
+            assert snapshot(repo) == before
+        if not repo_count:
+            assert paths == [factory_home.home / "factory" / "worktrees" / "workspaces" / session_id / "private"]
+            assert list(project_folder.iterdir()) == [project_folder / ".anton"]
+        record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+        assert (record.started_by, record.agent, record.flow_agent, record.attempt) == ("user", "codex_engine", "start_work", 1)
+        assert record.launch.launched.effort == "ultra"
+        item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
+        assert item.session_ids == [session_id]
+        assert [(p.session_id, p.text) for p in item.prompts] == [(session_id, launch["start_line"])]
+        prompt = service.store.events_after(session_id, after=0)[0]
+        assert prompt.text == launch["start_line"]
+        assert [e.kind for e in events_after(db_uri=factory_home.db_uri, after=0) if e.session_id == session_id][0] == "session.launching"
+
+        direct_folder = make_repository(tmp_path, "direct")
+        direct = await client.post("/api/v1/coding/sessions", headers=WINDOW, json={
+            "path": str(direct_folder), "prompt": "Read this folder", "task_mode": "plan", "factory_owned": True,
+        })
+        assert direct.status_code == 200, direct.text
+        direct_id = direct.json()["id"]
+        direct_task = await asyncio.to_thread(wait_for_status, service, direct_id, SessionStatus.completed)
+        assert not direct_task.factory_owned and engine.configs[-1].factory_mcp is None
+        assert "memory_propose" not in (engine.configs[-1].developer_instructions or "")
+        assert not FACTORY_SKILL_SLUGS.intersection(item.name for item in direct_task.resolved_skills)
+        listed = (await client.get("/api/v1/coding/sessions", headers=BEARER)).json()["items"]
+        assert {s["id"]: s["factory_owned"] for s in listed} == {session_id: True, direct_id: False}
+        detailed = (await client.get(f"/api/v1/coding/sessions/{session_id}", headers=BEARER)).json()
+        assert detailed["factory_owned"] is True
+        fork = await client.post(f"/api/v1/coding/sessions/{direct_id}/fork", headers=WINDOW)
+        assert fork.status_code == 200, fork.text
+        assert fork.json()["factory_owned"] is False
+        outsiders = {direct_id, fork.json()["id"]}
+        if repo_count:
+            copied = await client.post(f"/api/v1/coding/sessions/{session_id}/fork", headers=WINDOW)
+            assert copied.status_code == 200, copied.text
+            assert copied.json()["factory_owned"] is False
+            child_id = copied.json()["id"]
+            continued = await client.post(f"/api/v1/coding/sessions/{child_id}/turns", headers=WINDOW,
+                                          json={"prompt": "Read the fork"})
+            assert continued.status_code == 200, continued.text
+            child = await asyncio.to_thread(wait_for_status, service, child_id, SessionStatus.completed)
+            assert child.resolved_skills == task.resolved_skills
+            assert engine.configs[-1].factory_mcp is None
+            outsiders.add(child_id)
+        cursors = factory_home.rows(sql="SELECT session_id FROM engine_adapter_cursor")
+        assert outsiders.isdisjoint(session_id for (session_id,) in cursors)
+        assert not any(row.session_id in outsiders for row in events_after(db_uri=factory_home.db_uri, after=0))
+
+
+async def test_an_engine_start_takes_a_level_its_model_advertises(api, body, local_engine, factory_home):
+    """A Codex engine Start takes a level its model advertises outside Codex's own set, such as none. The
+    reopened card's stored proposal reads back in the open asks and the first-start read, and the go launches
+    the engine task at that level."""
+    service, _ = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    pick = {"harness": "codex_engine", "model": "gpt", "effort": "none", "ultracode": False}
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        session.add(KindOfWorkRow(
+            id=str(uuid4()), owner_user_id=OWNER, project_id=body["project_id"], work_kind="docs", harness="codex_engine",
+            model="gpt", effort="none", ultracode=False, mode="manual",
+        ))
+    async with api as client:
+        receipt = await _start(client=client, body=body, effort="none")
+        ask = receipt["proposal_ask_id"]
+        status_path = f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start"
+        approved = (await client.get(status_path, headers=START)).json()
+        assert (approved["state"], approved["pick"]) == ("approved", pick)
+        # A changed Draft kind reopens the card on the new kind's opening, this project's Docs pick.
+        changed = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}", headers=START, json={"work_kind": "docs"})
+        assert changed.status_code == 200, changed.text
+        (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
+        assert (card.ask_id, card.proposal.harness, card.proposal.effort) == (ask, "codex_engine", "none")
+        opening = (await client.get(status_path, headers=START)).json()
+        assert (opening["state"], opening["work_kind"], opening["pick"]) == ("open", "docs", pick)
+        assert opening["opening"]["prefill_source"] == "kind_of_work_table"
+        answer = {"decision": "start", "opened_seq": opening["opened_seq"], "pick": pick, "memory_level": None}
+        answered = await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=answer)
+        assert answered.status_code == 200, answered.text
+        session_id = str(uuid4())
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        launch = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+        assert launch.status_code == 200, launch.text
+        assert (launch.json()["harness"], launch.json()["effort"]) == ("codex_engine", "none")
+        task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+        assert task.reasoning_effort == "none"
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert (record.launch.prefill.effort, record.launch.launched.effort) == ("none", "none")
+
+
+async def test_missing_engine_starter_reopens_approval_and_allows_a_fresh_launch(
+    api, body, local_engine, factory_home, tmp_path, monkeypatch,
+):
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    failed_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=failed_id)
+        failed_go = _go(receipt=receipt, session_id=failed_id)
+        status_url = f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start"
+        prepared = threading.Event()
+        prepare_and_start = service._prepare_and_start
+
+        def observe_preparation(*args, **kwargs):
+            try:
+                return prepare_and_start(*args, **kwargs)
+            finally:
+                prepared.set()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_prepare_and_start", observe_preparation)
+            patch.setattr(skill_runtime, "BUILTIN_SKILLS_DIR", tmp_path / "missing-starters")
+            started = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=failed_go)
+            assert started.status_code == 200, started.text
+            assert await asyncio.to_thread(prepared.wait, 60), "The failed launch's preparation worker did not finish"
+        opening = (await client.get(status_url, headers=START)).json()
+        assert opening["state"] == "open" and opening["session_id"] is None
+        assert not service.list_sessions().items
+        assert not engine.prompts and not engine.configs
+        assert not (service.skill_runtime.snapshots / failed_id).exists()
+        stale = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=failed_go)
+        assert (stale.status_code, stale.json()["detail"]) == (409, "go_cancelled")
+
+        fresh_id = str(uuid4())
+        fresh_go = {**_go(receipt=receipt, session_id=fresh_id), "expected_opened_seq": opening["opened_seq"]}
+        unapproved = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=fresh_go)
+        assert (unapproved.status_code, unapproved.json()["detail"]) == (404, "go_not_found")
+        approved = await client.post(f"/api/v1/factory/asks/{receipt['proposal_ask_id']}/answer", headers=START, json={
+            "decision": "start", "opened_seq": opening["opened_seq"], "pick": opening["pick"], "memory_level": None,
+        })
+        assert approved.status_code == 200, approved.text
+        await _prepare(client=client, receipt=receipt, session_id=fresh_id)
+        retried = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=fresh_go)
+        assert retried.status_code == 200, retried.text
+        task = await asyncio.to_thread(wait_for_status, service, fresh_id, SessionStatus.completed)
+        assert {item.name for item in task.resolved_skills} == {"small-fix", "start-work", "findings-format"}
+        assert engine.prompts == [retried.json()["start_line"]]
+
+
+async def test_failed_launch_commit_cannot_run_unbound_and_same_go_can_retry(api, body, local_engine, factory_home, monkeypatch):
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    session_id = str(uuid4())
+
+    def reject_commit(**_):
+        raise RuntimeError("injected launch failure")
+
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        go = _go(receipt=receipt, session_id=session_id)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        with monkeypatch.context() as patch:
+            patch.setattr(engine_launch, "use_go_in_transaction", reject_commit)
+            failed = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert (failed.status_code, failed.json()["detail"]) == (409, "engine_start_failed")
+        assert not engine.opened.is_set() and not service.list_sessions().items
+        status = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
+        assert status["state"] == "approved" and status["session_id"] is None
+        retry = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert retry.status_code == 200, retry.text
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+
+
+async def test_setup_failure_requires_start_anyway_and_checked_reservation(api, body, local_engine, factory_home, monkeypatch):
+    service, _ = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    reserved_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        other = await _start(client=client, body={**body, "request_id": str(uuid4())})
+        go = _go(receipt=receipt, session_id=reserved_id)
+        await _prepare(client=client, receipt=receipt, session_id=reserved_id)
+        with factory_home.connect() as db:
+            db.execute("UPDATE factory_worktrees SET setup=? WHERE session_id=?",
+                       ('{"ok":false,"output":"setup failed","timed_out":false}', reserved_id))
+        refused = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert (refused.status_code, refused.json()["detail"]) == (409, "engine_worktree_not_ready")
+        wrong_receipt = {**_go(receipt=other, session_id=reserved_id), "allow_failed_setup": True}
+        refused = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=wrong_receipt)
+        assert (refused.status_code, refused.json()["detail"]) == (409, "engine_worktree_not_ready")
+        confirmed_go = {**go, "allow_failed_setup": True}
+        stale_hosted_failure = await client.post(
+            LAUNCH_FAILED_PATH.format(session_id=reserved_id), headers=DESKTOP,
+            json={"ask_id": receipt["proposal_ask_id"], "reason": "go_check_unanswered"},
+        )
+        assert stale_hosted_failure.status_code == 404
+        with monkeypatch.context() as patch:
+            patch.setenv(FACTORY_OWNER_USER_ID_VAR, "other-owner")
+            refused = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=confirmed_go)
+            assert (refused.status_code, refused.json()["detail"]) == (404, "work_item_not_found")
+        approved = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=confirmed_go)
+        assert approved.status_code == 200, approved.text
+        await asyncio.to_thread(wait_for_status, service, reserved_id, SessionStatus.completed)
+
+        # A previous engine task has no saved Code marker. Its closed launch and
+        # joined work item still establish ownership for the Code list and detail.
+        service.store.update_session(reserved_id, lambda task: setattr(task, "factory_owned", False))
+        append_event(db_uri=factory_home.db_uri, event=SessionEnded(
+            user_id=OWNER, project_id=body["project_id"], session_id=reserved_id, work_item_id=receipt["id"],
+            source="engine", harness="codex_engine", data=ReasonData(reason="completed"),
+        ))
+        page = (await client.get("/api/v1/coding/sessions", headers=BEARER)).json()["items"]
+        detail = (await client.get(f"/api/v1/coding/sessions/{reserved_id}", headers=BEARER)).json()
+        assert page[0]["id"] == detail["id"] == reserved_id
+        assert page[0]["factory_owned"] is detail["factory_owned"] is True
+
+
+async def test_confirmed_steers_replay_against_their_original_engine_turn(api, body, local_engine, factory_home, monkeypatch):
+    service, engine = local_engine
+    engine.block_until_release = True
+    engine.release_timeout = 30
+    starting = threading.Event()
+    activate = threading.Event()
+    start_turn = FakeSession.start_turn
+
+    def await_activation(runtime, prompt, attachments=()):
+        starting.set()
+        assert activate.wait(timeout=15)
+        return start_turn(runtime, prompt, attachments)
+
+    monkeypatch.setattr(FakeSession, "start_turn", await_activation)
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    session_id = str(uuid4())
+    route = f"/api/v1/coding/sessions/{session_id}"
+    db_uri = factory_home.db_uri
+
+    def redirects():
+        return [r for r in read_interventions(db_uri=db_uri, session_id=session_id) if r.kind == "redirect"]
+
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        go = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+        try:
+            assert go.status_code == 200, go.text
+            assert await asyncio.to_thread(starting.wait, 10)
+            # The first click queues in Code before Codex has returned a turn ID.
+            early = await client.post(route + "/steer", headers=WINDOW, json={"prompt": "Inspect the folder"})
+            assert early.status_code == 200, early.text
+            with writer_lock(db_uri=db_uri):
+                activate.set()
+                await asyncio.to_thread(wait_for_steerable_turn, service, session_id)
+                # A second instruction is promoted out of the persisted queue while
+                # the Factory writer cannot yet project the opened native turn.
+                queued = await client.post(route + "/queue", headers=WINDOW, json={"prompt": "Check staging"})
+                queued_id = queued.json()["queued_instructions"][0]["id"]
+                sent = await client.post(route + f"/queue/{queued_id}/steer", headers=WINDOW)
+                assert sent.status_code == 200, sent.text
+                assert redirects() == []
+                late = engine.steer_pending = SteerOutcome()
+                assert (await client.post(route + "/steer", headers=WINDOW, json={"prompt": "Check refs"})).status_code == 200
+                rejected = engine.steer_pending = SteerOutcome()
+                assert (await client.post(route + "/steer", headers=WINDOW, json={"prompt": "Rejected line"})).status_code == 200
+                engine.steer_pending = None
+            engine.release_events.set()
+            await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+            engine.release_events.clear()
+            followup = await client.post(route + "/turns", headers=WINDOW, json={"prompt": "Start the next turn"})
+            assert followup.status_code == 200, followup.text
+            await asyncio.to_thread(wait_for_steerable_turn, service, session_id)
+            rejected.settle(False, "rejected")
+            late.settle(True)
+            for _ in range(2):
+                await asyncio.to_thread(service.engine_events.drain, session_id=session_id)
+            assert [r.turn_index for r in redirects()] == [1, 1, 1]
+            assert [r.source for r in redirects()] == ["engine"] * 3
+            assert read_session_state(db_uri=db_uri, user_id=OWNER, project_id=body["project_id"], session_id=session_id) == "working"
+        finally:
+            activate.set()
+            engine.release_events.set()
+
+
+async def test_direct_status_can_open_during_another_factory_start(api, body, local_engine, factory_home, tmp_path, monkeypatch):
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    direct_repo = make_repository(tmp_path, "direct-status")
+    opening, release = threading.Event(), threading.Event()
+    open_runtime = service.runtimes.open_locked
+
+    def hold_direct(task, credentials):
+        if not task.factory_owned:
+            opening.set()
+            assert release.wait(timeout=8)
+        return open_runtime(task, credentials)
+
+    monkeypatch.setattr(service.runtimes, "open_locked", hold_direct)
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        factory_id = str(uuid4())
+        await _prepare(client=client, receipt=receipt, session_id=factory_id)
+        direct = await client.post("/api/v1/coding/sessions", headers=WINDOW, json={
+            "path": str(direct_repo), "workspace_mode": "in_place", "prompt": "/status",
+        })
+        assert direct.status_code == 200
+        assert await asyncio.to_thread(opening.wait, 3)
+        try:
+            with pytest.raises(RuntimeError, match="Another task is changing files in this folder"):
+                await asyncio.to_thread(
+                    service.create_session,
+                    SessionCreateRequest(path=str(direct_repo), workspace_mode="in_place", prompt="Inspect the folder"),
+                    CREDS, "codex", "gpt",
+                )
+            result = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=factory_id))
+            assert result.status_code == 200, result.text
+        finally:
+            release.set()
+        await asyncio.to_thread(wait_for_status, service, factory_id, SessionStatus.completed)
+        for _ in range(300):
+            if any(event.title == "Task status" for event in service.events(direct.json()["id"]).items):
+                break
+            await asyncio.sleep(.01)
+        assert any(event.title == "Task status" for event in service.events(direct.json()["id"]).items)
+        assert len(engine.prompts) == 1
+
+
+@pytest.mark.parametrize("stage", ["control", "placeholder", "bound", "legacy_placeholder", "legacy_bound", "cleanup", "unavailable_bound"])
+async def test_restart_during_factory_start(
+    api, body, local_engine, factory_home, tmp_path, monkeypatch, stage, add_work_item_project_resources,
+):
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    session_id = str(uuid4())
+
+    bound = stage.endswith("bound")
+    if bound:
+        repo = make_repository(tmp_path, "bound-start")
+        add_work_item_project_resources(RepositoryResource(
+            id="bound-start", name="Bound", source_url="https://github.com/example/bound-start",
+            local_path=str(repo), default_branch="staging",
+        ))
+
+    def stop_here(*args, **kwargs):
+        raise RuntimeError("simulated process exit")
+
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        status_url = f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start"
+        go = _go(receipt=receipt, session_id=session_id)
+        paths = await _prepare(client=client, receipt=receipt, session_id=session_id)
+        with monkeypatch.context() as patch:
+            # Leave the same durable records a new process would find.
+            patch.setattr(service.session_factory, "abandon", lambda pending: None)
+            if stage == "control":
+                patch.setattr(service.store, "save_session", stop_here)
+            elif stage.endswith("placeholder") or stage == "cleanup":
+                patch.setattr(engine_launch, "use_go_in_transaction", stop_here)
+            else:
+                patch.setattr(service, "_prepare_and_start", lambda *args: None)
+            pending = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert pending.status_code == (200 if bound else 409)
+        if stage.startswith("legacy_"):
+            run_id = service.store.load_session(session_id).run_id
+            service.control.store.update_run(run_id, lambda run: setattr(run, "factory_start_pending", False))
+        assert not engine.prompts
+        if stage == "cleanup":
+            # A second exit halfway through discarding the pending claim must
+            # leave enough information for the next startup to finish.
+            service.store.delete_session(session_id)
+            unlink = service.control.store._delete
+
+            def stop_before_retiring_run(collection, document_id):
+                if collection == "runs":
+                    stop_here()
+                unlink(collection, document_id)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(service.control.store, "_delete", stop_before_retiring_run)
+                with pytest.raises(RuntimeError, match="simulated process exit"):
+                    service.control.store.delete_task(session_id)
+        service._running.pop(session_id, None)
+        service.close_all()
+        if stage == "unavailable_bound":
+            # The OS leaves the checked-out directory in place. Start still
+            # reopens and the durable claim lets the next service retire it.
+            with monkeypatch.context() as patch:
+                patch.setattr(WorkspaceManager, "discard_folder", lambda manager, path: None)
+                recovering = service_with(tmp_path, engine, factory_db_uri=factory_home.db_uri)
+                assert (await client.get(status_url, headers=START)).json()["state"] == "open"
+                run_id = recovering.store.load_session(session_id).run_id
+                assert recovering.control.store.get_run(run_id).factory_start_pending
+                assert all(path.is_dir() for path in paths)
+                assert factory_home.rows(sql="SELECT removed_at FROM factory_worktrees") == [(None,)]
+                recovering.close_all()
+        restarted = service_with(tmp_path, engine, factory_db_uri=factory_home.db_uri)
+        monkeypatch.setattr(coding_service, "get_coding_service", lambda: restarted)
+        assert not restarted.list_sessions().items
+        opening = (await client.get(status_url, headers=START)).json()
+        if bound:
+            assert not any(path.exists() for path in paths)
+            assert (opening["state"], opening["session_id"]) == ("open", None)
+            assert (await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)).status_code == 409
+            ask = receipt["proposal_ask_id"]
+            reply = await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json={
+                "decision": "start", "opened_seq": opening["opened_seq"], "pick": opening["pick"], "memory_level": None,
+            })
+            assert reply.status_code == 200, reply.text
+            session_id = str(uuid4())
+            await _prepare(client=client, receipt=receipt, session_id=session_id)
+        else:
+            assert (opening["state"], opening["session_id"]) == ("approved", None)
+        go = {**go, "session_id": session_id, "expected_opened_seq": opening["opened_seq"]}
+        result = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert result.status_code == 200, result.text
+        await asyncio.to_thread(wait_for_status, restarted, session_id, SessionStatus.completed)
+        assert engine.prompts == [result.json()["start_line"]]
+        assert len(restarted.list_sessions().items) == 1
+
+
+async def test_go_cold_initialization_counts_toward_deadline(api, body, local_engine, factory_home, monkeypatch):
+    from cowork.factory import launch_routes
+    from cowork.factory.contract import GO_CHECK_BUDGET_SECONDS
+
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    session_id = str(uuid4())
+    clock = [0.]
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0])
+    creator = launch_routes.engine_task_creator
+
+    def delayed_creator(**kwargs):
+        clock[0] += GO_CHECK_BUDGET_SECONDS + 1
+        return creator(**kwargs)
+
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        go = _go(receipt=receipt, session_id=session_id)
+        with monkeypatch.context() as patch:
+            patch.setattr(launch_routes, "time", fake_time)
+            patch.setattr(engine_launch, "time", fake_time)
+            patch.setattr(launch_routes, "engine_task_creator", delayed_creator)
+            result = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert (result.status_code, result.json()["detail"]) == (503, "go_check_late")
+        assert not service.list_sessions().items and not engine.prompts
+        retry = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert retry.status_code == 200
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+
+
+async def test_changed_base_branch_refuses_prepared_engine_launch(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    service, engine = local_engine
+    repo = make_repository(tmp_path, "selected")
+    add_work_item_project_resources(RepositoryResource(
+        id="selected", name="Selected", source_url="https://github.com/example/selected", local_path=str(repo),
+        default_branch="staging",
+    ))
+    git(repo, "branch", "other", "staging")
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        edited = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}", headers=START, json={
+            "repositories": [{"resource_id": "selected", "base_branch": "other"}],
+        })
+        assert edited.status_code == 200, edited.text
+        repeat = await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
+            "work_item_id": receipt["id"], "session_id": session_id, "flow_agent": "start_work", "env": {},
+        })
+        assert repeat.status_code == 422 and "base branches or folders changed" in repeat.json()["git"]
+        go = _go(receipt=receipt, session_id=session_id)
+        result = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert (result.status_code, result.json()["detail"]) == (409, "engine_worktree_not_ready")
+        assert not engine.prompts and not service.list_sessions().items
+        released = await client.post("/api/v1/factory/worktrees/release", headers=WINDOW, json={"session_id": session_id})
+        assert released.status_code == 200, released.text
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        retried = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert retried.status_code == 200, retried.text
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+        assert factory_home.rows(sql="SELECT base_branch FROM factory_worktrees") == [("other",)]
+
+
+async def test_engine_launch_runs_in_a_listed_folder_and_a_checkout_with_no_remote(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    service, engine = local_engine
+    notes = tmp_path / "outside" / "notes"
+    notes.mkdir(parents=True)
+    scratch = make_repository(tmp_path, "scratch")
+    add_work_item_project_resources(
+        LocalFolderResource(id="notes", name="notes", path=str(notes), computer_id="this-mac"),
+        RepositoryResource(id="scratch", name="scratch", local_path=str(scratch), computer_id="this-mac"),
+    )
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        paths = await _prepare(client=client, receipt=receipt, session_id=session_id)
+        assert paths == [notes, scratch]
+        launch = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+        assert launch.status_code == 200, launch.text
+        task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+        assert [Path(task.workspace_path), *map(Path, task.additional_dirs)] == paths
+
+
+async def test_a_go_on_a_folder_another_task_works_in_is_refused_as_folder_busy(
+    api, body, local_engine, factory_home, monkeypatch,
+):
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        go = _go(receipt=receipt, session_id=session_id)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                service_turns.CodingTurnOperations, "_shared_folder_conflict", lambda *_: service_turns.IN_PLACE_BUSY,
+            )
+            busy = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert (busy.status_code, busy.json()["detail"]) == (409, "folder_busy")
+        assert not engine.opened.is_set()
+        retry = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert retry.status_code == 200, retry.text
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)

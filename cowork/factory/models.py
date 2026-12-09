@@ -1,0 +1,1437 @@
+"""The factory's table models.
+
+Factory tables subclass ``FactoryModel``, which keeps its own registry and
+metadata. They never enter ``SQLModel.metadata``, so the app's
+``create_all`` and the app's Alembic autogenerate never see them. The factory
+lineage's ``env.py`` autogenerates from ``FACTORY_METADATA``.
+
+A factory model keeps an app table's id as a plain column, with no
+``foreign_key=``. ``FACTORY_METADATA`` holds no app tables, so a
+``Field(foreign_key="conversations.id")`` breaks the factory's autogenerate
+and raises ``NoReferencedTableError`` at the model's first flush. When the
+database should enforce that key, the revision adds it by hand with
+``create_foreign_key`` inside ``op.batch_alter_table``, since SQLite can't
+add a key to an existing table in place.
+"""
+
+from datetime import UTC, date, datetime
+from typing import Any, Literal
+from uuid import UUID
+
+import sqlalchemy as sa
+from sqlalchemy.orm import registry
+from sqlmodel import Field, SQLModel
+
+FACTORY_REGISTRY = registry()
+
+
+class FactoryModel(SQLModel, registry=FACTORY_REGISTRY):
+    """Base for every factory table."""
+
+
+FACTORY_METADATA = FactoryModel.metadata
+
+
+class KindOfWorkSeedRow(FactoryModel, table=True):
+    """Kept even if the owner deletes every pick."""
+
+    __tablename__ = "factory_kind_of_work_seeds"
+
+    owner_user_id: str = Field(primary_key=True)
+
+
+class KindOfWorkRow(FactoryModel, table=True):
+    __tablename__ = "factory_kind_of_work_picks"
+    __table_args__ = (
+        sa.UniqueConstraint("owner_user_id", "project_id", "work_kind", name="uq_factory_kind_project"),
+        # SQLite's unique constraint treats each NULL as distinct.
+        sa.Index("ux_factory_kind_user", "owner_user_id", "work_kind", unique=True,
+                 sqlite_where=sa.text("project_id IS NULL")),
+    )
+
+    id: str = Field(primary_key=True)
+    owner_user_id: str
+    project_id: str | None = None
+    work_kind: str
+    harness: str
+    launch_mode: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    ultracode: bool
+    mode: str
+
+
+class UserDefaultPickRow(FactoryModel, table=True):
+    """One default across all projects and either path of the same harness."""
+
+    __tablename__ = "factory_user_default_picks"
+
+    owner_user_id: str = Field(primary_key=True)
+    harness: str = Field(primary_key=True)
+    model: str | None = None
+    effort: str | None = None
+    ultracode: bool
+
+
+class FactoryProjectLinearTeam(FactoryModel, table=True):
+    """The team selected for the Project's Linear connection in the desktop store."""
+
+    __tablename__ = "factory_project_linear_teams"
+
+    project_id: UUID = Field(primary_key=True)
+    connection_name: str = Field(max_length=512)
+    team_key: str = Field(max_length=64)
+
+
+class FactoryLineageCommit(FactoryModel, table=True):
+    """One row per start that moved either lineage: the checkout's commit and
+    the head each lineage reached. A build that finds a factory revision it
+    doesn't ship names the newest row's commit in its refusal."""
+
+    __tablename__ = "factory_lineage_commits"
+
+    id: int | None = Field(default=None, primary_key=True)
+    #: ``COMMIT`` is an SQL keyword, so raw SQL quotes this column:
+    #: ``SELECT "commit" FROM factory_lineage_commits``. Every build's refusal
+    #: reads it by this name, so it keeps it.
+    commit: str = Field(max_length=64)
+    public_head: str = Field(max_length=255)
+    factory_head: str = Field(max_length=255)
+    recorded_at: datetime = Field(sa_type=sa.DateTime(timezone=True))  # type: ignore[call-overload]
+
+
+class UTCDateTime(sa.TypeDecorator[datetime]):
+    """A datetime stored in UTC and read back aware of it. SQLite keeps no
+    zone, so a plain ``DateTime(timezone=True)`` reads back naive; this one
+    refuses a naive value on write and marks UTC on read."""
+
+    impl = sa.DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: sa.Dialect) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            raise ValueError("a factory datetime carries its zone")
+        return value.astimezone(UTC)
+
+    def process_result_value(self, value: datetime | None, dialect: sa.Dialect) -> datetime | None:
+        if value is None:
+            return None
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+#: The id of ``factory_stream``'s one row.
+STREAM_ROW_ID = 1
+
+
+class FactoryStreamState(FactoryModel, table=True):
+    """The store's one stream row: the epoch every frame id carries, and the
+    last ``seq`` the writer gave out. The epoch changes only when a restore
+    may have moved ``seq`` back (``cowork.factory.epoch``)."""
+
+    __tablename__ = "factory_stream"
+    __table_args__ = (sa.CheckConstraint(f"id = {STREAM_ROW_ID}", name="ck_factory_stream_one_row"),)
+
+    id: int = Field(primary_key=True)
+    epoch: int = Field(sa_type=sa.BigInteger)  # type: ignore[call-overload]
+    last_seq: int
+    epoch_set_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+
+
+class FactoryNotifierCursorRow(FactoryModel, table=True):
+    """Desktop main's checkpoint for the store's one stream, written on first use."""
+
+    __tablename__ = "factory_notifier_cursor"
+    __table_args__ = (sa.CheckConstraint(f"id = {STREAM_ROW_ID}", name="ck_factory_notifier_cursor_one_row"),)
+
+    id: int = Field(primary_key=True)
+    epoch: int = Field(sa_type=sa.BigInteger)  # type: ignore[call-overload]
+    last_notified_seq: int
+
+
+class FactoryEventRow(FactoryModel, table=True):
+    """One event of the store's stream, as ``cowork.factory.events`` types it
+    and ``cowork.factory.event_stream`` stores it. ``data`` holds the kind's
+    data after the append bounded and redacted it."""
+
+    __tablename__ = "factory_events"
+    __table_args__ = (
+        sa.Index("ux_factory_events_user_seq", "user_id", "seq", unique=True),
+        # The dedupe key. SQLite never matches NULL to NULL in a unique index,
+        # so an event with no source_event_id, or no session, never collides.
+        sa.Index("ux_factory_events_dedupe", "source", "session_id", "source_event_id", unique=True),
+        sa.Index("ix_factory_events_measurement_time", "session_id", "at"),
+        sa.Index("ix_factory_event_turn_boundary", "session_id", "kind",
+                 sa.text("json_extract(data, '$.turn_index')"), "at", "seq"),
+        sa.Index("ix_factory_event_prompt_opener", "session_id", "prompt_id", "seq",
+                 sqlite_where=sa.text("kind = 'turn.started' AND source = 'hook' AND prompt_id IS NOT NULL")),
+        sa.Index("ix_factory_events_session_seq", "session_id", "seq"),
+        sa.Index(
+            "ix_factory_events_recent_asks", "received_at", "session_id",
+            sqlite_where=sa.text("kind = 'ask.opened'"),
+        ),
+    )
+
+    #: SQLite's own 64-bit row id, so rows are kept in ``seq`` order. The
+    #: writer gives every value; SQLite never picks one.
+    seq: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False})
+    event_id: str = Field(max_length=36)
+    schema_version: int
+    kind: str = Field(max_length=64)
+    at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    received_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    user_id: str = Field(max_length=255)
+    project_id: str = Field(max_length=255)
+    session_id: str | None = Field(default=None, max_length=255)
+    harness_session_id: str | None = Field(default=None, max_length=255)
+    work_item_id: str | None = Field(default=None, max_length=255)
+    harness: str | None = Field(default=None, max_length=32)
+    source: str = Field(max_length=32)
+    source_event_id: str | None = Field(default=None, max_length=512)
+    prompt_id: str | None = Field(default=None, max_length=255)
+    data: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    #: Work item fields the stream could only preview. NULL predates the marker or belongs to another kind.
+    partial_fields: list[str] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+
+
+class EngineAdapterWindow(FactoryModel, table=True):
+    """Which Code log sequences belong to one committed Factory launch."""
+
+    __tablename__ = "engine_adapter_windows"
+
+    launch_seq: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False})
+    session_id: str = Field(index=True)
+    after_seq: int
+    through_seq: int | None = None
+
+
+class EngineAdapterCursor(FactoryModel, table=True):
+    """Committed position in one Factory task's Code log, including ignored events."""
+
+    __tablename__ = "engine_adapter_cursor"
+
+    session_id: str = Field(primary_key=True)
+    last_seq: int = 0
+    last_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    turn_index: int = 0
+    turn_open: bool = False
+    turn_id: str | None = None
+    cancel_requested: bool = False
+
+
+class FactorySessionRow(FactoryModel, table=True):
+    """The agent's current state, reduced from stored events in stream order."""
+
+    __tablename__ = "factory_session_rows"
+
+    session_id: str = Field(primary_key=True, max_length=255)
+    user_id: str = Field(max_length=255)
+    project_id: str = Field(max_length=255)
+    #: A SessionProjection, including the reducer's inputs for the next event.
+    projection: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+
+
+class ClaudeHookReceipt(FactoryModel, table=True):
+    """A native source ID observed in one launch and conversation, without hook contents."""
+
+    __tablename__ = "factory_claude_hook_receipts"
+
+    launch_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", ondelete="CASCADE")
+    conversation: str = Field(primary_key=True, max_length=64)
+    kind: str = Field(primary_key=True, max_length=16)
+    source_id: str = Field(primary_key=True, max_length=64)
+
+
+class AskRow(FactoryModel, table=True):
+    """The broker's record of one wait, scoped to its producer's store.
+
+    A ``next_agent`` ask also carries its go (``cowork.factory.go_records``):
+    the pick the user clicked Start on, the start line, who gave the go, and,
+    once the go check let a launch use it, when and for which session.
+    """
+
+    __tablename__ = "asks"
+    __table_args__ = (
+        sa.Index("ix_asks_queue", "state", "session_id", "opened_at", "opened_seq"),
+        sa.Index("ix_asks_opened_seq", "opened_seq", unique=True, sqlite_where=sa.text("opened_seq > 0")),
+        sa.Index(
+            "ux_asks_launch_session", "launch_session_id", unique=True,
+            sqlite_where=sa.text("launch_session_id IS NOT NULL"),
+        ),
+        sa.CheckConstraint(
+            "answer_text IS NULL OR (kind = 'question' AND page_id IS NOT NULL "
+            "AND item_key IS NOT NULL AND NOT secret)", name="ck_asks_library_answer",
+        ),
+    )
+
+    ask_id: str = Field(primary_key=True)
+    # Private hook correlation. The public Ask contains only the redacted grant.
+    hook_match: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    opened_seq: int = 0
+    user_id: str
+    project_id: str
+    source: str
+    kind: str
+    session_id: str | None = None
+    work_item_id: str | None = None
+    harness: str | None = None
+    summary: str
+    grant: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
+    questions: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    plan: str | None = None
+    parts: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    draft_message: str | None = None
+    secret: bool
+    rules: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    messages_unchecked: bool
+    memory_change: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
+    proposal: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
+    handoff: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    changes: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    files: list[str] = Field(sa_type=sa.JSON)
+    answerable_in: list[str] = Field(sa_type=sa.JSON)
+    state: str
+    opened_at: datetime = Field(sa_type=UTCDateTime)
+    expires_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    expiry_effect: str | None = None
+    sent_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    answered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    answered_in: str | None = None
+    decision: str | None = None
+    memory_level: str | None = None
+    answer_chars: int | None = None
+    answer_text: str | None = None
+    page_id: str | None = None
+    line: int | None = None
+    item_key: str | None = None
+    #: The Library page version that wrote this page question's Inbox answer under its item.
+    answer_version: int | None = None
+    waited_seconds: float | None = None
+    conversation_id: str | None = None
+    question_id: str | None = None
+    refused_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: Digest of the original Start box request. Its owner-scoped request UUID identifies this ask.
+    start_request_digest: str | None = Field(default=None, max_length=64)
+    #: The first agent's displayed prefill and source for this opening.
+    start_opening: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    #: The Library page this ask's agent may update: the Start box's first agent's, or
+    #: a hand-off's run again of that agent (``cowork.factory.library_update``).
+    update_page_id: str | None = None
+    #: ``GoPick`` as JSON; NULL until a go is recorded.
+    go_pick: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    go_start_line: str | None = Field(default=None, sa_type=sa.Text)
+    #: ``click`` or ``auto``.
+    go_by: str | None = None
+    go_recorded_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: Set by the go check's yes; cleared when that launch fails, so the go can launch once more.
+    go_used_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: Cowork's session id of the launch that uses the go; set and cleared with ``go_used_at``.
+    launch_session_id: str | None = None
+    #: On a hand-off's go, the coordinator proposal whose card's Start recorded it; cleared with the go.
+    go_proposal_ask_id: str | None = None
+
+
+    launch_failure_reason: str | None = None
+
+
+class FactoryRuleTurn(FactoryModel, table=True):
+    """The proposals sharing one native turn, held until its end."""
+
+    __tablename__ = "factory_rule_turns"
+
+    turn_seq: int = Field(primary_key=True, foreign_key="factory_events.seq")
+    ask_id: str = Field(unique=True)
+    user_id: str
+    session_id: str
+    launch_seq: int
+    items: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    undone_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class FactoryDroppedRule(FactoryModel, table=True):
+    __tablename__ = "factory_dropped_rules"
+
+    user_id: str = Field(primary_key=True)
+    text_hash: str = Field(primary_key=True, max_length=64)
+
+
+class FactoryLaunchCancellation(FactoryModel, table=True):
+    """A lost check or repeated failure can no longer consume this attempt's go."""
+    __tablename__ = "factory_launch_cancellations"
+
+    session_id: str = Field(primary_key=True)
+    ask_id: str
+
+
+class FactoryHostedExit(FactoryModel, table=True):
+    """A process exit can be received before its spawn registration."""
+    __tablename__ = "factory_hosted_exits"
+
+    session_id: str = Field(primary_key=True)
+    launch_seq: int | None = None
+    #: A scoped receipt is final for that launch, even if an older spawn retry omits the header.
+    sequence_supplied: bool = Field(default=False, sa_column_kwargs={"server_default": sa.false()})
+    #: A first hook waiting for an older desktop to confirm a new PID after quit.
+    pending_restore_start: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    pid: int | None = None
+    quitting: bool
+    exit_code: int | None = None
+    at: datetime = Field(sa_type=UTCDateTime)
+
+
+class FactoryHostedTab(FactoryModel, table=True):
+    """One hosted agent's tab-to-session row, from its spawn until it ends.
+
+    ``tab_id`` is Cowork's session id, the id the agent's tokens, events and
+    session folder key on. The row lives while the agent runs, with or
+    without an open tab; ``closed_at`` marks its end, and a restore resumes
+    every row without one.
+    """
+
+    __tablename__ = "factory_hosted_tabs"
+
+    tab_id: str = Field(primary_key=True)
+    launch_seq: int | None = None
+    user_id: str
+    project_id: str
+    #: The newest conversation's harness id, which a restore resumes.
+    harness_session_id: str | None = None
+    #: The process the tab's pty runs; NULL once it exits.
+    pid: int | None = None
+    exit_code: int | None = None
+    #: ``claude_code`` or ``codex_tab``.
+    harness: str
+    name: str
+    flow_agent: str
+    work_item_id: str | None = None
+    cwd: str
+    #: The sidecar's worktree id of ``cwd``; NULL for a Project's own folder.
+    worktree: str | None = None
+    #: The other repositories' worktree paths, passed again as ``--add-dir``.
+    extra_dirs: list[str] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    #: ``own_login`` or ``mindshub``.
+    launch_mode: str
+    ultracode: bool
+    #: The effort a resume passes; NULL when the launch passed none.
+    resume_effort: str | None = None
+    #: The last permission mode a hook event reported.
+    permission_mode: str | None = None
+    #: The ``--permission-mode`` the go picked for this agent; NULL keeps the user's own setting.
+    permission_pick: str | None = None
+    state: str
+    opened_at: datetime = Field(sa_type=UTCDateTime)
+    #: Whether an editor tab shows the agent; closing the tab changes nothing else.
+    tab_open: bool
+    closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class FactoryClaudeHookState(FactoryModel, table=True):
+    """Hook receipts survive a restart, including those received before the desktop registers the tab."""
+
+    __tablename__ = "factory_claude_hook_state"
+
+    session_id: str = Field(primary_key=True)
+    launch_seq: int
+    harness_session_id: str | None = None
+    turn_index: int = 0
+    pending_end_reason: str | None = None
+    #: A legacy respawn confirmed by desktop, still waiting for that process's first hook.
+    expected_restore_id: str | None = None
+    last_received_at: datetime = Field(sa_type=UTCDateTime)
+    last_accepted_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+    @property
+    def conversation_ended(self) -> bool:
+        """Clear and resume close the conversation before its next start or process exit."""
+        return self.pending_end_reason in ("clear", "resume")
+
+
+class CodeProjectAlias(FactoryModel, table=True):
+    __tablename__ = "factory_code_project_aliases"
+
+    legacy_id: str = Field(primary_key=True)
+    legacy_uuid: UUID | None = Field(default=None, index=True)
+    # The factory revision installs the cross-lineage FK to the app's projects.id.
+    project_id: UUID = Field(index=True)
+    # The folder can have different resource IDs in two Code Projects that joined.
+    resource_ids: dict[str, str] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    preferred: bool = Field(description="This legacy project supplied the merged Code settings")
+    collision: bool = Field(description="Its UUID already identified an unrelated Project")
+    imported_at: datetime = Field(sa_type=sa.DateTime(timezone=True))
+
+
+class CodeProjectImportFile(FactoryModel, table=True):
+    __tablename__ = "factory_code_project_import_files"
+
+    filename: str = Field(primary_key=True)
+    imported: bool = Field(description="False when an unreadable file was skipped")
+
+
+class CodeProjectImportState(FactoryModel, table=True):
+    __tablename__ = "factory_code_project_import_state"
+
+    id: int = Field(primary_key=True)
+    imported_count: int = Field(default=0)
+    notice_claimed: bool = Field(default=False)
+
+
+class FactoryPriceRow(FactoryModel, table=True):
+    """One immutable catalog price. Rates in the PriceEntry JSON are decimal strings."""
+
+    __tablename__ = "factory_price_entries"
+    __table_args__ = (sa.UniqueConstraint("alias", "effective_from", name="uq_factory_price_version"),)
+
+    id: int | None = Field(default=None, primary_key=True)
+    alias: str
+    effective_from: datetime = Field(sa_type=UTCDateTime)
+    details: dict[str, Any] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+
+
+class FactoryPriceCatalog(FactoryModel, table=True):
+    """The last accepted read and the immutable rows it currently offers."""
+
+    __tablename__ = "factory_price_catalog"
+    __table_args__ = (sa.CheckConstraint("id = 1", name="ck_factory_price_catalog_one_row"),)
+
+    id: int = Field(default=1, primary_key=True)
+    observed_at: datetime = Field(sa_type=UTCDateTime)
+    # None for a bundled snapshot, zero for a live read by an older build
+    # that did not record Statsig's publication time, otherwise Unix milliseconds.
+    publication_time: int | None = Field(default=None, sa_type=sa.BigInteger)
+    active_price_ids: list[int] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    accepted_aliases: dict[str, list[str]] = Field(
+        default_factory=dict, sa_column=sa.Column(sa.JSON, nullable=False, server_default=sa.text("'{}'")),
+    )
+
+
+class FactoryWorkItemRow(FactoryModel, table=True):
+    """One user's work. Its public ID is wi_<id>; number is the owner's display sequence."""
+
+    __tablename__ = "factory_work_items"
+    __table_args__ = (sa.UniqueConstraint("owner_user_id", "number"), {"sqlite_autoincrement": True})
+
+    id: int | None = Field(default=None, primary_key=True)
+    number: int
+    owner_user_id: str
+    project_id: str = Field(index=True)
+    title: str
+    item_type: str
+    state: str
+    flow_step: str | None
+    agent_step: str | None
+    work_kind: str | None
+    mode: str
+    priority: int
+    due: date | None
+    branch: str | None
+    notes_page_id: str | None
+    parts_requested: int | None
+    combined_into: str | None
+    closed_reason: str | None
+    snoozed_until: datetime | None = Field(sa_type=UTCDateTime)
+    created_at: datetime = Field(sa_type=UTCDateTime)
+    updated_at: datetime = Field(sa_type=UTCDateTime)
+    sources: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    origin: dict[str, Any] | None = Field(sa_type=sa.JSON)
+    parts: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    prs: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    combined_from: list[str] = Field(sa_type=sa.JSON)
+    # The first start fixes only a user-picked kind. The coordinator can classify an unpicked one later.
+    work_kind_fixed: bool = False
+    first_session_id: str | None = None
+    first_launch_id: str | None = None
+
+
+class FactoryWorkItemMember(FactoryModel, table=True):
+    """One item per session; the primary key orders joins within each item."""
+
+    __tablename__ = "factory_work_item_members"
+
+    id: int | None = Field(default=None, primary_key=True)
+    work_item_id: int = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", index=True)
+    session_id: str = Field(unique=True)
+
+
+class FactoryWorkItemCounter(FactoryModel, table=True):
+    """The highest work-item number issued to this owner in this database."""
+
+    __tablename__ = "factory_work_item_counters"
+
+    owner_user_id: str = Field(primary_key=True)
+    last_number: int
+
+
+class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
+    """An ordered snapshot of a Project repository as selected on this work item."""
+
+    __tablename__ = "factory_work_item_repositories"
+    __table_args__ = (
+        sa.UniqueConstraint("work_item_id", "resource_id"),
+        sa.Index("ix_factory_work_item_repositories_repo", sa.column("repo").collate("NOCASE")),
+    )
+
+    work_item_id: int = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", primary_key=True)
+    position: int = Field(primary_key=True)
+    resource_id: str
+    repo: str
+    base_branch: str
+    branch_created_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class FactoryPullRequestRow(FactoryModel, table=True):
+    """One observed PR per store owner and GitHub identity, tied to its first link."""
+
+    __tablename__ = "factory_pull_requests"
+    __table_args__ = (sa.Index("ix_factory_pull_requests_item", "work_item_id"),)
+
+    owner_user_id: str = Field(primary_key=True)
+    origin: str = Field(primary_key=True)
+    repo: str = Field(sa_column=sa.Column(sa.String(collation="NOCASE"), primary_key=True))
+    number: int = Field(primary_key=True)
+    work_item_id: int = Field(foreign_key="factory_work_items.id", ondelete="CASCADE")
+    session_id: str
+    state: str
+    superseded_by: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    opened_at: datetime = Field(sa_type=UTCDateTime)
+    updated_at: datetime = Field(sa_type=UTCDateTime)
+    merged_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    head_sha: str
+    ci: str | None = None
+    ci_updated_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    failing_checks: list[str] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+
+
+#: What a session's working folder is: a linked worktree, the Project's own
+#: folder, or an empty folder Cowork made for the session.
+WorktreeKind = Literal["worktree", "project_folder", "private_folder"]
+
+
+class FactoryWorktreePorts(FactoryModel, table=True):
+    """A Code task's ports, or a Factory opening's ports before and after its writer starts."""
+
+    __tablename__ = "factory_worktree_ports"
+
+    key: str = Field(primary_key=True)
+    ask_id: str | None = None
+    opened_seq: int | None = None
+    session_id: str | None = Field(default=None, unique=True)
+    ports: dict[str, int] = Field(sa_type=sa.JSON)
+
+
+class FactoryWorktree(FactoryModel, table=True):
+    """One working folder a session got from the worktree routes.
+
+    A ``worktree`` row is a linked Git worktree of ``source_path``, detached at
+    ``commit`` for a reader or held on its recorded Factory branch for a
+    writer. Its session key identifies the physical branch folder in that case.
+    A ``private_folder`` row is an empty folder Cowork made for a
+    session whose work item selects no repository. A ``project_folder`` row is
+    one of the Project's own folders, a listed folder or a checkout with no
+    remote named by ``resource_id``, or the Project's folder itself when
+    ``resource_id`` is None. Cowork never removes one, so it has no
+    ``public_id``. ``removed_at`` marks a removed folder; the row keeps its path
+    and commit, so a restore brings it back where it was. ``prepared_at`` marks
+    the end of the folder's ``.worktreeinclude`` copy and setup, and ``setup``
+    holds that call's setup result as JSON. A coordinator works on no work
+    item, so its rows name its ``project_id`` instead of a ``work_item_id``.
+    """
+
+    __tablename__ = "factory_worktrees"
+    __table_args__ = (
+        sa.UniqueConstraint("session_id", "position"),
+        sa.CheckConstraint("(work_item_id IS NULL) <> (project_id IS NULL)", name="ck_factory_worktrees_owner"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    #: ``wt_`` and a random hex, the ID the routes answer. Each organization
+    #: store numbers ``id`` from 1, so ``id`` never leaves the store.
+    public_id: str | None = Field(default=None, unique=True)
+    owner_user_id: str
+    session_id: str
+    work_item_id: int | None = Field(
+        default=None, foreign_key="factory_work_items.id", ondelete="CASCADE", index=True,
+    )
+    #: The Cowork project of a coordinator's folder; None for a work item's.
+    project_id: str | None = None
+    position: int
+    kind: WorktreeKind = Field(sa_type=sa.String)  # type: ignore[call-overload]
+    resource_id: str | None
+    source_path: str | None
+    path: str
+    commit: str | None
+    base_branch: str | None = None
+    created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    removed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    prepared_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    setup: str | None = Field(default=None, sa_type=sa.Text)  # type: ignore[call-overload]
+
+
+class FactoryBranchWorktree(FactoryModel, table=True):
+    """A physical folder outlives the session that currently holds it."""
+
+    __tablename__ = "factory_branch_worktrees"
+    __table_args__ = (sa.UniqueConstraint("work_item_id", "resource_id", "branch"),)
+
+    worktree_id: int = Field(primary_key=True, foreign_key="factory_worktrees.id", ondelete="CASCADE")
+    work_item_id: int = Field(foreign_key="factory_work_items.id", ondelete="CASCADE")
+    resource_id: str
+    branch: str
+    holder_session_id: str | None = None
+
+
+class FactoryBranchLease(FactoryModel, table=True):
+    """The repositories a session prepared and their original takeover times."""
+
+    __tablename__ = "factory_branch_leases"
+
+    session_id: str = Field(primary_key=True)
+    worktree_id: int = Field(primary_key=True, foreign_key="factory_branch_worktrees.worktree_id", ondelete="CASCADE")
+    ask_id: str
+    opened_seq: int
+    position: int
+    acquired_at: datetime = Field(sa_type=UTCDateTime)
+    confirmed: bool = False
+
+
+class FactoryWorkItemPrompt(FactoryModel, table=True):
+    """The original prompt saved by a launch, with one receipt per member and launch."""
+
+    __tablename__ = "factory_work_item_prompts"
+    __table_args__ = (sa.UniqueConstraint("member_id", "launch_id"),)
+
+    id: int | None = Field(default=None, primary_key=True)
+    member_id: int = Field(foreign_key="factory_work_item_members.id", ondelete="CASCADE")
+    launch_id: str
+    text: str = Field(sa_type=sa.Text)
+    saved_at: datetime = Field(sa_type=UTCDateTime)
+
+
+class LibraryViewRow(FactoryModel, table=True):
+    __tablename__ = "factory_library_views"
+
+    owner_user_id: str = Field(primary_key=True)
+    unread_only: bool
+    kind_tab: str
+
+
+class LibraryWorkItemFilterRow(FactoryModel, table=True):
+    __tablename__ = "factory_library_work_item_filters"
+
+    owner_user_id: str = Field(primary_key=True)
+    project_id: str = Field(primary_key=True)
+    work_item_id: str
+
+
+class AgentsViewRow(FactoryModel, table=True):
+    """The owner's saved Agents list filters and cost toggle; None shows all."""
+
+    __tablename__ = "factory_agents_views"
+
+    owner_user_id: str = Field(primary_key=True)
+    work_item_id: str | None = None
+    harness: str | None = None
+    show_cost: bool
+
+
+class FactorySessionRecordRow(FactoryModel, table=True):
+    """One agent Factory started: its harness, its start, its counts and its
+    outcome, as ``cowork.factory.records.SessionRecord`` reads it. It holds
+    no message text."""
+
+    __tablename__ = "factory_session_records"
+    # The Keep for sweep reads one user's records by their last activity.
+    __table_args__ = (sa.Index("ix_factory_session_records_user_activity", "user_id", "last_activity_at"),)
+
+    session_id: str = Field(primary_key=True)
+    schema_version: int
+    record_version: int
+    started_by: str
+    #: The Library page a ``library_update`` agent may update; NULL for every other agent.
+    update_page_id: str | None = None
+    user_id: str
+    project_id: str
+    work_item_id: str | None = Field(default=None, index=True)
+    flow_agent: str
+    work_kind: str | None = None
+    flow_step: str | None = None
+    agent_step: str | None = None
+    source_ref: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    repo: str | None = None
+    branch: str | None = None
+    #: NULL predates confirmations. An empty list means no branch worktree was confirmed.
+    confirmed_worktrees: list[dict[str, Any]] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    prs: list[dict[str, Any]] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    attempt: int
+    redo_of: str | None = None
+    continues: str | None = None
+    launch: dict[str, Any] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    agent: str
+    harness_version: str | None = None
+    models: list[dict[str, Any]] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    working_seconds: float
+    elapsed_seconds: float
+    #: Micro-USD.
+    usd_list: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
+    usd_unpriced_requests: int
+    interventions: dict[str, int] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    outcome: str
+    outcome_source: str
+    findings: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    started_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    ended_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    last_activity_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+
+
+class FactoryConversationRecordRow(FactoryModel, table=True):
+    """One conversation inside a session record: the harness's own session,
+    which a ``/clear``, ``/resume`` or ``/branch`` replaces."""
+
+    __tablename__ = "factory_conversation_records"
+
+    session_id: str = Field(
+        primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE",
+    )
+    index: int = Field(primary_key=True)
+    schema_version: int
+    record_version: int
+    harness_session_id: str | None = None
+    opened_by: str
+    previous_index: int | None = None
+    started_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    ended_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    turns: int
+    #: Micro-USD.
+    usd_list: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
+    input_tokens: int
+
+
+class MeasurementClock(FactoryModel, table=True):
+    """The cursor of a turn, retained after close for late model telemetry."""
+
+    __tablename__ = "factory_turn_clocks"
+    __table_args__ = (
+        sa.Index("ix_factory_turn_clocks_open", "session_id", "ended_at", "turn_index"),
+        sa.Index("ix_factory_turn_clocks_time", "session_id", "began_at"),
+    )
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    turn_index: int = Field(primary_key=True)
+    conversation_index: int
+    harness_session_id: str | None = None
+    opened_by: str
+    source: str
+    began_at: datetime = Field(sa_type=UTCDateTime)
+    observed_at: datetime = Field(sa_type=UTCDateTime)
+    ended_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    working: float = 0
+    waiting: float = 0
+    idle: float = 0
+    open_asks: list[str] = Field(default_factory=list, sa_type=sa.JSON)
+    compactions: dict[str, int] = Field(default_factory=dict, sa_type=sa.JSON)
+    background_after_end: bool = False
+
+
+class PendingClaudeObservation(FactoryModel, table=True):
+    """Allowlisted telemetry whose turn boundary has not arrived yet."""
+
+    __tablename__ = "factory_pending_claude_observations"
+    __table_args__ = (
+        sa.Index("ix_factory_claude_pending_prompt", "session_id", "prompt_id"),
+        sa.Index("ix_factory_claude_pending_time", "session_id", "at"),
+        sa.Index("ix_factory_claude_pending_replay", "replay_at", sqlite_where=sa.text("replay_at IS NOT NULL")),
+        sa.Index("ix_factory_claude_pending_expiry", "expires_at", sqlite_where=sa.text("expires_at IS NOT NULL")),
+    )
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    launch_seq: int = Field(primary_key=True)
+    digest: str = Field(primary_key=True, max_length=64)
+    prompt_id: str | None = None
+    at: datetime = Field(sa_type=UTCDateTime)
+    observation: dict[str, Any] = Field(sa_type=sa.JSON)
+    replay_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    expires_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class ClaudeManagedSettings(FactoryModel, table=True):
+    """The most recent allowlisted switches reported by each Claude launch."""
+
+    __tablename__ = "factory_claude_managed_settings"
+    __table_args__ = (sa.Index("ix_factory_claude_settings_receipt_order", "receipt_order", unique=True),)
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    launch_seq: int = Field(primary_key=True)
+    at: datetime = Field(sa_type=UTCDateTime)
+    settings: dict[str, bool] = Field(sa_type=sa.JSON)
+    event_sequence: int | None = None
+    settings_truncated: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    # Older snapshots have a Claude timestamp but no record of their arrival order.
+    receipt_order: int | None = None
+
+
+class ClaudeHookPolicy(FactoryModel, table=True):
+    """Effective managed-hook cause at a Claude timestamp. Other settings stay in the latest snapshot."""
+
+    __tablename__ = "factory_claude_hook_policies"
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    launch_seq: int = Field(primary_key=True)
+    at: datetime = Field(primary_key=True, sa_type=UTCDateTime)
+    event_sequence: int
+    cause: str | None = None
+
+
+class ClaudeHookWindow(FactoryModel, table=True):
+    """A launch interval followed by polling, ending just before its first accepted hook or process boundary."""
+
+    __tablename__ = "factory_claude_hook_windows"
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_rows.session_id", ondelete="CASCADE")
+    launch_seq: int = Field(primary_key=True)
+    began_at: datetime = Field(primary_key=True, sa_type=UTCDateTime)
+    ended_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class ClaudeToolReceipt(FactoryModel, table=True):
+    """Private replay identity for a journaled telemetry tool event."""
+
+    __tablename__ = "factory_claude_tool_receipts"
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    receipt_key: str = Field(primary_key=True)
+    event_seq: int = Field(foreign_key="factory_events.seq", ondelete="CASCADE")
+
+
+class ClaudeUnkeyedToolCount(FactoryModel, table=True):
+    """Counts used to reconcile anonymous telemetry with hooks still lacking a keyed telemetry match."""
+
+    __tablename__ = "factory_claude_unkeyed_tool_counts"
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    turn_index: int = Field(primary_key=True)
+    name: str = Field(primary_key=True)
+    hooks: int = 0
+    hook_failures: int = 0
+    reports: int = 0
+    report_failures: int = 0
+
+
+class PendingMeasurement(FactoryModel, table=True):
+    """A received call awaiting the next start from its agent or its turn deadline."""
+
+    __tablename__ = "factory_pending_requests"
+    __table_args__ = (
+        sa.Index("ix_factory_pending_agent", "session_id", "agent_key", "priority", "began_at",
+                 sqlite_where=sa.text("claim_until IS NULL")),
+        sa.Index("ix_factory_pending_turn", "session_id", "turn_index", "began_at"),
+        sa.Index("ix_factory_pending_deadline", "due_at", "priority", "began_at"),
+        sa.Index("ix_factory_pending_turn_priority", "session_id", "turn_index", "priority", "began_at"),
+        sa.Index("ux_factory_pending_event", "session_id", "source", "source_event_id", unique=True),
+    )
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    request_id: str = Field(primary_key=True)
+    attempt_key: int = Field(primary_key=True)
+    turn_index: int
+    agent_key: str
+    source: str
+    source_event_id: str | None = None
+    began_at: datetime = Field(sa_type=UTCDateTime)
+    due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    priority: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    retry_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    claim_until: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    reserved_seconds: float | None = None
+    payload: dict[str, Any] = Field(sa_type=sa.JSON)
+
+
+class FactoryMindshubRead(FactoryModel, table=True):
+    """When an agent's MindsHub total is next read, and what its last read covered.
+
+    ``cowork.factory.mindshub_reads`` marks a session due at each of its
+    triggers, and its worker clears the mark once a read completes. The row
+    outlives a sidecar restart, so a read that was due when Cowork quit still
+    runs at the next start.
+    """
+
+    __tablename__ = "factory_mindshub_reads"
+    __table_args__ = (sa.Index("ix_factory_mindshub_reads_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL")),)
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    #: When the next read may run; NULL while no read waits.
+    due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: Grows with each mark, so a read that a later mark overtook stores nothing
+    #: and leaves the session due. A records delete that reseeds the session
+    #: record numbers its new row past the deleted one, so no number repeats
+    #: across it (``cowork.factory.mindshub_reads.number_past_deleted_mark``).
+    mark_seq: int = 0
+    #: Tries since the last mark: failed reads, reads that left requests
+    #: unpriced, and reads that kept a priced total.
+    attempts: int = 0
+    #: The session record's ``last_activity_at`` as the last completed read saw
+    #: it; NULL before the first, and after a failed read runs out of tries.
+    read_activity_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class UnclaimedWork(FactoryModel, table=True):
+    """Unassigned wall-clock intervals, including the waits and idle gaps a request cannot claim."""
+
+    __tablename__ = "factory_unclaimed_work"
+    __table_args__ = (
+        sa.Index("ix_factory_unclaimed_end", "session_id", "turn_index", "ended_at"),
+        sa.Index("ix_factory_unclaimed_idle_expiry", "idle_expires_at", sqlite_where=sa.text("idle_expires_at IS NOT NULL")),
+    )
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    turn_index: int = Field(primary_key=True)
+    began_at: datetime = Field(primary_key=True, sa_type=UTCDateTime)
+    ended_at: datetime = Field(sa_type=UTCDateTime)
+    idle: bool = False
+    waiting: bool = False
+    claimed: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    idle_expires_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class MeasurementAskWindow(FactoryModel, table=True):
+    """Blocking asks may open and resolve in either delivery order."""
+
+    __tablename__ = "factory_measurement_ask_windows"
+    __table_args__ = (sa.Index("ix_factory_measurement_asks_resolved", "session_id", "resolved_at"),)
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    ask_id: str = Field(primary_key=True)
+    began_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    resolved_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class MeasurementGap(FactoryModel, table=True):
+    """A source's reported loss interval, used when a turn closes across it."""
+
+    __tablename__ = "factory_measurement_gaps"
+    __table_args__ = (sa.Index("ix_factory_measurement_gaps_end", "session_id", "ended_at"),)
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    began_at: datetime = Field(primary_key=True, sa_type=UTCDateTime)
+    ended_at: datetime = Field(sa_type=UTCDateTime)
+
+
+class FactoryInterventionRecordRow(FactoryModel, table=True):
+    """One thing a person, a coordinator or Auto did to a running session,
+    inserted once."""
+
+    __tablename__ = "factory_intervention_records"
+    __table_args__ = ({"sqlite_autoincrement": True},)
+
+    id: int | None = Field(default=None, primary_key=True)
+    session_id: str = Field(foreign_key="factory_session_records.session_id", ondelete="CASCADE", index=True)
+    schema_version: int
+    record_version: int
+    conversation_index: int | None = None
+    harness_session_id: str | None = None
+    turn_index: int | None = None
+    kind: str
+    actor: str
+    at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    waited_seconds: float | None = None
+    ask_id: str | None = None
+    source: str
+
+
+class LibraryPageRow(FactoryModel, table=True):
+    __tablename__ = "library_pages"
+    __table_args__ = (
+        sa.Index("ix_library_project_updated", "owner_user_id", "project_id", "updated_at"),
+        sa.Index("ix_library_writer_match", "writer_session_id", "project_id", "work_item_id", "title"),
+        sa.Index("ix_library_work_item", "work_item_id"),
+        sa.Index("ix_library_trashed", "trashed_at"),
+        sa.Index("ix_library_reminder_due", sa.text("json_extract(remind_later, '$.until')"),
+                 sqlite_where=sa.text("remind_later IS NOT NULL AND trashed_at IS NULL")),
+    )
+
+    page_id: str = Field(primary_key=True)
+    owner_user_id: str
+    project_id: str
+    kind: str
+    title: str
+    path: str
+    writer_session_id: str | None
+    writer_flow_agent: str | None
+    work_item_id: str | None
+    head_version: int
+    pending_version: int | None
+    open_asks: int = 0
+    asked: str | None = None
+    read_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    remind_later: dict | None = Field(default=None, sa_type=sa.JSON(none_as_null=True))
+    #: Identifies the last change even when two different actions chose the same time.
+    reminder_action_id: str | None = None
+    docs_artifact_id: str | None = None
+    created_at: datetime = Field(sa_type=UTCDateTime)
+    updated_at: datetime = Field(sa_type=UTCDateTime)
+    #: When the user moved the page to the Trash; None while it is listed.
+    trashed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class LibraryActionKey(FactoryModel, table=True):
+    """A consumed request ID whose per-page Undo data has expired."""
+
+    __tablename__ = "library_action_keys"
+
+    owner_user_id: str = Field(primary_key=True)
+    request_id: str = Field(primary_key=True)
+    project_id: str
+
+
+class LibraryActionReceipt(FactoryModel, table=True):
+    """The committed selection and its Undo, scoped to the window's owner."""
+
+    __tablename__ = "library_action_receipts"
+    __table_args__ = (sa.Index("ix_library_action_created", "created_at"),)
+
+    owner_user_id: str = Field(primary_key=True)
+    request_id: str = Field(primary_key=True)
+    project_id: str
+    action: str
+    fingerprint: str
+    created_at: datetime = Field(sa_type=UTCDateTime)
+    changes: list[dict] = Field(sa_type=sa.JSON)
+    undone_page_ids: list[str] | None = Field(default=None, sa_type=sa.JSON(none_as_null=True))
+
+
+class LibrarySourceRequestRow(FactoryModel, table=True):
+    """One window submission. An attachment's stage survives until its page commits."""
+
+    __tablename__ = "library_source_requests"
+
+    owner_user_id: str = Field(primary_key=True)
+    request_id: str = Field(primary_key=True)
+    fingerprint: str
+    project_id: str
+    title: str
+    work_item_id: str | None = None
+    page_id: str | None = Field(default=None, foreign_key="library_pages.page_id", unique=True, ondelete="CASCADE")
+    file_name: str | None = None
+    file_sha256: str | None = None
+    stage_name: str | None = None
+    directory_path: str | None = None
+    directory_device: str | None = None
+    directory_inode: str | None = None
+    attachment: dict | None = Field(default=None, sa_type=sa.JSON(none_as_null=True))
+
+
+class PageBlobRow(FactoryModel, table=True):
+    __tablename__ = "page_blobs"
+    __table_args__ = (sa.CheckConstraint("length(body) <= 2097152", name="ck_page_blob_size"),)
+
+    sha256: str = Field(primary_key=True)
+    body: bytes = Field(sa_type=sa.LargeBinary)
+
+
+class PageVersionRow(FactoryModel, table=True):
+    __tablename__ = "page_versions"
+    __table_args__ = (sa.CheckConstraint("version >= 1", name="ck_page_version_positive"),)
+
+    page_id: str = Field(foreign_key="library_pages.page_id", primary_key=True)
+    version: int = Field(primary_key=True)
+    sha256: str = Field(foreign_key="page_blobs.sha256")
+    base_version: int | None
+    actor: dict = Field(sa_type=sa.JSON)
+    summary: str | None = None
+    restored_from: int | None = None
+    created_at: datetime = Field(sa_type=UTCDateTime)
+
+
+class LibraryTrayNoteRow(FactoryModel, table=True):
+    """One note in a page's tray: an anchored passage and the user's words
+    about it. A note stays in the tray until a send that isn't returned
+    carries it."""
+
+    __tablename__ = "library_tray_notes"
+    __table_args__ = (
+        # Not unique: a request id makes a new note once its note left the tray.
+        sa.Index("ix_library_tray_notes_request", "owner_user_id", "request_id"),
+        sa.Index("ix_library_tray_notes_page", "page_id", "created_at"),
+    )
+
+    note_id: str = Field(primary_key=True)
+    owner_user_id: str
+    project_id: str
+    page_id: str = Field(foreign_key="library_pages.page_id", ondelete="CASCADE")
+    request_id: str
+    #: A ``library_contracts.Anchor``.
+    anchor: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    note: str | None = None
+    created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+
+
+class LibraryTraySendRow(FactoryModel, table=True):
+    """One send of a page's notes to the page's writer, and what became of it."""
+
+    __tablename__ = "library_tray_sends"
+    __table_args__ = (
+        sa.Index("ix_library_tray_sends_page", "page_id", "created_at"),
+        sa.Index("ix_library_tray_sends_recipient", "session_id", "state"),
+    )
+
+    send_id: str = Field(primary_key=True)
+    owner_user_id: str
+    project_id: str
+    page_id: str = Field(foreign_key="library_pages.page_id", ondelete="CASCADE")
+    #: The recipient, the page's writer when the send was made.
+    session_id: str
+    agent_name: str
+    harness: str
+    work_item_id: str | None = None
+    state: str
+    reason: str | None = None
+    #: ``idle`` or ``working`` on a send that answered ``to_type``.
+    writer_state: str | None = None
+    inline: bool
+    #: Each part of the typed message: its kind, its text and its code-point offset.
+    parts: list[dict[str, Any]] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    #: The message's span labels, in code points from the message's start.
+    spans: list[dict[str, Any]] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    delivery_result: str | None = None
+    delivery_reason: str | None = None
+    read_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    reading_turn_index: int | None = None
+    reading_prompt_id: str | None = None
+    answered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    reply: str | None = None
+    answered_version: int | None = None
+    resolved_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When the user's latest take-back key reached desktop main. A prompt
+    #: stamped before it never reads the send again.
+    taken_back_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: What the writer's screen showed at the key that returned the send
+    #: (``TrayTakeBackEvidence``); None for a return the sidecar's time rules
+    #: made. ``fresh`` and ``restored`` say the key put Cowork's prompt back
+    #: in the input, so that prompt never runs.
+    taken_back_evidence: str | None = None
+    #: When desktop main pressed Cowork's Enter on the message, from its
+    #: ``written`` report (``TrayDelivery.entered_at``). A return clears it:
+    #: the prompt that reads the send after that is the user's own.
+    entered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When the sidecar answered the hook of the first prompt that read the
+    #: send. A key from ``entered_at`` until then put that prompt back in the input.
+    relayed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When desktop main's mirror drew Claude Code's "running UserPromptSubmit
+    #: hooks" row after Cowork's Enter, and when that row cleared, from its
+    #: ``hooks_running`` and ``hooks_done`` reports. While the row shows, a
+    #: tool step folds no prompt that holds the send (``tray_turns``). A
+    #: return clears both: the prompt that reads the send after that is the
+    #: user's own.
+    hooks_running_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    hooks_done_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When the sidecar closed a send that a key or a restore returned for
+    #: good, though the writer's launch that returned it still runs: a newer
+    #: send to the same writer carried one of its notes, the writer held
+    #: more than ``TRAY_REOPENABLE_KEPT`` such sends, or a records delete of
+    #: the writer removed the turns it waits on (``tray_joins``).
+    closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    updated_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+
+
+class LibraryTraySendNoteRow(FactoryModel, table=True):
+    """One note a send carries, as the reader resolved it on the page's head."""
+
+    __tablename__ = "library_tray_send_notes"
+    __table_args__ = (sa.Index("ix_library_tray_send_notes_note", "note_id"),)
+
+    send_id: str = Field(primary_key=True, foreign_key="library_tray_sends.send_id", ondelete="CASCADE")
+    note_id: str = Field(primary_key=True, foreign_key="library_tray_notes.note_id", ondelete="CASCADE")
+    position: int
+    resolved_version: int
+    line: int
+
+
+class MemorySlotVersion(FactoryModel, table=True):
+    """The bytes of one global (empty project key) or project slot version."""
+
+    __tablename__ = "factory_memory_slot_versions"
+
+    project_key: str = Field(primary_key=True)
+    slot: str = Field(primary_key=True)
+    version: int = Field(primary_key=True)
+    sha256: str = Field(foreign_key="page_blobs.sha256")
+    base_version: int | None
+    actor: dict = Field(sa_type=sa.JSON)
+    created_at: datetime = Field(sa_type=UTCDateTime)
+    restored_from: int | None = None
+    ask_id: str | None = Field(default=None, index=True)
+    summary: str | None = None
+    # The disk hash to replace once the DB commit succeeds. An empty string
+    # denotes a missing file, and NULL means publication is complete.
+    publish_from: str | None = None
+
+
+class MemoryRuleQuote(FactoryModel, table=True):
+    """Keep the original turn and quote with the version that accepted them."""
+
+    __tablename__ = "factory_memory_rule_quotes"
+
+    project_key: str = Field(primary_key=True)
+    slot: str = Field(primary_key=True)
+    text_hash: str = Field(primary_key=True)
+    version: int = Field(primary_key=True)
+    quote: str | None
+    turn_id: str | None
+    session_id: str | None
+    updated_at: datetime = Field(sa_type=UTCDateTime)
+
+
+class FactoryRequestRecordRow(FactoryModel, table=True):
+    __tablename__ = "factory_request_records"
+    __table_args__ = (
+        sa.Index("ix_factory_request_turn_time", "session_id", "turn_index", "began_at"),
+        # Today's totals read each of the owner's agents' requests from local midnight on.
+        sa.Index("ix_factory_request_session_time", "session_id", "began_at"),
+        # Only a failover enters this index, so the snapshot's "served by" reads those rows alone.
+        sa.Index("ix_factory_request_served_model", "session_id", "served_model", "began_at",
+                 sqlite_where=sa.text("served_model IS NOT NULL")),
+    )
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    harness_session_id: str | None = Field(default=None)
+    conversation_index: int
+    turn_index: int
+    schema_version: int
+    request_id: str = Field(primary_key=True)
+    attempt_key: int = Field(primary_key=True)
+    maker: str
+    agent_id: str | None = Field(default=None)
+    parent_agent_id: str | None = Field(default=None)
+    agent_type: str | None = Field(default=None)
+    workflow_run_id: str | None = Field(default=None)
+    query_source: str | None = Field(default=None)
+    skill: str | None = Field(default=None)
+    model: str
+    requested_model: str | None = Field(default=None)
+    provider: str | None = Field(default=None)
+    effort: str | None = Field(default=None)
+    speed: str | None = Field(default=None)
+    began_at: datetime = Field(sa_type=UTCDateTime)
+    latency_ms: int | None = Field(default=None)
+    status: str
+    status_code: int | None = Field(default=None)
+    attempt: int | None = Field(default=None)
+    tokens: dict[str, int] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    search_calls: int
+    source: str
+    working_seconds: float
+    usd_list: int | None = Field(default=None, sa_type=sa.BigInteger)
+    price_source: str
+    unpriced_reason: str | None = Field(default=None)
+    #: The model that answered a MindsHub request in place of the model its
+    #: requested alias named in the price catalog when the request settled (a
+    #: failover), as ``prices.failover_model`` decides it once; None for every
+    #: other request, and always for a request on the user's own Claude sign-in.
+    served_model: str | None = Field(default=None)
+
+
+class _TurnRecordFields(SQLModel):
+    session_id: str = Field(primary_key=True)
+    harness_session_id: str | None = Field(default=None)
+    conversation_index: int
+    turn_index: int = Field(primary_key=True)
+    schema_version: int
+    opened_by: str
+    began_at: datetime = Field(sa_type=UTCDateTime)
+    ended_at: datetime = Field(sa_type=UTCDateTime)
+    working_seconds: float
+    waiting_on_person_seconds: float
+    idle_gap_seconds: float
+    interrupted: bool
+    source: str
+    complete: bool
+    compactions: dict[str, int] = Field(sa_type=sa.JSON)
+
+
+class FactoryTurnRecordDataRow(FactoryModel, _TurnRecordFields, table=True):
+    __tablename__ = "factory_turn_record_facts"
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+
+
+class _ReadModel(SQLModel, registry=registry()):
+    """Views have a separate registry so schema creation only sees writable tables."""
+
+
+class FactoryTurnRecordRow(_ReadModel, _TurnRecordFields, table=True):
+    """Closed turn facts with completeness evaluated against all reported gaps."""
+
+    __tablename__ = "factory_turn_records"
+
+
+class MeasurementToolObservation(FactoryModel, table=True):
+    """The tool observation currently contributing to the two Claude Code counters."""
+
+    __tablename__ = "factory_measurement_tool_observations"
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    turn_index: int = Field(primary_key=True)
+    tool_use_id: str = Field(primary_key=True)
+    source: str
+    name: str
+    failed: bool
+
+
+#: ``mail`` is an agent's message, ``notice`` one of Cowork's own status lines,
+#: and ``peer_message`` a Claude Code peer message the Cowork mod held.
+MailKind = Literal["mail", "notice", "peer_message"]
+
+
+class MailMessage(FactoryModel, table=True):
+    """One message to one of a user's agents in one Cowork project. The log is
+    append-only: read and done are marks on the row, never deletions, and a
+    message stays in this database, which never uploads."""
+
+    __tablename__ = "factory_mail"
+    __table_args__ = (
+        sa.CheckConstraint("kind IN ('mail', 'notice', 'peer_message')", name="ck_factory_mail_kind"),
+        sa.Index("ix_factory_mail_inbox", "to_session", "read_at", "created_at"),
+        sa.Index("ix_factory_mail_sent", "from_session", "to_session", "created_at"),
+        sa.Index("ix_factory_mail_chain", "chain_id", "to_session"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    user_id: str = Field(max_length=255)
+    project_id: str = Field(max_length=255)
+    #: The sending agent's session; None for a notice, and for a held peer
+    #: message from a Claude Code session Cowork doesn't host.
+    from_session: str | None = Field(default=None, max_length=255)
+    #: A session ID, or ``user`` for a message to the user.
+    to_session: str = Field(max_length=255)
+    subject: str
+    body: str
+    in_reply_to: str | None = Field(default=None, max_length=64)
+    kind: MailKind = Field(sa_type=sa.String(16))  # type: ignore[call-overload]
+    #: Set by the server from the sending turn; None for a notice or a peer message.
+    chain_id: str | None = Field(default=None, max_length=64)
+    created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: Set when a wait announced this message to its receiver, which wakes once per message.
+    announced_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    read_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    done_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+
+
+# Register the normalized rollup dimensions on the same isolated Factory metadata.
+from cowork.factory import measurement_rollup_tables as _measurement_rollup_tables  # noqa: E402,F401
+
+
+class FactoryPromptSubmission(FactoryModel, table=True):
+    """Window input joined to its launch and native turn. A terminal receipt keeps only a digest."""
+
+    __tablename__ = "factory_prompt_submissions"
+    __table_args__ = (sa.Index("ix_factory_prompt_native_turn", "launch_seq", "kind", "native_turn"),)
+
+    launch_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", ondelete="CASCADE")
+    id: str = Field(primary_key=True)
+    kind: str
+    native_turn: str
+    at: datetime = Field(sa_type=UTCDateTime)
+    prompt: str
+    spans: list[dict] = Field(sa_type=sa.JSON)

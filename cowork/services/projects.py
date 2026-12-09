@@ -20,6 +20,7 @@ from cowork.common.paths import (
     PinnedDir,
     dir_mkdir,
     dir_rename,
+    dir_rmdir,
     dir_rmtree,
     pinned_dir,
     safe_join,
@@ -38,6 +39,7 @@ from cowork.services.shared_resources import RESOURCE_LOCK_TIMEOUT_SECONDS
 from cowork.turnqueue.redis_client import SYNC_CALL_BUDGET_S, redis_deadline
 
 if TYPE_CHECKING:
+    from cowork.coding.project_models import ProjectResource
     from cowork.services.skills import ProjectReferenceRewrite
 
 logger = logging.getLogger(__name__)
@@ -665,6 +667,16 @@ class ProjectService:
         ) as destination:
             dir_rename(source, source_name, destination, destination_name)
 
+    def discard_allocated_dir(self, path: Path) -> None:
+        """Undo allocation on rollback only if the new directory is still empty."""
+        try:
+            with self._root_fd() as root:
+                dir_rmdir(root, self._child_name(path))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("Could not remove the empty project folder %s after rollback", path)
+
     def _rmtree_in_root(self, path: Path) -> None:
         with self._root_fd() as root:
             dir_rmtree(root, self._child_name(path))
@@ -1015,52 +1027,60 @@ class ProjectService:
             )
         return base, resolved
 
+    def stage_project_create(
+        self, name: str, *, project_id: UUID | None = None, path: Path | None = None,
+        allow_name_collision: bool = False,
+    ) -> Project:
+        """Allocate a Project in the caller's transaction and name namespace lock."""
+        sanitized = self._sanitize_name(name)
+        if sanitized == GENERAL_PROJECT:
+            sanitized = f"{GENERAL_PROJECT}-2"
+        if path is not None:
+            if allow_name_collision:
+                sanitized = self._unique_name(sanitized)
+            final_name, project_dir = self._adopt_project_dir(sanitized, path)
+        else:
+            final_name, project_dir = self._allocate_project_dir(sanitized)
+        try:
+            project = Project(
+                id=project_id or uuid4(), name=final_name,
+                display_name=self._unique_display_name(self._display_base(name, final_name)),
+                path=str(project_dir), is_active=False,
+            )
+            self.session.add(project)
+        except Exception:
+            if path is None:
+                self.discard_allocated_dir(project_dir)
+            raise
+        return project
+
     def create_project(
         self,
         name: str,
         *,
         project_id: UUID | None = None,
         path: Path | None = None,
+        repositories: list[ProjectResource] | None = None,
     ) -> Project:
-        sanitized = self._sanitize_name(name)
-        # `general` belongs to the system row. A member creating it first would own
-        # an undeletable, user-attributed project AND block the real default,
-        # which is looked up by name.
-        if sanitized == GENERAL_PROJECT:
-            sanitized = f"{GENERAL_PROJECT}-2"
         with self._name_namespace_lock():
-            if path is not None:
-                final_name, project_dir = self._adopt_project_dir(sanitized, path)
-            else:
-                # No exist_ok: `_unique_name` is a read-then-write with no unique
-                # constraint behind it, so two concurrent creates can pick the same name.
-                # Letting mkdir fail keeps them from sharing one directory (where deleting
-                # either would rmtree the other's files) and stops a leftover directory
-                # being adopted with stale contents. On collision, take the next name.
-                final_name, project_dir = self._allocate_project_dir(sanitized)
-            # self._scaffold(project_dir)
-            # The literal input, kept verbatim; `final_name` stays the slug. A new
-            # project always gets an explicit display_name -- NULL means "predates
-            # the column", never "the user typed nothing" (ENG-1676).
-            display = self._unique_display_name(self._display_base(name, final_name))
-            project = (
-                Project(
-                    id=project_id,
-                    name=final_name,
-                    display_name=display,
-                    path=str(project_dir),
-                    is_active=False,
-                )
-                if project_id is not None
-                else Project(
-                    name=final_name,
-                    display_name=display,
-                    path=str(project_dir),
-                    is_active=False,
-                )
-            )
-            self.session.add(project)
-            self.session.commit()
+            project = self.stage_project_create(name, project_id=project_id, path=path)
+            project_dir = Path(project.path)
+            final_name = project.name
+            try:
+                if repositories:
+                    from cowork.coding.project_models import repository_connections
+                    from cowork.services.project_repositories import ProjectRepositoryService
+
+                    ProjectRepositoryService(self.session).stage_resources(project, repositories)
+                    chosen = repository_connections(repositories, [])
+                    if chosen:
+                        project.code_connections = [connection.model_dump() for connection in chosen]
+                self.session.commit()
+            except Exception:
+                self.session.rollback()
+                if path is None:
+                    self.discard_allocated_dir(project_dir)
+                raise
 
         # Skill symlink distribution only runs where skills and projects stay
         # unpartitioned (skill_links.links_apply_to; see SkillService).
@@ -1106,6 +1126,9 @@ class ProjectService:
 
     def resolve_update_name(self, project: Project, name: str) -> str:
         """Return the canonical collision-resolved name for an update."""
+        if not self.session.scope.partitioned and not tenant_scope_required() and self.directory_is_external(project):
+            # The label can change without moving a user-owned folder or its slug.
+            return project.name
         sanitized = self._sanitize_name(name)
         if sanitized == GENERAL_PROJECT and project.name != GENERAL_PROJECT:
             sanitized = f"{GENERAL_PROJECT}-2"
@@ -1493,6 +1516,15 @@ class ProjectService:
             if before_commit is not None:
                 before_commit()
             self.session.delete(project)
+            from cowork.factory.models import KindOfWorkRow
+
+            if self.session.has_table(KindOfWorkRow):
+                # Flush the deletion before reading overrides. A concurrent Factory
+                # settings write then either finishes first or sees a missing project.
+                self.session.flush()
+                overrides = self.session.select(KindOfWorkRow).where(KindOfWorkRow.project_id == str(project_id))
+                for override in self.session.exec(overrides).all():
+                    self.session.delete(override)
             self.session.commit()
         except Exception:
             self.session.rollback()

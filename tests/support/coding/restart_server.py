@@ -16,6 +16,9 @@ from cowork.coding.runtime_client import RemoteRuntimeClient
 from cowork.coding.runtime_worker import CodeOnlyRuntime
 from cowork.common.settings.user_settings import UserSettings
 from cowork.db.session import get_session
+# Code Projects are desktop Projects, whose mapper needs Schedule. The full
+# server's routers import it; this process serves only Code mode.
+import cowork.models.schedule  # noqa: F401
 from tests.support.coding.service_fakes import CREDS, FakeEngine, FakeSession
 
 

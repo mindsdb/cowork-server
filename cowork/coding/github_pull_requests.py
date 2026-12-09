@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -45,56 +45,57 @@ class GitHubPullRequests:
             "Accept": "application/vnd.github+json",
         }
 
-    def status(self) -> PullRequestStatus:
+    def status(self, *, include_details: bool = True) -> PullRequestStatus:
         pull = self._request("GET", self._pull_url, headers=self._headers).json()
         head = str((pull.get("head") or {}).get("sha") or "")
-        reviews, review_unavailable = self._optional_json(
-            f"{self._pull_url}/reviews",
-            params={"per_page": 100},
-        )
-        comments, comments_unavailable = self._optional_json(
-            f"{self._pull_url}/comments",
-            params={"per_page": 100},
-        )
-        threads, threads_unavailable = self._review_threads()
-        checks: dict[str, Any] = {}
-        combined: dict[str, Any] = {}
-        unavailable = [
-            label
-            for label, missing in (
-                ("review status", review_unavailable),
-                ("review comments", comments_unavailable),
-                ("review threads", threads_unavailable),
-            )
-            if missing
-        ]
-        if head:
-            check_payload, missing = self._optional_json(
-                f"{self._repo_url}/commits/{head}/check-runs",
+        review_items, review_unavailable = self._status_items(f"{self._pull_url}/reviews", complete=not include_details)
+        unavailable = ["review status"] if review_unavailable else []
+        feedback = []
+        if include_details:
+            comments, comments_unavailable = self._optional_json(
+                f"{self._pull_url}/comments",
                 params={"per_page": 100},
             )
-            checks = check_payload if isinstance(check_payload, dict) else {}
+            threads, threads_unavailable = self._review_threads()
+            feedback = self._feedback(review_items, comments if isinstance(comments, list) else [], threads)
+            if comments_unavailable:
+                unavailable.append("review comments")
+            if threads_unavailable:
+                unavailable.append("review threads")
+        checks: dict[str, Any] = {}
+        combined: dict[str, Any] = {}
+        if head:
+            runs, missing = self._status_items(
+                f"{self._repo_url}/commits/{head}/check-runs", complete=not include_details, key="check_runs",
+            )
+            checks = {"check_runs": runs}
             if missing:
                 unavailable.append("check runs")
             combined_payload, missing = self._optional_json(
                 f"{self._repo_url}/commits/{head}/status",
             )
             combined = combined_payload if isinstance(combined_payload, dict) else {}
-            if missing:
+            if missing or not isinstance(combined_payload, dict):
                 unavailable.append("commit status")
+        else:
+            unavailable.append("head commit")
 
-        review_items = reviews if isinstance(reviews, list) else []
-        comment_items = comments if isinstance(comments, list) else []
         return PullRequestStatus(
             state=self._state(pull),
+            head_branch=str((pull.get("head") or {}).get("ref") or ""),
+            base_branch=str((pull.get("base") or {}).get("ref") or ""),
+            reviews=[
+                {"author": str((item.get("user") or {}).get("login") or ""), "state": str(item.get("state") or "").lower()}
+                for item in review_items if isinstance(item, dict)
+            ],
             review_state=self._review_state(review_items),
-            ci_state=self._ci_state(checks, combined),
+            ci_state=self.ci_state(checks=checks, combined=combined),
             number=int(self._number),
             title=str(pull.get("title") or ""),
             url=str(pull.get("html_url") or self._url),
             updated_at=str(pull.get("updated_at") or datetime.now(UTC).isoformat()),
-            checks=self._checks(checks, combined),
-            feedback=self._feedback(review_items, comment_items, threads),
+            checks=self._checks(checks, combined) if include_details else [],
+            feedback=feedback,
             detail=f"Could not load {', '.join(unavailable)}" if unavailable else "",
         )
 
@@ -165,6 +166,31 @@ class GitHubPullRequests:
         except WorkspaceError:
             return {}, True
 
+    def _status_items(self, url: str, *, complete: bool, key: str | None = None) -> tuple[list, bool]:
+        items = []
+        # Bound the summary to 1,000 records per collection and report oversized results as incomplete.
+        for page in range(1, 11):
+            params = {"per_page": 100}
+            if page > 1:
+                params["page"] = page
+            try:
+                response = self._request("GET", url, headers=self._headers, params=params)
+                payload = response.json()
+            except WorkspaceError:
+                return items, True
+            if key is not None and not isinstance(payload, dict):
+                return items, True
+            rows = payload.get(key) if key is not None else payload
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                return items, True
+            items.extend(rows)
+            more = "next" in response.links or (key is not None and payload.get("total_count", 0) > len(items))
+            if not complete or not more:
+                return items, False
+            if not rows:
+                break
+        return items, True
+
     def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         graph_url = (
             "https://api.github.com/graphql"
@@ -219,34 +245,41 @@ class GitHubPullRequests:
         return "pending" if reviews else "none"
 
     @staticmethod
-    def _ci_state(checks: dict[str, Any], combined: dict[str, Any]) -> str:
+    def ci_state(*, checks: dict[str, Any], combined: dict[str, Any]) -> Literal["passing", "failing", "pending", "none"]:
         runs = checks.get("check_runs") if isinstance(checks, dict) else []
         runs = runs if isinstance(runs, list) else []
         statuses = combined.get("statuses") if isinstance(combined, dict) else []
         has_status = isinstance(statuses, list) and bool(statuses)
         combined_state = str(combined.get("state") or "").lower() if has_status else ""
-        conclusions = {str(item.get("conclusion") or "").lower() for item in runs if isinstance(item, dict)}
-        run_states = {str(item.get("status") or "").lower() for item in runs if isinstance(item, dict)}
-        if combined_state in {"failure", "error"} or conclusions & {
-            "failure", "timed_out", "cancelled", "action_required", "stale",
-        }:
+        states = [
+            GitHubPullRequests.check_state(status=item.get("status"), conclusion=item.get("conclusion"))
+            for item in runs if isinstance(item, dict)
+        ]
+        if combined_state in {"failure", "error"} or "failing" in states:
             return "failing"
-        if combined_state == "pending" or run_states & {"queued", "in_progress", "pending"}:
+        if (has_status and combined_state != "success") or "pending" in states or len(states) != len(runs):
             return "pending"
         if runs or combined_state:
             return "passing"
         return "none"
+
+    @staticmethod
+    def check_state(*, status: object, conclusion: object) -> Literal["pending", "passing", "neutral", "failing"]:
+        if status != "completed":
+            return "pending"
+        if conclusion in {"success", "skipped"}:
+            return "passing"
+        return "neutral" if conclusion == "neutral" else "failing"
 
     def _checks(self, checks: dict[str, Any], combined: dict[str, Any]) -> list[PullRequestCheck]:
         result: list[PullRequestCheck] = []
         for item in checks.get("check_runs", []) if isinstance(checks, dict) else []:
             if not isinstance(item, dict):
                 continue
-            status = str(item.get("status") or "").lower()
-            conclusion = str(item.get("conclusion") or "").lower()
-            state = "pending" if status != "completed" else (
-                "passing" if conclusion in {"success", "skipped"} else
-                "neutral" if conclusion == "neutral" else "failing"
+            # Delivery displays check labels case-insensitively. The aggregate uses GitHub's raw states.
+            state = self.check_state(
+                status=str(item.get("status") or "").lower(),
+                conclusion=str(item.get("conclusion") or "").lower(),
             )
             output = item.get("output") if isinstance(item.get("output"), dict) else {}
             annotations = self._annotations(item) if state == "failing" else []

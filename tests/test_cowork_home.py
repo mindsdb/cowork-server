@@ -64,6 +64,7 @@ def test_prod_build_still_reads_legacy_anton_env(monkeypatch):
 # COWORK_HOME-derived default. The test harness (conftest) injects some of
 # these, so clear them all to observe the pure derivation.
 _PER_RESOURCE_OVERRIDES = [
+    "COWORK_LIBRARY_DIR",
     "DATABASE_URI",
     "MASTER_KEY_PATH",
     "STATE_PATH",
@@ -94,6 +95,7 @@ def test_all_settings_paths_derive_from_cowork_home(monkeypatch, tmp_path):
     assert s.database.uri == f"sqlite:///{home / 'cowork.db'}"
     assert Path(s.project.root_dir) == home / "projects"
     assert Path(s.file.root_dir) == home / "files"
+    assert s.library_dir is None  # The Library uses the active database's sibling directory.
     assert Path(s.skill.root_dir) == home / "skills"
     assert Path(s.connector.vault_dir) == home / "data-vault"
     assert Path(s.memory.root_dir) == home / "memory"
@@ -112,6 +114,9 @@ def test_explicit_database_uri_still_overrides_cowork_home(monkeypatch, tmp_path
     monkeypatch.setenv("DATABASE_URI", "sqlite:////tmp/explicit.db")
     get_app_settings.cache_clear()
 
+    library = tmp_path / "another-org" / "library"
+    monkeypatch.setenv("COWORK_LIBRARY_DIR", str(library))
+    assert AppSettings(_env_file=None).library_dir == library
     assert AppSettings(_env_file=None).database.uri == "sqlite:////tmp/explicit.db"
 
     get_app_settings.cache_clear()
@@ -390,6 +395,7 @@ def test_import_time_paths_move_with_cowork_home(tmp_path):
 #
 # Mirrors `orgStoreEnv` in cowork's src/main/account-data.ts.
 _PER_ORGANIZATION_OVERRIDES = {
+    "COWORK_LIBRARY_DIR",
     "DATABASE_URI",
     "COWORK_PROJECTS_DIR",
     "COWORK_FILES_DIR",
@@ -418,6 +424,30 @@ _APP_SETTINGS_PATH = "cowork/common/settings/app_settings.py"
 _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
     _callsite(*spec)
     for spec in (
+        # The account owns the socket. Its receiver checks capabilities against the active organization store.
+        ("cowork/factory/hook_listener.py", "start_hook_listener.home", "cowork_home()"),
+        # The launch puts back the account's cowork-mcp, the one the hook listener installs and each mcp.json names.
+        ("cowork/factory/launches.py", "reinstall_mcp_shim_if_missing.home", "cowork_home()"),
+        # Each engine's token sits beside the account's socket; the registry binds it to its issuing store.
+        ("cowork/factory/engine_mcp.py", "_mcp_file.home", "cowork_home()"),
+        # Agents' worktrees check out the account's own repositories, each under its session's unique ID.
+        # The row that names a folder lives in the active organization store, so no other store reaches it.
+        ("cowork/factory/worktrees.py", "_root", "cowork_home() / 'factory' / 'worktrees'"),
+        ("cowork/factory/worktrees.py", "_private_folders.home", "cowork_home()"),
+        # The removal guard's copy of that same root, with links resolved only in the Cowork home's own path.
+        # Its one expression reads the home twice.
+        *[
+            (
+                "cowork/factory/worktrees.py",
+                "_workspaces_root",
+                "cowork_home().resolve() / manager.worktrees_root.relative_to(cowork_home())",
+            )
+        ]
+        * 2,
+        # The account root, from which a start lists the account's stores: the root's own store and each
+        # folder in its orgs folder, as desktop main lists them, so a Delete all's marker reaches a store that
+        # is never served again. Each marker applies on that store's own database and Code root.
+        ("cowork/factory/records_delete.py", "_apply_account_markers.root", "cowork_home()"),
         # The dotenv and provider config must survive organization switches.
         ("cowork/server.py", "create_app.env_path", "cowork_home() / '.env'"),
         ("cowork/migrations.py", "_ENV_PATH", "cowork_home() / '.env'"),
@@ -629,7 +659,9 @@ def test_every_cowork_home_reader_is_classified():
     )
     overrides = list(_PER_ORGANIZATION_COWORK_HOME_CALLS.values())
     assert len(overrides) == len(set(overrides)), "Each store needs its own desktop override"
-    assert set(overrides) == _PER_ORGANIZATION_OVERRIDES
+    # The Library falls back to the database's directory, so it has no direct
+    # cowork_home() call. Desktop still explicitly sets it per organization.
+    assert {*overrides, "COWORK_LIBRARY_DIR"} == _PER_ORGANIZATION_OVERRIDES
 
 
 def test_cowork_home_scan_catches_new_settings_and_qualified_calls():

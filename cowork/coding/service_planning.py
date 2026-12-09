@@ -22,7 +22,7 @@ class CodingPlanningOperations:
                     raise StateConflict("Stop the task terminal before changing mode")
                 target = session.model_copy(update={"task_mode": request.task_mode})
                 intent = self._validated_command_intent(target, request.prompt, request.attachments)
-                if intent.runs_immediately:
+                if intent.runs_immediately or intent.is_compaction:
                     raise ValueError("Send an instruction to change modes; run this command without changing mode")
                 previous = session.task_mode
                 self.runtimes.close_locked(session_id)

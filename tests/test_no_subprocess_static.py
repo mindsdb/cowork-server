@@ -220,6 +220,25 @@ ALLOWLIST = (
         "shell-free local Git operations, refused before spawn by _org_mode()",
     ),
     (
+        "coding/workspace.py",
+        "GitRunner.run",
+        "subprocess.Popen(git)",
+        "the same Git command, arguments and environment as subprocess.run(git), started so a caller can "
+        "stop it (a clone the window stops); refused before spawn by _org_mode()",
+    ),
+    (
+        "coding/workspace.py",
+        "GitRunner.run",
+        "subprocess.CompletedProcess",
+        "the result record of the Popen(git) run above; it starts no process",
+    ),
+    (
+        "factory/worktrees.py",
+        "<module>",
+        "subprocess",
+        "type-only import of CompletedProcess for _FactoryGit, which runs Git only through GitRunner.run",
+    ),
+    (
         "server.py",
         "_warm_agent_runtime",
         "importlib.import_module",

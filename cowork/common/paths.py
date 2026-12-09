@@ -12,9 +12,11 @@ the settings classes or directly) — a path that hardcodes ``~/.cowork`` would
 silently leak across builds and defeat the isolation.
 """
 
+import errno
 import os
 import shutil
 import stat
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -179,6 +181,17 @@ def dir_lstat(d: PinnedDir, name: str) -> os.stat_result:
     return os.lstat(d.path / name)
 
 
+def dir_exists(d: PinnedDir, name: str) -> bool:
+    """Whether *name* is in *d*, as ``dir_lstat`` sees it, so a link counts
+    whatever it points at. Only a missing name answers False; any other
+    error of the lstat raises."""
+    try:
+        dir_lstat(d, name)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def dir_stat(
     d: PinnedDir, name: str, *, follow_symlinks: bool = True
 ) -> os.stat_result:
@@ -331,6 +344,36 @@ def dir_link(d: PinnedDir, source_name: str, destination_name: str) -> None:
         os.link(d.path / source_name, d.path / destination_name)
 
 
+def dir_publish_exclusively(*, root: PinnedDir, stage: str, name: str) -> None:
+    """Publish a complete staged file only while the destination is absent."""
+    if os.name == "nt":
+        # Windows rename refuses an existing destination even on FAT.
+        dir_rename(root, stage, root, name)
+        return
+    try:
+        dir_link(root, stage, name)
+        return
+    except OSError as error:
+        if error.errno not in {errno.EOPNOTSUPP, errno.EPERM, errno.EINVAL, errno.ENOSYS}:
+            raise
+        if sys.platform not in {"darwin", "linux"} or root.fd is None:
+            raise
+    # Desktop users can select a volume without hard links. Use its atomic
+    # exclusive rename where supported. A plain POSIX rename would overwrite.
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    symbol, flag = ("renameatx_np", 4) if sys.platform == "darwin" else ("renameat2", 1)
+    rename = getattr(libc, symbol, None)
+    if rename is None:
+        raise OSError(errno.ENOTSUP, "The volume cannot publish a file exclusively")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(root.fd, os.fsencode(stage), root.fd, os.fsencode(name), flag) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
 def dir_scandir(d: PinnedDir) -> "Iterator[os.DirEntry[str]]":
     """Scan the direct entries of *d*. Entries expose ``.name``,
     ``.is_symlink()`` and ``.is_dir(follow_symlinks=False)`` on both platforms."""
@@ -346,7 +389,9 @@ def dir_fsync(d: PinnedDir) -> None:
         os.fsync(d.fd)
 
 
-def dir_atomic_write(d: PinnedDir, name: str, *, content: bytes, mode: int | None = None) -> None:
+def dir_atomic_write(
+    d: PinnedDir, name: str, *, content: bytes, mode: int | None = None, create_only: bool = False,
+) -> None:
     """Replace the child *name* of *d* with *content* in one durable step.
 
     The bytes go to a new file beside *name*, created with ``O_EXCL |
@@ -354,6 +399,7 @@ def dir_atomic_write(d: PinnedDir, name: str, *, content: bytes, mode: int | Non
     and renamed over *name*. The rename acts on the name itself, so a link or a
     second name already there is replaced, never written through. The new file
     takes *mode* as its permission bits, and is private (0o600) without it.
+    When *create_only* is set, an existing name raises FileExistsError.
     """
     if not is_child_name(name):
         raise ValueError("Write path must be a direct-child name")
@@ -372,7 +418,10 @@ def dir_atomic_write(d: PinnedDir, name: str, *, content: bytes, mode: int | Non
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        dir_replace(d, tmp, name)
+        if create_only:
+            dir_publish_exclusively(root=d, stage=tmp, name=name)
+        else:
+            dir_replace(d, tmp, name)
         try:
             dir_fsync(d)
         except OSError:

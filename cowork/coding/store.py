@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
-from cowork.coding.contracts import CodingEvent, CodingSession, utc_now
+from cowork.coding.contracts import CodingEvent, CodingSession, EventType, utc_now
+from cowork.coding.control_errors import StateConflict
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,8 @@ class _SessionState:
     # Set by delete_session. A caller that was waiting for this lock takes
     # the session's new state instead, so one session never has two locks.
     retired: bool = False
+    factory_cursor: int = 0
+    factory_legacy: bool = False
 
     def forget_events(self) -> None:
         self.recent.clear()
@@ -89,6 +92,8 @@ class CodingStore:
         # Guards only the lookup, creation and removal of session states.
         self._states_lock = threading.Lock()
         self._states: dict[str, _SessionState] = {}
+        # The Factory consumer queues the new event here. It never waits for the database.
+        self.on_event_written: Callable[[CodingSession, CodingEvent], None] | None = None
 
     def _dir(self, session_id: str) -> Path:
         if not session_id or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for c in session_id):
@@ -154,43 +159,77 @@ class CodingStore:
             raw = json.loads(self._meta_path(session_id).read_text(encoding="utf-8"))
             return self._migrate(raw)
 
-    def list_sessions(self) -> list[CodingSession]:
+    def load_session_file(self, session_id: str) -> bytes:
+        """The task's ``session.json`` as stored, for a reader that needs one field of a file ``load_session``
+        refuses, such as one a newer build wrote."""
+        with self._locked(session_id):
+            return self._meta_path(session_id).read_bytes()
+
+    def session_folder(self, session_id: str) -> Path:
+        """The task's folder; raises ValueError for an id no task can have."""
+        return self._dir(session_id)
+
+    def list_sessions(self, *, strict: bool = False) -> list[CodingSession]:
         # No lock: save_session replaces session.json whole, so each read sees
         # a complete file, and one a delete removes mid-list is skipped.
         sessions: list[CodingSession] = []
-        for path in self.sessions_root.glob("*/session.json"):
+        # Path.glob suppresses directory read failures. A destructive check must
+        # distinguish an unreadable catalogue from an empty one.
+        paths = (
+            (entry / "session.json" for entry in self.sessions_root.iterdir())
+            if strict else self.sessions_root.glob("*/session.json")
+        )
+        for path in paths:
             try:
                 text = _retry_windows_sharing(partial(path.read_text, encoding="utf-8"))
                 sessions.append(self._migrate(json.loads(text)))
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            except (FileNotFoundError, NotADirectoryError):
                 continue
+            except (OSError, ValueError, TypeError, AttributeError):
+                if strict:
+                    raise
         return sorted(sessions, key=lambda item: item.updated_at, reverse=True)
 
-    def delete_session(self, session_id: str) -> None:
+    def delete_session(self, session_id: str, *, missing_ok: bool = False) -> None:
         with self._locked(session_id) as state:
             target = self._dir(session_id)
-            if not target.is_dir():
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif not missing_ok:
                 raise FileNotFoundError(session_id)
-            shutil.rmtree(target)
             state.retired = True
             with self._states_lock:
                 if self._states.get(session_id) is state:
                     del self._states[session_id]
         self._notify(state.watcher_snapshot())
 
-    def copy_event_history(self, source_id: str, target: CodingSession) -> None:
+    def copy_event_history(
+        self, source_id: str, target: CodingSession, *, waiting_parent: CodingSession | None = None,
+    ) -> None:
         """Copy a task's visible history into a newly persisted fork.
 
         The copy runs under the source's lock and the save under the
         target's, one after the other.
         """
         with self._locked(source_id):
+            parent = self.load_session(source_id)
+            if waiting_parent is not None:
+                # Token-usage reports can keep arriving while the agent waits.
+                # They change neither the workspace nor the conversation that Codex forks.
+                added_count = parent.event_count - waiting_parent.event_count
+                newer = self.events_after(source_id, waiting_parent.event_count) if added_count else []
+                if (
+                    parent.pending_approval != waiting_parent.pending_approval
+                    or len(newer) != added_count
+                    or any(event.type != EventType.usage for event in newer)
+                ):
+                    raise StateConflict("The approval or task history changed during the fork. Try the fork again.")
             source = self._events_path(source_id)
             destination = self._events_path(target.id)
             destination.parent.mkdir(parents=True, exist_ok=True)
             if source.exists():
                 shutil.copyfile(source, destination)
-            target.event_count = self.load_session(source_id).event_count
+            target.event_count = parent.event_count
         with self._locked(target.id) as state:
             self.save_session(target)
             state.forget_events()
@@ -234,6 +273,10 @@ class CodingStore:
                     self.save_session(session)
                     return next(item for item in self.events_after(session_id) if item.source_event_id == event.source_event_id)
                 event.seq = max(session.event_count, last_sequence) + 1
+                if session.factory_owned and event.seq == 1:
+                    event = event.model_copy(update={"data": {
+                        **event.data, "factory_initial_mode": session.permission_mode.value, "factory_initial_model": session.model,
+                    }})
                 session.event_count = event.seq
                 target_dir = self._dir(session.id)
                 target_dir.mkdir(parents=True, exist_ok=True)
@@ -250,6 +293,9 @@ class CodingStore:
                 if state.retained_count > MAX_EVENTS or path.stat().st_size > MAX_EVENT_FILE_BYTES:
                     self._compact_events(session)
                 self.save_session(session)
+                observer = self.on_event_written
+                if observer is not None:
+                    observer(session, event)
                 return event
         finally:
             if written:
@@ -277,6 +323,43 @@ class CodingStore:
                     events.append(event)
             state.last_sequence = last_sequence
             return events
+
+    def retain_factory_history(self, session_id: str) -> None:
+        """A pre-migration Factory task has no factory_owned field in its metadata."""
+        with self._locked(session_id) as state:
+            state.factory_legacy = True
+
+    def factory_replay_ranges(self, session_id: str, after: int) -> Iterator[tuple[int, list[CodingEvent]]]:
+        from cowork.factory.engine_capture import compact_ranges, pending_segments
+
+        # Snapshot the live tail first. Compaction publishes a segment before
+        # trimming that tail, so concurrent trims cannot open a hole in the read.
+        tail = self.events_after(session_id, after)
+        if tail and tail[0].seq > after + 1:
+            directory = self._dir(session_id) / "factory-pending"
+            for first, last, path in pending_segments(directory):
+                if last <= after or first >= tail[0].seq:
+                    continue
+                with path.open(encoding="utf-8") as saved:
+                    events = [CodingEvent.model_validate_json(line) for line in saved]
+                yield first, [event for event in events if after < event.seq < tail[0].seq]
+        yield from compact_ranges(tail)
+
+    def acknowledge_factory_history(self, session_id: str, through: int) -> None:
+        from cowork.factory.engine_capture import pending_segments
+
+        with self._locked(session_id) as state:
+            state.factory_cursor = max(state.factory_cursor, through)
+        directory = self._dir(session_id) / "factory-pending"
+        for _, last, path in pending_segments(directory):
+            if last <= through:
+                path.unlink(missing_ok=True)
+
+    def last_event_sequence(self, *, session_id: str) -> int:
+        with self._locked(session_id) as state:
+            if state.last_sequence is None:
+                self.events_after(session_id)
+            return state.last_sequence or 0
 
     def watch(self, *, session_id: str, callback: Callable[[], None]) -> Callable[[], None]:
         """Call ``callback`` after each new event of the session and when it is deleted.
@@ -308,7 +391,13 @@ class CodingStore:
     def _compact_events(self, session: CodingSession) -> None:
         with self._locked(session.id) as state:
             path = self._events_path(session.id)
-            events = self.events_after(session.id, 0)[-MAX_EVENTS // 2 :]
+            history = self.events_after(session.id, 0)
+            events = history[-MAX_EVENTS // 2 :]
+            if (session.factory_owned or state.factory_legacy) and len(events) < len(history):
+                from cowork.factory.engine_capture import retain_before_trim
+
+                removed = (raw for raw in history[:len(history) - len(events)] if raw.seq > state.factory_cursor)
+                retain_before_trim(self._dir(session.id) / "factory-pending", removed)
             # Preserve monotonic sequence ids across compaction; clients can keep
             # their cursor and simply receive the retained tail.
             temp = path.with_suffix(".tmp")

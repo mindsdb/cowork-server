@@ -509,11 +509,75 @@ def test_git_runner_refuses_before_spawning_in_org_mode(monkeypatch, tmp_path: P
     monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
     get_app_settings.cache_clear()
     monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pytest.fail("Git must not spawn"))
+    monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("Git must not spawn"))
 
     with pytest.raises(WorkspaceError, match="not available"):
         GitRunner().run(tmp_path, "status")
+    with pytest.raises(WorkspaceError, match="not available"):
+        GitRunner().run(tmp_path, "status", started=lambda _process: None)
 
     get_app_settings.cache_clear()
+
+
+def test_a_started_git_run_gets_the_same_command_and_environment(monkeypatch, tmp_path: Path) -> None:
+    """A run that hands out its process starts Git as subprocess.run does, so
+    the prompt switch and the protocol allowlist reach both."""
+    seen: dict[str, tuple] = {}
+
+    def record_run(argv: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        seen["run"] = (argv, kwargs["cwd"], kwargs["env"])
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    class RecordedPopen:
+        def __init__(self, argv: list[str], **kwargs) -> None:
+            seen["popen"] = (argv, kwargs["cwd"], kwargs["env"])
+            self.args, self.returncode = argv, 0
+
+        def __enter__(self) -> RecordedPopen:
+            return self
+
+        def __exit__(self, *_exc) -> bool:
+            return False
+
+        def communicate(self, _input: str | None = None, timeout: int | None = None) -> tuple[str, str]:
+            return "", ""
+
+    monkeypatch.setenv("COWORK_TEST_DROPPED", "1")
+    monkeypatch.setattr(subprocess, "run", record_run)
+    monkeypatch.setattr(subprocess, "Popen", RecordedPopen)
+    options = {"environment": {"GIT_ALLOW_PROTOCOL": "ext", "GIT_CONFIG_COUNT": "0"}, "unset": ("COWORK_TEST_DROPPED",)}
+
+    GitRunner().run(tmp_path, "status", **options)
+    GitRunner().run(tmp_path, "status", started=lambda _process: None, **options)
+
+    assert seen["popen"] == seen["run"]
+    environment = seen["popen"][2]
+    assert (environment["GIT_ALLOW_PROTOCOL"], environment["GIT_TERMINAL_PROMPT"]) == ("file:https:ssh", "0")
+    assert environment["GIT_CONFIG_COUNT"] == "0"
+    assert "COWORK_TEST_DROPPED" not in environment
+
+
+def test_a_started_git_run_hands_out_its_process_and_answers_its_output(tmp_path: Path) -> None:
+    processes: list[subprocess.Popen[str]] = []
+
+    result = GitRunner().run(tmp_path, "--version", started=processes.append)
+
+    assert (result.returncode, result.stdout.startswith("git version")) == (0, True)
+    [process] = processes
+    assert (process.args[0], process.returncode) == ("git", 0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in command runs a shell alias")
+def test_a_started_git_run_past_its_timeout_is_killed_reaped_and_refused(tmp_path: Path) -> None:
+    processes: list[subprocess.Popen[str]] = []
+
+    with pytest.raises(WorkspaceError, match="Git could not run") as refused:
+        GitRunner().run(tmp_path, "-c", "alias.hang=!sleep 5", "hang", timeout=1, started=processes.append)
+
+    assert workspace_module.git_timed_out(error=refused.value)
+    assert not workspace_module.git_timed_out(error=WorkspaceError("fatal: repository not found"))
+    [process] = processes
+    assert process.returncode is not None
 
 
 def test_git_runner_rejects_an_unavailable_working_directory_before_spawning(

@@ -155,6 +155,8 @@ api_router.include_router(
     mindshub_account_deletion.router, prefix="/hub/deletion-request", tags=["mindshub-account-deletion"]
 )
 api_router.include_router(org_branding.router, prefix="/org-branding", tags=["org-branding"])
+from cowork.factory import router as factory  # noqa: E402
+api_router.include_router(factory.router, prefix="/factory", tags=["factory"])
 
 # ── Compat routes (SHIM:client-compat — delete this section) ────────
 api_router.include_router(integrations_router, prefix="/integrations", tags=["compat"])

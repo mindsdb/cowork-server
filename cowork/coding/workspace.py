@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import IO
@@ -190,6 +191,21 @@ class GitRunner:
             raise WorkspaceError("Choose an available local folder")
         return resolved
 
+    @staticmethod
+    def _child_environment(*, environment: dict[str, str] | None, unset: Collection[str]) -> dict[str, str]:
+        """Git's environment: this process's, with no terminal prompt, the
+        caller's values and removals, and the protocol allowlist last."""
+        child_environment = os.environ.copy()
+        child_environment["GIT_TERMINAL_PROMPT"] = "0"
+        child_environment.update(environment or {})
+        for name in unset:
+            child_environment.pop(name, None)
+        # This is deliberately assigned after caller-provided values.
+        # Project configuration cannot re-enable command-capable helpers
+        # such as ``ext`` at the execution boundary.
+        child_environment["GIT_ALLOW_PROTOCOL"] = ALLOWED_GIT_PROTOCOLS
+        return child_environment
+
     def run(
         self,
         cwd: Path,
@@ -199,35 +215,70 @@ class GitRunner:
         stdin: IO[bytes] | None = None,
         environment: dict[str, str] | None = None,
         timeout: int = 120,
+        unset: Collection[str] = (),
+        started: Callable[[subprocess.Popen[str]], None] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        """Run Git in ``cwd`` and return what it printed.
+
+        ``started``, when given, receives Git's process as soon as it starts,
+        so another thread can kill it. That run starts Git with the same
+        arguments and environment, and a timeout ends it the same way.
+        """
         if _org_mode():
             raise WorkspaceError("Local coding workspaces are not available on this deployment")
         working_directory = self._working_directory(cwd)
         try:
-            child_environment = os.environ.copy()
-            child_environment["GIT_TERMINAL_PROMPT"] = "0"
-            child_environment.update(environment or {})
-            # This is deliberately assigned after caller-provided values.
-            # Project configuration cannot re-enable command-capable helpers
-            # such as ``ext`` at the execution boundary.
-            child_environment["GIT_ALLOW_PROTOCOL"] = ALLOWED_GIT_PROTOCOLS
-            result = subprocess.run(
-                ["git", *_platform_config_args(), *args],
-                # The directory is an explicit desktop capability selected by
-                # the user and validated above. Git is fixed, arguments are an
-                # argv array, and shell execution is disabled.
-                cwd=str(working_directory),  # lgtm[py/path-injection]
-                env=child_environment,
-                input=input_text,
-                stdin=stdin,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                capture_output=True,
-                check=False,
-                timeout=timeout,
-                shell=False,
-            )
+            child_environment = self._child_environment(environment=environment, unset=unset)
+            if started is None:
+                result = subprocess.run(
+                    ["git", *_platform_config_args(), *args],
+                    # The directory is an explicit desktop capability selected by
+                    # the user and validated above. Git is fixed, arguments are an
+                    # argv array, and shell execution is disabled.
+                    cwd=str(working_directory),  # lgtm[py/path-injection]
+                    env=child_environment,
+                    input=input_text,
+                    stdin=stdin,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    capture_output=True,
+                    check=False,
+                    timeout=timeout,
+                    shell=False,
+                )
+            else:
+                with subprocess.Popen(
+                    ["git", *_platform_config_args(), *args],
+                    # The same boundary as subprocess.run above: a validated
+                    # directory, a fixed program, an argv array and no shell.
+                    cwd=str(working_directory),  # lgtm[py/path-injection]
+                    env=child_environment,
+                    stdin=subprocess.PIPE if input_text is not None else stdin,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    shell=False,
+                ) as process:
+                    try:
+                        started(process)
+                        stdout, stderr = process.communicate(input_text, timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        # As subprocess.run ends a run past its timeout. On
+                        # POSIX the wait reaps Git without waiting for a
+                        # helper that still holds its output pipes.
+                        process.kill()
+                        if sys.platform == "win32":
+                            process.communicate()
+                        else:
+                            process.wait()
+                        raise
+                    except BaseException:
+                        process.kill()
+                        raise
+                result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
         except FileNotFoundError as exc:
             raise GitUnavailableError("Git is not installed or is not available on PATH") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -236,6 +287,11 @@ class GitRunner:
             detail = (result.stderr or result.stdout or "Git command failed").strip()
             raise WorkspaceError(detail[:4_000])
         return result
+
+
+def git_timed_out(*, error: WorkspaceError) -> bool:
+    """Whether GitRunner.run raised ``error`` because Git ran past its timeout."""
+    return isinstance(error.__cause__, subprocess.TimeoutExpired)
 
 
 class WorkspaceManager:
@@ -1236,6 +1292,10 @@ class WorkspaceManager:
         """Remove a managed folder in the background, or now if it cannot be moved aside."""
         if not self.pending_removals.discard(path):
             force_remove(path)
+
+    def discard_folder(self, path: Path) -> None:
+        """``_discard`` for a caller that checks ``path`` is its own and needs no wait for this manager's lock."""
+        self._discard(path)
 
     def prune_task_root(self, session_id: str) -> None:
         """Remove an empty project-task parent without discarding task files."""

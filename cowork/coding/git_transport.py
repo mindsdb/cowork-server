@@ -4,7 +4,8 @@ import re
 from urllib.parse import urlparse
 
 _WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
-_SCP_STYLE = re.compile(r"^[A-Za-z0-9._-]+@([A-Za-z0-9.-]+):([^\s]+)$")
+SCP_REMOTE = re.compile(r"^[A-Za-z0-9._-]+@([A-Za-z0-9.-]+):([^\s]+)$")
+_INVALID_REF = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{")
 ALLOWED_GIT_PROTOCOLS = "file:https:ssh"
 
 
@@ -28,7 +29,7 @@ def validate_git_source(value: str) -> str:
         return source
     if source.startswith("\\\\"):
         raise ValueError("network filesystem repository URLs are not supported")
-    if _SCP_STYLE.fullmatch(source):
+    if SCP_REMOTE.fullmatch(source):
         return source
 
     parsed = urlparse(source)
@@ -47,3 +48,14 @@ def is_absolute_machine_path(value: str) -> bool:
 
 def is_local_git_source(value: str) -> bool:
     return is_absolute_machine_path(value.strip())
+
+
+def is_valid_branch_name(name: str) -> bool:
+    """Apply Git's check-ref-format --branch rules for literal names without starting Git under the store's write lock."""
+    return (
+        name != "HEAD"
+        and not name.startswith("-")
+        and not name.endswith(".")
+        and not _INVALID_REF.search(name)
+        and all(part and not part.startswith(".") and not part.endswith(".lock") for part in name.split("/"))
+    )

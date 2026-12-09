@@ -1,21 +1,26 @@
 from __future__ import annotations
 
+import base64
+import errno
 import json
-import os
+import logging
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from cowork.coding import project_store as project_store_module
+from cowork.coding.project_import import import_code_projects
 from cowork.coding.contracts import SourceContext, WorkspaceKind
 from cowork.coding.control_models import ExecutionWorkspace, WorkspaceStatus
 from cowork.coding.local_copy import LocalCopyError, LocalCopyManager
 from cowork.coding.playbooks import PlaybookService
+from cowork.coding import project_service
 from cowork.coding.project_models import (
+    CloneStop,
     CodeProject,
     LocalFolderResource,
     ProjectCommand,
@@ -24,14 +29,20 @@ from cowork.coding.project_models import (
     ProjectEnvironment,
     ProjectFolder,
     ProjectUpdateRequest,
+    RepositoryClone,
     RepositoryResource,
+    same_repository,
 )
-from cowork.coding.project_service import CodeProjectService
+from cowork.coding.integrations import GitPushCredentials
+from cowork.coding.project_service import CodeProjectService, clone_folder_name
 from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.project_workspaces import ProjectWorkspaceManager
 from cowork.coding.session_factory import project_instructions, task_title
 from cowork.coding.workspace import GitIdentityMissingError, GitRunner, WorkspaceError, WorkspaceManager
 from tests.support.coding.service_fakes import copy_folders_without_git
+
+
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -143,6 +154,9 @@ def test_legacy_project_folders_migrate_once_without_losing_paths(tmp_path: Path
         ],
     }), encoding="utf-8")
 
+    (root / "control").mkdir()
+    (root / "control" / "local-computer-id").write_text("computer-local")
+    assert import_code_projects() == 1
     service = CodeProjectService(root, computer_id="computer-local")
     migrated = service.get("legacy")
 
@@ -157,92 +171,95 @@ def test_legacy_project_folders_migrate_once_without_losing_paths(tmp_path: Path
     assert len(CodeProjectService(root, computer_id="computer-local").get("legacy").resources) == 2
 
 
-def test_project_store_instances_share_catalogue_lock_and_atomic_temp_paths(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    root = tmp_path / "coding"
-    first_store = CodeProjectStore(root)
-    second_store = CodeProjectStore(root)
-    assert first_store._lock is second_store._lock
+def test_store_instances_serialize_concurrent_edits(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
 
-    folder = tmp_path / "project"
-    folder.mkdir()
-    project = CodeProject(
-        id="shared",
-        name="Shared",
-        folders=[ProjectFolder(id="project", name="Project", path=str(folder))],
-    )
-    first_store.create(project)
-    sources: list[Path] = []
-    real_replace = os.replace
+    a, b = CodeProjectStore(tmp_path), CodeProjectStore(tmp_path)
+    project = a.create(CodeProject(id="shared", name="Shared"))
+    barrier = threading.Barrier(2)
 
-    def record_replace(source, target) -> None:
-        sources.append(Path(source))
-        real_replace(source, target)
+    def change(store, key):
+        barrier.wait()
+        store.update(project.id, lambda value: value.environment.variables.update({key: "1"}))
 
-    monkeypatch.setattr(project_store_module.os, "replace", record_replace)
-    threads = [
-        threading.Thread(target=store.save, args=(project.model_copy(deep=True),))
-        for store in (first_store, second_store)
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-    assert len(sources) == 2
-    assert sources[0] != sources[1]
-    assert all(path.name.startswith(".shared.") for path in sources)
-    assert not list(first_store.root.glob("*.tmp"))
-    assert second_store.get(project.id).name == "Shared"
+    with ThreadPoolExecutor(2) as pool:
+        finished = [pool.submit(change, store, key) for store, key in ((a, "ONE"), (b, "TWO"))]
+        for future in finished:
+            future.result()
+    assert b.get(project.id).environment.variables == {"ONE": "1", "TWO": "1"}
+    assert not list((tmp_path / "projects").glob("*.json"))
 
 
-def test_related_project_updates_roll_back_after_a_mid_write_failure(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    store = CodeProjectStore(tmp_path / "coding")
-    first_folder = tmp_path / "first"
-    second_folder = tmp_path / "second"
-    first_folder.mkdir()
-    second_folder.mkdir()
-    first = store.create(
-        CodeProject(
-            id="first",
-            name="First",
-            folders=[ProjectFolder(id="first", name="First", path=str(first_folder))],
-        )
-    )
-    second = store.create(
-        CodeProject(
-            id="second",
-            name="Second",
-            folders=[ProjectFolder(id="second", name="Second", path=str(second_folder))],
-        )
-    )
-    second_target = store.root / "second.json"
-    real_replace = os.replace
-    failed = False
+def test_related_project_updates_roll_back_after_a_mid_batch_failure(tmp_path):
+    store = CodeProjectStore(tmp_path)
+    first = store.create(CodeProject(id="first", name="First"))
+    second = store.create(CodeProject(id="second", name="Second"))
 
-    def fail_second_project_once(source, target) -> None:
-        nonlocal failed
-        if Path(target) == second_target and not failed:
-            failed = True
-            raise OSError("simulated storage failure")
-        real_replace(source, target)
+    def fail(project):
+        raise ValueError("the second edit failed")
 
-    monkeypatch.setattr(project_store_module.os, "replace", fail_second_project_once)
-
-    def rename(value: str):
-        return lambda project: setattr(project, "name", value)
-
-    with pytest.raises(OSError, match="simulated storage failure"):
-        store.update_many({first.id: rename("Changed first"), second.id: rename("Changed second")})
-
+    with pytest.raises(ValueError, match="second edit failed"):
+        store.update_many({first.id: lambda value: setattr(value, "name", "Changed first"), second.id: fail})
     assert store.get(first.id).name == "First"
     assert store.get(second.id).name == "Second"
-    assert not (store.root / ".transaction.json").exists()
+
+
+def test_remove_setup_keeps_project_chat_directory_and_sql_identity(tmp_path):
+    from uuid import UUID
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.models.project import Project
+
+    store = CodeProjectStore(tmp_path)
+    folder = tmp_path / "chosen"
+    folder.mkdir()
+    (folder / "readme.txt").write_text("my work")
+    code = store.create(CodeProject(
+        id="legacy-id",
+        name="Product",
+        folders=[ProjectFolder(id="file", name="Files", path=str(folder))],
+        environment=ProjectEnvironment(variables={"MODE": "dev"}),
+    ))
+    store.delete("legacy-id")
+    assert store.get(code.id).resources == []
+    assert store.get("legacy-id").environment.variables == {}
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        project = db.get(Project, UUID(code.id))
+        assert project.path == str(folder.resolve())
+        assert project.code_environment is None
+    assert (folder / "readme.txt").read_text() == "my work"
+
+
+def test_over_limit_merge_allows_edits_and_removals_before_new_resources(tmp_path):
+    from uuid import UUID
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.models.project import Project
+    from cowork.services.project_repositories import ProjectRepositoryService, ProjectResourceConflictError
+
+    resources = [
+        RepositoryResource(id=f"r{i}", name=f"Repo {i}", source_url=f"https://example.org/r{i}.git")
+        for i in range(26)
+    ]
+    store = CodeProjectStore(tmp_path)
+    code = store.create(CodeProject(id="oversized", name="Oversized"))
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        ProjectRepositoryService(db).stage_code_project(
+            db.get(Project, UUID(code.id)), code.model_copy(update={"resources": resources[:25]}), importing=True
+        )
+    projected = store.get(code.id)
+    assert len(projected.resources) == len(projected.folders) == 25
+    projected.resources[0].name = "Edited"
+    assert store.save(projected).resources[0].name == "Edited"
+    projected.resources = [*projected.resources[:23], resources[25]]
+    with pytest.raises(ProjectResourceConflictError):
+        store.save(projected)
+    projected.resources = resources[:23]
+    assert len(store.save(projected).resources) == 23
+    projected.resources.append(resources[25])
+    assert len(store.save(projected).resources) == 24
+    with pytest.raises(ProjectResourceConflictError):
+        store.create(CodeProject(name="New oversized", id="new-oversized", resources=resources))
 
 
 def test_task_titles_are_compact_and_end_cleanly() -> None:
@@ -772,7 +789,7 @@ def test_playbook_configure_restores_the_previous_cache_when_metadata_save_fails
     ))
     playbooks = PlaybookService(root, store)
     initial = playbooks.configure("playbook-rollback", str(source), branch)
-    cache = root / "playbooks" / "playbook-rollback"
+    cache = Path(store.get("playbook-rollback").playbook.cache_path)
     (source / "AGENTS.md").write_text("Second guidance.\n", encoding="utf-8")
     git(source, "add", ".")
     git(source, "commit", "-m", "second guidance")
@@ -811,7 +828,7 @@ def test_playbook_apply_restores_the_applied_revision_when_metadata_save_fails(
     git(source, "add", ".")
     git(source, "commit", "-m", "second guidance")
     playbooks.refresh("playbook-apply-rollback")
-    cache = root / "playbooks" / "playbook-apply-rollback"
+    cache = Path(store.get("playbook-apply-rollback").playbook.cache_path)
 
     def fail_update(*_args, **_kwargs):
         raise OSError("disk full")
@@ -881,6 +898,67 @@ def test_new_project_preserves_connections_environment_and_development_ports(tmp
     assert created.connections[0].name == "work"
     assert created.environment.variables == {"NODE_ENV": "test"}
     assert created.environment.port_names == ["WEB_PORT", "API_PORT"]
+
+
+def test_picked_repository_attaches_account_atomically_and_respects_explicit_removal(tmp_path):
+    projects = CodeProjectService(tmp_path / "coding")
+    existing = ProjectConnection(provider="linear", name="team", label="Issue tracker")
+    project = projects.create(ProjectCreateRequest(name="Product", connections=[existing], resources=[]))
+
+    def repo(name, account, picked=True):
+        return RepositoryResource(
+            id=name, name=name, source_url=f"https://github.com/example/{name}",
+            connector_name=account, use_connector_for_clone=picked,
+        )
+
+    resources = [repo("one", "team"), repo("two", "team"), repo("pasted", "personal", False)]
+    updated = projects.update(project.id, ProjectUpdateRequest(resources=resources))
+    assert updated.connections == [existing, ProjectConnection(provider="github", name="team", label="team")]
+    assert projects.get(project.id).resources == resources
+    projects.update(project.id, ProjectUpdateRequest(resources=resources, connections=[existing]))
+    assert projects.update(project.id, ProjectUpdateRequest(resources=resources[:1])).connections == [existing]
+    changed = projects.update(project.id, ProjectUpdateRequest(resources=[repo("one", "other")]))
+    assert changed.connections == [existing, ProjectConnection(provider="github", name="other", label="other")]
+
+
+def test_picked_repository_at_connection_limit_leaves_resources_intact(tmp_path):
+    projects = CodeProjectService(tmp_path / "coding")
+    connections = [ProjectConnection(provider="linear", name=f"team-{i}") for i in range(24)]
+    project = projects.create(ProjectCreateRequest(name="Product", connections=connections, resources=[]))
+    picked = RepositoryResource(
+        id="one", name="one", source_url="https://github.com/example/one",
+        connector_name="team", use_connector_for_clone=True,
+    )
+    with pytest.raises(ValidationError):
+        projects.update(project.id, ProjectUpdateRequest(resources=[picked]))
+    assert projects.get(project.id) == project
+
+
+def test_code_settings_preserves_a_suspended_picker_and_respects_an_explicit_opt_out(tmp_path):
+    projects = CodeProjectService(tmp_path / "coding")
+    row = {"id": "app", "name": "Application", "source_url": "https://github.com/example/app", "kind": "repository"}
+    project = projects.create(ProjectCreateRequest(
+        name="Product", resources=[{**row, "connector_name": "work", "use_connector_for_clone": True}],
+    ))
+
+    def save(**attrs):
+        edited = projects.update(project.id, ProjectUpdateRequest(resources=[{**row, **attrs}]))
+        return edited.resources[0]
+
+    assert save(connector_name=None).resume_connector_for_clone
+    # An older full-resource editor can round-trip the inactive flag without the resume field.
+    assert save(connector_name=None, use_connector_for_clone=False, default_branch="main").resume_connector_for_clone
+    resumed = save(connector_name="work")
+    assert resumed.use_connector_for_clone and not resumed.resume_connector_for_clone
+    assert save(connector_name=None).resume_connector_for_clone
+    # An editor that preserves unknown fields can change the account after reading a suspended snapshot.
+    resumed = save(connector_name="work", use_connector_for_clone=False, resume_connector_for_clone=True)
+    assert resumed.use_connector_for_clone and not resumed.resume_connector_for_clone
+    assert save(connector_name=None).resume_connector_for_clone
+    manual = save(connector_name="work", use_connector_for_clone=False)
+    assert not manual.use_connector_for_clone and not manual.resume_connector_for_clone
+    forged = save(connector_name=None, resume_connector_for_clone=True)
+    assert not forged.resume_connector_for_clone
 
 
 def test_project_update_preserves_typed_nested_settings(tmp_path: Path) -> None:
@@ -1008,3 +1086,586 @@ def test_project_rejects_multiple_folders_from_one_git_repository(tmp_path: Path
                 ],
             )
         )
+
+
+def test_an_update_accepts_an_imported_long_engine_or_model_only_if_unchanged(tmp_path):
+    from uuid import UUID
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.models.project import Project
+
+    service = CodeProjectService(tmp_path)
+    project = service.create(ProjectCreateRequest(name="Imported"))
+    existing = "legacy-" + "x" * 270
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        row = db.get(Project, UUID(project.id))
+        row.code_default_engine_id = existing
+        row.code_default_model = existing
+    updated = service.update(project.id, ProjectUpdateRequest(name="Renamed", default_engine_id=existing, default_model=existing))
+    assert updated.default_engine_id == updated.default_model == existing
+    with pytest.raises(ValueError, match="limited to 255"):
+        service.update(project.id, ProjectUpdateRequest(default_model=existing + "-new"))
+
+
+def test_setting_empty_resources_clears_the_live_folder_projection(tmp_path):
+    folder = tmp_path / "checkout"
+    folder.mkdir()
+    service = CodeProjectService(tmp_path)
+    project = service.create(ProjectCreateRequest(
+        name="Clear", folders=[ProjectFolder(id="src", name="Source", path=str(folder))],
+    ))
+    assert len(project.folders) == 1
+    service.update(project.id, ProjectUpdateRequest(resources=[]))
+    cleared = service.get(project.id)
+    assert cleared.resources == cleared.folders == []
+    assert folder.is_dir()
+
+
+def clone_request(*, parent: Path, source_url: str = "https://github.com/acme/app.git") -> RepositoryClone:
+    return RepositoryClone(id="app-1", source_url=source_url, parent_path=str(parent))
+
+
+def timed_out_git(*, args: tuple[str, ...]) -> WorkspaceError:
+    """The error GitRunner.run raises when Git runs past its timeout."""
+    cause = subprocess.TimeoutExpired(["git", *args], 900)
+    error = WorkspaceError(f"Git could not run: {cause}")
+    error.__cause__ = cause
+    return error
+
+
+def test_a_clone_makes_a_checkout_inside_the_picked_folder_and_answers_its_row(tmp_path: Path) -> None:
+    source = repository(tmp_path, "hello-world")
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+
+    row = CodeProjectService(tmp_path / "coding").clone_repository(
+        request=RepositoryClone(id="hello-world-1", source_url=str(source), parent_path=str(parent)),
+    )
+
+    checkout = parent / "hello-world"
+    assert isinstance(row, RepositoryResource)
+    assert (row.id, row.name, row.local_path, row.source_url) == (
+        "hello-world-1", "hello-world", str(checkout.resolve()), str(source),
+    )
+    assert row.default_branch == git(source, "symbolic-ref", "--short", "HEAD")
+    assert (checkout / "README.md").read_text(encoding="utf-8") == "hello-world\n"
+    assert sorted(path.name for path in parent.iterdir()) == ["hello-world"]
+
+
+def test_a_clone_of_an_empty_repository_answers_a_row_with_no_branch(tmp_path: Path) -> None:
+    source = tmp_path / "empty"
+    source.mkdir()
+    git(source, "init")
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+
+    row = CodeProjectService(tmp_path / "coding").clone_repository(
+        request=RepositoryClone(id="empty-1", source_url=str(source), parent_path=str(parent)),
+    )
+
+    assert isinstance(row, RepositoryResource)
+    assert (row.local_path, row.default_branch) == (str((parent / "empty").resolve()), None)
+
+
+def test_a_clone_never_writes_into_a_folder_that_already_exists(tmp_path: Path) -> None:
+    source = repository(tmp_path, "hello-world")
+    parent = tmp_path / "Projects"
+    existing = parent / "hello-world"
+    existing.mkdir(parents=True)
+    (existing / "notes.txt").write_text("mine", encoding="utf-8")
+
+    with pytest.raises(WorkspaceError, match="already exists"):
+        CodeProjectService(tmp_path / "coding").clone_repository(
+            request=RepositoryClone(id="hello-world-1", source_url=str(source), parent_path=str(parent)),
+        )
+
+    assert [path.name for path in existing.iterdir()] == ["notes.txt"]
+    assert sorted(path.name for path in parent.iterdir()) == ["hello-world"]
+
+
+def existing_checkout(*, parent: Path, origin: str) -> Path:
+    """A checkout already in the picked folder, cloned earlier from ``origin``."""
+    checkout = repository(parent, "app")
+    git(checkout, "remote", "add", "origin", origin)
+    return checkout
+
+
+def test_a_clone_answers_the_row_of_a_checkout_of_the_same_repository_already_there(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    checkout = existing_checkout(parent=parent, origin="git@github.com:Acme/App.git")
+    git(checkout, "switch", "-c", "feature/docs")
+    projects = CodeProjectService(tmp_path / "coding")
+    run = projects.workspaces.git.run
+
+    def run_without_cloning(cwd, *args, **kwargs):
+        assert args[0] != "clone", "an existing checkout of the repository is reused, not cloned again"
+        return run(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(projects.workspaces.git, "run", run_without_cloning)
+
+    row = projects.clone_repository(request=clone_request(parent=parent, source_url="https://github.com/acme/app/"))
+
+    assert isinstance(row, RepositoryResource)
+    assert (row.id, row.local_path, row.source_url, row.default_branch) == (
+        "app-1", str(checkout.resolve()), "git@github.com:Acme/App.git", "feature/docs",
+    )
+    assert sorted(path.name for path in parent.iterdir()) == ["app"]
+
+
+def test_a_clone_refuses_a_checkout_of_another_repository_already_there(tmp_path: Path) -> None:
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    existing_checkout(parent=parent, origin="https://github.com/someone-else/app.git")
+
+    with pytest.raises(WorkspaceError, match="already exists"):
+        CodeProjectService(tmp_path / "coding").clone_repository(request=clone_request(parent=parent))
+
+    assert sorted(path.name for path in parent.iterdir()) == ["app"]
+
+
+@pytest.mark.parametrize(("first", "second", "same"), [
+    ("git@github.com:Acme/App.git", "https://github.com/acme/app", True),
+    ("ssh://git@GitHub.com:22/acme/app.git", "https://github.com/acme/App/", True),
+    ("https://github.com/acme/app.git/", "https://github.com/acme/app", True),
+    ("https://github.com/acme/app", "https://github.com/acme/other", False),
+    ("https://github.com/acme/app", "https://gitlab.com/acme/app", False),
+    ("https://github.com/acme/app", "/Users/me/app", False),
+])
+def test_two_remotes_name_the_same_repository_whatever_their_transport_and_case(
+    first: str, second: str, same: bool,
+) -> None:
+    assert same_repository(first=first, second=second) is same
+    assert same_repository(first=second, second=first) is same
+
+
+def test_two_local_sources_name_the_same_repository_by_the_folder_they_resolve_to(tmp_path: Path) -> None:
+    source = repository(tmp_path, "app")
+    link = tmp_path / "link"
+    link.symlink_to(source, target_is_directory=True)
+
+    assert same_repository(first=str(source), second=f"{link}/")
+    assert same_repository(first=str(source), second=str(source / ".git"))
+    assert not same_repository(first=str(source), second=str(tmp_path / "other"))
+
+
+def test_a_failed_clone_answers_gits_reason_and_leaves_nothing_behind(tmp_path: Path) -> None:
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+
+    with pytest.raises(WorkspaceError, match="Could not clone missing: .*missing"):
+        CodeProjectService(tmp_path / "coding").clone_repository(
+            request=RepositoryClone(id="missing-1", source_url=str(tmp_path / "missing"), parent_path=str(parent)),
+        )
+
+    assert list(parent.iterdir()) == []
+
+
+def test_a_clone_refuses_a_parent_folder_that_is_not_there(tmp_path: Path) -> None:
+    source = repository(tmp_path, "hello-world")
+
+    with pytest.raises(WorkspaceError, match="Choose an available local folder"):
+        CodeProjectService(tmp_path / "coding").clone_repository(
+            request=RepositoryClone(id="hello-world-1", source_url=str(source), parent_path=str(tmp_path / "gone")),
+        )
+
+
+@pytest.mark.parametrize("parent_path", ["Projects", "./Projects"])
+def test_a_clone_refuses_a_relative_parent_folder(tmp_path: Path, monkeypatch, parent_path: str) -> None:
+    source = repository(tmp_path, "hello-world")
+    (tmp_path / "Projects").mkdir()
+    # The relative path names a real folder from the server's working folder, and is still refused.
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(WorkspaceError, match="Choose an available local folder"):
+        CodeProjectService(tmp_path / "coding").clone_repository(
+            request=RepositoryClone(id="hello-world-1", source_url=str(source), parent_path=parent_path),
+        )
+
+    assert list((tmp_path / "Projects").iterdir()) == []
+
+
+def test_a_clone_through_a_connection_uses_its_remote_and_follows_no_redirect(tmp_path: Path, monkeypatch) -> None:
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    projects = CodeProjectService(tmp_path / "coding")
+    calls: list[tuple[tuple[str, ...], dict[str, str] | None]] = []
+
+    def fake_run(_cwd, *args, environment=None, **_kwargs):
+        calls.append((args, environment))
+        return subprocess.CompletedProcess(args, 128, "", "fatal: repository not found")
+
+    monkeypatch.setattr(projects.workspaces.git, "run", fake_run)
+    credentials = GitPushCredentials(
+        remote_url="https://github.com/acme/app.git",
+        environment={
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/acme/app.git.extraHeader",
+            "GIT_CONFIG_VALUE_0": "Authorization: Basic dGVzdA==",
+        },
+    )
+
+    with pytest.raises(WorkspaceError, match="repository not found"):
+        projects.clone_repository(
+            request=RepositoryClone(
+                id="app-1", source_url="https://github.com/Acme/App", parent_path=str(parent),
+                connector_name="github-work",
+            ),
+            credentials=credentials,
+        )
+
+    [(args, environment)] = calls
+    assert args[:4] == ("clone", "--quiet", "--", "https://github.com/acme/app.git")
+    assert environment == {
+        **credentials.environment,
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_1": "http.followRedirects",
+        "GIT_CONFIG_VALUE_1": "false",
+    }
+
+
+def test_a_clone_through_an_account_keeps_its_token_out_of_the_checkout(tmp_path: Path) -> None:
+    source = repository(tmp_path, "app")
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    planted = base64.b64encode(b"x-access-token:ghs_plantedtoken").decode()
+    credentials = GitPushCredentials(
+        remote_url=str(source),
+        environment={
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/acme/app.git.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {planted}",
+        },
+    )
+
+    row = CodeProjectService(tmp_path / "coding").clone_repository(
+        request=clone_request(parent=parent, source_url="https://github.com/acme/app.git"), credentials=credentials,
+    )
+
+    assert isinstance(row, RepositoryResource) and row.source_url == str(source)
+    config = (parent / "app" / ".git" / "config").read_text(encoding="utf-8")
+    assert "extraHeader" not in config
+    assert "Authorization" not in config
+    assert planted not in config
+
+
+def test_a_clone_refuses_a_connection_remote_git_must_not_reach(tmp_path: Path, monkeypatch) -> None:
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    projects = CodeProjectService(tmp_path / "coding")
+    monkeypatch.setattr(projects.workspaces.git, "run", lambda *_args, **_kwargs: pytest.fail("Git must not run"))
+
+    with pytest.raises(WorkspaceError, match="HTTPS or SSH"):
+        projects.clone_repository(
+            request=clone_request(parent=parent),
+            credentials=GitPushCredentials(remote_url="http://github.com/acme/app.git", environment={}),
+        )
+
+    assert list(parent.iterdir()) == []
+
+
+def test_a_clone_past_its_timeout_answers_how_long_it_ran_and_leaves_nothing(tmp_path: Path, monkeypatch) -> None:
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    projects = CodeProjectService(tmp_path / "coding")
+
+    def slow_clone(_cwd, *args, **_kwargs):
+        (Path(args[-1]) / ".git").mkdir(parents=True)
+        raise timed_out_git(args=args)
+
+    monkeypatch.setattr(projects.workspaces.git, "run", slow_clone)
+
+    with pytest.raises(WorkspaceError) as refused:
+        projects.clone_repository(request=clone_request(parent=parent))
+
+    assert str(refused.value) == "Cloning app took longer than 15 minutes."
+    assert list(parent.iterdir()) == []
+
+
+# An empty folder is the case only the check before the rename catches: a
+# POSIX rename replaces an empty folder without an error.
+@pytest.mark.parametrize("contents", [{"notes.txt": "mine"}, {}])
+def test_a_clone_refuses_a_folder_that_appeared_while_git_ran(
+    tmp_path: Path, monkeypatch, contents: dict[str, str],
+) -> None:
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    projects = CodeProjectService(tmp_path / "coding")
+
+    def clone_while_the_user_makes_the_folder(_cwd, *args, **_kwargs):
+        (Path(args[-1]) / ".git").mkdir(parents=True)
+        (parent / "app").mkdir()
+        for name, text in contents.items():
+            (parent / "app" / name).write_text(text, encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(projects.workspaces.git, "run", clone_while_the_user_makes_the_folder)
+
+    with pytest.raises(WorkspaceError, match="already exists"):
+        projects.clone_repository(request=clone_request(parent=parent))
+
+    assert {path.name: path.read_text(encoding="utf-8") for path in (parent / "app").iterdir()} == contents
+    assert sorted(path.name for path in parent.iterdir()) == ["app"]
+
+
+def test_a_clone_that_cannot_be_moved_into_place_says_why(tmp_path: Path, monkeypatch) -> None:
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    projects = CodeProjectService(tmp_path / "coding")
+
+    def clone(_cwd, *args, **_kwargs):
+        (Path(args[-1]) / ".git").mkdir(parents=True)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def refuse_rename(_path, _target):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(projects.workspaces.git, "run", clone)
+    monkeypatch.setattr(Path, "rename", refuse_rename)
+
+    with pytest.raises(WorkspaceError) as refused:
+        projects.clone_repository(request=clone_request(parent=parent))
+
+    assert str(refused.value) == f"Could not move the clone into {parent.resolve() / 'app'}: Permission denied"
+    assert list(parent.iterdir()) == []
+
+
+def test_a_clone_removes_only_the_temporary_clones_a_quit_abandoned(tmp_path: Path) -> None:
+    source = repository(tmp_path, "app")
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    now = int(time.time())
+    abandoned = parent / f".app.cowork-clone-{now - project_service.CLONE_TIMEOUT_SECONDS - 301}-0a1b2c3d"
+    running = parent / f".other.cowork-clone-{now - 60}-4e5f6a7b"
+    lookalike = parent / f".notes.cowork-clone-{now - 100_000}-not-hex"
+    for folder in (abandoned, running, lookalike):
+        (folder / ".git").mkdir(parents=True)
+
+    CodeProjectService(tmp_path / "coding").clone_repository(
+        request=clone_request(parent=parent, source_url=str(source)),
+    )
+
+    assert sorted(path.name for path in parent.iterdir()) == sorted(["app", running.name, lookalike.name])
+
+
+def test_a_temporary_clone_that_cannot_be_removed_is_logged(tmp_path: Path, monkeypatch, caplog) -> None:
+    parent = tmp_path / "Projects"
+    abandoned = parent / f".app.cowork-clone-{int(time.time()) - 100_000}-0a1b2c3d"
+    (abandoned / ".git").mkdir(parents=True)
+    projects = CodeProjectService(tmp_path / "coding")
+    monkeypatch.setattr(project_service, "force_remove", lambda _path: None)
+    monkeypatch.setattr(
+        projects.workspaces.git, "run",
+        lambda _cwd, *args, **_kwargs: subprocess.CompletedProcess(args, 128, "", "fatal: repository not found"),
+    )
+
+    with caplog.at_level(logging.WARNING), pytest.raises(WorkspaceError, match="repository not found"):
+        projects.clone_repository(request=clone_request(parent=parent))
+
+    warnings = [
+        record for record in caplog.records
+        if record.name == project_service.__name__ and record.levelno == logging.WARNING
+    ]
+    assert [record.args[0] for record in warnings] == [abandoned.resolve()]
+
+
+class FakeGitProcess:
+    """Git's process as a stop sees it. Its kill sets ``killed``."""
+
+    # Popen's pid is never None; None gives terminate_descendants no tree to walk.
+    pid = None
+
+    def __init__(self) -> None:
+        self.killed = threading.Event()
+
+    def poll(self) -> int | None:
+        return -9 if self.killed.is_set() else None
+
+    def kill(self) -> None:
+        self.killed.set()
+
+
+def clone_in_thread(*, projects: CodeProjectService, request: RepositoryClone) -> tuple[threading.Thread, dict[str, str]]:
+    outcome: dict[str, str] = {}
+
+    def clone() -> None:
+        try:
+            projects.clone_repository(request=request)
+        except WorkspaceError as error:
+            outcome["error"] = str(error)
+
+    thread = threading.Thread(target=clone)
+    thread.start()
+    return thread, outcome
+
+
+def test_stopping_a_running_clone_ends_it_and_leaves_the_folder_empty(tmp_path: Path, monkeypatch) -> None:
+    from cowork.api.v1.endpoints import coding as endpoints
+
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    projects = CodeProjectService(tmp_path / "coding")
+    process = FakeGitProcess()
+    running = threading.Event()
+
+    def clone_until_killed(_cwd, *args, started, **_kwargs):
+        (Path(args[-1]) / ".git").mkdir(parents=True)
+        started(process)
+        running.set()
+        assert process.killed.wait(10)
+        return subprocess.CompletedProcess(args, -9, "", "")
+
+    monkeypatch.setattr(projects.workspaces.git, "run", clone_until_killed)
+    thread, outcome = clone_in_thread(projects=projects, request=clone_request(parent=parent))
+    assert running.wait(10)
+
+    with pytest.raises(WorkspaceError, match="already cloning app"):
+        projects.clone_repository(request=clone_request(parent=parent))
+    assert endpoints.stop_project_resource_clone("app-1") == CloneStop(stopped=True)
+    thread.join(10)
+
+    assert not thread.is_alive()
+    assert outcome == {"error": "Stopped cloning app."}
+    assert list(parent.iterdir()) == []
+    assert endpoints.stop_project_resource_clone("app-1") == CloneStop(stopped=False)
+
+
+def test_stopping_a_clone_that_is_not_running_answers_not_stopped() -> None:
+    from cowork.api.v1.endpoints import coding as endpoints
+
+    assert endpoints.stop_project_resource_clone("never-started") == CloneStop(stopped=False)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in clone runs a shell alias")
+def test_stopping_a_clone_ends_the_helpers_git_started(tmp_path: Path, monkeypatch) -> None:
+    """A helper that Git starts holds Git's output pipes. A stop that killed
+    Git alone would leave the clone's request waiting for the helper."""
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    projects = CodeProjectService(tmp_path / "coding")
+    run = projects.workspaces.git.run
+    running = threading.Event()
+
+    def clone_that_hangs_in_a_helper(cwd, *args, started, **_kwargs):
+        (Path(args[-1]) / ".git").mkdir(parents=True)
+
+        def record(started_process) -> None:
+            started(started_process)
+            running.set()
+
+        return run(cwd, "-c", "alias.hang=!sleep 60", "hang", check=False, timeout=120, started=record)
+
+    monkeypatch.setattr(projects.workspaces.git, "run", clone_that_hangs_in_a_helper)
+    thread, outcome = clone_in_thread(projects=projects, request=clone_request(parent=parent))
+    assert running.wait(10)
+    # Let the alias's shell start its sleep before the stop.
+    time.sleep(0.5)
+
+    assert project_service.stop_clone(clone_id="app-1")
+    thread.join(20)
+
+    assert not thread.is_alive()
+    assert outcome == {"error": "Stopped cloning app."}
+    assert list(parent.iterdir()) == []
+
+
+# Both ways: a name from a real URL that the folder must take, or None where
+# the name could leave the picked folder or is no folder name at all.
+CLONE_FOLDER_NAMES: list[tuple[str, str | None]] = [
+    ("https://github.com/octocat/Hello-World.git", "Hello-World"),
+    ("https://github.com/mindsdb/.github", ".github"),
+    ("git@github.com:octocat/Hello-World.git", "Hello-World"),
+    ("ssh://git@example.com:2222/team/app.v2.git", "app.v2"),
+    ("https://github.com/octocat/Hello-World/", "Hello-World"),
+    ("https://github.com/acme/app.git/", "app"),
+    ("/Users/me/Código", "Código"),
+    ("/Users/me/repo/.git", "repo"),
+    ("/Users/me/repo.git", "repo"),
+    ("/Users/me/My Project", "My Project"),
+    ("C:\\Users\\me\\work\\app", "app"),
+    ("https://dev.azure.com/org/proj/_git/My%20Repo", "My%20Repo"),
+    ("https://github.com/octocat/Hello-World.GIT", "Hello-World.GIT"),
+    ("https://github.com/acme/my_repo", "my_repo"),
+    ("https://github.com/acme/_private", "_private"),
+    ("https://gitlab.com/group/subgroup/project.git", "project"),
+    ("git@bitbucket.org:team/repo-name.git", "repo-name"),
+    ("https://github.com/vercel/next.js", "next.js"),
+    ("https://github.com/tpope/vim-fugitive.git", "vim-fugitive"),
+    ("https://github.com/acme/日本語", "日本語"),
+    ("https://example.com/team/..", None),
+    ("https://example.com/team/.", None),
+    ("https://example.com/team/-rf", None),
+    ("git@example.com:.git", None),
+    (".git", None),
+    ("https://example.com/team/what?.git", None),
+    ("/Users/me/star*repo", None),
+    ("/Users/me/pipe|repo", None),
+    ("/Users/me/bell\x07repo", None),
+    ("https://example.com/team/" + "a" * 300, None),
+    ("   ", None),
+]
+
+
+@pytest.mark.parametrize(("source_url", "name"), CLONE_FOLDER_NAMES)
+def test_a_clone_names_its_folder_as_git_clone_does_and_refuses_only_unsafe_names(
+    source_url: str, name: str | None,
+) -> None:
+    if name is None:
+        with pytest.raises(WorkspaceError, match="can't name a folder"):
+            clone_folder_name(source_url=source_url)
+    else:
+        assert clone_folder_name(source_url=source_url) == name
+
+
+@pytest.mark.parametrize("source_url", [
+    "ext::sh -c touch% /tmp/pwned",
+    "--upload-pack=touch /tmp/pwned",
+    "file:///private/repository",
+    "http://example.com/repository.git",
+    "https://token@example.com/repository.git",
+])
+def test_a_clone_request_refuses_unsafe_git_transports(source_url: str) -> None:
+    with pytest.raises(ValidationError, match="repository"):
+        RepositoryClone(id="repo", source_url=source_url, parent_path="/tmp")
+
+
+@pytest.mark.parametrize("connector_name", ["github-work", None])
+def test_a_github_pick_clones_through_the_picked_account_that_no_project_holds(
+    tmp_path: Path, monkeypatch, connector_name: str | None,
+) -> None:
+    from cowork.api.v1.endpoints import coding as endpoints
+
+    projects = CodeProjectService(tmp_path / "coding")
+    # The desktop's General Project is the only one, and it holds no account.
+    assert [connection for project in projects.list().items for connection in project.connections] == []
+    credentials = GitPushCredentials(remote_url="https://github.com/acme/app.git", environment={})
+    asked: list[dict[str, str]] = []
+    seen: dict[str, object] = {}
+
+    class Integrations:
+        def git_clone_credentials(self, *, repository_url: str, connection_name: str) -> GitPushCredentials:
+            asked.append({"repository_url": repository_url, "connection_name": connection_name})
+            return credentials
+
+    def clone_repository(*, request, credentials=None):
+        seen.update(request=request, credentials=credentials)
+        return RepositoryResource(id=request.id, name="app", source_url=request.source_url, local_path=str(tmp_path))
+
+    monkeypatch.setattr(projects, "clone_repository", clone_repository)
+    monkeypatch.setattr(endpoints, "_service", lambda: type("Service", (), {"projects": projects})())
+
+    endpoints.clone_project_resource(
+        RepositoryClone(
+            id="app-1", source_url="https://github.com/Acme/App", parent_path=str(tmp_path),
+            connector_name=connector_name,
+        ),
+        Integrations(),
+    )
+
+    if connector_name is None:
+        assert (asked, seen["credentials"]) == ([], None)
+    else:
+        assert asked == [{"repository_url": "https://github.com/Acme/App", "connection_name": "github-work"}]
+        assert seen["credentials"] is credentials

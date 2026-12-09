@@ -81,8 +81,9 @@ class Project(BaseSQLModel, table=True):
         sa_type=sa.JSON(none_as_null=True),  # type: ignore
         description="Code mode's playbook, as PlaybookReference",
     )
-    code_default_engine_id: str | None = Field(default=None, max_length=255, description="Code mode's default engine")
-    code_default_model: str | None = Field(default=None, max_length=255, description="Code mode's default model")
+    # SQLite preserves long imported identifiers; new requests still enforce the declared SQL width.
+    code_default_engine_id: str | None = Field(default=None, sa_type=sa.String(255), description="Code mode's default engine")
+    code_default_model: str | None = Field(default=None, sa_type=sa.String(255), description="Code mode's default model")
     code_default_reasoning_effort: str | None = Field(
         default=None, max_length=32, description="Code mode's default reasoning effort"
     )

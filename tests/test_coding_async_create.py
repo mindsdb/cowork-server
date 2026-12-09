@@ -38,6 +38,9 @@ from cowork.coding.service import CodingService
 from cowork.coding.workspace import WorkspaceError
 
 
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
+
+
 def hold_preparation(monkeypatch: pytest.MonkeyPatch, service: CodingService) -> tuple[threading.Event, threading.Event]:
     """Pause workspace preparation until the test releases it."""
     started, release = threading.Event(), threading.Event()
@@ -561,3 +564,36 @@ def measure_before_discard(monkeypatch: pytest.MonkeyPatch, service: CodingServi
 
     monkeypatch.setattr(service.workspaces, "discard_recovery", measure_then_discard)
 
+
+
+@pytest.mark.parametrize("prepare_fails", [False, True])
+def test_shutdown_during_preparation_preserves_the_interruption(tmp_path, monkeypatch, prepare_fails):
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    entered, release = threading.Event(), threading.Event()
+    complete = service.session_factory.complete
+
+    def held(*args, **kwargs):
+        # Pause immediately before either outcome is returned to the worker.
+        if not prepare_fails:
+            prepared = complete(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=5)
+        if prepare_fails:
+            raise RuntimeError("preparation failed")
+        return prepared
+
+    monkeypatch.setattr(service.session_factory, "complete", held)
+    created = create(service, repo)
+    assert entered.wait(timeout=3)
+    thread = service._running[created.id].thread
+    try:
+        assert service.prepare_shutdown() == 1
+    finally:
+        release.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert service.get_session(created.id).status == SessionStatus.interrupted
+    assert [event.title for event in service.events(created.id).items][-1] == "Task interrupted"
+    assert not engine.prompts

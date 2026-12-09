@@ -1,0 +1,384 @@
+"""Factory's standalone stdio MCP bridge. The shim runs this file with isolated Python."""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import hashlib
+import http.client
+import json
+import os
+import socket
+import stat
+import struct
+import sys
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from functools import cache
+from pathlib import Path
+from typing import BinaryIO
+
+# A 2 MiB Library body can use six JSON bytes per control character on input,
+# and seven in a tool's JSON text nested in the JSON-RPC reply.
+MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+CONNECT_SECONDS = 30.0
+MAX_IN_FLIGHT = 8
+QUESTION_RECEIPTS_SUPPORTED = "X-Cowork-MCP-Question-Receipts"
+QUESTION_RECEIPT_HEADER = "X-Cowork-MCP-Receipt"
+QUESTION_DELIVERED = "notifications/cowork/question-delivered"
+QUESTION_DISCONNECTED = "notifications/cowork/question-disconnected"
+# Mirrored by the desktop hook helper. Darwin's sockaddr_un reserves a byte for NUL.
+SOCKET_PATH_BYTES = 104
+SOCKET_NAME = "cowork.sock"
+SOCKET_POINTER = "cowork.sock.path"
+
+
+def shim_interpreter() -> tuple[str, str, str]:
+    """The interpreter argv the installed shim execs before its path and session folder."""
+    return sys.executable, "-I", "-S"
+
+
+@cache
+def _getpeereid():
+    # Python's macOS socket wrapper does not export getpeereid(3).
+    function = ctypes.CDLL(None, use_errno=True).getpeereid
+    function.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+    function.restype = ctypes.c_int
+    return function
+
+
+def peer_uid(peer: socket.socket) -> int:
+    if sys.platform == "darwin":
+        uid, gid = ctypes.c_uint(), ctypes.c_uint()
+        if _getpeereid()(peer.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return uid.value
+    credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+    return struct.unpack("iII", credentials)[1]
+
+
+def read_token_bytes(folder: Path) -> bytes:
+    path = folder / "tokens.json"
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+        raise ValueError("invalid token file")
+    if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        raise ValueError("invalid token file")
+    with path.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("token file changed")
+        data = stream.read(16385)
+    if len(data) > 16384:
+        raise ValueError("invalid token file")
+    return data
+
+
+def scoped_token(tokens: dict, expected_digest: str | None) -> str:
+    if not isinstance(tokens, dict):
+        raise ValueError("invalid token bundle")
+    value = tokens.get("mcp")
+    if not isinstance(value, str) or not value.isascii() or not value.isprintable() or not value.strip():
+        raise ValueError("invalid token")
+    # A hosted bridge can keep reading its session folder during a handoff to an engine.
+    if tokens.get("runtime_owned") and expected_digest is None:
+        raise ValueError("an engine credential requires its launch fingerprint")
+    if expected_digest is not None and hashlib.sha256(value.encode("ascii")).hexdigest() != expected_digest:
+        raise ValueError("the engine credential has changed")
+    return value
+
+
+def _socket_path(*, factory: Path) -> Path:
+    # Match the listener and desktop hook: measure the launch path as supplied,
+    # including any alias such as /tmp, before considering a pointer file.
+    path = factory / SOCKET_NAME
+    if len(os.fsencode(path)) < SOCKET_PATH_BYTES:
+        return path
+    with (factory / SOCKET_POINTER).open("rb") as stream:
+        pointer = stream.read(4097).removesuffix(b"\n")
+    path = Path(os.fsdecode(pointer))
+    if not path.is_absolute() or b"\n" in pointer or len(pointer) >= SOCKET_PATH_BYTES:
+        raise ValueError("invalid socket path")
+    return path
+
+
+class RelayError(Exception):
+    """A transport failure safe to report to the stdio client."""
+
+
+class LostResponse(RelayError):
+    """Dispatch may have succeeded, but its result did not arrive."""
+
+
+class HttpRefusal(RelayError):
+    def __init__(self, *, status: int) -> None:
+        super().__init__(f"Cowork MCP returned HTTP {status}")
+        self.status = status
+
+
+def _connect(*, factory: Path, deadline: float) -> socket.socket:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Cowork MCP connection timed out")
+        peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            peer.settimeout(remaining)
+            peer.connect(os.fspath(_socket_path(factory=factory)))
+            # A second account can claim a short socket path while the sidecar restarts.
+            if peer_uid(peer) != os.geteuid():
+                raise PermissionError("unexpected socket owner")
+            # The reconnect deadline ends at dispatch. A tool may wait for the user's answer.
+            peer.settimeout(None)
+            return peer
+        except OSError as error:
+            peer.close()
+            remaining = deadline - time.monotonic()
+            if error.errno not in {errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET} or remaining <= 0:
+                raise
+            time.sleep(min(0.1, remaining))
+        except BaseException:
+            peer.close()
+            raise
+
+
+def _token(*, folder: Path, expected_digest: str | None) -> str:
+    return scoped_token(json.loads(read_token_bytes(folder)), expected_digest)
+
+
+def _unix_transport(folder: Path, expected_digest: str | None, deadline: float):
+    token = _token(folder=folder, expected_digest=expected_digest)
+    return token, _connect(factory=folder.parent.parent, deadline=deadline)
+
+
+def _relay(*, folder: Path, body: bytes, expected_digest: str | None, deadline: float, transport,
+           client_id: str, started_at: str | None = None, retry: bool = False) -> tuple[bytes, str | None]:
+    # Connect before sending. A lost response to a dispatched tool call is ambiguous:
+    # replaying the call could perform the operation twice.
+    token, stream = transport(folder, expected_digest, deadline)
+    connection = http.client.HTTPConnection("localhost")
+    connection.auto_open = False
+    connection.sock = stream
+    try:
+        headers = {
+            "X-Cowork-MCP-Token": token, "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "X-Cowork-MCP-Client": client_id, QUESTION_RECEIPTS_SUPPORTED: "1",
+        }
+        if started_at is not None:
+            headers["X-Cowork-MCP-Started-At"] = started_at
+        if retry:
+            headers["X-Cowork-MCP-Retry"] = "1"
+        connection.request("POST", "/mcp", body=body, headers=headers)
+        response = connection.getresponse()
+        if not 200 <= response.status < 300:
+            raise HttpRefusal(status=response.status)
+        result = response.read(MAX_MESSAGE_BYTES + 1)
+        if len(result) > MAX_MESSAGE_BYTES:
+            raise RelayError("Cowork MCP response is too large")
+        if response.length:
+            # HTTPResponse.read(limit) can return early on EOF without raising IncompleteRead.
+            raise LostResponse("Cowork MCP response was incomplete")
+        return result, response.getheader(QUESTION_RECEIPT_HEADER)
+    except (ConnectionError, http.client.IncompleteRead) as error:
+        raise LostResponse("Cowork MCP response was lost") from error
+    finally:
+        connection.close()
+
+
+def _error(*, request_id: int | str | None, code: int, message: str) -> bytes:
+    return json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}).encode()
+
+
+class Message:
+    """A stdio message and the fields needed to route its reply."""
+
+    def __init__(self, *, body: bytes) -> None:
+        data = json.loads(body)
+        fields = data if isinstance(data, dict) else {}
+        self.receipt: str | None = None
+        self.body = body
+        self.method = fields.get("method")
+        self.notification = "method" in fields and "id" not in fields
+        request_id = fields.get("id")
+        self.request_id = request_id if type(request_id) in (int, str) else None
+        params = fields.get("params")
+        self.question = (self.method == "tools/call" and self.request_id is not None
+                         and isinstance(params, dict) and params.get("name") == "ask_user")
+        # The client's tool timeout includes queuing, dispatch and any reconnect.
+        self.started_at = f"{time.time():.6f}" if self.question else None
+        target = params.get("requestId") if isinstance(params, dict) else None
+        self.cancel_id = target if (self.notification and self.method == "notifications/cancelled"
+                                    and type(target) in (str, int)) else None
+
+    def transport_error(self, message: str) -> bytes:
+        return b"" if self.notification else _error(request_id=self.request_id, code=-32000, message=message)
+
+    def exchange(self, *, folder: Path, expected_digest: str | None, deadline: float, client_id: str,
+                 cancelled: threading.Event | None = None, transport=_unix_transport) -> bytes:
+        try:
+            try:
+                result, receipt = _relay(folder=folder, transport=transport, body=self.body, expected_digest=expected_digest,
+                                         client_id=client_id, started_at=self.started_at, deadline=deadline)
+            except (LostResponse, HttpRefusal) as error:
+                # A graceful sidecar shutdown can send HTTP 500 as it cancels held handlers.
+                if not self.question or (isinstance(error, HttpRefusal) and error.status not in {500, 503}):
+                    raise
+                # Only the question broker recognizes this identity after a restart.
+                # It checks the prior card before admitting one replacement.
+                deadline = time.monotonic() + CONNECT_SECONDS
+                while True:
+                    if cancelled is not None and cancelled.is_set():
+                        raise RelayError("Cowork MCP question was cancelled")
+                    try:
+                        result, receipt = _relay(folder=folder, transport=transport, body=self.body, expected_digest=expected_digest,
+                                                 client_id=client_id, started_at=self.started_at, deadline=deadline, retry=True)
+                        break
+                    except (LostResponse, HttpRefusal) as failure:
+                        # Main re-registers a running tab after the new socket starts.
+                        if isinstance(failure, HttpRefusal) and failure.status not in {401, 500, 503}:
+                            raise
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise
+                        time.sleep(min(0.1, remaining))
+            if self.notification:
+                return b""
+            parsed = json.loads(result)
+            if self.question and receipt is not None:
+                if not isinstance(parsed, dict) or parsed.get("id") != self.request_id or "result" not in parsed:
+                    raise RelayError("Cowork MCP question response did not match its request")
+                self.receipt = receipt
+            # HTTP permits formatting line breaks. MCP stdio requires one line per message.
+            if b"\n" in result or b"\r" in result:
+                return json.dumps(parsed, separators=(",", ":")).encode()
+            return result
+        except (OSError, ValueError, http.client.HTTPException, RelayError, RecursionError) as error:
+            message = str(error) if isinstance(error, RelayError) else "Cowork MCP transport unavailable"
+            return self.transport_error(message)
+
+
+def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: str | None = None,
+         transport=_unix_transport) -> None:
+    slots = threading.BoundedSemaphore(MAX_IN_FLIGHT)
+    output_lock = threading.Lock()
+    handshake: threading.Event | None = None
+    client_id = uuid.uuid4().hex
+    pending: dict[int | str, threading.Event] = {}
+    pending_lock = threading.Lock()
+
+    def write(result: bytes) -> None:
+        if result:
+            with output_lock:
+                output.write(result + b"\n")
+                output.flush()
+
+    def notify(method: str, request_id: int | str, **extra: str) -> None:
+        body = json.dumps({"jsonrpc": "2.0", "method": method, "params": {"requestId": request_id, **extra}}).encode()
+        deadline = time.monotonic() + CONNECT_SECONDS
+        while True:
+            try:
+                _relay(folder=folder, body=body, expected_digest=expected_digest, deadline=deadline, transport=transport,
+                       client_id=client_id)
+                return
+            except (OSError, ValueError, http.client.HTTPException, RelayError) as failure:
+                if isinstance(failure, HttpRefusal) and failure.status not in {401, 500, 503}:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(0.1, remaining))
+
+    def dispatch(message: Message, deadline: float, after: threading.Event | None, done: threading.Event | None,
+                 cancelled: threading.Event | None = None) -> None:
+        try:
+            if after is not None and not after.wait(max(0.0, deadline - time.monotonic())):
+                write(message.transport_error("Cowork MCP initialization timed out"))
+            else:
+                result = message.exchange(folder=folder, expected_digest=expected_digest, deadline=deadline,
+                                          client_id=client_id, cancelled=cancelled, transport=transport)
+                if message.question and message.receipt:
+                    # Serialize the stdout flush with EOF/cancellation. After a successful
+                    # flush, disconnect can no longer withdraw this delivery.
+                    assert cancelled is not None and message.request_id is not None
+                    with pending_lock:
+                        if cancelled.is_set():
+                            return
+                        try:
+                            write(result)
+                        except OSError:
+                            cancelled.set()
+                            control.submit(notify, QUESTION_DISCONNECTED, message.request_id)
+                            return
+                        pending.pop(message.request_id, None)
+                    notify(QUESTION_DELIVERED, message.request_id, receipt=message.receipt)
+                else:
+                    write(result)
+        finally:
+            if done is not None:
+                done.set()
+            if cancelled is not None:
+                with pending_lock:
+                    if pending.get(message.request_id) is cancelled:
+                        pending.pop(message.request_id, None)
+            slots.release()
+
+    # Cancellations must reach the sidecar even when every ordinary slot holds a question.
+    with ThreadPoolExecutor(max_workers=MAX_IN_FLIGHT) as workers, ThreadPoolExecutor(max_workers=1) as control:
+        while line := source.readline(MAX_MESSAGE_BYTES + 2):
+            deadline = time.monotonic() + CONNECT_SECONDS
+            body = line.removesuffix(b"\n").removesuffix(b"\r")
+            if len(body) > MAX_MESSAGE_BYTES:
+                while line and not line.endswith(b"\n"):
+                    line = source.readline(MAX_MESSAGE_BYTES + 2)
+                write(_error(request_id=None, code=-32600, message="MCP message is too large"))
+                continue
+            try:
+                message = Message(body=body)
+            except (ValueError, RecursionError):
+                write(_error(request_id=None, code=-32700, message="Invalid JSON"))
+                continue
+            if message.cancel_id is not None:
+                with pending_lock:
+                    target = pending.get(message.cancel_id)
+                    if target is not None and not target.is_set():
+                        target.set()
+                        control.submit(notify, "notifications/cancelled", message.cancel_id)
+                continue
+            if not slots.acquire(blocking=False):
+                write(message.transport_error("Cowork MCP is busy"))
+                continue
+            # Preserve initialize -> initialized -> subsequent requests even when stdin is pipelined.
+            after = handshake
+            done = None
+            if message.method in ("initialize", "notifications/initialized"):
+                done = threading.Event()
+                handshake = done
+            cancelled = None
+            if message.question:
+                with pending_lock:
+                    if message.request_id in pending:
+                        slots.release()
+                        write(message.transport_error("Cowork MCP request ID is already in use"))
+                        continue
+                    cancelled = threading.Event()
+                    pending[message.request_id] = cancelled
+            workers.submit(dispatch, message, deadline, after, done, cancelled)
+
+        # EOF closes the stdio session even when the harness sends no cancellation.
+        with pending_lock:
+            for request_id, flag in pending.items():
+                if not flag.is_set():
+                    flag.set()
+                    control.submit(notify, QUESTION_DISCONNECTED, request_id)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) not in (2, 3):
+        sys.exit("usage: cowork-mcp SESSION_FOLDER [ENGINE_TOKEN_SHA256]")
+    main(
+        folder=Path(sys.argv[1]), expected_digest=sys.argv[2] if len(sys.argv) >= 3 else None,
+        source=sys.stdin.buffer, output=sys.stdout.buffer,
+    )

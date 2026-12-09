@@ -1,0 +1,203 @@
+"""Shipped picks and the opening that the Start box shows for a kind of work."""
+
+import logging
+import re
+from collections.abc import Sequence
+from functools import cached_property
+from typing import get_args
+from uuid import UUID, uuid4
+
+from pydantic import ValidationError
+from sqlalchemy import or_
+from sqlmodel import Session, col, select
+
+from cowork.coding.project_models import canonical_model_id
+from cowork.coding.reasoning import advertised_levels
+from cowork.common.settings.user_settings import Provider, inference_api_key_str
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.factory.ask_records import Harness
+from cowork.factory.contract import MODEL_ID_PATTERN, ClaudeStartEffort, StartHarness
+from cowork.factory.events import HarnessPick
+from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS, DefaultFamily, KindOfWorkPick, KindPickWrite, StartPrefill
+from cowork.factory.models import KindOfWorkRow, KindOfWorkSeedRow, UserDefaultPickRow
+from cowork.factory.work_item_contracts import WorkKind
+from cowork.factory.write_path import write_transaction
+from cowork.services.projects import ProjectService
+from cowork.services.providers import cached_minds_models
+from cowork.services.settings import SettingService
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_FAMILY: dict[Harness, DefaultFamily] = {
+    "claude_code": "claude_code", "codex_engine": "codex", "codex_tab": "codex", "anton": "anton",
+}
+
+
+def _claude(model: str, effort: str, *, auto: bool = False, ultracode: bool = False) -> HarnessPick:
+    return HarnessPick(harness="claude_code", launch_mode="own_login", model=model, effort=effort,
+                       mode="auto" if auto else "manual", ultracode=ultracode)
+
+
+def _codex(effort: str, *, auto: bool = False) -> HarnessPick:
+    return HarnessPick(harness="codex_engine", model="gpt-sol-6-1", effort=effort, mode="auto" if auto else "manual")
+
+
+_OPUS = "claude-opus-5-5"
+_SONNET = "claude-sonnet-5-5"
+SHIPPED_PICKS: dict[WorkKind, HarnessPick] = {
+    "feature": _claude(_OPUS, "high"),
+    "small_fix": _claude(_SONNET, "medium"),
+    "debug": _claude(_OPUS, "xhigh"),
+    "pr_review": _codex("high"),
+    "refactor": _claude(_OPUS, "high"),
+    "tests": _codex("medium", auto=True),
+    "docs": _claude(_SONNET, "low", auto=True),
+    "dependency_update": _codex("low", auto=True),
+    "security": _claude(_OPUS, "max"),
+    "ops": _claude(_SONNET, "medium"),
+    "architecture": _claude(_OPUS, "xhigh", ultracode=True),
+    "general": HarnessPick(harness="anton", model=_SONNET, effort="medium", mode="manual"),
+}
+
+
+def seed_kind_of_work(*, db_uri: str, owner: str) -> None:
+    """One transaction installs this user's rows and records that they received them."""
+    with write_transaction(db_uri=db_uri) as session:
+        _ensure_seed(session=session, owner=owner)
+
+
+def _ensure_seed(*, session: Session, owner: str) -> None:
+    if session.get(KindOfWorkSeedRow, owner) is not None:
+        return
+    session.add(KindOfWorkSeedRow(owner_user_id=owner))
+    for kind, pick in SHIPPED_PICKS.items():
+        session.add(KindOfWorkRow(id=str(uuid4()), owner_user_id=owner, work_kind=kind, **pick.model_dump()))
+
+
+def kind_row_for_edit(
+    *, session: Session, owner: str, project_id: UUID | None, work_kind: WorkKind,
+) -> KindOfWorkRow | None:
+    """Find only the row the editor selected, including on an owner's first write."""
+    if project_id is not None:
+        ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
+    _ensure_seed(session=session, owner=owner)
+    return session.exec(select(KindOfWorkRow).where(
+        KindOfWorkRow.owner_user_id == owner,
+        KindOfWorkRow.project_id == (str(project_id) if project_id else None),
+        KindOfWorkRow.work_kind == work_kind,
+    )).one_or_none()
+
+
+def save_kind_of_work(
+    *, session: Session, owner: str, project_id: UUID | None, work_kind: WorkKind, pick: KindPickWrite | HarnessPick,
+) -> KindOfWorkPick:
+    row = kind_row_for_edit(session=session, owner=owner, project_id=project_id, work_kind=work_kind)
+    if row is None:
+        row = KindOfWorkRow(id=str(uuid4()), owner_user_id=owner, project_id=str(project_id) if project_id else None,
+                            work_kind=work_kind, **pick.model_dump())
+        session.add(row)
+    else:
+        row.sqlmodel_update(pick.model_dump())
+    return KindOfWorkPick.model_validate(row, from_attributes=True)
+
+
+def list_kind_of_work(
+    *, session: Session, owner: str, project_id: str | None, work_kind: WorkKind | None = None,
+) -> list[KindOfWorkPick]:
+    """List user rows before this project's overrides, within a single snapshot."""
+    scope = col(KindOfWorkRow.project_id)
+    query = select(KindOfWorkRow).where(
+        KindOfWorkRow.owner_user_id == owner, or_(scope.is_(None), scope == project_id),
+    )
+    if work_kind is not None:
+        query = query.where(KindOfWorkRow.work_kind == work_kind)
+    rows = session.exec(query.order_by(scope.is_not(None), KindOfWorkRow.work_kind))
+    picks = []
+    for row in rows:
+        try:
+            picks.append(KindOfWorkPick.model_validate(row, from_attributes=True))
+        except ValidationError as error:
+            fields = ", ".join(".".join(map(str, issue["loc"])) for issue in error.errors(include_input=False))
+            logger.warning("Skipping invalid kind-of-work row %s (fields: %s)", row.id, fields)
+    return picks
+
+
+class EngineStartEfforts:
+    """The Codex engine efforts Settings can save and Start can use in this transaction."""
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    @cached_property
+    def _catalog(self):
+        settings = SettingService(self.session, LOCAL_SCOPE).load()
+        levels = cached_minds_models(settings.minds_url, api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD))
+        return settings.coding_agent_model, levels
+
+    def offers(self, model: str | None, effort: str | None) -> bool:
+        if effort is None:
+            return True
+        if effort not in CODEX_START_EFFORTS:
+            return False
+        default_model, levels = self._catalog
+        offered = advertised_levels(canonical_model_id(model or default_model), levels)
+        return offered is None or effort in offered
+
+
+def resolve_start_prefill(
+    *, session: Session, owner: str, project_id: str | None, work_kind: WorkKind,
+    harness: Harness | None = None, supported_harnesses: Sequence[Harness] = get_args(StartHarness),
+    user_default: HarnessPick | None = None, fallback_harness: Harness | None = None,
+) -> StartPrefill:
+    """Choose the first launchable pick. A harness selection narrows every source to that harness."""
+    if not supported_harnesses or (harness is not None and harness not in supported_harnesses):
+        raise ValueError("This Start box cannot launch the selected harness")
+    engine_efforts = EngineStartEfforts(session)
+
+    def available(pick: HarnessPick) -> bool:
+        if pick.harness not in supported_harnesses or (harness is not None and harness != pick.harness):
+            return False
+        if pick.model is not None and re.fullmatch(MODEL_ID_PATTERN, pick.model) is None:
+            return False
+        if pick.harness == "claude_code":
+            return pick.launch_mode == "own_login" and (pick.effort is None or pick.effort in get_args(ClaudeStartEffort))
+        if pick.harness == "codex_engine" and not engine_efforts.offers(pick.model, pick.effort):
+            return False
+        return pick.launch_mode is None and not pick.ultracode
+
+    rows = list_kind_of_work(session=session, owner=owner, project_id=project_id, work_kind=work_kind)
+    for row in reversed(rows):
+        if available(row):
+            # Settings retains the kind's starting mode. The current first-agent go is always Manual.
+            pick = HarnessPick.model_validate({**row.model_dump(), "mode": "manual"})
+            return StartPrefill(prefill=pick, prefill_source="kind_of_work_table")
+
+    default = user_default if user_default is not None and available(user_default) else None
+    if fallback_harness not in supported_harnesses:
+        # Without an available hand-off harness, use the first family shown in Settings.
+        fallback_harness = min(supported_harnesses, key=lambda item: get_args(DefaultFamily).index(_DEFAULT_FAMILY[item]))
+    selected = harness or (default.harness if default else fallback_harness)
+    if selected == "codex_engine" and project_id is not None:
+        project = ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(UUID(project_id))
+        # Unset SQL columns must fall through. Code mode's serialization supplies a model even for NULL.
+        # A Code Project can carry a legacy alias or a model ID outside the Start request's grammar.
+        model = canonical_model_id(project.code_default_model) if project.code_default_model else None
+        if model is not None and re.fullmatch(MODEL_ID_PATTERN, model) is None:
+            model = None
+        effort = project.code_default_reasoning_effort
+        if not engine_efforts.offers(model, effort):
+            effort = None
+        if model is not None or effort is not None:
+            pick = HarnessPick(harness=selected, model=model, effort=effort, mode="manual")
+            return StartPrefill(prefill=pick, prefill_source="project_default")
+    if default is None:
+        stored = session.get(UserDefaultPickRow, (owner, _DEFAULT_FAMILY[selected]))
+        if stored is not None and (stored.model is not None or stored.effort is not None or stored.ultracode):
+            candidate = HarnessPick(harness=selected, launch_mode="own_login" if selected == "claude_code" else None,
+                                    model=stored.model, effort=stored.effort, ultracode=stored.ultracode, mode="manual")
+            if available(candidate):
+                default = candidate
+    if default is not None:
+        return StartPrefill(prefill=default.model_copy(update={"mode": "manual"}), prefill_source="user_default")
+    pick = HarnessPick(harness=selected, launch_mode="own_login" if selected == "claude_code" else None, mode="manual")
+    return StartPrefill(prefill=pick, prefill_source="harness_default")

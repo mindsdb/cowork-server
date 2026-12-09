@@ -20,6 +20,9 @@ from anton.core.memory.hippocampus import writer_lock_name
 from cowork.common.paths import (
     PinnedDir,
     O_NOFOLLOW,
+    O_NONBLOCK,
+    dir_atomic_write,
+    dir_fsync,
     dir_lstat,
     dir_open,
     dir_scandir,
@@ -30,6 +33,7 @@ from cowork.common.paths import (
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope, scoped_user_storage_root
+from cowork.factory.memory_slot_files import slot_file_text, slot_version_bytes, version_folder
 from cowork.harnesses.memory.policy import memory_shared
 from cowork.harnesses.memory.registry import MemorySlot, SLOT_REGISTRY
 
@@ -58,6 +62,30 @@ _LOCK_RETRY_SECONDS = 0.05
 
 class MemorySlotBusyError(TimeoutError):
     """A memory slot's writer lock was not free within MEMORY_SLOT_LOCK_TIMEOUT."""
+
+
+@contextmanager
+def _slot_writer(*, root: PinnedDir, name: str, wait: bool = True) -> Iterator[None]:
+    """Take Anton's writer lock for Factory's version writer.
+
+    It takes the same lock file as ``MemoryStore._writer_lock``, which
+    ``write``, ``restore_exact`` and ``delete`` use, but with no time bound:
+    ``wait=False`` fails at once, so a publication answers 503 rather than
+    waiting, and ``wait=True`` blocks for a migration.
+    """
+    if os.name == "nt":
+        yield
+        return
+    import fcntl
+
+    descriptor = dir_open(root, writer_lock_name(name), os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError("Memory slot writer lock is unavailable")
+        fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def _undo_text_mode_double_cr(text: str) -> str:
@@ -151,10 +179,7 @@ class MemoryStore:
     def read(self, slot_id: MemorySlot | str) -> str:
         name = self._filename(slot_id)
         try:
-            with self._root_fd(create=False) as root:
-                sfd = dir_open(root, name, os.O_RDONLY | O_NOFOLLOW)
-                with open(sfd, encoding="utf-8", newline="") as f:
-                    raw = f.read()
+            raw = slot_file_text(self, name)
             # Universal newlines, as ``newline=None`` would have applied, with
             # the legacy \r\r\n read as one break (see _undo_text_mode_double_cr).
             return _LINE_BREAK.sub("\n", raw)
@@ -172,15 +197,36 @@ class MemoryStore:
         """
         name = self._filename(slot_id)
         try:
-            with self._root_fd(create=False) as root:
-                sfd = dir_open(root, name, os.O_RDONLY | O_NOFOLLOW)
-                # Keep valid legacy newline bytes intact for an exact
-                # compensation snapshot. ``newline=None`` would translate
-                # CRLF to LF before ``restore_exact`` can put it back.
-                with open(sfd, encoding="utf-8", newline="") as f:
-                    return True, _undo_text_mode_double_cr(f.read())
+            return True, _undo_text_mode_double_cr(slot_file_text(self, name))
         except FileNotFoundError:
             return False, ""
+
+    def read_version_bytes(self, *, slot: MemorySlot, limit: int) -> bytes | None:
+        """Capture the exact file for versioning. Only absence means no file."""
+        return slot_version_bytes(self, self._filename(slot), limit)
+
+    @contextmanager
+    def version_writer(self, *, slot: MemorySlot, wait: bool = False) -> Iterator[None]:
+        """Keep an Anton or Cowork writer out of Factory's compare-and-replace."""
+        name = self._filename(slot)
+        with version_folder(self, create=True) as root, _slot_writer(root=root, name=name, wait=wait):
+            yield
+
+    def publish_version_bytes(self, *, slot: MemorySlot, body: bytes | None, create_only: bool = False) -> None:
+        """Publish the committed bytes, refusing to replace a newly occupied slot on first Save."""
+        if create_only and body is None:
+            raise ValueError("A create-only publication requires file content")
+        name = self._filename(slot)
+        with version_folder(self, create=True) as root:
+            if body is None:
+                try:
+                    dir_unlink(root, name)
+                except FileNotFoundError:
+                    pass
+                else:
+                    dir_fsync(root)
+            else:
+                dir_atomic_write(root, name, content=body, mode=0o600, create_only=create_only)
 
     def read_state(self, slot_id: MemorySlot | str) -> SlotRead:
         """Classify a slot instead of failing when it cannot be read.

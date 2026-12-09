@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from tests.support.coding.service_fakes import (
     CREDS,
     copy_folders_without_git,
     FakeEngine,
+    FakeSession,
     git,
     repository,
     service_with,
@@ -32,7 +34,10 @@ from tests.support.coding.service_fakes import (
 )
 
 from cowork.coding.engines.base import SteerOutcome
+from cowork.coding.session_factory import FactoryTaskWorkspace
+from cowork.coding.engines.codex_events import map_codex_notification
 from cowork.coding.contracts import (
+    CancelTurnRequest,
     CodingEvent,
     CodingSession,
     DeliveryRecord,
@@ -47,6 +52,7 @@ from cowork.coding.contracts import (
     SessionUpdateRequest,
     SourceContext,
     TaskCapabilities,
+    TaskWorkspace,
     TerminalPage,
     TerminalStatus,
     TerminalTab,
@@ -91,6 +97,9 @@ from cowork.coding import service as coding_service_module
 from cowork.coding.store import CodingStore
 from cowork.coding.turns import EventBuffer, finish_turn, mark_running, terminal_status
 from cowork.coding.workspace import WorkspaceError
+
+
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
 
 
 def test_event_buffer_preserves_terminal_phase_when_coalescing_deltas() -> None:
@@ -188,15 +197,59 @@ def stored_local_session(tmp_path: Path, status: SessionStatus) -> CodingSession
     return session
 
 
+@pytest.mark.parametrize("during_open", [False, True], ids=["idle", "during-open"])
+def test_disconnect_retires_only_its_runtime_credentials(tmp_path, monkeypatch, during_open):
+    from cowork import capability_tokens
+
+    task = stored_local_session(tmp_path, SessionStatus.completed).model_copy(update={"skill_roots": []})
+    engine = FakeEngine()
+    manager = service_with(tmp_path, engine).runtimes
+    opened = []
+    open_session = engine.open_session
+
+    def tracked_open(**kwargs):
+        runtime = open_session(**kwargs)
+        opened.append((runtime, kwargs["on_closed"], kwargs["config"].inference_api_key))
+        if during_open and len(opened) == 1:
+            runtime.close()
+        return runtime
+
+    monkeypatch.setattr(engine, "open_session", tracked_open)
+    if during_open:
+        with pytest.raises(RuntimeError, match="disconnected during startup"):
+            manager.open(task, CREDS)
+    else:
+        runtime = manager.open(task, CREDS)
+        assert capability_tokens.verify(token=opened[0][2], purpose="inference") is not None
+        runtime.close()
+
+    old, notify_closed, old_token = opened[0]
+    assert capability_tokens.verify(token=old_token, purpose="inference") is None
+    replacement = manager.open(task, CREDS)
+    notify_closed(old)
+    assert manager.open(task, CREDS) is replacement
+    assert capability_tokens.verify(token=opened[1][2], purpose="inference") is not None
+
+
 def test_concurrent_first_requests_share_one_coding_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cowork.factory import engine_mcp
+
     built: list[object] = []
+    stores: list[str] = []
+
+    def desktop_store() -> str:
+        uri = "sqlite:///factory.db"
+        stores.append(uri)
+        return uri
 
     class SlowService:
-        def __init__(self, _root: Path) -> None:
+        def __init__(self, _root: Path, *, factory_db_uri: str | None) -> None:
+            assert factory_db_uri == "sqlite:///factory.db"
             time.sleep(0.05)
             built.append(self)
 
     monkeypatch.setattr(coding_service_module, "CodingService", SlowService)
+    monkeypatch.setattr(engine_mcp, "desktop_engine_store", desktop_store)
     monkeypatch.setattr(
         coding_service_module,
         "get_app_settings",
@@ -216,6 +269,7 @@ def test_concurrent_first_requests_share_one_coding_service(monkeypatch: pytest.
         coding_service_module.get_coding_service.cache_clear()
 
     assert len(built) == 1
+    assert len(stores) == 1
     assert all(item is built[0] for item in services)
 
 
@@ -330,7 +384,7 @@ def test_invalid_run_transition_during_emit_is_logged_with_both_statuses(tmp_pat
     assert service.control.store.get_run(service.get_session(session.id).run_id).status == RunStatus.completed
 
 
-def test_emit_swallows_only_missing_runs_and_state_conflicts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_emit_logs_projection_conflicts_and_propagates_unexpected_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     session = stored_local_session(tmp_path, SessionStatus.ready)
     service = service_with(tmp_path, FakeEngine())
     failures = iter([StateConflict("Coding session has not been linked to a Task Run"), ValueError("unexpected")])
@@ -623,6 +677,9 @@ def test_remote_cancel_is_deduplicated_per_turn_not_per_runtime_epoch(tmp_path: 
 
     status(1, "ready")
     status(2, "running")
+    with pytest.raises(StateConflict, match="remote runtime"):
+        service.cancel(created.id, expected_turn_id="turn-1")
+    assert service.control.claim_commands(run.id, remote.id, lease_id, run.epoch) == []
     service.cancel(created.id)
     service.cancel(created.id)
     first_cancel = service.control.claim_commands(run.id, remote.id, lease_id, run.epoch)
@@ -1364,6 +1421,57 @@ def test_failed_adapter_stream_closes_the_runtime_before_another_turn_can_reuse_
     assert service.get_session(created.id).last_error == "adapter stream disconnected"
 
 
+def test_codex_retry_notice_does_not_replace_terminal_failure_message(tmp_path, monkeypatch):
+    def retry_then_fail(self, turn_id):
+        yield map_codex_notification("error", {
+            "turnId": turn_id, "willRetry": True, "error": {"message": "Reconnecting... 1/2"},
+        })
+        yield map_codex_notification("turn/completed", {
+            "turn": {"id": turn_id, "status": "failed", "error": {"message": "Model rejected the request"}},
+        })
+
+    monkeypatch.setattr(FakeSession, "events", retry_then_fail)
+    service = service_with(tmp_path, FakeEngine())
+    created = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="Start work"), CREDS, "fake", "fake-model",
+    )
+    wait_for_status(service, created.id, SessionStatus.failed)
+
+    assert service.get_session(created.id).last_error == "Model rejected the request"
+    assert any(event.text == "Reconnecting... 1/2" for event in service.events(created.id).items)
+
+
+def test_old_turn_stream_failure_keeps_the_replacement_terminal(tmp_path, monkeypatch):
+    reading = threading.Event()
+    release = threading.Event()
+
+    def delayed_failure(self, turn_id):
+        reading.set()
+        assert release.wait(timeout=5)
+        raise RuntimeError("app-server closed stdout")
+
+    monkeypatch.setattr(FakeSession, "events", delayed_failure)
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="Start work"), CREDS, "fake", "fake-model",
+    )
+    try:
+        assert reading.wait(timeout=5)
+        task = service.get_session(created.id)
+        service.runtimes.open(task, CREDS).close()
+        terminal_id = "replacement-terminal"
+        service.runtimes.start_terminal(task, CREDS, terminal_id, 80, 24)
+        replacement = service.runtimes.open(task, CREDS)
+    finally:
+        release.set()
+    wait_for_status(service, created.id, SessionStatus.failed)
+    wait_for_turn_thread(created.id)
+
+    assert service.runtimes.open(task, CREDS) is replacement
+    assert service.runtimes.terminal_is_running(task.id, terminal_id)
+
+
 def test_credit_exhaustion_is_reported_with_a_stable_code_and_the_technical_detail(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     engine = FakeEngine()
@@ -1570,6 +1678,43 @@ def test_permission_mode_persists_and_reaches_engine(tmp_path: Path) -> None:
     assert engine.permission_modes == [PermissionMode.workspace]
 
 
+@pytest.mark.parametrize("reply_lost", [False, True])
+def test_factory_cancel_only_interrupts_its_original_engine_turn(tmp_path: Path, monkeypatch, reply_lost: bool) -> None:
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(SessionCreateRequest(path=str(repo), prompt="First"), CREDS, "fake", "fake-model")
+    wait_for_status(service, created.id, SessionStatus.completed)
+    wait_for_turn_thread(created.id)
+    engine.block_until_cancel = True
+    service.submit_turn(created.id, "Second", CREDS)
+    wait_for_steerable_turn(service, created.id)
+
+    monkeypatch.setattr(coding, "_service", lambda: service)
+    with pytest.raises(HTTPException) as refused:
+        coding.cancel(created.id, CancelTurnRequest(expected_turn_id="turn-1"))
+    assert refused.value.status_code == 409
+    assert engine.cancels == []
+    assert not service._running[created.id].cancel_requested
+    request = CancelTurnRequest(expected_turn_id="turn-2")
+    if reply_lost:
+        original = FakeSession.cancel
+
+        def interrupt_then_lose_reply(session, turn_id):
+            original(session, turn_id)
+            raise RuntimeError("engine reply lost")
+
+        monkeypatch.setattr(FakeSession, "cancel", interrupt_then_lose_reply)
+        with pytest.raises(HTTPException) as uncertain:
+            coding.cancel(created.id, request)
+        assert uncertain.value.status_code == 502
+    else:
+        coding.cancel(created.id, request)
+    wait_for_status(service, created.id, SessionStatus.cancelled)
+    assert engine.cancels == ["turn-2"]
+    assert created.id not in service._maintenance
+
+
 def test_cancel_during_engine_start_is_not_lost(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     engine = FakeEngine(block_open=True, block_until_cancel=True)
@@ -1613,7 +1758,6 @@ def test_task_runtime_closes_on_delete_and_service_shutdown(tmp_path: Path) -> N
 
     # A closed adapter is replaced lazily for the next task and is reaped at
     # application shutdown even when its last turn is idle.
-    engine.is_closed = False
     second = service.create_session(
         SessionCreateRequest(path=str(second_repo), prompt="Second task"), CREDS, "fake", "fake-model"
     )
@@ -1881,15 +2025,22 @@ def test_plan_recovery_only_reopens_a_prepared_local_workspace(tmp_path: Path, p
         assert restarted.get_session(pending.session_id).run_status == "interrupted"
 
 
-def test_old_assignment_cannot_recover_or_lease_a_plan_on_a_worker(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("field", "value", "refusal"), [
+    ("task_mode", "plan", "Plan mode"),
+    # A Factory agent that writes no code runs in build mode, and still only on this computer.
+    ("factory_owned", True, "A Factory agent"),
+])
+def test_old_assignment_cannot_recover_or_lease_a_local_only_task_on_a_worker(
+    tmp_path: Path, field: str, value: object, refusal: str,
+) -> None:
     service = service_with(tmp_path, FakeEngine())
     task, remote = remote_task(tmp_path, service)
-    service.store.update_session(task.id, lambda current: setattr(current, "task_mode", "plan"))
+    service.store.update_session(task.id, lambda current: setattr(current, field, value))
     run = service.control.store.get_run(task.run_id)
     run.status = RunStatus.recovering
     service.control.store.save_run(run)
     assert service.recovery_plan(task.id).options == []
-    with pytest.raises(RuntimeError, match="Plan mode"):
+    with pytest.raises(RuntimeError, match=refusal):
         service.recover(task.id, remote.id, allow_recreate=True)
     assert service.remote.acquire_lease(remote.id) is None
     stopped = service.control.store.get_run(run.id)
@@ -2079,7 +2230,6 @@ def test_terminal_start_reads_config_after_acquiring_runtime_lock(tmp_path: Path
         created.id,
         lambda current: setattr(current, "model", "updated-model"),
     )
-    engine.is_closed = False
     runtime_lock.release()
     thread.join(timeout=1)
 
@@ -2131,7 +2281,7 @@ def test_goal_command_supports_view_edit_pause_resume_and_clear(tmp_path: Path) 
     assert engine.prompts == ["First turn"]
 
 
-def test_status_and_compact_commands_do_not_start_model_turns(tmp_path: Path) -> None:
+def test_status_answers_at_once_and_compact_runs_as_a_turn_of_its_own(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     engine = FakeEngine()
     engine.goal = {"objective": "Ship it", "status": "active", "tokensUsed": 42}
@@ -2140,15 +2290,24 @@ def test_status_and_compact_commands_do_not_start_model_turns(tmp_path: Path) ->
         SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
     )
     wait_for_status(service, created.id, SessionStatus.completed)
+    wait_for_turn_thread(created.id)
+    service.store.update_session(created.id, lambda session: setattr(session, "factory_owned", True))
 
     service.submit_turn(created.id, "/status", CREDS)
-    service.submit_turn(created.id, "/compact", CREDS)
+    assert service.submit_turn(created.id, "/compact", CREDS).status == SessionStatus.running
+    wait_for_turn_thread(created.id)
 
+    assert service.get_session(created.id).status == SessionStatus.completed
     assert engine.prompts == ["First turn"]
     assert engine.compactions == 1
-    text = "\n".join(event.text for event in service.events(created.id).items)
-    assert "Goal (active): Ship it" in text
-    assert "compacting the task context" in text
+    items = service.events(created.id).items
+    assert "Goal (active): Ship it" in "\n".join(event.text for event in items)
+    assert [(event.title, event.data) for event in items if event.turn_id == "compact-1"] == [
+        ("Agent started", {"command": "compact"}),
+        ("Context compaction", {"type": "contextCompaction", "trigger": "manual"}),
+        ("Task completed", {"status": "completed", "factory_terminal_status": "completed"}),
+    ]
+    assert not [event for event in items if event.title == "Compaction started"]
 
 
 def test_a_queued_read_only_command_does_not_continue_a_completed_task(tmp_path: Path) -> None:
@@ -2197,7 +2356,7 @@ def test_queue_continues_after_an_immediate_command_without_reusing_its_id(tmp_p
     assert service.get_session(created.id).queued_instructions == []
 
 
-def test_immediate_command_reservation_prevents_a_new_turn_from_racing_compaction(tmp_path: Path) -> None:
+def test_a_compaction_holds_the_turn_until_it_ends_and_queued_work_follows_as_its_own_turn(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
@@ -2205,19 +2364,61 @@ def test_immediate_command_reservation_prevents_a_new_turn_from_racing_compactio
         SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
     )
     wait_for_status(service, created.id, SessionStatus.completed)
+    wait_for_turn_thread(created.id)
     engine.block_compact = True
 
-    compact_thread = threading.Thread(target=lambda: service.submit_turn(created.id, "/compact", CREDS))
-    compact_thread.start()
+    service.submit_turn(created.id, "/compact", CREDS)
     assert engine.compact_started.wait(timeout=1)
 
-    with pytest.raises(RuntimeError, match="being updated"):
+    assert service.get_session(created.id).status == SessionStatus.running
+    with pytest.raises(RuntimeError, match="already has a running turn"):
         service.submit_turn(created.id, "Do not race compaction", CREDS)
+    # Codex refuses to steer a compaction turn, so the instruction waits in the queue.
+    with pytest.raises(StateConflict, match="Wait for the compaction to finish"):
+        service.steer(created.id, "Steer into the compaction")
+    with pytest.raises(RuntimeError, match="Queue /compact"):
+        service.steer(created.id, "/compact")
+    service.steer(created.id, "/status")
+    service.queue_turn(created.id, "After compaction")
 
     engine.release_compact.set()
-    compact_thread.join(timeout=1)
+    deadline = time.monotonic() + 3
+    while engine.prompts != ["First turn", "After compaction"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    wait_for_turn_thread(created.id)
+
+    assert engine.prompts == ["First turn", "After compaction"]
     assert engine.compactions == 1
-    assert engine.prompts == ["First turn"]
+    assert engine.steers == []
+    # The queued prompt opens its own turn once the compaction's turn ends.
+    after = [(event.title, event.text, event.turn_id) for event in service.events(created.id).items][-5:]
+    assert after[:3] == [
+        ("Context compaction", "", "compact-1"),
+        ("Task completed", "", "compact-1"),
+        ("You", "After compaction", None),
+    ]
+    assert service.get_session(created.id).status == SessionStatus.completed
+
+
+def test_a_compact_sent_while_a_prompt_turn_runs_is_refused(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    engine.block_until_release = True
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=2)
+
+    with pytest.raises(RuntimeError, match="already has a running turn"):
+        service.submit_turn(created.id, "/compact", CREDS)
+    with pytest.raises(RuntimeError, match="Queue /compact"):
+        service.steer(created.id, "/compact")
+
+    engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+    wait_for_turn_thread(created.id)
+    assert engine.compactions == 0
 
 
 def test_unsupported_slash_command_is_explained_without_starting_a_turn(tmp_path: Path) -> None:
@@ -2297,7 +2498,6 @@ def test_task_controls_persist_and_restart_idle_runtime(tmp_path: Path) -> None:
     assert updated.web_search is True
     assert engine.closed == 1
 
-    engine.is_closed = False
     service.submit_turn(created.id, "Second turn", CREDS)
     wait_for_status(service, created.id, SessionStatus.completed)
     config = engine.configs[-1]
@@ -2880,6 +3080,53 @@ def test_effort_levels_follow_what_the_gateway_advertises_for_the_task_model(tmp
     wait_for_status(service, other_model.id, SessionStatus.completed)
 
 
+def test_approved_engine_picks_preserve_clears_and_code_clients_keep_inheriting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="Approved picks", folders=[ProjectFolder(id="repo", name="Repo", path=str(repo))],
+        default_engine_id="fake", default_model="project-model", default_reasoning_effort="high",
+        environment=ProjectEnvironment(port_names=[]),
+    ))
+    levels = SimpleNamespace(ids=["project-model", "engine-model"], efforts={
+        "project-model": {"efforts": ["high"]}, "engine-model": {"efforts": ["low"]},
+    })
+    common = {"project_id": project.id, "workspace_mode": "in_place", "prompt": "Start the task"}
+    for fields, expected in [
+        ({}, ("project-model", "high")),
+        ({"model": "project-model", "reasoning_effort": None}, ("project-model", None)),
+        ({"model": None, "reasoning_effort": "low"}, ("engine-model", "low")),
+        ({"model": None, "reasoning_effort": None}, ("engine-model", None)),
+    ]:
+        task = service.create_session(SessionCreateRequest(**common, **fields), CREDS, "fake", "engine-model",
+                                      model_levels=levels)
+        assert (task.model, task.reasoning_effort) == expected
+        wait_for_status(service, task.id, SessionStatus.completed, timeout=30)
+    with pytest.raises(ValueError, match="isn't available for engine-model"):
+        service.create_session(SessionCreateRequest(**common, model=None, reasoning_effort="high"),
+                               CREDS, "fake", "engine-model", model_levels=levels)
+
+    monkeypatch.setattr(coding, "_service", lambda: service)
+    monkeypatch.setattr(coding, "_settings", lambda *_: SimpleNamespace(coding_agent_engine="fake", coding_agent_model="engine-model"))
+    monkeypatch.setattr(coding, "_credentials", lambda _: CREDS)
+    monkeypatch.setattr(coding, "_model_levels", lambda _: levels)
+    monkeypatch.setattr(coding, "CodeSkillService", lambda _: None)
+    app = FastAPI()
+    app.add_api_route("/sessions", coding.create_session, methods=["POST"])
+    app.dependency_overrides[get_session] = lambda: None
+    app.dependency_overrides[get_tenant_scope] = lambda: None
+    with TestClient(app) as client:
+        schema = app.openapi()["paths"]["/sessions"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        assert schema["$ref"] == "#/components/schemas/SessionCreateRequest"
+        response = client.post("/sessions", json={**common, "model": None, "reasoning_effort": None})
+        assert response.status_code == 200, response.text
+        task = CodingSession.model_validate(response.json())
+        assert (task.model, task.reasoning_effort) == ("project-model", "high")
+        wait_for_status(service, task.id, SessionStatus.completed, timeout=30)
+
+
 def test_failed_fork_preparation_does_not_leave_control_records(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3442,7 +3689,7 @@ def test_project_delivery_can_publish_a_selected_repository_with_its_own_copy(tm
     assert integrations.calls[0]["body"] == "Server-specific reviewer context"
 
 
-def test_deleting_a_project_removes_its_managed_playbook_cache(tmp_path: Path) -> None:
+def test_removing_code_setup_discards_the_playbook_cache_and_keeps_the_project(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     (repo / "AGENTS.md").write_text("Keep tests green.\n", encoding="utf-8")
     git(repo, "add", "AGENTS.md")
@@ -3467,8 +3714,11 @@ def test_deleting_a_project_removes_its_managed_playbook_cache(tmp_path: Path) -
     service.delete_project(project.id)
 
     assert not cache.exists()
-    with pytest.raises(KeyError):
-        service.projects.get(project.id)
+    remaining = service.projects.get(project.id)
+    assert remaining.id == project.id
+    assert remaining.playbook is None
+    assert remaining.resources == []
+    assert repo.is_dir()
 
 
 def test_failed_project_setup_is_visible_to_the_agent_without_stranding_the_task(tmp_path: Path) -> None:
@@ -3613,7 +3863,6 @@ def test_a_task_on_a_folder_without_git_starts_read_only_until_writes_are_allowe
     allowed = service.update_session_config(created.id, SessionUpdateRequest(writes_allowed=True))
     assert allowed.writes_allowed is True
     assert engine.closed == 1
-    engine.is_closed = False
     service.submit_turn(created.id, "Edit it now", CREDS)
     wait_for_status(service, created.id, SessionStatus.completed)
     assert engine.configs[-1].writes_allowed is True
@@ -3645,3 +3894,356 @@ def test_a_task_on_a_git_repository_keeps_write_access(tmp_path: Path, mode: Wor
     assert engine.configs[-1].writes_allowed is True
     ready = next(event for event in service.events(created.id).items if event.title == "Task workspace ready")
     assert "Until you allow writes" not in (ready.text or "")
+
+
+@pytest.mark.parametrize("full_delete", [False, True])
+@pytest.mark.parametrize("first", ["create", "delete"])
+def test_task_start_and_project_removal_reserve_the_same_project(tmp_path, monkeypatch, first, full_delete):
+    import asyncio
+    from uuid import UUID
+    from cowork.api.v1.endpoints import projects as projects_api
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    service = service_with(tmp_path, FakeEngine())
+    repo = repository(tmp_path)
+    project = service.projects.create(ProjectCreateRequest(
+        name="Work", folders=[ProjectFolder(id="repo", name="Repo", path=str(repo))],
+        default_engine_id="fake", default_model="fake-model", environment=ProjectEnvironment(port_names=[]),
+    ))
+    monkeypatch.setattr(coding_service_module, "get_coding_service", lambda: service)
+    entered, resume = threading.Event(), threading.Event()
+
+    def pause():
+        entered.set()
+        assert resume.wait(10)
+
+    if first == "create":
+        original = service.control.create_task_run
+
+        def before_persist(*args, **kwargs):
+            pause()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(service.control, "create_task_run", before_persist)
+    elif full_delete:
+        async def before_final_delete(*args, **kwargs):
+            await asyncio.to_thread(pause)
+
+        monkeypatch.setattr(projects_api, "_take_down_published_pages", before_final_delete)
+    else:
+        original = service.project_has_tasks
+
+        def before_setup_delete(*args, **kwargs):
+            pause()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(service, "project_has_tasks", before_setup_delete)
+
+    def create():
+        return service.create_session(
+            SessionCreateRequest(project_id=project.id, prompt="Go", workspace_mode=WorkspaceMode.in_place),
+            CREDS, "fake", "fake-model",
+        )
+
+    def delete():
+        if full_delete:
+            return asyncio.run(projects_api.delete_project(UUID(project.id), LOCAL_SCOPE, principal=None))
+        return service.delete_project(project.id)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+        winner = workers.submit(create if first == "create" else delete)
+        try:
+            assert entered.wait(10)
+            if first == "delete":
+                with pytest.raises(StateConflict, match="being removed"):
+                    create()
+            elif full_delete:
+                with pytest.raises(HTTPException) as exc:
+                    delete()
+                assert exc.value.status_code == 409
+            else:
+                with pytest.raises(StateConflict, match="task is starting"):
+                    delete()
+        finally:
+            resume.set()
+        result = winner.result(timeout=10)
+    if first == "create":
+        wait_for_status(service, result.id, SessionStatus.completed)
+        assert service.project_has_tasks(project.id)
+        assert service.projects.get(project.id).resources
+    else:
+        assert not service.project_has_tasks(project.id)
+        with pytest.raises(KeyError if full_delete else ValueError):
+            create()
+
+
+def test_fork_of_a_pre_import_task_keeps_the_canonical_owner_and_resource_mapping(tmp_path):
+    from uuid import UUID
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.factory.models import CodeProjectAlias
+
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    original = service.projects.create(ProjectCreateRequest(name="Unrelated Project"))
+    imported = service.projects.create(ProjectCreateRequest(
+        name="Imported Project", folders=[ProjectFolder(id="old", name="Repo", path=str(repo))],
+        default_engine_id="fake", default_model="fake-model", environment=ProjectEnvironment(port_names=[]),
+    ))
+    parent = service.create_session(
+        SessionCreateRequest(project_id=imported.id, prompt="Go", workspace_mode=WorkspaceMode.in_place),
+        CREDS, "fake", "fake-model",
+    )
+    parent = wait_for_status(service, parent.id, SessionStatus.completed)
+    service.store.update_session(parent.id, lambda item: setattr(item, "project_id", original.id))
+    task = service.control.store.get_task(parent.task_id)
+    task.project_id = original.id
+    task.execution_project.id = original.id
+    service.control.store.save_task(task)
+    imported.resources[0].id = "new"
+    imported.resources[0].commands = [ProjectCommand(id="check", label="Check", argv=["check"], phase="validate")]
+    service.project_store.save(imported)
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        db.add(CodeProjectAlias(
+            legacy_id=original.id, legacy_uuid=UUID(original.id), project_id=UUID(imported.id),
+            resource_ids={"old": "new"}, preferred=True, collision=True, imported_at=utc_now(),
+        ))
+
+    child = service.fork_session(parent.id, CREDS)
+    assert child.project_id == imported.id
+    saved_task = service.control.store.get_task(child.task_id)
+    assert saved_task.project_id == imported.id
+    assert saved_task.execution_project.id == original.id
+    assert saved_task.execution_project.resources[0].id == "old"
+    assert service.refresh_project_commands(child.id).validate_count == 1
+    assert service.project_has_tasks(imported.id)
+    assert not service.project_has_tasks(original.id)
+
+
+def test_all_resources_of_a_large_import_are_recorded_for_a_connected_computer(tmp_path):
+    from uuid import UUID
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.models.project import Project
+    from cowork.services.project_repositories import ProjectRepositoryService
+
+    service = service_with(tmp_path, FakeEngine())
+    remote, _ = service.control.register_runtime(
+        service.control.issue_registration_token(), "Build computer",
+        ComputerCapabilities(platform="linux", architecture="test", runtime_version="test", agent_engines=["fake"]),
+    )
+    imported = service.projects.create(ProjectCreateRequest(name="Merged", default_engine_id="fake"))
+    resources = [
+        RepositoryResource(id=f"repo-{i}", name=f"Repo {i}", source_url=f"https://example.test/repo-{i}.git")
+        for i in range(65)
+    ]
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        ProjectRepositoryService(db).stage_resources(db.get(Project, UUID(imported.id)), resources, importing=True)
+
+    session = service.create_session(
+        SessionCreateRequest(project_id=imported.id, computer_id=remote.id, prompt="Work"),
+        CREDS, "fake", "fake-model",
+    )
+    assert session.resource_ids == [item.id for item in resources]
+    assert service.get_session(session.id).resource_ids == session.resource_ids
+    snapshot = service.control.store.get_task(session.task_id).execution_project
+    assert [item.id for item in snapshot.resources] == session.resource_ids
+
+
+def test_chat_only_desktop_can_delete_a_project_without_starting_code(tmp_path, monkeypatch):
+    import asyncio
+    from uuid import UUID
+    from cowork.api.v1.endpoints import projects as projects_api
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.services.projects import ProjectService
+
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        identifier = str(ProjectService(db).create_project("Chat").id)
+    monkeypatch.setattr(coding_service_module, "get_coding_service", lambda: pytest.fail("unexpected runtime"))
+    asyncio.run(projects_api.delete_project(UUID(identifier), LOCAL_SCOPE, principal=None))
+    assert not (tmp_path / "coding" / "control").exists()
+
+
+@pytest.mark.parametrize("unreadable", ["session", "task", "task-directory"])
+def test_project_removals_preserve_data_when_task_ownership_cannot_be_read(tmp_path, monkeypatch, unreadable):
+    import asyncio
+    import errno
+    from uuid import UUID
+    from cowork.api.v1.endpoints import projects as projects_api
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    coding_root = tmp_path / "coding"
+    project = CodeProjectService(coding_root).create(ProjectCreateRequest(name="Protected", resources=[
+        RepositoryResource(id="src", name="Source", source_url="https://example.test/source.git"),
+    ]))
+    saved = stored_local_session(tmp_path, SessionStatus.completed)
+    saved.project_id = project.id
+    saved.workspace_kind = WorkspaceKind.direct_folder
+    CodingStore(coding_root).save_session(saved)
+    service = service_with(tmp_path, FakeEngine())
+    monkeypatch.setattr(coding_service_module, "get_coding_service", lambda: service)
+    tasks = tmp_path / "coding" / "control" / "tasks"
+    paths = {
+        "session": tmp_path / "coding" / "sessions" / saved.id / "session.json",
+        "task": tasks / f"{saved.id}.json",
+        "task-directory": tasks,
+    }
+    operation = "iterdir" if unreadable == "task-directory" else "read_text"
+    original = getattr(Path, operation)
+
+    def fail_one_read(path, *args, **kwargs):
+        if path == paths[unreadable]:
+            raise OSError(errno.EIO, "temporary catalogue read error")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as disk:
+        disk.setattr(Path, operation, fail_one_read)
+        with pytest.raises(StateConflict, match="Could not verify"):
+            service.delete_project(project.id)
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(projects_api.delete_project(UUID(project.id), LOCAL_SCOPE, principal=None))
+        assert exc.value.status_code == 409
+        assert service.projects.get(project.id).resources
+    assert service.project_has_tasks(project.id)
+    service.delete_session(saved.id)
+    service.delete_project(project.id)
+    assert service.projects.get(project.id).resources == []
+    asyncio.run(projects_api.delete_project(UUID(project.id), LOCAL_SCOPE, principal=None))
+    with pytest.raises(KeyError):
+        service.projects.get(project.id)
+
+
+@pytest.mark.parametrize("previous", ["no-control-task", "incorrect-backfill", "frozen-before-import"])
+@pytest.mark.parametrize("all_resources", [True, False], ids=["all-legacy-resources", "selected-resource"])
+def test_saved_task_uuid_collision_backfill_preserves_owner_and_scope(tmp_path, monkeypatch, previous, all_resources):
+    import asyncio
+    from uuid import UUID
+    from cowork.api.v1.endpoints import projects as projects_api
+    from cowork.coding.control_store import LocalControlPlaneStore
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import unit_session
+    from cowork.factory.models import CodeProjectAlias
+
+    coding_root = tmp_path / "coding"
+    projects = CodeProjectService(coding_root)
+    unrelated = projects.create(ProjectCreateRequest(name="Chat Project", resources=[
+        RepositoryResource(id="chat", name="Chat", source_url="https://example.test/chat.git"),
+    ]))
+    validator = ProjectCommand(id="check", label="Check", argv=["check"], phase="validate")
+    imported = projects.create(ProjectCreateRequest(name="Imported Project", resources=[
+        RepositoryResource(id="new-id", name="Code", source_url="https://example.test/code.git",
+                           commands=[validator]),
+        RepositoryResource(id="merged", name="Other", source_url="https://example.test/another.git"),
+    ]))
+    session = stored_local_session(tmp_path, SessionStatus.completed)
+    session.project_id = unrelated.id
+    session.resource_ids = ["original-id"]
+    session.scope_all_project_resources = all_resources
+    CodingStore(coding_root).save_session(session)
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        db.add(CodeProjectAlias(
+            legacy_id=unrelated.id, legacy_uuid=UUID(unrelated.id), project_id=UUID(imported.id),
+            resource_ids={"original-id": "new-id"}, preferred=True, collision=True, imported_at=utc_now(),
+        ))
+    if previous != "no-control-task":
+        task = CodeTask(id=session.id, title=session.title, project_id=unrelated.id, execution_project=unrelated)
+        if previous == "frozen-before-import":
+            task.created_at = session.created_at
+            task.execution_project = CodeProject(id=unrelated.id, name="Frozen", resources=[
+                RepositoryResource(id="original-id", name="Persisted", source_url="https://example.test/frozen.git"),
+            ])
+        LocalControlPlaneStore(coding_root).save_task(task)
+
+    service = service_with(tmp_path, FakeEngine())
+    monkeypatch.setattr(coding_service_module, "get_coding_service", lambda: service)
+    projected = service.get_session(session.id)
+    task = service.control.store.get_task(projected.task_id)
+    assert projected.project_id == imported.id
+    assert projected.resource_ids == ["original-id"]
+    expected_url = "https://example.test/frozen.git" if previous == "frozen-before-import" else "https://example.test/code.git"
+    assert [(item.id, item.source_url) for item in task.execution_project.resources] == [("original-id", expected_url)]
+    assert service.refresh_project_commands(session.id).validate_count == 1
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(projects_api.delete_project(UUID(imported.id), LOCAL_SCOPE, principal=None))
+    assert exc.value.status_code == 409
+    asyncio.run(projects_api.delete_project(UUID(unrelated.id), LOCAL_SCOPE, principal=None))
+    assert service.get_session(session.id).project_id == imported.id
+
+
+def _factory_start(
+    tmp_path: Path, permission_mode: PermissionMode, task_mode: str, computer_id: str | None = None, writes_code: bool = False,
+):
+    engine = FakeEngine()
+    engine.id = "codex"
+    service = service_with(tmp_path, engine)
+    project = service.projects.create(ProjectCreateRequest(name="Factory project", resources=[
+        LocalFolderResource(id="repo", name="Repo", path=str(tmp_path), computer_id=service.control.local_computer.id),
+    ]))
+    folder = TaskWorkspace(
+        folder_id="repo", folder_name="Repo", source_path=str(tmp_path), workspace_path=str(tmp_path),
+        workspace_kind=WorkspaceKind.direct_folder,
+    )
+    reservation = FactoryTaskWorkspace(
+        session_id=str(uuid.uuid4()), folders=(folder,), skill_names=(), before_start=lambda: None, start_failed=lambda: None,
+        permission_mode=permission_mode, writes_code=writes_code,
+    )
+    return lambda: service.session_factory.begin(SessionCreateRequest(
+        project_id=project.id, prompt="Start work", engine_id="codex", workspace_mode=WorkspaceMode.in_place,
+        permission_mode=permission_mode, task_mode=task_mode, computer_id=computer_id,
+    ), CREDS, "codex", "gpt", factory_workspace=reservation)
+
+
+@pytest.mark.parametrize(("permission_mode", "task_mode", "writes_code"), [
+    # Plan mode's instructions keep an agent that writes no code from calling Cowork's tools.
+    (PermissionMode.read_only, "plan", False),
+    # An agent that writes no code stays Read only.
+    (PermissionMode.supervised, "build", False),
+    (PermissionMode.full_access, "build", False),
+    (PermissionMode.workspace, "plan", False),
+    # An agent that writes code plans first, in any mode.
+    (PermissionMode.read_only, "build", True),
+    (PermissionMode.supervised, "build", True),
+])
+def test_a_factory_start_takes_only_the_approved_codex_task_mode(tmp_path: Path, permission_mode, task_mode, writes_code) -> None:
+    with pytest.raises(ValueError, match="approved local Codex task"):
+        _factory_start(tmp_path, permission_mode, task_mode, writes_code=writes_code)()
+
+
+def test_a_factory_agent_in_build_mode_still_runs_only_on_this_computer(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="A Factory agent runs only on this computer"):
+        _factory_start(tmp_path, PermissionMode.read_only, "build", computer_id="another-computer")()
+
+
+def test_a_factory_task_on_this_computer_never_moves_to_the_only_eligible_worker(tmp_path: Path, monkeypatch) -> None:
+    # A Code task restores on the one eligible computer; a Factory agent keeps its workspace here.
+    service = service_with(tmp_path, FakeEngine())
+    task, remote = remote_task(tmp_path, service)
+    service.store.update_session(task.id, lambda current: setattr(current, "factory_owned", True))
+    run = service.control.store.get_run(task.run_id)
+    run.status, run.computer_id = RunStatus.interrupted, service.control.local_computer.id
+    service.control.store.save_run(run)
+    monkeypatch.setattr(service.control, "eligible_computers", lambda *_args: [remote])
+    with pytest.raises(RuntimeError, match="unavailable to restore"):
+        service.recover(task.id)
+    assert service.control.store.get_run(run.id).computer_id == service.control.local_computer.id
+
+
+@pytest.mark.parametrize("command", ["/goal set Ship the fix", "/goal clear", "/review", "/init"])
+def test_a_factory_agent_takes_only_compact_and_status(tmp_path: Path, command: str) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="Start", engine_id="fake"), CREDS, "fake", "fake-model",
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    service.store.update_session(created.id, lambda current: setattr(current, "factory_owned", True))
+    with pytest.raises(ValueError, match="takes only /compact and /status"):
+        service.submit_turn(created.id, command, CREDS)
+    with pytest.raises(ValueError, match="takes only /compact and /status"):
+        service.queue_turn(created.id, command)
+    if command == "/goal clear":
+        # A goal action that runs at once is steered, not queued.
+        with pytest.raises(ValueError, match="takes only /compact and /status"):
+            service.steer(created.id, command)
+    service.submit_turn(created.id, "Read the work item", CREDS)
+    wait_for_status(service, created.id, SessionStatus.completed)

@@ -1111,6 +1111,11 @@ class AppSettings(Settings):
         validation_alias=AliasChoices("COWORK_DEPLOYMENT_KIND"),
         description="Explicit self-hosted agent identity. Unset keeps the desktop and hosted defaults.",
     )
+    library_dir: Path | None = Field(
+        default=None,
+        validation_alias="COWORK_LIBRARY_DIR",
+        description="Factory Library directory. Defaults to library/ beside the active SQLite database.",
+    )
     deployment_brand_file: Path | None = Field(
         default=None,
         validation_alias=AliasChoices("COWORK_DEPLOYMENT_BRAND_FILE"),
@@ -1284,6 +1289,11 @@ class AppSettings(Settings):
             "Bearer token clients must send as 'Authorization: Bearer <token>'. "
             "Only checked when COWORK_REQUIRE_AUTH=true. Auto-generated if empty."
         ),
+    )
+    factory_statsig_client_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("COWORK_FACTORY_STATSIG_CLIENT_KEY"),
+        description="Dedicated client key for the desktop factory's model price catalog.",
     )
     publish_token: SecretStr | None = Field(
         default=None,
@@ -1475,11 +1485,10 @@ class AppSettings(Settings):
         ),
     )
 
-    @field_validator("managed_dir", mode="before")
+    @field_validator("managed_dir", "library_dir", mode="before")
     @classmethod
-    def _blank_managed_dir_is_none(cls, value: object) -> object:
-        # A blank value read as a Path is ".", the working directory, which
-        # exists: the missing-folder refusal would then pass on a typo.
+    def _blank_directory_is_none(cls, value: object) -> object:
+        # Path("") is the working directory, while a blank override means unset.
         if isinstance(value, str) and not value.strip():
             return None
         return value

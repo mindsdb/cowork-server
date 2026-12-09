@@ -1,0 +1,570 @@
+"""The go check and its failure path, for a hosted Claude Code tab or a Codex engine session.
+
+For a Claude Code tab, desktop main asks ``use_go`` whether a next-agent
+ask's go is recorded and unused, and launches only on its yes. For a Codex
+engine session, ``engine_launch.launch_engine`` runs the same check through
+``approved_launch`` and ``use_go_in_transaction`` before the engine task
+starts. The yes is one write: it marks the go used for the new session, joins
+the session to the work item and saves the exact start line there, and
+appends ``session.launching``. A hand-off's yes in a hosted tab reserves the
+click instead, and its work item advances when desktop main registers the
+spawned process (``hosted_tabs.record_spawned``). The project's coordinator
+works on no work item and runs only on Claude Code, so its yes joins none.
+For a Claude Code tab, desktop main then registers the session's tokens
+against that event's ``seq``.
+
+When a step after the yes fails, ``fail_launch`` ends that launch with
+``session.ended`` and reopens the ask for a fresh click. Desktop main calls
+it for a Claude Code tab through the launch-failed route, and
+``engine_launch`` calls it with harness ``codex_engine`` when a Codex task
+fails to start. The work item keeps the join, and a retried go on an
+in-progress work item joins again and saves its start line under the same
+launch id. A failed coordinator launch withdraws its ask instead, since the
+coordinator's start card opens a fresh one on each Start.
+"""
+
+import sys
+import time
+from datetime import UTC, datetime
+from typing import Literal, NamedTuple
+
+from sqlmodel import Session, col, select
+
+from cowork.common.paths import cowork_home
+from cowork.factory.ask_broker import finish_in_transaction, reopen_launch_ask, withdraw_in_transaction
+from cowork.factory.ask_records import Proposal, proposal_of
+from cowork.factory.contract import (
+    COORDINATOR_RUNNING,
+    GO_CHECK_BUDGET_SECONDS,
+    GoCheckAnswer,
+    GoCheckRequest,
+    GoRefusal,
+    LaunchFailedReason,
+    PluginSkill,
+    StartHarness,
+)
+from cowork.factory.coordinator import coordinator_project
+from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.events import (
+    HarnessPick,
+    PrefillSource,
+    ReasonData,
+    SessionEnded,
+    SessionLaunching,
+    SessionLaunchingData,
+    StartedBy,
+)
+from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.first_start import first_agent, is_original_opening, reopen_for_kind
+from cowork.factory.go_records import GO_DECISION, GoPick, auto_may_start, engine_go_holds
+from cowork.factory.hook_listener import install_mcp_shim
+from cowork.factory.kind_pick_contract import StartPrefill
+from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation
+from cowork.factory.notifier import notifier_for
+from cowork.factory.records import launch_pick
+from cowork.factory.session_launches import (
+    active_agent_launch_in_transaction,
+    active_launch_in_transaction,
+    taken_launch_names,
+)
+from cowork.factory.start_box import (
+    NotStarted,
+    coordinator_proposal_starts,
+    first_agent_may_start,
+    notify_proposer_in_transaction,
+)
+from cowork.factory.starter_skills import starter_skill_names
+from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent, WorkItem, WorkKind
+from cowork.factory.work_item_repositories import WorkItemProjectNotFound
+from cowork.factory.work_items import (
+    SessionAlreadyJoined,
+    WorkItemNotFound,
+    get_work_item_in_transaction,
+    launch_work_item_in_transaction,
+    proposal_matches_checkouts,
+    restore_failed_handoff,
+)
+from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
+from cowork.services.skills import BUILTIN_SKILLS_DIR
+
+#: The harness and launch mode this build launches in a hosted tab.
+HOSTED_HARNESS = "claude_code"
+HOSTED_LAUNCH_MODE = "own_login"
+
+
+class GoRefused(Exception):
+    """The go check's no. ``detail`` is the contract's ``GoRefusal``, or
+    another code for a request desktop main should never send."""
+
+    def __init__(
+        self, *, status_code: int, detail: GoRefusal | Literal["session_launched", "work_item_not_found", "go_check_late"],
+    ):
+        self.status_code = status_code
+        self.detail = detail
+        super().__init__(detail)
+
+
+class LaunchNotFound(LookupError):
+    """The session has no open launch that a go check made."""
+
+
+def launch_memory(*, db_uri: str, ask_id: str) -> str:
+    """``memory.md``'s text for a launch from ``ask_id``: the user's global
+    ``profile.md`` and ``rules.md``, then the Cowork project's ``rules.md`` and
+    ``lessons.md``. Empty when none holds text or the ask is unknown, and
+    global only when the ask's project has no row here."""
+    with read_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        if row is None:
+            return ""
+        project_path = memory_project_path(session=db, project_id=row.project_id)
+    return FactoryLaunchMemory().compose(project_path=project_path)
+
+
+def plugin_skills(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> list[PluginSkill]:
+    """Read the shipped Markdown for this agent's namespaced Claude plugin."""
+    return [
+        PluginSkill(name=name, markdown=(BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"))
+        for name in starter_skill_names(work_kind, flow_agent)
+    ]
+
+
+def reinstall_mcp_shim_if_missing() -> None:
+    """Repair ``<cowork home>/bin/cowork-mcp`` when absent or unusable. The session's
+    ``mcp.json`` starts it, and this sidecar owns its interpreter."""
+    if sys.platform == "win32":
+        # The engine starts the installed Python module directly on Windows.
+        from cowork.factory.windows_mcp import check_listener
+
+        check_listener()
+        return
+    home = cowork_home()
+    install_mcp_shim(home=home)
+
+
+def _launch_names(*, flow_agent: FlowAgent, number: int) -> list[str]:
+    """Names to try in order: ``build-12``, then ``build-12b`` to ``build-12z``, then ``build-12-27`` on."""
+    base = f"{flow_agent.replace('_', '-')}-{number}"
+    letters = [f"{base}{letter}" for letter in "bcdefghijklmnopqrstuvwxyz"]
+    return [base, *letters]
+
+
+def unique_launch_name(*, session: Session, user_id: str, project_id: str, flow_agent: FlowAgent, number: int) -> str:
+    """The first name no open launch in the project holds, read under the write lock."""
+    candidates = _launch_names(flow_agent=flow_agent, number=number)
+    taken = taken_launch_names(session=session, user_id=user_id, project_id=project_id, prefix=candidates[0])
+    for name in candidates:
+        if name not in taken:
+            return name
+    suffix = len(candidates) + 1
+    while True:
+        name = f"{candidates[0]}-{suffix}"
+        if name not in taken:
+            return name
+        suffix += 1
+
+
+def _session_has_launched(*, session: Session, session_id: str) -> bool:
+    launched = session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "session.launching",
+    ).limit(1)).first()
+    used = session.exec(select(AskRow.ask_id).where(AskRow.launch_session_id == session_id).limit(1)).first()
+    return launched is not None or used is not None
+
+
+def _join(*, session: Session, row: AskRow, work_item: WorkItem, pick: GoPick, session_id: str) -> None:
+    """Join the session to the work item and save the start line once, under the go's ask id as its launch id."""
+    if work_item.state not in ("draft", "in_progress"):
+        raise GoRefused(status_code=409, detail="go_work_item_closed")
+    try:
+        launch_work_item_in_transaction(
+            session=session, owner_user_id=row.user_id, work_item_id=work_item.id, session_id=session_id,
+            flow_step=pick.flow_agent, launch_id=row.ask_id, start_line=row.go_start_line, mode=pick.mode,
+            advance=row.handoff is not None,
+        )
+    except SessionAlreadyJoined:
+        raise GoRefused(status_code=409, detail="session_launched") from None
+
+
+def _started_by(*, row: AskRow, flow_agent: FlowAgent) -> StartedBy:
+    """An ask that names a Library page records its agent's go as that page's
+    update: the Start box's, or a hand-off's run again of that agent. Every
+    other hand-off's next-agent ask records each later agent's go, and a
+    coordinator's proposal records the go the user clicked on it. The Start
+    box and the coordinator's start card record Start work's and the
+    coordinator's go."""
+    if row.update_page_id is not None:
+        return "library_update"
+    if row.handoff is not None:
+        return "flow_step"
+    proposal = proposal_of(row=row)
+    if proposal is not None and proposal.proposed_by_session_id is not None:
+        return "proposal"
+    return "user" if row.start_request_digest is not None or flow_agent == "start_work" else "flow_step"
+
+
+def _coordinator_name(*, session: Session, row: AskRow) -> str:
+    """The coordinator's launch name. Each user runs one coordinator per project."""
+    try:
+        project = coordinator_project(session=session, project_id=row.project_id)
+    except WorkItemProjectNotFound:
+        raise GoRefused(status_code=404, detail="project_not_found") from None
+    # The start route refuses a second coordinator first. This refuses one
+    # whose go was recorded before the first coordinator launched.
+    if active_agent_launch_in_transaction(
+        session=session, user_id=row.user_id, project_id=row.project_id, flow_agent="coordinator",
+    ) is not None:
+        raise GoRefused(status_code=409, detail=COORDINATOR_RUNNING)
+    return project.name
+
+
+#: A go check's refusal whose write commits before its caller raises it: the
+#: go's ask closes, or the Start box's card reopens for a changed kind.
+CommittedRefusal = Literal["go_changed", "go_work_item_closed"]
+
+
+def _first_agent_refused(
+    *, session: Session, row: AskRow, proposal: Proposal | None, pick: GoPick, item: WorkItem,
+) -> CommittedRefusal | None:
+    """The Start's check again, for a first agent's go: the Start box's or a coordinator's proposal. The go
+    launches on a Draft, or again on the item its own failed launch started. Once the item closed, or another
+    first agent started it, the go's ask closes in this write and its proposer, if a coordinator, gets the
+    notice, so no answered ask keeps a go that can't launch. A later agent's go joins the In progress item."""
+    by_coordinator = proposal is not None and proposal.proposed_by_session_id is not None
+    if row.start_request_digest is None and not by_coordinator:
+        return None
+    refused: CommittedRefusal
+    not_started: NotStarted
+    if item.state not in ("draft", "in_progress"):
+        refused, not_started = "go_work_item_closed", "work_item_closed"
+    else:
+        if by_coordinator:
+            starts = coordinator_proposal_starts(
+                session=session, ask_id=row.ask_id, flow_agent=pick.flow_agent, item=item,
+            )
+        else:
+            # The Start box's own go. Its kind check follows, and reopens its card for a changed Draft kind.
+            starts = first_agent_may_start(session=session, ask_id=row.ask_id, item=item)
+        if starts:
+            return None
+        refused, not_started = "go_changed", "work_item_changed"
+    withdraw_in_transaction(session=session, row=row, reason=refused)
+    notify_proposer_in_transaction(session=session, row=row, started=None, not_started=not_started)
+    return refused
+
+
+class ApprovedLaunch(NamedTuple):
+    row: AskRow
+    pick: GoPick
+    #: None only for the coordinator, which launches on no work item.
+    item: WorkItem | None
+
+
+class CheckoutChanged(GoRefused):
+    def __init__(self, opened_seq: int):
+        super().__init__(status_code=409, detail="go_changed")
+        self.opened_seq = opened_seq
+
+
+class PermissionChanged(GoRefused):
+    """The Code Project no longer holds the permission mode a Codex engine go would run in."""
+
+    def __init__(self, opened_seq: int):
+        super().__init__(status_code=409, detail="go_changed")
+        self.opened_seq = opened_seq
+
+
+def _checkouts_ready(proposal: Proposal, item: WorkItem) -> bool:
+    branch_ready = proposal.flow_agent not in CODE_FIRST_AGENTS or (
+        item.branch and item.repositories and all(repo.branch_created_at for repo in item.repositories)
+    )
+    return bool(branch_ready) and proposal_matches_checkouts(proposal, item)
+
+
+def refresh_changed_checkout(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
+    """Give an approval from an older build a fresh card for its current checkouts."""
+    with write_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        if row is None or row.opened_seq != opened_seq or row.state != "answered" or row.launch_session_id is not None:
+            return
+        item = get_work_item_in_transaction(session=db, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+        proposal = Proposal.model_validate(row.proposal)
+        if _checkouts_ready(proposal, item):
+            return
+        proposal = proposal.model_copy(update={"repositories": item.repositories, "branch": item.branch})
+        reopen_launch_ask(session=db, row=row, reason="repositories_changed", proposal=proposal)
+    notifier_for(db_uri=db_uri).publish()
+
+
+def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
+    """Give an unused go whose Code Project's permission mode changed a fresh card, which shows the current
+    mode, so the user's next click binds that one."""
+    with write_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
+                or row.go_pick is None or row.launch_session_id is not None):
+            return
+        if engine_go_holds(session=db, project_id=row.project_id, pick=GoPick.model_validate(row.go_pick)):
+            return
+        reopen_launch_ask(session=db, row=row, reason="permission_changed")
+    notifier_for(db_uri=db_uri).publish()
+
+
+def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLaunch:
+    """The go check's reads: a recorded, unused go this request may launch, and its work item. Raises
+    ``GoRefused``, having written nothing, otherwise."""
+    if session.get(FactoryLaunchCancellation, request.session_id) is not None:
+        raise GoRefused(status_code=409, detail="go_cancelled")
+    row = session.get(AskRow, request.ask_id)
+    if row is not None and request.expected_opened_seq is not None and row.opened_seq != request.expected_opened_seq:
+        raise GoRefused(status_code=409, detail="go_changed")
+    if row is None or row.kind != "next_agent" or row.state != "answered" or row.go_recorded_at is None or row.decision != GO_DECISION:
+        raise GoRefused(status_code=404, detail="go_not_found")
+    if row.go_used_at is not None or row.launch_session_id is not None:
+        raise GoRefused(status_code=409, detail="go_used")
+    pick = GoPick.model_validate(row.go_pick)
+    # record_go refuses such a go; this refuses any other way one was stored.
+    if row.go_by not in ("click", "auto"):
+        raise GoRefused(status_code=409, detail="go_invalid_origin")
+    if row.go_by == "auto" and not auto_may_start(pick=pick):
+        raise GoRefused(status_code=409, detail="go_auto_own_login")
+    # The go's pick names the harness the request launches: Claude Code with
+    # the user's own login, or a Codex engine session with no launch mode. The
+    # coordinator launches on Claude Code and on no work item, and every other
+    # agent joins one.
+    supported_mode = HOSTED_LAUNCH_MODE if request.harness == HOSTED_HARNESS else None
+    coordinator = pick.flow_agent == "coordinator"
+    if (pick.harness != request.harness or pick.launch_mode != supported_mode
+            or coordinator != (row.work_item_id is None) or (coordinator and pick.harness != HOSTED_HARNESS)):
+        raise GoRefused(status_code=409, detail="go_unsupported")
+    if _session_has_launched(session=session, session_id=request.session_id):
+        raise GoRefused(status_code=409, detail="session_launched")
+    work_item = None
+    if row.work_item_id is not None:
+        try:
+            work_item = get_work_item_in_transaction(
+                session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id,
+            )
+        except WorkItemNotFound:
+            raise GoRefused(status_code=404, detail="work_item_not_found") from None
+        if work_item.project_id != row.project_id:
+            raise GoRefused(status_code=404, detail="work_item_not_found")
+
+    if row.handoff is not None:
+        from cowork.factory.handoffs import current_flow_session
+
+        if work_item.state != "in_progress":
+            raise GoRefused(status_code=409, detail="go_work_item_closed")
+        if (row.handoff["kind"] != "next" or row.go_by != "click" or row.session_id is None
+                or row.handoff.get("flow_agent") != work_item.flow_step
+                or current_flow_session(session=session, item=work_item) != row.session_id
+                or row.proposal is None or row.proposal.get("work_kind") != work_item.work_kind
+                or row.proposal.get("flow_agent") != pick.flow_agent):
+            raise GoRefused(status_code=409, detail="go_changed")
+        proposal = Proposal.model_validate(row.proposal)
+        if not _checkouts_ready(proposal, work_item):
+            raise CheckoutChanged(row.opened_seq)
+    if row.handoff is not None or pick.harness == "codex_engine":
+        from cowork.factory.worktrees import worktree_role_supported
+
+        if not worktree_role_supported(flow_agent=pick.flow_agent):
+            raise GoRefused(status_code=409, detail="go_unsupported")
+    if pick.harness == "codex_engine":
+        if row.user_id != factory_owner_user_id():
+            raise GoRefused(status_code=404, detail="work_item_not_found")
+        if pick.flow_agent == "coordinator" or pick.permission_mode or pick.ultracode:
+            raise GoRefused(status_code=409, detail="go_unsupported")
+        if not engine_go_holds(session=session, project_id=row.project_id, pick=pick):
+            raise PermissionChanged(row.opened_seq)
+    return ApprovedLaunch(row=row, pick=pick, item=work_item)
+
+
+def use_go_in_transaction(
+    *, session: Session, request: GoCheckRequest, memory_md: str,
+) -> GoCheckAnswer | CommittedRefusal:
+    """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
+    go returns its code with its write made here, and the caller raises it once that write commits."""
+    row, pick, work_item = approved_launch(session=session, request=request)
+    proposal = proposal_of(row=row)
+    if work_item is not None:
+        refused = _first_agent_refused(session=session, row=row, proposal=proposal, pick=pick, item=work_item)
+        if refused is not None:
+            return refused
+    redo_of = (row.handoff or {}).get("redo_of")
+    attempt = 1
+    if redo_of is not None:
+        predecessor = session.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == redo_of, FactoryEventRow.work_item_id == work_item.id,
+            FactoryEventRow.user_id == row.user_id, FactoryEventRow.project_id == row.project_id,
+            FactoryEventRow.kind == "session.launching", FactoryEventRow.source == "launcher",
+            col(FactoryEventRow.data)["flow_agent"].as_string() == pick.flow_agent,
+        ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+        if predecessor is None:
+            raise GoRefused(status_code=409, detail="go_changed")
+        attempt = SessionLaunchingData.model_validate(predecessor.data).attempt + 1
+    prefill = None
+    prefill_source: PrefillSource = "harness_default"
+    # A work item's first start follows the draft's kind. The coordinator has no work item.
+    if row.start_request_digest is not None and work_item is not None:
+        if (work_item.work_kind is None or proposal is None or proposal.work_kind != work_item.work_kind
+                or pick.flow_agent != first_agent(work_item.work_kind)):
+            # Older stores may already hold a Draft edit with its original
+            # approval. Commit a fresh opening before refusing that old go.
+            if work_item.state == "draft" and work_item.work_kind is not None:
+                reopen_for_kind(session=session, item=work_item)
+                return "go_changed"
+            raise GoRefused(status_code=409, detail="go_changed")
+        if row.start_opening is None and not is_original_opening(session=session, row=row):
+            # Older starts kept the displayed pick only on a reopened proposal.
+            prefill = HarnessPick.model_validate({**proposal.model_dump(), "mode": "manual"})
+    if row.start_opening is not None:
+        opening = StartPrefill.model_validate(row.start_opening)
+        prefill, prefill_source = opening.prefill, opening.prefill_source
+
+    # The PTY still needs setup and a process. Reserve this exact click first,
+    # leaving the predecessor in charge until the desktop confirms the spawn.
+    # The coordinator joins no work item.
+    row.launch_session_id = request.session_id
+    if row.handoff is None or pick.harness != HOSTED_HARNESS:
+        row.go_used_at = datetime.now(UTC)
+        if work_item is not None:
+            _join(session=session, row=row, work_item=work_item, pick=pick, session_id=request.session_id)
+    session.add(row)
+    if work_item is None:
+        name = _coordinator_name(session=session, row=row)
+    else:
+        name = unique_launch_name(
+            session=session, user_id=row.user_id, project_id=row.project_id,
+            flow_agent=pick.flow_agent, number=work_item.number,
+        )
+    approved = HarnessPick.model_validate(pick.model_dump())
+    launched_pick = approved
+    # The effort the user's shell exports overrides the pick on every Claude Code launch, the coordinator's included.
+    if pick.harness == HOSTED_HARNESS and request.shell_effort_override:
+        launched_pick = approved.model_copy(update={"effort": request.shell_effort_override})
+    data = SessionLaunchingData(
+        name=name, flow_agent=pick.flow_agent, launch_mode=pick.launch_mode, model=pick.model,
+        effort=launched_pick.effort, ultracode=pick.ultracode, mode=pick.mode,
+        telemetry=request.telemetry if pick.harness == HOSTED_HARNESS else None,
+        launch=launch_pick(launched=launched_pick, approved=approved, prefill=prefill, prefill_source=prefill_source,
+                           by_auto=row.go_by == "auto"),
+        started_by=_started_by(row=row, flow_agent=pick.flow_agent), update_page_id=row.update_page_id,
+        harness_version=request.harness_version, attempt=attempt, redo_of=redo_of,
+    )
+    launched = append_in_transaction(session=session, event=SessionLaunching(
+        user_id=row.user_id, project_id=row.project_id, session_id=request.session_id,
+        work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
+    ))
+    return GoCheckAnswer(
+        session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,
+        work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
+        model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
+        permission_mode=pick.permission_mode, start_line=row.go_start_line, memory_md=memory_md,
+        plugin_skills=(
+            plugin_skills(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent)
+            if pick.harness == HOSTED_HARNESS else []
+        ),
+    )
+
+
+def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
+    """The go check: claim the approved opening, record the launch and answer
+    its picks in one write. Raises ``GoRefused``, having written nothing,
+    otherwise. A hosted hand-off advances its work item when the desktop
+    records the spawned process, and a refused check leaves its opening
+    unchanged. The exception is a first agent's go, the Start box's or a
+    coordinator's proposal, whose refusal commits a write first. A changed
+    Draft kind reopens the Start box's card with ``go_changed``. A work item
+    that closed (``go_work_item_closed``), or that another first agent started
+    (``go_changed``), closes the go's ask and leaves a coordinator proposer its
+    notice.
+
+    Prepare the shim and memory first. Reading the approved bundle inside the
+    transaction keeps a failed plugin read from consuming the go.
+    """
+    if request.harness != HOSTED_HARNESS:
+        raise GoRefused(status_code=409, detail="go_unsupported")
+    started = time.monotonic()
+    try:
+        reinstall_mcp_shim_if_missing()
+    except OSError:
+        raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
+    memory_md = launch_memory(db_uri=db_uri, ask_id=request.ask_id)
+    with writer_lock(db_uri=db_uri):
+        with write_transaction(db_uri=db_uri) as db:
+            answer = use_go_in_transaction(session=db, request=request, memory_md=memory_md)
+            # Raised inside the write, so it rolls back.
+            if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
+                raise GoRefused(status_code=503, detail="go_check_late")
+    notifier_for(db_uri=db_uri).publish()
+    if not isinstance(answer, GoCheckAnswer):
+        raise GoRefused(status_code=409, detail=answer)
+    return answer
+
+
+def fail_launch(
+    *, db_uri: str, session_id: str, reason: LaunchFailedReason, ask_id: str | None = None,
+    expected_opened_seq: int | None = None, harness: StartHarness = "claude_code",
+) -> None:
+    """Cancel an attempt once, including a check still queued when desktop timed out. The go's ask reopens
+    for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one."""
+    with write_transaction(db_uri=db_uri) as db:
+        prior = db.get(FactoryLaunchCancellation, session_id)
+        if prior is not None:
+            if ask_id is not None and prior.ask_id != ask_id:
+                raise LaunchNotFound(session_id)
+            return
+
+        go = db.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first()
+        reopen = True
+        if go is not None:
+            if ask_id is not None and ask_id != go.ask_id:
+                raise LaunchNotFound(session_id)
+            launch = active_launch_in_transaction(session=db, session_id=session_id)
+            process_recorded = db.get(FactoryHostedTab, session_id) or db.get(FactoryHostedExit, session_id)
+            if launch is None or launch.harness != harness or process_recorded is not None:
+                raise LaunchNotFound(session_id)
+            if go.handoff is not None:
+                from cowork.factory.handoffs import current_flow_session
+
+                item = get_work_item_in_transaction(session=db, owner_user_id=go.user_id, work_item_id=go.work_item_id)
+                current = current_flow_session(session=db, item=item)
+                pending = go.go_used_at is None
+                reopen = item.state == "in_progress" and current == (go.session_id if pending else session_id)
+                if reopen and not pending:
+                    restore_failed_handoff(
+                        session=db, owner=go.user_id, item_id=item.id, launch_seq=launch.seq, session_id=session_id,
+                    )
+                # Also retire dependent gates from attempts started by an older
+                # desktop which advanced the role before the process existed.
+                for dependent in db.exec(select(AskRow).where(
+                    AskRow.session_id == session_id, AskRow.work_item_id == item.id,
+                    col(AskRow.handoff).is_not(None), AskRow.state == "open",
+                )).all():
+                    finish_in_transaction(session=db, row=dependent, state="withdrawn", source="sidecar", reason=reason)
+            append_in_transaction(session=db, event=SessionEnded(
+                user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
+                work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",
+                data=ReasonData(reason=reason),
+            ))
+        elif ask_id is not None and reason == "go_check_unanswered":
+            # The check may be queued, or its transport may never have reached us.
+            # Bind the cancellation to its attempt before any later check may commit.
+            go = db.get(AskRow, ask_id)
+            if go is None or go.kind != "next_agent" or (go.go_pick and go.go_pick.get("harness") != harness):
+                raise LaunchNotFound(session_id)
+        else:
+            raise LaunchNotFound(session_id)
+
+        from cowork.factory.branch_worktrees import release_in_transaction
+        release_in_transaction(session=db, session_id=session_id, owner=go.user_id)
+        db.add(FactoryLaunchCancellation(session_id=session_id, ask_id=go.ask_id))
+        if (reopen and go.state == "answered" and go.decision == GO_DECISION and go.launch_session_id in (None, session_id)
+                and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)):
+            proposal = proposal_of(row=go)
+            if proposal is not None and proposal.flow_agent == "coordinator":
+                withdraw_in_transaction(session=db, row=go, reason=reason)
+            else:
+                reopen_launch_ask(session=db, row=go, reason=reason)
+    notifier_for(db_uri=db_uri).publish()

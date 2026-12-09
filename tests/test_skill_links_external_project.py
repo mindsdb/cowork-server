@@ -38,7 +38,7 @@ def links(monkeypatch):
 
 
 def _skill(projects=()):
-    return SimpleNamespace(name="safe-skill", enabled=True, projects=list(projects))
+    return SimpleNamespace(name="safe-skill", enabled=True, projects=list(projects), metadata={})
 
 
 def test_a_global_skill_reaches_an_adopted_folder(tmp_path, canonical, links, monkeypatch):
@@ -111,17 +111,17 @@ def test_a_scanned_project_keeps_precedence_over_a_colliding_name(
     assert [p.path for p in sl._all_projects()] == [in_root]
 
 
-def test_remove_drops_the_link_from_an_adopted_folder(tmp_path, monkeypatch):
+def test_remove_drops_the_link_from_an_adopted_folder(tmp_path, canonical, monkeypatch):
     adopted = tmp_path / "notes"
-    adopted.mkdir()
-    removed: list[Path] = []
+    link = adopted / "skills" / "safe-skill"
+    link.parent.mkdir(parents=True)
+    sl._make_dir_link(link, canonical / "safe-skill")
     monkeypatch.setattr(sl, "_project_dirs", lambda: [])
     monkeypatch.setattr(sl, "_external_project_dirs", lambda: {"notes-2": adopted})
-    monkeypatch.setattr(sl, "_remove_link", lambda link: removed.append(link))
 
     sl.remove_skill_links("safe-skill")
 
-    assert removed == [adopted / "skills" / "safe-skill"]
+    assert not sl._is_dir_link(link)
 
 
 def test_a_db_failure_degrades_to_the_scan(tmp_path, monkeypatch):
@@ -179,7 +179,7 @@ def test_external_project_dirs_reads_real_rows(tmp_path, monkeypatch):
 
 def _real_skill(canon_root: Path, slug: str):
     (canon_root / slug).mkdir(parents=True, exist_ok=True)
-    return SimpleNamespace(name=slug, enabled=True, projects=[])
+    return SimpleNamespace(name=slug, enabled=True, projects=[], metadata={})
 
 
 def test_a_real_directory_in_the_way_does_not_fail_the_skill_write(
@@ -230,14 +230,15 @@ def test_one_unwritable_folder_does_not_abort_the_others(tmp_path, monkeypatch):
     assert (reachable / "skills" / "notes").is_symlink()
 
 
-def test_removal_survives_a_folder_it_cannot_write(tmp_path, monkeypatch):
+def test_removal_survives_a_folder_it_cannot_write(tmp_path, canonical, monkeypatch):
     blocked = tmp_path / "blocked"
     blocked.mkdir()
     (blocked / "skills").mkdir()
     (blocked / "skills" / "notes").mkdir()
     reachable = tmp_path / "reachable"
     (reachable / "skills").mkdir(parents=True)
-    (reachable / "skills" / "notes").symlink_to(tmp_path, target_is_directory=True)
+    (canonical / "notes").mkdir()
+    sl._make_dir_link(reachable / "skills" / "notes", canonical / "notes")
     monkeypatch.setattr(sl, "_project_dirs", lambda: [])
     monkeypatch.setattr(
         sl,
@@ -249,4 +250,4 @@ def test_removal_survives_a_folder_it_cannot_write(tmp_path, monkeypatch):
 
     # The real directory the user owns is untouched; the link Cowork made goes.
     assert (blocked / "skills" / "notes").is_dir()
-    assert not (reachable / "skills" / "notes").exists()
+    assert not sl._is_dir_link(reachable / "skills" / "notes")

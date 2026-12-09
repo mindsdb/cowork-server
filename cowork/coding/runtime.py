@@ -1,23 +1,32 @@
 from __future__ import annotations
 
+import logging
 import threading
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any
+from time import monotonic
 
 from cowork import capability_tokens
 from cowork.coding.contracts import CodingSession, TerminalPage, TerminalShellPreference, WorkspaceKind
 from cowork.coding.engines.base import (
+    ApprovalHandler,
     EngineCredentials,
     EngineSession,
     EngineSessionConfig,
 )
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.terminal import TerminalBuffer
+from cowork.factory.engine_mcp import engine_mcp_server
+from cowork.factory.launch_memory import engine_memory_instructions
+from cowork.factory.worktrees import managed_engine_workspace_paths
+from cowork.factory.worktree_ports import engine_ports
 
-ApprovalRequest = Callable[[str, str, dict[str, Any] | None], dict[str, Any]]
+logger = logging.getLogger(__name__)
+
+_FORK_SHUTDOWN_GRACE_SECONDS = 2.0
 
 
 def engine_workspace_path(session: CodingSession) -> str:
@@ -50,14 +59,19 @@ class RuntimeManager:
         self,
         root: Path,
         registry: CodingEngineRegistry,
-        approval_request: ApprovalRequest,
+        requests_for_session: Callable[[str], ApprovalHandler],
+        *,
+        factory_db_uri: str | None = None,
     ) -> None:
         self._root = root
         self._registry = registry
-        self._approval_request = approval_request
+        self._requests_for_session = requests_for_session
+        self._factory_db_uri = factory_db_uri
+        self._credentials: dict[str, ExitStack] = {}
         self._lock = threading.RLock()
         self._session_locks: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
         self._runtimes: dict[str, EngineSession] = {}
+        self._fork_writers: set[str] = set()
         self._terminals: dict[tuple[str, str], TerminalBuffer] = {}
         self._closed = False
 
@@ -69,8 +83,86 @@ class RuntimeManager:
         with self.session_lock(session.id):
             return self.open_locked(session, credentials)
 
-    def open_locked(self, session: CodingSession, credentials: EngineCredentials) -> EngineSession:
+    @contextmanager
+    def fork_thread(
+        self, *, parent: CodingSession, child: CodingSession, credentials: EngineCredentials,
+    ) -> Iterator[str]:
+        """Own the fork's writer until its Cowork record is committed, with the parent lock held."""
+        # A fork copies the parent's thread, so it is refused where opening that thread is.
+        self._refuse_deleted_engine_thread(parent)
+        waiting = parent.pending_approval is not None
+        if waiting and not parent.engine_session_id:
+            raise RuntimeError("The task has no engine thread to fork")
+        # Native Codex records the writer's profile path in the child's
+        # rollout index. Create the fork in its own profile so deleting its
+        # parent never breaks resume. A waiting parent keeps its connection.
+        source_id = parent.engine_session_id
+        child_writer = waiting or parent.engine_id == "codex"
+        if child_writer and source_id is None:
+            source_id = self.open_locked(parent, credentials).session_id
+        writer = child if child_writer else parent
+        with self.session_lock(child.id):
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("The coding runtime manager is shutting down")
+                self._fork_writers.add(writer.id)
+            close_writer = child_writer
+            try:
+                runtime = self.open_locked(
+                    writer, credentials, fork_from_thread_id=source_id if child_writer else None,
+                )
+                if child_writer:
+                    thread_id = runtime.session_id
+                else:
+                    source_id = runtime.session_id
+                    thread_id = runtime.fork(engine_workspace_path(child), tuple(child.additional_dirs))
+                close_writer = True
+                if thread_id == source_id:
+                    raise RuntimeError("Codex did not return a new thread for the fork")
+                try:
+                    with self._lock:
+                        if self._closed:
+                            raise RuntimeError("The coding runtime manager is shutting down")
+                    yield thread_id
+                except BaseException:
+                    self._discard_unpublished_fork(runtime, thread_id, child.id)
+                    raise
+            finally:
+                self._release_fork_writer(writer.id, close=close_writer)
+
+    def _release_fork_writer(self, writer_id: str, *, close: bool) -> None:
+        with self._lock:
+            if not close and not self._closed:
+                # If the idle parent's fork call failed, keep its runtime.
+                self._fork_writers.remove(writer_id)
+                return
+        try:
+            self.close_locked(writer_id)
+        except Exception:
+            logger.exception(
+                "Failed to close the fork writer for task %s", writer_id,
+                extra={"event": "coding_fork_writer_close_failed"},
+            )
+        finally:
+            with self._lock:
+                self._fork_writers.remove(writer_id)
+
+    @staticmethod
+    def _discard_unpublished_fork(runtime: EngineSession, thread_id: str, task_id: str) -> None:
+        try:
+            runtime.discard_unpublished_fork(thread_id)
+        except Exception:
+            logger.exception(
+                "Failed to discard unpublished engine thread %s for task %s", thread_id, task_id,
+                extra={"event": "coding_fork_discard_failed", "thread_id": thread_id, "task_id": task_id},
+            )
+
+    def open_locked(
+        self, session: CodingSession, credentials: EngineCredentials, *, fork_from_thread_id: str | None = None,
+    ) -> EngineSession:
         """Open or reuse a runtime while the caller owns ``session_lock``."""
+        if fork_from_thread_id is None:
+            self._refuse_deleted_engine_thread(session)
         with self._lock:
             if self._closed:
                 raise RuntimeError("The coding runtime manager is shutting down")
@@ -78,15 +170,26 @@ class RuntimeManager:
             if existing is not None and not existing.is_closed:
                 return existing
             self._runtimes.pop(session.id, None)
-            # A runtime that closed itself leaves its token behind.
-            capability_tokens.revoke_session(session_id=session.id)
+            previous = self._take_credentials(session.id)
+        self._close_runtime(existing, previous)
 
         engine = self._registry.get(session.engine_id)
         runtime_workspace = engine_workspace_path(session)
         workspaces = session.workspaces or [session]
         isolated = {WorkspaceKind.git_worktree, WorkspaceKind.local_copy}
-        inference_token = capability_tokens.mint(purpose="inference", session_id=session.id)
+        lifetime = ExitStack()
         try:
+            inference_token = capability_tokens.mint(purpose="inference", session_id=session.id, lifetime=lifetime)
+            mcp = None
+            if fork_from_thread_id is None:
+                mcp = lifetime.enter_context(engine_mcp_server(db_uri=self._factory_db_uri, session=session))
+            ports = engine_ports(db_uri=self._factory_db_uri, session_id=session.id) if mcp else ()
+            environment = {**session.environment, **{name: str(number) for name, number in ports}}
+            instructions = session.developer_instructions
+            if mcp is not None and self._factory_db_uri is not None:
+                instructions = engine_memory_instructions(
+                    db_uri=self._factory_db_uri, project_id=session.project_id, instructions=instructions,
+                )
             opened = engine.open_session(
                 cowork_root=str(self._root),
                 workspace=runtime_workspace,
@@ -103,65 +206,130 @@ class RuntimeManager:
                     managed_workspaces=tuple(item.workspace_path for item in workspaces if item.workspace_kind in isolated),
                     backing_repositories=tuple(item.repository_root for item in workspaces if item.repository_root),
                     writes_allowed=session.writes_allowed,
-                    developer_instructions=session.developer_instructions,
+                    developer_instructions=instructions,
                     skill_roots=None if session.skill_roots is None else tuple(session.skill_roots),
-                    environment=tuple(session.environment.items()),
+                    factory_skill_names=tuple(
+                        item.name for item in session.resolved_skills if item.factory_snapshot
+                    ),
+                    environment=tuple(environment.items()),
                     session_id=session.id,
                     cowork_root=str(self._root),
-                    project_linked=bool(session.project_id),
+                    # The project's MCP server reads the saved task. A fork only
+                    # copies history; its first normal open starts that server.
+                    project_linked=bool(session.project_id or mcp) and fork_from_thread_id is None,
                     workspace_label=session.project_name or Path(session.source_path).name or "Workspace",
                     inference_api_key=inference_token,
+                    factory_mcp=mcp,
+                    factory_ports=ports,
+                    factory_workspaces=managed_engine_workspace_paths(session.id, session.workspaces, db_uri=self._factory_db_uri) if mcp else (),
+                    fork_from_thread_id=fork_from_thread_id,
                 ),
                 credentials=credentials,
                 existing_session_id=session.engine_session_id,
-                approval_handler=lambda method, params: self._approval_request(session.id, method, params),
+                approval_handler=self._requests_for_session(session.id),
+                on_closed=lambda runtime: self.discard_if_closed(session.id, runtime),
             )
         except BaseException:
-            capability_tokens.revoke(token=inference_token)
+            lifetime.close()
             raise
         with self._lock:
             closing = self._closed
-            if not closing:
+            # If the reader exited before open_session returned, its callback
+            # had no cached runtime to discard. The opener owns cleanup here.
+            if not closing and not opened.is_closed:
                 self._runtimes[session.id] = opened
+                self._credentials[session.id] = lifetime
+                return opened
         if closing:
             try:
-                opened.close()
+                if fork_from_thread_id is not None and opened.session_id != fork_from_thread_id:
+                    self._discard_unpublished_fork(opened, opened.session_id, session.id)
             finally:
-                capability_tokens.revoke(token=inference_token)
+                try:
+                    self._close_runtime(opened, lifetime)
+                except Exception:
+                    logger.exception("Failed to close a runtime opened during shutdown for task %s", session.id)
             raise RuntimeError("The coding runtime manager is shutting down")
-        return opened
+        self._close_runtime(opened, lifetime)
+        raise RuntimeError("The coding runtime disconnected during startup")
 
-    def close_session(self, session_id: str) -> None:
+    def _refuse_deleted_engine_thread(self, session: CodingSession) -> None:
+        """Every path that resumes, continues or copies a task's thread opens or forks it here, so a Factory
+        engine agent whose records were deleted is refused here (``records_delete.refuse_deleted_engine_thread``)."""
+        if self._factory_db_uri is not None and session.factory_owned:
+            from cowork.factory.records_delete import refuse_deleted_engine_thread
+
+            refuse_deleted_engine_thread(db_uri=self._factory_db_uri, session_id=session.id)
+
+    def _take_credentials(self, session_id: str) -> ExitStack:
+        """Detach this runtime's cleanup before taking the Factory writer lock."""
+        with self._lock:
+            # A replacement manager can open the same task during shutdown.
+            # Each runtime's ExitStack owns its exact inference and MCP hashes.
+            capability_tokens.revoke_session(session_id=session_id, include_runtime_owned=False)
+            return self._credentials.pop(session_id, ExitStack())
+
+    @staticmethod
+    def _close_runtime(runtime: EngineSession | None, lifetime: ExitStack) -> None:
+        try:
+            if runtime is not None:
+                runtime.close()
+        finally:
+            lifetime.close()
+
+    def close_session(self, session_id: str, *, expected_runtime: EngineSession | None = None) -> None:
         with self.session_lock(session_id):
-            self.close_locked(session_id)
+            self.close_locked(session_id, expected_runtime=expected_runtime)
 
-    def close_locked(self, session_id: str) -> None:
+    def close_locked(self, session_id: str, *, expected_runtime: EngineSession | None = None) -> None:
         """Close a runtime while the caller owns ``session_lock``."""
         with self._lock:
+            if expected_runtime is not None and self._runtimes.get(session_id) is not expected_runtime:
+                return
             runtime = self._runtimes.pop(session_id, None)
+            lifetime = self._take_credentials(session_id)
             terminals = [
                 self._terminals.pop(key)
                 for key in list(self._terminals)
                 if key[0] == session_id
             ]
         try:
-            if runtime is not None:
-                runtime.close()
+            self._close_runtime(runtime, lifetime)
         finally:
-            capability_tokens.revoke_session(session_id=session_id)
-        for terminal in terminals:
-            if terminal.is_running:
-                terminal.finish(None, None)
+            for terminal in terminals:
+                if terminal.is_running:
+                    terminal.finish(None, None)
+
+    def delete_threads_and_close(self, session_id: str, thread_ids: Sequence[str]) -> bool:
+        """Delete engine threads through the task's open runtime, in the order given, then close the runtime.
+
+        A records delete calls this before it removes the task's folder, so
+        the engine removes each thread from its own store (Codex's
+        ``thread/delete``, the call that discards an unpublished fork).
+        Returns False, after closing nothing, when the task has no open
+        runtime. A failed delete raises, and the runtime still closes.
+        """
+        with self.session_lock(session_id):
+            with self._lock:
+                runtime = self._runtimes.get(session_id)
+            if runtime is None or runtime.is_closed:
+                return False
+            try:
+                for thread_id in thread_ids:
+                    runtime.discard_unpublished_fork(thread_id)
+            finally:
+                self.close_locked(session_id)
+        return True
 
     def discard_if_closed(self, session_id: str, runtime: EngineSession) -> None:
         if not runtime.is_closed:
             return
         with self._lock:
-            if self._runtimes.get(session_id) is runtime:
-                self._runtimes.pop(session_id, None)
-                # Under the lock, so a runtime opened for this session after
-                # the pop keeps the token it mints.
-                capability_tokens.revoke_session(session_id=session_id)
+            if self._runtimes.get(session_id) is not runtime:
+                return
+            self._runtimes.pop(session_id, None)
+            lifetime = self._take_credentials(session_id)
+        self._close_runtime(runtime, lifetime)
 
     def terminal_page(self, session_id: str, terminal_id: str, after: int = 0) -> TerminalPage:
         with self._lock:
@@ -261,20 +429,42 @@ class RuntimeManager:
         return f"{running} running · {len(terminals)} open"
 
     def close_all(self) -> None:
+        fork_deadline = monotonic() + _FORK_SHUTDOWN_GRACE_SECONDS
         with self._lock:
             self._closed = True
-            runtimes = list(self._runtimes.items())
+            writers = [
+                (key, self._runtimes[key], self.session_lock(key))
+                for key in self._fork_writers if key in self._runtimes
+            ]
+            runtimes = [
+                (self._runtimes.pop(key), self._take_credentials(key))
+                for key in list(self._runtimes) if key not in self._fork_writers
+            ]
             terminals = list(self._terminals.values())
-            self._runtimes.clear()
             self._terminals.clear()
-        for session_id, runtime in runtimes:
-            try:
-                runtime.close()
-            finally:
-                capability_tokens.revoke_session(session_id=session_id)
-        for terminal in terminals:
-            if terminal.is_running:
-                terminal.finish(None, None)
+        try:
+            with ExitStack() as closing:
+                for runtime, lifetime in runtimes:
+                    closing.callback(self._close_runtime, runtime, lifetime)
+        finally:
+            for terminal in terminals:
+                if terminal.is_running:
+                    terminal.finish(None, None)
+            for session_id, runtime, lock in writers:
+                if lock.acquire(timeout=max(0.0, fork_deadline - monotonic())):
+                    lock.release()
+                    continue
+                # A stalled fork or delete RPC needs its connection closed to
+                # wake up. Atomically claim only the writer shutdown observed.
+                with self._lock:
+                    if self._runtimes.get(session_id) is not runtime:
+                        continue
+                    del self._runtimes[session_id]
+                    lifetime = self._take_credentials(session_id)
+                try:
+                    self._close_runtime(runtime, lifetime)
+                except Exception:
+                    logger.exception("Failed to close a stalled fork writer for task %s", session_id)
 
     def _active_terminal(self, session_id: str, terminal_id: str) -> tuple[EngineSession, TerminalBuffer]:
         with self._lock:

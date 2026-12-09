@@ -437,18 +437,14 @@ class TestRoute:
         assert response.status_code == 200
         assert response.json() == {"value": ""}
 
-    def test_a_mint_in_flight_during_a_manual_key_swap_is_not_kept(self, http):
-        from cowork.api.v1.endpoints.runtime_credential import (
-            MindsCredentialBody,
-            put_minds_credential,
-        )
-
+    def test_a_mint_in_flight_during_a_manual_key_swap_is_not_kept(self, http, client):
         class SwapOnInstall(dict):
             # The swap lands after the pre-install check passed and before the key is held,
             # so only the post-install check can catch it.
             def __setitem__(self, instance_id, key):
                 super().__setitem__(instance_id, key)
-                put_minds_credential(MindsCredentialBody(value="mdb_manual"))
+                response = client.put("/api/v1/runtime-credential/minds", json={"value": "mdb_manual"})
+                assert response.status_code == 200
 
         with patch.object(inference_key, "_installed", SwapOnInstall()):
             inference_key.refresh_inference_key("jwt", ORG_A)
