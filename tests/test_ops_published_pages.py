@@ -168,3 +168,14 @@ def test_every_action_refuses_a_deployment_that_trusts_no_identity(pages, monkey
         status, _, err = _run(main, argv, capsys)
         assert status == 1 and "trusts identity headers" in err
     assert pages.deleted == []
+
+
+def test_a_self_hosted_deployment_with_no_publish_url_names_no_publisher(pages, monkeypatch, capsys):
+    from _self_hosted import enable_self_hosted
+
+    enable_self_hosted(monkeypatch)
+    monkeypatch.delenv("ANTON_PUBLISH_URL")
+    get_app_settings.cache_clear()
+    status, _, err = _run(main, ["list"], capsys)
+    assert status == 1 and "names no publisher" in err
+    assert pages.deleted == []

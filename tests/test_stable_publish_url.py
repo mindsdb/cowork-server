@@ -71,6 +71,7 @@ class _FakeUserSettings:
 
 class _FakeAppSettings:
     publish_token = ""
+    deployment_kind = None
 
     class connector:  # noqa: N801 - mimic nested settings attr
         vault_dir = "/tmp/does-not-matter"

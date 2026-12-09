@@ -376,3 +376,22 @@ def test_custom_publisher_without_a_key_and_with_candidates_aborts_without_a_sen
     with pytest.raises(backfill.PublishedPageBackfillUnavailable, match="requires a publisher credential"):
         store.run()
     assert store.sentinel() is None and store.calls == [] and store.rows() == []
+
+
+def test_a_self_hosted_server_with_no_publish_url_skips_the_pass_and_runs_once_it_has_one(store, monkeypatch):
+    from _self_hosted import enable_self_hosted
+    from cowork.common.settings.user_settings import UserSettings
+
+    store.page()
+    enable_self_hosted(monkeypatch)
+    monkeypatch.delenv("ANTON_PUBLISH_URL", raising=False)
+    get_app_settings.cache_clear()
+    monkeypatch.setattr(backfill, "get_user_settings", lambda: UserSettings())
+    monkeypatch.setattr(backfill, "_resolve_publish_endpoint", publish._resolve_publish_endpoint)
+
+    assert store.run() is None
+    assert store.sentinel() is None and store.calls == [] and store.rows() == []
+
+    monkeypatch.setenv("ANTON_PUBLISH_URL", ENDPOINT)
+    assert store.run() == backfill.BackfillSummary(recorded=1, unknown=0)
+    assert store.sentinel() is not None

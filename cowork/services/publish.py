@@ -125,6 +125,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# A self-hosted server publishes only where the operator says.
+SELF_HOSTED_PUBLISH_URL_MISSING = "Set ANTON_PUBLISH_URL to publish from a self-hosted server"
+
 
 class ComparisonPublishRefused(ValueError):
     """Publishing from a model-comparison side, which is never allowed.
@@ -868,6 +871,8 @@ def desktop_artifact_and_base(
 def desktop_publish_credential() -> tuple[str, str]:
     """(api_key, publish_url) from the active provider, for the desktop path."""
     publish_url, api_key = _resolve_publish_endpoint(get_user_settings())
+    if not publish_url:
+        raise ValueError(SELF_HOSTED_PUBLISH_URL_MISSING)
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before publishing")
     return api_key, publish_url
@@ -986,12 +991,18 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
 
     A result on the retired 4nton.ai host becomes the prod publish host
     (`normalize_publish_url`): a saved setting may still name it.
+
+    A self-hosted server never derives one: without 1. or 2. it answers
+    ``("", "")`` and callers refuse with ``SELF_HOSTED_PUBLISH_URL_MISSING``.
     """
     desktop = desktop_minds_credentials(settings=settings)
     if desktop is not None:
         origin, key = desktop
         return publish_url_for_desktop_origin(origin=origin), key
 
+    env_publish_url = os.environ.get("ANTON_PUBLISH_URL", "").strip()
+    if not env_publish_url and not settings.publish_url and get_app_settings().deployment_kind == "self-hosted":
+        return "", ""
     oai_host = (urlparse(settings.openai_base_url or "").hostname or "").lower()
     if oai_host.startswith("api") and oai_host.endswith(".mindshub.ai"):
         endpoint = settings.openai_base_url
@@ -999,7 +1010,6 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
     else:
         endpoint, api_key = settings.minds_url, _secret_str(settings.minds_api_key)
     api_key = _shared_publish_token() or api_key
-    env_publish_url = os.environ.get("ANTON_PUBLISH_URL", "").strip()
     publish_url = normalize_publish_url(
         env_publish_url or settings.publish_url or publish_url_for_endpoint(endpoint)
     )
@@ -2607,6 +2617,8 @@ def _verify_desktop_publication(entry: dict, *, identifier: str, publish_url: st
 
 def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_url: str) -> None:
     """Take down a recorded page before Stop sharing or deleting its local files."""
+    if not publish_url:
+        raise ValueError(SELF_HOSTED_PUBLISH_URL_MISSING)
     if not api_key:
         raise ValueError("Unpublishing requires an API key")
     desktop = app_secret.held_handoff() is not None
@@ -2810,6 +2822,8 @@ def list_versions(raw_path: str, *, scope: TenantScope | None) -> dict:
     """
     settings = get_user_settings()
     publish_url, api_key = _resolve_publish_endpoint(settings)
+    if not publish_url:
+        raise ValueError(SELF_HOSTED_PUBLISH_URL_MISSING)
     if not api_key:
         raise ValueError("Configure your provider API key in Settings to view versions")
 
@@ -2866,6 +2880,8 @@ def activate_version(raw_path: str, md5: str, *, scope: TenantScope | None) -> d
 
     settings = get_user_settings()
     publish_url, api_key = _resolve_publish_endpoint(settings)
+    if not publish_url:
+        raise ValueError(SELF_HOSTED_PUBLISH_URL_MISSING)
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before rolling back")
 
