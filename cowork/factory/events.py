@@ -44,7 +44,7 @@ from cowork.factory.work_item_contracts import FlowAgent, PullRequestCI, PullReq
 #: The kinds whose event may have no session: a work item's own changes, and
 #: asks no session raised, and an attempted approval with no session credential.
 SESSIONLESS_KINDS = frozenset(
-    {"work_item.created", "work_item.changed", "ask.opened", "ask.answered", "ask.withdrawn", "security.denied",
+    {"work_item.created", "work_item.changed", "ask.opened", "ask.updated", "ask.answered", "ask.withdrawn", "security.denied",
      "library.watcher_stopped"}
 )
 
@@ -311,6 +311,13 @@ class ToolUsedData(EventData):
     input: Any = None
     #: The tool's output; the append keeps its first 8 KiB.
     output: str | None = None
+
+
+class AskUpdatedData(EventData):
+    """A newer slot revision on the same open card. The window reloads its own snapshot."""
+    ask_id: str
+    opened_seq: int = Field(gt=0)
+    external_version_id: str
 
 
 class AskClosedData(EventData):
@@ -675,6 +682,11 @@ class AskOpened(_Envelope):
     data: AskOpenedData
 
 
+class AskUpdated(_Envelope):
+    kind: Literal["ask.updated"] = "ask.updated"
+    data: AskUpdatedData
+
+
 class AskAnswered(_Envelope):
     kind: Literal["ask.answered"] = "ask.answered"
     data: AskAnsweredData
@@ -856,6 +868,7 @@ FactoryEvent = Annotated[
     | TurnEnded
     | ToolUsed
     | AskOpened
+    | AskUpdated
     | AskAnswered
     | AskWithdrawn
     | AskExpired

@@ -482,7 +482,9 @@ def parse_after(*, value: str) -> EventCursor | None:
 def sse_frame(*, row: FactoryEventRow, epoch: int, desktop_owner: str | None = None) -> str:
     """One Server-Sent Events frame for ``row``. The JSON is ASCII, so the
     frame encodes whatever text the event holds."""
-    if desktop_owner is not None and (not desktop_owner or desktop_owner != row.user_id):
+    memory_card = (row.kind == "ask.updated" or row.kind == "ask.opened" and row.data.get("kind") == "memory_change"
+                   or row.kind in {"ask.answered", "ask.withdrawn"} and row.data.get("display_kind") == "memory_change")
+    if (desktop_owner is not None or memory_card) and (not desktop_owner or desktop_owner != row.user_id):
         # Both the renderer and main's notifier persist the sequence of a normal
         # factory-event. Advance them without disclosing another owner's record.
         message = {"seq": row.seq, "kind": "stream.cursor", "project_id": "", "data": {}}

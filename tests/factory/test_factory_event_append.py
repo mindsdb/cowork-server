@@ -286,6 +286,8 @@ def test_a_lone_surrogate_is_stored_as_well_formed_text(db_uri, factory_home):
 
 #: One event of each kind this union types, every field filled.
 EVERY_KIND: list[ev.FactoryEvent] = [
+    ev.AskUpdated(user_id="user-1", project_id="proj-1", source="sidecar",
+                  data=ev.AskUpdatedData(ask_id="outside-edit", opened_seq=1, external_version_id="3")),
     ev.PRState(**SESSION, work_item_id="wi_1", data=ev.PRStateData(
         repo="sample/app", number=1, branch="work", linked_by="branch", state="draft", ci="pending")),
     ev.CIState(**SESSION, work_item_id="wi_1", data=ev.CIStateData(
