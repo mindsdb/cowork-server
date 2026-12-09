@@ -793,6 +793,9 @@ class _RemoteTurnArtifacts:
     # What the adoption before the turn moved into the shared root: this
     # turn's end records it as new (index row, card, publish).
     adopted_before: frozenset[str] = frozenset()
+    # False when the pod's workspace is not this directory's project: its
+    # staging folder lies in another project, so nothing is adopted from here.
+    pod_in_project: bool = True
 
 
 def _save_remote_question(
@@ -3200,7 +3203,7 @@ class ResponsesHandler:
 
             async def record() -> ArtifactChanges | None:
                 adopted = set(turn_artifacts.adopted_before)
-                if turn_artifacts.writes_allowed:
+                if turn_artifacts.writes_allowed and turn_artifacts.pod_in_project:
                     # First: what it moves into the shared root joins this turn's new artifacts.
                     try:
                         outcome = await adopt_staged_artifacts(
@@ -3547,6 +3550,13 @@ class ResponsesHandler:
                         )
             # The turn user's own artifacts, which the controller may mount writable.
             writable_artifacts: list[str] = []
+            # Without the turn's workspace the job falls back to the default
+            # project, so this project's staging folder and writable list
+            # would point at a folder the pod does not run in.
+            pod_in_project = (
+                artifacts is not None and seed.workspace is not None
+                and seed.workspace.project_id == artifacts.project_id
+            )
             if artifacts is not None:
                 # The worker writes artifacts into the shared tree while this
                 # turn runs, so cowork-server does the same before/after diff
@@ -3562,8 +3572,9 @@ class ResponsesHandler:
                 turn_artifacts = _RemoteTurnArtifacts(
                     directory=artifacts, before_slugs=before_slugs, before_mtimes=before_mtimes,
                     repairs=await queued_repair_folders(conversation_id=conv_id, scope=scope),
+                    pod_in_project=pod_in_project,
                 )
-                if artifacts.project_path is not None:
+                if artifacts.project_path is not None and pod_in_project:
                     retrying = turn_artifacts
 
                     async def adopt_left_staged() -> None:

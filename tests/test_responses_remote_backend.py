@@ -4872,15 +4872,17 @@ async def test_produce_remote_asks_for_preview_checks_only_where_a_viewer_can_an
 # ── adoption of staged artifacts ──────────────────────────────────────────────
 
 _PERSISTENT = ("progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"})
+_STAGING_PROJECT = "00000000-0000-0000-0000-000000000001"
 _EPHEMERAL = ("progress", {"phase": "workspace_authorized", "workspace_mode": "ephemeral"})
 
 
-def _staging_turn(monkeypatch, tmp_path, *, before=None, at_end=None, writable=None):
+def _staging_turn(monkeypatch, tmp_path, *, before=None, at_end=None, writable=None, workspace_project=_STAGING_PROJECT):
     """A remote turn whose adoption of staged artifacts is faked: ``before``
     is what the adoption before the turn returns, ``at_end`` what the turn
     end's adoption returns, ``writable`` the job's writable list; an
-    exception given instead is raised. ``calls["order"]`` names the steps as
-    they ran."""
+    exception given instead is raised. ``workspace_project`` is the project
+    the turn's workspace resolves to (None: the lookup fails).
+    ``calls["order"]`` names the steps as they ran."""
     from unittest.mock import AsyncMock
 
     from cowork.services import task_objects
@@ -4891,7 +4893,11 @@ def _staging_turn(monkeypatch, tmp_path, *, before=None, at_end=None, writable=N
     base = tmp_path / ".anton" / "artifacts"
     base.mkdir(parents=True)
     monkeypatch.setattr(ResponsesHandler, "_remote_artifacts_context", staticmethod(lambda *_: _RemoteArtifactsDir(
-        base=base, project_id="proj-1", project_name="Project", creator="creator-1", project_path=tmp_path,
+        base=base, project_id=_STAGING_PROJECT, project_name="Project", creator="creator-1", project_path=tmp_path,
+    )))
+    monkeypatch.setattr(ResponsesHandler, "_remote_workspace", staticmethod(lambda *_: (
+        None if workspace_project is None
+        else RemoteWorkspace(project_id=workspace_project, workspace_rel_path="projects/p")
     )))
     monkeypatch.setattr(task_objects, "snapshot_artifact_state", lambda *_: (set(), {}))
     monkeypatch.setattr(task_objects, "publish_and_card_turn_artifacts", AsyncMock(return_value=[]))
@@ -4956,11 +4962,30 @@ async def test_the_adoption_and_the_writable_list_come_before_the_job(monkeypatc
     assert calls["order"][:3] == ["before_turn", "writable", "enqueue"]
     before = calls["before_turn"]
     assert (before["project_path"], before["project_id"], before["conversation_id"], before["creator"]) == (
-        tmp_path, "proj-1", conv_id, "creator-1",
+        tmp_path, _STAGING_PROJECT, conv_id, "creator-1",
     )
     assert calls["writable"]["project_path"] == tmp_path
     assert calls["writable"]["artifacts_base"] == tmp_path / ".anton" / "artifacts"
     assert calls["job"]["writable_artifacts"] == ["new-mine", "old-mine"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace_project", [None, "00000000-0000-0000-0000-000000000002"])
+async def test_a_pod_outside_the_artifacts_project_gets_no_writable_list_and_no_adoption(
+    monkeypatch, tmp_path, workspace_project,
+):
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    at_end = AdoptOutcome(results=(_adopted("new-one", "New one"),))
+    handler, saved, calls = _staging_turn(
+        monkeypatch, tmp_path, writable=["mine-1"], at_end=at_end, workspace_project=workspace_project,
+    )
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [_PERSISTENT, ("turn_completed", {})]))
+
+    await _run_staging_turn(handler)
+
+    assert calls["job"]["writable_artifacts"] == []
+    assert "before_turn" not in calls and "writable" not in calls and "turn_end" not in calls
 
 
 @pytest.mark.asyncio
