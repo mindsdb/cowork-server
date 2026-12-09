@@ -13,6 +13,7 @@ from cowork.factory.go_records import GoPick
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.models import AskRow, FactoryEventRow
+from cowork.factory.starter_skills import approval_instruction, skills_instruction
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind
 
 FIRST_AGENT_LABELS: dict[FirstAgent, str] = {agent: FLOW_AGENT_LABELS[agent] for agent in get_args(FirstAgent)}
@@ -122,7 +123,7 @@ def first_proposal(*, item: WorkItem, pick: FactoryStartPick, update_page_id: st
     return Proposal(
         work_item_id=item.id, work_kind=item.work_kind, flow_agent=agent,
         start_line=(f"{label} on work item {item.number} ({kind}). Read it with work_item_get for {item.id}, "
-                    f"follow the Factory skills for your kind and agent, and {then}"),
+                    f"{skills_instruction(item.work_kind, agent)}. Then {then}{approval_instruction(agent)}"),
         launch_mode=pick.launch_mode, repositories=item.repositories,
         working_folder="", **pick.model_dump(),
     )
