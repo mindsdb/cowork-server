@@ -18,6 +18,13 @@ KIND_SKILLS: dict[WorkKind, str] = {kind: kind.replace("_", "-") for kind in get
 FACTORY_SKILL_SLUGS = frozenset((*KIND_SKILLS.values(), *AGENT_SKILLS.values(), "cowork-review", "anton-git-pr", "findings-format"))
 # A personal copy records the packaged skill's identity in this flat metadata field.
 FACTORY_BUILTIN_ORIGIN = "cowork.builtin"
+#: The inline Claude Code plugin that carries these skills. Mirrors COWORK_PLUGIN_NAME in cowork's
+#: src/main/factory/session-files.ts, which session-files.test.ts pins there and test_starter_skills.py pins here.
+FACTORY_PLUGIN_NAME = "cowork-factory"
+#: Claude Code names a plugin's skills "<plugin>:<skill>".
+FACTORY_PLUGIN_SKILL_PREFIX = f"{FACTORY_PLUGIN_NAME}:"
+#: The tool that opens Start work's Approve or Revise ask. The start-work skill and every kind skill name it.
+START_WORK_APPROVAL_TOOL = "ask_user"
 
 
 def starter_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tuple[str, ...]:
@@ -31,3 +38,28 @@ def starter_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tu
         names.append("cowork-review")
     names.append("findings-format")
     return tuple(dict.fromkeys(names))
+
+
+def role_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tuple[str, ...]:
+    """The kind's skill and the agent's own skill, the two a start line names."""
+    names = [KIND_SKILLS[work_kind]] if work_kind is not None else []
+    names.append(AGENT_SKILLS[flow_agent])
+    return tuple(dict.fromkeys(names))
+
+
+def skills_instruction(work_kind: WorkKind | None, flow_agent: FlowAgent) -> str:
+    """The start line's words that name the agent's skills. Codex lists them by slug, and Claude Code under the
+    plugin's prefix, so the line gives both names and holds when the person changes the harness at the go."""
+    names = role_skill_names(work_kind, flow_agent)
+    plain = " and ".join(names)
+    prefixed = " and ".join(FACTORY_PLUGIN_SKILL_PREFIX + name for name in names)
+    return f"load your Factory skills {plain} (in Claude Code, {prefixed}) and follow them"
+
+
+def approval_instruction(flow_agent: FlowAgent) -> str:
+    """The start line's last sentences for Start work: the tool of its approval, then the tool of its hand-off.
+    An agent that loads only the tools its line names would otherwise end its turn at Approve. Other agents get none."""
+    if flow_agent != "start_work":
+        return ""
+    return (f" Before any hand-off, open your Approve or Revise ask for the draft with {START_WORK_APPROVAL_TOOL}, "
+            "as start-work says. After Approve, hand off with step_done.")
