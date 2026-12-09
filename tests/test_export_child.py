@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import io
 import json
 import logging
@@ -395,6 +396,11 @@ async def test_liveness_answers_at_once_while_a_hostile_export_converts(
     transport = httpx.ASGITransport(app=create_app(), raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         assert (await client.get(LIVE)).status_code == 200
+        # A full collection of the test process's heap takes ~0.5 s on a CI
+        # runner and lands wherever the allocation count says. Frozen objects
+        # are skipped, so only the export, not the heap, can stall the loop.
+        gc.collect()
+        gc.freeze()
         beat = asyncio.create_task(_heartbeat(ticks))
         # The loop's own tick rate on this machine, with nothing else running.
         await asyncio.sleep(1.0)
@@ -421,6 +427,7 @@ async def test_liveness_answers_at_once_while_a_hostile_export_converts(
                 due = max(due + 0.1, loop.time())
             answered = await export
         finally:
+            gc.unfreeze()
             beat.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await beat
