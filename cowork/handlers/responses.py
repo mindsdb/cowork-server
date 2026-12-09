@@ -104,6 +104,8 @@ from cowork.turnqueue.redis_client import (
 from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_block
 from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
+from cowork.services.artifact_adopt import adopt_before_turn
+from cowork.services.artifact_writable import writable_artifacts_for_turn
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
 from cowork.turnqueue.schedule_tools import RemoteScheduleTools, start_remote_schedule_tools
 from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
@@ -714,6 +716,8 @@ class _RemoteArtifactsDir:
     # The conversation's creator, recorded in org mode as the owner of each
     # artifact the turn creates.
     creator: str | None
+    # The project's folder, below which the conversation's staging folder lies.
+    project_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -786,6 +790,9 @@ class _RemoteTurnArtifacts:
     repairs: QueuedRepairs | None = None
     writes_allowed: bool = False
     recorded: bool = False
+    # What the adoption before the turn moved into the shared root: this
+    # turn's end records it as new (index row, card, publish).
+    adopted_before: frozenset[str] = frozenset()
 
 
 def _save_remote_question(
@@ -2780,6 +2787,7 @@ class ResponsesHandler:
                 project_id=str(conversation.project_id) if conversation.project_id else None,
                 project_name=conversation.project.name,
                 creator=conversation.created_by,
+                project_path=Path(conversation.project.path),
             )
         except Exception:
             logger.exception(
@@ -3071,6 +3079,8 @@ class ResponsesHandler:
         question_id: UUID | None = None
         turn_artifacts: _RemoteTurnArtifacts | None = None
         failure: dict = {}
+        # "Not saved" lines for the answer: the model never saw these outcomes.
+        not_saved: list[str] = []
         # The pod's doc tools, run here, when the request's remote_docs gives them.
         doc_tools: RemoteDocTools | None = None
         schedule_tools: RemoteScheduleTools | None = None
@@ -3490,6 +3500,8 @@ class ResponsesHandler:
                             "folder; its pod gets no doc tools",
                             extra=log_context(request_id=corr, conversation_id=conv_id),
                         )
+            # The turn user's own artifacts, which the controller may mount writable.
+            writable_artifacts: list[str] = []
             if artifacts is not None:
                 # The worker writes artifacts into the shared tree while this
                 # turn runs, so cowork-server does the same before/after diff
@@ -3506,6 +3518,33 @@ class ResponsesHandler:
                     directory=artifacts, before_slugs=before_slugs, before_mtimes=before_mtimes,
                     repairs=await queued_repair_folders(conversation_id=conv_id, scope=scope),
                 )
+                if artifacts.project_path is not None:
+                    # After the snapshot: what it moves counts as this turn's new artifacts.
+                    try:
+                        retried = await adopt_before_turn(
+                            scope=scope, project_path=artifacts.project_path,
+                            project_id=artifacts.project_id, conversation_id=conv_id,
+                            creator=artifacts.creator,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "[responses] could not adopt the artifacts an earlier turn left staged",
+                            exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
+                    else:
+                        turn_artifacts.adopted_before = retried.adopted
+                        not_saved.extend(retried.lines())
+                    try:
+                        writable_artifacts = await writable_artifacts_for_turn(
+                            scope=scope, project_path=artifacts.project_path,
+                            project_id=artifacts.project_id, artifacts_base=artifacts.base,
+                        )
+                    except Exception:
+                        # Fail closed: the pod then writes no existing artifact.
+                        logger.warning(
+                            "[responses] could not list the artifacts this turn may write; the pod gets none",
+                            exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
             if remote_docs and artifacts is not None:
                 # On the folder the pod writes, with this turn's owner and provenance.
                 doc_tools = start_remote_doc_tools(
@@ -3590,6 +3629,8 @@ class ResponsesHandler:
                 # The tools this server runs for the pod: docs (cowork/docs/remote.py)
                 # and scheduled tasks (cowork/turnqueue/schedule_tools.py).
                 host_tools=host_tools or None,
+                # The turn user's own artifacts (artifact_writable).
+                writable_artifacts=writable_artifacts,
                 # This handler serves the cowork UI (scheduled turns show
                 # there too), which renders a tool's message whether or
                 # not it can answer questions. Channel turns build their
