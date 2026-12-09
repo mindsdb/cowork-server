@@ -6,10 +6,13 @@ edit, so each order answers. Which agents of the project work at the time
 decides nothing."""
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import library
+from cowork.factory.tray_joins import _names_file
 from tests.factory.test_tray_joins import (  # noqa: F401
     _edit_step,
     _page_file,
@@ -20,7 +23,7 @@ from tests.factory.test_tray_joins import (  # noqa: F401
     _working_send,
     writer,
 )
-from tests.factory.tray_setup import hook, launch, set_state, spawn, write
+from tests.factory.tray_setup import OWNER, hook, launch, set_state, spawn, write
 
 OTHER = "7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
 EDITED = "# Clock test\n\nMondays run late.\n"
@@ -97,23 +100,58 @@ def test_the_writers_edit_step_answers_the_send_with_its_version_while_another_a
     assert (stored.state, stored.answered_version, stored.reply) == ("answered", 2, "Rewrote the paragraph.")
 
 
-def test_an_edit_step_that_names_the_page_file_through_a_link_answers_the_send(
-    *, factory_home, library_api, writer, tmp_path,
+@pytest.fixture
+def linked_library(*, factory_home, tmp_path, monkeypatch) -> Path:
+    """The Library's folder sits in a linked folder, as in a home folder
+    reached through a link or under macOS's ``/var``, and publishes its files
+    there; the Library's folder where the link resolves. The Library opens
+    its own folder following no link, so only a parent can be one."""
+    resolved = tmp_path / "resolved-home"
+    resolved.mkdir()
+    linked = tmp_path / "linked-home"
+    linked.symlink_to(resolved, target_is_directory=True)
+    monkeypatch.setenv("COWORK_LIBRARY_DIR", str(linked / "library"))
+    get_app_settings.cache_clear()
+    return resolved / "library"
+
+
+def test_an_edit_step_that_names_where_the_page_file_resolves_answers_the_send(
+    *, factory_home, linked_library, library_api, writer,
 ):
-    """The writer's Edit names the page's file through a linked folder, which
-    resolves to the same file. Another agent works too, so only the step
-    ties the edit to the writer."""
+    """The Library publishes the page's file in a linked folder, and the
+    writer's Edit names the file where that link resolves. Another agent
+    works too, so only the step ties the edit to the writer."""
     page_id, capability = writer
     answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
     hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
     _another_agent_works(factory_home=factory_home)
-    path = _page_file(factory_home=factory_home, page_id=page_id)
-    linked = tmp_path / "linked-library"
-    linked.symlink_to(path.parent, target_is_directory=True)
-    _edit_step(capability=capability, path=linked / path.name)
-    _edit_the_file(factory_home=factory_home, page_id=page_id)
+    page = library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
+    path = linked_library / page.project_id / page.path
+    _edit_step(capability=capability, path=path)
+    path.write_text(EDITED)
+    assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page_id) == "kept"
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
     assert (stored.state, stored.answered_version) == ("answered", 2)
+
+
+def test_a_step_names_the_page_file_only_as_text(tmp_path):
+    """A path an agent wrote is compared as text and never looked up: a path
+    through some other link to the file, or a relative one, names nothing,
+    while the published path and where it resolves both name the file."""
+    folder = tmp_path / "library"
+    folder.mkdir()
+    file = folder / "clock.md"
+    file.write_text(EDITED)
+    other = tmp_path / "elsewhere"
+    other.symlink_to(folder, target_is_directory=True)
+    linked = tmp_path / "linked"
+    linked.symlink_to(folder, target_is_directory=True)
+
+    assert _names_file(path=str(linked / "clock.md"), file=linked / "clock.md")
+    assert _names_file(path=str(file), file=linked / "clock.md")
+    assert _names_file(path=f"{folder}/./clock.md", file=file)
+    assert not _names_file(path=str(other / "clock.md"), file=file)
+    assert not _names_file(path="library/clock.md", file=file)
 
 
 def test_an_edit_step_kept_before_a_later_save_never_takes_the_answer_back_to_an_older_version(

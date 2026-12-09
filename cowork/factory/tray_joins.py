@@ -1018,13 +1018,12 @@ def answer_sends_with_version(*, session: Session, page: LibraryPageRow, session
 
 def _names_file(*, path: str, file: Path) -> bool:
     """Whether ``path``, which a tool step named, is ``file``: an absolute
-    path that leads to it, through links included."""
+    path that spells the file as the Library publishes it, or as that
+    resolves through links. An agent wrote ``path``, so it is only compared
+    as text and never looked up on disk."""
     if not os.path.isabs(path):
         return False
-    try:
-        return os.path.samefile(path, file)
-    except (OSError, ValueError):
-        return False
+    return os.path.normpath(path) in {os.path.normpath(file), os.path.realpath(file)}
 
 
 def _file_steps(*, session: Session, file: Path, matching: Sequence[ColumnElement[bool]]) -> list[Place]:
