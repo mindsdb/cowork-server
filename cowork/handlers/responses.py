@@ -3112,15 +3112,22 @@ class ResponsesHandler:
             collected_events.append(data)
             accumulate_answer_text(collected_text, event_type, data)
 
+        def take_not_saved() -> str | None:
+            """The pending "Not saved" lines as one answer delta, taken once."""
+            if not not_saved:
+                return None
+            text = "\n\n" + "\n".join(not_saved)
+            not_saved.clear()
+            return text
+
         def note_not_saved() -> None:
             """Put the "Not saved" lines no stream frame carried into the saved
             answer, ahead of the turn's terminal event."""
-            if not not_saved:
+            text = take_not_saved()
+            if text is None:
                 return
             from cowork.schemas.responses import StreamingResponseEvent
 
-            text = "\n\n" + "\n".join(not_saved)
-            not_saved.clear()
             at = len(collected_events)
             if collected_events and collected_events[-1].get("type") in (STOPPED_EVENT, "response.failed"):
                 at -= 1
@@ -3863,11 +3870,10 @@ class ResponsesHandler:
             # the in-process path, where Stop/error produce no cards. Outside
             # org mode the next turn in the project reconciles the publish.
             changes = await record_artifacts(completed_cleanly=completed_cleanly, touched=pod_touched)
-            if not_saved:
+            not_saved_text = take_not_saved()
+            if not_saved_text is not None:
                 # One delta, so the saved answer (collected_text) carries the lines too.
-                lines = "\n".join(not_saved)
-                not_saved.clear()
-                yield StreamTextDelta(text="\n\n" + lines)
+                yield StreamTextDelta(text=not_saved_text)
             if changes is not None:
                 for card in await publish_and_card_turn_artifacts(
                     turn_artifacts.directory.base,
