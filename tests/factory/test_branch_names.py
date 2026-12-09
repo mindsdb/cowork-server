@@ -86,11 +86,11 @@ def test_a_typed_prefix_is_trimmed_and_checked_as_git_would(typed, normalized, v
 
 
 def test_a_long_run_inside_a_prefix_trims_in_linear_time():
-    """A run of spaces or ``/`` that doesn't reach the end is matched once, not once per character."""
+    """A run of spaces or ``/`` that doesn't reach the end costs one pass, not one per character."""
     run = "\t" * 20_000
     started = time.monotonic()
     assert normalize_prefix(f"a{run}b") == f"a{run}b"
-    # The old pattern took about ten seconds here, and this one takes milliseconds.
+    # The old pattern took about ten seconds here, and the scan takes milliseconds.
     assert time.monotonic() - started < 1
 
 
