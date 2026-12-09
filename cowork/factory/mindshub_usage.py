@@ -158,10 +158,11 @@ def engine_langfuse_ids(*, session: Session, session_id: str) -> list[str]:
         .where(FactoryRequestRecordRow.session_id == session_id, FactoryRequestRecordRow.source == "engine")
         .distinct()
     ).all())
-    for payload in session.exec(select(PendingMeasurement.payload).where(PendingMeasurement.session_id == session_id)):
+    for payload in session.exec(select(PendingMeasurement.payload).where(
+        PendingMeasurement.session_id == session_id, PendingMeasurement.source == "engine",
+    )):
         pending = RequestInput.model_validate(payload)
-        if pending.source == "engine":
-            rows.append((pending.harness_session_id, pending.maker, pending.agent_id))
+        rows.append((pending.harness_session_id, pending.maker, pending.agent_id))
     ids: set[str] = set()
     for harness_session_id, maker, agent_id in rows:
         if harness_session_id:
