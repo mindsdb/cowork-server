@@ -5119,3 +5119,36 @@ async def test_a_turn_that_may_not_write_and_adopted_nothing_records_nothing(mon
 
     assert "turn_end" not in calls["order"] and calls["diff"] == []
     assert saved["assistant"] == "ran"
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_the_adoption_before_the_turn_still_records_what_it_moved(monkeypatch, tmp_path):
+    import asyncio
+
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def adopt_before_turn(**kwargs):
+        calls["order"].append("before_turn")
+        started.set()
+        await release.wait()
+        return AdoptOutcome(results=(_adopted("left-1a2b3c4d", "Left"), _refused("odd-2b3c4d5e", "Odd", "invalid_id")))
+
+    monkeypatch.setattr(responses_mod, "adopt_before_turn", adopt_before_turn)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [_PERSISTENT, ("turn_completed", {})]))
+    buffer = _RecBuffer()
+    task = asyncio.create_task(handler._produce_remote(
+        conv_id=uuid4(), input_text="hi", original_content="hi",
+        model="anton", harness_id="anton", buffer=buffer,
+    ))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
+
+    assert "enqueue" not in calls["order"] and "turn_end" not in calls["order"]
+    assert calls["diff"][0]["tracked_new"] == {"left-1a2b3c4d"}
+    assert buffer.frames[-1] == "CLOSE:cancelled"

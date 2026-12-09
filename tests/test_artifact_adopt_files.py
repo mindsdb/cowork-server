@@ -333,8 +333,8 @@ def test_a_file_changed_during_the_copy_fails_and_stays_staged(tmp_path, monkeyp
     staged = stage(tmp_path, conversation, SLUG, {"index.html": b"half"})
     copy_in = files._copy_in
 
-    def grow(source, parts, target, name):
-        result = copy_in(source, parts, target, name)
+    def grow(source, parts, target, name, listed):
+        result = copy_in(source, parts, target, name, listed)
         if parts == ("index.html",):
             with open(staged / "index.html", "ab") as handle:
                 handle.write(b" and the rest")
@@ -350,15 +350,40 @@ def test_a_file_changed_during_the_copy_fails_and_stays_staged(tmp_path, monkeyp
     assert _leftovers(tmp_path) == []
 
 
+def test_a_file_grown_after_the_walk_is_not_copied_past_its_listed_size(tmp_path, monkeypatch):
+    conversation = uuid4()
+    staged = stage(tmp_path, conversation, SLUG, {"index.html": b"small"})
+    walk = files.walk_staged
+
+    def grow(folder):
+        listing = walk(folder)
+        with open(staged / "index.html", "ab") as handle:
+            handle.write(b"x" * 4096)
+        return listing
+
+    def unreached(*args):
+        raise AssertionError("the copy itself must notice the new size")
+
+    monkeypatch.setattr(files, "walk_staged", grow)
+    monkeypatch.setattr(files, "_unchanged_since", unreached)
+
+    with pytest.raises(files.StagedChanged):
+        files.move_staged(tmp_path, conversation, SLUG)
+
+    assert not (shared_root(tmp_path) / SLUG).exists()
+    assert (staged / "index.html").stat().st_size == len(b"small") + 4096
+    assert _leftovers(tmp_path) == []
+
+
 def test_a_file_gone_during_the_copy_fails_and_stays_staged(tmp_path, monkeypatch):
     conversation = uuid4()
     staged = stage(tmp_path, conversation, SLUG, {"index.html": b"new", "style.css": b"x"})
     copy_in = files._copy_in
 
-    def vanish(source, parts, target, name):
+    def vanish(source, parts, target, name, listed):
         if parts == ("index.html",):
             (staged / "index.html").unlink()
-        return copy_in(source, parts, target, name)
+        return copy_in(source, parts, target, name, listed)
 
     monkeypatch.setattr(files, "_copy_in", vanish)
 
@@ -394,6 +419,27 @@ def test_an_empty_folder_at_the_slug_is_replaced(tmp_path):
     files.move_staged(tmp_path, conversation, SLUG)
 
     assert (shared_root(tmp_path) / SLUG / "index.html").read_bytes() == b"new"
+
+
+def test_the_folder_moved_aside_is_removed_after_the_id_lock_is_released(tmp_path, monkeypatch):
+    conversation = uuid4()
+    (shared_root(tmp_path) / SLUG).mkdir()
+    (shared_root(tmp_path) / SLUG / "left.txt").write_bytes(b"x")
+    stage(tmp_path, conversation, SLUG, {"index.html": b"new"})
+    rmtree = files.dir_rmtree
+    locks_held = []
+
+    def watch(d, name):
+        locks_held.append(_leftovers(tmp_path))
+        return rmtree(d, name)
+
+    monkeypatch.setattr(files, "dir_rmtree", watch)
+
+    files.move_staged(tmp_path, conversation, SLUG)
+
+    assert locks_held and all(not any(n.startswith(files.ID_LOCK_PREFIX) for n in held) for held in locks_held)
+    assert sorted(p.name for p in (shared_root(tmp_path) / SLUG).iterdir()) == ["index.html", "metadata.json"]
+    assert _leftovers(tmp_path) == []
 
 
 def test_a_folder_an_interrupted_adoption_left_without_metadata_is_replaced(tmp_path, monkeypatch):

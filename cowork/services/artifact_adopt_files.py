@@ -26,6 +26,7 @@ from anton.core.artifacts import staging_contract as sc
 from anton.core.artifacts.models import canonical_artifact_id
 
 from cowork.common.paths import (
+    O_NOCTTY,
     O_NOFOLLOW,
     O_NONBLOCK,
     PinnedDir,
@@ -423,11 +424,14 @@ def _unchanged_since(staged: PinnedDir, parts: tuple[str, ...], info: StagedFile
     return isinstance(found, os.stat_result) and found.st_size == info.size and found.st_mtime_ns == info.mtime_ns
 
 
-def _copy_in(staged: PinnedDir, parts: tuple[str, ...], target: PinnedDir, name: str) -> StagedFile | str | None:
+def _copy_in(
+    staged: PinnedDir, parts: tuple[str, ...], target: PinnedDir, name: str, listed: StagedFile,
+) -> StagedFile | str | None:
     """Copy one staged file into ``target/<name>`` from a descriptor opened
-    without following a link, with the file's permission bits. Returns its
-    stat at the copy, "special" (also for a file that can't be read), or None
-    when it is gone."""
+    without following a link, with the file's permission bits, at most the
+    ``listed`` size the walk counted against the limits. Returns its stat at
+    the copy, "special" (also for a file that can't be read), or None when it
+    is gone. Raises StagedChanged when its size is no longer the listed one."""
     try:
         parent = open_chain(staged, parts[:-1])
     except OSError as exc:
@@ -438,7 +442,7 @@ def _copy_in(staged: PinnedDir, parts: tuple[str, ...], target: PinnedDir, name:
         return None
     try:
         try:
-            fd = dir_open(parent, parts[-1], os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            fd = dir_open(parent, parts[-1], os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY)
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -449,11 +453,13 @@ def _copy_in(staged: PinnedDir, parts: tuple[str, ...], target: PinnedDir, name:
             found = os.fstat(fd)
             if not stat.S_ISREG(found.st_mode):
                 return "special"
+            if found.st_size != listed.size:
+                raise StagedChanged("/".join(parts))
             mode = stat.S_IMODE(found.st_mode) & 0o777
             out = dir_open(target, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
             with os.fdopen(out, "wb") as stream:
                 os.fchmod(stream.fileno(), mode)
-                for chunk in read_bounded(fd, found.st_size):
+                for chunk in read_bounded(fd, listed.size):
                     stream.write(chunk)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -515,13 +521,13 @@ def _id_lock(root: PinnedDir, prefix: str) -> Iterator[None]:
             pass
 
 
-def _place(root: PinnedDir, hidden: str, slug: str) -> None:
+def _place(root: PinnedDir, hidden: str, slug: str) -> str | None:
     """Rename the built folder to ``slug``. A folder without metadata.json
-    standing there is moved aside and removed; an artifact or anything but a
-    folder there raises SlugTaken."""
+    standing there is moved aside; returns its hidden name, which the caller
+    removes. An artifact or anything but a folder there raises SlugTaken."""
     try:
         dir_rename(root, hidden, root, slug)
-        return
+        return None
     except OSError as exc:
         if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR):
             raise
@@ -530,11 +536,7 @@ def _place(root: PinnedDir, hidden: str, slug: str) -> None:
     aside = f"{NEW_PREFIX}{uuid.uuid4().hex}"
     dir_rename(root, slug, root, aside)
     dir_rename(root, hidden, root, slug)
-    try:
-        dir_rmtree(root, aside)
-    except OSError:
-        # _drop_stale_new removes it on a later pass.
-        pass
+    return aside
 
 
 def _build_and_place(
@@ -555,9 +557,10 @@ def _build_and_place(
                 if relpath == METADATA:
                     continue
                 parts = tuple(relpath.split("/"))
+                listed = listing.files[relpath]
                 parent = open_chain(building, parts[:-1], create=True)
                 try:
-                    result = _copy_in(staged, parts, parent, parts[-1])
+                    result = _copy_in(staged, parts, parent, parts[-1], listed)
                 finally:
                     parent.close()
                 # A build that writes only into subfolders still looks alive to _drop_stale_new.
@@ -567,20 +570,30 @@ def _build_and_place(
                 if result == "special":
                     skipped.append(relpath)
                     continue
-                if not _unchanged_since(staged, parts, result):
+                if not _unchanged_since(staged, parts, listed):
                     raise StagedChanged(relpath)
         finally:
             building.close()
-        with _id_lock(root, artifact_id[:8]):
-            if _id_taken(root, slug, artifact_id):
-                raise StagingRefused("another artifact already has this id")
-            _place(root, hidden, slug)
-            placed = True
-            folder = open_pinned_child(root, slug)
-            try:
-                dir_atomic_write(folder, METADATA, content=content, mode=0o644)
-            finally:
-                folder.close()
+        aside = None
+        try:
+            with _id_lock(root, artifact_id[:8]):
+                if _id_taken(root, slug, artifact_id):
+                    raise StagingRefused("another artifact already has this id")
+                aside = _place(root, hidden, slug)
+                placed = True
+                folder = open_pinned_child(root, slug)
+                try:
+                    dir_atomic_write(folder, METADATA, content=content, mode=0o644)
+                finally:
+                    folder.close()
+        finally:
+            # Outside the id lock: a large folder would hold it past ID_LOCK_STALE_S.
+            if aside is not None:
+                try:
+                    dir_rmtree(root, aside)
+                except OSError:
+                    # _drop_stale_new removes it on a later pass.
+                    pass
     finally:
         if not placed:
             try:

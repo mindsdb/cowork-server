@@ -46,6 +46,9 @@ O_BINARY = getattr(os, "O_BINARY", 0)
 # ``O_NONBLOCK`` is POSIX-only too. An open with it never waits on a FIFO at
 # the path; Windows has no FIFOs a path can name, so 0 there loses nothing.
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+# POSIX-only: an open of a terminal device never makes it the server's
+# controlling terminal. 0 on Windows, which has no such terminals.
+O_NOCTTY = getattr(os, "O_NOCTTY", 0)
 # Linux only: a descriptor that names a directory without opening it for
 # reading, so the open checks no permission. On NFS that is one ACCESS call
 # fewer per folder. 0 where the platform has none, and dir_child_stat then

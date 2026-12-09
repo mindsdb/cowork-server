@@ -20,6 +20,7 @@ from uuid import UUID
 from anton.core.artifacts import staging_contract as sc
 
 from cowork.common.paths import (
+    O_NOCTTY,
     O_NOFOLLOW,
     O_NONBLOCK,
     PinnedDir,
@@ -143,7 +144,7 @@ def read_small_file(d: PinnedDir, name: str, max_bytes: int) -> bytes | None:
     StagingRefused for a link or a special file. O_NONBLOCK: a FIFO in its
     place opens at once."""
     try:
-        fd = dir_open(d, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        fd = dir_open(d, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY)
     except FileNotFoundError:
         return None
     except OSError as exc:

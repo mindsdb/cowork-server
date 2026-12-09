@@ -3564,21 +3564,28 @@ class ResponsesHandler:
                     repairs=await queued_repair_folders(conversation_id=conv_id, scope=scope),
                 )
                 if artifacts.project_path is not None:
-                    # After the snapshot: what it moves counts as this turn's new artifacts.
-                    try:
-                        retried = await adopt_before_turn(
-                            scope=scope, project_path=artifacts.project_path,
-                            project_id=artifacts.project_id, conversation_id=conv_id,
-                            creator=artifacts.creator,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "[responses] could not adopt the artifacts an earlier turn left staged",
-                            exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
-                        )
-                    else:
-                        turn_artifacts.adopted_before = retried.adopted
-                        not_saved.extend(retried.lines())
+                    retrying = turn_artifacts
+
+                    async def adopt_left_staged() -> None:
+                        try:
+                            retried = await adopt_before_turn(
+                                scope=scope, project_path=artifacts.project_path,
+                                project_id=artifacts.project_id, conversation_id=conv_id,
+                                creator=artifacts.creator,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "[responses] could not adopt the artifacts an earlier turn left staged",
+                                exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
+                            )
+                        else:
+                            retrying.adopted_before = retried.adopted
+                            not_saved.extend(retried.lines())
+
+                    # After the snapshot: what it moves counts as this turn's new
+                    # artifacts. A cancel waits for the pass, so the turn's end
+                    # still records what it moved.
+                    await run_to_completion(adopt_left_staged())
                     try:
                         writable_artifacts = await writable_artifacts_for_turn(
                             scope=scope, project_path=artifacts.project_path,

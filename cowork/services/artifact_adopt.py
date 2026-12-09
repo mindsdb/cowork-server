@@ -70,17 +70,24 @@ class AdoptOutcome:
         """The lines the turn's answer carries: the model never saw these outcomes."""
         lines: list[str] = []
         for result in self.results:
+            name = _printable(result.name)
             if result.status in ("refused", "exists") and result.reason:
-                lines.append(f"Not saved: {result.name} — {REFUSAL_TEXT[result.reason]}")
+                lines.append(f"Not saved: {name} — {REFUSAL_TEXT[result.reason]}")
             elif result.status in ("deferred", "failed"):
-                lines.append(f"Not saved yet: {result.name} — will be saved before the next turn")
+                lines.append(f"Not saved yet: {name} — will be saved before the next turn")
             elif result.status == "adopted" and result.skipped:
-                shown = ", ".join(result.skipped[:_SKIPPED_SHOWN])
+                shown = ", ".join(_printable(path) for path in result.skipped[:_SKIPPED_SHOWN])
                 rest = len(result.skipped) - _SKIPPED_SHOWN
                 if rest > 0:
                     shown += f" and {rest} more"
-                lines.append(f"Not saved in {result.name}: {shown} — links and special files are not saved")
+                lines.append(f"Not saved in {name}: {shown} — links and special files are not saved")
         return lines
+
+
+def _printable(text: str) -> str:
+    """``text`` with lone surrogates escaped: an undecodable file name or a
+    ``\\udcXX`` escape in metadata.json can't be encoded into the answer."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 @dataclass(frozen=True)
@@ -165,11 +172,13 @@ async def _adopt_all(run: _Pass) -> list[AdoptResult]:
     moved_slugs = 0
     moved_bytes = 0
     for slug in slugs:
-        with suppress(OSError):
+        with suppress(Exception):
             await run.efs(files.refresh_adopt_lock)
+        # Exception, not BaseException: one slug's surprise must not lose the
+        # results of slugs already moved, while a cancel still stops the pass.
         try:
             inspection = await run.efs(files.inspect_staged, slug)
-        except (StagingRefused, OSError):
+        except Exception:
             results.append(_failed(run, slug, slug, exc_info=True))
             continue
         if inspection is None:
@@ -212,8 +221,13 @@ async def _move(run: _Pass, slug: str, name: str) -> AdoptResult:
         return await _refuse(run, slug, name, "too_large", forget=True)
     except StagingRefused:
         return await _refuse(run, slug, name, "invalid_id", forget=True)
-    except (files.StagedChanged, TimeoutError, OSError):
-        return _failed(run, slug, name, exc_info=True)
+    except Exception:
+        failed = _failed(run, slug, name, exc_info=True)
+        if created:
+            # Kept, the row would outlive a staged folder that goes away, or
+            # make the creator the owner of an artifact that takes the slug later.
+            await _forget_row(run, slug)
+        return failed
     return AdoptResult(slug, "adopted", name, skipped=tuple(skipped))
 
 

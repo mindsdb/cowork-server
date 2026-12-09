@@ -286,8 +286,8 @@ async def test_a_file_changed_during_the_copy_fails_and_stays_staged(tmp_path, o
     staged = stage(path, conversation, SLUG, {"index.html": b"half"})
     copy_in = files._copy_in
 
-    def grow(source, parts, target, name):
-        result = copy_in(source, parts, target, name)
+    def grow(source, parts, target, name, listed):
+        result = copy_in(source, parts, target, name, listed)
         with open(staged / "index.html", "ab") as handle:
             handle.write(b" and the rest")
         return result
@@ -300,9 +300,70 @@ async def test_a_file_changed_during_the_copy_fails_and_stays_staged(tmp_path, o
     assert outcome.results == (AdoptResult(SLUG, "failed", "Report"),)
     assert outcome.lines() == ["Not saved yet: Report — will be saved before the next turn"]
     assert staged.exists() and not (shared_root(path) / SLUG).exists()
-    # The next pass continues with the same row.
-    assert _owner(project, org_id, SLUG) == ownership.OwnerResolution(creator, "recorded")
+    # The row this pass wrote goes with the failure; the next pass writes it again.
+    assert _owner(project, org_id, SLUG).state == "unknown"
     assert _events(caplog, "artifact_adopt_failed") == [SLUG]
+
+
+async def test_a_failed_move_keeps_an_owner_row_this_pass_did_not_write(tmp_path, org_id, creator, monkeypatch):
+    project, path, conversation = _setup(tmp_path, org_id)
+    _record(project, org_id, SLUG, creator)
+    staged = stage(path, conversation, SLUG, {"index.html": b"new"})
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(files, "_copy_in", fail)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert [r.status for r in outcome.results] == ["failed"]
+    assert staged.exists()
+    assert _owner(project, org_id, SLUG) == ownership.OwnerResolution(creator, "recorded")
+
+
+@pytest.mark.parametrize("step", ["inspect_staged", "move_staged"])
+async def test_an_unexpected_error_fails_its_slug_and_keeps_the_slugs_moved_before(
+    tmp_path, org_id, creator, monkeypatch, caplog, step,
+):
+    project, path, conversation = _setup(tmp_path, org_id)
+    stage(path, conversation, "alpha-1a2b3c4d", {"index.html": b"a"}, meta=metadata("alpha-1a2b3c4d", name="Alpha"))
+    beta = stage(path, conversation, "beta-2b3c4d5e", {"index.html": b"b"}, meta=metadata("beta-2b3c4d5e", name="Beta"))
+    real = getattr(files, step)
+
+    def surprise(project_path, conversation_id, slug):
+        if slug == "beta-2b3c4d5e":
+            raise RuntimeError("unexpected")
+        return real(project_path, conversation_id, slug)
+
+    monkeypatch.setattr(files, step, surprise)
+
+    with caplog.at_level(logging.WARNING):
+        outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert [(r.slug, r.status) for r in outcome.results] == [("alpha-1a2b3c4d", "adopted"), ("beta-2b3c4d5e", "failed")]
+    assert outcome.adopted == {"alpha-1a2b3c4d"}
+    assert beta.exists() and not (shared_root(path) / "beta-2b3c4d5e").exists()
+    assert _owner(project, org_id, "beta-2b3c4d5e").state == "unknown"
+    assert _events(caplog, "artifact_adopt_failed") == ["beta-2b3c4d5e"]
+
+
+async def test_undecodable_names_reach_the_answer_escaped(tmp_path, org_id, creator):
+    project, path, conversation = _setup(tmp_path, org_id)
+    folder = stage(path, conversation, "alpha-1a2b3c4d", {"index.html": b"a"},
+                   meta=metadata("alpha-1a2b3c4d", name="Alpha"))
+    with open(os.fsencode(folder) + b"/bad\xff.txt", "wb") as handle:
+        handle.write(b"x")
+    stage(path, conversation, "beta-2b3c4d5e", {"index.html": b"b"},
+          meta=metadata("beta-2b3c4d5e", name="Beta\udc80"))
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.lines() == [
+        "Not saved in Alpha: bad\\udcff.txt — links and special files are not saved",
+        "Not saved: Beta\\udc80 — the artifact id is not valid",
+    ]
+    assert "\n".join(outcome.lines()).encode("utf-8")
 
 
 async def test_a_file_store_error_leaves_the_staged_folder(tmp_path, org_id, creator, monkeypatch):
