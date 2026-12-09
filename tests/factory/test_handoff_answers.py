@@ -35,6 +35,7 @@ async def _spawn(client, session_id, folders=()):
     response = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=DESKTOP, json={
         "harness_session_id": str(uuid4()), "pid": 1234, "cwd": folders[0]["path"] if folders else "/work",
         "worktree": folders[0]["worktree_id"] if folders else None, "extra_dirs": [entry["path"] for entry in folders[1:]], "resume_effort": None, "permission_pick": None,
+        "cowork_tools": "flags",
     })
     assert response.status_code == 204, response.text
 

@@ -39,6 +39,10 @@ WatchCause = Literal[
     "trust_declined", "sidecar_restarted", "managed_hooks_only", "all_hooks_off", "agent_view_disabled", "no_hooks",
 ]
 MANAGED_HOOK_CAUSES = ("managed_hooks_only", "all_hooks_off")
+#: Why an agent runs without Cowork's skills and MCP server. ``sideload_flags``: its launch, under the user's
+#: ``disableSideloadFlags``, could pass neither ``--plugin-dir`` nor ``--mcp-config`` and had no worktree to
+#: hold them instead. The launcher's ``adapter.degraded`` names it (``hosted_tabs.record_spawned``).
+ToolsCause = Literal["sideload_flags"]
 WatchCode = Literal["asks_in_terminal", "chat_unavailable", "cost_unavailable"]
 ActionCode = Literal["open_terminal", "resume", "stop_now", "force_stop"]
 LineCode = Literal[
@@ -121,6 +125,10 @@ class SessionRow(BaseModel):
     last_signal_at: AwareDatetime
     watch_level: WatchLevel
     watch_cause: WatchCause | None = None
+    #: Hooks still report for such an agent, so this leaves ``watch_level`` and ``watch_cause`` as they set them,
+    #: and no hook clears it. The agent's next launch clears it, and that launch's spawn names it again when it
+    #: too starts without Cowork's tools.
+    tools_cause: ToolsCause | None = None
     line_code: LineCode
     line_args: LineArguments = Field(default_factory=LineArguments)
     action_code: ActionCode | None = None
@@ -405,6 +413,9 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
 def _degraded(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     level = event.data.get("watch_level")
     reason = event.data.get("reason")
+    if reason in get_args(ToolsCause):
+        # Only the launcher knows which tools its launch gave the agent. The watch stays as hooks set it.
+        return row.model_copy(update={"tools_cause": reason}) if event.source == "launcher" else row
     if level is None:
         if reason == "agent_view_disabled":
             level = "none"

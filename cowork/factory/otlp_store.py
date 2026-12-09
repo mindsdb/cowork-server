@@ -101,6 +101,14 @@ def last_received_managed_settings(*, session: Session, user_id: str) -> ClaudeM
     return None
 
 
+def sideload_locked(*, session: Session, user_id: str) -> bool:
+    """Whether the user's last received managed settings turn on ``disableSideloadFlags``, under which Claude Code
+    exits on ``--plugin-dir`` and ``--mcp-config``. No snapshot, or a truncated one, leaves the switch unknown and
+    answers False, so the launch passes the flags as before."""
+    row = last_received_managed_settings(session=session, user_id=user_id)
+    return row is not None and not row.settings_truncated and row.settings.get("disableSideloadFlags") is True
+
+
 def _managed(*, session: Session, session_id: str, launch_seq: int, observation: Observation) -> None:
     # The SQLite write transaction serializes arrivals, even when two Claude clocks disagree.
     next_receipt = select(sa.func.coalesce(sa.func.max(ClaudeManagedSettings.receipt_order), 0) + 1).scalar_subquery()

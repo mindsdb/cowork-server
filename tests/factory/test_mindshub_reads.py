@@ -359,7 +359,7 @@ async def test_a_claude_mindshub_tabs_exit_command_ends_it_with_its_hook_reason_
         await hooks.register(server=running, session_id=session_id)
         spawn = await running.api.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=headers, json={
             "harness_session_id": hooks.CONVERSATION, "pid": PID, "cwd": "/test/project", "worktree": None,
-            "extra_dirs": [], "resume_effort": None, "permission_pick": None,
+            "extra_dirs": [], "resume_effort": None, "permission_pick": None, "cowork_tools": "flags",
         })
         assert spawn.status_code == 204, spawn.text
         await hooks.post(server=running, hook=hooks.payload("SessionStart", source="startup"))

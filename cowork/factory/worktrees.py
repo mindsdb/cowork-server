@@ -823,6 +823,15 @@ def _no_repository_rows(project: _ProjectFolders) -> list[tuple[WorktreeKind, st
     ]
 
 
+def runs_in_project_folder(*, session: Session, project_id: str) -> bool:
+    """Whether an agent started for the Project works in the Project's own folders, which preparing its folders
+    records as ``project_folder`` rows: the Project has no repository with a remote, and one of its folders lies
+    outside Cowork's private storage (``_ProjectFolders.no_repository_folders``). A work item there selects no
+    repository, a writer refuses to start (``no_remote_repository``), and the coordinator gets the same folders.
+    Raises ``WorkItemNotFound`` when the Project is gone."""
+    return bool(_project(session, project_id=project_id).no_repository_folders(log=False))
+
+
 def _reuse_preparation(
     *, db_uri: str, session_id: str, rows: list[FactoryWorktree], item: WorkItem, project: _ProjectFolders,
 ) -> bool:
