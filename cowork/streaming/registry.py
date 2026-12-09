@@ -33,7 +33,7 @@ from cowork.common.logger import log_context
 from cowork.streaming import answers, turn_claim
 from cowork.streaming.buffer import RedisStreamBuffer, StreamBuffer
 from cowork.streaming.turn_claim import TurnClaim, TurnClaimUnavailable
-from cowork.streaming.turn_observers import TurnContext, TurnObservation, observe_turn
+from cowork.streaming.turn_observers import TurnContext, TurnObservation, TurnPicks, observe_turn
 from cowork.turnqueue.redis_client import DISCARDED_CANCEL_REASON, SYNC_CALL_BUDGET_S, redis_deadline
 
 logger = logging.getLogger(__name__)
@@ -184,6 +184,10 @@ class TurnLifecycle:
     ``harness`` is the harness the request picked for the turn
     (``ResponsesHandler.harness_name``), which the turn's observers read
     before its ``response.created`` names one. None when no request picked one.
+
+    ``picks`` is the model and effort the request picked for the turn, which
+    the turn's observers read too. None when the code that started the turn
+    read none.
     """
 
     discarded: bool = False
@@ -198,6 +202,7 @@ class TurnLifecycle:
     cancel_requested: bool = False
     interactive: bool = True
     harness: str | None = None
+    picks: TurnPicks | None = None
     identity: RunIdentity = field(default_factory=RunIdentity)
 
     def note_discarded_elsewhere(self) -> None:
@@ -775,6 +780,7 @@ class RunRegistry:
                 observation = await observe_turn(context=TurnContext(
                     conversation_id=conversation_id, turn_id=turn_id, run_id=lifecycle.identity.run_id,
                     interactive=lifecycle.interactive, harness=lifecycle.harness, user_id=user_id, org_id=org_id,
+                    picks=lifecycle.picks,
                 ))
                 # close() may have run during any await above. No await from this
                 # check to the registration below, so a shutdown that closed the

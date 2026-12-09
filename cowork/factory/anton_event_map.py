@@ -17,7 +17,7 @@ from cowork.factory.contract import EngineWithdrawal
 from cowork.factory.events import CHAT_DELETED_REASON
 from cowork.factory.measurement_contracts import TurnOpener
 from cowork.handlers.turn_errors import GENERIC_TURN_ERROR_CODE
-from cowork.streaming.turn_observers import TurnEnding, TurnPicksChange
+from cowork.streaming.turn_observers import TurnEnding, TurnPicks
 
 
 class AntonScope(BaseModel):
@@ -137,25 +137,30 @@ def interrupted_by_restart(*, scope: AntonScope, at: datetime) -> events.Interru
     return events.Interrupted(**scope.envelope(source_event_id=None), at=at, data=events.InterruptedData())
 
 
-def picks_changed(*, scope: AntonScope, recorded: events.HarnessPick, change: TurnPicksChange, at: datetime,
-                  key: str) -> list[events.FactoryEvent]:
-    """The window's model and effort changes of one Anton send, each under its own key.
+# The window's model and effort changes an Anton turn starts on, each under the turn's key. The
+# turn's picks (``TurnContext.picks``) are compared with the agent's own, as its row ``recorded``
+# them, never with the conversation's earlier ones: a send on another harness in the same chat
+# runs on its own picks, and the agent never ran on them. So a turn back on the agent's own picks
+# changes nothing, and an Anton turn on other picks changes the agent's.
 
-    Each pick the send saved is compared with the agent's own, as its row
-    ``recorded`` it, never with the conversation's saved one: a send that
-    picked another harness in the same chat saves its picks there too, and
-    the agent never ran on them. So a send back on the agent's own picks
-    changes nothing.
-    """
-    written: list[events.FactoryEvent] = []
-    if change.to_model != recorded.model:
-        written.append(events.ModelChanged(
-            **scope.envelope(source_event_id=f"{key}:model", source="window"), at=at,
-            data=events.ModelChangedData(from_model=recorded.model, to_model=change.to_model, by="window"),
-        ))
-    if change.to_effort != recorded.effort:
-        written.append(events.EffortChanged(
-            **scope.envelope(source_event_id=f"{key}:effort", source="window"), at=at,
-            data=events.EffortChangedData(from_effort=recorded.effort, to_effort=change.to_effort),
-        ))
-    return written
+
+def model_changed(*, scope: AntonScope, run_id: str, recorded: events.HarnessPick, picks: TurnPicks,
+                  at: datetime) -> events.ModelChanged | None:
+    """The agent's model change, when the turn runs on another model than its row recorded."""
+    if picks.model == recorded.model:
+        return None
+    return events.ModelChanged(
+        **scope.envelope(source_event_id=f"{run_id}:model", source="window"), at=at,
+        data=events.ModelChangedData(from_model=recorded.model, to_model=picks.model, by="window"),
+    )
+
+
+def effort_changed(*, scope: AntonScope, run_id: str, recorded: events.HarnessPick, picks: TurnPicks,
+                   at: datetime) -> events.EffortChanged | None:
+    """The agent's effort change, when the turn runs on another effort than its row recorded."""
+    if picks.effort == recorded.effort:
+        return None
+    return events.EffortChanged(
+        **scope.envelope(source_event_id=f"{run_id}:effort", source="window"), at=at,
+        data=events.EffortChangedData(from_effort=recorded.effort, to_effort=picks.effort),
+    )

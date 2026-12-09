@@ -53,10 +53,10 @@ from cowork.streaming.buffer import FileStreamBuffer
 from cowork.streaming.records import REASON_TO_TYPE
 from cowork.streaming.registry import RunRegistry, ServerShuttingDown, TurnLifecycle
 from cowork.streaming.turn_observers import (
-    AnswerNote, TurnContext, TurnObservation, TurnPicksChange, observe_turn, register_turn_observer_factory,
+    AnswerNote, TurnContext, TurnObservation, TurnPicks, observe_turn, register_turn_observer_factory,
 )
 from tests._fakes import opens
-from tests._turn_hooks import isolated_hooks
+from tests._turn_hooks import WRITE_WAIT_SECONDS, isolated_hooks
 
 MODEL = "claude-sonnet-4-6"
 USER = "user"
@@ -114,11 +114,12 @@ def launch_anton(*, store, project, user=USER, coordinator=False, harness="anton
 class AntonTurnDriver:
     """One turn of an Anton agent's chat, fed to the adapter through the turn registry's own observation."""
 
-    def __init__(self, *, adapter, conversation_id, interactive=True, picked="anton"):
-        """``picked`` is the harness the turn's request picked (``TurnContext.harness``)."""
+    def __init__(self, *, adapter, conversation_id, interactive=True, picked="anton", picks=None):
+        """``picked`` is the harness the turn's request picked (``TurnContext.harness``), and ``picks``
+        the model and effort its chat holds (``TurnContext.picks``)."""
         self.adapter = adapter
         self.context = TurnContext(conversation_id=conversation_id, turn_id=1, run_id=str(uuid4()),
-                                   interactive=interactive, harness=picked, user_id=None, org_id=None)
+                                   interactive=interactive, harness=picked, user_id=None, org_id=None, picks=picks)
         observer = adapter.observe(self.context)
         self.observation = None if observer is None else TurnObservation(context=self.context, observers=[observer])
 
@@ -137,13 +138,13 @@ class AntonTurnDriver:
     def feed(self, *, frames) -> None:
         for frame in frames:
             self.observation.record(type_="sse", data={"sse": frame})
-        assert self.adapter.writer.flush()
+        assert self.adapter.writer.flush(timeout=WRITE_WAIT_SECONDS)
 
     def end(self, *, reason="completed", **flags) -> None:
         if reason is not None:
             self.observation.record(type_=REASON_TO_TYPE[reason], data={"reason": reason})
         self.observation.end(lifecycle=TurnLifecycle(**flags))
-        assert self.adapter.writer.flush()
+        assert self.adapter.writer.flush(timeout=WRITE_WAIT_SECONDS)
 
 
 def ask_user_call(*, call_id: str, tool_input: dict | None = None) -> list:
@@ -741,7 +742,7 @@ async def test_a_start_the_registry_refused_keeps_no_answer_note_for_the_chat(
     adapter.keep_note(AnswerNote(conversation_id=agent, question_id=QUESTION, answered_in="inbox",
                                  answer_chars=None, values=["pg"]))
     assert adapter.notes.pop(conversation_id=agent, question_id=QUESTION) is None
-    assert adapter.writer.flush()
+    assert adapter.writer.flush(timeout=WRITE_WAIT_SECONDS)
     assert kinds(store=store, session_id=agent) == []
 
 
@@ -754,9 +755,8 @@ async def test_a_restart_in_one_process_registers_once_and_a_close_takes_every_h
         anton_events.register_anton_hooks(db_uri=store.db_uri, drain_seconds=5)
         current = anton_events.register_anton_hooks(db_uri=store.db_uri, drain_seconds=5)
         current.register()
-        assert (turn_observers._factories, turn_observers._answer_hooks, turn_observers._picks_hooks,
-                turn_observers._deleted_hooks) == (
-            [current.observe], [current.keep_note], [current.picks_changed], [current.chat_deleted],
+        assert (turn_observers._factories, turn_observers._answer_hooks, turn_observers._deleted_hooks) == (
+            [current.observe], [current.keep_note], [current.chat_deleted],
         )
         anton_events.close_anton_hooks(timeout_seconds=5)
         hops: list[TurnContext] = []
@@ -765,8 +765,9 @@ async def test_a_restart_in_one_process_registers_once_and_a_close_takes_every_h
                               harness="anton", user_id=None, org_id=None)
         assert await observe_turn(context=context) is None
         assert hops == []
-        assert (turn_observers._factories, turn_observers._answer_hooks, turn_observers._picks_hooks,
-                turn_observers._deleted_hooks) == ([], [], [], [])
+        assert (turn_observers._factories, turn_observers._answer_hooks, turn_observers._deleted_hooks) == (
+            [], [], [],
+        )
 
 
 async def test_a_timeout_expires_the_ask_on_antons_word(store, adapter, factory_work_item_project):
@@ -873,33 +874,81 @@ async def test_a_window_that_loads_after_a_restart_reads_the_question_closed_as_
     assert (restarted.conversation_id, restarted.question_id, restarted.agent_name) == (agent, QUESTION, "Anton")
 
 
-async def test_model_and_effort_changes_count_once_each_and_an_unchanged_send_stores_none(
+async def test_a_turn_on_other_picks_changes_the_agents_once_each_before_its_start(
     store, adapter, factory_work_item_project,
 ):
-    agent = launch_anton(store=store, project=factory_work_item_project)
-    # Model Router and a higher effort, then a send that keeps both.
-    adapter.picks_changed(TurnPicksChange(conversation_id=agent, harness="anton", from_model=MODEL, to_model=None,
-                                          model_changed=True, from_effort=None, to_effort="high", effort_changed=True))
-    adapter.picks_changed(TurnPicksChange(conversation_id=agent, harness="anton", from_model=None, to_model=None,
-                                          model_changed=False, from_effort="high", to_effort="high",
-                                          effort_changed=False))
-    # A Composer chat's change is no agent's.
-    adapter.picks_changed(TurnPicksChange(conversation_id=str(uuid4()), harness="anton", from_model=None,
-                                          to_model=MODEL, model_changed=True, from_effort=None, to_effort=None,
-                                          effort_changed=False))
-    assert adapter.writer.flush()
-    changes = after_launch(store=store, session_id=agent)
-    assert [(row.kind, row.source) for row in changes] == [("model.changed", "window"), ("effort.changed", "window")]
+    """Model Router and a higher effort, then a turn on the same picks, then
+    a turn on the agent's recorded picks again. Each change is written once,
+    in the turn's own write, ahead of the turn's start."""
+    project = factory_work_item_project
+    agent = launch_anton(store=store, project=project)
+    for picks in (TurnPicks(model=None, effort="high"), TurnPicks(model=None, effort="high")):
+        turn = AntonTurnDriver(adapter=adapter, conversation_id=agent, picks=picks)
+        turn.feed(frames=await turn.frames())
+        turn.end()
+    assert kinds(store=store, session_id=agent) == [
+        "session.started", "model.changed", "effort.changed", "turn.started", "turn.ended", "turn.started",
+        "turn.ended",
+    ]
+    changes = [row for row in after_launch(store=store, session_id=agent) if row.kind.endswith(".changed")]
+    assert [row.source for row in changes] == ["window", "window"]
     model, effort = (row.data for row in changes)
     assert (model["from_model"], model["to_model"], model["by"]) == (MODEL, None, "window")
     assert (effort["from_effort"], effort["to_effort"]) == (None, "high")
     assert [record.kind for record in read_interventions(db_uri=store.db_uri, session_id=agent)] == [
         "model_change", "effort_change",
     ]
-    pick = agent_row(store=store, project=factory_work_item_project, session_id=agent).pick
+    pick = agent_row(store=store, project=project, session_id=agent).pick
     assert (pick.model, pick.effort) == (None, "high")
-    with read_transaction(db_uri=store.db_uri) as reader:
-        assert len(reader.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "model.changed")).all()) == 1
+
+    back = AntonTurnDriver(adapter=adapter, conversation_id=agent, picks=TurnPicks(model=MODEL, effort=None))
+    back.feed(frames=await back.frames())
+    back.end()
+    changes = [row.data for row in after_launch(store=store, session_id=agent) if row.kind.endswith(".changed")]
+    assert [(data.get("from_model"), data.get("to_model"), data.get("from_effort"), data.get("to_effort"))
+            for data in changes[2:]] == [(None, MODEL, None, None), (None, None, "high", None)]
+
+
+async def test_a_turn_with_no_picks_or_on_the_agents_own_changes_none(store, adapter, factory_work_item_project):
+    """A turn whose starter read no picks has none to compare."""
+    agent = launch_anton(store=store, project=factory_work_item_project, effort="medium")
+    for picks in (None, TurnPicks(model=MODEL, effort="medium")):
+        turn = AntonTurnDriver(adapter=adapter, conversation_id=agent, picks=picks)
+        turn.feed(frames=await turn.frames())
+        turn.end()
+    assert [kind for kind in kinds(store=store, session_id=agent) if kind.endswith(".changed")] == []
+
+
+@pytest.mark.parametrize("ending", ["error", "cancelled"])
+async def test_a_turn_that_ends_before_its_first_frame_changes_the_agents_picks_too(
+    store, adapter, factory_work_item_project, ending,
+):
+    agent = launch_anton(store=store, project=factory_work_item_project)
+    turn = AntonTurnDriver(adapter=adapter, conversation_id=agent, picks=TurnPicks(model=MODEL, effort="low"))
+    if ending == "error":
+        turn.feed(frames=[response_failed_sse("The turn could not go on.", "provider_auth")])
+        turn.end(reason="error")
+    else:
+        turn.end(reason="cancelled", cancel_requested=True)
+    assert kinds(store=store, session_id=agent)[:3] == ["session.started", "effort.changed", "turn.started"]
+    assert agent_row(store=store, project=factory_work_item_project, session_id=agent).pick.effort == "low"
+
+
+async def test_a_pick_factory_has_no_shape_for_is_logged_and_the_other_pick_and_the_turn_still_recorded(
+    store, adapter, factory_work_item_project, caplog,
+):
+    agent = launch_anton(store=store, project=factory_work_item_project)
+    # The request's effort is free text; Factory keeps a lowercase name (``ReasoningEffort``).
+    picks = TurnPicks(model="gpt-5.1", effort="Extra High")
+    turn = AntonTurnDriver(adapter=adapter, conversation_id=agent, picks=picks)
+    with caplog.at_level(logging.WARNING, logger=anton_events.__name__):
+        turn.feed(frames=await turn.frames())
+        turn.end()
+    assert kinds(store=store, session_id=agent) == ["session.started", "model.changed", "turn.started", "turn.ended"]
+    (model,) = [row.data for row in after_launch(store=store, session_id=agent) if row.kind == "model.changed"]
+    assert (model["from_model"], model["to_model"]) == (MODEL, "gpt-5.1")
+    (logged,) = [record for record in caplog.records if getattr(record, "operation", None) == "record_anton_picks"]
+    assert (logged.event, logged.conversation_id) == ("operation_failed", agent)
 
 
 async def test_stop_all_names_each_anton_agent_by_its_conversation_and_turn(store, adapter, factory_work_item_project):
@@ -1313,8 +1362,8 @@ async def test_a_launch_read_that_fails_leaves_the_turn_unobserved_with_a_warnin
 
 
 async def test_a_hook_for_a_chat_no_agent_runs_takes_no_write(store, adapter, factory_work_item_project, monkeypatch):
-    """Every send and every chat delete calls the hooks. Only an Anton agent's
-    chat takes the store's write lock."""
+    """Every chat delete calls the hook. Only an Anton agent's chat takes the
+    store's write lock."""
     writes: list[str] = []
     real = anton_events.write_transaction
 
@@ -1324,15 +1373,12 @@ async def test_a_hook_for_a_chat_no_agent_runs_takes_no_write(store, adapter, fa
 
     monkeypatch.setattr(anton_events, "write_transaction", counting)
     composer = str(uuid4())
-    adapter.picks_changed(TurnPicksChange(conversation_id=composer, harness="anton", from_model=None,
-                                          to_model=MODEL, model_changed=True, from_effort=None, to_effort=None,
-                                          effort_changed=False))
     adapter.chat_deleted(composer)
-    assert adapter.writer.flush()
+    assert adapter.writer.flush(timeout=WRITE_WAIT_SECONDS)
     assert writes == []
     agent = launch_anton(store=store, project=factory_work_item_project)
     adapter.chat_deleted(agent)
-    assert adapter.writer.flush()
+    assert adapter.writer.flush(timeout=WRITE_WAIT_SECONDS)
     assert writes == [store.db_uri]
 
 
@@ -1607,9 +1653,10 @@ def store_rows(*, store) -> dict[str, list[tuple]]:
 
 
 async def registry_turn(*, adapter, tmp_path, conversation_id, frames, picked="anton", interactive=True,
-                        reason="completed") -> None:
+                        reason="completed", picks=None) -> None:
     """One turn that writes ``frames`` and ends with ``reason``, started through
-    the turn registry as ResponsesHandler starts one, with the request's pick."""
+    the turn registry as ResponsesHandler starts one, with the request's pick
+    and the chat's model and effort."""
     async def produce(buffer):
         for frame in frames:
             await buffer.append("sse", {"sse": frame})
@@ -1618,12 +1665,12 @@ async def registry_turn(*, adapter, tmp_path, conversation_id, frames, picked="a
     handle = await RunRegistry().start(
         conversation_id=conversation_id, turn_id=1, produce=produce,
         open_buffer=opens(FileStreamBuffer(tmp_path / f"{uuid4()}.jsonl")),
-        lifecycle=TurnLifecycle(interactive=interactive, harness=picked),
+        lifecycle=TurnLifecycle(interactive=interactive, harness=picked, picks=picks),
     )
     await asyncio.wait_for(asyncio.gather(handle.task, return_exceptions=True), timeout=5)
     # The observation's end runs in the task's done callback.
     await asyncio.sleep(0)
-    assert adapter.writer.flush()
+    assert adapter.writer.flush(timeout=WRITE_WAIT_SECONDS)
 
 
 async def built_frames(*, adapter, conversation_id, harness="anton", stream_events=()) -> list[str]:
@@ -1647,8 +1694,8 @@ ASKS_AND_CARD = (
 @pytest.mark.parametrize("case", [
     "composer-chat-question-and-card", "direct-reply-in-composer-chat", "scheduled-run-in-agents-chat",
     "scheduled-run-in-plain-chat", "other-harness-in-agents-chat", "other-harness-fails-before-created",
-    "other-harness-direct-reply-in-agents-chat", "other-harness-picks-change", "send-after-end-agent",
-    "composer-chat-deleted", "composer-chat-picks-change",
+    "other-harness-direct-reply-in-agents-chat", "other-harness-turn-on-new-picks", "send-after-end-agent",
+    "composer-chat-deleted", "composer-chat-turn-on-new-picks",
 ])
 async def test_nothing_outside_an_anton_agents_own_turns_writes_a_record_while_another_agent_waits(
     store, adapter, factory_work_item_project, tmp_path, case,
@@ -1708,13 +1755,12 @@ async def test_nothing_outside_an_anton_agents_own_turns_writes_a_record_while_a
         elif case == "composer-chat-deleted":
             turn_observers.note_conversation_deleted(conversation_id=composer)
         else:
-            turn_observers.note_turn_picks(change=TurnPicksChange(
-                conversation_id=agent if case == "other-harness-picks-change" else composer,
-                harness="claude" if case == "other-harness-picks-change" else "anton",
-                from_model=None, to_model=MODEL, model_changed=True,
-                from_effort=None, to_effort="high", effort_changed=True,
-            ))
-        assert adapter.writer.flush()
+            # A turn on picks the agent never ran on: another harness's in the agent's chat, or a composer chat's.
+            chat, picked = (agent, "claude") if case == "other-harness-turn-on-new-picks" else (composer, "anton")
+            await registry_turn(adapter=adapter, tmp_path=tmp_path, conversation_id=chat, picked=picked,
+                                picks=TurnPicks(model=None, effort="high"),
+                                frames=await built_frames(adapter=adapter, conversation_id=chat, harness=picked))
+        assert adapter.writer.flush(timeout=WRITE_WAIT_SECONDS)
     assert store_rows(store=store) == kept
 
     decoy_turn.feed(frames=decoy_frames[answered:])

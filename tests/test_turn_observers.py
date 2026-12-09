@@ -46,6 +46,7 @@ from cowork.streaming.turn_observers import (
     ASK_USER_EXTENDED_EVENT,
     TurnContext,
     TurnOutcome,
+    TurnPicks,
     extend_live_frame,
     observe_turn,
     register_turn_observer_factory,
@@ -631,7 +632,8 @@ async def test_a_streaming_send_is_observed(monkeypatch, observed):
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         response = await client.post(
             "/api/v1/responses/",
-            json={"input": "hello", "stream": True, "conversation": conversation_id},
+            json={"input": "hello", "stream": True, "conversation": conversation_id, "model": "picked-model",
+                  "reasoning_effort": "high"},
         )
     assert response.status_code == 200, response.text
     handle = registry.get(conversation_id)
@@ -643,6 +645,8 @@ async def test_a_streaming_send_is_observed(monkeypatch, observed):
     assert recorder.context.interactive is True
     # The harness the request picked, the settings' default here.
     assert recorder.context.harness == "anton"
+    # The picks the send saved as its chat's own.
+    assert recorder.context.picks == TurnPicks(model="picked-model", effort="high")
     created = dict(recorder.frames)["response.created"]
     assert created["conversation_id"] == conversation_id
     assert created["run_id"] == handle.run_id
@@ -716,6 +720,7 @@ async def test_a_streaming_direct_answer_is_observed(monkeypatch, observed, tmp_
         original_content="Hello",
         question="Hello",
         route=RouteDecision(route=DIRECT_CONTEXT, reason="router_direct_response", model="m", text="Hi."),
+        picks=TurnPicks(model="picked-model", effort="high"),
     )
     handle = handler.last_run_handle
     await _ended(handle=handle)
@@ -726,6 +731,7 @@ async def test_a_streaming_direct_answer_is_observed(monkeypatch, observed, tmp_
     assert recorder.context.run_id == handle.run_id
     assert (recorder.context.org_id, recorder.context.user_id) == ("org-1", "user-1")
     assert recorder.context.harness == "claude"
+    assert recorder.context.picks == TurnPicks(model="picked-model", effort="high")
     assert recorder.event_types == ["response.created", "response.output_text.delta"]
     assert recorder.endings == ["completed"]
 

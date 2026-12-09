@@ -1,5 +1,5 @@
-"""Observers of in-process turns, and the hooks the answer route, a turn's
-picks and a chat delete call.
+"""Observers of in-process turns, and the hooks the answer route and a chat
+delete call.
 
 A feature that follows turns registers here at startup, and unregisters at
 shutdown, so a server restarted in the same process asks only its own:
@@ -15,8 +15,6 @@ shutdown, so a server restarted in the same process asks only its own:
   the database queues the work.
 - An answer hook, called by ``POST /api/v1/responses/answer`` once an answer
   reaches a waiting question. Its ``AnswerNote`` never holds the typed text.
-- A turn picks hook, called once a send saved a model or effort pick that
-  differs from the conversation's (``ConversationService.record_turn_picks``).
 - A conversation deleted hook, called once per deleted conversation after
   its delete commits (``ConversationService.finalize_staged_conversation_delete``).
 
@@ -56,22 +54,19 @@ __all__ = [
     "TurnObservation",
     "TurnObserver",
     "TurnOutcome",
-    "TurnPicksChange",
+    "TurnPicks",
     "clear_hooks",
     "extend_live_frame",
     "note_answer",
     "note_conversation_deleted",
-    "note_turn_picks",
     "observe_turn",
     "register_answer_hook",
     "register_conversation_deleted_hook",
     "register_turn_observer_factory",
-    "register_turn_picks_hook",
     "turn_ending",
     "unregister_answer_hook",
     "unregister_conversation_deleted_hook",
     "unregister_turn_observer_factory",
-    "unregister_turn_picks_hook",
 ]
 
 #: The header a view sends with an answer to name where the person answered.
@@ -93,6 +88,19 @@ _ARTIFACT_CHECK_EVENT = "response.artifact_check"
 OBSERVER_BUILD_TIMEOUT_SECONDS = 2.0
 
 
+class TurnPicks(BaseModel):
+    """The model and effort a turn's send picked, which its harness runs on, or
+    a comparison side's pin. None stands for Model Router or the default
+    effort: a pick the send leaves out runs on the default, whatever the
+    conversation saved. A Router direct reply runs on the Router's own model
+    and still carries the send's picks, which the next turn runs on."""
+
+    model_config = ConfigDict(frozen=True)
+
+    model: str | None
+    effort: str | None
+
+
 class TurnContext(BaseModel):
     """The turn a factory is asked to observe."""
 
@@ -110,6 +118,9 @@ class TurnContext(BaseModel):
     harness: str | None
     user_id: str | None
     org_id: str | None
+    # The turn's model and effort (TurnLifecycle.picks); None when the code
+    # that started the turn read none.
+    picks: TurnPicks | None = None
 
 
 #: "shutdown" is the server's own shutdown or restart; "interrupted" covers the
@@ -153,31 +164,10 @@ class AnswerNote(BaseModel):
     values: list[str]
 
 
-class TurnPicksChange(BaseModel):
-    """A send that saved a model or effort pick other than the
-    conversation's. None stands for Model Router or the default effort."""
-
-    model_config = ConfigDict(frozen=True)
-
-    conversation_id: str
-    # The harness the send runs on, as its turn's TurnContext.harness names
-    # it: the request's pick when that names a registered harness, else the
-    # account's default. The conversation saves every send's picks, whichever
-    # harness the send runs on.
-    harness: str
-    from_model: str | None
-    to_model: str | None
-    model_changed: bool
-    from_effort: str | None
-    to_effort: str | None
-    effort_changed: bool
-
-
 TurnObserverFactory = Callable[[TurnContext], "TurnObserver | None"]
 
 _factories: list[TurnObserverFactory] = []
 _answer_hooks: list[Callable[[AnswerNote], None]] = []
-_picks_hooks: list[Callable[[TurnPicksChange], None]] = []
 _deleted_hooks: list[Callable[[str], None]] = []
 
 
@@ -205,12 +195,6 @@ def register_answer_hook(*, hook: Callable[[AnswerNote], None]) -> None:
     _add(hooks=_answer_hooks, hook=hook)
 
 
-def register_turn_picks_hook(*, hook: Callable[[TurnPicksChange], None]) -> None:
-    """Call ``hook`` for every interactive, unscheduled send that changed the
-    conversation's picks, after the change commits."""
-    _add(hooks=_picks_hooks, hook=hook)
-
-
 def register_conversation_deleted_hook(*, hook: Callable[[str], None]) -> None:
     """Call ``hook`` with the id of each deleted conversation, after its
     delete commits, on the thread that deleted it."""
@@ -226,10 +210,6 @@ def unregister_answer_hook(*, hook: Callable[[AnswerNote], None]) -> None:
     _remove(hooks=_answer_hooks, hook=hook)
 
 
-def unregister_turn_picks_hook(*, hook: Callable[[TurnPicksChange], None]) -> None:
-    _remove(hooks=_picks_hooks, hook=hook)
-
-
 def unregister_conversation_deleted_hook(*, hook: Callable[[str], None]) -> None:
     _remove(hooks=_deleted_hooks, hook=hook)
 
@@ -239,7 +219,6 @@ def clear_hooks() -> None:
     process globals."""
     _factories.clear()
     _answer_hooks.clear()
-    _picks_hooks.clear()
     _deleted_hooks.clear()
 
 
@@ -252,18 +231,6 @@ def note_answer(*, note: AnswerNote) -> None:
             logger.exception(
                 "An answer hook failed.",
                 extra={"event": "answer_hook_failed", **log_context(conversation_id=note.conversation_id)},
-            )
-
-
-def note_turn_picks(*, change: TurnPicksChange) -> None:
-    """Hand a saved picks change to every picks hook."""
-    for hook in tuple(_picks_hooks):
-        try:
-            hook(change)
-        except Exception:
-            logger.exception(
-                "A turn picks hook failed.",
-                extra={"event": "turn_picks_hook_failed", **log_context(conversation_id=change.conversation_id)},
             )
 
 

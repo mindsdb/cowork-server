@@ -1,44 +1,37 @@
-"""A send's model and effort picks reach an Anton agent's records only when
-the send picked Anton, and each is measured from the agent's own pick.
+"""An Anton agent's model and effort change only when one of its own turns
+runs on other picks than the agent's, measured from the agent's own pick.
 
-The conversation saves every send's picks, whichever harness the send runs on
-(``ConversationService.record_turn_picks``), so a send on another harness in
-the agent's chat moves the conversation's picks, which the agent never ran on.
-The server registers only Anton's responses harness today, so ``SECOND`` is a
-test double registered as a second responses harness would be.
+Each turn runs on the picks its send carried (``TurnContext.picks``), while
+the conversation saves them for the composer, whichever harness the send runs
+on (``ConversationService.record_turn_picks``), and keeps a saved pick the send
+leaves out. The agent's observer compares the turn's picks with the agent's
+recorded pick when its turn starts, so a send on another harness changes none
+of the agent's picks, and an Anton send on other picks changes them, whatever
+the conversation saved. The server registers only Anton's responses harness
+today, so ``SECOND`` is a test double registered as a second responses harness
+would be.
 """
 
-from unittest.mock import patch
+import asyncio
 
+import httpx
 import pytest
-from fastapi.testclient import TestClient
 from sqlmodel import SQLModel
 
+import cowork.handlers.responses as responses_mod
 from cowork.db import session as db_session
 from cowork.factory.anton_events import AntonEvents
 from cowork.factory.lineage import run_factory_migrations
+from cowork.handlers.response_routing import DELEGATED_AGENTIC, RouteDecision
 from cowork.harnesses import base as harness_base
 from cowork.server import create_app
-from cowork.streaming.turn_observers import register_turn_picks_hook
-from tests._turn_hooks import isolated_hooks
+from cowork.streaming import registry
+from tests._fakes import PausedHarness
+from tests._turn_hooks import WRITE_WAIT_SECONDS, isolated_hooks
 from tests.factory.test_anton_events import MODEL, after_launch, agent_row, launch_anton
 
 SECOND = "second"
 OTHER_MODEL = "gpt-5.1"
-
-
-class _StubHarness:
-    """One text delta, then a clean end of turn."""
-
-    id = "stub"
-
-    def stream_response(self, **_kwargs):
-        return None
-
-    async def formatter(self, stream, model, event_sink, **_kwargs):
-        event_sink("response.output_text.delta", {"type": "response.output_text.delta", "delta": "ok"})
-        if False:
-            yield
 
 
 @pytest.fixture
@@ -51,20 +44,35 @@ def store(factory_home, factory_work_item_project):
 
 @pytest.fixture
 def adapter(store):
-    """The Anton adapter with only its picks hook registered, so no send's turn writes a record of its own."""
+    """The Anton adapter, registered as the server's start registers it."""
     with isolated_hooks():
         adapter = AntonEvents(db_uri=store.db_uri)
         adapter.start()
-        register_turn_picks_hook(hook=adapter.picks_changed)
+        adapter.register()
         yield adapter
         adapter.close(timeout=5)
+    registry.reset()
+
+
+class _NamedHarness(PausedHarness):
+    """A harness that answers at once under the id the handler names in the turn's ``response.created``."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.id = name
+        self.release.set()
 
 
 @pytest.fixture
-def client(store, monkeypatch):
-    monkeypatch.setitem(harness_base._registry, SECOND, _StubHarness)
-    with patch("cowork.handlers.responses.get_harness", return_value=_StubHarness()):
-        yield TestClient(create_app())
+def harness(monkeypatch) -> None:
+    """Each harness answers at once, through the agent's own path rather than a direct answer."""
+    monkeypatch.setitem(harness_base._registry, SECOND, PausedHarness)
+    monkeypatch.setattr(responses_mod, "get_harness", _NamedHarness)
+
+    async def decide(**kwargs):
+        return RouteDecision(route=DELEGATED_AGENTIC, reason="test")
+
+    monkeypatch.setattr(responses_mod, "decide_route", decide)
 
 
 class AgentChat:
@@ -77,16 +85,20 @@ class AgentChat:
         self.project = project
         self.agent = agent
 
-    def send(self, *, harness=None, model=MODEL, effort=None, reset=()) -> None:
-        body = {"input": "Go on", "stream": False, "conversation": self.agent, "model": model,
+    async def send(self, *, harness=None, model=MODEL, effort=None, reset=()) -> None:
+        body = {"input": "Go on", "stream": True, "conversation": self.agent, "model": model,
                 "reset_picks": list(reset)}
         if harness is not None:
             body["harness"] = harness
         if effort is not None:
             body["reasoning_effort"] = effort
-        response = self.client.post("/api/v1/responses/", json=body)
+        response = await self.client.post("/api/v1/responses/", json=body)
         assert response.status_code == 200, response.text
-        assert self.adapter.writer.flush()
+        handle = registry.get(self.agent)
+        await asyncio.wait_for(asyncio.gather(handle.task, return_exceptions=True), timeout=5)
+        # The turn's end reaches its observer in the task's done callback.
+        await asyncio.sleep(0)
+        assert self.adapter.writer.flush(timeout=WRITE_WAIT_SECONDS)
 
     def pick_events(self) -> list[tuple]:
         """Each model or effort change the agent's records hold: its kind, source, from and to."""
@@ -101,42 +113,74 @@ class AgentChat:
         pick = agent_row(store=self.store, project=self.project, session_id=self.agent).pick
         return pick.model, pick.effort
 
-    def saved_picks(self) -> tuple[str | None, str | None]:
-        saved = self.client.get(f"/api/v1/conversations/{self.agent}").json()
+    async def saved_picks(self) -> tuple[str | None, str | None]:
+        saved = (await self.client.get(f"/api/v1/conversations/{self.agent}")).json()
         return saved["model"], saved["reasoningEffort"]
 
 
 @pytest.fixture
-def chat(client, adapter, store, factory_work_item_project) -> AgentChat:
-    """An agent launched at medium effort, whose chat its first send creates on the same picks."""
+async def chat(harness, adapter, store, factory_work_item_project):
+    """An agent launched at medium effort, whose chat its first send creates on the same picks,
+    as Factory's start creates the chat on the picks the agent launched with."""
     agent = launch_anton(store=store, project=factory_work_item_project, effort="medium")
-    chat = AgentChat(client=client, adapter=adapter, store=store, project=factory_work_item_project, agent=agent)
-    chat.send(effort="medium")
-    return chat
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()),
+                                 base_url="http://testserver") as client:
+        chat = AgentChat(client=client, adapter=adapter, store=store, project=factory_work_item_project, agent=agent)
+        await chat.send(effort="medium")
+        assert [row.kind for row in after_launch(store=store, session_id=agent)] == [
+            "session.started", "turn.started", "turn.ended",
+        ]
+        yield chat
 
 
-def test_a_send_on_another_harness_in_the_agents_chat_changes_none_of_its_picks(chat):
-    chat.send(harness=SECOND, model=OTHER_MODEL, effort="high")
-    # The conversation took the send's picks, so the picks hook was called with a change.
-    assert chat.saved_picks() == (OTHER_MODEL, "high")
+async def test_a_send_on_another_harness_in_the_agents_chat_changes_none_of_its_picks(chat):
+    await chat.send(harness=SECOND, model=OTHER_MODEL, effort="high")
+    # The conversation took the send's picks; the agent never ran on them, and the turn is no turn of the agent's.
+    assert await chat.saved_picks() == (OTHER_MODEL, "high")
     assert chat.pick_events() == []
+    assert [row.kind for row in after_launch(store=chat.store, session_id=chat.agent)].count("turn.started") == 1
     assert chat.agent_pick() == (MODEL, "medium")
 
 
-def test_an_anton_send_back_on_the_agents_own_picks_after_another_harness_changes_none(chat):
+async def test_an_anton_send_back_on_the_agents_own_picks_after_another_harness_changes_none(chat):
     """The send back moves the conversation's picks from the other harness's
     to the agent's own, which the agent never left."""
-    chat.send(harness=SECOND, model=OTHER_MODEL, effort="high")
-    chat.send(effort="medium")
-    assert chat.saved_picks() == (MODEL, "medium")
+    await chat.send(harness=SECOND, model=OTHER_MODEL, effort="high")
+    await chat.send(effort="medium")
+    assert await chat.saved_picks() == (MODEL, "medium")
     assert chat.pick_events() == []
     assert chat.agent_pick() == (MODEL, "medium")
 
 
-def test_a_reset_to_the_default_effort_stores_one_effort_change_from_high(chat):
-    chat.send(effort="high")
+async def test_an_anton_send_that_keeps_another_harness_s_picks_changes_the_agents(chat):
+    """The Anton send changes nothing in the conversation, which already holds
+    the other harness's picks, and the agent now runs on them."""
+    await chat.send(harness=SECOND, model=OTHER_MODEL, effort="high")
+    await chat.send(model=OTHER_MODEL, effort="high")
+    assert await chat.saved_picks() == (OTHER_MODEL, "high")
+    assert chat.pick_events() == [
+        ("model.changed", "window", MODEL, OTHER_MODEL), ("effort.changed", "window", "medium", "high"),
+    ]
+    assert chat.agent_pick() == (OTHER_MODEL, "high")
+    # The next turn on the same picks changes nothing more.
+    await chat.send(model=OTHER_MODEL, effort="high")
+    assert len(chat.pick_events()) == 2
+
+
+async def test_an_anton_send_with_no_model_changes_the_agents_to_model_router_whatever_the_chat_saved(chat):
+    """The window sends no model for a pinned model its picker no longer offers. The conversation
+    keeps the saved one for a later top-up, and Anton runs the turn on Model Router."""
+    await chat.send(harness=SECOND, model=OTHER_MODEL, effort="medium")
+    await chat.send(model=None, effort="medium")
+    assert await chat.saved_picks() == (OTHER_MODEL, "medium")
+    assert chat.pick_events() == [("model.changed", "window", MODEL, None)]
+    assert chat.agent_pick() == (None, "medium")
+
+
+async def test_a_reset_to_the_default_effort_stores_one_effort_change_from_high(chat):
+    await chat.send(effort="high")
     # The window's send when the person goes back to the default effort: no effort, and its reset.
-    chat.send(reset=["reasoning_effort"])
+    await chat.send(reset=["reasoning_effort"])
     assert chat.pick_events() == [
         ("effort.changed", "window", "medium", "high"), ("effort.changed", "window", "high", None),
     ]

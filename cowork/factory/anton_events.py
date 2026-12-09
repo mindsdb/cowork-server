@@ -10,8 +10,9 @@ the turn only when its ``response.created`` names Anton, or names Cowork's
 direct answer to a request that picked Anton (``TurnContext.harness``), and
 drops a turn another harness ran in the chat. A turn that fails or stops
 before its ``response.created`` is recorded as the agent's when its request
-picked Anton, and dropped otherwise. Likewise only a send that picked Anton
-changes the agent's model or effort.
+picked Anton, and dropped otherwise. Each turn of the agent's starts with a
+model or effort change when its picks (``TurnContext.picks``) differ from the
+agent's own, so a send on another harness changes none of the agent's picks.
 
 The observer reads each frame the turn's buffer writes on the event loop and
 hands what Factory keeps to one FIFO writer thread, which writes it in the
@@ -45,8 +46,8 @@ from cowork.factory.anton_capture import (
     ask_user_input, capture_frame, ends_without_tool_done,
 )
 from cowork.factory.anton_event_map import (
-    AntonScope, chat_deleted, compacted, interrupted_by_restart, picks_changed, session_started, tool_used,
-    turn_end_plan, turn_ended, turn_started,
+    AntonScope, chat_deleted, compacted, effort_changed, interrupted_by_restart, model_changed, session_started,
+    tool_used, turn_end_plan, turn_ended, turn_started,
 )
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.event_stream import append_event, append_in_transaction
@@ -55,15 +56,13 @@ from cowork.factory.launch_memory import memory_project_path
 from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow, FactorySessionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
-from cowork.factory.session_rows import read_session_row_in_transaction
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.handlers.response_routing import DIRECT_HARNESS
 from cowork.streaming.turn_observers import (
-    AnswerNote, TurnContext, TurnEnding, TurnOutcome, TurnPicksChange, register_answer_hook,
-    register_conversation_deleted_hook, register_turn_observer_factory, register_turn_picks_hook,
-    unregister_answer_hook, unregister_conversation_deleted_hook, unregister_turn_observer_factory,
-    unregister_turn_picks_hook,
+    AnswerNote, TurnContext, TurnEnding, TurnOutcome, TurnPicks, register_answer_hook,
+    register_conversation_deleted_hook, register_turn_observer_factory, unregister_answer_hook,
+    unregister_conversation_deleted_hook, unregister_turn_observer_factory,
 )
 
 logger = logging.getLogger(__name__)
@@ -156,9 +155,11 @@ class _HeldCall:
 class _AntonTurn:
     """What the writer knows of one turn. Only the writer thread reads or changes it."""
 
-    def __init__(self, *, launch: AntonLaunch, run_id: str) -> None:
+    def __init__(self, *, launch: AntonLaunch, run_id: str, picks: TurnPicks | None) -> None:
         self.launch = launch
         self.run_id = run_id
+        #: The model and effort the turn runs on (``TurnContext.picks``).
+        self.picks = picks
         self.turn_index: int | None = None
         self.turn_seq: int | None = None
         #: The name of each tool call whose input has started and not ended, by its tool_use_id.
@@ -181,7 +182,8 @@ class _AntonTurn:
         return self.launch.scope
 
     def start(self, *, write: _Write, at: datetime) -> None:
-        """The turn's ``turn.started``, after the launch's ``session.started`` when the launch has none yet."""
+        """The turn's ``turn.started``, after the launch's ``session.started`` when the launch has none yet,
+        and after the change of the agent's model or effort when the turn runs on other picks."""
         db, scope = write.db, self.scope
         since_launch = select(FactoryEventRow).where(
             FactoryEventRow.session_id == scope.session_id, FactoryEventRow.source == "anton_stream",
@@ -202,6 +204,8 @@ class _AntonTurn:
         # so the next turn counts on from the row's index too.
         stored = db.get(FactorySessionRow, scope.session_id)
         projection = SessionProjection.model_validate(stored.projection) if stored is not None else None
+        if projection is not None and self.picks is not None:
+            self.change_picks(write=write, recorded=projection.pick, at=at)
         had_turn = projection is not None and projection.conversation_had_turn
         first_since_launch = (last is None or last.seq < self.launch.launch_seq) and not had_turn
         last_index = TurnStartedData.model_validate(last.data).turn_index if last is not None else 0
@@ -211,6 +215,22 @@ class _AntonTurn:
                                               opened_by="start_line" if first_since_launch else "user"))
         if row is not None:
             self.turn_index, self.turn_seq = index, row.seq
+
+    def change_picks(self, *, write: _Write, recorded: events.HarnessPick, at: datetime) -> None:
+        """The agent's model and effort changes, when the turn runs on other picks than the row recorded.
+        A pick Factory has no shape for, such as an effort the request never checks, is logged and
+        skipped on its own, so the other pick's change and the turn are still recorded."""
+        for change in (model_changed, effort_changed):
+            try:
+                event = change(scope=self.scope, run_id=self.run_id, recorded=recorded, picks=self.picks, at=at)
+            except ValidationError:
+                logger.warning("An Anton agent's pick change has no Factory shape", extra={
+                    "event": "operation_failed", "operation": "record_anton_picks",
+                    **log_context(conversation_id=self.scope.session_id),
+                })
+                continue
+            if event is not None:
+                write.append(event=event)
 
     def thought(self, *, frame: AntonThought) -> None:
         """Follow a tool call to the end of its input. Every call is then held
@@ -467,7 +487,7 @@ class AntonTurnObserver:
     def __init__(self, *, adapter: "AntonEvents", context: TurnContext, launch: AntonLaunch) -> None:
         self._adapter = adapter
         self._conversation_id = context.conversation_id
-        self._turn = _AntonTurn(launch=launch, run_id=context.run_id)
+        self._turn = _AntonTurn(launch=launch, run_id=context.run_id, picks=context.picks)
         #: Whether the request picked Anton, which says whose a turn is that ends before its
         #: ``response.created``, and whose Cowork's direct answer is.
         self._picked_anton = context.harness == "anton"
@@ -550,14 +570,12 @@ class AntonEvents:
         which call each of them with one positional argument. Registering twice registers once."""
         register_turn_observer_factory(factory=self.observe)
         register_answer_hook(hook=self.keep_note)
-        register_turn_picks_hook(hook=self.picks_changed)
         register_conversation_deleted_hook(hook=self.chat_deleted)
 
     def unregister(self) -> None:
         """Take the observer factory and the hooks back, so a turn start no longer asks this adapter."""
         unregister_turn_observer_factory(factory=self.observe)
         unregister_answer_hook(hook=self.keep_note)
-        unregister_turn_picks_hook(hook=self.picks_changed)
         unregister_conversation_deleted_hook(hook=self.chat_deleted)
 
     def keep_note(self, note: AnswerNote) -> None:
@@ -585,37 +603,6 @@ class AntonEvents:
 
     def submit(self, *, turn: _AntonTurn, work: Callable[..., None]) -> None:
         self.writer.submit(work=partial(self._commit, launch=turn.launch, apply=work))
-
-    def picks_changed(self, change: TurnPicksChange) -> None:
-        """The window's model and effort change of an Anton send to an Anton
-        agent's chat. A send that picked another harness is no turn of the
-        agent's, so its picks are not the agent's either."""
-        if not self._open or change.harness != "anton":
-            return
-        at = datetime.now(UTC)
-        key = f"picks:{change.conversation_id}:{at.isoformat()}"
-
-        def apply(*, write: _Write) -> None:
-            launch = read_anton_launch(db=write.db, session_id=change.conversation_id)
-            if launch is None:
-                return
-            row = read_session_row_in_transaction(session=write.db, user_id=launch.scope.user_id,
-                                                  project_id=launch.scope.project_id,
-                                                  session_id=change.conversation_id)
-            if row is None:
-                # A launch whose row the store refused: no pick of the agent's to compare with.
-                return
-            try:
-                written = picks_changed(scope=launch.scope, recorded=row.pick, change=change, at=at, key=key)
-            except ValidationError:
-                logger.warning("An Anton agent's pick change has no Factory shape", extra={
-                    "event": "operation_failed", "operation": "record_anton_picks",
-                })
-                return
-            for event in written:
-                write.append(event=event)
-
-        self.writer.submit(work=partial(self._commit_for_agent, session_id=change.conversation_id, apply=apply))
 
     def chat_deleted(self, conversation_id: str) -> None:
         """End the agent whose chat was deleted, which withdraws its open asks."""
