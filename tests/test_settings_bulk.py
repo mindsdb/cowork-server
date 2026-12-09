@@ -142,7 +142,7 @@ async def test_bulk_endpoint_turns_the_limits_switch_on_with_new_budgets():
 async def test_test_providers_does_not_persist(monkeypatch):
     from cowork.api.v1.endpoints import settings as ep
 
-    async def fake_ping(providers):
+    async def fake_ping(providers, *, use_default_minds_host=True):
         from cowork.services.providers import ProviderPingResults
 
         return ProviderPingResults(

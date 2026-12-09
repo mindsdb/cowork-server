@@ -546,7 +546,13 @@ def _stored_origins_for(settings: UserSettings, ptype: str) -> set[str]:
     hold several. The scalar ``openai_base_url``/``minds_url`` settings are
     included too, since a config written before the cards existed only has
     those.
+
+    None for minds-cloud on a self-hosted server with no MindsHub URL: the
+    renderer stores a card naming the default host there, which the operator
+    never chose.
     """
+    if ptype == "minds-cloud" and not mindshub_url_configured(settings):
+        return set()
     origins = set()
     try:
         cards = json.loads(settings.providers_json or "[]")
@@ -615,6 +621,7 @@ async def test_providers(
     still subscript the result by its wire keys.
     """
     s = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
+    use_default_minds_host = mindshub_url_configured(s)
 
     if body and body.providers is not None:
         providers = list(body.providers)
@@ -625,7 +632,7 @@ async def test_providers(
             providers.append(ProviderProbeCard(type="anthropic", api_key=""))
         if s.openai_api_key is not None:
             providers.append(ProviderProbeCard(type="openai", api_key=""))
-        if s.minds_api_key is not None:
+        if s.minds_api_key is not None and use_default_minds_host:
             providers.append(ProviderProbeCard(type="minds-cloud", api_key="", minds_url=s.minds_url))
 
     pingable: list[ProviderProbeCard] = []
@@ -656,7 +663,9 @@ async def test_providers(
         pingable.append(card)
 
     # ping_provider still reads the card's wire keys from a plain dict.
-    results = await ping_providers([card.model_dump(by_alias=True) for card in pingable])
+    results = await ping_providers(
+        [card.model_dump(by_alias=True) for card in pingable], use_default_minds_host=use_default_minds_host
+    )
     statuses, details = results.statuses, results.details
     for ptype, reason in refused.items():
         # setdefault, not update: ping_providers keys by type, so two cards of
@@ -773,8 +782,14 @@ class _ValidateProviderBody(CamelRequest):
 # they cannot reach directly. OpenByDesign's bar is "would this be a problem
 # with no layer in front of it", and this would.
 @router.post("/validate-provider", dependencies=[Depends(require(AuthenticatedInOrgMode))])
-async def validate_provider_endpoint(body: _ValidateProviderBody):
-    return await validate_provider_svc(body.provider, body.api_key, body.base_url, body.model)
+async def validate_provider_endpoint(body: _ValidateProviderBody, scope: ScopeDep):
+    use_default_minds_host = True
+    if body.provider == "minds" and not body.base_url:
+        s = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
+        use_default_minds_host = mindshub_url_configured(s)
+    return await validate_provider_svc(
+        body.provider, body.api_key, body.base_url, body.model, use_default_minds_host=use_default_minds_host
+    )
 
 
 def _fill_missing(target: dict, extra: dict, *, skip: Optional[set[str]] = None) -> None:
