@@ -46,6 +46,23 @@ def test_a_stale_lock_is_taken_over(tmp_path):
     assert isinstance(files.take_adopt_lock(tmp_path, conversation), files.AdoptLock)
 
 
+def test_a_refreshed_lock_does_not_go_stale(tmp_path):
+    conversation = uuid4()
+    stage(tmp_path, conversation, SLUG, {"index.html": b"new"})
+    assert isinstance(files.take_adopt_lock(tmp_path, conversation), files.AdoptLock)
+    held = staging_root(tmp_path, conversation) / sc.ADOPT_LOCK_NAME
+    old = time.time() - sc.ADOPT_LOCK_STALE_S - 60
+    os.utime(held, (old, old))
+
+    files.refresh_adopt_lock(tmp_path, conversation)
+
+    assert files.take_adopt_lock(tmp_path, conversation) == files.LOCK_BUSY
+
+
+def test_refreshing_without_a_staging_folder_does_nothing(tmp_path):
+    files.refresh_adopt_lock(tmp_path, uuid4())
+
+
 def test_a_lock_another_adoption_took_over_is_left_to_it(tmp_path):
     conversation = uuid4()
     stage(tmp_path, conversation, SLUG, {"index.html": b"new"})
