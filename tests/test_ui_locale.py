@@ -95,8 +95,12 @@ def test_the_turn_reads_only_the_apps_own_header(monkeypatch, headers, expected)
     async def _admit(**_kwargs) -> None:
         return None
 
-    monkeypatch.setattr(responses_ep, "ResponsesHandler", _Handler)
+    async def _runtime_ready(_request) -> None:
+        return None
+
+    monkeypatch.setattr("cowork.handlers.responses.ResponsesHandler", _Handler)
     monkeypatch.setattr(responses_ep, "_refuse_while_answering", _admit)
+    monkeypatch.setattr(responses_ep, "wait_for_request_agent_runtime", _runtime_ready)
     request = Request({
         "type": "http", "method": "POST", "path": "/v1/responses",
         "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],

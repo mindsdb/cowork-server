@@ -28,6 +28,10 @@ def slot_file_text(store: MemoryStore, name: str) -> str:
             return text.read()
 
 
+class SlotTooLarge(ValueError):
+    """The file is larger than a version can hold."""
+
+
 def slot_version_bytes(store: MemoryStore, name: str, limit: int) -> bytes | None:
     base, parts = _location(store, name)
     body = read_named_file(base=base, parts=parts, limit=limit, host_root=True)
@@ -35,6 +39,8 @@ def slot_version_bytes(store: MemoryStore, name: str, limit: int) -> bytes | Non
         return body
     if body == "missing":
         return None
+    if body == "too_large":
+        raise SlotTooLarge("Memory slot cannot be versioned: too_large")
     raise ValueError(f"Memory slot cannot be versioned: {body}")
 
 

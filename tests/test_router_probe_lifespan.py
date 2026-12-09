@@ -12,12 +12,82 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
 from cowork import server
 from cowork.services import router_probe
 from cowork.streaming import registry
+
+
+async def test_factory_desktop_read_is_ready_while_turns_wait_for_shared_imports(boot, monkeypatch, factory_store):
+    from cowork import app_secret, scheduler
+    from cowork.api.v1.endpoints import responses
+
+    _, order, _ = boot(kind=None)
+    handoff = app_secret.LaunchHandoff(app_secret="a" * 64, auth_token="b" * 64, window_proof="c" * 64)
+    monkeypatch.setattr(app_secret, "_handoff", handoff)
+    monkeypatch.setenv("COWORK_FACTORY_OWNER_USER_ID", "owner")
+    app = server.create_app()
+    monkeypatch.setattr(server, "run_dev_setup", lambda: factory_store)
+    scheduled_task = []
+    monkeypatch.setattr(server, "start_scheduler", lambda *, agent_warmup: scheduled_task.append(agent_warmup))
+    monkeypatch.setattr(server.anthropic_grant, "is_desktop_sidecar", lambda: False)
+    started, release = threading.Event(), threading.Event()
+    requests = []
+
+    def warm():
+        assert "credentials" in order
+        started.set()
+        assert release.wait(12)
+
+    def turn_handler(**kwargs):
+        requests.append("constructed")
+        return SimpleNamespace(handle=AsyncMock(return_value={"answer": "ready"}))
+
+    monkeypatch.setattr(server, "_warm_agent_runtime", warm)
+    monkeypatch.setattr("cowork.handlers.responses.ResponsesHandler", turn_handler)
+    reached = asyncio.Event()
+    monkeypatch.setattr(responses, "_refuse_while_answering", AsyncMock(side_effect=lambda **kw: reached.set()))
+    channel = app.state.channel_runtime
+    monkeypatch.setattr(channel, "_handle_locked", AsyncMock())
+    monkeypatch.setattr(scheduler, "execute_schedule", AsyncMock())
+    monkeypatch.setattr(scheduler._admission, "release", lambda: None)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 44000))
+    headers = {"Authorization": f"Bearer {handoff.auth_token}", app_secret.WINDOW_PROOF_HEADER: handoff.window_proof}
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8769", headers=headers) as client:
+        async with server.lifespan(app):
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                assert scheduled_task == [app.state.agent_warmup]
+                def post():
+                    return asyncio.create_task(client.post("/api/v1/responses/", json={"input": "hello"}))
+
+                cancelled = post()
+                await asyncio.wait_for(reached.wait(), 1)
+                cancelled.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled
+                reached.clear()
+                waiting = post()
+                scheduled = asyncio.create_task(scheduler.run_admitted(None, agent_warmup=scheduled_task[0]))
+                event = SimpleNamespace(address=SimpleNamespace(platform_id="fixture", thread_id="test"))
+                inbound = asyncio.create_task(channel.handle("fixture", event))
+                await asyncio.wait_for(reached.wait(), 1)
+                version = await client.get("/api/v1/factory/version")
+                assert version.status_code == 200 and version.json()["rule_cards"]
+                assert not waiting.done() and not requests
+                scheduler.execute_schedule.assert_not_awaited()
+                channel._handle_locked.assert_not_awaited()
+            finally:
+                release.set()
+            assert (await waiting).json() == {"answer": "ready"}
+            await asyncio.gather(scheduled, inbound)
+            assert requests == ["constructed"]
+            scheduler.execute_schedule.assert_awaited_once()
+            channel._handle_locked.assert_awaited_once()
+    assert app.state.agent_warmup is None
 
 
 @pytest.mark.parametrize("tenancy, enabled", [("local", True), ("local", False), ("org", True)])

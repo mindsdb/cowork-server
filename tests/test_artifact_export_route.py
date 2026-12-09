@@ -543,7 +543,7 @@ def test_a_conversion_failure_answers_500_and_writes_nothing(client, local_artif
     def broken(**_kwargs):
         raise export_runner.ConversionError("ValueError")
 
-    monkeypatch.setattr(artifact_export, "convert_in_child", broken)
+    monkeypatch.setattr(export_runner, "convert_in_child", broken)
 
     response = client.post(EXPORT_URL, json={"format": "docx"})
 
@@ -1076,14 +1076,14 @@ async def test_the_word_inline_budget_and_conversion_memory_are_smaller_in_org_m
         get_app_settings.cache_clear()
     budgets: list[int] = []
     limits: list[ChildLimits] = []
-    convert = artifact_export.convert_in_child
+    convert = export_runner.convert_in_child
 
     def spy(**kwargs):
         budgets.append(kwargs["request"].limits.max_total_bytes)
         limits.append(kwargs["limits"])
         return convert(**kwargs)
 
-    monkeypatch.setattr(artifact_export, "convert_in_child", spy)
+    monkeypatch.setattr(export_runner, "convert_in_child", spy)
     folder = org_world.artifacts["mine"].folder
     source = ProjectArtifacts(
         base=folder.parent,

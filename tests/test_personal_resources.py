@@ -145,7 +145,8 @@ _ALLOWED_UNSCOPED_ROOT_READS: dict[str, str] = {
     "org and trusted-identity deployments return before opening it",
     "coding/engines/codex_config.py": "the Mac sandbox protects the entire coding store and locates shared "
     "code-skills for legacy desktop sessions",
-    "coding/service.py": "the coding store is owner-checked and the proxy refuses coding on the shipped stack",
+    "common/paths.py": "desktop_coding_root: the coding store is owner-checked and the proxy refuses coding "
+    "on the shipped stack",
     "streaming/backend.py": "turn stream buffers are owner-checked, not a per-person filesystem store",
 }
 
@@ -205,7 +206,7 @@ def _files_with_unscoped_root_reads() -> set[str]:
 def test_no_store_root_is_read_unscoped_outside_the_allowlist():
     flagged = _files_with_unscoped_root_reads()
     # The scan sees the known intentional readers (so it isn't silently empty).
-    assert "coding/service.py" in flagged and "streaming/backend.py" in flagged
+    assert "common/paths.py" in flagged and "streaming/backend.py" in flagged
     unexplained = sorted(flagged - _ALLOWED_UNSCOPED_ROOT_READS.keys())
     assert unexplained == [], (
         "a store root is read without scoped_storage_root/scoped_user_storage_root; "

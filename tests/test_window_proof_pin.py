@@ -178,6 +178,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/records", ("DELETE",)): "deletes the person's records, which only the person decides",
     ("/api/v1/factory/asks/{ask_id}/undo", ("POST",)): "restore the saved memory from a Factory rule card",
     ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
+    ("/api/v1/factory/asks/{ask_id}/memory-change/diff", ("GET",)): "read the owner's complete memory difference",
     ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
     ("/api/v1/factory/projects/{project_id}/connections", ("PATCH",)): (
         "change which GitHub credentials and Linear team the Project's agents can read"
@@ -957,11 +958,12 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # A Library action and its Undo each change the user's page records.
     # The window previews branch handoffs, reads write authority, and reclaims a stopped writer’s folders.
     # Factory search can read the signed-in person’s work and correspondence across projects.
+    # The window reads the exact memory diff for its displayed outside revision.
     # Cloning a repository writes a new folder wherever the person picked, and
     # stopping a clone ends one the window started.
     # Deleting one agent's records and deleting all of them add two, and a Library save from the editor,
     # which writes a version as the person, adds one.
-    assert len(proof_routes) <= 211, (
+    assert len(proof_routes) <= 212, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

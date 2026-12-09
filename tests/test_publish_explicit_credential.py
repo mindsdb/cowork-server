@@ -55,7 +55,10 @@ def artifact(tmp_path):
     return folder, base
 
 
-def test_publish_passes_caller_key_and_url_to_publisher(artifact, monkeypatch):
+@pytest.mark.parametrize("options", [{}, {"job_budget_s": 0.0}, {"job_budget_s": 17.5}])
+def test_publish_passes_caller_key_and_url_to_publisher(artifact, monkeypatch, options):
+    from anton.publisher import PUBLISH_JOB_BUDGET_S
+
     folder, base = artifact
     seen = {}
 
@@ -71,10 +74,12 @@ def test_publish_passes_caller_key_and_url_to_publisher(artifact, monkeypatch):
         folder, artifacts_base=base,
         api_key="turnkey-abc", publish_url="https://api.staging.mindshub.ai",
         access=AUTOPUBLISH_ACCESS,
+        **options,
     )
 
     assert out["url"] == "https://view.example/r/1"
     assert seen["api_key"] == "turnkey-abc"
+    assert seen["job_budget_s"] == options.get("job_budget_s", PUBLISH_JOB_BUDGET_S)
     assert seen["publish_url"] == "https://api.staging.mindshub.ai"
     # Asserted on what the PUBLISHER receives, not on what we passed in:
     # `resolve_access` rewrites the request on the way through, and a mode that
