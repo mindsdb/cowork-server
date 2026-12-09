@@ -8,6 +8,8 @@ order: a browser must receive the 401, not an opaque CORS failure.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,9 +20,12 @@ from cowork.principal import (
     Principal,
     TrustedHeaderMiddleware,
     get_principal,
+    hub_credential_for,
     identity_trace_metadata,
+    mindshub_credential,
     personal_partition_id,
 )
+from _self_hosted import enable_self_hosted
 
 ORIGIN = "http://localhost:1234"
 WEBHOOK = "/api/v1/channels/slack/events"
@@ -685,3 +690,33 @@ def test_underscore_spelled_identity_headers_name_no_person():
     assert _personal_client().get("/api/v1/whoami", headers=underscored).status_code == 401
     res = _personal_client(enforce=False).get("/api/v1/whoami", headers=underscored)
     assert res.json() == {"principal": None}
+
+
+def _hub_request() -> SimpleNamespace:
+    return SimpleNamespace(
+        headers={"Authorization": "Bearer gateway-jwt", "X-MindsHub-Authorization": "Bearer hub-jwt"},
+        state=SimpleNamespace(),
+    )
+
+
+@pytest.mark.parametrize("tenancy", ["local", "org"])
+def test_a_self_hosted_server_forwards_no_hub_credential(monkeypatch, tenancy):
+    monkeypatch.setenv("COWORK_TENANCY_MODE", tenancy)
+    enable_self_hosted(monkeypatch)
+    get_app_settings.cache_clear()
+    try:
+        assert mindshub_credential(_hub_request()) == ""
+        assert hub_credential_for(_hub_request(), org_mode=tenancy == "org", org_id=ORG_ID) == ""
+    finally:
+        get_app_settings.cache_clear()
+
+
+def test_a_desktop_server_forwards_the_hub_header(monkeypatch):
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.delenv("COWORK_DEPLOYMENT_KIND", raising=False)
+    get_app_settings.cache_clear()
+    try:
+        assert mindshub_credential(_hub_request()) == "hub-jwt"
+        assert hub_credential_for(_hub_request(), org_mode=False, org_id=None) == "hub-jwt"
+    finally:
+        get_app_settings.cache_clear()
