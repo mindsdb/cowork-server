@@ -320,10 +320,9 @@ def test_codex_launch_policy_is_resolved_once_for_client_and_thread(monkeypatch)
     assert 'model_reasoning_effort="high"' in launch.config_overrides
     assert 'service_tier="priority"' in launch.config_overrides
     assert 'web_search="live"' in launch.config_overrides
-    assert (
-        f"model_auto_compact_token_limit={codex_config.DEFAULT_AUTO_COMPACT_TOKEN_LIMIT}"
-        in launch.config_overrides
-    )
+    # The engine adds a compaction limit only once it knows whether the
+    # catalog loaded.
+    assert not any(item.startswith("model_auto_compact_token_limit=") for item in launch.config_overrides)
     assert any(item.startswith("mcp_servers.mindshub_code.command=") for item in launch.config_overrides)
     assert any('"cowork.coding.integration_mcp","/cowork-data","task-123"' in item for item in launch.config_overrides)
     assert "mcp_servers.mindshub_code.required=true" in launch.config_overrides
@@ -369,23 +368,37 @@ def test_codex_folder_task_without_a_project_launches_no_integration_mcp_server(
     assert not any(item.startswith("mcp_servers.") for item in launch.config_overrides)
 
 
-def test_codex_auto_compact_threshold_can_be_tuned_for_runtime_verification(monkeypatch) -> None:
+@pytest.mark.parametrize("has_catalog", [True, False])
+def test_codex_auto_compact_threshold_can_be_tuned_for_runtime_verification(monkeypatch, has_catalog) -> None:
     monkeypatch.setenv(codex_config.AUTO_COMPACT_TOKEN_LIMIT_ENV, "12000")
 
-    launch = codex_config.prepare_launch(
-        EngineSessionConfig(model="gpt", permission_mode=PermissionMode.workspace),
-        Path("/workspace"),
-        "http://127.0.0.1:26866/api/v1/coding/inference",
-    )
+    assert codex_config.auto_compact_token_limit(has_catalog=has_catalog) == 12000
 
-    assert "model_auto_compact_token_limit=12000" in launch.config_overrides
+
+def test_codex_auto_compact_threshold_comes_from_the_catalog_window(monkeypatch) -> None:
+    monkeypatch.delenv(codex_config.AUTO_COMPACT_TOKEN_LIMIT_ENV, raising=False)
+
+    assert codex_config.auto_compact_token_limit(has_catalog=True) is None
+
+
+def test_codex_fallback_threshold_clears_the_fixed_prompt_prefix(monkeypatch) -> None:
+    # Instructions plus forwarded Linear and GitHub tool schemas come to
+    # roughly 35k tokens, and each tool call adds about 3k. A limit that
+    # leaves little room above the prefix compacts every call.
+    monkeypatch.delenv(codex_config.AUTO_COMPACT_TOKEN_LIMIT_ENV, raising=False)
+    fixed_prefix, tokens_per_call = 35_000, 3_000
+
+    limit = codex_config.auto_compact_token_limit(has_catalog=False)
+
+    assert (limit - fixed_prefix) // tokens_per_call >= 20
 
 
 @pytest.mark.parametrize("value", ["not-a-number", "0", "-1"])
 def test_codex_auto_compact_threshold_ignores_invalid_overrides(monkeypatch, value: str) -> None:
     monkeypatch.setenv(codex_config.AUTO_COMPACT_TOKEN_LIMIT_ENV, value)
 
-    assert codex_config.auto_compact_token_limit() == codex_config.DEFAULT_AUTO_COMPACT_TOKEN_LIMIT
+    assert codex_config.auto_compact_token_limit(has_catalog=True) is None
+    assert codex_config.auto_compact_token_limit(has_catalog=False) == codex_config.FALLBACK_AUTO_COMPACT_TOKEN_LIMIT
 
 
 def test_extension_inventory_normalizes_codex_skills_and_mcp_servers() -> None:
