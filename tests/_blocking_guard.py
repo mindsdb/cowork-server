@@ -96,7 +96,7 @@ from sqlalchemy import event
 from sqlalchemy.pool import Pool
 
 import cowork
-from scripts.blocking_guard_evidence import sidecar
+from scripts.blocking_guard_evidence import BROAD_COHORT, sidecar
 from scripts.pytest_inventory import _publish, source_identity
 from cowork.common import paths
 from cowork.common.settings.app_settings import get_app_settings
@@ -716,9 +716,7 @@ class StaleEntryCheck:
     def export(self, session: pytest.Session, *, exitstatus: int) -> None:
         """Publish an opted-in broad controller's declaration and normalized observations."""
         inventory = session.config.pluginmanager.getplugin("cowork-test-inventory")
-        if inventory is None or session.config.option.test_cohort not in (
-            "broad", "broad-shard-0", "broad-shard-1", "broad-shard-2", "broad-shard-3"
-        ):
+        if inventory is None or not BROAD_COHORT.fullmatch(session.config.option.test_cohort or ""):
             return
         path = sidecar(inventory.path)
         if path.resolve().is_relative_to(inventory.root) or path.exists() or path.is_symlink():
