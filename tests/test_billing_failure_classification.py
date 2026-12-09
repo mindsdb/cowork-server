@@ -344,3 +344,101 @@ def test_the_non_streaming_400_names_the_tier_that_covers_the_model(mindshub_min
     assert failed["required_tier"] == "pro"
     assert "reset_at" not in failed
     assert "window" not in failed
+
+
+# ── Balance use beyond the plan off (ENG-4707) ───────────────────────────
+# A top-level `balance_use: "off"` gets copy naming the setting and the flag on the
+# frame; the code stays the same for older desktop builds.
+
+
+@pytest.mark.parametrize(
+    ("window", "message"),
+    [
+        ("5h", (
+            "You've used your 5-hour allowance. Paused until 19 Oct 00:00 UTC. "
+            "Turn on balance use in Billing, and add funds if your balance is empty, to keep going at API rates."
+        )),
+        ("7d", (
+            "You've used your weekly allowance. Paused until 19 Oct 00:00 UTC. "
+            "Turn on balance use in Billing, and add funds if your balance is empty, to keep going at API rates."
+        )),
+    ],
+)
+def test_a_spent_window_with_balance_use_off_points_at_the_setting(
+    monkeypatch, mindshub_minds_url, conversation_id, window, message,
+):
+    error = _plan_stop(
+        status=429, reason="window_allowance_exhausted", reset_at=RESET_AT, window=window, balance_use="off",
+    )
+
+    failed = _saved_and_streamed_failure(monkeypatch, conversation_id, error)
+
+    assert failed["code"] == turn_errors.WINDOW_ALLOWANCE_EXHAUSTED_CODE
+    assert failed["error"] == message
+    assert failed["balance_use"] == "off"
+    assert failed["reset_at"] == RESET_AT
+    assert failed["window"] == window
+
+
+def test_a_model_outside_the_tier_with_balance_use_off_points_at_the_setting(
+    monkeypatch, mindshub_minds_url, conversation_id,
+):
+    error = _plan_stop(status=403, reason="model_not_in_tier", required_tier="pro", balance_use="off")
+
+    failed = _saved_and_streamed_failure(monkeypatch, conversation_id, error)
+
+    assert failed["code"] == turn_errors.MODEL_NOT_IN_TIER_CODE
+    assert failed["error"] == (
+        "Your plan doesn't include this model. Upgrade, or turn on balance use in Billing "
+        "(and add funds if your balance is empty) to use it at API rates."
+    )
+    assert failed["balance_use"] == "off"
+    assert failed["required_tier"] == "pro"
+
+
+@pytest.mark.parametrize("balance_use", [None, "on", True])
+def test_a_plan_stop_without_balance_use_off_keeps_the_credits_copy(
+    monkeypatch, mindshub_minds_url, conversation_id, balance_use,
+):
+    extra = {} if balance_use is None else {"balance_use": balance_use}
+    error = _plan_stop(status=429, reason="window_allowance_exhausted", window="5h", **extra)
+
+    failed = _saved_and_streamed_failure(monkeypatch, conversation_id, error)
+
+    assert failed["error"] == turn_errors.WINDOW_ALLOWANCE_EXHAUSTED_USER_MESSAGE
+    assert "balance_use" not in failed
+
+
+def test_balance_use_rides_only_the_plan_stop_codes(mindshub_minds_url):
+    error = _plan_stop(status=429, reason="included_allowance_exhausted", balance_use="off")
+
+    failed = _collected_failure(error)
+
+    assert failed["code"] == turn_errors.ALLOWANCE_EXHAUSTED_CODE
+    assert "balance_use" not in failed
+
+
+def test_the_non_streaming_400_carries_balance_use_off(mindshub_minds_url):
+    error = _plan_stop(status=403, reason="model_not_in_tier", required_tier="plus", balance_use="off")
+
+    failed = _collected_failure(error)
+
+    assert failed["code"] == turn_errors.MODEL_NOT_IN_TIER_CODE
+    assert failed["balance_use"] == "off"
+    assert failed["error"].startswith("Your plan doesn't include this model. Upgrade, or turn on balance use")
+
+
+def test_the_window_copy_falls_back_without_a_time_or_window():
+    from cowork.coding.context import window_balance_off_message
+
+    assert window_balance_off_message(None, None) == (
+        "You've used your plan's allowance. Turn on balance use in Billing, and add funds if your balance is empty, to keep going at API rates."
+    )
+    assert window_balance_off_message("5h", "not a time") == (
+        "You've used your 5-hour allowance. Turn on balance use in Billing, and add funds if your balance is empty, to keep going at API rates."
+    )
+    from datetime import UTC, datetime
+
+    assert window_balance_off_message(
+        "7d", "2026-12-08T14:30:00+00:00", now=datetime(2026, 12, 8, 9, 0, tzinfo=UTC),
+    ) == "You've used your weekly allowance. Paused until 14:30 UTC. Turn on balance use in Billing, and add funds if your balance is empty, to keep going at API rates."

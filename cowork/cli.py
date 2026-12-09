@@ -19,7 +19,7 @@ from uvicorn.main import STARTUP_FAILURE
 
 from cowork import app_secret, launch_switches
 from cowork.coding.processes import terminate_descendants
-from cowork.common.launch_environment import scrub_launch_environment
+from cowork.common.launch_environment import scrub_launch_environment, scrub_python_launch_environment
 from cowork.common.settings.app_settings import (
     EXPORT_PDF_ENGINE_VAR,
     EXPORT_RENDER_URL_VAR,
@@ -143,6 +143,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     # cached settings hold them; the server reads them from
     # cowork.common.launch_environment from here on.
     scrub_launch_environment()
+    scrub_python_launch_environment()
     port = settings.port
     host = settings.host
     # A SIGTERM from the desktop, a logout or a system shutdown must end the

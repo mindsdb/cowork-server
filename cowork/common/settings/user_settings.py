@@ -122,6 +122,23 @@ def provider_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     return val.get_secret_value() if isinstance(val, SecretStr) else ""
 
 
+def inference_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
+    """The key an LLM call or model listing sends: on a desktop, the turn key pinned to its organization.
+
+    Publishing and comments keep ``provider_api_key_str`` (the session token).
+    """
+    from cowork.common.settings import runtime_credential
+
+    if provider == Provider.MINDS_CLOUD:
+        if runtime_credential.get_minds_credential() is not None:
+            return runtime_credential.get_inference_credential() or ""
+        if getattr(settings, "_runtime_minds_credential", False):
+            # Signed out since these settings loaded: never the login token they copied, only a stored key.
+            stored = getattr(settings, "_stored_minds_api_key", None)
+            return stored.get_secret_value() if stored else ""
+    return provider_api_key_str(settings, provider)
+
+
 def _defaults_with_declared(
     role: str, compiled: dict[str, str], declared: dict[str, str]
 ) -> dict[str, str]:
@@ -1438,7 +1455,14 @@ class UserSettings(Settings):
         the agent's LLM client (``build_llm_client``) agree on what "configured"
         means — adding any key takes effect even if the stored
         ``planning_provider`` still points at a keyless provider. Returns
-        ``preferred`` unchanged when nothing is configured."""
+        ``preferred`` unchanged when nothing is configured.
+
+        Org mode runs every turn on MindsHub, so it resolves to MindsHub
+        whatever is stored: a provider row written before the settings API
+        refused one there must not turn off what only MindsHub offers (the
+        browser, Jev decisions, minted quick-edit keys)."""
+        if get_app_settings().tenancy_mode == "org":
+            return Provider.MINDS_CLOUD
         if self._has_key(preferred):
             return preferred
         # Probe ALL providers (incl. gemini / openai-compatible, which have

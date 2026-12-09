@@ -7,6 +7,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from cowork.common.settings import runtime_credential
 from cowork.coding.context import message_attachments, validate_directories
 from cowork.coding.contracts import (
     CodingEvent,
@@ -272,55 +273,56 @@ class CodingSessionFactory:
         if not capabilities.available:
             raise RuntimeError(capabilities.reason or f"{capabilities.label} is unavailable")
         if not credentials.minds_api_key:
-            raise RuntimeError("MindsHub is not connected. Sign in or configure a MindsHub API key first.")
+            raise RuntimeError(runtime_credential.missing_minds_key_message())
 
         session_id = str(uuid.uuid4())
         if request.task_mode == "plan" and request.computer_id not in {None, self.control.local_computer.id}:
             raise ValueError("Plan mode is available on this computer; choose Build for a connected computer")
-        control_snapshot = self.control.create_task_run(
-            task_id=session_id,
-            title=task_title(request.prompt),
-            prompt=request.prompt,
-            project=project,
-            requested_resource_ids=request.resource_ids,
-            computer_id=self.control.local_computer.id if request.task_mode == "plan" or request.repository_setup is not None else request.computer_id,
-            engine_id=engine_id,
-            repository_setup=request.repository_setup,
-            standalone_computer_id=self.control.local_computer.id if project is None else None,
-        )
-        runs_locally = control_snapshot.computer.id == self.control.local_computer.id
-        explicit_mode = request.explicit_workspace_mode
-        moved_from_busy_folder = False
-        try:
-            workspace_mode = resolve_workspace_mode(
-                explicit_mode,
-                (request.workspace_mode if request.workspace_mode_is_default else None)
-                or (project.default_workspace_mode if project else None),
-                runs_locally=runs_locally,
-                org_mode=_org_mode(),
+        with self.control.leases_held():
+            control_snapshot = self.control.create_task_run(
+                task_id=session_id,
+                title=task_title(request.prompt),
+                prompt=request.prompt,
+                project=project,
+                requested_resource_ids=request.resource_ids,
+                computer_id=self.control.local_computer.id if request.task_mode == "plan" or request.repository_setup is not None else request.computer_id,
+                engine_id=engine_id,
+                repository_setup=request.repository_setup,
+                standalone_computer_id=self.control.local_computer.id if project is None else None,
             )
-            if workspace_mode == WorkspaceMode.in_place and request.repository_setup is not None:
-                if explicit_mode is not None:
-                    raise ValueError("Branch choices start an isolated worktree; choose Worktree")
-                # The project default is a preference; branch choices need a worktree.
-                workspace_mode = WorkspaceMode.worktree
-        except ValueError:
-            with suppress(KeyError, ValueError):
-                self.control.set_run_status(control_snapshot.run.id, RunStatus.failed)
-            raise
-        if not runs_locally:
-            return self._create_remote_session(
-                session_id,
-                request,
-                project,
-                engine_id,
-                model,
-                capabilities.adapter_version,
-                control_snapshot,
-                code_skills,
-                reasoning_effort,
-                workspace_mode,
-            )
+            runs_locally = control_snapshot.computer.id == self.control.local_computer.id
+            explicit_mode = request.explicit_workspace_mode
+            moved_from_busy_folder = False
+            try:
+                workspace_mode = resolve_workspace_mode(
+                    explicit_mode,
+                    (request.workspace_mode if request.workspace_mode_is_default else None)
+                    or (project.default_workspace_mode if project else None),
+                    runs_locally=runs_locally,
+                    org_mode=_org_mode(),
+                )
+                if workspace_mode == WorkspaceMode.in_place and request.repository_setup is not None:
+                    if explicit_mode is not None:
+                        raise ValueError("Branch choices start an isolated worktree; choose Worktree")
+                    # The project default is a preference; branch choices need a worktree.
+                    workspace_mode = WorkspaceMode.worktree
+            except ValueError:
+                with suppress(KeyError, ValueError):
+                    self.control.set_run_status(control_snapshot.run.id, RunStatus.failed)
+                raise
+            if not runs_locally:
+                return self._create_remote_session(
+                    session_id,
+                    request,
+                    project,
+                    engine_id,
+                    model,
+                    capabilities.adapter_version,
+                    control_snapshot,
+                    code_skills,
+                    reasoning_effort,
+                    workspace_mode,
+                )
         try:
             # Preparation runs in the background, so reject a folder it would
             # refuse now, while the composer can still show the error.

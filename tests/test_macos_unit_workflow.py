@@ -1,0 +1,184 @@
+"""Contract tests for the `macos-unit-tests` check in tests-macos.yml.
+
+The job runs the full unit suite on macOS for every pull request to staging.
+Its inventory check requires each case that skips everywhere but macOS to
+pass, so a green check shows that the macOS-only cases ran.
+"""
+
+import ast
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = ROOT / "tests"
+WORKFLOW = ROOT / ".github/workflows/tests-macos.yml"
+JOB = "macos-unit-tests"
+CHECK_STEP = "Check the inventory and require the native cases to pass"
+PLATFORMS = ("darwin", "linux", "win32")
+
+# These skip themselves at run time on a case-sensitive volume, which every
+# Linux runner has, so no marker names macOS.
+CASE_INSENSITIVE_VOLUME_CASES = frozenset({
+    "tests/test_artifact_workspace_identity_gate.py::test_a_case_mismatched_primary_reports_the_disk_spelling",
+    "tests/test_artifact_workspace_identity_gate.py::test_the_recorded_primary_is_accepted_on_a_case_insensitive_volume",
+})
+# A macOS-only case the job doesn't require, mapped to the reason.
+NOT_REQUIRED: dict[str, str] = {
+    "tests/test_desktop_sandbox.py::test_a_real_cell_under_the_servers_sandbox_is_refused_the_data_home": (
+        "It also needs anton.core.backends.seatbelt, which no anton release ships yet, so it "
+        "skips on macOS too. Require it once the lock names an anton with the Seatbelt sandbox."
+    ),
+}
+
+
+def _workflow() -> dict:
+    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def _job() -> dict:
+    return _workflow()["jobs"][JOB]
+
+
+def _required_cases() -> list[str]:
+    step = next(step for step in _job()["steps"] if step.get("name") == CHECK_STEP)
+    words = shlex.split(step["run"])
+    return [words[index + 1] for index, word in enumerate(words) if word == "--require-passed"]
+
+
+def _skip_conditions(*, node: ast.Call) -> list[ast.expr]:
+    """The conditions of one ``skipif`` call, read the way pytest reads them.
+
+    pytest takes ``condition=`` alone when the call names it and every
+    positional argument otherwise. It evaluates a string condition as an
+    expression, so this parses the string in its place.
+    """
+    keyword = next((item.value for item in node.keywords if item.arg == "condition"), None)
+    conditions = [keyword] if keyword is not None else list(node.args)
+    return [
+        ast.parse(condition.value, mode="eval").body
+        if isinstance(condition, ast.Constant) and isinstance(condition.value, str)
+        else condition
+        for condition in conditions
+    ]
+
+
+def _is_macos_only_skip(*, node: ast.AST) -> bool:
+    """Whether ``node`` is a ``skipif`` that skips on Linux and Windows but not on macOS.
+
+    pytest skips when any of a mark's conditions is true, so the mark counts
+    when its conditions together skip on Linux and Windows but not on macOS.
+    A mark whose conditions read ``sys.platform`` is evaluated with each
+    platform's value, so `sys.platform != "darwin"` counts, and so does any
+    condition with the same effect. ``os`` is this machine's module, for a
+    condition that also asks whether the tests run as root. Any other name
+    fails the test.
+    """
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "skipif"):
+        return False
+    sources = [ast.unparse(condition) for condition in _skip_conditions(node=node)]
+    if not any("sys.platform" in source for source in sources):
+        return False
+    skipped_on = {
+        platform
+        for platform in PLATFORMS
+        if any(
+            eval(source, {"__builtins__": {}, "os": os}, {"sys": SimpleNamespace(platform=platform)})
+            for source in sources
+        )
+    }
+    return skipped_on == {"linux", "win32"}
+
+
+def _macos_only_prefixes(*, module: str, source: str) -> set[str]:
+    """The node ID prefixes that a macOS-only ``skipif`` marks in one test file."""
+    tree = ast.parse(source)
+    placed: dict[ast.AST, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets
+        ):
+            marks = node.value.elts if isinstance(node.value, (ast.List, ast.Tuple)) else [node.value]
+            placed.update((mark, module) for mark in marks)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            placed.update((mark, f"{module}::{node.name}") for mark in node.decorator_list)
+        if isinstance(node, ast.ClassDef):
+            for method in node.body:
+                if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    prefix = f"{module}::{node.name}::{method.name}"
+                    placed.update((mark, prefix) for mark in method.decorator_list)
+    skips = [node for node in ast.walk(tree) if _is_macos_only_skip(node=node)]
+    # A skip this scan can't tie to a node ID, such as one in pytest.param or
+    # in a shared variable, would leave its cases out of the check.
+    unplaced = [ast.unparse(skip) for skip in skips if skip not in placed]
+    assert unplaced == [], f"{module}: put each macOS-only skipif on a test, a class or pytestmark: {unplaced}"
+    return {placed[skip] for skip in skips}
+
+
+def _marked(*, nodeid: str, prefixes: set[str]) -> bool:
+    name = nodeid.split("[", 1)[0]
+    return any(name == prefix or name.startswith(f"{prefix}::") for prefix in prefixes)
+
+
+def _collect(*, modules: set[str]) -> set[str]:
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *sorted(modules)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return {line for line in result.stdout.splitlines() if line.startswith("tests/")}
+
+
+def test_the_check_runs_on_every_pull_request_to_staging_but_not_on_an_edit():
+    # `edited` would restart the full suite on every title or body edit. A
+    # retarget then runs nothing until the next push or a reopen, so the
+    # required check stays expected and holds the merge.
+    workflow = _workflow()
+
+    assert workflow[True] == {
+        "pull_request": {"branches": ["staging"], "types": ["opened", "reopened", "synchronize"]}
+    }
+
+
+def test_the_job_always_runs_so_its_check_is_never_skipped():
+    # GitHub reports a skipped job as a passing check, so an `if:` that is
+    # false or a `needs:` that fails would turn the required check green. The
+    # job id is the check's name.
+    job = _job()
+
+    assert "if" not in job
+    assert "needs" not in job
+    assert "name" not in job
+    assert "continue-on-error" not in job
+
+
+def test_the_check_requires_every_macos_only_case_to_pass():
+    prefixes: set[str] = set()
+    for path in TESTS.rglob("*.py"):
+        if path.relative_to(TESTS).parts[0] == "integration":
+            continue
+        source = path.read_text(encoding="utf-8")
+        if "skipif" in source:
+            prefixes |= _macos_only_prefixes(module=path.relative_to(ROOT).as_posix(), source=source)
+    modules = {prefix.split("::")[0] for prefix in prefixes | CASE_INSENSITIVE_VOLUME_CASES}
+    collected = _collect(modules=modules)
+    # A mark on a class pytest doesn't collect, such as a base class, reaches
+    # its cases under the subclass's name, which this scan can't follow.
+    unmatched = sorted(
+        prefix for prefix in prefixes if not any(_marked(nodeid=nodeid, prefixes={prefix}) for nodeid in collected)
+    )
+    assert unmatched == [], f"these macOS-only skips mark no collected case: {unmatched}"
+    macos_only = {nodeid for nodeid in collected if _marked(nodeid=nodeid, prefixes=prefixes)}
+    macos_only |= CASE_INSENSITIVE_VOLUME_CASES
+
+    assert CASE_INSENSITIVE_VOLUME_CASES <= collected
+    assert set(NOT_REQUIRED) <= macos_only
+    assert set(_required_cases()) == macos_only - set(NOT_REQUIRED)

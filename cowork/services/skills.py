@@ -152,7 +152,7 @@ SKILL_ARCHIVE_TOO_MANY_FILES = "This skill archive holds too many files."
 # Desktop seeding (unkeyed store, DB sentinel) lives in migrations.py and shares
 # this version; org seeding (per-org store, file marker) is a SkillService method.
 BUILTIN_SKILLS_DIR = Path(__file__).parent.parent / "skills_builtin"
-BUILTIN_SKILLS_VERSION = 3
+BUILTIN_SKILLS_VERSION = 6
 # Versioned identity manifest. Authorization must not depend on the packaged
 # directory being readable: an incomplete image must not make an existing
 # shared-volume copy mutable.
@@ -381,7 +381,15 @@ def _used_in(skill: Skill, *, project_name: str | None) -> bool:
     ``metadata.projects`` empty or naming this project."""
     if not skill.enabled:
         return False
-    return not skill.projects or (project_name is not None and project_name in skill.projects)
+    if not skill.projects or project_name is None:
+        return not skill.projects
+    if project_name in skill.projects:
+        return True
+    # A person's own General answers to `general`, the default project's
+    # name (ENG-4943).
+    from cowork.services.projects import GENERAL_PROJECT, is_own_general
+
+    return is_own_general(project_name) and GENERAL_PROJECT in skill.projects
 
 
 def select_turn_skills(

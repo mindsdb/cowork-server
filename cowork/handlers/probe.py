@@ -14,6 +14,7 @@ from uuid import UUID
 
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from cowork.desktop_sandbox import build_seatbelt_sandbox
 from cowork.code_sandbox import build_cell_sandbox, code_sandbox_on, probe_workspaces_dir
 from cowork.common.logger import log_context
 from cowork.common.settings.user_settings import UserSettings
@@ -510,6 +511,7 @@ class ProbeHandler:
 
             # Probe path: build workspace + LLM client
             cell_sandbox = None
+            seatbelt_sandbox = None
             try:
                 if workspace_path is None:
                     # Under the code sandbox, in the asker's own sandbox store:
@@ -524,6 +526,9 @@ class ProbeHandler:
                 workspace = Workspace(workspace_path)
                 # None with the sandbox off.
                 cell_sandbox = build_cell_sandbox(scope=self.scope, project_dir=workspace_path)
+                seatbelt_sandbox = (
+                    None if cell_sandbox is not None else build_seatbelt_sandbox(project_dir=workspace_path)
+                )
             except Exception:
                 workspace = None
                 logger.exception("Could not build workspace for probe")
@@ -596,6 +601,7 @@ class ProbeHandler:
                 web_tool_kwargs=web_tools,
                 saved_fields=sorted(saved_only_fields),
                 cell_sandbox=cell_sandbox,
+                seatbelt_sandbox=seatbelt_sandbox,
             )
             try:
                 async for kind, payload in probe.run():
