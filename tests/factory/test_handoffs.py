@@ -80,7 +80,11 @@ async def test_one_manual_opening_takes_a_late_summary_and_a_deliberate_retry(ca
         row, = asks(scope)
         assert (row.ask_id, row.source, row.summary, row.state) == (opening["gate_ask_id"], "window", request["summary"], "open")
         assert row.handoff == {"kind": "next", "flow_agent": "start_work", "report_written": False, "redo_of": None}
-        assert row.proposal["start_line"] == f"Build on work item {item.number} (feature). Read it with work_item_get for {item.id}."
+        assert row.proposal["start_line"] == (
+            f"Build on work item {item.number} (feature). Read it with work_item_get for {item.id}, and load your Factory "
+            "skills feature and kickoff-ticket (in Claude Code, cowork-factory:feature and cowork-factory:kickoff-ticket) "
+            "and follow them."
+        )
         assert row.start_opening["prefill"]["model"] == row.proposal["model"]
         assert [event.kind for event in events_after(db_uri=scope.db_uri, after=0)].count("ask.opened") == 1
         with write_transaction(db_uri=scope.db_uri) as db:
@@ -377,6 +381,24 @@ async def test_general_starter_submits_its_retained_draft_and_handoff(caller, fa
     question, gate = asks(scope)
     assert question.state == "answered" and gate.ask_id == receipt["gate_ask_id"] and gate.proposal["flow_agent"] == "answer"
     assert await mcp.library_call(client, token, "step_done", agent_step="create_ticket") == "invalid_argument"
+
+@pytest.mark.parametrize("kind", ("general", "docs"))
+async def test_a_start_work_sign_off_is_refused_with_a_pointer_to_ask_user(caller, factory_work_item_project, api, kind):
+    from cowork.factory.handoffs import START_WORK_SIGN_OFF_HINT
+
+    item, scope, _, token, client = running(caller, factory_work_item_project, kind=kind)
+    refused = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Draft: run npm test once")
+    assert refused == f"invalid_argument: {START_WORK_SIGN_OFF_HINT}"
+    assert "ask_user" in refused and "Approve or Revise" in refused
+    assert asks(scope) == []
+    # The progress report the hint points to still works, and the window's route keeps its bare code.
+    assert await mcp.library_call(client, token, "step_done", agent_step="sign_off") == {"agent_step": "sign_off"}
+    async with api as web:
+        response = await web.post(f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START,
+                                  json={"kind": "sign_off"})
+    assert (response.status_code, response.json()["detail"]) == (422, "invalid_argument")
+    assert asks(scope) == []
+
 
 async def test_only_a_late_summary_requests_a_full_snapshot_refresh(caller, factory_work_item_project, api, monkeypatch):
     from cowork.factory.notifier import notifier_for

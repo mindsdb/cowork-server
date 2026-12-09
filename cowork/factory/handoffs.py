@@ -24,13 +24,29 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_launch_in_transaction, last_launch_state_in_transaction, session_boundary
+from cowork.factory.starter_skills import START_WORK_APPROVAL_TOOL, approval_instruction, skills_instruction
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, work_item_row_id
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, report_agent_step
 from cowork.factory.write_path import read_transaction, write_transaction
 
 
 class HandoffError(ValueError):
-    """A refusal code shared by the MCP caller and the gate route."""
+    """A refusal code shared by the MCP caller and the gate route. ``str()`` stays the bare code, which the routes
+    compare; ``hint`` tells an agent what to do instead, and only the MCP refusal shows it."""
+
+    def __init__(self, code: str, *, hint: str | None = None) -> None:
+        super().__init__(code)
+        self.hint = hint
+
+    def agent_text(self) -> str:
+        return f"{self}: {self.hint}" if self.hint else str(self)
+
+
+START_WORK_SIGN_OFF_HINT = (
+    f"Start work's approval is not a step_done sign-off. Call {START_WORK_APPROVAL_TOOL} with the draft and the "
+    "choices Approve or Revise, and wait for the answer, as the start-work skill's Your sign-off step says. "
+    "step_done(agent_step=\"sign_off\") with no summary still reports the step."
+)
 
 
 class StepDoneInput(BaseModel):
@@ -180,10 +196,11 @@ def _proposal(
         raise HandoffError("invalid_argument")
     start_line = (
         f"{FLOW_AGENT_LABELS[next_agent]} on work item {item.number} ({kind.replace('_', ' ')}). "
-        f"Read it with work_item_get for {item.id}."
+        f"Read it with work_item_get for {item.id}, and {skills_instruction(kind, next_agent)}."
     )
     if update_page_id:
         start_line += f" Then {update_page_instruction(update_page_id)}"
+    start_line += approval_instruction(next_agent)
     if note:
         start_line += "\n" + note
     return Proposal(
@@ -261,7 +278,9 @@ def open_next_in_transaction(
 
 
 def _check_sign_off(item: WorkItem) -> None:
-    # Start work's ticket draft has its own approval for creating a ticket.
+    # Start work's approval is its ask_user Approve or Revise ask, and creating a ticket has its own.
+    if item.flow_step == "start_work":
+        raise HandoffError("invalid_argument", hint=START_WORK_SIGN_OFF_HINT)
     if item.flow_step not in {"build", "debug", "review", "pr_review"}:
         raise HandoffError("invalid_argument")
 

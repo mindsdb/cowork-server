@@ -49,7 +49,7 @@ from cowork.common.settings import get_app_settings
 from cowork.creators import changer_for, turn_changer_for
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import TenantScope, scope_for_identity, scoped_storage_root
-from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS
+from cowork.factory.starter_skills import FACTORY_PLUGIN_SKILL_PREFIX, FACTORY_SKILL_SLUGS
 from cowork.managed import (
     ManagedFolder,
     SharedSkill,
@@ -156,7 +156,7 @@ SKILL_ARCHIVE_TOO_MANY_FILES = "This skill archive holds too many files."
 # Desktop seeding (unkeyed store, DB sentinel) lives in migrations.py and shares
 # this version; org seeding (per-org store, file marker) is a SkillService method.
 BUILTIN_SKILLS_DIR = Path(__file__).parent.parent / "skills_builtin"
-BUILTIN_SKILLS_VERSION = 12
+BUILTIN_SKILLS_VERSION = 13
 # Versioned identity manifest. Authorization must not depend on the packaged
 # directory being readable: an incomplete image must not make an existing
 # shared-volume copy mutable.
@@ -275,7 +275,8 @@ def is_builtin_skill(slug: str) -> bool:
     return slug in BUILTIN_SKILL_SLUGS
 
 
-FACTORY_CATALOG_PREFIX = "cowork-factory:"
+# The organization catalog names a shipped starter as Claude Code names it in the Factory's plugin.
+FACTORY_CATALOG_PREFIX = FACTORY_PLUGIN_SKILL_PREFIX
 
 
 class FactorySkillUnavailable(OSError):

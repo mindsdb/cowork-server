@@ -660,6 +660,27 @@ async def test_an_instruction_queued_while_the_writer_revises_its_plan_runs_read
     assert (service.get_session(session_id).task_mode, engine.prompts.count(build_line("build"))) == ("plan", 1)
 
 
+async def test_an_instruction_queued_after_the_go_runs_after_the_build_line_in_build(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
+):
+    """The go comes while the plan turn runs, and the person queues an instruction. When the plan turn ends, the build
+    line goes first, and the instruction runs at the build turn's end, in build."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    task_modes = _task_modes_by_prompt(monkeypatch, engine)
+    instruction = "Also add a test for the retry"
+    async with api as client:
+        session_id, plan = await _running_plan_turn(client, factory_home, service, engine, body)
+        assert (await approve_plan(client, plan)).status_code == 200
+        await asyncio.to_thread(service.queue_turn, session_id, instruction)
+        engine.release_events.set()
+        await asyncio.to_thread(until, lambda: instruction in engine.prompts
+                                and service.get_session(session_id).status == SessionStatus.completed)
+    sent = [prompt for prompt in engine.prompts if prompt in (build_line("build"), instruction)]
+    assert sent == [build_line("build"), instruction]
+    assert (task_modes[build_line("build")], task_modes[instruction]) == ("build", "build")
+
+
 async def test_an_instruction_after_a_refused_hold_runs_read_only(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch, caplog,
 ):
@@ -764,6 +785,28 @@ async def test_the_sweep_sends_a_go_its_process_recorded_but_never_sent(
     assert send_build_turn(db_uri=factory_home.db_uri, session_id=session_id, service=service, credentials=CREDS) is False
 
 
+async def test_the_sweep_sends_a_go_whose_claim_outlived_its_process(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """A process claimed the go and ended before its mode turn wrote build, as when the person quits right after the
+    go. The task stayed in plan and nothing changed it since the claim, so the sweep claims the go again and sends
+    the build line."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+    plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id,
+                                   flow_agent="build")
+    await asyncio.to_thread(_record_go, db_uri=factory_home.db_uri, plan=plan)
+    stranded = engine_plan_go._claim_go(db_uri=factory_home.db_uri, session_id=session_id)
+    assert stranded is not None
+    sent = len(engine.prompts)
+    await asyncio.to_thread(send_due_build_turns, db_uri=factory_home.db_uri)
+    await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
+    assert engine.prompts[sent:] == [build_line("build")]
+    assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) not in (None, stranded.used_at)
+
+
 async def test_a_refused_build_send_clears_its_claim_so_a_later_reconcile_sends(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
 ):
@@ -790,6 +833,81 @@ async def test_a_refused_build_send_clears_its_claim_so_a_later_reconcile_sends(
     await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
     assert engine.prompts[sent:] == [build_line("build")]
     assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) is not None
+
+
+class _Waits(NamedTuple):
+    """The waits reconcile_writer_now took between its tries, recorded in place of sleeping."""
+
+    seconds: list[float]
+
+
+def _record_waits(monkeypatch, then=lambda: None) -> _Waits:
+    """Record reconcile_writer_now's waits instead of sleeping, and run ``then`` at each one."""
+    waits = _Waits([])
+
+    def wait(seconds):
+        waits.seconds.append(seconds)
+        then()
+
+    monkeypatch.setattr(engine_plan_go, "time", SimpleNamespace(sleep=wait))
+    return waits
+
+
+async def test_a_go_whose_send_a_reservation_refuses_builds_on_the_next_try(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch, caplog,
+):
+    """The writer is idle in plan, and another operation's reservation, such as a rename's, holds its task at the
+    go. The answer route's reconcile tries again after a short wait, once the reservation is gone, and the build
+    line goes out with no failure logged."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    caplog.set_level(logging.WARNING)
+
+    def release():
+        with service._lock:
+            service._maintenance.discard(session_id)
+
+    waits = _record_waits(monkeypatch, then=release)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+        plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service,
+                                       session_id=session_id, flow_agent="build")
+        with service._lock:
+            service._maintenance.add(session_id)
+        # The test client runs the route's reconcile before it returns.
+        assert (await approve_plan(client, plan)).status_code == 200
+        await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
+    assert waits.seconds == [0.5]
+    assert engine.prompts.count(build_line("build")) == 1
+    assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) is not None
+    assert _warnings(caplog) == []
+
+
+async def test_a_send_refused_on_every_try_leaves_the_go_due(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch, caplog,
+):
+    """A reservation that outlasts every try leaves the go due for the task's next turn end or the next sweep, with
+    one failure logged."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    caplog.set_level(logging.WARNING)
+    waits = _record_waits(monkeypatch)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+    plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id,
+                                   flow_agent="build")
+    await asyncio.to_thread(_record_go, db_uri=factory_home.db_uri, plan=plan)
+    sent = len(engine.prompts)
+
+    def refused_reconcile():
+        with service._maintenance_session(session_id, "Busy", writes_workspace=False):
+            engine_plan_go.reconcile_writer_now(db_uri=factory_home.db_uri, session_id=session_id)
+
+    await asyncio.to_thread(refused_reconcile)
+    assert waits.seconds == [0.5, 1.0, 2.0]
+    assert _warnings(caplog) == ["Could not move a Factory writer between its plan and its build"]
+    assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) is None
+    assert ((await asyncio.to_thread(service.get_session, session_id)).task_mode, engine.prompts[sent:]) == ("plan", [])
 
 
 async def test_two_senders_that_read_the_same_due_go_start_one_build_turn(
@@ -993,8 +1111,8 @@ async def _approved_codex_writer(caller, project) -> ApprovedWriter:
 
 
 async def test_the_sweep_moves_only_the_desktops_own_code_tasks(caller, factory_work_item_project, monkeypatch, caplog):
-    """The sweep reaches Code only on a deployment that serves one person, and only through a Code service that keeps
-    this Factory store."""
+    """The sweep and the routes' reconcile reach Code only on a deployment that serves one person, and only through a
+    Code service that keeps this Factory store."""
     writer = await _approved_codex_writer(caller, factory_work_item_project)
     monkeypatch.setattr(db_session.settings.database, "uri", writer.db_uri)
     elsewhere = SimpleNamespace(factory_db_uri="sqlite:///elsewhere.db")
@@ -1011,13 +1129,16 @@ async def test_the_sweep_moves_only_the_desktops_own_code_tasks(caller, factory_
     monkeypatch.setattr(coding_service, "get_coding_service", code_service)
     monkeypatch.setattr(engine_plan_go, "_desktop_credentials", credentials)
     with caplog.at_level(logging.WARNING):
-        # A Code service that keeps another Factory store reads no task and no key for this one.
+        # A Code service that keeps another Factory store reads no task and no key for this one, from the sweep or
+        # from a route's reconcile.
         send_due_build_turns(db_uri=writer.db_uri)
-        assert (services, credential_reads) == ([elsewhere], [])
+        engine_plan_go.reconcile_writer_now(db_uri=writer.db_uri, session_id=writer.session_id)
+        assert (services, credential_reads) == ([elsewhere, elsewhere], [])
         # A deployment that scopes tenants runs no desktop Code service at all.
         monkeypatch.setattr(engine_events, "tenant_scope_required", lambda: True)
         send_due_build_turns(db_uri=writer.db_uri)
-    assert (services, credential_reads) == ([elsewhere], [])
+        engine_plan_go.reconcile_writer_now(db_uri=writer.db_uri, session_id=writer.session_id)
+    assert (services, credential_reads) == ([elsewhere, elsewhere], [])
     assert _warnings(caplog) == []
 
 

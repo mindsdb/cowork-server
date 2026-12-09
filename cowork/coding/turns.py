@@ -301,11 +301,12 @@ class TurnExecutor:
                 # A plan the writer revised during this turn moves its task back to plan before a queued instruction
                 # runs, so that instruction runs read-only.
                 self._continue_factory_plan(session_id, partial(self._hold_factory_plan, session_id))
+            if not shutdown and self._send_factory_build is not None:
+                # A go that came while this turn ran starts the writer's build turn, however the turn ended. It goes
+                # before the queue, so an instruction queued after the go runs in build, at that turn's end.
+                self._continue_factory_plan(session_id, partial(self._send_factory_build, session_id, credentials))
             if finished_status == SessionStatus.completed:
                 self._continue_queue(session_id, credentials)
-            if not shutdown and self._send_factory_build is not None:
-                # A go that came while this turn ran starts the writer's build turn, however the turn ended.
-                self._continue_factory_plan(session_id, partial(self._send_factory_build, session_id, credentials))
 
     def interrupt(self, session_ids: list[str]) -> int:
         """Persist app-shutdown interruptions before closing owned runtimes."""

@@ -511,7 +511,9 @@ class Tool[Args: BaseModel]:
                 payload = await self.handler(caller, args)
             else:
                 payload = await asyncio.to_thread(self._run, capability, arguments)
-        except (ToolRefusal, QuestionError, HandoffError, RuleRefusal) as refusal:
+        except HandoffError as refusal:
+            return {"content": [{"type": "text", "text": refusal.agent_text()}], "isError": True}
+        except (ToolRefusal, QuestionError, RuleRefusal) as refusal:
             return {"content": [{"type": "text", "text": str(refusal)}], "isError": True}
         except (LibraryError, MailError) as error:
             text = json.dumps({"error": error.code, **error.details}) if error.details else error.code

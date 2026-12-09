@@ -14,6 +14,8 @@ the revised plan needs a go of its own before the writer builds again.
 
 import logging
 import threading
+import time
+import weakref
 from datetime import UTC, datetime
 from typing import NamedTuple, Protocol
 
@@ -21,6 +23,7 @@ from pydantic import ValidationError
 from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import CodingSession, ModeTurnRequest, SessionStatus
+from cowork.coding.control_errors import EngineRecordsDeleted, StateConflict
 from cowork.coding.engines.base import EngineCredentials
 from cowork.factory.engine_events import serves_desktop_store
 from cowork.factory.events import SessionLaunchingData
@@ -36,9 +39,12 @@ logger = logging.getLogger(__name__)
 _TURN_RUNNING = {SessionStatus.running, SessionStatus.awaiting_approval}
 #: The decision the person's go records on a Plan ask (``cowork.factory.handoff_answers.FactoryPlanAnswer``).
 _GO = "approve_review_edits"
-#: One sender lock per writer's Code task, kept for the process's life: a desktop runs few writers.
-_sender_locks: dict[str, threading.RLock] = {}
+#: One sender lock per Code task, kept while a sender holds it, as Code keeps its session locks
+#: (``cowork.coding.runtime.RuntimeManager.session_lock``).
+_sender_locks: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 _sender_locks_guard = threading.Lock()
+#: The waits before each new try of a move a Code reservation or a changed task refused (reconcile_writer_now).
+_REFUSED_MOVE_WAITS = (0.5, 1.0, 2.0)
 
 
 def _sender_lock(session_id: str) -> threading.RLock:
@@ -103,11 +109,6 @@ def _holds_the_build(ask: AskRow) -> bool:
     return ask.decision != _GO or ask.go_used_at is None
 
 
-def _go_due(ask: AskRow) -> bool:
-    """Whether a writer's newest Plan ask has a go that no build turn used yet."""
-    return ask.decision == _GO and ask.go_used_at is None
-
-
 def plan_holds_build(*, db_uri: str, session_id: str) -> bool:
     """Whether an open writer's newest Plan ask keeps its task from building (_holds_the_build), in one read. False for
     a task with no launch, an ended agent, an agent that writes no code, and a writer that never opened a Plan ask.
@@ -163,16 +164,17 @@ class GoClaim(NamedTuple):
     used_at: datetime
 
 
-def _claim_go(*, db_uri: str, session_id: str) -> GoClaim | None:
+def _claim_go(*, db_uri: str, session_id: str, stranded: datetime | None = None) -> GoClaim | None:
     """Mark the writer's newest Plan ask's go as the one its next build turn uses, as a compare-and-set in one write.
     None when that ask has no go, or another send already used it.
 
     The claim comes before the turn starts, so the turn can't end before the mark exists, and the turn-start hold
-    reads the go as used (plan_holds_build).
+    reads the go as used (plan_holds_build). With ``stranded``, the claim replaces that mark, which a process that
+    ended mid-send left (_claim_stranded).
     """
     with write_transaction(db_uri=db_uri) as db:
         newest = _newest_plan_ask(db=db, session_id=session_id)
-        if newest is None or not _go_due(newest):
+        if newest is None or newest.decision != _GO or newest.go_used_at != stranded:
             return None
         newest.go_used_at = datetime.now(UTC)
         db.add(newest)
@@ -206,6 +208,15 @@ def hold_revised_plan(*, db_uri: str, session_id: str, service: ModeTurns) -> bo
         return True
 
 
+def _claim_stranded(*, mark: datetime, task: CodingSession) -> bool:
+    """Whether a go's claim outlived the send that made it, on a task in plan that runs no turn. The send writes build
+    to the task before it starts the build turn, and clears its claim when the turn doesn't start (send_build_turn).
+    So a claim that nothing changed the task after comes from a process that ended in between, such as an app quit
+    right after the go. Every change but Code's own bookkeeping moves the task's ``updated_at``
+    (``cowork.coding.store``'s ``touch_updated_at``)."""
+    return task.updated_at < mark
+
+
 def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credentials: EngineCredentials) -> bool:
     """Start an open Codex writer's build turn once its newest Plan ask has a go that no build turn used yet. True
     when the turn started.
@@ -219,23 +230,26 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
     The send claims the go before it submits (_claim_go), so a go starts one build turn. A person's own move to plan
     after the go stands: the go is used, so neither a turn's end nor the sweep moves the task back to build. A submit
     that raises, such as one a Stop's reservation refuses, clears the claim, so the go stays due for the next sender.
-    A crash between the claim and the submit leaves the go to the person's own move to build, which the gate allows
-    (build_turn_allowed). The send holds the writer's sender lock (_sender_lock) from its first read to its clear, so
-    a Stop's reconcile that comes while a turn end's refused send still holds its claim waits for the clear, and then
-    reads the go as due.
+    A process that ends between the claim and the mode write leaves its claim on a task still in plan, and the next
+    send claims that go again (_claim_stranded). The send holds the writer's sender lock (_sender_lock) from its
+    first read to its clear, so a Stop's reconcile that comes while a turn end's refused send still holds its claim
+    waits for the clear, and then reads the go as due.
     """
     with _sender_lock(session_id):
         with read_transaction(db_uri=db_uri) as db:
             flow_agent = _open_writer(db=db, session_id=session_id)
             newest = _newest_plan_ask(db=db, session_id=session_id)
-            if flow_agent is None or newest is None or not _go_due(newest):
+            if flow_agent is None or newest is None or newest.decision != _GO:
                 return False
+            mark = newest.go_used_at
         task = _code_task(service, session_id)
         if task is None or task.task_mode != "plan" or task.status in _TURN_RUNNING:
             return False
+        if mark is not None and not _claim_stranded(mark=mark, task=task):
+            return False
         if not credentials.minds_api_key:
             return False
-        claim = _claim_go(db_uri=db_uri, session_id=session_id)
+        claim = _claim_go(db_uri=db_uri, session_id=session_id, stranded=mark)
         if claim is None:
             return False
         try:
@@ -284,14 +298,37 @@ def reconcile_writer_now(*, db_uri: str, session_id: str) -> None:
     here is logged and the go stays due. Two points try again: the task's next ended turn
     (``cowork.coding.turns.TurnExecutor``), and the sweep after the desktop's next MindsHub credential push
     (send_due_build_turns). A hold that fails here also runs when the task's next turn starts (plan_holds_build).
+
+    A move that Code refuses for a moment, while a reservation holds the task or because the task just changed, is
+    tried again after each of the _REFUSED_MOVE_WAITS: an idle writer has no turn whose end would try again soon.
     """
+    service = _desktop_code_service(db_uri=db_uri)
+    if service is None:
+        return
+    credentials = _desktop_credentials()
+    for wait in (*_REFUSED_MOVE_WAITS, None):
+        try:
+            reconcile_writer(db_uri=db_uri, session_id=session_id, service=service, credentials=credentials)
+            return
+        except (RuntimeError, StateConflict) as error:
+            if wait is None or isinstance(error, EngineRecordsDeleted):
+                log_build_turn_failure(session_id=session_id, error=error)
+                return
+        except Exception as error:  # noqa: BLE001 - the recorded go stays due, and a later sender tries again.
+            log_build_turn_failure(session_id=session_id, error=error)
+            return
+        time.sleep(wait)
+
+
+def _desktop_code_service(*, db_uri: str) -> ModeTurns | None:
+    """The desktop's own Code service, when this process serves the desktop's Factory store and that service writes
+    to it. None for an org deployment's store, whose writers this process doesn't run."""
+    if not serves_desktop_store(db_uri=db_uri):
+        return None
     from cowork.coding.service import get_coding_service
 
-    try:
-        reconcile_writer(db_uri=db_uri, session_id=session_id, service=get_coding_service(),
-                         credentials=_desktop_credentials())
-    except Exception as error:  # noqa: BLE001 - the recorded go stays due, and a later sender tries again.
-        log_build_turn_failure(session_id=session_id, error=error)
+    service = get_coding_service()
+    return service if service.factory_db_uri == db_uri else None
 
 
 def writers_with_plans(*, db_uri: str) -> list[str]:
@@ -314,15 +351,11 @@ def send_due_build_turns(*, db_uri: str) -> None:
     revised in that turn is held here. Every push runs the sweep again, and a task that already matches its plan,
     still runs or is gone changes nothing.
     """
-    if not serves_desktop_store(db_uri=db_uri):
+    service = _desktop_code_service(db_uri=db_uri)
+    if service is None:
         return
     session_ids = writers_with_plans(db_uri=db_uri)
     if not session_ids:
-        return
-    from cowork.coding.service import get_coding_service
-
-    service = get_coding_service()
-    if service.factory_db_uri != db_uri:
         return
     credentials = _desktop_credentials()
     for session_id in session_ids:
