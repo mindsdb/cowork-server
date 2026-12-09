@@ -84,9 +84,10 @@ def attachment_available(*, db_uri: str, project_id: UUID, name: str) -> bool:
         project = _selected_project(session=session, project_id=project_id)
         # valid_attachment_name already holds the name to one bare child. CodeQL
         # counts only a normalized prefix check as a path guard, and Snyk only a
-        # returned ``basename``.
-        folder = os.path.abspath(project.path)
-        entry = os.path.abspath(os.path.join(folder, name))
+        # returned ``basename``. ``normpath`` keeps a trailing dot, which
+        # Windows' ``abspath`` would strip.
+        folder = os.path.normpath(project.path)
+        entry = os.path.normpath(os.path.join(folder, name))
         if not entry.startswith(folder + os.sep):
             raise LibraryError("invalid_attachment_name")
         with project_directory(path=Path(project.path)) as root:
