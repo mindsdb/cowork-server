@@ -794,7 +794,7 @@ class _ValidateProviderBody(CamelRequest):
 @router.post("/validate-provider", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def validate_provider_endpoint(body: _ValidateProviderBody, scope: ScopeDep):
     minds_fallback_url = None
-    if body.provider == "minds" and not body.base_url:
+    if body.provider == "minds" and not body.base_url and get_app_settings().deployment_kind == "self-hosted":
         s = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
         minds_fallback_url = _minds_fallback_url(s)
     return await validate_provider_svc(

@@ -688,3 +688,12 @@ def test_desktop_stored_key_and_no_url_still_reach_the_default_host(desktop, mon
     sent.clear()
     _validate({"provider": "minds", "apiKey": "mdb_typed"})
     assert sent and all(url.startswith(host) for url in sent)
+
+
+def test_desktop_validate_minds_without_a_url_reads_no_stored_settings(desktop, monkeypatch, sent):
+    def unreadable(session):
+        raise AssertionError("read the stored settings")
+
+    monkeypatch.setattr(settings_endpoint, "unit_setting_service", unreadable)
+    _validate({"provider": "minds", "apiKey": "mdb_typed"})
+    assert sent and all(url.startswith(default_minds_api_host()) for url in sent)
