@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from cowork.coding.context import EngineFailure, classify_engine_failure
@@ -177,3 +179,53 @@ def test_a_malformed_budget_model_is_dropped() -> None:
 
     assert "budget_model" not in failure.event_data()
     assert "Other models still work" not in failure.message
+
+
+def _rewritten(code: str, **fields: str) -> str:
+    error = {"message": "x", "type": "invalid_request_error", "code": code, **fields}
+    return "unexpected status 400 Bad Request: " + json.dumps({"error": error})
+
+
+def test_a_spent_window_with_balance_use_off_points_at_the_setting() -> None:
+    failure = classify_engine_failure(
+        _rewritten("window_allowance_exhausted", balance_use="off", window="5h", reset_at="2026-09-26T19:00:00Z"),
+        CREDS,
+    )
+
+    assert failure.code == "window_allowance_exhausted"
+    assert failure.message == (
+        "You've used your 5-hour allowance. Paused until 26 Sep 19:00 UTC. "
+        "Turn on balance use in Billing, and add funds if your balance is empty, to keep going at API rates."
+    )
+    assert failure.event_data()["balance_use"] == "off"
+    assert failure.event_data()["window"] == "5h"
+    assert failure.event_data()["reset_at"] == "2026-09-26T19:00:00Z"
+
+
+def test_a_spent_window_without_balance_use_off_still_forwards_its_window_and_reset() -> None:
+    failure = classify_engine_failure(
+        _rewritten("window_allowance_exhausted", window="7d", reset_at="2026-09-26T19:00:00Z"), CREDS,
+    )
+
+    assert failure.message.startswith("You've used your plan's allowance for now. Add credits")
+    assert failure.event_data()["window"] == "7d"
+    assert failure.event_data()["reset_at"] == "2026-09-26T19:00:00Z"
+    assert "balance_use" not in failure.event_data()
+
+
+def test_a_model_outside_the_tier_with_balance_use_off_points_at_the_setting() -> None:
+    failure = classify_engine_failure(_rewritten("model_not_in_tier", balance_use="off"), CREDS)
+
+    assert failure.message == (
+        "Your plan doesn't include this model. Upgrade, or turn on balance use in Billing "
+        "(and add funds if your balance is empty) to use it at API rates."
+    )
+    assert failure.event_data()["balance_use"] == "off"
+
+
+@pytest.mark.parametrize("code", ["window_allowance_exhausted", "model_not_in_tier"])
+def test_a_plan_stop_without_balance_use_off_keeps_the_credits_copy(code: str) -> None:
+    failure = classify_engine_failure(_rewritten(code), CREDS)
+
+    assert "Add credits" in failure.message or "add credits" in failure.message
+    assert "balance_use" not in failure.event_data()

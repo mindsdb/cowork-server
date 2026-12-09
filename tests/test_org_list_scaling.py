@@ -26,6 +26,7 @@ from cowork.db.session import get_engine
 from cowork.models.conversation import Conversation
 from cowork.models.message import Message
 from cowork.models.project import Project
+from cowork.models.project_access import ProjectAccess
 from cowork.models.setting import Setting
 from cowork.models.shared_resource import SharedResourceAttribution, SharedResourceMutation
 from cowork.server import create_app
@@ -103,6 +104,9 @@ def _add_projects(org: str, root: Path, start: int, count: int) -> None:
                 created_by=None if state == 0 else (BOB if state == 2 else ALICE),
             )
             raw.add(project)
+            # Shared with the whole org, as the migration leaves a project
+            # several members work in (ENG-4943).
+            raw.add(ProjectAccess(project_id=project.id, org_id=org, owner_user_id=project.created_by, org_allowed=True))
             if state == 0:
                 continue  # a project from before attribution: no row
             raw.add(
@@ -126,6 +130,10 @@ def _add_projects(org: str, root: Path, start: int, count: int) -> None:
 
 def _projects_root(client, org: str) -> Path:
     listed, _ = _counted_get(client, "/api/v1/projects/", _headers(org, ALICE))
+    # Each member's first listing makes their own General (ENG-4943): made
+    # here, so the listings a test counts are steady-state ones.
+    for member in (BOB, ADMIN, CAROL):
+        _counted_get(client, "/api/v1/projects/", _headers(org, member))
     return Path(listed[0]["path"]).parent
 
 

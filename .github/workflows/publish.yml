@@ -91,6 +91,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
+      pull-requests: read # the deploy job checks the current PR head and label
       id-token: write # the build's ECR role, assumed over OIDC
       statuses: write # the argocd/prod commit status the Argo CD deploy sets
     uses: ./.github/workflows/build-deploy.yml

@@ -1,7 +1,12 @@
+from typing import TYPE_CHECKING
+
 import sqlalchemy as sa
 from sqlmodel import Field, Relationship
 
 from cowork.models.base import BaseSQLModel
+
+if TYPE_CHECKING:
+    from cowork.models.project_access import ProjectAccess, ProjectSelection
 
 
 class Project(BaseSQLModel, table=True):
@@ -41,6 +46,15 @@ class Project(BaseSQLModel, table=True):
             "cascade": "all, delete-orphan",
             "order_by": "ProjectRepository.position",
         },
+    )
+    # Who the project is shared with and who selected it (ENG-4943), read and
+    # changed only through cowork.services.project_access. The cascades delete
+    # them with the project on SQLite, for the reason above.
+    sharing_rows: list["ProjectAccess"] = Relationship(
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    selections: list["ProjectSelection"] = Relationship(
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
 
     # Code mode's settings for the project, one column each. NULL means

@@ -570,6 +570,18 @@ class OAuthStartRequest(BaseModel):
     extra_fields: dict[str, str] = Field(default_factory=dict)
 
 
+class OAuthFinishRequest(BaseModel):
+    """The one-time completion id auth put in the finish page's address fragment.
+
+    Only bounded here: auth decides whether it is a valid id and answers any
+    other with 410 ``expired``, so the finish page shows one message for both.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    completion: str = Field(max_length=256)
+
+
 class OAuthStartResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 

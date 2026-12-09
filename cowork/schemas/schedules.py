@@ -126,6 +126,7 @@ class AttemptOutcome(str, Enum):
     # The turn ended on its own, but at one of its limits (steps, tokens or
     # automatic continuations) with nobody there to say "keep going".
     stopped_at_limit = "stopped_at_limit"
+    waiting_for_user = "waiting_for_user"
     # The turn ended on its own, but a change it asked approval for was
     # refused: nobody approved it while the run waited, so it wasn't made.
     writes_refused = "writes_refused"
