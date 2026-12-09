@@ -83,7 +83,7 @@ def _scope(user: str | None) -> TenantScope:
 
 
 def _svc(engine, user: str | None) -> ProjectService:
-    return ProjectService(ScopedSession(Session(engine), _scope(user)))
+    return ProjectService(ScopedSession(Session(engine, expire_on_commit=False), _scope(user)))
 
 
 def _share(engine, project: Project, *, org=False, teams=(), users=()) -> None:
@@ -223,7 +223,7 @@ def test_a_second_own_general_is_refused_by_the_database(db):
     assert alice.own_default_or_none().id == mine.id
 
 
-def test_the_orgs_general_stays_shared_with_everyone_as_org_general(db):
+def test_the_orgs_general_stays_shared_with_everyone(db):
     org_general = _svc(db, None).ensure_general_for_scope()
     assert org_general.name == GENERAL_PROJECT
     for user in (ALICE, BOB):
@@ -231,7 +231,6 @@ def test_the_orgs_general_stays_shared_with_everyone_as_org_general(db):
         assert GENERAL_PROJECT in _names(svc)
         audience = project_access.project_audience(svc.session, org_general)
         assert audience.org_allowed and audience.owner_user_id is None
-        assert project_access.display_label_for(org_general, audience) == "org-general"
     assert _svc(db, ALICE).is_immutable_default(org_general)
 
 
@@ -535,9 +534,14 @@ def test_deleting_gives_other_peoples_schedules_back(db):
 def test_another_persons_private_project_memory_is_not_listed(db):
     from cowork.services.memory import MemoryService
 
-    project = _svc(db, ALICE).create_project("secret")
-    listed = MemoryService(ScopedSession(Session(db), _scope(BOB))).list_memory_sync()
-    assert str(project.id) not in {str(item.project_id) for item in listed if getattr(item, "project_id", None)}
+    with Session(db) as raw:
+        alice = ScopedSession(raw, _scope(ALICE))
+        project_id = ProjectService(alice).create_project("secret").id
+        assert project_id in {item.project_id for item in MemoryService(alice).list_memory_sync()}
+
+    with Session(db) as raw:
+        bob = MemoryService(ScopedSession(raw, _scope(BOB)))
+        assert project_id not in {item.project_id for item in bob.list_memory_sync()}
 
 
 # ── migration backfill ────────────────────────────────────────────────────
@@ -727,13 +731,16 @@ def test_the_listing_carries_access_display_label_and_the_own_general(client, or
     assert created["access"]["mode"] == "private"
 
 
-def test_an_org_wide_project_reads_as_org_name_and_hides_its_audience_from_others(client, org):
+def test_an_org_wide_project_reads_as_its_name_and_hides_its_audience_from_others(client, org):
+    """ENG-5106: an org-wide project reads as its own name, with no `org-`
+    prefix; `access` says it is shared with everyone."""
     created = _create(client, org, ALICE, "Roadmap")
     _share_row(org, created["id"], ALICE, everyone=True, users=[CAROL], notice=True)
 
     alices = {p["id"]: p for p in _listed(client, org, ALICE)}[created["id"]]
     bobs = {p["id"]: p for p in _listed(client, org, BOB)}[created["id"]]
-    assert alices["display_label"] == bobs["display_label"] == "org-Roadmap"
+    assert alices["display_label"] == bobs["display_label"] == "Roadmap"
+    assert bobs["access"]["mode"] == "org"
     assert alices["access"]["allowed_user_ids"] == [CAROL]
     assert alices["access"]["shared_notice"] is True
     assert bobs["access"] == {

@@ -19,6 +19,8 @@ from cowork.common.settings.app_settings import get_app_settings
 
 
 _TASK = "e6bb1ba5-27bb-4960-9e0b-e1416901d2fe"
+#: How long the sandboxed script may run before Codex ends it.
+COMMAND_TIMEOUT_MS = 120_000
 
 
 @pytest.fixture(autouse=True)
@@ -182,8 +184,11 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     try:
         client.initialize()
         client.thread_start(launch.thread_params)
+        # On a busy Mac, Codex's default command timeout ends the 24-resource
+        # run with exit code 124 before it prints anything.
         result = client.request(
-            "command/exec", {"command": ["/bin/sh", "-c", script], "cwd": str(workspace)},
+            "command/exec",
+            {"command": ["/bin/sh", "-c", script], "cwd": str(workspace), "timeoutMs": COMMAND_TIMEOUT_MS},
             response_model=CommandExecResponse,
         )
     finally:

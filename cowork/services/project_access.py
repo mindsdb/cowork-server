@@ -49,10 +49,6 @@ logger = logging.getLogger(__name__)
 
 AccessMode = Literal["private", "org", "specific"]
 
-# What an org-wide project's label starts with, so it can't be confused with
-# a project of one's own of the same name.
-ORG_LABEL_PREFIX = "org-"
-
 # What a person's own General reads as.
 OWN_DEFAULT_LABEL = "General"
 
@@ -429,17 +425,6 @@ def can_share(project: Project, audience: ProjectAudience, user_id: str | None) 
         and project.name != GENERAL_PROJECT
         and not is_own_general(project.name)
     )
-
-
-def display_label_for(project: Project, audience: ProjectAudience) -> str:
-    """What the person reads: an org-wide project is ``org-<name>`` (the
-    org's General is ``org-general``); anything else is its label."""
-    from cowork.services.projects import display_label
-
-    label = display_label(project)
-    if audience.org_allowed:
-        return f"{ORG_LABEL_PREFIX}{label}"
-    return label
 
 
 def access_view(audience: ProjectAudience, viewer_user_id: str | None) -> dict:

@@ -319,7 +319,7 @@ def _project_response(
         payload["is_default"] = project.name == GENERAL_PROJECT
         return payload
     payload["access"] = project_sharing.access_view(audience, viewing.user_id)
-    payload["display_label"] = project_sharing.display_label_for(project, audience)
+    payload["display_label"] = display_label(project)
     payload["is_default"] = audience.is_default and audience.owner_user_id == viewing.user_id
     payload["is_active"] = project.id == viewing.selected_id
     return payload

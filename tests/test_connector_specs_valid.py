@@ -567,12 +567,11 @@ class TestCloudDatabaseSpecs:
         fields = {f.name: f for f in self._cloud(spec, connector_id).fields}
         assert set(fields) == CLOUD_DATABASE_FIELDS[connector_id]
 
+    @pytest.mark.parametrize("connector_id", ["postgres"], indirect=True)
     def test_postgresql_asks_one_yes_or_no_about_certificates(self, spec, connector_id):
         """Verify the certificate, or take the server's default, which encrypts
         where it is offered and checks nothing. Its logins never send the
         password itself, so a pasted certificate is not needed to connect."""
-        if connector_id != "postgres":
-            pytest.skip("MySQL chooses a trust mode")
         fields = {f.name: f for f in self._cloud(spec, connector_id).fields}
         assert fields["tls_verify"].type == "boolean"
         assert fields["tls_verify"].required is False
@@ -581,6 +580,7 @@ class TestCloudDatabaseSpecs:
         # them, and `"false"` reads as true to a checkbox.
         assert fields["tls_verify"].default is None
 
+    @pytest.mark.parametrize("connector_id", ["mysql"], indirect=True)
     def test_mysql_chooses_a_trust_mode_and_may_paste_its_authority(self, spec, connector_id):
         """A MySQL 8 server asks for the password itself when the account is
         not in its login cache, and the gateway sends it only to a server it
@@ -588,8 +588,6 @@ class TestCloudDatabaseSpecs:
         renderer submits `tls_mode` as chosen and `ca_pem` only for
         `custom_ca`; the modes that turn checks or encryption off stay off the
         form."""
-        if connector_id != "mysql":
-            pytest.skip("PostgreSQL asks yes or no")
         fields = {f.name: f for f in self._cloud(spec, connector_id).fields}
         mode = fields["tls_mode"]
         assert mode.type == "select" and mode.required is True
