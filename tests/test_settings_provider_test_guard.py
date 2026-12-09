@@ -55,7 +55,7 @@ def pinged(monkeypatch):
     """Capture what would have been sent, instead of sending it."""
     seen: list[dict] = []
 
-    async def _fake_ping(providers, *, use_default_minds_host=True):
+    async def _fake_ping(providers, *, minds_fallback_url=None):
         seen.extend(providers)
         return ProviderPingResults(
             statuses={p.get("type"): "ok" for p in providers},
@@ -471,7 +471,7 @@ def pinged_with_a_fuse_denial(monkeypatch):
     """ping_providers answers minds-cloud with the free-Air fuse, others ok."""
     seen: list[dict] = []
 
-    async def _fake_ping(providers, *, use_default_minds_host=True):
+    async def _fake_ping(providers, *, minds_fallback_url=None):
         seen.extend(providers)
         denials = {
             p.get("type"): GatewayDenial(
@@ -618,7 +618,7 @@ def test_self_hosted_typed_key_without_a_url_is_sent_only_to_a_set_minds_url(sel
     result = _test_providers([{"type": "minds-cloud", "apiKey": "mdb_typed"}])
     if self_hosted:
         assert result["providerStatus"]["minds-cloud"] == "ok"
-        assert sent
+        assert sent and all(url.startswith(OPERATOR_MINDS_URL) for url in sent)
     else:
         assert result["providerStatusDetails"]["minds-cloud"] == "missing MindsHub URL"
         assert sent == []
@@ -628,28 +628,21 @@ def test_self_hosted_validate_minds_without_a_url_is_sent_only_with_a_set_minds_
     _deployment(monkeypatch, minds_api_key=STORED_KEY)
     result = _validate({"provider": "minds", "apiKey": "mdb_typed"})
     if self_hosted:
-        assert sent
+        assert sent and all(url.startswith(OPERATOR_MINDS_URL) for url in sent)
     else:
         assert result == {"ok": False, "error": "missing MindsHub URL"}
         assert sent == []
 
 
 @pytest.mark.parametrize("providers_json", [None, json.dumps([RENDERER_CARD])], ids=["no-card", "renderer-card"])
-def test_self_hosted_never_sends_the_stored_key_to_the_default_host(monkeypatch, sent, providers_json):
-    monkeypatch.delenv("MINDS_URL", raising=False)
-    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
-    enable_self_hosted(monkeypatch)
-    get_app_settings.cache_clear()
-    try:
-        fields = {"minds_api_key": STORED_KEY}
-        if providers_json:
-            fields["providers_json"] = providers_json
-        _deployment(monkeypatch, **fields)
-        result = _test_providers([RENDERER_CARD])
-        assert REFUSAL in result["providerStatusDetails"]["minds-cloud"]
-        assert sent == []
-    finally:
-        get_app_settings.cache_clear()
+def test_self_hosted_never_sends_the_stored_key_to_the_default_host(self_hosted, monkeypatch, sent, providers_json):
+    fields = {"minds_api_key": STORED_KEY}
+    if providers_json:
+        fields["providers_json"] = providers_json
+    _deployment(monkeypatch, **fields)
+    result = _test_providers([RENDERER_CARD])
+    assert REFUSAL in result["providerStatusDetails"]["minds-cloud"]
+    assert sent == []
 
 
 def test_self_hosted_with_no_body_pings_no_stored_minds_card(self_hosted, monkeypatch, sent):
@@ -657,6 +650,7 @@ def test_self_hosted_with_no_body_pings_no_stored_minds_card(self_hosted, monkey
     result = asyncio.run(settings_endpoint.test_providers(scope=LOCAL_SCOPE, body=None))
     assert ("minds-cloud" in result["providerStatus"]) is self_hosted
     assert bool(sent) is self_hosted
+    assert all(url.startswith(OPERATOR_MINDS_URL) for url in sent)
 
 
 def test_self_hosted_stored_key_goes_to_the_minds_url_the_operator_set(monkeypatch, sent):

@@ -75,6 +75,7 @@ from cowork.common.settings.app_settings import (
     RECOMMENDED_MODELS,
     RECOMMENDED_PAIR,
     default_minds_api_host,
+    get_app_settings,
 )
 from cowork.common.settings.user_settings import (
     Provider,
@@ -538,6 +539,15 @@ def _origin(url: object) -> str:
     return f"{parts.scheme.lower()}://{hostname}{suffix}"
 
 
+def _minds_fallback_url(settings: UserSettings) -> str | None:
+    """Where a minds-cloud probe with no URL goes: None keeps the default
+    MindsHub host. A self-hosted server uses only the ``minds_url`` its
+    operator set, and "" refuses when there is none."""
+    if get_app_settings().deployment_kind != "self-hosted":
+        return None
+    return settings.minds_url.strip() if mindshub_url_configured(settings) else ""
+
+
 def _stored_origins_for(settings: UserSettings, ptype: str) -> set[str]:
     """Every ping target this deployment has actually stored for ``ptype``.
 
@@ -547,12 +557,12 @@ def _stored_origins_for(settings: UserSettings, ptype: str) -> set[str]:
     included too, since a config written before the cards existed only has
     those.
 
-    None for minds-cloud on a self-hosted server with no MindsHub URL: the
-    renderer stores a card naming the default host there, which the operator
-    never chose.
+    On a self-hosted server minds-cloud has only the ``minds_url`` its operator
+    set: the renderer stores a card naming the default host there, which the
+    operator never chose.
     """
-    if ptype == "minds-cloud" and not mindshub_url_configured(settings):
-        return set()
+    if ptype == "minds-cloud" and (fallback := _minds_fallback_url(settings)) is not None:
+        return {_origin(fallback)} - {""}
     origins = set()
     try:
         cards = json.loads(settings.providers_json or "[]")
@@ -621,7 +631,7 @@ async def test_providers(
     still subscript the result by its wire keys.
     """
     s = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
-    use_default_minds_host = mindshub_url_configured(s)
+    minds_fallback_url = _minds_fallback_url(s)
 
     if body and body.providers is not None:
         providers = list(body.providers)
@@ -632,7 +642,7 @@ async def test_providers(
             providers.append(ProviderProbeCard(type="anthropic", api_key=""))
         if s.openai_api_key is not None:
             providers.append(ProviderProbeCard(type="openai", api_key=""))
-        if s.minds_api_key is not None and use_default_minds_host:
+        if s.minds_api_key is not None and minds_fallback_url != "":
             providers.append(ProviderProbeCard(type="minds-cloud", api_key="", minds_url=s.minds_url))
 
     pingable: list[ProviderProbeCard] = []
@@ -664,7 +674,7 @@ async def test_providers(
 
     # ping_provider still reads the card's wire keys from a plain dict.
     results = await ping_providers(
-        [card.model_dump(by_alias=True) for card in pingable], use_default_minds_host=use_default_minds_host
+        [card.model_dump(by_alias=True) for card in pingable], minds_fallback_url=minds_fallback_url
     )
     statuses, details = results.statuses, results.details
     for ptype, reason in refused.items():
@@ -783,12 +793,12 @@ class _ValidateProviderBody(CamelRequest):
 # with no layer in front of it", and this would.
 @router.post("/validate-provider", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def validate_provider_endpoint(body: _ValidateProviderBody, scope: ScopeDep):
-    use_default_minds_host = True
+    minds_fallback_url = None
     if body.provider == "minds" and not body.base_url:
         s = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
-        use_default_minds_host = mindshub_url_configured(s)
+        minds_fallback_url = _minds_fallback_url(s)
     return await validate_provider_svc(
-        body.provider, body.api_key, body.base_url, body.model, use_default_minds_host=use_default_minds_host
+        body.provider, body.api_key, body.base_url, body.model, minds_fallback_url=minds_fallback_url
     )
 
 
