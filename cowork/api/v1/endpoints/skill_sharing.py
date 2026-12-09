@@ -71,6 +71,22 @@ OrgMemberLookupDep = Annotated[OrgMemberLookup, Depends(get_org_member_lookup)]
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 
 
+
+def refuse_foreign_teams(viewer, added: list[str]) -> None:
+    """Refuse a save that adds a team the caller isn't in (an admin's exempt),
+    as a skill's and a project's Share do (ENG-4943). Without the caller's
+    teams the org's default team can't be told apart, and it is never stored
+    as a team: an admin's save waits too (503)."""
+    if added and not viewer.teams_known:
+        raise MindsHubUnreachable(TEAMS_UNREACHABLE)
+    if added and not viewer.is_admin:
+        foreign = [t for t in added if t not in viewer.team_ids]
+        if foreign:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"You can only share with teams you belong to: {', '.join(foreign)}.",
+            )
+
 @router.get("/sharing-capabilities", response_model=SkillSharingCapabilities)
 async def skill_sharing_capabilities(viewer: SkillViewerDep = None):
     """What the caller may do with sharing in MindsHub mode.
@@ -383,19 +399,9 @@ def _set_org_skill_sharing(
                 if not viewer.permissions_known:
                     raise MindsHubUnreachable(PERMISSIONS_UNREACHABLE)
                 raise PermissionError(SHARING_ORG_REFUSAL)
-            added = [t for t in wanted.allowed_team_ids if t not in current.allowed_team_ids]
-            if added and not viewer.teams_known:
-                # Without the caller's teams the org's default team can't be
-                # told apart, and it is never stored as a team: an admin's
-                # save waits too.
-                raise MindsHubUnreachable(TEAMS_UNREACHABLE)
-            if added and not viewer.is_admin:
-                foreign = [t for t in added if t not in viewer.team_ids]
-                if foreign:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"You can only share with teams you belong to: {', '.join(foreign)}.",
-                    )
+            refuse_foreign_teams(
+                viewer, [t for t in wanted.allowed_team_ids if t not in current.allowed_team_ids]
+            )
             me = (viewer.user_id or "").lower()
             unverified = [
                 u

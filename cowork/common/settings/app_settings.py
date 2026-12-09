@@ -329,7 +329,22 @@ def default_minds_auth_host() -> str:
     (cowork.services.mindshub_client.mindshub_v1) and keeps this host only for
     the URLs a browser loads, such as brand images (org_branding.absolute_auth_url).
     """
+    origin = _desktop_auth_origin()
+    if origin:
+        return origin
     return re.sub(r"^(https?://)api([.-])", r"\1auth\2", default_turn_minds_api_host())
+
+
+def _desktop_auth_origin() -> str:
+    """The auth origin the desktop signed in against, from its spawn environment.
+
+    A desktop pointed at a PR environment has ENV=dev and no namespace, so the
+    derived host would be shared dev's. Only a MindsHub https origin counts, and
+    only from the launch environment, never the account dotenv.
+    """
+    value = (launch_value("COWORK_MINDS_AUTH_ORIGIN") or "").strip().rstrip("/")
+    match = re.fullmatch(r"https://([a-z0-9-]+\.)*mindshub\.ai", value)
+    return value if match else ""
 
 
 def default_publish_url() -> str:
@@ -937,6 +952,16 @@ class TurnQueueSettings(Settings):
             "per-PR / non-standard envs whose host the slug logic cannot derive. Empty = derive."
         ),
     )  # COWORK_TURN_MINDS_BASE_URL
+    memory_compaction_enabled: bool = Field(
+        default=False,
+        description=(
+            "Compact a person's or a project's memory on the server after a remote turn "
+            "saved to it, once it holds more than 20 rules and lessons and grew by 10 since "
+            "the last attempt (cowork.services.memory_compaction). One coding-model call per "
+            "file (rules, lessons), on a turn key minted for that person. Off by default "
+            "while it rolls out: a compaction deletes entries for good."
+        ),
+    )  # COWORK_TURN_MEMORY_COMPACTION_ENABLED
     jev_route_model: str = Field(
         default="jev",
         description="MindsHub catalog alias of the Jev model the route gate asks ('/v1/decisions').",
@@ -1459,6 +1484,20 @@ class AppSettings(Settings):
             return None
         return value
 
+    desktop_sandbox: Literal["off", "on"] = Field(
+        default="off",
+        validation_alias=AliasChoices("COWORK_DESKTOP_SANDBOX"),
+        description=(
+            "Whether the agent's code runs under macOS Seatbelt on a single-user "
+            "desktop (cowork.desktop_sandbox). 'on' starts every cell, install, "
+            "health check, app backend and verifier check through sandbox-exec, "
+            "denied Cowork's data homes, Electron's user data, the login keychains "
+            "and ~/.anton, and writing only the project and a private folder. It "
+            "turns no feature off. Ignored off macOS, in org tenancy, and with "
+            "COWORK_CODE_SANDBOX=landlock. The desktop app sets it; 'off' is the "
+            "support switch."
+        ),
+    )
     code_sandbox: Literal["off", "landlock"] = Field(
         default="off",
         validation_alias=AliasChoices("COWORK_CODE_SANDBOX"),
