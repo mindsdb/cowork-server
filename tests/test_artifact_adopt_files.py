@@ -25,6 +25,16 @@ def test_no_staging_folder_takes_no_lock_and_holds_nothing(tmp_path):
     assert files.staging_present(tmp_path, conversation) is False
 
 
+def test_a_staging_folder_without_a_staged_slug_takes_no_lock(tmp_path):
+    conversation = uuid4()
+    root = staging_root(tmp_path, conversation)
+    root.mkdir(parents=True)
+    (root / ".hidden").mkdir()
+
+    assert files.take_adopt_lock(tmp_path, conversation) is None
+    assert not (root / sc.ADOPT_LOCK_NAME).exists()
+
+
 def test_the_lock_is_taken_once_and_released_by_its_holder(tmp_path):
     conversation = uuid4()
     stage(tmp_path, conversation, SLUG, {"index.html": b"new"})
@@ -514,6 +524,23 @@ def test_a_stale_id_lock_is_taken_over_and_released(tmp_path):
 
     assert (shared_root(tmp_path) / SLUG / "index.html").exists()
     assert _leftovers(tmp_path) == []
+
+
+def test_an_id_lock_another_create_took_over_is_left_to_it(tmp_path, monkeypatch):
+    conversation = uuid4()
+    lock = shared_root(tmp_path) / ".commit-id-1a2b3c4d.lock"
+    stage(tmp_path, conversation, SLUG, {"index.html": b"new"})
+    place = files._place
+
+    def taken_over(root, hidden, slug):
+        lock.write_bytes(b"another create\n")
+        return place(root, hidden, slug)
+
+    monkeypatch.setattr(files, "_place", taken_over)
+
+    files.move_staged(tmp_path, conversation, SLUG)
+
+    assert lock.read_bytes() == b"another create\n"
 
 
 def test_stale_hidden_folders_are_removed_and_fresh_ones_kept(tmp_path):

@@ -10,8 +10,8 @@ import errno
 import json
 import os
 import stat
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,10 +30,9 @@ from cowork.common.paths import (
     is_child_name,
     open_pinned_child,
     opened_subdir_nofollow,
-    pinned_dir,
     read_bounded,
 )
-from cowork.services.artifact_roots import CONVERSATIONS_DIRNAME
+from cowork.services.artifact_roots import _ARTIFACTS_SUBPATH, CONVERSATIONS_DIRNAME
 
 METADATA = "metadata.json"
 LINK_ERRNOS = frozenset({errno.ELOOP, errno.ENOTDIR})
@@ -87,55 +86,30 @@ def staging_names(conversation_id: UUID) -> tuple[str, ...]:
     return (CONVERSATIONS_DIRNAME, str(UUID(str(conversation_id))), *sc.STAGING_RELPATH.split("/"))
 
 
-def open_staging(project_path: Path, conversation_id: UUID) -> PinnedDir | None:
+@contextmanager
+def opened_staging(project_path: Path, conversation_id: UUID) -> Iterator[PinnedDir | None]:
     """The conversation's staging folder, or None when there is none. The
     project folder is trusted; every component below it is opened without
     following a link. Raises StagingRefused for a link or a non-folder on the
-    way. The caller closes the result."""
-    try:
-        with pinned_dir(project_path) as project:
-            return open_chain(project, staging_names(conversation_id))
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        if exc.errno in LINK_ERRNOS:
-            raise StagingRefused("the staging folder is a link") from exc
-        raise
+    way."""
+    with ExitStack() as stack:
+        try:
+            staging = stack.enter_context(opened_subdir_nofollow(project_path, *staging_names(conversation_id)))
+        except FileNotFoundError:
+            staging = None
+        except OSError as exc:
+            if exc.errno in LINK_ERRNOS:
+                raise StagingRefused("the staging folder is a link") from exc
+            raise
+        yield staging
 
 
 @contextmanager
 def opened_artifacts_root(project_path: Path) -> Iterator[PinnedDir]:
     """The project's shared ``.anton/artifacts`` root, opened from the trusted
     project folder without following a link on the way."""
-    with opened_subdir_nofollow(project_path, ".anton", "artifacts", create=True) as root:
+    with opened_subdir_nofollow(project_path, *_ARTIFACTS_SUBPATH, create=True) as root:
         yield root
-
-
-def open_chain(root: PinnedDir, parts: Sequence[str], *, create: bool = False) -> PinnedDir | None:
-    """``root/<parts...>`` opened one component at a time without following a
-    link, made with ``create``; None when a component is missing and
-    ``create`` is off. Raises OSError (ELOOP or ENOTDIR) for a link or a
-    non-folder on the way. The caller closes the result, also for empty
-    ``parts``."""
-    current = PinnedDir(os.dup(root.fd), root.path)
-    try:
-        for name in parts:
-            if create:
-                try:
-                    os.mkdir(name, 0o755, dir_fd=current.fd)
-                except FileExistsError:
-                    pass
-            try:
-                child = open_pinned_child(current, name)
-            except FileNotFoundError:
-                current.close()
-                return None
-            current.close()
-            current = child
-    except BaseException:
-        current.close()
-        raise
-    return current
 
 
 def read_small_file(d: PinnedDir, name: str, max_bytes: int) -> bytes | None:

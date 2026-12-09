@@ -9,21 +9,19 @@ writes the owner row between the checks and the move.
 from __future__ import annotations
 
 import errno
-import json
 import os
 import re
 import stat
 import time
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
 from anton.core.artifacts import staging_contract as sc
-from anton.core.artifacts.models import canonical_artifact_id
+from anton.core.artifacts.models import ARTIFACT_ID_LEN, ARTIFACT_ID_SLUG_PREFIX_LEN, canonical_artifact_id
 
 from cowork.common.paths import (
     O_NOCTTY,
@@ -32,6 +30,7 @@ from cowork.common.paths import (
     PinnedDir,
     dir_atomic_write,
     dir_lstat,
+    dir_mkdir,
     dir_open,
     dir_rename,
     dir_rmtree,
@@ -40,6 +39,8 @@ from cowork.common.paths import (
     open_pinned_child,
     read_bounded,
 )
+from cowork.services.artifact_lock import held_lock_file, release_lock_file, take_lock_file
+from cowork.services.artifact_metadata import encode_metadata_document
 from cowork.services.artifact_staging_read import (
     LINK_ERRNOS,
     METADATA,
@@ -49,11 +50,9 @@ from cowork.services.artifact_staging_read import (
     StagingRefused,
     StagingTooLarge,
     is_staged_slug,
-    open_chain,
-    open_staging,
     opened_artifacts_root,
+    opened_staging,
     read_json_object,
-    read_small_file,
     walk_staged,
 )
 
@@ -62,19 +61,21 @@ from cowork.services.artifact_staging_read import (
 METADATA_MAX_BYTES = 4 * 1024 * 1024
 LOCK_BUSY = "busy"
 _NAME_MAX_CHARS = 120
-_CANONICAL_ID = re.compile(r"^[0-9a-f]{32}$")
+_CANONICAL_ID = re.compile(rf"^[0-9a-f]{{{ARTIFACT_ID_LEN}}}$")
 InspectionReason = Literal["invalid_id", "too_large"]
 
 #: A new artifact is built under this hidden name in the shared root, then renamed into place.
 NEW_PREFIX = ".commit-new-"
 #: A hidden folder this old belongs to no running adoption.
 TMP_MAX_AGE_S = 600
-#: `<artifacts>/.commit-id-<id[:8]>.lock`: held while a new artifact's id is
+#: `<artifacts>/.commit-id-<id prefix>.lock`: held while a new artifact's id is
 #: checked and the artifact moved into place, so two creates of one id take turns.
 ID_LOCK_PREFIX = ".commit-id-"
 ID_LOCK_WAIT_S = 5.0
 #: The lock is held for milliseconds; one this old was left by a stopped server.
 ID_LOCK_STALE_S = 60.0
+#: A build touches its hidden folder this often, well inside TMP_MAX_AGE_S.
+_BUILD_TOUCH_S = 60.0
 
 
 class StagedChanged(Exception):
@@ -103,16 +104,6 @@ class Inspection:
     total_bytes: int = 0
 
 
-@contextmanager
-def _opened_staging(project_path: Path, conversation_id: UUID) -> Iterator[PinnedDir | None]:
-    staging = open_staging(project_path, conversation_id)
-    try:
-        yield staging
-    finally:
-        if staging is not None:
-            staging.close()
-
-
 def _remove_child(parent: PinnedDir, name: str) -> None:
     """Remove a folder with what it holds, or a file or link itself."""
     try:
@@ -127,36 +118,20 @@ def _remove_child(parent: PinnedDir, name: str) -> None:
 
 def take_adopt_lock(project_path: Path, conversation_id: UUID) -> AdoptLock | Literal["busy"] | None:
     """Take the conversation's adoption lock, ``<staging>/.adopt.lock``. None
-    when the conversation has no staging folder; LOCK_BUSY while another
-    adoption holds a lock younger than sc.ADOPT_LOCK_STALE_S. Raises
-    StagingRefused for a link on the way to the staging folder."""
-    token = f"{os.getpid()}:{uuid.uuid4().hex}\n".encode("ascii")
-    with _opened_staging(project_path, conversation_id) as staging:
-        if staging is None:
+    when the conversation has no staging folder or no staged slug in it;
+    LOCK_BUSY while another adoption holds a lock younger than
+    sc.ADOPT_LOCK_STALE_S. Raises StagingRefused for a link on the way to the
+    staging folder."""
+    with opened_staging(project_path, conversation_id) as staging:
+        if staging is None or not _holds_slug_folder(staging):
             return None
-        for _attempt in range(2):
-            try:
-                fd = dir_open(staging, sc.ADOPT_LOCK_NAME, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_NOFOLLOW, 0o600)
-            except FileExistsError:
-                try:
-                    age = time.time() - dir_lstat(staging, sc.ADOPT_LOCK_NAME).st_mtime
-                except FileNotFoundError:
-                    continue
-                if age <= sc.ADOPT_LOCK_STALE_S:
-                    return LOCK_BUSY
-                _remove_child(staging, sc.ADOPT_LOCK_NAME)
-                continue
-            try:
-                os.write(fd, token)
-            finally:
-                os.close(fd)
-            return AdoptLock(token)
-        return LOCK_BUSY
+        token = take_lock_file(staging, sc.ADOPT_LOCK_NAME, timeout=0, stale_s=sc.ADOPT_LOCK_STALE_S)
+        return LOCK_BUSY if token is None else AdoptLock(token)
 
 
 def refresh_adopt_lock(project_path: Path, conversation_id: UUID) -> None:
     """Keep a long pass's lock from going stale."""
-    with _opened_staging(project_path, conversation_id) as staging:
+    with opened_staging(project_path, conversation_id) as staging:
         if staging is not None:
             os.utime(sc.ADOPT_LOCK_NAME, dir_fd=staging.fd, follow_symlinks=False)
 
@@ -164,35 +139,34 @@ def refresh_adopt_lock(project_path: Path, conversation_id: UUID) -> None:
 def release_adopt_lock(project_path: Path, conversation_id: UUID, lock: AdoptLock) -> None:
     """Remove the lock while it is still ``lock``'s: one that went stale and
     another adoption took over stays with it."""
-    with _opened_staging(project_path, conversation_id) as staging:
-        if staging is None:
-            return
-        try:
-            held = read_small_file(staging, sc.ADOPT_LOCK_NAME, len(lock.token) + 1)
-        except StagingRefused:
-            return
-        if held == lock.token:
-            dir_unlink(staging, sc.ADOPT_LOCK_NAME)
+    with opened_staging(project_path, conversation_id) as staging:
+        if staging is not None:
+            release_lock_file(staging, sc.ADOPT_LOCK_NAME, lock.token)
+
+
+def _is_slug_folder(staging: PinnedDir, name: str) -> bool:
+    if not is_staged_slug(name):
+        return False
+    try:
+        return stat.S_ISDIR(dir_lstat(staging, name).st_mode)
+    except FileNotFoundError:
+        return False
 
 
 def _slug_folders(staging: PinnedDir) -> list[str]:
     with dir_scandir(staging) as entries:
         names = sorted(entry.name for entry in entries)
-    found: list[str] = []
-    for name in names:
-        if not is_staged_slug(name):
-            continue
-        try:
-            if stat.S_ISDIR(dir_lstat(staging, name).st_mode):
-                found.append(name)
-        except FileNotFoundError:
-            continue
-    return found
+    return [name for name in names if _is_slug_folder(staging, name)]
+
+
+def _holds_slug_folder(staging: PinnedDir) -> bool:
+    with dir_scandir(staging) as entries:
+        return any(_is_slug_folder(staging, entry.name) for entry in entries)
 
 
 def staged_slugs(project_path: Path, conversation_id: UUID) -> list[str]:
     """The real folders of the staging folder named like slugs, sorted."""
-    with _opened_staging(project_path, conversation_id) as staging:
+    with opened_staging(project_path, conversation_id) as staging:
         return [] if staging is None else _slug_folders(staging)
 
 
@@ -200,8 +174,8 @@ def staging_present(project_path: Path, conversation_id: UUID) -> bool:
     """Whether the staging folder holds a staged slug. A link on the way
     counts: the adoption then logs it as failed."""
     try:
-        with _opened_staging(project_path, conversation_id) as staging:
-            return staging is not None and bool(_slug_folders(staging))
+        with opened_staging(project_path, conversation_id) as staging:
+            return staging is not None and _holds_slug_folder(staging)
     except StagingRefused:
         return True
 
@@ -209,7 +183,7 @@ def staging_present(project_path: Path, conversation_id: UUID) -> bool:
 def remove_staged(project_path: Path, conversation_id: UUID, slug: str) -> bool:
     """Remove the staged ``slug``. True when it was a folder that held any
     entry: something was written there that the shared root will not get."""
-    with _opened_staging(project_path, conversation_id) as staging:
+    with opened_staging(project_path, conversation_id) as staging:
         if staging is None:
             return False
         held = _holds_entries(staging, slug)
@@ -248,8 +222,8 @@ def _encoded_metadata(document: dict) -> bytes:
     METADATA_MAX_BYTES, which the next read would refuse, and StagingRefused
     for a document that can't be written."""
     try:
-        content = (json.dumps(document, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    except (UnicodeEncodeError, ValueError, RecursionError) as exc:
+        content = encode_metadata_document(document)
+    except ValueError as exc:
         raise StagingRefused("metadata.json can't be written") from exc
     if len(content) > METADATA_MAX_BYTES:
         raise StagingTooLarge(f"metadata.json would be larger than {METADATA_MAX_BYTES} bytes")
@@ -295,7 +269,7 @@ def _check_new_id(slug: str, staged_metadata: dict | None) -> None:
     name collision: the pod must not give it another artifact's id."""
     artifact_id = staged_metadata.get("id") if isinstance(staged_metadata, dict) else None
     canonical = isinstance(artifact_id, str) and _CANONICAL_ID.fullmatch(artifact_id)
-    if not (canonical and _named_for(slug, artifact_id[:8])):
+    if not (canonical and _named_for(slug, artifact_id[:ARTIFACT_ID_SLUG_PREFIX_LEN])):
         raise StagingRefused("the new artifact's id does not match its folder name")
 
 
@@ -314,7 +288,7 @@ def _id_taken(root: PinnedDir, slug: str, artifact_id: str) -> bool:
     folders named for that id are read. A candidate that is a link, whose
     metadata.json can't be read, or whose id is not a full one counts as
     holding it; a folder without metadata.json holds no artifact."""
-    prefix = artifact_id[:8]
+    prefix = artifact_id[:ARTIFACT_ID_SLUG_PREFIX_LEN]
     with dir_scandir(root) as entries:
         names = sorted(entry.name for entry in entries if entry.name != slug and _named_for(entry.name, prefix))
     for name in names:
@@ -349,7 +323,7 @@ def inspect_staged(project_path: Path, conversation_id: UUID, slug: str) -> Insp
     written: the slug is free, the id is the new artifact's own and unique,
     and the folder is within the limits. None when the staged folder is gone
     or no longer a folder."""
-    with _opened_staging(project_path, conversation_id) as staging:
+    with opened_staging(project_path, conversation_id) as staging:
         if staging is None:
             return None
         staged = _open_staged_folder(staging, slug)
@@ -391,83 +365,124 @@ def _inspect(project_path: Path, staged: PinnedDir, slug: str) -> Inspection:
     return Inspection("ready", name, total_bytes=sum(found.size for found in listing.files.values()))
 
 
-def _staged_stat(staged: PinnedDir, parts: tuple[str, ...]) -> os.stat_result | str | None:
-    """The stat of a regular file in the staged folder; "dir" for a folder;
-    "special" for a link, a special file, a path below a link, or one that
-    can't be read; None when missing."""
+class _OpenDirs:
+    """Folders below ``root`` opened one component at a time without
+    following a link. The chain of the folder last asked for stays open:
+    walk_staged lists files folder by folder, so each folder of a copy is
+    opened once."""
+
+    def __init__(self, root: PinnedDir, *, create: bool = False) -> None:
+        self._root = root
+        self._create = create
+        self._names: list[str] = []
+        self._dirs: list[PinnedDir] = []
+
+    def __enter__(self) -> _OpenDirs:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self._close_below(0)
+
+    def get(self, parts: tuple[str, ...]) -> PinnedDir | None:
+        """``root/<parts...>``, made with ``create``; None when a component
+        is missing. Raises OSError (ELOOP or ENOTDIR) for a link or a
+        non-folder on the way. The result stays this object's to close."""
+        kept = 0
+        while kept < min(len(parts), len(self._names)) and parts[kept] == self._names[kept]:
+            kept += 1
+        self._close_below(kept)
+        for name in parts[kept:]:
+            parent = self._dirs[-1] if self._dirs else self._root
+            if self._create:
+                try:
+                    dir_mkdir(parent, name, 0o755)
+                except FileExistsError:
+                    pass
+            try:
+                child = open_pinned_child(parent, name)
+            except FileNotFoundError:
+                if self._create:
+                    raise
+                return None
+            self._names.append(name)
+            self._dirs.append(child)
+        return self._dirs[-1] if self._dirs else self._root
+
+    def _close_below(self, depth: int) -> None:
+        while len(self._dirs) > depth:
+            self._names.pop()
+            self._dirs.pop().close()
+
+
+def _staged_parent(staged: _OpenDirs, parts: tuple[str, ...]) -> PinnedDir | Literal["special"] | None:
+    """The open folder of the staged path ``parts``: "special" for a link, a
+    special file or an unreadable folder on the way; None when missing."""
     try:
-        parent = open_chain(staged, parts[:-1])
+        return staged.get(parts[:-1])
     except OSError as exc:
         if exc.errno in UNREADABLE_PATH_ERRNOS:
             return "special"
         raise
-    if parent is None:
+
+
+def _staged_stat(staged: _OpenDirs, parts: tuple[str, ...]) -> os.stat_result | None:
+    """The stat of the regular file ``parts`` in the staged folder; None for
+    anything else: missing, a folder, a link, a special or unreadable path."""
+    parent = _staged_parent(staged, parts)
+    if not isinstance(parent, PinnedDir):
         return None
     try:
-        try:
-            found = dir_lstat(parent, parts[-1])
-        except FileNotFoundError:
+        found = dir_lstat(parent, parts[-1])
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in UNREADABLE_PATH_ERRNOS:
             return None
-        except OSError as exc:
-            if exc.errno in UNREADABLE_PATH_ERRNOS:
-                return "special"
-            raise
-        if stat.S_ISREG(found.st_mode):
-            return found
-        return "dir" if stat.S_ISDIR(found.st_mode) else "special"
-    finally:
-        parent.close()
+        raise
+    return found if stat.S_ISREG(found.st_mode) else None
 
 
-def _unchanged_since(staged: PinnedDir, parts: tuple[str, ...], info: StagedFile) -> bool:
+def _unchanged_since(staged: _OpenDirs, parts: tuple[str, ...], info: StagedFile) -> bool:
     found = _staged_stat(staged, parts)
-    return isinstance(found, os.stat_result) and found.st_size == info.size and found.st_mtime_ns == info.mtime_ns
+    return found is not None and found.st_size == info.size and found.st_mtime_ns == info.mtime_ns
 
 
 def _copy_in(
-    staged: PinnedDir, parts: tuple[str, ...], target: PinnedDir, name: str, listed: StagedFile,
+    staged: _OpenDirs, parts: tuple[str, ...], target: PinnedDir, name: str, listed: StagedFile,
 ) -> StagedFile | str | None:
     """Copy one staged file into ``target/<name>`` from a descriptor opened
     without following a link, with the file's permission bits, at most the
     ``listed`` size the walk counted against the limits. Returns its stat at
     the copy, "special" (also for a file that can't be read), or None when it
     is gone. Raises StagedChanged when its size is no longer the listed one."""
+    parent = _staged_parent(staged, parts)
+    if not isinstance(parent, PinnedDir):
+        return parent
     try:
-        parent = open_chain(staged, parts[:-1])
+        fd = dir_open(parent, parts[-1], os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY)
+    except FileNotFoundError:
+        return None
     except OSError as exc:
         if exc.errno in UNREADABLE_PATH_ERRNOS:
             return "special"
         raise
-    if parent is None:
-        return None
     try:
-        try:
-            fd = dir_open(parent, parts[-1], os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY)
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            if exc.errno in UNREADABLE_PATH_ERRNOS:
-                return "special"
-            raise
-        try:
-            found = os.fstat(fd)
-            if not stat.S_ISREG(found.st_mode):
-                return "special"
-            if found.st_size != listed.size:
-                raise StagedChanged("/".join(parts))
-            mode = stat.S_IMODE(found.st_mode) & 0o777
-            out = dir_open(target, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
-            with os.fdopen(out, "wb") as stream:
-                os.fchmod(stream.fileno(), mode)
-                for chunk in read_bounded(fd, listed.size):
-                    stream.write(chunk)
-                stream.flush()
-                os.fsync(stream.fileno())
-            return StagedFile(found.st_size, found.st_mtime_ns, mode)
-        finally:
-            os.close(fd)
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode):
+            return "special"
+        if found.st_size != listed.size:
+            raise StagedChanged("/".join(parts))
+        mode = stat.S_IMODE(found.st_mode) & 0o777
+        out = dir_open(target, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+        with os.fdopen(out, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            for chunk in read_bounded(fd, listed.size):
+                stream.write(chunk)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return StagedFile(found.st_size, found.st_mtime_ns, mode)
     finally:
-        parent.close()
+        os.close(fd)
 
 
 def _drop_stale_new(root: PinnedDir) -> None:
@@ -478,47 +493,17 @@ def _drop_stale_new(root: PinnedDir) -> None:
         names = [entry.name for entry in entries if entry.name.startswith(NEW_PREFIX)]
     for name in names:
         try:
-            found = dir_lstat(root, name)
-            if now - found.st_mtime <= TMP_MAX_AGE_S:
-                continue
-            if stat.S_ISDIR(found.st_mode):
-                dir_rmtree(root, name)
-            else:
-                dir_unlink(root, name)
+            if now - dir_lstat(root, name).st_mtime > TMP_MAX_AGE_S:
+                _remove_child(root, name)
         except OSError:
             continue
 
 
-@contextmanager
-def _id_lock(root: PinnedDir, prefix: str) -> Iterator[None]:
+def _id_lock(root: PinnedDir, prefix: str) -> AbstractContextManager[None]:
     """Hold `.commit-id-<prefix>.lock` in the shared root. Raises
     TimeoutError when another create holds it past ID_LOCK_WAIT_S; takes
     over a lock older than ID_LOCK_STALE_S."""
-    name = f"{ID_LOCK_PREFIX}{prefix}.lock"
-    deadline = time.monotonic() + ID_LOCK_WAIT_S
-    while True:
-        try:
-            fd = dir_open(root, name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_NOFOLLOW, 0o600)
-        except FileExistsError:
-            try:
-                if time.time() - dir_lstat(root, name).st_mtime > ID_LOCK_STALE_S:
-                    dir_unlink(root, name)
-                    continue
-            except FileNotFoundError:
-                continue
-            if time.monotonic() >= deadline:
-                raise TimeoutError(name) from None
-            time.sleep(0.05)
-            continue
-        os.close(fd)
-        break
-    try:
-        yield
-    finally:
-        try:
-            dir_unlink(root, name)
-        except OSError:
-            pass
+    return held_lock_file(root, f"{ID_LOCK_PREFIX}{prefix}.lock", timeout=ID_LOCK_WAIT_S, stale_s=ID_LOCK_STALE_S)
 
 
 def _place(root: PinnedDir, hidden: str, slug: str) -> str | None:
@@ -545,38 +530,36 @@ def _build_and_place(
     """Build the new artifact under a hidden name, then move it into place in
     one rename and write its metadata.json last: listings take a folder for
     an artifact only once it holds metadata.json. Returns the skipped paths."""
-    _drop_stale_new(root)
     hidden = f"{NEW_PREFIX}{uuid.uuid4().hex}"
-    os.mkdir(hidden, 0o755, dir_fd=root.fd)
+    dir_mkdir(root, hidden, 0o755)
+    touched = time.monotonic()
     skipped = list(listing.skipped)
     placed = False
     try:
         building = open_pinned_child(root, hidden)
         try:
-            for relpath in listing.files:
-                if relpath == METADATA:
-                    continue
-                parts = tuple(relpath.split("/"))
-                listed = listing.files[relpath]
-                parent = open_chain(building, parts[:-1], create=True)
-                try:
-                    result = _copy_in(staged, parts, parent, parts[-1], listed)
-                finally:
-                    parent.close()
-                # A build that writes only into subfolders still looks alive to _drop_stale_new.
-                os.utime(hidden, dir_fd=root.fd, follow_symlinks=False)
-                if result is None:
-                    raise StagedChanged(relpath)
-                if result == "special":
-                    skipped.append(relpath)
-                    continue
-                if not _unchanged_since(staged, parts, listed):
-                    raise StagedChanged(relpath)
+            with _OpenDirs(staged) as staged_dirs, _OpenDirs(building, create=True) as building_dirs:
+                for relpath, listed in listing.files.items():
+                    if relpath == METADATA:
+                        continue
+                    parts = tuple(relpath.split("/"))
+                    result = _copy_in(staged_dirs, parts, building_dirs.get(parts[:-1]), parts[-1], listed)
+                    if time.monotonic() - touched >= _BUILD_TOUCH_S:
+                        # A build that writes only into subfolders still looks alive to _drop_stale_new.
+                        os.utime(hidden, dir_fd=root.fd, follow_symlinks=False)
+                        touched = time.monotonic()
+                    if result is None:
+                        raise StagedChanged(relpath)
+                    if result == "special":
+                        skipped.append(relpath)
+                        continue
+                    if not _unchanged_since(staged_dirs, parts, listed):
+                        raise StagedChanged(relpath)
         finally:
             building.close()
         aside = None
         try:
-            with _id_lock(root, artifact_id[:8]):
+            with _id_lock(root, artifact_id[:ARTIFACT_ID_SLUG_PREFIX_LEN]):
                 if _id_taken(root, slug, artifact_id):
                     raise StagingRefused("another artifact already has this id")
                 aside = _place(root, hidden, slug)
@@ -603,14 +586,15 @@ def _build_and_place(
     return tuple(sorted(set(skipped)))
 
 
-def move_staged(project_path: Path, conversation_id: UUID, slug: str) -> tuple[str, ...]:
+def move_staged(project_path: Path, conversation_id: UUID, slug: str, *, drop_stale: bool = True) -> tuple[str, ...]:
     """Adopt the staged folder ``slug`` into the shared root and remove it
-    from staging. Returns the staged paths that were skipped: links, special
-    and unreadable files, paths past the depth limit. Raises StagingTooLarge
+    from staging; with ``drop_stale``, first remove hidden folders stopped
+    servers left there. Returns the staged paths that were skipped: links,
+    special and unreadable files, paths past the depth limit. Raises StagingTooLarge
     or StagingRefused for a refusal, SlugTaken when an artifact took the
     slug, StagedChanged when the pod changed a file during the copy, and
     TimeoutError or OSError for a failure; the staged folder then stays."""
-    with _opened_staging(project_path, conversation_id) as staging:
+    with opened_staging(project_path, conversation_id) as staging:
         if staging is None:
             raise FileNotFoundError(slug)
         staged = _open_staged_folder(staging, slug)
@@ -622,6 +606,8 @@ def move_staged(project_path: Path, conversation_id: UUID, slug: str) -> tuple[s
             content = _encoded_metadata(new_artifact_metadata(meta))
             listing = walk_staged(staged)
             with opened_artifacts_root(project_path) as root:
+                if drop_stale:
+                    _drop_stale_new(root)
                 skipped = _build_and_place(staged, root, slug, meta["id"], listing, content)
         finally:
             staged.close()

@@ -12,7 +12,7 @@ from cowork.services.artifact_staging_read import (
     StagingRefused,
     StagingTooLarge,
     is_staged_slug,
-    open_staging,
+    opened_staging,
     read_json_object,
     walk_staged,
 )
@@ -36,7 +36,8 @@ def test_a_staged_slug_is_one_plain_name(name, expected):
 
 
 def test_a_missing_staging_folder_is_none(tmp_path):
-    assert open_staging(tmp_path, uuid4()) is None
+    with opened_staging(tmp_path, uuid4()) as staging:
+        assert staging is None
 
 
 @pytest.mark.parametrize("linked", ["artifact-staging", ".anton"])
@@ -52,8 +53,8 @@ def test_a_link_on_the_way_to_staging_is_refused(tmp_path, linked):
         anton_dir.mkdir(parents=True)
         (anton_dir / "artifact-staging").symlink_to(elsewhere / "artifact-staging")
 
-    with pytest.raises(StagingRefused):
-        open_staging(tmp_path, conversation)
+    with pytest.raises(StagingRefused), opened_staging(tmp_path, conversation):
+        pass
 
 
 def test_the_walk_skips_links_and_special_files_and_protected_names(tmp_path):

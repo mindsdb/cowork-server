@@ -6,11 +6,11 @@ import json
 from pathlib import Path
 from uuid import UUID
 
-from anton.core.artifacts import staging_contract as sc
+from cowork.services.artifact_staging_read import staging_names
 
 
 def staging_root(project: Path, conversation_id: UUID) -> Path:
-    return Path(project) / "conversations" / str(conversation_id) / sc.STAGING_RELPATH
+    return Path(project).joinpath(*staging_names(conversation_id))
 
 
 def shared_root(project: Path) -> Path:

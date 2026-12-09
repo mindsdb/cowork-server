@@ -16,6 +16,7 @@ from cowork.common.paths import dir_lstat, dir_scandir, is_child_name, opened_su
 from cowork.db.scoped import TenantScope
 from cowork.db.units import run_db, run_efs
 from cowork.services.artifact_ownership import artifact_root_for_base, resolve_artifact_owners
+from cowork.services.artifact_roots import _ARTIFACTS_SUBPATH
 
 
 def artifact_folder_times(project_path: Path) -> list[tuple[str, int]]:
@@ -24,7 +25,7 @@ def artifact_folder_times(project_path: Path) -> list[tuple[str, int]]:
     can't be stat'ed are left out. Raises OSError when the root itself can't
     be opened, a link in its place included."""
     try:
-        with opened_subdir_nofollow(project_path, ".anton", "artifacts") as root:
+        with opened_subdir_nofollow(project_path, *_ARTIFACTS_SUBPATH) as root:
             with dir_scandir(root) as entries:
                 names = [entry.name for entry in entries]
             folders: list[tuple[str, int]] = []

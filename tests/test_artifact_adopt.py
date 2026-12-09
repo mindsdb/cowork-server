@@ -95,9 +95,9 @@ async def test_the_owner_row_is_written_before_any_file_moves(tmp_path, org_id, 
     move = files.move_staged
     seen = []
 
-    def watch(project_path, conversation_id, slug):
+    def watch(project_path, conversation_id, slug, **kwargs):
         seen.append((_owner(project, org_id, slug), (shared_root(path) / slug).exists()))
-        return move(project_path, conversation_id, slug)
+        return move(project_path, conversation_id, slug, **kwargs)
 
     monkeypatch.setattr(files, "move_staged", watch)
 
@@ -122,7 +122,7 @@ async def test_a_slug_an_artifact_holds_drops_the_staged_copy_and_says_so(
     with caplog.at_level(logging.WARNING):
         outcome = await _adopt(project, org_id, creator, conversation)
 
-    assert outcome.results == (AdoptResult(SLUG, "exists", name, reason="exists"),)
+    assert outcome.results == (AdoptResult(SLUG, "exists", name, dropped_writes=True),)
     assert outcome.lines() == [f"Not saved: {name} — an artifact with this name already exists"]
     assert (shared_root(path) / SLUG / "index.html").read_bytes() == b"theirs"
     assert not staged.exists()
@@ -149,9 +149,9 @@ def _taken_at_the_move(monkeypatch, path):
     after the owner row is written and before the rename."""
     move = files.move_staged
 
-    def taken(project_path, conversation_id, slug):
+    def taken(project_path, conversation_id, slug, **kwargs):
         shared_artifact(path, slug, {"index.html": b"theirs"})
-        return move(project_path, conversation_id, slug)
+        return move(project_path, conversation_id, slug, **kwargs)
 
     monkeypatch.setattr(files, "move_staged", taken)
 
@@ -163,7 +163,7 @@ async def test_a_slug_taken_at_the_move_drops_the_owner_row_this_pass_wrote(tmp_
 
     outcome = await _adopt(project, org_id, creator, conversation)
 
-    assert outcome.results == (AdoptResult(SLUG, "exists", "Report", reason="exists"),)
+    assert outcome.results == (AdoptResult(SLUG, "exists", "Report", dropped_writes=True),)
     assert _owner(project, org_id, SLUG).state == "unknown"
     assert (shared_root(path) / SLUG / "index.html").read_bytes() == b"theirs"
     assert not (staging_root(path, conversation) / SLUG).exists()
@@ -331,10 +331,10 @@ async def test_an_unexpected_error_fails_its_slug_and_keeps_the_slugs_moved_befo
     beta = stage(path, conversation, "beta-2b3c4d5e", {"index.html": b"b"}, meta=metadata("beta-2b3c4d5e", name="Beta"))
     real = getattr(files, step)
 
-    def surprise(project_path, conversation_id, slug):
+    def surprise(project_path, conversation_id, slug, **kwargs):
         if slug == "beta-2b3c4d5e":
             raise RuntimeError("unexpected")
-        return real(project_path, conversation_id, slug)
+        return real(project_path, conversation_id, slug, **kwargs)
 
     monkeypatch.setattr(files, step, surprise)
 
@@ -514,3 +514,27 @@ async def test_without_staged_artifacts_the_retry_asks_the_controller_nothing(tm
     project, path, conversation = _setup(tmp_path, org_id)
 
     assert await _before_turn(project, org_id, creator, conversation) == AdoptOutcome()
+
+
+async def test_a_pass_clears_stale_hidden_folders_once_and_refreshes_its_lock_only_when_due(
+    tmp_path, org_id, creator, monkeypatch,
+):
+    project, path, conversation = _setup(tmp_path, org_id)
+    stage(path, conversation, "alpha-1a2b3c4d", {"index.html": b"a"}, meta=metadata("alpha-1a2b3c4d", name="Alpha"))
+    stage(path, conversation, "beta-2b3c4d5e", {"index.html": b"b"}, meta=metadata("beta-2b3c4d5e", name="Beta"))
+    move = files.move_staged
+    drops: list[bool] = []
+    refreshes: list[object] = []
+
+    def watch(project_path, conversation_id, slug, *, drop_stale):
+        drops.append(drop_stale)
+        return move(project_path, conversation_id, slug, drop_stale=drop_stale)
+
+    monkeypatch.setattr(files, "move_staged", watch)
+    monkeypatch.setattr(files, "refresh_adopt_lock", lambda *args: refreshes.append(args))
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.adopted == {"alpha-1a2b3c4d", "beta-2b3c4d5e"}
+    assert drops == [True, False]
+    assert refreshes == []
