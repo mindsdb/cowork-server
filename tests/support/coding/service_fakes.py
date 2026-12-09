@@ -42,7 +42,9 @@ def repository(tmp_path: Path) -> Path:
 
 def wait_for_status(service: CodingService, session_id: str, status: SessionStatus) -> CodingSession:
     """Wait for a task to reach ``status`` and return it as it is then."""
-    deadline = time.monotonic() + 3
+    # Where Git LFS is installed, as on CI, each status read runs sandboxed,
+    # which adds seconds over a task's life.
+    deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         session = service.get_session(session_id)
         if session.status == status:

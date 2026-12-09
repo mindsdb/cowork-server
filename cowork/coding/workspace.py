@@ -191,8 +191,13 @@ def _platform_config_args() -> tuple[str, ...]:
     return ()
 
 
-# Commands that read settings without running any program they name.
-_SETTINGS_ONLY_COMMANDS = {"config", "rev-parse", "var"}
+# Commands that never read working-tree content, so no filter can run
+# through them and they skip the extra filter lookup.
+_NO_FILTER_COMMANDS = {
+    "config", "rev-parse", "var", "init", "symbolic-ref", "check-ref-format", "update-ref", "for-each-ref",
+    "show-ref", "merge-base", "rev-list", "branch", "remote", "ls-remote", "write-tree", "commit-tree",
+    "stripspace", "check-attr", "pack-objects", "unpack-objects",
+}
 _FILTER_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$")
 
 
@@ -334,7 +339,7 @@ class GitRunner:
             # such as ``ext`` at the execution boundary.
             child_environment["GIT_ALLOW_PROTOCOL"] = ALLOWED_GIT_PROTOCOLS
             drivers, active_filters = (), False
-            if args and args[0] not in _SETTINGS_ONLY_COMMANDS:
+            if args and args[0] not in _NO_FILTER_COMMANDS:
                 drivers, active_filters = self._filter_settings(working_directory)
             sandboxed_read = args[:1] in {("status",), ("diff",)} and bool(
                 drivers or active_filters or (working_directory / ".gitmodules").exists()

@@ -833,8 +833,12 @@ def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path
     assert home.is_dir()
 
 
-def stateful_filter_repository(tmp_path: Path) -> Path:
+def stateful_filter_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A repository whose installed filter stores content in the Git directory, as Git LFS does."""
+    # A computer with Git LFS installed configures filter.lfs.process, which
+    # Git prefers over this repository's clean and smudge commands.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     program = tmp_path / "bin" / "store-filter"
     program.parent.mkdir()
     program.write_text(
@@ -859,9 +863,9 @@ def stateful_filter_repository(tmp_path: Path) -> Path:
 
 @pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_a_filter_that_stores_content_in_the_git_directory_still_commits_and_diffs(
-    tmp_path: Path, checks: CheckPolicy,
+    tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo = stateful_filter_repository(tmp_path)
+    repo = stateful_filter_repository(tmp_path, monkeypatch)
     worktree = tmp_path / "task"
     git(repo, "worktree", "add", "-q", "-b", "task", str(worktree))
     manager = WorkspaceManager(tmp_path / "root")
@@ -880,9 +884,9 @@ def test_a_filter_that_stores_content_in_the_git_directory_still_commits_and_dif
 @pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 @pytest.mark.parametrize("kind", [WorkspaceKind.git_worktree, WorkspaceKind.direct_folder])
 def test_a_filters_first_stored_file_commits_before_its_storage_folder_exists(
-    tmp_path: Path, checks: CheckPolicy, kind: WorkspaceKind,
+    tmp_path: Path, checks: CheckPolicy, kind: WorkspaceKind, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo = stateful_filter_repository(tmp_path)
+    repo = stateful_filter_repository(tmp_path, monkeypatch)
     # As in a repository that tracks files with Git LFS but has stored none yet.
     shutil.rmtree(repo / ".git" / "lfs")
     target = repo
