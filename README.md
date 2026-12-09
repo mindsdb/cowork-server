@@ -1473,3 +1473,4 @@ Actions status check on `main`. This is a branch-rule setting, not something
 merging this workflow enables. Preserve existing protections when adding it.
 Verify a PR into `main` with an RC lock cannot merge and that a final lock passes.
 The publish-time gate remains the backstop if the merge rule is absent.
+
