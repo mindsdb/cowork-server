@@ -28,6 +28,9 @@ TurnSource = Literal["hook", "engine", "anton", "agent_view"]
 #: Who made a request: the session itself, one of its subagents, or a workflow.
 Maker = Literal["session", "subagent", "workflow"]
 
+#: What a request was for: the main conversation, a subagent, a compaction, or anything else.
+QuerySource = Literal["main", "subagent", "compaction", "other"]
+
 #: Who wrote a Factory event, and who opened an ask.
 #: Mirrored in cowork's src/shared/factory-contract.ts as EVENT_SOURCES.
 EventSource = Literal[
@@ -112,7 +115,7 @@ class _RequestFields(_TurnIdentity):
     parent_agent_id: str | None = None
     agent_type: str | None = None
     workflow_run_id: str | None = None
-    query_source: Literal["main", "subagent", "compaction", "other"] | None = None
+    query_source: QuerySource | None = None
     skill: str | None = None
     model: NonemptyText
     requested_model: str | None = None

@@ -204,6 +204,14 @@ The app's chain copies the database to `cowork.db.pre-migration` before it migra
 - `tests/test_window_proof_pin.py`: Factory's entries at the top of `WINDOW_PROOF_REASONS`, and the proof-set bound that counts them.
 - Code mode's approvals and questions, which Factory's engine asks (`cowork/factory/engine_asks.py`) read and answer: `cowork/coding/approvals.py`, `command_approvals.py`, `contracts.py`, `control_errors.py` (`CardNoLongerPending`), `questions.py`, `service.py` (the `EngineAsks` hook), `service_questions.py` and `service_turns.py`, with their tests in `tests/test_coding_approvals.py`, `tests/test_coding_questions.py` and `tests/test_coding_task_control_lifecycle.py`. When a merge drops one of their lines, `tests/factory/test_engine_asks.py` fails.
 
+## Private app helpers that Factory imports
+
+A `staging` change that renames one of these, or changes what it takes or returns, updates the Factory file that imports it.
+
+- `cowork.coding.inference_trace._turn_id`: `cowork/factory/engine_inference.py` reads Codex's turn ID from its turn metadata header with it.
+- `cowork.db.migrations._alembic_config`: `cowork/factory/start.py` builds the app's Alembic script directory from it.
+- `cowork.db.migrations._upgrade_on`: `migrate_unserved_store` in `cowork/factory/start.py` runs the app's chain on a quarantine bucket's migrated copy with it.
+
 ## The factory event stream
 
 Every view of the factory reads one ordered stream of events per `cowork.db`, kept in the `factory_events` table. Each event is a `FactoryEvent` (`cowork/factory/events.py`): one envelope with the user, Cowork project, session, work item, harness and source, around the kind's own typed `data`. Its `seq` is its place in the stream.

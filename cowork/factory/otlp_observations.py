@@ -15,6 +15,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from cowork.factory.measurement_contracts import SQLITE_MAX
 from cowork.factory.claude_tool_buckets import CLAUDE_BUILTIN_TOOLS
 from cowork.factory.measurement_rollups import tool_counter_name
+from cowork.factory.starter_skills import FACTORY_PLUGIN_NAME
 
 ObservationKind = Literal["api_request", "api_error", "tool_result", "managed_settings_resolved"]
 Attribute = str | int | bool
@@ -54,7 +55,7 @@ _LOG_KEYS = frozenset({
     "mcp_server_scope",
 })
 _SETTINGS = ("disableSideloadFlags", "allowManagedHooksOnly", "disableAllHooks", "allowManagedModsOnly")
-_FACTORY_PLUGIN = "cowork-factory@inline"
+_FACTORY_PLUGIN = f"{FACTORY_PLUGIN_NAME}@inline"
 _BUILTIN_AGENTS = frozenset({
     "Explore", "Plan", "general-purpose", "claude", "statusline-setup", "claude-code-guide", "web-fetch",
 })
