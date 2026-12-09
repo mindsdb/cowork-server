@@ -6,8 +6,10 @@ prepares the agent's folders, starts its engine and takes the plan go. It record
 mode the task runs in, and the approval policy and reviewer Codex runs with after the go, which say whether the
 Inbox still gets asks from the agent.
 
-The module uses only routes and helpers that the base also has, so test_permission_setting.py runs it at the head,
-and the same module ran once in an export of the base to capture the fixture that the table compares with.
+test_permission_setting.py runs the module at the head and compares the rows with a fixture the module captured in
+an export of an earlier base. That base took a writer's plan go as a bare mode turn to build, which Code refuses
+before a writer's Plan ask has the go. Either way the build turn runs on the mode and policy the go recorded, which
+is what the rows hold.
 """
 
 import asyncio
@@ -20,8 +22,10 @@ from cowork.coding.contracts import ModeTurnRequest, PermissionMode, SessionStat
 from cowork.coding.engines.codex_config import prepare_launch
 from cowork.coding.project_models import RepositoryResource
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH
+from cowork.factory.handoffs import PLAN_STEPS
 from cowork.factory.write_path import write_transaction
 from cowork.models.project import Project
+from tests.factory.engine_plan_steps import approve_plan, open_plan, wait_for_build
 from tests.factory.test_handoff_answers import _answer, _branch_start, _gate, _only_card, _start_item
 from tests.factory.test_launch_go import BEARER, DESKTOP, WINDOW
 from tests.factory.test_start_box import START
@@ -97,14 +101,23 @@ async def _prepare(client, json: dict) -> None:
 
 
 async def _after_go(
-    service, engine, session_id: str, *, agent: str, mode: PermissionMode, shown: ShownPermission | None,
+    client, service, engine, session_id: str, *, db_uri: str, agent: str, mode: PermissionMode,
+    shown: ShownPermission | None,
 ) -> EngineRun:
-    """Wait for the plan turn, take the plan go, and read the build turn's Codex launch policy."""
+    """Wait for the plan turn, take the plan go, and read the build turn's Codex launch policy. A writer's go is
+    Approve plan on the Plan ask it opens, which sends its build turn. Start work takes a mode turn of its own."""
     task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
-    await asyncio.to_thread(service.submit_mode_turn, session_id, ModeTurnRequest(
-        prompt="Build the plan", task_mode="build", expected_event_count=task.event_count,
-    ), CREDS)
-    await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+    if agent in PLAN_STEPS:
+        plan = await asyncio.to_thread(open_plan, db_uri=db_uri, service=service, session_id=session_id,
+                                       flow_agent=agent)
+        approved = await approve_plan(client, plan)
+        assert approved.status_code == 200, approved.text
+        await asyncio.to_thread(wait_for_build, service, engine, session_id, agent)
+    else:
+        await asyncio.to_thread(service.submit_mode_turn, session_id, ModeTurnRequest(
+            prompt="Build the plan", task_mode="build", expected_event_count=task.event_count,
+        ), CREDS)
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
     built = engine.configs[-1]
     assert built.task_mode == "build"
     launch = prepare_launch(built, Path(task.workspace_path), "http://127.0.0.1:9")
@@ -151,7 +164,8 @@ async def run_agents(
         "telemetry": "cowork", "harness_version": None,
     })
     assert go.status_code == 200, go.text
-    runs.append(await _after_go(service, engine, session_id, agent="start_work", mode=mode, shown=shown))
+    runs.append(await _after_go(client, service, engine, session_id, db_uri=factory_home.db_uri, agent="start_work",
+                                mode=mode, shown=shown))
 
     # Build, then Review on Build's branch folder, each from its hand-off, on a second work item.
     item_id, _ = await _start_item(client, {**body, "request_id": str(uuid4())}, "feature")
@@ -167,6 +181,7 @@ async def run_agents(
         session_id = str(uuid4())
         await _prepare(client, {**_opening(card), "session_id": session_id, "expected_holder_session_id": holder})
         await _start_engine(client, card, session_id)
-        runs.append(await _after_go(service, engine, session_id, agent=agent, mode=mode, shown=shown))
+        runs.append(await _after_go(client, service, engine, session_id, db_uri=factory_home.db_uri, agent=agent,
+                                    mode=mode, shown=shown))
         holder = session_id
     return runs

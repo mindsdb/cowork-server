@@ -55,6 +55,13 @@ def _distribute_skill_links() -> None:
     reconcile_all(SkillService(LOCAL_SCOPE).list_skills())
 
 
+def local_factory_store() -> str | None:
+    """The local Factory store's URI: the app's own SQLite database on a local deployment, else None."""
+    settings = get_app_settings()
+    db_uri = settings.database.uri
+    return db_uri if sqlite_database_file(db_uri=db_uri) is not None and settings.tenancy_mode == "local" else None
+
+
 def run_dev_setup() -> str | None:
     """Migrate and seed the database, returning the prepared local Factory store URI."""
     settings = get_app_settings()
@@ -68,7 +75,7 @@ def run_dev_setup() -> str | None:
     factory_start.before_public_migrations(db_uri=db_uri)
     run_schema_migrations(engine, db_uri, before_commit=factory_start.public_foreign_key_check(db_uri=db_uri))
     factory_start.after_public_migrations(db_uri=db_uri)
-    factory_store = db_uri if database_file is not None and settings.tenancy_mode == "local" else None
+    factory_store = local_factory_store()
     if factory_store is not None:
         from cowork.factory.environment import factory_owner_user_id
         from cowork.factory.kind_of_work import seed_kind_of_work

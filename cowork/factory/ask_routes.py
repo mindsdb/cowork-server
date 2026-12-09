@@ -4,7 +4,7 @@ import asyncio
 from functools import partial
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel
 
@@ -14,6 +14,7 @@ from cowork.factory.ask_answers import AnswerItem, AskError, PermissionAnswer, Q
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_hunks import QuestionHunks, read_question_hunks
 from cowork.factory.ask_ids import decode_ask_id
+from cowork.factory.engine_plan_go import reconcile_writer_now
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.handoff_answers import (
     HANDOFF_DECISIONS, CoordinatorProposalLink, FactoryPlanAnswer, HandoffAnswer, HandoffStart, answer_gate,
@@ -101,7 +102,7 @@ def _answer_schema() -> dict:
     }}},
 )
 async def answer_ask(
-    ask_id: str, request: Request, id_encoding: Literal["base64url"] | None = None,
+    ask_id: str, request: Request, background: BackgroundTasks, id_encoding: Literal["base64url"] | None = None,
 ) -> AnswerReceipt | JSONResponse:
     """The broker validates the answer against the stored ask, after the window proof check."""
     target = decode_ask_id(ask_id, id_encoding)
@@ -116,6 +117,9 @@ async def answer_ask(
         if isinstance(body, dict) and body.get("decision") in HANDOFF_DECISIONS:
             owner = start_owner(request=request)
             ask = await asyncio.to_thread(answer_gate, db_uri=db_uri, owner=owner, ask_id=target, body=body)
+            if ask.kind == "plan_review" and ask.harness == "codex_engine" and ask.session_id:
+                # After the response: the go is recorded, and starting the turn closes and reopens the engine.
+                background.add_task(reconcile_writer_now, db_uri=db_uri, session_id=ask.session_id)
         else:
             broker = get_ask_broker(db_uri=db_uri)
             ask = await asyncio.to_thread(broker.answer, ask_id=target, body=body, owner_for_mcp=partial(start_owner, request=request))

@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.integrations import DeveloperIntegrationService
+from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.common.reference_data import UNTRUSTED_REFERENCE
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
@@ -590,7 +591,11 @@ STEP_DONE = Tool(
         "Report progress with agent_step alone. For Your sign-off, send agent_step='sign_off' and summary, "
         "without next. Read your sign_off state and decision with work_item_get before continuing. "
         "To hand off, send summary and next, using explicit null after the last agent. "
-        "Only the user's Start can launch the proposed agent."
+        "Only the user's Start can launch the proposed agent. "
+        "A Codex writer opens its Plan ask with agent_step set to its plan step and summary, and omits next. Keep that "
+        f"summary under {MAX_SANITIZED_STRING_CHARS:,} characters and leave credential-shaped name: value or "
+        "name=value text out of it: Cowork opens only a plan it can show in full. The go starts your build turn, and "
+        "Code refuses a move to build until then."
     ),
     allowed_agents=frozenset(get_args(FlowAgent)) - {"coordinator"},
     annotations={"destructiveHint": False, "openWorldHint": False}, handler=_step_done,

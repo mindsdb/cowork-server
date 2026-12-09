@@ -11,9 +11,9 @@ from datetime import timedelta
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi import Path as PathParam
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BeforeValidator
 from sqlmodel import Session
 
@@ -23,6 +23,7 @@ from cowork.api.v1.endpoints import coding_anthropic
 from cowork.api.v1.permissions import LoopbackDesktopOnly, SingleUserOnly, WindowProof, require
 from cowork.factory.prompt_origins import allow_engine_input
 from cowork.factory.engine_mcp import with_factory_ownership
+from cowork.factory.engine_plan_go import reconcile_writer_now
 from cowork.coding.connector_capabilities import (
     ConnectorCapability,
     ConnectorCapabilityIssueRequest,
@@ -205,6 +206,11 @@ def _credentials(settings) -> EngineCredentials:
         minds_url=settings.minds_url,
         minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
     )
+
+
+def engine_credentials(settings) -> EngineCredentials:
+    """The credentials a Code turn runs with, for a turn the Factory starts itself."""
+    return _credentials(settings)
 
 
 def _model_levels(settings):
@@ -1007,10 +1013,33 @@ def run_next_queued(
 
 
 @router.post("/sessions/{session_id}/cancel", dependencies=[Depends(require(WindowProof))])
-def cancel(session_id: str, body: CancelTurnRequest | None = None):
+def cancel(session_id: str, background: BackgroundTasks, body: CancelTurnRequest | None = None):
+    service = _service()
     if body is None:
-        return _call(_service().cancel, session_id)
-    return _call(_service().cancel, session_id, expected_turn_id=body.expected_turn_id)
+        return _call(service.cancel, session_id).session
+    try:
+        stopped = _call(service.cancel, session_id, expected_turn_id=body.expected_turn_id)
+    except HTTPException as refused:
+        unconfirmed = refused.__cause__
+        if not isinstance(unconfirmed, UnconfirmedCancellation):
+            raise
+        _reconcile_writer_after_stop(background, service, session_id,
+                                     turn_ended_under_stop=unconfirmed.turn_ended_under_stop)
+        # FastAPI runs no background task for a raised HTTPException, so the 502 goes out as a response that runs it,
+        # with the body FastAPI's handler gives that exception.
+        return JSONResponse(status_code=refused.status_code, content={"detail": refused.detail})
+    _reconcile_writer_after_stop(background, service, session_id, turn_ended_under_stop=stopped.turn_ended_under_stop)
+    return stopped.session
+
+
+def _reconcile_writer_after_stop(
+    background: BackgroundTasks, service: CodingService, session_id: str, *, turn_ended_under_stop: bool,
+) -> None:
+    """Reconcile a Factory writer after a Stop's response, whether the engine confirmed the Stop or not."""
+    if turn_ended_under_stop and service.factory_db_uri is not None:
+        # The Stop's reservation refused the mode change a Factory writer's turn end makes. Hold its revised plan, or
+        # send the build turn its go made due, after the response, since that closes and reopens the engine.
+        background.add_task(reconcile_writer_now, db_uri=service.factory_db_uri, session_id=session_id)
 
 
 @router.post("/sessions/{session_id}/questions/{question_id}", dependencies=[Depends(require(WindowProof))])

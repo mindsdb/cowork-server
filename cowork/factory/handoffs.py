@@ -1,7 +1,8 @@
 """Work-item progress and the asks that hand control from one Factory agent to the next."""
 
+from dataclasses import dataclass
 from hashlib import sha256
-from typing import Literal, get_args
+from typing import Literal, NamedTuple, get_args
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -81,6 +82,24 @@ _STEPS = {
     "pr_review": {"picks", "read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"},
     "answer": {"picks", "answer"},
 }
+
+
+@dataclass(frozen=True)
+class WriterPlan:
+    """A writer's plan step, and the label of the step its build turn goes on to, as its skill names them."""
+
+    plan_step: str
+    build_step_label: str
+
+
+#: Each agent that writes code, which plans before it builds. Every flow agent outside NO_CODE_AGENTS is here.
+WRITER_PLANS: dict[FlowAgent, WriterPlan] = {
+    "build": WriterPlan(plan_step="plan", build_step_label="Code"),
+    "debug": WriterPlan(plan_step="plan_fix", build_step_label="Fix"),
+    "review": WriterPlan(plan_step="fix_plan", build_step_label="Push fixes"),
+}
+#: Each writer's plan step: Build's Plan, Debug's Plan the fix and Review's Fix plan.
+PLAN_STEPS: dict[FlowAgent, str] = {writer: plan.plan_step for writer, plan in WRITER_PLANS.items()}
 
 
 def _valid_step(*, item: WorkItem, step: str) -> bool:
@@ -275,23 +294,51 @@ def open_manual_gate(*, db_uri: str, owner: str, work_item_id: str, request: Gat
     return opened
 
 
+def _engine_plan(*, item: WorkItem, scope: SessionScope, args: StepDoneInput) -> bool:
+    """Whether this is a Codex · MindsHub writer's report of its plan, which opens its Plan ask with or without parts.
+
+    Claude Code asks for an unsplit plan's go through ExitPlanMode, which Cowork's hook turns into a Plan ask
+    (``cowork.factory.claude_permission_asks``). Code's engine has no plan approval the Factory shows, so the
+    sidecar opens the ask, and the go starts the agent's build turn (``cowork.factory.engine_plan_go``).
+    """
+    return (scope.harness == "codex_engine" and item.flow_step in PLAN_STEPS
+            and args.agent_step == PLAN_STEPS[item.flow_step] and args.next is None)
+
+
+class PlanSubmission(NamedTuple):
+    """The subject's Plan ask after a plan report: its id, or None when the report names none, whether this report
+    opened it, and whether it still waits for the user's answer."""
+
+    ask_id: str | None
+    opened: bool
+    is_open: bool
+
+
+_NO_PLAN = PlanSubmission(ask_id=None, opened=False, is_open=False)
+
+
 def _plan_submission(
     *, session: Session, item: WorkItem, session_id: str, scope: SessionScope, args: StepDoneInput, gate_open: bool,
-) -> tuple[str | None, bool]:
+    unsplit: bool,
+) -> PlanSubmission:
+    """Open or keep the subject's Plan ask. Only a plan with parts opens one, unless ``unsplit`` lets a plan
+    without them open it too."""
     plans = _subject_asks(item=item, subject_session_id=session_id).where(
         AskRow.source == "sidecar", AskRow.kind == "plan_review", col(AskRow.handoff)["kind"].as_string() == "plan",
     )
     existing = session.exec(plans.limit(1)).first()
-    if not args.parts:
-        return (existing.ask_id if existing and existing.state == "open" else None), False
+    if not args.parts and not unsplit:
+        if existing and existing.state == "open":
+            return PlanSubmission(ask_id=existing.ask_id, opened=False, is_open=True)
+        return _NO_PLAN
 
     finishing = args.next == "review"
-    parts = [part.model_dump(mode="json") for part in args.parts]
+    parts = [part.model_dump(mode="json") for part in args.parts or ()]
     if existing and existing.parts == parts and (finishing or existing.plan == args.summary):
         if existing.state == "open":
-            return existing.ask_id, False
+            return PlanSubmission(ask_id=existing.ask_id, opened=False, is_open=True)
         if existing.state == "answered" and existing.decision == "approve_review_edits":
-            return (None if finishing else existing.ask_id), False
+            return _NO_PLAN if finishing else PlanSubmission(ask_id=existing.ask_id, opened=False, is_open=False)
     if gate_open:
         raise HandoffError("gate_open")
     if existing and existing.state == "open":
@@ -299,13 +346,17 @@ def _plan_submission(
     opened, _ = record_opening_in_transaction(
         db=session, user_id=item.owner_user_id, project_id=item.project_id, source="sidecar", launch_seq=scope.launch_seq,
         ask=Ask(ask_id=str(uuid4()), kind="plan_review", work_item_id=item.id, session_id=session_id,
-                handoff=Handoff(kind="plan", flow_agent="build", report_written=False),
-                harness=scope.harness, summary=args.summary, plan=args.summary, parts=args.parts, answerable_in=["inbox"]),
+                handoff=Handoff(kind="plan", flow_agent=item.flow_step, report_written=False),
+                harness=scope.harness, summary=args.summary, plan=args.summary, parts=args.parts or [],
+                answerable_in=["inbox"]),
     )
-    if opened is None or opened.plan != args.summary or opened.parts != args.parts:
-        # Only offer an approval for content the user can read in full.
+    if opened is None:
         raise HandoffError("invalid_argument")
-    return opened.ask_id, True
+    if opened.plan != args.summary or opened.parts != (args.parts or []):
+        # Only offer an approval for content the user can read in full. The broker's redaction of credential-shaped
+        # text, or its cut of a long string, changed what the agent sent, so the agent can shorten or rephrase it.
+        raise HandoffError("plan_not_shown_in_full")
+    return PlanSubmission(ask_id=opened.ask_id, opened=True, is_open=True)
 
 
 def _submit(
@@ -339,13 +390,20 @@ def _submit(
     if args.parts and (item.flow_step != "build" or args.agent_step not in (None, "plan")
                        or args.next not in (None, "build", "review")):
         raise HandoffError("invalid_argument")
-    if item.flow_step == "build":
-        plan_id, changed = _plan_submission(
+    engine_plan = _engine_plan(item=item, scope=scope, args=args)
+    if item.flow_step == "build" or engine_plan:
+        plan = _plan_submission(
             session=session, item=item, session_id=session_id, scope=scope, args=args,
-            gate_open=existing is not None and existing.kind != "plan_review",
+            gate_open=existing is not None and existing.kind != "plan_review", unsplit=engine_plan,
         )
-        if plan_id:
-            return {"gate_ask_id": plan_id}, "event" if changed else None
+        if plan.ask_id:
+            changed = plan.opened
+            if engine_plan and item.agent_step != args.agent_step and plan.is_open:
+                # A Codex writer's plan that waits for its go moves the step strip to its plan step, as the step
+                # alone would. A repeat of an approved plan, and a Claude Code split plan, leave the strip.
+                report_agent_step(session=session, item=item, agent_step=args.agent_step)
+                changed = True
+            return {"gate_ask_id": plan.ask_id}, "event" if changed else None
     if "next" in args.model_fields_set:
         target = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
         if args.next != target or args.agent_step is not None:

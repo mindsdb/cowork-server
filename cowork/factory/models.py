@@ -324,7 +324,10 @@ class AskRow(FactoryModel, table=True):
     #: ``click`` or ``auto``.
     go_by: str | None = None
     go_recorded_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
-    #: Set by the go check's yes; cleared when that launch fails, so the go can launch once more.
+    #: Set by the go check's yes; cleared when that launch fails, so the go can launch once more. On a Codex writer's
+    #: Plan ask, set when the go's build-turn send claims it (``cowork.factory.engine_plan_go.send_build_turn``), and
+    #: cleared only when that send's mode turn raises. A plan revised after it opens a new ask without it, which keeps
+    #: the writer in plan until that go.
     go_used_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     #: Cowork's session id of the launch that uses the go; set and cleared with ``go_used_at``.
     launch_session_id: str | None = None
