@@ -7,7 +7,7 @@ forgotten. Existing schedules don't
 post; existing runs have no delivery.
 
 Revision ID: 3d7e9f1a2b4c
-Revises: 27ad57520236
+Revises: d8e4a1f6c2b9
 Create Date: 2026-11-24 00:00:00.000000
 
 """
@@ -19,7 +19,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = "3d7e9f1a2b4c"
-down_revision: Union[str, Sequence[str], None] = "27ad57520236"
+down_revision: Union[str, Sequence[str], None] = "d8e4a1f6c2b9"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
