@@ -121,6 +121,7 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("91ce472d89ce", set()),
     ("a8a2d513503f", {"2e27ac377fca"}),
     ("e3005ebe55c5", set()),
+    ("9a05bc126d3a", set()),
 ]
 
 
