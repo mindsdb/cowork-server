@@ -28,6 +28,8 @@ async def test_memory_reads_off_keeps_existing_saved_memory_unread(
 ):
     resources = ALL_PERSONAL_RESOURCES - {PersonalResource.MEMORY} if shared else ALL_PERSONAL_RESOURCES
     monkeypatch.setenv("COWORK_TRUST_IDENTITY_HEADERS", str(trusted).lower())
+    # Untrusted, create_app mirrors the token into cowork-home's .env; keep that out of the worker's shared home.
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("COWORK_PERSONAL_RESOURCES", ",".join(sorted(resources)))
     monkeypatch.setenv("COWORK_MEMORY_DIR", str(tmp_path / "memory"))
     monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path / "shared"))

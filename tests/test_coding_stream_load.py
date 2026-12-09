@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import json
 import pathlib
-import socket
 import statistics
 import threading
 import time
@@ -28,13 +27,12 @@ from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
 
 import cowork.api.v1.endpoints.coding as coding_endpoints
 from cowork.coding.contracts import CodingEvent, CodingSession, EventType, WorkspaceKind
 from cowork.coding.service import CodingService
 from cowork.coding.store import MAX_EVENTS, CodingStore
-from cowork.server import create_app
+from tests.support.coding.http import serve_coding_app
 from tests.support.coding.service_fakes import FakeEngine, service_with
 
 #: The default executor's size on a four-core machine.
@@ -45,6 +43,7 @@ P95_DELIVERY_SECONDS = 1.0
 MAX_DELIVERY_SECONDS = 5.0
 THREAD_FREED_SECONDS = 1.0
 WRITE_DELAY_SECONDS = 0.1
+MACHINE_STALLS_PER_RUN = 2
 #: A finished task at the store's cap, each event the size of a typical agent message.
 IDLE_HISTORY = MAX_EVENTS
 
@@ -103,24 +102,8 @@ async def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
     service = service_with(tmp_path, FakeEngine())
     monkeypatch.setattr(coding_endpoints, "_service", lambda: service)
 
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(
-        create_app(), host="127.0.0.1", port=port, lifespan="off",
-        log_config=None, access_log=False, timeout_graceful_shutdown=1,
-    ))
-    serve = asyncio.create_task(server.serve(sockets=[sock]))
-    try:
-        async with asyncio.timeout(10):
-            while not (server.started or serve.done()):
-                await asyncio.sleep(0.01)
-        assert not serve.done(), "test HTTP server failed to start"
+    async with serve_coding_app() as port:
         yield _Server(port=port, service=service)
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(serve, timeout=10)
-        sock.close()
 
 
 async def _read(*, client: httpx.AsyncClient, stream: _Stream, after: int, opened: contextlib.AsyncExitStack) -> None:
@@ -322,12 +305,13 @@ async def _append_while_listing(service: CodingService, writer_id: str) -> tuple
 
 async def test_listing_500_sessions_does_not_delay_event_writes(tmp_path: Path) -> None:
     """The Sessions list reads 500 tasks over and over while one task appends
-    events. No append waits more than 100 ms on the list.
+    events. Appends don't wait on the list.
 
-    A busy machine, such as a suite on six workers, can stall one append on its
-    own, so a run with a slow append gets one more run. A list that holds the
-    store's lock slows appends in both: on base, at least 5 of each run's 60
-    appends took 100 ms or more."""
+    A busy machine, such as a suite on six workers, can stall an append or two
+    on its own, so a run passes with up to 2 appends of 100 ms or more, and a
+    run with more gets one more run. A list that holds the store's lock slows
+    appends in both: on base, at least 5 of each run's 60 appends took 100 ms
+    or more."""
     service = service_with(tmp_path, FakeEngine())
     for index in range(500):
         service.store.save_session(_session(session_id=f"listed-{index}"))
@@ -342,6 +326,6 @@ async def test_listing_500_sessions_does_not_delay_event_writes(tmp_path: Path) 
             f"{max(durations) * 1000:.0f} ms, median {statistics.median(durations) * 1000:.0f} ms, "
             f"{lists_done} lists"
         )
-        if not slow:
+        if slow <= MACHINE_STALLS_PER_RUN:
             return
     pytest.fail("appends waited on the list in both runs: " + "; ".join(runs))

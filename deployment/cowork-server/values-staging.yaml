@@ -30,6 +30,9 @@ deployment:
   datasourceCapabilities: '{"manifest_version": 1, "enabled": ["mysql:host-password", "postgres:host-port"]}'
   # Members' custom API connections on their turns. Rollback removes this line.
   customApiTurnsEnabled: "true"
+  # Members' custom MCP servers on their turns, last of the three custom MCP
+  # switches, after auth's and the gateway's. Rollback removes this line.
+  customMcpTurnsEnabled: "true"
 
   ingress:
     enabled: true
@@ -101,6 +104,11 @@ deployment:
 
     - name: COWORK_TURN_MINDS_BASE_URL
       value: "https://api.staging.mindshub.ai/v1"
+
+    # Server-side compaction of cloud memory after a turn saves to it. On here
+    # first; prod turns it on after staging shows it keeps what it should.
+    - name: COWORK_TURN_MEMORY_COMPACTION_ENABLED
+      value: "true"
 
     # Per-task time limit for web turns, in seconds: at it anton asks
     # "Keep going / Stop here" and ends with a summary. 0 or unset turns it

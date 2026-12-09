@@ -625,11 +625,15 @@ class AntonChannelRuntime:
             ):
                 return existing
         topic = f"{binding.channel_type}: {binding.display_name or binding.external_group_id}"[:80]
-        conversation = ConversationService(scoped).create_conversation(
-            topic=topic,
-            project_id=binding.anton_project_id or self._resolve_default_project_id(scoped),
-            channel_type=binding.channel_type if shared is True else None,
-        )
+        from cowork.services.project_access import acting_for_standing_work
+
+        project_id = binding.anton_project_id or self._resolve_default_project_id(scoped)
+        with acting_for_standing_work(scoped.scope, binding.anton_project_id):
+            conversation = ConversationService(scoped).create_conversation(
+                topic=topic,
+                project_id=project_id,
+                channel_type=binding.channel_type if shared is True else None,
+            )
         binding.anton_conversation_id = conversation.id
         scoped.add(binding)
         scoped.commit()
