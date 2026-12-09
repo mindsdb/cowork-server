@@ -21,7 +21,7 @@ from cowork.factory.lineage import FactoryMigrationFailed
 from cowork.factory.models import FACTORY_METADATA, FactoryModel
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "e3005ebe55c5"
+FACTORY_HEAD = "9a05bc126d3a"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 

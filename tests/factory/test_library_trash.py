@@ -5,6 +5,7 @@ import hashlib
 import logging
 import sys
 import time
+import uuid
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -137,7 +138,10 @@ def test_a_page_in_the_trash_leaves_every_list_and_library_read_and_keeps_its_fi
         library_api.get(f"{PAGES}/{clock_test}"),
         library_api.get(f"{PAGES}/{clock_test}/versions"),
         library_api.get(f"{PAGES}/{clock_test}/versions/1"),
-        library_api.post(f"{PAGES}/{clock_test}/versions/1/restore", json={"base_version": 3}, headers=WINDOW),
+        library_api.post(
+            f"{PAGES}/{clock_test}/versions/1/restore", json={"base_version": 3, "restore_id": str(uuid.uuid4())},
+            headers=WINDOW,
+        ),
         library_api.post(f"{PAGES}/{clock_test}/read", json={"version": 3}, headers=WINDOW),
         library_api.post(f"{PAGES}/{clock_test}/file", headers=WINDOW),
         _trash(library_api=library_api, page_id=clock_test),

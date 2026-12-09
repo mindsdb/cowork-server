@@ -46,6 +46,16 @@ def test_the_mirrored_values():
     assert dict(contract.RECORDS_DELETE_REFUSAL_STATUS) == {"agent_running": 409, "unknown_agent": 404}
     assert contract.RECORDS_DELETE_CLEANUP_FAILED == "records_delete_cleanup_failed"
     assert contract.ERROR_CODE_HEADER == "X-MindsHub-Error-Code"
+    assert get_args(contract.SaveRefusal) == (
+        "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
+        "too_large", "store_busy", "disk_full",
+    )
+
+
+def test_every_save_refusal_has_its_status():
+    from cowork.factory.library_routes import _SAVE_REFUSALS
+
+    assert set(_SAVE_REFUSALS) == set(get_args(contract.SaveRefusal))
 
 
 def test_the_account_roots_own_code_root_is_the_mirrored_coding_folder(tmp_path, monkeypatch):

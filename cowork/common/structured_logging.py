@@ -38,6 +38,8 @@ EVENT_FIELDS = frozenset(
         # Generated identifiers for a Library backfill or pending file write.
         "work_item_id",
         "page_id",
+        # A Library page's version (cowork.factory.library).
+        "version",
         # Basename of a legacy Code project skipped by the desktop import.
         "project_file",
         "schedule_id",
