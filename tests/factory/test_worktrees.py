@@ -2283,3 +2283,10 @@ def test_a_reader_uses_the_work_items_branch_only_where_the_branch_step_made_it(
             SimpleNamespace(resource_id="web", base_branch="staging", kind="worktree")]
     assert worktrees_module._same_selection(rows, item)
     assert not worktrees_module._same_selection([*rows[:1], SimpleNamespace(resource_id="web", base_branch="feat/x", kind="worktree")], item)
+
+
+def test_a_worktree_id_that_names_a_path_is_missing():
+    """The route refuses an id that isn't one bare name before it reads a row."""
+    answer = worktree_routes.remove("wt_1/../wt_2", db_uri="sqlite:///unused.db")
+    assert answer.status_code == 404
+    assert b"worktree_not_found" in answer.body
