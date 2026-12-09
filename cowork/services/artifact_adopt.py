@@ -9,6 +9,7 @@ file, so the shared root never holds a new artifact without an owner.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import suppress
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from cowork.models.project import Project
 from cowork.services import artifact_adopt_files as files
 from cowork.services.artifact_ownership import claim_artifact_owner, forget_artifact_owner, project_root_source
 from cowork.services.artifact_staging_read import StagingRefused, StagingTooLarge
+from cowork.turnqueue.redis_client import get_redis
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,10 @@ REFUSAL_TEXT = {
     "exists": "an artifact with this name already exists",
 }
 _SKIPPED_SHOWN = 10
+#: scratchpad-controller holds this key while a worker runs one of the
+#: conversation's jobs, on the Redis this server shares with it.
+_CONTROLLER_BUSY_KEY = "sp:busy:{}"
+_REDIS_CALL_S = 5.0
 
 
 @dataclass(frozen=True)
@@ -260,3 +266,46 @@ def _failed(run: _Pass, slug: str, name: str, *, why: str = "it stays staged", e
     _log("artifact_adopt_failed", f"a staged new artifact could not be adopted: {why}",
          conversation_id=run.conversation_id, slug=slug, exc_info=exc_info)
     return AdoptResult(slug, "failed", name)
+
+
+async def conversation_turn_running(conversation_id: UUID) -> bool:
+    """Whether scratchpad-controller runs a job of the conversation now, on
+    any replica. A Redis that does not answer counts as running: the
+    adoption waits rather than copy a folder a pod may still write."""
+    try:
+        async with asyncio.timeout(_REDIS_CALL_S):
+            return bool(await get_redis().exists(_CONTROLLER_BUSY_KEY.format(conversation_id)))
+    except Exception:
+        return True
+
+
+async def adopt_before_turn(
+    *,
+    scope: TenantScope,
+    project_path: Path | None,
+    project_id: str | None,
+    conversation_id: UUID,
+    creator: str | None,
+) -> AdoptOutcome:
+    """The adoption of what an earlier turn of the conversation left staged,
+    run before the next turn's job is queued. Skipped while the controller
+    still runs a job of the conversation for any member: its pod may still
+    write the staging folder."""
+    if not scope.org_mode or project_path is None or not project_id:
+        return AdoptOutcome()
+    try:
+        present = await run_efs(
+            partial(files.staging_present, Path(project_path), conversation_id), scope=scope, deadline=False,
+        )
+    except OSError:
+        present = True
+    if not present:
+        return AdoptOutcome()
+    if await conversation_turn_running(conversation_id):
+        _log("artifact_adopt_skipped_active_turn", "the conversation has a running job; its staged artifacts wait",
+             conversation_id=conversation_id)
+        return AdoptOutcome()
+    return await adopt_staged_artifacts(
+        scope=scope, project_path=project_path, project_id=project_id,
+        conversation_id=conversation_id, creator=creator,
+    )

@@ -9,13 +9,15 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
+import fakeredis.aioredis
 import pytest
 from anton.core.artifacts import staging_contract as sc
 
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
+from cowork.services import artifact_adopt
 from cowork.services import artifact_adopt_files as files
 from cowork.services import artifact_ownership as ownership
-from cowork.services.artifact_adopt import AdoptOutcome, AdoptResult, adopt_staged_artifacts
+from cowork.services.artifact_adopt import AdoptOutcome, AdoptResult, adopt_before_turn, adopt_staged_artifacts
 from tests._staging import metadata, shared_artifact, shared_root, stage, staging_root
 from tests.test_artifact_ownership import make_project, scoped
 
@@ -387,3 +389,67 @@ async def test_outside_org_mode_nothing_moves(tmp_path, org_id, creator):
 
     assert outcome == AdoptOutcome()
     assert staged.exists()
+
+
+@pytest.fixture
+def controller_redis(monkeypatch):
+    fake = fakeredis.aioredis.FakeRedis()
+    monkeypatch.setattr(artifact_adopt, "get_redis", lambda: fake)
+    return fake
+
+
+async def _before_turn(project, org_id, creator, conversation):
+    return await adopt_before_turn(
+        scope=TenantScope(org_mode=True, org_id=org_id, user_id=creator),
+        project_path=Path(project.path), project_id=str(project.id),
+        conversation_id=conversation, creator=creator,
+    )
+
+
+async def test_the_retry_before_a_turn_adopts_what_an_earlier_turn_left(tmp_path, org_id, creator, controller_redis):
+    project, path, conversation = _setup(tmp_path, org_id)
+    stage(path, conversation, SLUG, {"index.html": b"new"})
+
+    outcome = await _before_turn(project, org_id, creator, conversation)
+
+    assert outcome.adopted == {SLUG}
+    assert (shared_root(path) / SLUG / "index.html").read_bytes() == b"new"
+
+
+async def test_the_retry_waits_while_the_controller_runs_a_job_of_the_conversation(
+    tmp_path, org_id, creator, controller_redis, caplog,
+):
+    project, path, conversation = _setup(tmp_path, org_id)
+    staged = stage(path, conversation, SLUG, {"index.html": b"new"})
+    await controller_redis.set(f"sp:busy:{conversation}", "worker-1")
+
+    with caplog.at_level(logging.WARNING):
+        outcome = await _before_turn(project, org_id, creator, conversation)
+
+    assert outcome == AdoptOutcome()
+    assert staged.exists() and not (shared_root(path) / SLUG).exists()
+    assert _events(caplog, "artifact_adopt_skipped_active_turn") == [None]
+
+
+async def test_a_redis_that_does_not_answer_counts_as_a_running_job(tmp_path, org_id, creator, monkeypatch):
+    class Down:
+        async def exists(self, key):
+            raise ConnectionError("redis is down")
+
+    monkeypatch.setattr(artifact_adopt, "get_redis", lambda: Down())
+    project, path, conversation = _setup(tmp_path, org_id)
+    staged = stage(path, conversation, SLUG, {"index.html": b"new"})
+
+    assert await _before_turn(project, org_id, creator, conversation) == AdoptOutcome()
+    assert staged.exists()
+
+
+async def test_without_staged_artifacts_the_retry_asks_the_controller_nothing(tmp_path, org_id, creator, monkeypatch):
+    class Unasked:
+        async def exists(self, key):
+            raise AssertionError("the controller was asked")
+
+    monkeypatch.setattr(artifact_adopt, "get_redis", lambda: Unasked())
+    project, path, conversation = _setup(tmp_path, org_id)
+
+    assert await _before_turn(project, org_id, creator, conversation) == AdoptOutcome()
