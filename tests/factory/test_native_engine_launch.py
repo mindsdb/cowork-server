@@ -25,7 +25,7 @@ from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS
 from cowork.factory.write_path import write_transaction
 from cowork.models.project import Project
 from cowork.services.skills import CodeSkillService
-from tests.factory import test_engine_launch
+from tests.factory import test_engine_launch, test_worktrees
 from tests.factory.test_engine_launch import _go, _prepare, _start
 from tests.factory.test_handoff_answers import _branch_start, _gate, _only_card, _start_item
 from tests.factory.test_launch_go import DESKTOP, WINDOW
@@ -242,8 +242,9 @@ async def test_native_code_new_task_hides_marked_copies_on_open_and_resume(api, 
     for index, root in enumerate(discovery_roots):
         install(root / f"marked-{index}", True)
         install(root / f"ordinary-{index}", False)
-    git(source, "add", ".agents")
-    git(source, "commit", "-m", "Add workspace skills")
+    # make_repository names no author, so commit with its helper, which does.
+    test_worktrees.git(source, "add", ".agents")
+    test_worktrees.git(source, "commit", "-m", "Add workspace skills")
     for folder, is_copy in [
         (store.root / "ordinary-release-check", False), (store.root / "my-small-fix-copy", True),
         (native_parent, False), (marked, True), (disabled, False),
