@@ -27,8 +27,9 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.pool import NullPool
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
-from cowork.common.paths import pinned_dir
+from cowork.common.paths import desktop_coding_root, pinned_dir
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.migration_scripts import migration_script
 from cowork.db.migrations import _alembic_config, _upgrade_on
 from cowork.db.session import sqlite_database_file
 from cowork.factory.backup import keep_pre_orphan_repair_copy, read_only_uri, take_backup
@@ -120,7 +121,7 @@ def _migration_transaction(*, db_uri: str) -> Iterator[sa.Connection]:
 
 
 def _public_script(*, db_uri: str) -> ScriptDirectory:
-    return ScriptDirectory.from_config(_alembic_config(db_uri))
+    return migration_script(_alembic_config(db_uri))
 
 
 def _public_pending(*, connection: sa.Connection, public: ScriptDirectory) -> bool:
@@ -434,8 +435,6 @@ def after_public_migrations(*, db_uri: str) -> None:
     recover_pending_pages(db_uri=db_uri)
     recover_pending_rule_slots(db_uri=db_uri)
     if get_app_settings().tenancy_mode == "local":
-        from cowork.coding.service import desktop_coding_root
-
         recover_code_ports(db_uri=db_uri, root=desktop_coding_root())
         capture_outside_slots(db_uri=db_uri)
     capture_outside_edits(db_uri=db_uri)

@@ -74,6 +74,13 @@ def cowork_home() -> Path:
     return Path(raw).expanduser() if raw else _DEFAULT_HOME
 
 
+def desktop_coding_root() -> Path:
+    """The desktop's Code store, shared by its runtime and pre-start readers."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    return Path(get_app_settings().coding.root_dir)
+
+
 def pod_local_only(local_path: Path, name: str) -> Path:
     """Relocate *local_path* off shared storage in org mode; a no-op otherwise.
 

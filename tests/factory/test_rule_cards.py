@@ -323,7 +323,9 @@ def _save_choices(count):
     return {"items": [{"index": i, "decision": "save"} for i in range(count)]}
 
 
-async def test_failed_publication_is_retryable_and_recovered_as_one_card(caller, enabled, signed_window, factory_home, monkeypatch):
+async def test_failed_publication_is_retryable_and_recovered_as_one_card(
+    caller, enabled, signed_window, factory_home, factory_work_item_project, monkeypatch,
+):
     from cowork.factory.launch_memory import FactoryLaunchMemory
     from cowork.factory.memory_versions import recover_pending_rule_slots
     from cowork.harnesses.memory.store import MemoryStore
@@ -356,6 +358,16 @@ async def test_failed_publication_is_retryable_and_recovered_as_one_card(caller,
         assert len(writes) == 1
     # A separate writer changes one slot after the authorized Save was staged.
     (folder / "rules.md").write_text("## Always\n- Keep the outside change.\n")
+    # The retry commits the newer outside head and stages a replacement for the unpublished Save.
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(MemoryStore, "publish_version_bytes", fail_after_first)
+        assert (await signed_window.post(path + "/answer", json={"retry": True})).status_code == 503
+    outside, = (card for card in state(scope).open_asks if card.kind == "memory_change")
+    assert outside.memory_change.initial_snapshot
+    full = await signed_window.get(f"/api/v1/factory/asks/{outside.ask_id}/memory-change/diff",
+                                   params={"external_version_id": outside.memory_change.external_version_id})
+    assert full.status_code == 200 and full.json()["diff"] == outside.memory_change.diff
+    assert "Use purple" not in full.json()["diff"]
     assert (await signed_window.post(path + "/answer", json={"retry": True})).status_code == 200
     assert (folder / "rules.md").read_text() == "## Always\n- Use purple.\n- Keep the outside change.\n"
     assert (folder / "profile.md").read_text() == "- Likes purple.\n"
@@ -454,8 +466,9 @@ async def test_card_budget_includes_opening_fields(caller, enabled, monkeypatch)
 
 
 @pytest.mark.parametrize("tier", ["global", "project"])
+@pytest.mark.parametrize("existing_card", [False, True])
 async def test_changed_replacement_returns_partially_published_card_to_review(
-    caller, enabled, signed_window, factory_home, factory_work_item_project, monkeypatch, tier,
+    caller, enabled, signed_window, factory_home, factory_work_item_project, monkeypatch, tier, existing_card,
 ):
     from cowork.harnesses.memory.registry import MemorySlot
     from cowork.harnesses.memory.store import MemoryStore
@@ -471,7 +484,17 @@ async def test_changed_replacement_returns_partially_published_card_to_review(
     directory.mkdir(parents=True, exist_ok=True)
     first = directory / f"{first_slot}.md"
     original = "- Keep the original.\n" if tier == "project" else ""
-    if original:
+    if existing_card:
+        from cowork.factory.memory_watch import check_memory_slot
+
+        key = scope.project_id if tier == "project" else ""
+        first.write_text("Before the first edit.\n")
+        check_memory_slot(db_uri=scope.db_uri, project_key=key, slot=first_slot)
+        original = "- Outside edit to review.\n"
+        first.write_text(original)
+        check_memory_slot(db_uri=scope.db_uri, project_key=key, slot=first_slot)
+        first_card, = state(scope).open_asks
+    elif original:
         first.write_text(original)
     rules = directory / "rules.md"
     rules.write_text("## Always\n- Use green.\n")
@@ -494,26 +517,54 @@ async def test_changed_replacement_returns_partially_published_card_to_review(
         broken.setattr(MemoryStore, "publish_version_bytes", fail_rules)
         assert (await signed_window.post(path, json=_save_choices(2))).status_code == 503
     assert first.read_text() == original + "- Likes purple.\n"
-    rules.write_text("## Never\n- Retain this change.\n")
+    changed_bytes = b"## Never\n- Retain this change.\n"
+    rules.write_bytes(changed_bytes)
     conflict = await signed_window.post(path, json={"retry": True})
     assert conflict.status_code == 409 and conflict.json()["detail"] == "replaced_rule_changed"
-    card, = state(scope).open_asks
+    if existing_card:
+        recovered, = (ask for ask in state(scope).open_asks if ask.ask_id == first_card.ask_id)
+        assert recovered.memory_change.external_version_id != first_card.memory_change.external_version_id
+        assert recovered.memory_change.suspected_writer == first_card.memory_change.suspected_writer
+        kept = await signed_window.post(f"/api/v1/factory/asks/{recovered.ask_id}/answer", json={
+            "decision": "keep", "external_version_id": recovered.memory_change.external_version_id,
+        })
+        assert kept.status_code == 200 and first.read_text() == original
+    card, outside = sorted(state(scope).open_asks, key=lambda ask: ask.opened_seq)
+    assert (card.kind, card.ask_id) == ("rule_proposal", pending["ask_id"])
+    assert (outside.kind, outside.project_id) == ("memory_change", factory_work_item_project)
+    change = outside.memory_change
+    assert (change.scope, change.slot, change.external_version_id) == (tier, "rules", "3")
+    assert factory_home.rows(sql="""
+        SELECT b.body FROM factory_memory_slot_versions v JOIN page_blobs b ON b.sha256 = v.sha256
+        WHERE v.project_key = ? AND v.slot = ? AND v.version = ? AND json_extract(v.actor, '$.kind') = 'external'
+    """, parameters=(scope.project_id if tier == "project" else "", change.slot, int(change.external_version_id))) == [
+        (changed_bytes,)
+    ]
     assert not card.rule_publication_pending and card.rules[0].replaces is None
     assert not state(scope).recent_rule_saves
     if tier == "project":
         assert first.read_text() == original
         rows = factory_home.rows(sql="""
             SELECT slot, json_extract(actor, '$.id') FROM factory_memory_slot_versions
-            WHERE project_key = ? AND version = 3 ORDER BY slot
-        """, parameters=(scope.project_id,))
+            WHERE project_key = ? AND ((slot = 'rules' AND version = 3) OR (slot = 'lessons' AND version = ?))
+            ORDER BY slot
+        """, parameters=(scope.project_id, int(recovered.memory_change.external_version_id) if existing_card else 3))
         assert rows == [("lessons", None), ("rules", "working-agent")]
+    elif existing_card:
+        assert first.read_text() == original
     else:
         assert not first.exists()
-    assert rules.read_text() == "## Never\n- Retain this change.\n"
+    assert rules.read_bytes() == changed_bytes
     revised = {"items": [{"index": 0, "decision": "drop"}, {"index": 1, "decision": "save"}]}
     assert (await signed_window.post(path, json=revised)).status_code == 200
-    assert rules.read_text() == "## Never\n- Retain this change.\n"
+    assert rules.read_bytes() == changed_bytes
     assert first.read_text() == original + "- Likes purple.\n"
+    assert [ask.ask_id for ask in state(scope).open_asks] == [outside.ask_id]
+    # Compensating the partial write on the other slot never opened an outside-edit card.
+    expected_cards = {outside.ask_id}
+    if existing_card:
+        expected_cards.add(first_card.ask_id)
+    assert {row[0] for row in factory_home.rows(sql="SELECT ask_id FROM asks WHERE kind = 'memory_change'")} == expected_cards
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["signed-retry", "startup-recovery"])
@@ -556,3 +607,25 @@ async def test_first_save_preserves_an_intervening_create(caller, enabled, signe
     assert [card.ask_id for card in state(scope).recent_rule_saves] == [pending["ask_id"]]
     assert (await signed_window.post(path + "/undo")).status_code == 200
     assert rules.read_bytes() == outside
+
+async def test_keep_blocks_a_previous_same_day_rule_undo(caller, enabled, signed_window, factory_home, factory_work_item_project):
+    from cowork.factory.memory_watch import check_memory_slot
+
+    scope, token, private = caller
+    boundary(scope, start=True)
+    proposal = await call(private, token)
+    boundary(scope, start=False)
+    path = f"/api/v1/factory/asks/{proposal['ask_id']}"
+    assert (await signed_window.post(path + "/answer", json=_save_choices(1))).status_code == 200
+    assert [ask.ask_id for ask in state(scope).recent_rule_saves] == [proposal["ask_id"]]
+    slot = factory_home.home / "memory" / "rules.md"
+    kept = slot.read_bytes() + b"- Reviewed independently.\n"
+    slot.write_bytes(kept)
+    check_memory_slot(db_uri=scope.db_uri, project_key="", slot="rules")
+    card, = state(scope).open_asks
+    assert (await signed_window.post(f"/api/v1/factory/asks/{card.ask_id}/answer", json={
+        "decision": "keep", "external_version_id": card.memory_change.external_version_id,
+    })).status_code == 200
+    assert not state(scope).recent_rule_saves
+    assert (await signed_window.post(path + "/undo")).status_code == 409
+    assert slot.read_bytes() == kept

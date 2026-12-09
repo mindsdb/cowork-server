@@ -82,6 +82,7 @@ from cowork.coding.workspace import WorkspaceError, WorkspaceManager, _org_mode
 from cowork.coding.workspace_mode import without_in_place, without_worktree, workspace_mode_options
 from cowork.coding.workspace_retention import RetentionPolicy, WorkspaceRetention
 from cowork.coding.workspace_usage import WorkspaceUsage
+from cowork.common.paths import desktop_coding_root
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.services.skills import CodeSkillService
 
@@ -1093,11 +1094,6 @@ class CodingService(
 
 
 _coding_service_lock = threading.Lock()
-
-
-def desktop_coding_root() -> Path:
-    """The desktop's Code store, shared by its runtime and pre-start readers."""
-    return Path(get_app_settings().coding.root_dir)
 
 
 @lru_cache(maxsize=1)
