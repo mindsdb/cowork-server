@@ -65,6 +65,20 @@ def test_the_sideload_lock_follows_the_last_received_snapshot_across_launches(ta
     assert locked(store=store) is True
 
 
+def test_a_later_launchs_truncated_snapshot_keeps_the_lock(tab):
+    store, first = tab
+    other = launch(store, first.scope.project_id, session_id="other-tab")
+    third = launch(store, first.scope.project_id, session_id="third-tab")
+    report(capability=first, second=1, sequence=1, switches={"disableSideloadFlags": True})
+    # Settings over Claude Code's size cap arrive truncated, so they say nothing about the switch.
+    report(capability=other, second=2, sequence=1, switches={}, truncated=True)
+    assert last(store=store) == (other.session_id, {}, True)
+    assert locked(store=store) is True
+    # The next snapshot that arrives whole decides again.
+    report(capability=third, second=3, sequence=1, switches={"disableSideloadFlags": False})
+    assert locked(store=store) is False
+
+
 def test_last_received_follows_admission_order_across_launches_but_ignores_replays(tab):
     store, first = tab
     other = launch(store, first.scope.project_id, session_id="other-tab")

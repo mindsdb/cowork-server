@@ -16,11 +16,13 @@ from sqlmodel import Session, col, select
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_answers import AskError
 from cowork.factory.library import _sqlite_busy
+from cowork.factory.memory_change_versions import recover_memory_change_asks
 from cowork.factory.memory_versions import capture_slot_file, changed_slot_file
-from cowork.factory.watched_files import memory_tier_folder
+from cowork.factory.watched_files import MANAGED_PROJECT_KEY, memory_tier_folder
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 from cowork.harnesses.memory.registry import SLOT_REGISTRY
 from cowork.harnesses.memory.store import PROJECT_SLOTS, GlobalMemoryStore, ProjectMemoryStore
+from cowork.managed import managed_folder
 from cowork.models.project import Project
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,9 @@ _PROJECT_CHANGES = "factory_changed_memory_projects"
 def _targets(*, session: Session) -> dict[Path, tuple[str, str]]:
     global_dir = GlobalMemoryStore(scope=LOCAL_SCOPE).root.absolute()
     files = {global_dir / meta.filename: ("", slot.value) for slot, meta in SLOT_REGISTRY.items()}
+    if managed := managed_folder():
+        files.update({managed.memory_dir.absolute() / meta.filename: (MANAGED_PROJECT_KEY, slot.value)
+                      for slot, meta in SLOT_REGISTRY.items()})
     # Factory-only stores have no public project inventory.
     if inspect(session.connection()).has_table(Project.__tablename__):
         projects = session.exec(select(Project.id, Project.path).where(col(Project.org_id).is_(None)))
@@ -94,6 +99,13 @@ def capture_outside_slots(*, db_uri: str) -> None:
                 logger.warning("Deferred memory checks at start while another process holds the store writer")
                 return
 
+    try:
+        recover_memory_change_asks(db_uri=db_uri, include_legacy=True)
+    except OperationalError as error:
+        if not _sqlite_busy(error=error):
+            raise
+        logger.warning("Deferred outside memory cards until the watcher can acquire the store writer")
+
 
 @event.listens_for(Project, "after_insert")
 @event.listens_for(Project, "after_delete")
@@ -106,7 +118,8 @@ def _project_changed(mapper, connection, project: Project) -> None:
 
 @event.listens_for(Project, "after_update")
 def _project_updated(mapper, connection, project: Project) -> None:
-    if inspect(project).attrs.path.history.has_changes():
+    attrs = inspect(project).attrs
+    if attrs.path.history.has_changes() or attrs.is_active.history.has_changes():
         _project_changed(mapper, connection, project)
 
 

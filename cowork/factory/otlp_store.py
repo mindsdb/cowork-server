@@ -90,11 +90,17 @@ def _pending_values(session_id: str, launch_seq: int, observation: Observation) 
     }
 
 
-def last_received_managed_settings(*, session: Session, user_id: str) -> ClaudeManagedSettings | None:
-    """The last accepted snapshot in this user's store, including an explicitly truncated one."""
-    candidates = session.exec(select(ClaudeManagedSettings).join(FactorySessionRecordRow).where(
+def last_received_managed_settings(
+    *, session: Session, user_id: str, whole_only: bool = False,
+) -> ClaudeManagedSettings | None:
+    """The last accepted snapshot in this user's store, including an explicitly truncated one. With
+    ``whole_only``, the last one that carries its settings whole."""
+    query = select(ClaudeManagedSettings).join(FactorySessionRecordRow).where(
         FactorySessionRecordRow.user_id == user_id,
-    ).order_by(col(ClaudeManagedSettings.receipt_order).desc()).limit(2)).all()
+    )
+    if whole_only:
+        query = query.where(sa.not_(col(ClaudeManagedSettings.settings_truncated)))
+    candidates = session.exec(query.order_by(col(ClaudeManagedSettings.receipt_order).desc()).limit(2)).all()
     # A single legacy snapshot is unambiguous. Claude timestamps cannot order two legacy launches.
     if candidates and (candidates[0].receipt_order is not None or len(candidates) == 1):
         return candidates[0]
@@ -102,11 +108,12 @@ def last_received_managed_settings(*, session: Session, user_id: str) -> ClaudeM
 
 
 def sideload_locked(*, session: Session, user_id: str) -> bool:
-    """Whether the user's last received managed settings turn on ``disableSideloadFlags``, under which Claude Code
-    exits on ``--plugin-dir`` and ``--mcp-config``. No snapshot, or a truncated one, leaves the switch unknown and
-    answers False, so the launch passes the flags as before."""
-    row = last_received_managed_settings(session=session, user_id=user_id)
-    return row is not None and not row.settings_truncated and row.settings.get("disableSideloadFlags") is True
+    """Whether the last managed settings the user received whole turn on ``disableSideloadFlags``, under which
+    Claude Code exits on ``--plugin-dir`` and ``--mcp-config``. A truncated snapshot carries only part of the
+    settings, so the read skips it, and a lock stays on through a later launch's truncated snapshot. With no whole
+    snapshot the switch is unknown, and the answer is False, so the launch passes the flags as before."""
+    row = last_received_managed_settings(session=session, user_id=user_id, whole_only=True)
+    return row is not None and row.settings.get("disableSideloadFlags") is True
 
 
 def _managed(*, session: Session, session_id: str, launch_seq: int, observation: Observation) -> None:

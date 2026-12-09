@@ -22,7 +22,6 @@ _FOLDS = str.maketrans({"ß": "ss", "æ": "ae", "ø": "o", "ł": "l"})
 #: A Linear ticket id, as Linear links a PR by it.
 _TICKET_ID = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+")
 _NOT_SLUG = re.compile(r"[^a-z0-9]+")
-_PREFIX_EDGES = re.compile(r"^[\s/]+|[\s/]+$")
 
 
 def is_factory_branch_key(value: str) -> bool:
@@ -35,8 +34,17 @@ def is_usable_branch_name(name: str) -> bool:
 
 
 def normalize_prefix(value: str) -> str:
-    """A typed prefix without the spaces and ``/`` at either end."""
-    return _PREFIX_EDGES.sub("", value)
+    """A typed prefix without the spaces and ``/`` at either end.
+
+    A scan from each end, not a regular expression, so a long run of spaces
+    inside a prefix costs one pass. ``str.isspace`` is the class ``\\s`` matches.
+    """
+    start, end = 0, len(value)
+    while start < end and (value[start].isspace() or value[start] == "/"):
+        start += 1
+    while end > start and (value[end - 1].isspace() or value[end - 1] == "/"):
+        end -= 1
+    return value[start:end]
 
 
 def is_valid_prefix(prefix: str) -> bool:

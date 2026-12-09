@@ -28,7 +28,7 @@ from cowork.factory.library_contracts import PAGE_KINDS, PageKind
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.watch_inventory import FileStamp, child_stamp, directory_count, directory_stamp
-from cowork.factory.watched_files import memory_tier_folder, named_folder
+from cowork.factory.watched_files import MANAGED_PROJECT_KEY, memory_tier_folder, named_folder
 from cowork.factory.write_path import read_transaction
 
 logger = logging.getLogger(__name__)
@@ -87,6 +87,7 @@ class LibraryWatcher:
         self.db_uri = db_uri
         self.root = _library_directory(db_uri=db_uri).expanduser().absolute()
         self.refresh = threading.Event()
+        self.recover_legacy_memory = True
         self.done = threading.Event()
         self.pages: dict[Path, str] = {}
         self.slots: dict[Path, tuple[str, str]] = {}
@@ -123,8 +124,11 @@ class LibraryWatcher:
             return False
 
     def _discover(self) -> tuple[set[Path], set[Path]]:
-        from cowork.factory.memory_watch import memory_tier_exists, memory_watch_targets
+        from cowork.factory.memory_watch import memory_tier_exists, memory_watch_targets, recover_memory_change_asks
 
+        recover_memory_change_asks(db_uri=self.db_uri, include_legacy=self.recover_legacy_memory)
+        if factory_owner_user_id():
+            self.recover_legacy_memory = False
         pages = page_watch_targets(db_uri=self.db_uri)
         slots = memory_watch_targets(db_uri=self.db_uri)
         with read_transaction(db_uri=self.db_uri) as db:
@@ -134,7 +138,7 @@ class LibraryWatcher:
         if owner:
             owners.update({project: owner for project, user in rows if user == owner})
             for project, _ in slots.values():
-                if project:
+                if project and project != MANAGED_PROJECT_KEY:
                     owners.setdefault(project, owner)
         self.owners = owners
         self.pages, self.slots = pages, slots
@@ -199,6 +203,8 @@ class LibraryWatcher:
             except (OSError, ValueError) as error:
                 if folder not in self.unavailable_roots:
                     self.unavailable_roots.add(folder)
+                    if folder in self.tiers and isinstance(error, FileNotFoundError):
+                        self.refresh.set()
                     logger.warning("Could not open a watched folder", extra={"error_class": type(error).__name__})
                     if folder in self.entries:
                         notifier_for(db_uri=self.db_uri).publish_state_change()
@@ -360,6 +366,11 @@ class LibraryWatcher:
     def _configure(self) -> None:
         prior_pages, prior_slots = self.pages, self.slots
         page_folders, tiers = self._discover()
+        for path in prior_slots.keys() & self.slots.keys():
+            if path.parent in self.roots and path.parent not in tiers:
+                # Recheck the named slot when its entire tier disappears. An unsafe or unreadable
+                # tier still fails the pinned read and keeps its existing decision.
+                self._reconcile(path=path, stamp=None)
         roots = frozenset(page_folders | tiers)
         replaced, self.replaced_roots = self.replaced_roots, set()
         initial: _ChangeSet = set()

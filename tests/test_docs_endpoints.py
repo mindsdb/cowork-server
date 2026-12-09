@@ -713,7 +713,7 @@ def _converted(**_kwargs):
 @pytest.fixture
 def conversions(monkeypatch):
     """The arguments of each conversion an export asks for, answered at once with _CONVERTED."""
-    from cowork.services import artifact_export
+    from cowork.services import export_runner
 
     calls = []
 
@@ -721,7 +721,7 @@ def conversions(monkeypatch):
         calls.append(kwargs)
         return _converted()
 
-    monkeypatch.setattr(artifact_export, "convert_in_child", stub)
+    monkeypatch.setattr(export_runner, "convert_in_child", stub)
     return calls
 
 
@@ -785,7 +785,7 @@ def test_a_title_past_the_requests_header_bound_still_exports_to_word(client, do
 def test_a_second_export_while_one_converts_answers_429_at_once(client, doc, render_service, monkeypatch, second_fmt):
     import threading
 
-    from cowork.services import artifact_export
+    from cowork.services import export_runner
 
     entered, release = threading.Event(), threading.Event()
 
@@ -794,7 +794,7 @@ def test_a_second_export_while_one_converts_answers_429_at_once(client, doc, ren
         assert release.wait(timeout=10)
         return _converted()
 
-    monkeypatch.setattr(artifact_export, "convert_in_child", held)
+    monkeypatch.setattr(export_runner, "convert_in_child", held)
     answers = []
     first = threading.Thread(target=lambda: answers.append(client.get(_url(doc, "/export?format=docx")).status_code))
     first.start()
@@ -853,12 +853,12 @@ def test_a_conversion_past_its_limits_answers_413_and_renders_nothing(client, do
 
 
 def test_a_failed_conversion_answers_500(client, doc, monkeypatch):
-    from cowork.services import artifact_export, export_runner
+    from cowork.services import export_runner
 
     def broken(**_kwargs):
         raise export_runner.ConversionError("ValueError")
 
-    monkeypatch.setattr(artifact_export, "convert_in_child", broken)
+    monkeypatch.setattr(export_runner, "convert_in_child", broken)
 
     res = client.get(_url(doc, "/export?format=docx"))
 

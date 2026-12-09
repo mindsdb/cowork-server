@@ -798,8 +798,8 @@ class GoCheckAnswer(BaseModel):
     memory_md: str
     #: The skills the session's ``plugin/`` holds, from the Factory built-ins.
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
-    #: True when the user's last received managed settings turn on Claude
-    #: Code's ``disableSideloadFlags``, which makes it exit on
+    #: True when the last managed settings the user received whole turn on
+    #: Claude Code's ``disableSideloadFlags``, which makes it exit on
     #: ``--plugin-dir`` and ``--mcp-config``
     #: (``cowork.factory.otlp_store.sideload_locked``).
     sideload_locked: bool

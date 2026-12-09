@@ -4,7 +4,7 @@ FastAPI backend for [MindsHub Cowork](https://github.com/mindsdb/cowork). Manage
 
 This repo is the **Python backend**. The **frontend** (Electron shell + React SPA) lives in a separate repo: [`mindsdb/cowork`](https://github.com/mindsdb/cowork). They are developed and released independently. At runtime, the frontend spawns `cowork-server` as a local sidecar and communicates over HTTP (`127.0.0.1:26866`).
 
-The local Factory sidecar saves outside edits to Library pages and memory slots as versions. [Library watcher and file limits](FACTORY.md#factory-library)
+The local Factory sidecar saves outside edits to Library pages and memory slots as versions. After the first snapshot, a changed memory slot opens one review card. An observed empty file counts as that first snapshot. A second edit updates the same card in the project where it opened. Removing the file counts as an edit: Revert writes the compared version back, and Keep leaves the file removed. Deleting the project withdraws its card. Keep and Revert require the desktop window’s proof for the displayed revision. Managed slots are watched read-only, and Keep writes only to Cowork’s history. [Library watcher and file limits](FACTORY.md#factory-library)
 
 When the agent list shows a Claude Code agent working without its expected hooks, Factory checks the managed settings in effect for that launch. If the organization blocks Cowork’s hooks, the agent’s permission prompts open in its terminal. Turns during the gap are marked incomplete. Requests reported through telemetry still count toward cost. A valid hook restores full watch.
 

@@ -447,8 +447,10 @@ async def test_a_run_again_of_an_update_agent_updates_the_same_page(api, body, f
         assert (rerun.proposal.flow_agent, rerun.handoff.redo_of) == ("start_work", first)
         # The run again's start line sends it to the same page, as the first agent's did.
         assert rerun.proposal.start_line.endswith(
-            f"Read it with work_item_get for wi_1. Then update Library page {page_id}: read it with library_read, "
-            "and save a new version with library_write, its page_id and the base_version you read."
+            f"and follow them. Then update Library page {page_id}: read it with library_read, "
+            "and save a new version with library_write, its page_id and the base_version you read. "
+            "Before any hand-off, open your Approve or Revise ask for the draft with ask_user, as start-work says. "
+            "After Approve, hand off with step_done."
         )
         assert (await _answer(client, rerun, "start", pick=PICK)).status_code == 200
         second = await _launch(client, rerun.ask_id)

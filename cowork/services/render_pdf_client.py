@@ -31,7 +31,6 @@ import time
 from collections.abc import Callable
 from pathlib import PurePosixPath
 from types import FrameType
-from typing import Literal
 
 import httpx
 from pydantic import ValidationError
@@ -39,7 +38,7 @@ from pypdf import Configuration, PdfReader, apply_configuration
 from pypdf.filters import ASCII85Decode
 from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
 
-from cowork.schemas.artifact_export import ExportPdfSettings, RenderPdfRequest, RenderPdfResult
+from cowork.schemas.artifact_export import ExportPdfSettings, RenderPdfFailed, RenderPdfRequest, RenderPdfResult
 
 logger = logging.getLogger(__name__)
 
@@ -91,24 +90,6 @@ _NO_PDF_IN_TIME = "no PDF arrived within the time budget"
 # Held by the worker thread that reads a PDF until that thread returns. See
 # _read_pdf.
 _READ_LOCK = threading.Lock()
-
-RenderPdfFailureStatus = Literal[413, 422, 502, 503, 504]
-
-
-class RenderPdfFailed(Exception):
-    """No usable PDF came back. ``status`` is what the export route answers.
-
-    The message says why, for the log. It never carries the render service's
-    own text, which the exported page can influence, and neither does its
-    cause: it is raised ``from None``, because httpx, pydantic and pypdf errors
-    quote the bytes they couldn't read, and a log call with ``exc_info``
-    prints the whole chain.
-    """
-
-    def __init__(self, *, status: RenderPdfFailureStatus, reason: str) -> None:
-        super().__init__(reason)
-        self.status = status
-
 
 def pdf_request(*, source_name: str, html: str) -> RenderPdfRequest:
     """The render request for ``html``, the inlined document of ``source_name``.

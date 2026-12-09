@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from typing import NamedTuple
 
+from sqlalchemy import or_
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
@@ -19,10 +20,13 @@ from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.launch_memory import memory_project_path
 from cowork.factory.library import save_body_blob, suspected_writer
+from cowork.factory.memory_slot_files import SlotTooLarge
 from cowork.factory.models import AskRow, MemoryRuleQuote, MemorySlotVersion, PageBlobRow
+from cowork.factory.watched_files import MANAGED_PROJECT_KEY
 from cowork.factory.write_path import startup_sessions, write_transaction, writer_lock
 from cowork.harnesses.memory.registry import MemorySlot
 from cowork.harnesses.memory.store import GlobalMemoryStore, MemoryStore, ProjectMemoryStore
+from cowork.managed import managed_folder
 
 
 def _conflict(detail: str) -> AskError:
@@ -36,6 +40,8 @@ def _head(*, session: Session, key: str, slot: str) -> MemorySlotVersion | None:
 
 
 def _store(*, session: Session, key: str) -> MemoryStore:
+    if key == MANAGED_PROJECT_KEY:
+        raise _conflict("read_only_scope")
     if not key:
         return GlobalMemoryStore(scope=LOCAL_SCOPE)
     path = memory_project_path(session=session, project_id=key)
@@ -49,6 +55,23 @@ def _disk(*, store: MemoryStore, slot: str) -> bytes | None:
         return store.read_version_bytes(slot=MemorySlot(slot), limit=LIBRARY_MAX_BODY_BYTES)
     except (ValueError, OSError) as error:
         raise _conflict("memory_slot_unreadable") from error
+
+
+def unversionable(error: AskError) -> bool:
+    """The file holds bytes Cowork can't record or show: too large, or not UTF-8 text."""
+    return (error.body.get("detail") == "memory_slot_unreadable"
+            and isinstance(error.__cause__, (SlotTooLarge, UnicodeDecodeError)))
+
+
+def _slot_disk(*, session: Session, key: str, slot: str) -> bytes | None:
+    if key != MANAGED_PROJECT_KEY:
+        return _disk(store=_store(session=session, key=key), slot=slot)
+    managed = managed_folder()
+    if managed is None:
+        raise _conflict("memory_slot_unavailable")
+    # Pin the managed root as well as memory/ and the named leaf. This read never creates a lock or file.
+    reader = MemoryStore(managed.memory_dir, nofollow_base=managed.root, nofollow_tail=("memory",))
+    return _disk(store=reader, slot=slot)
 
 
 def _disk_hash(body: bytes | None) -> str:
@@ -69,8 +92,10 @@ def _version(
 ) -> MemorySlotVersion:
     if body is not None and len(body) > LIBRARY_MAX_BODY_BYTES:
         raise _conflict("memory_slot_too_large")
+    if outside_edit:
+        _slot_text(body=body)
     actor = {"kind": "user", "id": ask.user_id} if ask else {"kind": "external"}
-    if outside_edit and key and body is not None and (owner := factory_owner_user_id()):
+    if outside_edit and key and key != MANAGED_PROJECT_KEY and body is not None and (owner := factory_owner_user_id()):
         candidate = suspected_writer(session=session, owner_user_id=owner, project_id=key)
         if candidate is not None:
             actor["id"] = candidate
@@ -80,9 +105,18 @@ def _version(
         actor=actor,
         ask_id=ask.ask_id if ask else None, created_at=at, publish_from=publish_from, restored_from=restored_from,
     )
+    if prior is not None and body is None and ask is None:
+        from cowork.factory.memory_change_asks import REMOVED_SLOT
+
+        # The empty blob stands for the missing file. A Revert restores the comparison version.
+        version.summary = REMOVED_SLOT
     session.flush()
     session.add(version)
     session.flush()
+    if outside_edit and prior is not None:
+        from cowork.factory.memory_change_versions import open_external_version
+
+        open_external_version(session=session, external=version)
     return version
 
 
@@ -110,27 +144,39 @@ def _publish(*, session: Session, head: MemorySlotVersion, store: MemoryStore) -
     session.flush()
 
 
+def _revert_pending(*, session: Session, key: str, slot: str) -> bool:
+    from cowork.factory.memory_change_asks import open_slot_card
+
+    row = open_slot_card(session=session, owner=factory_owner_user_id(), key=key, slot=slot)
+    return bool(row and row.memory_change.get("pending_revert_at"))
+
+
 def _baseline(*, session: Session, key: str, slot: str, at: datetime) -> tuple[MemorySlotVersion, bytes | None]:
     store = _store(session=session, key=key)
     head = _head(session=session, key=key, slot=slot)
-    if head is not None and head.publish_from is not None:
+    # A staged Revert may already have written its bytes. Its retry, the watcher or startup finishes it
+    # first, so a Save or Undo never records Cowork's restore as an outside edit or drops the decision.
+    if (head is not None and head.publish_from is not None) or _revert_pending(session=session, key=key, slot=slot):
         raise _conflict("memory_publication_pending")
     body = _disk(store=store, slot=slot)
-    if head is None or sha256(body or b"").hexdigest() != head.sha256:
+    if head is None or _slot_differs(head=head, body=body):
         head = _version(session=session, key=key, slot=slot, prior=head, body=body, at=at, outside_edit=True)
     return head, body
 
 
-def changed_slot_file(*, session: Session, key: str, slot: str) -> tuple[MemorySlotVersion | None, bytes] | None:
-    """Read one named slot. Ignore a missing file and defer a pending card to its own recovery."""
+def _slot_differs(*, head: MemorySlotVersion, body: bytes | None) -> bool:
+    from cowork.factory.memory_change_asks import slot_removed
+
+    return (body is None) != slot_removed(head) or sha256(body or b"").hexdigest() != head.sha256
+
+
+def changed_slot_file(*, session: Session, key: str, slot: str) -> tuple[MemorySlotVersion | None, bytes | None] | None:
+    """A file Cowork has never recorded needs attention only once it exists."""
     head = _head(session=session, key=key, slot=slot)
     if head is not None and head.publish_from is not None:
         return None
-    body = _disk(store=_store(session=session, key=key), slot=slot)
-    # Desktop setup creates empty global slot files on first use.
-    if body is None or (head is None and not key and not body):
-        return None
-    if head is not None and sha256(body).hexdigest() == head.sha256:
+    body = _slot_disk(session=session, key=key, slot=slot)
+    if (body is None and head is None) or (head is not None and not _slot_differs(head=head, body=body)):
         return None
     _slot_text(body=body)
     return head, body
@@ -138,11 +184,17 @@ def changed_slot_file(*, session: Session, key: str, slot: str) -> tuple[MemoryS
 
 def capture_slot_file(*, session: Session, key: str, slot: str) -> None:
     """Recheck under the same writer transaction as Save and Undo before appending a version."""
-    change = changed_slot_file(session=session, key=key, slot=slot)
-    if change is None:
+    from cowork.factory.memory_change_asks import open_slot_card
+    from cowork.factory.memory_change_versions import finish_pending_revert
+
+    row = open_slot_card(session=session, owner=factory_owner_user_id(), key=key, slot=slot)
+    if row and row.memory_change.get("pending_revert_at"):
+        # A previous publication may already have replaced the file before SQLite rolled back.
+        finish_pending_revert(session=session, row=row)
         return
-    head, body = change
-    _version(session=session, key=key, slot=slot, prior=head, body=body, at=datetime.now(UTC), outside_edit=True)
+    if change := changed_slot_file(session=session, key=key, slot=slot):
+        head, body = change
+        _version(session=session, key=key, slot=slot, prior=head, body=body, at=datetime.now(UTC), outside_edit=True)
 
 
 class _Entry(NamedTuple):
@@ -270,6 +322,9 @@ def blocked_rule_undos(*, session: Session, ask_ids: list[str]) -> set[str]:
     if not ask_ids:
         return set()
     saved, later, restore = (aliased(MemorySlotVersion) for _ in range(3))
+    kept = select(AskRow.ask_id).where(
+        AskRow.ask_id == later.ask_id, AskRow.kind == "memory_change", AskRow.decision == "keep",
+    ).correlate(later).exists()
     restored = select(restore.version).where(
         restore.ask_id == later.ask_id, restore.project_key == later.project_key, restore.slot == later.slot,
         restore.restored_from.is_not(None), restore.publish_from.is_(None),
@@ -277,7 +332,7 @@ def blocked_rule_undos(*, session: Session, ask_ids: list[str]) -> set[str]:
     return set(session.exec(select(saved.ask_id).distinct().join(later,
         (later.project_key == saved.project_key) & (later.slot == saved.slot) & (later.version > saved.version)
     ).where(saved.ask_id.in_(ask_ids), saved.restored_from.is_(None), later.ask_id != saved.ask_id,
-            later.restored_from.is_(None), ~restored)).all())
+            or_(kept, later.restored_from.is_(None) & ~restored))).all())
 
 
 def undo_rule_items(*, session: Session, db_uri: str, ask: AskRow, at: datetime) -> None:
@@ -348,6 +403,8 @@ def _reconcile_files(*, session: Session, ask_id: str) -> None:
 
 def _reopen_conflict(*, session: Session, row: AskRow) -> None:
     """Compensate partial publication, preserving outside edits, and return the card to review."""
+    from cowork.factory.memory_change_asks import rebind_compensated_change
+
     pending = _pending_versions(session=session, ask_id=row.ask_id)
     with _slot_writers(session=session, pending=pending) as slots:
         for version, store in slots:
@@ -361,8 +418,11 @@ def _reopen_conflict(*, session: Session, row: AskRow) -> None:
                 body = _disk(store=store, slot=slot)
                 if _disk_hash(body) != _disk_hash(original):
                     raise _conflict("memory_slot_changed")
-            _version(session=session, key=version.project_key, slot=version.slot, prior=version,
-                     body=body, at=datetime.now(UTC), outside_edit=current not in (version.sha256, version.publish_from))
+            outside = current not in (version.sha256, version.publish_from)
+            recovered = _version(session=session, key=version.project_key, slot=version.slot, prior=version,
+                                 body=body, at=datetime.now(UTC), outside_edit=outside)
+            if not outside:
+                rebind_compensated_change(session=session, owner=row.user_id, recovered=recovered)
     # Unapplied versions remain in history but cannot own an Undo or block an older card.
     for version in session.exec(select(MemorySlotVersion).where(MemorySlotVersion.ask_id == row.ask_id)):
         version.summary = f"Superseded decision for {row.ask_id}"
@@ -406,12 +466,14 @@ def _prepare_publication(*, session: Session, ask_id: str) -> bool:
 
 
 def _publish_decision(*, session: Session, ask_id: str) -> AskRow | None:
+    from cowork.factory.memory_change_asks import supersede_memory_change
     from cowork.factory.rule_decisions import finish_publication
 
     pending = _pending_versions(session=session, ask_id=ask_id)
     with _slot_writers(session=session, pending=pending) as slots:
         for version, store in slots:
             _publish(session=session, head=version, store=store)
+            supersede_memory_change(session=session, version=version)
         row = session.get(AskRow, ask_id)
         if row is not None and pending:
             finish_publication(session=session, row=row, restoring=pending[0].restored_from is not None)
@@ -448,3 +510,6 @@ def recover_pending_rule_slots(*, db_uri: str) -> None:
                 logging.getLogger(__name__).warning(
                     "Deferred pending memory card publication", extra={"error_class": type(error).__name__},
                 )
+        from cowork.factory.memory_change_versions import recover_pending_reverts
+
+        recover_pending_reverts(reader=reader, writer=writer)

@@ -60,19 +60,24 @@ def test_registered_slots_cover_new_files_and_keep_exact_bytes_once(slots):
     (tier / "rules.md").write_bytes(b"Edit while quit\r\n")
     MemoryLayout(memory_root=global_tier).ensure_layout([])
     capture_outside_slots(db_uri=uri)
-    assert all(v[0] == project for v in _history(uri=uri))
+    assert [(v[1], v[3]) for v in _history(uri=uri) if v[0] == ""] == [
+        ("lessons", b""), ("profile", b""), ("rules", b""),
+    ]
     (global_tier / "profile.md").write_bytes(b"Profile")
     for _ in range(2):
         capture_outside_slots(db_uri=uri)
     external = {"kind": "external"}
     assert _history(uri=uri) == [
-        ("", "profile", 1, b"Profile", external),
+        ("", "lessons", 1, b"", external),
+        ("", "profile", 1, b"", external),
+        ("", "profile", 2, b"Profile", external),
+        ("", "rules", 1, b"", external),
         (project, "rules", 1, b"First\r\n", external),
         (project, "rules", 2, b"Edit while quit\r\n", external),
     ]
     (global_tier / "profile.md").write_bytes(b"")
     check_memory_slot(db_uri=uri, project_key="", slot="profile")
-    assert _history(uri=uri)[1] == ("", "profile", 2, b"", external)
+    assert _history(uri=uri)[3] == ("", "profile", 3, b"", external)
 
 
 @pytest.mark.parametrize("link", ["global-tier", "project-ancestor", "slot"])

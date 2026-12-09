@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from pathlib import Path
@@ -206,6 +207,27 @@ def _error(*, request_id: int | str | None, code: int, message: str) -> bytes:
     return json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}).encode()
 
 
+def _stdio_messages[Parsed](
+    *, source: BinaryIO, write: Callable[[bytes], None], parse: Callable[[bytes], Parsed],
+) -> Iterator[Parsed]:
+    """Each newline-framed stdio message, as ``parse`` reads it, until stdin closes. A message over
+    ``MAX_MESSAGE_BYTES`` is read to its end and answered ``MCP message is too large``, and one ``parse`` refuses
+    is answered ``Invalid JSON``; neither is yielded."""
+    while line := source.readline(MAX_MESSAGE_BYTES + 2):
+        body = line.removesuffix(b"\n").removesuffix(b"\r")
+        if len(body) > MAX_MESSAGE_BYTES:
+            while line and not line.endswith(b"\n"):
+                line = source.readline(MAX_MESSAGE_BYTES + 2)
+            write(_error(request_id=None, code=-32600, message="MCP message is too large"))
+            continue
+        try:
+            message = parse(body)
+        except (ValueError, RecursionError):
+            write(_error(request_id=None, code=-32700, message="Invalid JSON"))
+            continue
+        yield message
+
+
 def initialize_result(*, requested: object) -> dict:
     """The ``initialize`` answer of Cowork's MCP servers: the client's protocol version when it is one of
     ``PROTOCOL_VERSIONS``, else the newest."""
@@ -224,21 +246,10 @@ def serve_without_session(*, source: BinaryIO, output: BinaryIO) -> None:
         output.write(result + b"\n")
         output.flush()
 
-    while line := source.readline(MAX_MESSAGE_BYTES + 2):
-        body = line.removesuffix(b"\n").removesuffix(b"\r")
-        if len(body) > MAX_MESSAGE_BYTES:
-            while line and not line.endswith(b"\n"):
-                line = source.readline(MAX_MESSAGE_BYTES + 2)
-            write(_error(request_id=None, code=-32600, message="MCP message is too large"))
-            continue
-        try:
-            data = json.loads(body)
-        except (ValueError, RecursionError):
-            write(_error(request_id=None, code=-32700, message="Invalid JSON"))
-            continue
+    for data in _stdio_messages(source=source, write=write, parse=json.loads):
         fields = data if isinstance(data, dict) else {}
-        # A notification, or a response to a request this server never sent, gets no reply.
-        if "id" not in fields:
+        # A notification gets no reply, and neither does a response: this server sends no requests.
+        if "id" not in fields or "result" in fields or "error" in fields:
             continue
         request_id = fields["id"] if type(fields["id"]) in (int, str) else None
         params = fields.get("params")
@@ -393,19 +404,8 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
 
     # Cancellations must reach the sidecar even when every ordinary slot holds a question.
     with ThreadPoolExecutor(max_workers=MAX_IN_FLIGHT) as workers, ThreadPoolExecutor(max_workers=1) as control:
-        while line := source.readline(MAX_MESSAGE_BYTES + 2):
+        for message in _stdio_messages(source=source, write=write, parse=lambda body: Message(body=body)):
             deadline = time.monotonic() + CONNECT_SECONDS
-            body = line.removesuffix(b"\n").removesuffix(b"\r")
-            if len(body) > MAX_MESSAGE_BYTES:
-                while line and not line.endswith(b"\n"):
-                    line = source.readline(MAX_MESSAGE_BYTES + 2)
-                write(_error(request_id=None, code=-32600, message="MCP message is too large"))
-                continue
-            try:
-                message = Message(body=body)
-            except (ValueError, RecursionError):
-                write(_error(request_id=None, code=-32700, message="Invalid JSON"))
-                continue
             if message.cancel_id is not None:
                 with pending_lock:
                     target = pending.get(message.cancel_id)

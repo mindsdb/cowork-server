@@ -459,7 +459,24 @@ NO_SESSION_EXCHANGE = [
          "serverInfo": {"name": "cowork", "version": "1"},
      }}),
     (b"{not json", {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON"}}),
+    # This server sends no requests, so a response from the client gets no reply.
+    (b'{"jsonrpc":"2.0","id":6,"result":{}}', None),
+    (b'{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found"}}', None),
+    (b'{"jsonrpc":"2.0","id":8,"method":"ping"}', {"jsonrpc": "2.0", "id": 8, "result": {}}),
 ]
+
+
+def test_both_bridges_read_stdio_through_one_framing_reader(monkeypatch):
+    """A message over the cap is read to its end and refused, a body that isn't JSON is refused, and reading
+    goes on with the next line."""
+    monkeypatch.setattr(mcp_bridge, "MAX_MESSAGE_BYTES", 16)
+    written = []
+    source = io.BytesIO(b'{"id":1}\r\n' + b"x" * 50 + b"\n" + b"{not json\n" + b'{"id":2}')
+    messages = list(mcp_bridge._stdio_messages(source=source, write=written.append, parse=json.loads))
+    assert messages == [{"id": 1}, {"id": 2}]
+    assert [json.loads(answer)["error"] for answer in written] == [
+        {"code": -32600, "message": "MCP message is too large"}, {"code": -32700, "message": "Invalid JSON"},
+    ]
 
 
 @pytest.mark.parametrize("named", [None, ""])
