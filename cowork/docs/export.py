@@ -18,7 +18,7 @@ from cowork.common.paths import PinnedDir
 from cowork.services import artifact_export
 
 from .markdown import blocks_to_markdown, doc_to_markdown
-from .model import Doc, DocError, find_tab, normalize_block
+from .model import LIST_TYPES, Doc, DocError, find_tab, normalize_block
 from .render import PDF_CSS, blocks_html, chart_rows, doc_html, export_body_html
 
 MEDIA_TYPES = {
@@ -91,10 +91,13 @@ def clipboard(tab_id: str, raw_blocks: list, load: Callable[[], Doc]) -> tuple[s
 
     The editor sends the blocks as it shows them (a selection's edge blocks cut
     to the selected text, text not saved yet), so they are rendered as sent,
-    not read from the doc. A chart drawn from a table gets the table's data
-    written in, so the copy reads on its own; ``load`` reads the doc only for
-    that. The HTML is the Word export's: no editor classes, a chart as its
-    table. Raises DocError for a malformed block or an unknown tab.
+    not read from the doc. The copy reads on its own: a chart drawn from a
+    table gets the table's data written in (``load`` reads the doc, or the
+    version shown, only for that), a list cut mid-way starts at its first
+    level, an agent's placeholder is left out, and the HTML keeps web images,
+    not paths beside the doc. The HTML is otherwise the Word export's: no
+    editor classes, a chart as its table. Raises DocError for a malformed block
+    or an unknown tab.
     """
     blocks = []
     for n, raw in enumerate(raw_blocks):
@@ -103,6 +106,8 @@ def clipboard(tab_id: str, raw_blocks: list, load: Callable[[], Doc]) -> tuple[s
         except (TypeError, AttributeError, ValueError) as exc:
             # A field of the wrong shape is the caller's to fix, not a server error.
             raise DocError("bad_block", f"block {n}: a field has the wrong type or shape ({exc}).") from exc
+    blocks = [b for b in blocks if b["type"] != "pending"]
+    _start_lists_at_the_top(blocks)
     if any(b["type"] == "chart" and b.get("source") for b in blocks):
         saved = find_tab(load(), tab_id)
         # The sent blocks stand in for their saved selves, so a chart finds a
@@ -110,7 +115,21 @@ def clipboard(tab_id: str, raw_blocks: list, load: Callable[[], Doc]) -> tuple[s
         sent = {b["id"]: b for b in blocks}
         tab = {**saved, "blocks": [sent.pop(b["id"], b) for b in saved["blocks"]] + list(sent.values())}
         blocks = [_with_chart_data(tab, b) for b in blocks]
-    return blocks_to_markdown(blocks).rstrip("\n"), blocks_html({"blocks": blocks}, blocks, rich=False, highlight=False)
+    html_ = blocks_html({"blocks": blocks}, blocks, rich=False, highlight=False, images="web")
+    return blocks_to_markdown(blocks).rstrip("\n"), html_
+
+
+def _start_lists_at_the_top(blocks: list[dict]) -> None:
+    """A list item is at most one level below the one before it, and a list's
+    first item at the top: Markdown reads a first item indented by four spaces
+    as code, and HTML cannot nest a list in an item that is not there."""
+    prev = -1
+    for b in blocks:
+        if b["type"] in LIST_TYPES:
+            b["indent"] = min(b.get("indent", 0), prev + 1)
+            prev = b["indent"]
+        else:
+            prev = -1
 
 
 def _with_chart_data(tab: dict, b: dict) -> dict:

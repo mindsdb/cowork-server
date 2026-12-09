@@ -375,6 +375,8 @@ async def export_doc(
 class _ClipboardBody(BaseModel):
     tab: str = Field(max_length=100)
     blocks: list[dict[str, Any]] = Field(min_length=1, max_length=MAX_BLOCKS_PER_TAB)
+    # The version the editor shows, when it shows an earlier one.
+    rev: int | None = None
 
 
 @router.post("/{project_ref}/{artifact_id}/clipboard")
@@ -385,7 +387,8 @@ async def doc_clipboard(
     writes them, so the editor keeps no copy of the format. A reader may copy too."""
     _source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=False)
     try:
-        markdown, html = await run_efs(partial(clipboard, body.tab, body.blocks, partial(load_doc, folder)), scope=scope)
+        load = partial(read_version, folder, body.rev) if body.rev is not None else partial(load_doc, folder)
+        markdown, html = await run_efs(partial(clipboard, body.tab, body.blocks, load), scope=scope)
     except DocError as err:
         raise _doc_error(err) from err
     return {"markdown": markdown, "html": html}

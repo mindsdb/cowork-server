@@ -1350,13 +1350,50 @@ def test_clipboard_draws_a_chart_from_a_source_table_left_out_of_the_copy(client
     assert '"x": ["Backend", "Design"]' in got["markdown"] and "source" not in got["markdown"]
 
 
+def _no_doc():
+    raise AssertionError("the doc was read")
+
+
 def test_clipboard_reads_the_doc_only_for_a_chart_drawn_from_a_table():
     from cowork.docs.export import clipboard
 
-    def load():
-        raise AssertionError("the doc was read")
+    assert clipboard("t_1", [{"id": "b_1", "type": "paragraph", "text": "Hi"}], _no_doc) == ("Hi", "<p>Hi</p>")
 
-    assert clipboard("t_1", [{"id": "b_1", "type": "paragraph", "text": "Hi"}], load) == ("Hi", "<p>Hi</p>")
+
+def test_clipboard_starts_a_list_cut_mid_way_at_its_first_level():
+    from cowork.docs.export import clipboard
+
+    sent = [{"id": "b_1", "type": "bullet", "indent": 2, "text": "deep"},
+            {"id": "b_2", "type": "bullet", "indent": 3, "text": "deeper"},
+            {"id": "b_3", "type": "bullet", "indent": 0, "text": "top"}]
+    markdown, html = clipboard("t_1", sent, _no_doc)
+    assert markdown == "- deep\n  - deeper\n- top"
+    assert html.count("<ul>") == html.count("</ul>") == 2 and html.count("<li>") == html.count("</li>") == 3
+
+
+def test_clipboard_keeps_web_images_and_gives_the_words_of_one_beside_the_doc():
+    from cowork.docs.export import clipboard
+
+    sent = [{"id": "b_1", "type": "image", "src": "https://example.org/a.png", "alt": "web"},
+            {"id": "b_2", "type": "image", "src": "images/b.png", "alt": "local"}]
+    _markdown, html = clipboard("t_1", sent, _no_doc)
+    assert "<img src='https://example.org/a.png'" in html
+    assert "images/b.png" not in html and "<em>local</em>" in html
+
+
+def test_clipboard_leaves_out_an_agent_placeholder():
+    from cowork.docs.export import clipboard
+
+    sent = [{"id": "b_1", "type": "paragraph", "text": "Hi"}, {"id": "b_2", "type": "pending", "intent": "a table"}]
+    assert clipboard("t_1", sent, _no_doc) == ("Hi", "<p>Hi</p>")
+
+
+def test_clipboard_reads_a_chart_table_from_the_version_shown(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": tab["blocks"][1]["id"], "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart], "rev": 999})
+    assert res.status_code in (404, 422) and "version" in res.text
 
 
 @pytest.mark.parametrize("blocks", [
