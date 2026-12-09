@@ -72,6 +72,7 @@ from cowork.services.artifact_export import (
     ExportSource,
     export_primary_file,
     export_slot,
+    metadata_is_deck,
     org_export_refused,
     primary_export_source,
 )
@@ -753,6 +754,10 @@ async def _current_capabilities(
     # The export route needs `artifact.manage` too, so it offers nothing here.
     if not can_edit and "exportFormats" in capabilities:
         current["exportFormats"] = []
+    # A deck's PowerPoint and Google Slides run a turn in its task; printing
+    # to PDF needs nothing beyond the preview.
+    if not can_address and "deckExports" in capabilities:
+        current["deckExports"] = [f for f in capabilities["deckExports"] if f == "pdf"]
     return current
 
 
@@ -794,7 +799,7 @@ def _workspace_state(
     export_source = (
         primary_export_source(folder=folder, metadata=metadata)
         if with_export
-        else ExportSource(source_name="", is_backend=False)
+        else ExportSource(source_name="", is_backend=False, is_deck=metadata_is_deck(metadata))
     )
     return _WorkspaceState(result, repair, export_source)
 

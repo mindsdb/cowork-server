@@ -141,6 +141,9 @@ class ArtifactMetadata(BaseModel):
     type: LenientStr = None
     primary: LenientStr = None
     display: Annotated[str | None, BeforeValidator(_display)] = None
+    # anton's generate_artifact sets it when the build was a slide deck. Only a
+    # JSON true counts: a hand-edited "yes" or 1 reads as not a deck.
+    presentation: Annotated[bool, BeforeValidator(lambda value: value is True)] = False
     port: LenientPort = None
     datasources: Annotated[list[DatasourceRef], BeforeValidator(_datasource_items)] = []
     provenance: Annotated[list[ProvenanceEntry | None], BeforeValidator(_provenance_items)] = []

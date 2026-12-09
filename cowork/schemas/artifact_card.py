@@ -49,6 +49,8 @@ class ArtifactCard(BaseModel):
     # (metadata.json `display`, artifact_metadata.INLINE_DISPLAYS); set only
     # then, so other cards carry no key.
     display: str | None = None
+    # True for a slide deck (metadata.json `presentation`); set only then.
+    presentation: bool | None = None
     # On an inline or widget card, the primary's revision the card shows: the head
     # revision while it still matches the file. Set only then.
     revision_id: str | None = None
