@@ -34,6 +34,11 @@ def session_boundary(row: type[FactoryEventRow]) -> ColumnElement[bool]:
     )
 
 
+def opened_the_trust_step(*, launch: FactoryEventRow) -> bool:
+    """Whether ``launch`` opened a Codex tab's trust step (``SessionLaunchingData.trust_step``)."""
+    return launch.harness == "codex_tab" and launch.data.get("trust_step") is True
+
+
 def _launch_is_active() -> ColumnElement[bool]:
     later = aliased(FactoryEventRow)
     later_boundary = select(later.seq).where(
@@ -106,17 +111,19 @@ def ended_by_user_in_transaction(*, session: Session, launch: FactoryEventRow) -
     ).limit(1)).first() is not None
 
 
-def open_hosted_launches_in_transaction(*, session: Session, user_id: str, harness: str) -> list[FactoryEventRow]:
-    """The user's open launcher launches of ``harness`` whose session has a
-    hosted-tab row of the same user and harness, oldest first, read in the
-    caller's transaction. Each is its session's newest launch, since a later
-    launch is a boundary that closes it."""
+def open_hosted_launches_in_transaction(
+    *, session: Session, user_id: str, harnesses: Collection[str],
+) -> list[FactoryEventRow]:
+    """The user's open launcher launches of one of ``harnesses`` whose session
+    has a hosted-tab row of the same user and harness, oldest first, read in
+    the caller's transaction. Each is its session's newest launch, since a
+    later launch is a boundary that closes it."""
     # An alias, so the closed-tab check in ``_launch_is_active`` keeps its own FROM.
     tab = aliased(FactoryHostedTab)
     return list(session.exec(select(FactoryEventRow).join(tab, and_(
-        tab.tab_id == FactoryEventRow.session_id, tab.user_id == user_id, tab.harness == harness,
+        tab.tab_id == FactoryEventRow.session_id, tab.user_id == user_id, tab.harness == FactoryEventRow.harness,
     )).where(
-        FactoryEventRow.user_id == user_id, FactoryEventRow.harness == harness,
+        FactoryEventRow.user_id == user_id, col(FactoryEventRow.harness).in_(tuple(harnesses)),
         FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
         _launch_is_active(),
     ).order_by(col(FactoryEventRow.seq))).all())

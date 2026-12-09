@@ -16,7 +16,7 @@ from cowork.coding.reasoning import advertised_levels
 from cowork.common.settings.user_settings import Provider, inference_api_key_str
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.ask_records import Harness
-from cowork.factory.contract import MODEL_ID_PATTERN, ClaudeStartEffort, StartHarness
+from cowork.factory.contract import MODEL_ID_PATTERN, ClaudeStartEffort, CodexEffort, StartHarness
 from cowork.factory.events import HarnessPick
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS, DefaultFamily, KindOfWorkPick, KindPickWrite, StartPrefill
 from cowork.factory.models import KindOfWorkRow, KindOfWorkSeedRow, UserDefaultPickRow
@@ -162,6 +162,8 @@ def resolve_start_prefill(
         if pick.harness == "claude_code":
             return pick.launch_mode == "own_login" and (pick.effort is None or pick.effort in get_args(ClaudeStartEffort))
         if pick.harness == "codex_engine" and not engine_efforts.offers(pick.model, pick.effort):
+            return False
+        if pick.harness == "codex_tab" and pick.effort is not None and pick.effort not in get_args(CodexEffort):
             return False
         return pick.launch_mode is None and not pick.ultracode
 

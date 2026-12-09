@@ -8,7 +8,7 @@ from sqlmodel import Session, col, select
 from cowork.coding.contracts import PermissionMode, ReasoningEffort
 from cowork.factory.ask_broker import reopen_launch_ask
 from cowork.factory.ask_records import Proposal
-from cowork.factory.contract import ClaudeStartEffort, FirstAgent, ModelId, StartHarness
+from cowork.factory.contract import ClaudeStartEffort, CodexEffort, FirstAgent, ModelId, StartHarness
 from cowork.factory.go_records import GoPick
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
@@ -39,9 +39,11 @@ class FactoryStartPick(BaseModel):
     def validate_harness_pick(self) -> "FactoryStartPick":
         if self.harness == "claude_code" and self.effort is not None and self.effort not in get_args(ClaudeStartEffort):
             raise ValueError("Unsupported Claude effort")
-        if self.harness == "codex_engine" and self.ultracode:
+        if self.harness == "codex_tab" and self.effort is not None and self.effort not in get_args(CodexEffort):
+            raise ValueError("Unsupported Codex effort")
+        if self.harness in ("codex_engine", "codex_tab") and self.ultracode:
             raise ValueError("Ultracode is a Claude setting")
-        if self.harness == "claude_code" and self.engine_permission_mode is not None:
+        if self.harness != "codex_engine" and self.engine_permission_mode is not None:
             raise ValueError("The engine permission mode is a Codex engine setting")
         return self
 
@@ -51,7 +53,8 @@ class FactoryStartPick(BaseModel):
 
     def go_pick(self, *, flow_agent: FlowAgent) -> GoPick:
         """The go this click records for ``flow_agent``. Ask in the Inbox starts Claude Code with
-        ``--permission-mode default``; the go records the Codex engine's mode as the ask showed it."""
+        ``--permission-mode default`` and a Codex tab with its Codex recommendation, which desktop main
+        builds; the go records the Codex engine's mode as the ask showed it."""
         return GoPick(
             flow_agent=flow_agent, harness=self.harness, launch_mode=self.launch_mode, model=self.model,
             effort=self.effort, ultracode=self.ultracode, mode="manual",

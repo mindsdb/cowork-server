@@ -22,7 +22,9 @@ from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryLaunchCancellation, FactoryWorkItemRow, LibraryPageRow, PageVersionRow,
 )
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import active_launch_in_transaction, last_launch_state_in_transaction, session_boundary
+from cowork.factory.session_launches import (
+    active_launch_in_transaction, last_launch_state_in_transaction, opened_the_trust_step, session_boundary,
+)
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, work_item_row_id
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, report_agent_step
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -432,6 +434,9 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
         return
     subject = last_launch_state_in_transaction(session=session, session_id=event.session_id)
     if not subject or subject[0].harness != event.harness or subject[0].data["flow_agent"] != item.flow_step:
+        return
+    if opened_the_trust_step(launch=subject[0]):
+        # Codex's trust step ran no agent yet: the user's Start again starts it.
         return
     asks = _subject_asks(item=item, subject_session_id=event.session_id)
     for gate in session.exec(asks).all():

@@ -196,7 +196,7 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "session_id": session, "launch_seq": launch.seq, "name": "start-work-1", "flow_agent": "start_work",
             "work_item_id": store.work_item_id, "harness": "claude_code", "launch_mode": "own_login",
             "model": "claude-opus-5-5", "effort": "xhigh", "ultracode": True, "mode": "manual",
-            "permission_mode": None, "start_line": START_LINE, "memory_md": answer["memory_md"],
+            "permission_mode": None, "ask_first": False, "start_line": START_LINE, "memory_md": answer["memory_md"],
             "plugin_skills": [{
                 "name": name,
                 "markdown": (launches.BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
@@ -384,7 +384,7 @@ async def test_no_recorded_go_answers_404_and_writes_nothing(store, case):
 @pytest.mark.parametrize(("pick", "go_by", "detail"), [
     (PICK, "auto", "go_auto_own_login"),
     (PICK.model_copy(update={"launch_mode": None}), "auto", "go_auto_own_login"),
-    (PICK.model_copy(update={"harness": "codex_tab", "launch_mode": None}), "click", "go_unsupported"),
+    (PICK.model_copy(update={"harness": "codex_tab", "launch_mode": None, "ultracode": False}), "click", "go_unsupported"),
     (PICK.model_copy(update={"launch_mode": "mindshub"}), "click", "go_unsupported"),
     (PICK.model_copy(update={"launch_mode": "mindshub"}), "auto", "go_unsupported"),
 ], ids=["auto_own_login", "auto_no_launch_mode", "codex_tab", "mindshub_click", "mindshub_auto"])

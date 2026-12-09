@@ -16,7 +16,7 @@ from sqlmodel import Session
 
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.ask_broker import settle_in_transaction
-from cowork.factory.ask_records import Ask, Harness, ask_from_row
+from cowork.factory.ask_records import Ask, Harness, ask_from_row, harness_offers
 from cowork.factory.contract import ModelId, PermissionModeFlag
 from cowork.factory.events import Effort, HarnessPick, MemoryLevel
 from cowork.factory.models import AskRow
@@ -67,6 +67,12 @@ class GoPick(BaseModel):
             raise ValueError("the engine permission mode is a Codex engine setting")
         if self.ask_first and self.harness == "claude_code" and self.permission_mode != "default":
             raise ValueError("Ask in the Inbox starts Claude Code in its default permission mode")
+        # A Codex tab passes Codex's own flags: Ask in the Inbox picks its Codex recommendation in desktop main.
+        if self.harness == "codex_tab" and (
+            self.launch_mode is not None or self.permission_mode is not None or self.ultracode
+            or not harness_offers(harness="codex_tab", effort=self.effort)
+        ):
+            raise ValueError("a Codex tab takes a Codex effort and no launch mode, Claude permission flag or Ultracode")
         return self
 
 

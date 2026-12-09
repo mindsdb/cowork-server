@@ -46,7 +46,7 @@ def ask(agent, ask_kind="permission", source="hook", ask_id="a", **data):
     return agent.apply("ask.opened", source, kind=ask_kind, ask_id=ask_id, **data)
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex_engine"])
+@pytest.mark.parametrize("harness", ["claude_code", "codex_engine", "codex_tab"])
 def test_only_the_launch_source_can_introduce_a_session(harness):
     agent = Agent(harness)
     agent.row = None
@@ -57,7 +57,7 @@ def test_only_the_launch_source_can_introduce_a_session(harness):
     assert (row.state, row.group, row.line_code) == ("starting", "working", "starting")
 
 
-@pytest.mark.parametrize("harness", ["anton", "codex_tab"])
+@pytest.mark.parametrize("harness", ["anton"])
 def test_other_harnesses_are_ignored(harness):
     assert Agent(harness).row is None
 

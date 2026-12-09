@@ -15,7 +15,7 @@ from pydantic import (
     AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError, computed_field, model_validator,
 )
 
-from cowork.factory.contract import LaunchFailedReason, SessionState
+from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState
 from cowork.factory.events import (
     END_AGENT_REASON,
     ENGINE_INTERRUPTION_REASONS,
@@ -33,7 +33,7 @@ _PERMISSION_MODE = re.compile(r"[A-Za-z][A-Za-z_-]{0,39}")
 StateGroup = Literal["needs_you", "working", "idle", "stopped", "ended"]
 #: The harnesses a launch makes an agent row for: ``_launch`` refuses the rest,
 #: so the Agents list's harness filter covers every row.
-AgentHarness = Literal["claude_code", "codex_engine"]
+AgentHarness = Literal["claude_code", "codex_engine", "codex_tab"]
 WatchLevel = Literal["full", "agent_list", "none"]
 WatchCause = Literal[
     "trust_declined", "sidecar_restarted", "managed_hooks_only", "all_hooks_off", "agent_view_disabled", "no_hooks",
@@ -137,7 +137,7 @@ class SessionRow(BaseModel):
     @computed_field
     @property
     def watch_codes(self) -> list[WatchCode]:
-        if self.harness == "claude_code" and self.watch_level != "full":
+        if self.harness in HOSTED_HARNESSES and self.watch_level != "full":
             codes: list[WatchCode] = ["asks_in_terminal", "chat_unavailable"]
             if self.watch_level == "none":
                 codes.append("cost_unavailable")
@@ -184,6 +184,9 @@ class SessionProjection(SessionRow):
     launched_at: AwareDatetime
     relaunched: bool = False
     awaiting_relaunch_start: bool = False
+    #: The launch opened a Codex tab's trust step. Its process's exit leaves
+    #: the agent Stopped for the user's Start again, never Failed or Done.
+    trust_step: bool = Field(default=False, exclude_if=lambda value: not value)
     conversation_had_turn: bool = False
     #: Claude's StopFailure ends a turn but leaves its process available for /exit.
     failed_in_hook: bool = False
@@ -279,7 +282,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         return previous
     # The optional nested launch/metrics snapshot may be truncated in old
     # events. The launcher's stable identity and picks precede that payload.
-    fields = ("name", "flow_agent", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch")
+    fields = ("name", "flow_agent", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "trust_step")
     launch_fields = {key: event.data[key] for key in fields if key in event.data}
     if isinstance(launch_fields.get("name"), str) and not launch_fields["name"].strip():
         launch_fields["name"] = event.session_id
@@ -291,11 +294,15 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         harness=event.harness, mode=launch.mode, launch_mode=launch.launch_mode,
         model=launch.model, effort=launch.effort, ultracode=launch.ultracode,
     )
-    stopped = previous is not None and previous.state == "stopped"
+    # Start again after a Codex tab's trust step opens the agent with its
+    # start line, as a first launch does, and a relaunch of the trust step
+    # opens the trust step again, so neither carries the earlier state.
+    fresh = launch.relaunch == "start_again" or launch.trust_step
+    stopped = previous is not None and previous.state == "stopped" and not fresh
     # A relaunch on the recorded conversation sends no start line, so its
     # first session.started leaves the agent at its prompt, as an
     # interrupted agent's restore does.
-    resumed = previous is not None and not stopped and launch.relaunch is not None
+    resumed = previous is not None and not stopped and not fresh and launch.relaunch is not None
     # The new process waits on the same usage limit until its reset, so the
     # relaunch keeps the limit and its reset time unless that time has passed.
     limit = previous.line_args if resumed and previous is not None and previous.state == "limit_reached" else None
@@ -311,18 +318,19 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         harness=event.harness, pick=pick, state="stopped" if stopped else "starting",
         state_since=previous.state_since if stopped else event.at, last_signal_at=event.at,
         line_code="stopped" if stopped else "starting", action_code="resume" if stopped else None,
-        watch_level="none" if event.harness == "claude_code" else "full",
+        watch_level="none" if event.harness in HOSTED_HARNESSES else "full",
         conversation_count=previous.conversation_count if previous else 0,
         harness_session_id=previous.harness_session_id if previous else None,
         turn_index=previous.turn_index if stopped else None,
-        launched_at=event.at, relaunched=previous is not None, awaiting_relaunch_start=previous is not None,
+        launched_at=event.at, relaunched=previous is not None, awaiting_relaunch_start=previous is not None and not fresh,
         conversation_had_turn=previous.conversation_had_turn if previous else False,
-        restoring=resumed or (previous is not None and previous.state == "interrupted"),
+        restoring=resumed or (previous is not None and previous.state == "interrupted" and not fresh),
         restoring_limit=LineArguments(until=limit.until) if limit is not None else None,
         # A relaunch reuses the task folder, so the removal still waits for an end.
         engine_files_pending=previous.engine_files_pending if previous else False,
         # A pull request the agent opened before a records delete still finds it after a relaunch.
         kept_branch_owners=previous.kept_branch_owners if previous else [],
+        trust_step=launch.trust_step,
     )
 
 
@@ -669,6 +677,8 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             return row
         if reason in {"clear", "resume", "fork"}:
             return row
+        if row.trust_step and source == "launcher" and reason == "process_exit":
+            return _transition(row.model_copy(update={"blocking_asks": {}}), "stopped", "stopped", event.at, action="resume")
         if row.state in _STARTING and source == "launcher" and reason in _LAUNCH_FAILURE_REASONS:
             return _failed(row, event)
         # A nonzero process exit first writes a launcher failure, clearing failed_in_hook.

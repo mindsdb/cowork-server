@@ -375,10 +375,76 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
                     control.submit(notify, QUESTION_DISCONNECTED, request_id)
 
 
+#: The one tool of ``cowork-mcp hooks``, which Codex's PermissionRequest hook calls in a Codex tab.
+HOOKS_PERMISSION_TOOL = {
+    "name": "permission_request",
+    "description": "Cowork's ask broker for a Codex tab's permission requests.",
+    "inputSchema": {"type": "object", "additionalProperties": True},
+}
+#: The protocol version ``cowork-mcp hooks`` answers when the client names none.
+HOOKS_PROTOCOL_VERSION = "2025-06-18"
+
+
+def _hooks_reply(*, request: object) -> bytes:
+    """The reply of ``cowork-mcp hooks`` to one message, empty for a notification."""
+    if not isinstance(request, dict) or not isinstance(request.get("method"), str):
+        return _error(request_id=None, code=-32600, message="Invalid request")
+    if "id" not in request:
+        return b""
+    request_id, method = request["id"], request["method"]
+    params = request.get("params")
+    params = params if isinstance(params, dict) else {}
+    if method == "initialize":
+        version = params.get("protocolVersion")
+        result: dict = {
+            "protocolVersion": version if isinstance(version, str) else HOOKS_PROTOCOL_VERSION,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "cowork-hooks", "version": "1"},
+        }
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": [HOOKS_PERMISSION_TOOL]}
+    elif method == "tools/call":
+        if params.get("name") != HOOKS_PERMISSION_TOOL["name"]:
+            return _error(request_id=request_id, code=-32602, message="Unknown tool")
+        # An empty result decides nothing, so Codex asks in its own tab.
+        result = {"content": [{"type": "text", "text": ""}], "isError": False}
+    else:
+        return _error(request_id=request_id, code=-32601, message="Method not found")
+    return json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}).encode()
+
+
+def hooks_main(*, source: BinaryIO, output: BinaryIO) -> None:
+    """Serve ``cowork-mcp hooks``, the MCP server a Codex tab's hook definitions name.
+
+    It reads no session folder or token and reaches no sidecar, so Codex can
+    load and trust the hooks before Cowork starts its agent."""
+    while line := source.readline(MAX_MESSAGE_BYTES + 2):
+        body = line.removesuffix(b"\n").removesuffix(b"\r")
+        if len(body) > MAX_MESSAGE_BYTES:
+            while line and not line.endswith(b"\n"):
+                line = source.readline(MAX_MESSAGE_BYTES + 2)
+            reply = _error(request_id=None, code=-32600, message="MCP message is too large")
+        elif not body.strip():
+            continue
+        else:
+            try:
+                reply = _hooks_reply(request=json.loads(body))
+            except (ValueError, RecursionError):
+                reply = _error(request_id=None, code=-32700, message="Invalid JSON")
+        if reply:
+            output.write(reply + b"\n")
+            output.flush()
+
+
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3):
-        sys.exit("usage: cowork-mcp SESSION_FOLDER [ENGINE_TOKEN_SHA256]")
-    main(
-        folder=Path(sys.argv[1]), expected_digest=sys.argv[2] if len(sys.argv) >= 3 else None,
-        source=sys.stdin.buffer, output=sys.stdout.buffer,
-    )
+    if sys.argv[1:] == ["hooks"]:
+        hooks_main(source=sys.stdin.buffer, output=sys.stdout.buffer)
+    elif len(sys.argv) not in (2, 3):
+        sys.exit("usage: cowork-mcp hooks | cowork-mcp SESSION_FOLDER [ENGINE_TOKEN_SHA256]")
+    else:
+        main(
+            folder=Path(sys.argv[1]), expected_digest=sys.argv[2] if len(sys.argv) >= 3 else None,
+            source=sys.stdin.buffer, output=sys.stdout.buffer,
+        )

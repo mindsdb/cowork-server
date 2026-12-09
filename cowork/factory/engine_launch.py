@@ -68,7 +68,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         nonlocal answer
         if answer is not None:
             fail_launch(db_uri=db_uri, session_id=request.session_id, reason="spawn_failed",
-                        ask_id=request.ask_id, harness="codex_engine")
+                        ask_id=request.ask_id, harnesses=("codex_engine",))
             answer = None
 
     with session_worktree_lock(request.session_id), writer_lock(db_uri=db_uri):
@@ -155,7 +155,7 @@ def recover_unprepared_engine_launch(*, db_uri: str, session_id: str, pending: b
             ask_id = db.exec(select(AskRow.ask_id).where(AskRow.launch_session_id == session_id)).first()
             cancelled = db.get(FactoryLaunchCancellation, session_id) is not None
         if active and ask_id is not None:
-            fail_launch(db_uri=db_uri, session_id=session_id, reason="spawn_failed", ask_id=ask_id, harness="codex_engine")
+            fail_launch(db_uri=db_uri, session_id=session_id, reason="spawn_failed", ask_id=ask_id, harnesses=("codex_engine",))
         elif not cancelled:
             return False
     # A reopened ask gets a fresh session ID. Release the old folders after

@@ -285,6 +285,25 @@ def test_engine_prefill_checks_the_selected_models_cached_efforts(
         assert resolve("general").prefill.effort is None
 
 
+def test_a_codex_tab_kind_row_opens_the_start_only_with_a_codex_effort(picks, factory_home, factory_work_item_project):
+    project = factory_work_item_project
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        row = KindOfWorkRow(id="codex-tab-override", owner_user_id="alex", project_id=project, work_kind="tests",
+                            harness="codex_tab", model="gpt-5.5", effort="minimal", mode="manual", ultracode=False)
+        session.add(row)
+
+        def resolve():
+            return resolve_start_prefill(session=session, owner="alex", project_id=project, work_kind="tests",
+                                         harness="codex_tab")
+
+        assert resolve().prefill_source == "harness_default"
+        row.effort = "ultra"
+        opening = resolve()
+        assert (opening.prefill_source, opening.prefill.model, opening.prefill.effort) == (
+            "kind_of_work_table", "gpt-5.5", "ultra",
+        )
+
+
 def _opening(client, kind, project=None, harness=None):
     params = {"work_kind": kind}
     if project is not None:

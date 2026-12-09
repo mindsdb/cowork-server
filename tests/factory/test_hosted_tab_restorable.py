@@ -32,7 +32,7 @@ async def test_the_list_names_each_agent_as_its_row_shows_it(store):
             "session_id": agent.session_id, "launch_seq": agent.launch_seq, "name": "start-work-1",
             "flow_agent": "start_work", "work_item_id": store.work_item_id,
             "work_item_title": "Add retry to the sync job", "project_label": None, "state": "idle",
-            "tab_open": True, "pid": PID, "harness_session_id": agent.conversation,
+            "tab_open": True, "pid": PID, "harness_session_id": agent.conversation, "harness": "claude_code",
         }]
 
 

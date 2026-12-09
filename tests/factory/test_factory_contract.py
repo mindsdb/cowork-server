@@ -359,11 +359,11 @@ def test_the_launch_routes_and_codes():
 def test_the_launch_bodies():
     assert list(contract.GoCheckRequest.model_fields) == [
         "ask_id", "session_id", "telemetry", "harness_version", "expected_opened_seq",
-        "harness", "allow_failed_setup", "shell_effort_override",
+        "harness", "allow_failed_setup", "shell_effort_override", "trust_step",
     ]
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "model",
-        "effort", "ultracode", "mode", "permission_mode", "start_line", "memory_md", "plugin_skills",
+        "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md", "plugin_skills",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown"]
     assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
@@ -387,10 +387,10 @@ def test_the_relaunch_routes_and_values():
     assert contract.HOSTED_TABS_RESTORABLE_PATH == "/api/v1/factory/hosted-tabs/restorable"
     assert contract.HOSTED_TAB_RELAUNCH_PATH == "/api/v1/factory/hosted-tabs/{session_id}/relaunch"
     assert contract.NEWEST_LAUNCH_SEQ_HEADER == "X-Cowork-Newest-Launch-Seq"
-    assert get_args(contract.RelaunchIntent) == ("restore", "resume", "reopen")
+    assert get_args(contract.RelaunchIntent) == ("restore", "resume", "reopen", "start_again")
     assert get_args(contract.RelaunchRefusal) == (
         "session_not_found", "relaunch_unsupported", "launch_cancelled", "not_restorable", "not_resumable",
-        "not_reopenable", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
+        "not_reopenable", "not_startable_again", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
@@ -401,23 +401,24 @@ def test_the_relaunch_routes_and_values():
 def test_the_relaunch_bodies():
     assert list(contract.RestorableTab.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "work_item_title", "project_label",
-        "state", "tab_open", "pid", "harness_session_id",
+        "state", "tab_open", "pid", "harness_session_id", "harness",
     ]
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
     assert list(contract.RelaunchRequest.model_fields) == [
         "intent", "harness_version", "telemetry", "shell_effort_override",
     ]
     assert list(contract.RelaunchAnswer.model_fields) == [
-        "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness_session_id", "cwd", "worktree",
-        "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
-        "permission_mode", "conversation_empty", "memory_md", "plugin_skills", "tab_open", "ports",
+        "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
+        "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
+        "permission_mode", "conversation_empty", "memory_md", "plugin_skills", "tab_open", "ports", "start_line",
+        "trust_step", "ask_first",
     ]
     assert contract.RelaunchAnswer.model_fields["conversation_empty"].annotation is bool
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,
     # so each holds only a value those flags take.
     answer = {
         "session_id": "s", "launch_seq": 2, "name": "build-1", "flow_agent": "build", "work_item_id": None,
-        "harness_session_id": "3b2f6a9e-1c44-4d5e-9e8a-6f0b2a1c7d55", "cwd": "/work", "worktree": None,
+        "harness": "claude_code", "harness_session_id": "3b2f6a9e-1c44-4d5e-9e8a-6f0b2a1c7d55", "cwd": "/work", "worktree": None,
         "extra_dirs": [], "model": None, "effort": None, "ultracode": False, "resume_effort": "xhigh",
         "resume_model": None, "permission_pick": None, "permission_mode": None, "conversation_empty": False, "memory_md": "",
         "plugin_skills": [], "tab_open": True,

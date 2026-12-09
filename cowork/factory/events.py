@@ -154,6 +154,10 @@ class SessionLaunchingData(EventData):
     #: line, so its first ``session.started`` leaves the agent idle, or at a
     #: usage limit that has not reset yet.
     relaunch: RelaunchIntent | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Codex tab only: the launch opened Codex's trust step, with Cowork's
+    #: hook definitions and no start line. Left out of the stored data when
+    #: False, so every other launch stores the keys it always did.
+    trust_step: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _only_a_library_update_names_its_page(self) -> SessionLaunchingData:
