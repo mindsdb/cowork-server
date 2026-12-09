@@ -98,7 +98,13 @@ class CodingStore:
     def _dir(self, session_id: str) -> Path:
         if not session_id or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for c in session_id):
             raise ValueError("invalid coding session id")
-        return self.sessions_root / session_id
+        # The id check above already keeps the folder a direct child. CodeQL
+        # counts only this normalized prefix check as a path guard.
+        root = os.path.abspath(self.sessions_root)
+        folder = os.path.abspath(os.path.join(root, session_id))
+        if not folder.startswith(root + os.sep):
+            raise ValueError("invalid coding session id")
+        return Path(folder)
 
     def _meta_path(self, session_id: str) -> Path:
         return self._dir(session_id) / "session.json"

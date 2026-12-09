@@ -182,7 +182,7 @@ _REACQUIRE_REFUSALS = {**_REFUSALS, 409: {"model": Held, "description": (
 
 def _records_deleted(error: EngineRecordsDeleted) -> JSONResponse:
     """The refusal Code's routes answer for the same agent (``cowork.api.v1.endpoints.coding._http_error``)."""
-    return JSONResponse(status_code=409, content={"detail": str(error)}, headers={ERROR_CODE_HEADER: error.code})
+    return JSONResponse(status_code=409, content={"detail": EngineRecordsDeleted.message}, headers={ERROR_CODE_HEADER: EngineRecordsDeleted.code})
 
 
 @router.post("/worktrees/preview", response_model=branch_worktrees.WorktreePreview, responses=_REFUSALS)
