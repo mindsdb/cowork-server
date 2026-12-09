@@ -83,13 +83,14 @@ def attachment_available(*, db_uri: str, project_id: UUID, name: str) -> bool:
     with read_transaction(db_uri=db_uri) as session:
         project = _selected_project(session=session, project_id=project_id)
         # valid_attachment_name already holds the name to one bare child. CodeQL
-        # counts only this normalized prefix check as a path guard.
+        # counts only a normalized prefix check as a path guard, and Snyk only a
+        # returned ``basename``.
         folder = os.path.abspath(project.path)
         entry = os.path.abspath(os.path.join(folder, name))
         if not entry.startswith(folder + os.sep):
             raise LibraryError("invalid_attachment_name")
         with project_directory(path=Path(project.path)) as root:
-            return entry_stat(root=root, name=entry[len(folder) + 1:]) is None
+            return entry_stat(root=root, name=os.path.basename(entry)) is None
 
 
 def _project(*, session: Session, intent: LibrarySourceRequestRow) -> Project:
