@@ -150,7 +150,7 @@ async def test_recommended_models_reads_both_catalogs_from_the_launch_origin(des
     monkeypatch.setattr(providers, "_minds_models_cache", OrderedDict())
     monkeypatch.setattr(settings_api, "persist_catalog_maps", lambda *args, **kwargs: None)
     # The ZDR read goes to auth's entitlements, not the catalogs this test checks.
-    monkeypatch.setattr(mindshub_zdr, "zdr_on_for", AsyncMock(return_value=False))
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_for", AsyncMock(return_value=mindshub_zdr.ZdrState.OFF))
 
     result = await settings_api.recommended_models(FakeRequest(), LOCAL_SCOPE, refresh=True)
 

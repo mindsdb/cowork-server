@@ -18,10 +18,12 @@ from _fakes import FakeRequest
 def zdr_off(monkeypatch):
     """ZDR off: these tests read the catalog, not the org's ZDR mode."""
 
-    async def _off(**_kwargs):
-        return False
+    from cowork.services.mindshub_zdr import ZdrState
 
-    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_on_for", _off)
+    async def _off(**_kwargs):
+        return ZdrState.OFF
+
+    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_state_for", _off)
 
 def _listing(
     ids, efforts=None, enabled=None, labels=None, providers=None, families=None, role_defaults=None,

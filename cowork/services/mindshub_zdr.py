@@ -12,16 +12,21 @@ from cowork.services.mindshub_teams import ZdrState, fetch_mindshub_permissions,
 
 logger = logging.getLogger(__name__)
 
-# How long an org's last ZDR answer here stands in for a push that read none of its own.
-PUSH_ZDR_ANSWER_MAX_AGE_S = 30 * 60
+# How long an org's last ZDR answer here stands in when a read fails or a push read none of its own.
+LAST_ZDR_ANSWER_MAX_AGE_S = 30 * 60
+PUSH_ZDR_ANSWER_MAX_AGE_S = LAST_ZDR_ANSWER_MAX_AGE_S
 
 
 async def zdr_state(*, bearer_token: str, org_id: str, user_id: str) -> ZdrState:
-    """ZDR for the caller's organization; UNKNOWN without a credential or a readable answer."""
-    if not bearer_token:
-        return ZdrState.UNKNOWN
-    permissions = await fetch_mindshub_permissions(bearer_token=bearer_token, org_id=org_id, user_id=user_id)
-    return permissions.zdr_state
+    """ZDR for the caller's organization. A failed or missing read falls back to the org's
+    last answer here, so an auth blip doesn't switch features off; UNKNOWN when there is none."""
+    state = ZdrState.UNKNOWN
+    if bearer_token:
+        permissions = await fetch_mindshub_permissions(bearer_token=bearer_token, org_id=org_id, user_id=user_id)
+        state = permissions.zdr_state
+    if state is ZdrState.UNKNOWN:
+        state = recent_org_zdr_state(org_id, max_age_s=LAST_ZDR_ANSWER_MAX_AGE_S)
+    return state
 
 
 async def zdr_on(*, bearer_token: str, org_id: str, user_id: str) -> bool:

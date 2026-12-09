@@ -2054,7 +2054,7 @@ class ResponsesHandler:
             correlation_id=corr,
             settings=TurnQueueSettings(),
             workspace_id=getattr(settings, "hub_workspace_id", "") or None,
-            coding_model=turn_coding_model(settings),
+            coding_model=turn_coding_model(settings, self.scope.org_id),
         )
         provider = OpenAIProvider(
             api_key=gate.block["api_key"],

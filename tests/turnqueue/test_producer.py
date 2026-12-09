@@ -13,6 +13,7 @@ from cowork.turnqueue.redis_client import cancel_flag_key
 
 from cowork.handlers import turn_errors as te
 from cowork.services import providers as pv
+from cowork.common.settings.user_settings import Provider
 from cowork.services.mindshub_teams import ZdrState
 from cowork.turnqueue import producer as prod
 from cowork.turnqueue.auth_keys import DATASOURCE_CONNECTIONS_ROUTE, DATASOURCE_GRANTS_ROUTE, MintedTurnKey
@@ -1709,34 +1710,57 @@ async def test_the_deployment_override_beats_the_callers_coding_model():
 
 
 @pytest.mark.parametrize(
-    ("provider", "model", "expected"),
-    [("minds_cloud", "kimi", "kimi"), ("anthropic", "claude-haiku-4-5-20251001", None)],
+    ("provider", "zdr", "expected"),
+    [
+        # Without ZDR the pod keeps the free model, whatever the caller picked.
+        (Provider.MINDS_CLOUD, False, None),
+        (Provider.ANTHROPIC, False, None),
+        # ZDR blocks the free model: the caller's MindsHub coding model, else the first allowed one.
+        (Provider.MINDS_CLOUD, True, "glm"),
+        (Provider.ANTHROPIC, True, "kimi"),
+    ],
 )
-def test_turn_coding_model_only_names_a_mindshub_model(provider, model, expected):
-    # The pod runs on MindsHub, so a coding model on another provider is never sent.
-    from types import SimpleNamespace
+def test_the_pod_keeps_the_free_model_unless_zdr_blocks_it(provider, zdr, expected):
+    import json
 
-    from cowork.common.settings.user_settings import Provider
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.common.settings.user_settings import UserSettings
 
-    user_settings = SimpleNamespace(resolved_coding_provider=Provider(provider), resolved_coding_model=model)
+    user_settings = UserSettings(
+        coding_provider=provider,
+        coding_model="glm" if provider is Provider.MINDS_CLOUD else "claude-haiku-4-5-20251001",
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: not zdr, "kimi": True, "glm": True}),
+        minds_model_zdr_blocked=json.dumps([MINDS_FREE_MODEL] if zdr else []),
+    )
     assert prod.turn_coding_model(user_settings) == expected
     assert prod.turn_coding_model(None) is None
 
 
-@pytest.mark.parametrize(("zdr", "expected"), [(False, None), (True, "kimi")])
-def test_a_coding_model_off_mindshub_falls_back_to_a_model_zdr_allows(zdr, expected):
-    # None sends the free model; under ZDR that is refused, so the first allowed model goes instead.
+@pytest.mark.parametrize(
+    ("provider", "expected"),
+    [(Provider.MINDS_CLOUD, "glm"), (Provider.ANTHROPIC, "kimi")],
+)
+def test_the_orgs_zdr_answer_covers_a_saved_list_that_predates_it(provider, expected):
+    # ZDR was just turned on and the saved list still allows the free model.
     import json
+    import time
 
     from cowork.common.settings.app_settings import MINDS_FREE_MODEL
-    from cowork.common.settings.user_settings import Provider, UserSettings
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.services import mindshub_teams
 
     user_settings = UserSettings(
-        coding_provider=Provider.ANTHROPIC,
-        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: not zdr, "kimi": True}),
-        minds_model_zdr_blocked=json.dumps([MINDS_FREE_MODEL] if zdr else []),
+        coding_provider=provider,
+        coding_model="glm" if provider is Provider.MINDS_CLOUD else "claude-haiku-4-5-20251001",
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: True, "kimi": True, "glm": True}),
+        minds_model_zdr_blocked=json.dumps([]),
     )
-    assert prod.turn_coding_model(user_settings) == expected
+    mindshub_teams._org_zdr_seen["org-zdr"] = (ZdrState.ON, time.monotonic())
+    try:
+        assert prod.turn_coding_model(user_settings, "org-zdr") == expected
+        assert prod.turn_coding_model(user_settings, "org-other") is None
+    finally:
+        mindshub_teams._org_zdr_seen.pop("org-zdr", None)
 
 
 @pytest.mark.asyncio

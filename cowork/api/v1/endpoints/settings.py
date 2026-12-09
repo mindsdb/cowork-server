@@ -1153,7 +1153,7 @@ async def recommended_models(
     # the caller may edit the organization's own decision model, as for the
     # provider and its keys (`_require_org_admin_for`): an organization admin,
     # or anyone on a local server, where the person is the admin.
-    from cowork.services.mindshub_zdr import zdr_on_for
+    from cowork.services.mindshub_zdr import ZdrState, zdr_state_for
 
     mode = gate_mode(gate_settings)
     # Read once wherever something ZDR turns off could run: Jev gating turns or picking
@@ -1163,10 +1163,11 @@ async def recommended_models(
         or decisions_model(gate_settings) == "mindshub"
         or Provider.MINDS_CLOUD in (gate_settings.resolved_planning_provider, gate_settings.resolved_coding_provider)
     )
-    zdr = (
-        await zdr_on_for(scope=scope, settings=gate_settings, org_bearer=caller_bearer(request))
-        if on_mindshub else False
+    zdr_state = (
+        await zdr_state_for(scope=scope, settings=gate_settings, org_bearer=caller_bearer(request))
+        if on_mindshub else ZdrState.OFF
     )
+    zdr = zdr_state is not ZdrState.OFF
     routing = {
         "mode": mode, "routerProvider": gate["provider"],
         # Under ZDR MindsHub refuses Jev, so the browser has no decisions model unless the org set its own.
@@ -1175,8 +1176,10 @@ async def recommended_models(
     }
 
     # Under ZDR Jev, classify and voice are off whatever their switches say, so Settings shows them off and disabled.
+    # `zdrState` tells an unreadable answer ("unknown") from ZDR being on, so Settings doesn't name ZDR for it.
     if on_mindshub:
         routing["zdr"] = zdr
+        routing["zdrState"] = zdr_state.value
 
     # No image picker where Anton's images won't go to MindsHub: a pick there does nothing.
     if not gate_settings._images_go_to_mindshub():

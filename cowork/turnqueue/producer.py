@@ -270,21 +270,26 @@ def _new_correlation_id() -> str:
     return str(uuid.uuid4())
 
 
-def turn_coding_model(user_settings) -> str | None:
-    """The caller's resolved coding model when it runs on MindsHub, else None (the free model).
-    Resolved like the desktop's, so a model the org can't use is swapped for one it can."""
+def turn_coding_model(user_settings, org_id: str | None = None) -> str | None:
+    """None (the free model) unless ZDR blocks it; then the caller's resolved coding model when it
+    runs on MindsHub, else the first model ZDR allows. The org's last ZDR answer covers a saved list
+    that predates ZDR being turned on."""
     from cowork.common.settings.app_settings import MINDS_FREE_MODEL
     from cowork.common.settings.user_settings import Provider, UserSettings, _first_available_model
+    from cowork.services.mindshub_teams import recent_org_zdr_state
+    from cowork.services.mindshub_zdr import LAST_ZDR_ANSWER_MAX_AGE_S
 
-    if getattr(user_settings, "resolved_coding_provider", None) is not Provider.MINDS_CLOUD:
-        if not isinstance(user_settings, UserSettings):
-            return None
-        # ZDR blocks the free model: the first model it allows instead.
-        blocked = user_settings._minds_zdr_blocked_ids()
-        if MINDS_FREE_MODEL not in blocked:
-            return None
-        return _first_available_model(user_settings._minds_enabled_map(), blocked)
-    return user_settings.resolved_coding_model
+    if not isinstance(user_settings, UserSettings):
+        return None
+    blocked = user_settings._minds_zdr_blocked_ids()
+    zdr_on = bool(org_id) and recent_org_zdr_state(org_id, max_age_s=LAST_ZDR_ANSWER_MAX_AGE_S) is ZdrState.ON
+    if MINDS_FREE_MODEL not in blocked and not zdr_on:
+        return None
+    if getattr(user_settings, "resolved_coding_provider", None) is Provider.MINDS_CLOUD:
+        return user_settings.resolved_coding_model
+    skip = blocked | {MINDS_FREE_MODEL}
+    enabled = {m: en for m, en in user_settings._minds_enabled_map().items() if m not in skip}
+    return _first_available_model(enabled, skip)
 
 
 async def mint_llm_block(*, org_id: str | None, user_id: str | None,
@@ -1561,7 +1566,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
             # turn-key mint is known here and revoked rather than left live.
             llm_result, oauth_result = await asyncio.gather(
                 mint_turn_llm(org_id=org_id, user_id=user_id, correlation_id=corr, settings=settings,
-                              workspace_id=workspace_id, coding_model=turn_coding_model(user_settings)),
+                              workspace_id=workspace_id, coding_model=turn_coding_model(user_settings, org_id)),
                 oauth_connections_coro,
                 return_exceptions=True,
             )

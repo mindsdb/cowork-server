@@ -150,6 +150,37 @@ def test_zdr_state_is_unknown_without_a_credential(mindshub):
     assert mindshub.asked == []
 
 
+def _remember(org_id, state, *, age_s=0.0):
+    import time
+
+    mindshub_teams._org_zdr_seen[org_id] = (state, time.monotonic() - age_s)
+
+
+@pytest.mark.parametrize("known", [ZdrState.OFF, ZdrState.ON])
+@pytest.mark.parametrize("bearer", ["jwt-alice", ""])
+def test_a_failed_read_falls_back_to_the_orgs_last_answer(mindshub, known, bearer):
+    # An auth blip keeps the org's last answer, so a non-ZDR org keeps its features.
+    mindshub.reply = MindsHubReply(MindsHubAnswer.UNREACHABLE)
+    _remember("o", known)
+
+    assert asyncio.run(zdr_state(bearer_token=bearer, org_id="o", user_id="u")) is known
+
+
+def test_a_stale_or_other_orgs_answer_is_not_a_fallback(mindshub):
+    mindshub.reply = MindsHubReply(MindsHubAnswer.UNREACHABLE)
+    _remember("o", ZdrState.OFF, age_s=mindshub_zdr.LAST_ZDR_ANSWER_MAX_AGE_S + 1)
+    _remember("other", ZdrState.OFF)
+
+    assert asyncio.run(zdr_state(bearer_token="jwt-alice", org_id="o", user_id="u")) is ZdrState.UNKNOWN
+
+
+def test_a_read_answer_beats_the_remembered_one(mindshub):
+    mindshub.reply = MindsHubReply(MindsHubAnswer.OK, payload=_entitlements(zdr_mode="strict"))
+    _remember("o", ZdrState.OFF)
+
+    assert asyncio.run(zdr_state(bearer_token="jwt-alice", org_id="o", user_id="u")) is ZdrState.ON
+
+
 @pytest.mark.parametrize(("needs", "read", "expected"), [
     (False, ZdrState.ON, ZdrState.OFF),
     (True, ZdrState.ON, ZdrState.ON),

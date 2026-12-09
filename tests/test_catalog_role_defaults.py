@@ -22,6 +22,7 @@ from pydantic import SecretStr
 from cowork.common.settings.app_settings import MODEL_ROLE_DEFAULTS
 from cowork.common.settings.user_settings import Provider, UserSettings
 from cowork.db.scoped import LOCAL_SCOPE
+from cowork.services.mindshub_teams import ZdrState
 from _fakes import FakeRequest
 
 # What the catalog declares today: every role starts on the one alias the monthly
@@ -698,15 +699,16 @@ def test_settings_are_told_which_gate_decides_turns(monkeypatch):
     )
 
     async def zdr_off(**_kwargs):
-        return False
+        return ZdrState.OFF
 
-    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_on_for", zdr_off)
+    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_state_for", zdr_off)
     with _Endpoint() as endpoint:
         payload = endpoint.call()
 
     # `decisions`: what picks the shared browser's steps.
     assert payload["routing"] == {
         "mode": "jev", "routerProvider": "minds-cloud", "decisions": "mindshub", "canSetDecisionModel": True, "zdr": False,
+        "zdrState": "off",
     }
     # Kept for UIs that predate `routing`.
     assert "gate" in payload
@@ -722,9 +724,9 @@ def test_settings_are_told_zdr_with_jev_switched_off(monkeypatch):
     )
 
     async def zdr_on(**kwargs):
-        return True
+        return ZdrState.ON
 
-    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_on_for", zdr_on)
+    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_state_for", zdr_on)
     with _Endpoint() as endpoint:
         from cowork.services.settings import SettingService
 
@@ -747,17 +749,36 @@ def test_settings_are_told_when_zdr_keeps_jev_off(monkeypatch):
 
     async def zdr_on(**kwargs):
         asked.update(kwargs)
-        return True
+        return ZdrState.ON
 
-    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_on_for", zdr_on)
+    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_state_for", zdr_on)
     with _Endpoint() as endpoint:
         payload = endpoint.call()
 
-    assert payload["routing"]["zdr"] is True
+    assert (payload["routing"]["zdr"], payload["routing"]["zdrState"]) == (True, "on")
     # Nor can Jev pick the browser's steps, so the browser has no decisions model.
     assert payload["routing"]["decisions"] is None
     # Asked with the stored settings, the same answer a turn gets.
     assert asked["settings"].minds_api_key is not None
+
+
+def test_settings_tell_an_unreadable_zdr_answer_from_zdr_on(monkeypatch):
+    """Unknown still keeps Jev off, but `zdrState` lets Settings say so without naming ZDR."""
+    _stub_listing(
+        monkeypatch,
+        ids=["mindshub_air", "kimi"],
+        enabled={"mindshub_air": True, "kimi": True},
+        role_defaults={"planning": "kimi", "coding": "kimi", "router": "kimi"},
+    )
+
+    async def zdr_unknown(**_kwargs):
+        return ZdrState.UNKNOWN
+
+    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_state_for", zdr_unknown)
+    with _Endpoint() as endpoint:
+        payload = endpoint.call()
+
+    assert (payload["routing"]["zdr"], payload["routing"]["zdrState"]) == (True, "unknown")
 
 
 def test_the_gate_model_is_availability_adjusted_like_resolution_is(monkeypatch):
