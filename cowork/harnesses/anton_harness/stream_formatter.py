@@ -779,6 +779,23 @@ def _named_files(value: Any, *, depth: int = 0) -> list[tuple[str, ...]]:
     return found
 
 
+def _image_project_path(literal: str, files: AgentFiles) -> str | None:
+    """The project path the UI fetches an image by. An image a turn wrote
+    into the conversation's staging folder is named by its path in the
+    project's artifacts folder, where the turn end's adoption puts it; it is
+    shown while either copy exists."""
+    project_path = files.adopted_path(literal)
+    if project_path is None:
+        named = files.reported_file(literal)
+        if named is None or named.path is None or files.in_staging(named.path):
+            return None
+        return named.path
+    for copy in (files.named_file(literal), files.reported_file(project_path)):
+        if copy is not None and copy.path is not None:
+            return project_path
+    return None
+
+
 def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
     """The images a ``generate_image`` result names, as project files the UI
     can fetch (``GET /projects/{name}/files-raw/{path}``): ``[{"path": ...}]``.
@@ -801,11 +818,11 @@ def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
         for literal in names:
             if not literal.lower().endswith(_IMAGE_SUFFIXES):
                 continue
-            named = files.reported_file(literal)
-            if named is None or named.path is None:
+            path = _image_project_path(literal, files)
+            if path is None:
                 continue
-            if {"path": named.path} not in images:
-                images.append({"path": named.path})
+            if {"path": path} not in images:
+                images.append({"path": path})
             break
         if len(images) >= _MAX_IMAGES_PER_RESULT:
             break
