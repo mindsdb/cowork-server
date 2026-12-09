@@ -402,10 +402,9 @@ class MindsModelListing(NamedTuple):
     # Model id -> the cheapest subscription tier whose included allowance
     # covers it ("free", "plus" or "pro"), from the row's `covered_by_tier`
     # (ENG-4186). Absent for a row that sends null or nothing, which includes
-    # every MindsHub that predates the field. Display-only: the wallet pays for
-    # any model on any tier, so this never decides whether a model is usable;
-    # ``enabled`` and ``disabled_reasons`` do. Required for the same reason as
-    # ``role_defaults``.
+    # every MindsHub that predates the field. Display-only: it never decides
+    # whether a model is usable; ``enabled`` and ``disabled_reasons`` do.
+    # Required for the same reason as ``role_defaults``.
     covered_by_tier: dict[str, str]
 
 

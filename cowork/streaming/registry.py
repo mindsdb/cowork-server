@@ -570,12 +570,15 @@ async def _seal_interrupted(handle: RunHandle) -> None:
 
 def _turn_ended(handle: RunHandle) -> None:
     """Hand a finished turn to the push hook, which decides on its own task
-    whether the turn's owner gets a "task finished" push. Never raises: a
+    whether the turn's owner gets a "task finished" push, and to the
+    scheduler, which settles a run this turn answered. Never raises: a
     done callback that did would only reach the event loop's handler."""
     try:
+        from cowork.scheduler import turn_ended as settle_answered_run
         from cowork.services.push.hooks import turn_ended
 
         turn_ended(handle)
+        settle_answered_run(handle)
     except Exception:
         logger.exception(
             "Could not hand a finished turn to the push hook",

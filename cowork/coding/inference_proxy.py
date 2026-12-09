@@ -9,7 +9,13 @@ from fastapi import HTTPException, Request
 from starlette.responses import Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from cowork.coding.context import BUDGET_MODEL_PATTERN, BUDGET_PERIOD_ADJECTIVES, BUDGET_SCOPE_PATTERN
+from cowork.coding.context import (
+    BALANCE_USE_CODES,
+    BALANCE_USE_OFF,
+    BUDGET_MODEL_PATTERN,
+    BUDGET_PERIOD_ADJECTIVES,
+    BUDGET_SCOPE_PATTERN,
+)
 from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.inference_trace import trace_headers
 
@@ -183,6 +189,29 @@ def upstream_budget_model(body: bytes, header: str | None = None) -> str:
     return ""
 
 
+def upstream_plan_fields(body: bytes, reset_at_header: str | None = None) -> dict[str, str]:
+    """A plan stop's ``window``, ``reset_at`` and ``balance_use`` ("off" only), from the top level or ``error``."""
+    try:
+        payload = json.loads(body[:MAX_REJECTION_BODY_BYTES])
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = None
+    payload = payload if isinstance(payload, dict) else {}
+    error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+
+    def field(name: str) -> object:
+        return payload.get(name) if name in payload else error.get(name)
+
+    fields: dict[str, str] = {}
+    if field("balance_use") == BALANCE_USE_OFF:
+        fields["balance_use"] = BALANCE_USE_OFF
+    if (window := field("window")) in ("5h", "7d"):
+        fields["window"] = window
+    reset_at = field("reset_at") or reset_at_header
+    if isinstance(reset_at, str) and 0 < len(reset_at) <= 64:
+        fields["reset_at"] = reset_at
+    return fields
+
+
 def terminal_rejection(
     status_code: int,
     body: bytes,
@@ -190,6 +219,7 @@ def terminal_rejection(
     budget_scope: str = "",
     budget_period: str = "",
     budget_model: str = "",
+    plan_fields: dict[str, str] | None = None,
 ) -> tuple[str, bytes] | None:
     """Return the (code, body) of a non-retryable 400 for a deterministic upstream rejection."""
     code = code or TERMINAL_UPSTREAM_CODES.get(status_code)
@@ -207,6 +237,8 @@ def terminal_rejection(
         error["budget_period"] = budget_period
     if budget_model:
         error["budget_model"] = budget_model
+    if plan_fields:
+        error.update(plan_fields)
     return code, json.dumps({"error": error}, ensure_ascii=False).encode()
 
 
@@ -349,7 +381,11 @@ def _terminal_response(upstream: httpx.Response, raw: bytes, code: str | None = 
         scope = upstream_budget_scope(raw, upstream.headers.get("x-mindshub-budget-scope"))
         period = upstream_budget_period(raw, upstream.headers.get("x-mindshub-budget-period"))
         budget_model = upstream_budget_model(raw, upstream.headers.get("x-mindshub-budget-model"))
-    rejection = terminal_rejection(upstream.status_code, raw, code, scope, period, budget_model)
+    plan_fields = upstream_plan_fields(raw, upstream.headers.get("x-mindshub-reset-at")) if code in BALANCE_USE_CODES else {}
+    if code == "model_not_in_tier":
+        # No wait lifts it, so only the balance flag rides it.
+        plan_fields = {k: v for k, v in plan_fields.items() if k == "balance_use"}
+    rejection = terminal_rejection(upstream.status_code, raw, code, scope, period, budget_model, plan_fields)
     assert rejection is not None
     code, body = rejection
     headers = _response_headers(upstream)

@@ -24,6 +24,7 @@ from cowork.common.chat_session import build_chat_session, close_session_scratch
 
 if TYPE_CHECKING:
     from anton.core.backends.sandbox import CellSandbox
+    from anton.core.backends.seatbelt import SeatbeltSandbox
 
     from cowork.services.providers import WebToolKwargs
 
@@ -190,6 +191,7 @@ class CredentialProbe:
         saved_fields: list[str] | None = None,
         cell_sandbox: CellSandbox | None = None,
         scratchpad_web_search_off: bool = False,
+        seatbelt_sandbox: SeatbeltSandbox | None = None,
     ) -> None:
         self.engine = engine
         self.credentials = credentials
@@ -216,6 +218,8 @@ class CredentialProbe:
         # sandbox off. Either way the credentials reach the cell as its DS_*
         # through CandidateCredentialsVault.
         self.cell_sandbox = cell_sandbox
+        # The desktop's Seatbelt sandbox, None when it is off (cowork.desktop_sandbox).
+        self.seatbelt_sandbox = seatbelt_sandbox
         self._outcome = ProbeOutcome()
         self._pending: list[tuple[str, Any]] = []
 
@@ -608,6 +612,7 @@ class CredentialProbe:
             # Passed directly, as the turn passes it: a dropped policy would
             # run the probe's cells unlocked.
             **({"cell_sandbox": self.cell_sandbox} if self.cell_sandbox is not None else {}),
+            **({"seatbelt_sandbox": self.seatbelt_sandbox} if self.seatbelt_sandbox is not None else {}),
         )
 
         try:

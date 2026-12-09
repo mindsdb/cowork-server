@@ -23,10 +23,13 @@ from redis.exceptions import RedisError
 
 from cowork.build_info import KEY_ANTON_VERSION, account_ids, build_trace_metadata, surface
 from cowork.handlers.turn_errors import (
+    BALANCE_USE_CODES,
     BUDGET_EXCEEDED_CODE,
     MODEL_NOT_IN_TIER_CODE,
     RESET_AT_CODES,
     WINDOW_ALLOWANCE_EXHAUSTED_CODE,
+    balance_off_message,
+    clean_balance_use,
     clean_budget_model,
     clean_budget_period,
     clean_budget_scope,
@@ -1709,6 +1712,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               "interactive": interactive,
               # The runner owns this reporting tool. Only an actual scheduled
               # turn gets excluded labels. Its connector blocks stay filtered.
+              **({"scheduled": True} if scheduled and not interactive else {}),
               **({"scheduled_excluded_connectors": [
                   {"engine": connection["engine"], "name": connection["name"]} for connection in disabled
               ]} if scheduled and disabled and not interactive else {}),
@@ -1967,6 +1971,8 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                         # own code only, like the budget fields.
                         window = clean_plan_window(data.pop("window", None))
                         required_tier = clean_required_tier(data.pop("required_tier", None))
+                        # "off" when balance use beyond the plan is off; inert until the worker sends it.
+                        balance_use = clean_balance_use(data.pop("balance_use", None))
                         code, message = remote_turn_error(data.get("error"), budget_scope, budget_period, budget_model)
                         data = {**data, "code": code, "message": message}
                         reset_at = _remote_reset_at(code=code, value=data.pop("reset_at", None))
@@ -1982,6 +1988,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                             data["window"] = window
                         if code == MODEL_NOT_IN_TIER_CODE and required_tier is not None:
                             data["required_tier"] = required_tier
+                        if code in BALANCE_USE_CODES and balance_use is not None:
+                            data["balance_use"] = balance_use
+                            data["message"] = balance_off_message(code, window, reset_at)
                         logger.warning(
                             "Remote turn failed conversation=%s correlation_id=%s error_type=%s error_code=%s",
                             conversation_id, corr, remote_error_label(error=data.get("error")), code,

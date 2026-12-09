@@ -29,12 +29,13 @@ INFERENCE_KEY_ENV = "MINDSHUB_CODEX_API_KEY"
 #: process.
 INTEGRATION_MCP_ENVIRONMENT = ("COWORK_HOME", "COWORK_VAULT_DIR", "CONNECTOR_VAULT_DIR", "COWORK_MANAGED_DIR")
 
-# Codex's local estimate can substantially under-count context forwarded
-# through the MindsHub Responses proxy (notably cached input and large tool
-# results). A conservative threshold makes compaction happen while the provider
-# still has ample room for the compaction request and the next turn. This is a
-# runtime safety limit, not the model's advertised context-window size.
-DEFAULT_AUTO_COMPACT_TOKEN_LIMIT = 36_000
+# Codex compacts at 90% of the context window the model catalog gives each
+# served model, so those need no limit from us. This one applies only when the
+# catalog didn't load and Codex runs on its bundled fallback metadata, whose
+# window can overstate a MindsHub model's. It has to sit well above the
+# instructions and tool schemas every request carries (about 35k tokens with
+# Linear and GitHub attached), or Codex compacts after every tool call.
+FALLBACK_AUTO_COMPACT_TOKEN_LIMIT = 100_000
 AUTO_COMPACT_TOKEN_LIMIT_ENV = "MINDSHUB_CODE_AUTO_COMPACT_TOKEN_LIMIT"
 
 
@@ -317,22 +318,21 @@ def responses_base_url(raw_url: str) -> str:
     return base if base.endswith("/v1") else f"{base}/v1"
 
 
-def auto_compact_token_limit() -> int:
-    """Return the preventive Codex compaction threshold.
+def auto_compact_token_limit(*, has_catalog: bool) -> int | None:
+    """Return the Codex compaction threshold to pass, or None to leave it to the catalog.
 
     The environment override exists for deterministic runtime verification
     and emergency tuning without shipping a desktop update. Invalid values
-    fail safe to the supported default instead of preventing Code Mode from
-    launching.
+    are ignored instead of preventing Code Mode from launching.
     """
     raw_value = launch_value(AUTO_COMPACT_TOKEN_LIMIT_ENV)
-    if raw_value is None:
-        return DEFAULT_AUTO_COMPACT_TOKEN_LIMIT
     try:
-        value = int(raw_value)
+        value = int(raw_value) if raw_value is not None else 0
     except ValueError:
-        return DEFAULT_AUTO_COMPACT_TOKEN_LIMIT
-    return value if value > 0 else DEFAULT_AUTO_COMPACT_TOKEN_LIMIT
+        value = 0
+    if value > 0:
+        return value
+    return None if has_catalog else FALLBACK_AUTO_COMPACT_TOKEN_LIMIT
 
 
 _TOML_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
@@ -391,7 +391,6 @@ def prepare_launch(
         'model_providers.mindshub.wire_api="responses"',
         f"model_providers.mindshub.request_max_retries={REQUEST_MAX_RETRIES}",
         f"model_providers.mindshub.stream_max_retries={STREAM_MAX_RETRIES}",
-        f"model_auto_compact_token_limit={auto_compact_token_limit()}",
         f"approval_policy={toml_string(resolved_approval)}",
         *(profile or [f"sandbox_mode={toml_string(resolved_sandbox)}"]),
         f"web_search={toml_string('live' if config.web_search else 'disabled')}",

@@ -193,7 +193,7 @@ class TestRuntimeReaders:
         from cowork.coding.engines import codex_config
 
         scrubbed(MINDSHUB_CODE_AUTO_COMPACT_TOKEN_LIMIT="48000")
-        assert codex_config.auto_compact_token_limit() == 48000
+        assert codex_config.auto_compact_token_limit(has_catalog=True) == 48000
 
     def test_the_connector_test_allowlist(self, scrubbed):
         from cowork.services.connectors import connector_test_run

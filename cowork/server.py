@@ -42,6 +42,7 @@ from cowork.auth_middleware import (
     sync_auth_token,
 )
 from cowork.code_sandbox import check_startup as check_code_sandbox_startup
+from cowork.desktop_sandbox import check_startup as check_desktop_sandbox_startup
 from cowork.coding.inference_proxy import INFERENCE_PATHS
 from cowork.db.personal_resources import PersonalResource, check_personal_resource_dependencies
 from cowork.db.scoped import MissingTenantScopeError, ScopedSession
@@ -1316,6 +1317,8 @@ def create_app() -> FastAPI:
     # Identity headers need the code sandbox, and the sandbox needs a kernel
     # and an anton that hold it (cowork.code_sandbox.check_startup).
     check_code_sandbox_startup(settings, remote_turns=TurnQueueSettings().is_remote)
+    # And COWORK_DESKTOP_SANDBOX=on needs an anton that carries Seatbelt.
+    check_desktop_sandbox_startup()
     # The edge's access check and stopped page for each live-app slot carry
     # only the visitor's viewer sign-in cookie, and a slot's stop report
     # carries nothing; each route checks its caller itself
