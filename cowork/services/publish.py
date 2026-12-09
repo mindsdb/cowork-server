@@ -125,8 +125,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# A self-hosted server publishes only where the operator says.
-SELF_HOSTED_PUBLISH_URL_MISSING = "Set ANTON_PUBLISH_URL to publish from a self-hosted server"
+
+class PublishUrlMissing(ValueError):
+    """A self-hosted server names no publisher; it publishes only where the operator says."""
+
+    def __init__(self) -> None:
+        super().__init__("This self-hosted server has no publisher. Set ANTON_PUBLISH_URL.")
 
 
 class ComparisonPublishRefused(ValueError):
@@ -872,7 +876,7 @@ def desktop_publish_credential() -> tuple[str, str]:
     """(api_key, publish_url) from the active provider, for the desktop path."""
     publish_url, api_key = _resolve_publish_endpoint(get_user_settings())
     if not publish_url:
-        raise ValueError(SELF_HOSTED_PUBLISH_URL_MISSING)
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before publishing")
     return api_key, publish_url
@@ -993,7 +997,7 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
     (`normalize_publish_url`): a saved setting may still name it.
 
     A self-hosted server never derives one: without 1. or 2. it answers
-    ``("", "")`` and callers refuse with ``SELF_HOSTED_PUBLISH_URL_MISSING``.
+    ``("", "")`` and callers refuse with ``PublishUrlMissing``.
     """
     desktop = desktop_minds_credentials(settings=settings)
     if desktop is not None:
@@ -2618,7 +2622,7 @@ def _verify_desktop_publication(entry: dict, *, identifier: str, publish_url: st
 def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_url: str) -> None:
     """Take down a recorded page before Stop sharing or deleting its local files."""
     if not publish_url:
-        raise ValueError(SELF_HOSTED_PUBLISH_URL_MISSING)
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Unpublishing requires an API key")
     desktop = app_secret.held_handoff() is not None
@@ -2674,6 +2678,8 @@ def unpublish_artifact(
     Desktop launches verify the publisher and distinguish a missing report
     from an unavailable route. Standalone servers retain their 404 handling.
     """
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Unpublishing requires an API key")
 
@@ -2823,7 +2829,7 @@ def list_versions(raw_path: str, *, scope: TenantScope | None) -> dict:
     settings = get_user_settings()
     publish_url, api_key = _resolve_publish_endpoint(settings)
     if not publish_url:
-        raise ValueError(SELF_HOSTED_PUBLISH_URL_MISSING)
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings to view versions")
 
@@ -2881,7 +2887,7 @@ def activate_version(raw_path: str, md5: str, *, scope: TenantScope | None) -> d
     settings = get_user_settings()
     publish_url, api_key = _resolve_publish_endpoint(settings)
     if not publish_url:
-        raise ValueError(SELF_HOSTED_PUBLISH_URL_MISSING)
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before rolling back")
 

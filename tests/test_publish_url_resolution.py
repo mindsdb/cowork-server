@@ -301,3 +301,26 @@ async def test_self_hosted_with_a_publish_url_takes_the_page_down_there_with_the
     token = get_app_settings().publish_token.get_secret_value().strip()
     assert sent == [("remote-id", token, "http://publisher-api:8081")]
     assert not folder.exists()
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["never-published", "published"])
+def test_self_hosted_path_delete_without_a_publish_url(self_hosted, monkeypatch, tmp_path, published):
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints import artifacts as artifact_routes
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.services import artifacts
+
+    source, folder = _artifact(tmp_path, published=published)
+    monkeypatch.setattr(publish, "get_user_settings", lambda *a, **k: _settings())
+    monkeypatch.setattr(artifacts, "_scan_artifact_dirs", lambda *, scope: [source.base])
+    monkeypatch.setattr(publish, "_scan_artifact_dirs", lambda *, scope: [source.base])
+    monkeypatch.setattr("anton.publisher.unpublish", lambda *a, **k: pytest.fail("reached the publisher"))
+    if published:
+        with pytest.raises(HTTPException) as refused:
+            artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, path=str(folder))
+        assert refused.value.status_code == 400 and "ANTON_PUBLISH_URL" in refused.value.detail
+        assert folder.exists()
+    else:
+        artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, path=str(folder))
+        assert not folder.exists()
