@@ -1,1 +1,1 @@
-from . import anton_harness as _  # noqa: F401
+"""Harness providers and their shared memory layout."""
