@@ -24,7 +24,12 @@ from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from pydantic import SecretStr
 
 from cowork.common.http_client import get_proxy_client
-from cowork.common.settings.user_settings import Provider, get_user_settings, provider_api_key
+from cowork.common.settings.user_settings import (
+    Provider,
+    get_user_settings,
+    mindshub_url_configured,
+    provider_api_key,
+)
 from cowork.principal import caller_bearer
 from cowork.services.providers import desktop_minds_credentials
 
@@ -77,6 +82,9 @@ def resolve_inference_endpoint(settings=None) -> tuple[str, str]:
     # (e.g. api-gitlab.dev.mindshub.ai), not just the prod `api.` prefix.
     if host == "mindshub.ai" or host.endswith(".mindshub.ai"):
         return _v1_base(oai), _secret_str(provider_api_key(settings, Provider.OPENAI_COMPATIBLE))
+    # A self-hosted server never falls back to the default MindsHub host; "" answers 503.
+    if not mindshub_url_configured(settings):
+        return "", ""
     return _v1_base(settings.minds_url), _secret_str(settings.minds_api_key)
 
 
