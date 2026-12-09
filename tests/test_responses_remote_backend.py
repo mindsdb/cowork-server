@@ -1883,6 +1883,25 @@ async def test_produce_remote_failure_carries_the_required_tier(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_produce_remote_failure_carries_balance_use_off(monkeypatch):
+    # ENG-4707: the hosted card points at the Billing setting, on the frame and on reload.
+    message = (
+        "Your plan doesn't include this model. Upgrade, or turn on balance use in Billing "
+        "(and add funds if your balance is empty) to use it at API rates."
+    )
+    frame, events = await _remote_failure_frames(monkeypatch, {
+        "error": "ModelNotInTierError: not covered", "code": "model_not_in_tier",
+        "message": message, "required_tier": "pro", "balance_use": "off",
+    })
+    expected = {
+        "type": "response.failed", "code": "model_not_in_tier", "error": message,
+        "required_tier": "pro", "balance_use": "off", "request_id": "corr-reset-at",
+    }
+    assert frame == expected
+    assert events[-1] == expected
+
+
+@pytest.mark.asyncio
 async def test_produce_remote_failure_without_reset_at_keeps_its_shape(monkeypatch):
     # An older worker sends none, so the frame stays exactly as before.
     frame, events = await _remote_failure_frames(monkeypatch, {

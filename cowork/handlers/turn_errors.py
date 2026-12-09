@@ -50,7 +50,14 @@ except ImportError:  # TODO(ENG-1585): import it above once uv.lock pins an anto
             self.status_code = status_code
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
-from cowork.coding.context import BUDGET_MODEL_PATTERN, BUDGET_PERIOD_ADJECTIVES, BUDGET_SCOPE_PATTERN
+from cowork.coding.context import (
+    BALANCE_USE_CODES,
+    BALANCE_USE_OFF,
+    BUDGET_MODEL_PATTERN,
+    BUDGET_PERIOD_ADJECTIVES,
+    BUDGET_SCOPE_PATTERN,
+    balance_off_message,
+)
 from cowork.app_secret import desktop_minds_api_origin
 from cowork.common.settings.app_settings import default_minds_url
 from cowork.db.units import busy_retry_seconds
@@ -170,8 +177,8 @@ ALLOWANCE_EXHAUSTED_USER_MESSAGE = (
 # Curated copy + wire code for a spent subscription window (gateway 429
 # `window_allowance_exhausted`, ENG-4186). A Plus or Pro plan covers the model,
 # one of its rolling windows (5 hours or 7 days) is used up, and the wallet
-# cannot pay. Adding credits lifts it at once, since the wallet pays for any
-# model past the allowance, and otherwise it holds until the window frees up.
+# cannot pay. Credits (with balance use on) lift it, else it holds until the
+# window frees up; `balance_use: "off"` makes the copy name that setting.
 # The gate names that instant on `X-MindsHub-Reset-At`, which rides the failure
 # frame as `reset_at`, and which window is spent in the body's `window`, which
 # rides it as `window`. The copy names neither: this string is the fallback
@@ -187,7 +194,8 @@ WINDOW_ALLOWANCE_EXHAUSTED_USER_MESSAGE = (
 # `model_not_in_tier`, ENG-4186), when the wallet cannot pay for it either.
 # Not an admin's rule, so it never shares the model_restricted card: upgrading
 # to the tier the body's `required_tier` names, or adding credits, lifts it.
-# `required_tier` rides the failure frame beside the code.
+# `required_tier` rides the failure frame beside the code. With balance use
+# beyond the plan off, `balance_use: "off"` rides it too and the copy names that setting.
 MODEL_NOT_IN_TIER_CODE = "model_not_in_tier"
 MODEL_NOT_IN_TIER_USER_MESSAGE = (
     "Your plan doesn't include this model. "
@@ -1431,6 +1439,9 @@ def friendly_turn_error(
         return BUDGET_EXCEEDED_CODE, budget_exceeded_message(
             gate_budget_scope(exc), gate_budget_period(exc), gate_budget_model(exc)
         )
+    if friendly is not None and friendly[0] in BALANCE_USE_CODES and gate_balance_use(exc) == BALANCE_USE_OFF:
+        # Balance use beyond the plan is off: point at that setting, not at credits.
+        return friendly[0], balance_off_message(friendly[0], gate_window(exc), gate_reset_at(exc))
     return friendly
 
 
@@ -1963,6 +1974,16 @@ def gate_required_tier(exc: BaseException) -> str | None:
     return _gate_body_field(exc, "required_tier", clean_required_tier)
 
 
+def clean_balance_use(value: object) -> str | None:
+    """``"off"`` when ``value`` says balance use beyond the plan is off, else None."""
+    return BALANCE_USE_OFF if value == BALANCE_USE_OFF else None
+
+
+def gate_balance_use(exc: BaseException) -> str | None:
+    """``"off"`` when a plan stop names balance use beyond the plan as off, from anywhere in the cause chain."""
+    return _gate_body_field(exc, "balance_use", clean_balance_use)
+
+
 def gate_budget_scope(exc: BaseException) -> str | None:
     """Whose budget a budget_exceeded denial names, from anywhere in the cause chain."""
     return _gate_budget_field(exc, "scope", clean_budget_scope)
@@ -1993,6 +2014,7 @@ def response_failed_payload(
     budget_model: str | None = None,
     window: str | None = None,
     required_tier: str | None = None,
+    balance_use: str | None = None,
     request_id: str | None = None,
     assistant_message_id: str | None = None,
 ) -> dict:
@@ -2006,7 +2028,8 @@ def response_failed_payload(
     ``budget_period`` and ``budget_model`` only for ``budget_exceeded``, naming whose budget is spent, its
     period and its model; ``window`` only for ``window_allowance_exhausted``
     (which plan window is spent) and ``required_tier`` only for
-    ``model_not_in_tier`` — omitted otherwise to keep the shape unchanged for every other failure. All additive: an older
+    ``model_not_in_tier`` — omitted otherwise to keep the shape unchanged for every other failure. ``balance_use``
+    (``"off"``) only on those two codes when balance use beyond the plan is off. All additive: an older
     client ignores fields it doesn't read.
 
     ``request_id`` is the producing turn's own correlation id — present on
@@ -2045,6 +2068,8 @@ def response_failed_payload(
         payload["window"] = window
     if required_tier is not None:
         payload["required_tier"] = required_tier
+    if balance_use is not None:
+        payload["balance_use"] = balance_use
     if request_id is not None:
         payload["request_id"] = request_id
     if assistant_message_id is not None:
@@ -2067,6 +2092,7 @@ def response_failed_sse(
     budget_model: str | None = None,
     window: str | None = None,
     required_tier: str | None = None,
+    balance_use: str | None = None,
     request_id: str | None = None,
     assistant_message_id: str | None = None,
 ) -> str:
@@ -2086,6 +2112,7 @@ def response_failed_sse(
         budget_model=budget_model,
         window=window,
         required_tier=required_tier,
+        balance_use=balance_use,
         request_id=request_id,
         assistant_message_id=assistant_message_id,
     )

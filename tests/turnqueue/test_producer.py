@@ -450,6 +450,31 @@ async def test_turn_failed_drops_a_plan_field_it_cannot_use(monkeypatch, error, 
 
 
 @pytest.mark.asyncio
+async def test_turn_failed_with_balance_use_off_points_at_the_setting(monkeypatch):
+    # ENG-4707: a worker that names balance use as off gets the Billing-setting copy and the flag.
+    data = await _failed_turn(
+        monkeypatch, {"error": _WINDOW_STOP, "reset_at": _RESET_AT, "window": "7d", "balance_use": "off"},
+    )
+    assert data["code"] == te.WINDOW_ALLOWANCE_EXHAUSTED_CODE
+    assert data["balance_use"] == "off"
+    assert data["message"].startswith("You've used your weekly allowance. Paused until ")
+    assert data["message"].endswith("Turn on balance use in Billing, and add funds if your balance is empty, to keep going at API rates.")
+
+    data = await _failed_turn(monkeypatch, {"error": _TIER_STOP, "balance_use": "off"})
+    assert data["balance_use"] == "off"
+    assert data["message"].startswith("Your plan doesn't include this model. Upgrade, or turn on balance use")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "value"), [(_WINDOW_STOP, "on"), (_WINDOW_STOP, None), (_WALLET_STOP, "off")])
+async def test_turn_failed_drops_a_balance_use_it_cannot_use(monkeypatch, error, value):
+    reply = {"error": error} if value is None else {"error": error, "balance_use": value}
+    data = await _failed_turn(monkeypatch, reply)
+    assert "balance_use" not in data
+    assert "balance use" not in data["message"]
+
+
+@pytest.mark.asyncio
 async def test_turn_failed_from_an_older_worker_is_unchanged(monkeypatch):
     # An older worker sends no reset_at, and the reply keeps exactly the shape
     # it had before the worker could send one.

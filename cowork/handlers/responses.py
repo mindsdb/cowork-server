@@ -123,6 +123,7 @@ from cowork.handlers._turn_history import (
 )
 from cowork.handlers.turn_errors import (
     AUTH_ERROR_CODE,
+    BALANCE_USE_CODES,
     BUDGET_EXCEEDED_CODE,
     CONTENT_REPAIR_CODES,
     GENERIC_TURN_ERROR_CODE,
@@ -145,6 +146,7 @@ from cowork.handlers.turn_errors import (
     friendly_turn_error,
     gate_budget_model,
     gate_budget_period,
+    gate_balance_use,
     gate_budget_scope,
     gate_required_tier,
     gate_reset_at,
@@ -3841,11 +3843,13 @@ class ResponsesHandler:
             # Kept by the producer for their own ENG-4186 codes only, already validated.
             window = failure.get("window")
             required_tier = failure.get("required_tier")
+            balance_use = failure.get("balance_use")
             # The pod never got to retire a question it was blocked on.
             collected_events.extend(cancelled_ask_user_retirements(collected_events))
             collected_events.append(response_failed_payload(
                 message, code, reset_at=reset_at, budget_scope=budget_scope, budget_period=budget_period,
-                budget_model=budget_model, window=window, required_tier=required_tier, request_id=corr))
+                budget_model=budget_model, window=window, required_tier=required_tier, balance_use=balance_use,
+                request_id=corr))
 
             async def fail() -> None:
                 if code in CONTENT_REPAIR_CODES:
@@ -3878,8 +3882,8 @@ class ResponsesHandler:
                         )
                 await end_turn("error", lambda message_id: response_failed_sse(
                     message, code, reset_at=reset_at, budget_scope=budget_scope, budget_period=budget_period,
-                    budget_model=budget_model, window=window, required_tier=required_tier, request_id=corr,
-                    assistant_message_id=message_id,
+                    budget_model=budget_model, window=window, required_tier=required_tier, balance_use=balance_use,
+                    request_id=corr, assistant_message_id=message_id,
                 ))
 
             await run_to_completion(fail())
@@ -4299,12 +4303,17 @@ class ResponsesHandler:
                     _window = gate_window(exc)
                     if _window is not None:
                         extra["window"] = _window
+                    if (_balance_use := gate_balance_use(exc)) is not None:
+                        extra["balance_use"] = _balance_use
             elif code == MODEL_NOT_IN_TIER_CODE:
                 # The tier that covers the model, so the card can offer that
                 # upgrade beside adding credits.
                 _tier = gate_required_tier(exc)
                 if _tier is not None:
                     extra["required_tier"] = _tier
+                # Balance use beyond the plan is off, so the card points at that setting.
+                if (_balance_use := gate_balance_use(exc)) is not None:
+                    extra["balance_use"] = _balance_use
             elif code == BUDGET_EXCEEDED_CODE:
                 # Whose budget is spent and its period, so the card can name them.
                 _budget = {
@@ -4600,6 +4609,7 @@ class ResponsesHandler:
                         reset_at=gate_reset_at(exc) if code in RESET_AT_CODES else None,
                         window=gate_window(exc) if code == WINDOW_ALLOWANCE_EXHAUSTED_CODE else None,
                         required_tier=gate_required_tier(exc) if code == MODEL_NOT_IN_TIER_CODE else None,
+                        balance_use=gate_balance_use(exc) if code in BALANCE_USE_CODES else None,
                         budget_scope=gate_budget_scope(exc) if code == BUDGET_EXCEEDED_CODE else None,
                         budget_period=gate_budget_period(exc) if code == BUDGET_EXCEEDED_CODE else None,
                         budget_model=gate_budget_model(exc) if code == BUDGET_EXCEEDED_CODE else None,
