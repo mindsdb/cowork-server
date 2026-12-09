@@ -173,6 +173,12 @@ _OWN_MODEL_CREDENTIAL_KEYS = (
 
 
 def _is_mindshub(provider: object) -> bool:
+    """Whether a provider value names MindsHub, in any spelling a client sends.
+
+    The one place that decides this: the role fields arrive as ``minds_cloud``,
+    but the renderer's ``providers_json`` and ``model_overrides`` entries say
+    ``minds-cloud``, so dashes, capitals and surrounding spaces all count.
+    """
     return str(provider or "").strip().lower().replace("-", "_") == Provider.MINDS_CLOUD.value
 
 
