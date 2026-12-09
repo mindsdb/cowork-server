@@ -81,6 +81,7 @@ from cowork.common.settings.user_settings import (
     UserSettings,
     inference_api_key_str,
     minds_role_start_models,
+    mindshub_url_configured,
     provider_api_key_str,
     setting_is_org_scoped,
 )
@@ -945,7 +946,7 @@ async def recommended_models(
                 org_id=scope.org_id, user_id=scope.user_id, bearer_token=token,
                 refresh=refresh,
             )
-    elif (minds_key := inference_api_key_str(s, Provider.MINDS_CLOUD)) and s.minds_url:
+    elif (minds_key := inference_api_key_str(s, Provider.MINDS_CLOUD)) and s.minds_url and mindshub_url_configured(s):
         # Desktop / BYOK: the key turns bill with (the pinned turn key on a
         # desktop), so the listing answers for the organization being billed.
         listing = await fetch_minds_models(s.minds_url, minds_key, force_refresh=refresh, mindshub=True)

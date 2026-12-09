@@ -1072,7 +1072,7 @@ async def model_value_rejection(
 
         if provider_attr is not None and getattr(settings, provider_attr, None) != Provider.MINDS_CLOUD:
             return None
-        from cowork.common.settings.user_settings import inference_api_key_str
+        from cowork.common.settings.user_settings import inference_api_key_str, mindshub_url_configured
 
         # The key turns bill with, so validation answers for the billed organization.
         api_key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
@@ -1087,7 +1087,7 @@ async def model_value_rejection(
             listing = await fetch_org_model_catalog(
                 org_id=org_id, user_id=user_id, bearer_token=bearer_token
             )
-        elif api_key and settings.minds_url:
+        elif api_key and settings.minds_url and mindshub_url_configured(settings):
             listing = await fetch_minds_models(settings.minds_url, api_key, mindshub=True)
         else:
             return None
@@ -1401,11 +1401,11 @@ async def warm_enabled_model_map(session, scope=None) -> bool:
 
     scope = scope if scope is not None else LOCAL_SCOPE
     s = SettingService(session, scope).load()
-    from cowork.common.settings.user_settings import Provider, inference_api_key_str
+    from cowork.common.settings.user_settings import Provider, inference_api_key_str, mindshub_url_configured
 
     # The key turns bill with, so the stored map is the billed organization's.
     minds_key = inference_api_key_str(s, Provider.MINDS_CLOUD)
-    if not minds_key or not s.minds_url:
+    if not minds_key or not s.minds_url or not mindshub_url_configured(s):
         return False
     listing = await fetch_minds_models(s.minds_url, minds_key, mindshub=True)
     changed = persist_enabled_model_map(
