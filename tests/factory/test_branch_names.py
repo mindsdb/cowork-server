@@ -1,6 +1,8 @@
 """The work item's branch name: the prefix, the ticket id or work item number, and the title's slug."""
 
+import re
 import subprocess
+import time
 from datetime import UTC, datetime
 
 import pytest
@@ -81,3 +83,17 @@ def test_a_typed_prefix_is_trimmed_and_checked_as_git_would(typed, normalized, v
     assert is_valid_prefix(normalized) is valid
     if normalized:
         assert git_accepts(f"{normalized}/x") is valid
+
+
+def test_a_long_run_inside_a_prefix_trims_in_linear_time():
+    """A run of spaces or ``/`` that doesn't reach the end is matched once, not once per character."""
+    run = "\t" * 20_000
+    started = time.monotonic()
+    assert normalize_prefix(f"a{run}b") == f"a{run}b"
+    # The old pattern took about ten seconds here, and this one takes milliseconds.
+    assert time.monotonic() - started < 1
+
+
+@pytest.mark.parametrize("typed", ["a", " a ", "/a/", "a / b", "\ta\t/\n", " / ", "", "a\u3000/\u00a0", "/ /a/ /b/ /"])
+def test_the_trim_keeps_what_the_two_sided_pattern_kept(typed):
+    assert normalize_prefix(typed) == re.sub(r"^[\s/]+|[\s/]+$", "", typed)

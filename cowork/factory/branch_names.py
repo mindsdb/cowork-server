@@ -22,7 +22,9 @@ _FOLDS = str.maketrans({"ß": "ss", "æ": "ae", "ø": "o", "ł": "l"})
 #: A Linear ticket id, as Linear links a PR by it.
 _TICKET_ID = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+")
 _NOT_SLUG = re.compile(r"[^a-z0-9]+")
-_PREFIX_EDGES = re.compile(r"^[\s/]+|[\s/]+$")
+#: The look-behind starts the trailing match only where a run of spaces and
+#: ``/`` begins, so a long run inside a prefix costs one pass, not one per character.
+_PREFIX_EDGES = re.compile(r"^[\s/]+|(?<![\s/])[\s/]+$")
 
 
 def is_factory_branch_key(value: str) -> bool:
