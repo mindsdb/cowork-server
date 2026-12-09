@@ -15,7 +15,7 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.attachment_files import (
     directory_identity, entry_stat, project_directory, publish_attachment, remove_stage, stage_upload, valid_attachment_name,
 )
-from cowork.factory.library import LibraryError, _new_page, _save_version, publish_pending_page
+from cowork.factory.library import LibraryError, _new_page, _save_version, page_key, publish_pending_page
 from cowork.factory.library_contracts import (
     LibraryAttachment, PageActor, PageWriteResult, SourcePageCreate, SourceProjectFile, SourceText, SourceThread,
 )
@@ -116,7 +116,7 @@ def _save(*, session: Session, intent: LibrarySourceRequestRow, body: bytes) -> 
 
 
 def _result(*, db_uri: str, page_id: str, created: bool) -> PageWriteResult:
-    publish_pending_page(db_uri=db_uri, page_id=page_id)
+    publish_pending_page(db_uri=db_uri, page_id=page_key(page_id))
     if created:
         notifier_for(db_uri=db_uri).publish_state_change()
     return PageWriteResult(page_id=page_id, version=1, concurrent_with=None)

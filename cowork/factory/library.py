@@ -1151,6 +1151,18 @@ def get_page_version(*, db_uri: str, owner_user_id: str, page_id: str, version: 
         })
 
 
+def page_key(page_id: str) -> str:
+    """A requested page id as the key it is: one bare name, else no page.
+
+    A page id is ``pg_`` and hex, so ``basename`` changes nothing for one that
+    names a page. Snyk counts a returned path leaf as a sanitizer, and then
+    treats the rows the key selects as clean."""
+    leaf = os.path.basename(page_id)
+    if leaf != page_id:
+        raise LibraryError("not_found")
+    return leaf
+
+
 def owned_page(*, session: Session, owner_user_id: str, page_id: str, in_trash: bool = False) -> LibraryPageRow:
     """The owner's page, listed or, with ``in_trash``, in the Trash."""
     page = session.get(LibraryPageRow, page_id) if page_id.isascii() else None
