@@ -465,8 +465,11 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
                 if verdict == "pending":
                     continue
         elif sent[row.ask_id] and (row.decision == "deny" or mark.reported_tool_id is not None):
+            turn_ended = ends_turn and _ends_with_turn(row, payload)
+            if turn_ended and isinstance(payload, Interrupt):
+                _interrupted(row)
             verdict = _verdict(row, mark, transcript, twins=twins)
-            if verdict == "pending" and not ((ends_turn and _ends_with_turn(row, payload)) or later_prompt):
+            if verdict == "pending" and not (turn_ended or later_prompt):
                 continue
         elif ends_turn and _ends_with_turn(row, payload):
             # The turn ended, so the dialogs of its own agent are gone. An
@@ -486,8 +489,16 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
             # plan's dialog draws after its hook (``_question``). Claude Code's
             # payload doesn't tell the user's prompt from a task notification's,
             # which can start the writer's turn while a teammate's dialog is on
-            # screen, so a teammate's dialog stays open.
-            verdict = _verdict(row, mark, transcript, twins=twins) if sent[row.ask_id] else "terminal"
+            # screen, so a teammate's dialog stays open. A prompt typed while
+            # the turn runs carries the turn's prompt ID, and the tool a sent
+            # allow let run may still be running, so its result settles the
+            # card at a later hook.
+            if not sent[row.ask_id]:
+                verdict = "terminal"
+            else:
+                verdict = _verdict(row, mark, transcript, twins=twins)
+                if verdict == "pending":
+                    continue
         elif (isinstance(payload, Notification) and payload.notification_type == _IDLE_NOTICE
               and row.hook_match["origin"] == _WORKER_NOTICE and row.opened_at <= hook.received_at - _PROMPT_GRACE):
             # Claude Code sends its idle reminder only while no dialog is on

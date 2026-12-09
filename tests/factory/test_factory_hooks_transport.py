@@ -674,7 +674,7 @@ async def test_a_subagents_answer_closing_first_leaves_the_main_threads_answer_w
     sidecar, factory_home, transcript_path,
 ):
     """Two answers wait in one conversation. The subagent's closes first, and the main thread's still settles
-    at the next prompt after Escape."""
+    at a later hook that changes no ask, which comes in only while the conversation has an answer to watch."""
     located = {"transcript_path": str(transcript_path)}
     async with sidecar() as server, asyncio.timeout(15):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
@@ -697,10 +697,59 @@ async def test_a_subagents_answer_closing_first_leaves_the_main_threads_answer_w
         await _open_asks(server, 1)
         _write_transcript(transcript_path, _transcript_lines(
             decision="allow", source="hook", at=sent, attachment_at=sent + timedelta(milliseconds=40)))
-        prompt = {**STOP, **located, "hook_event_name": "UserPromptSubmit", "prompt": "go on", "prompt_id": "next"}
-        assert (await server.hooks.post(HOOKS_PATH, json=prompt)).json() == {}
+        compact = {**STOP, **located, "hook_event_name": "PreCompact", "trigger": "auto", "prompt_id": "prompt"}
+        assert (await server.hooks.post(HOOKS_PATH, json=compact)).json() == {}
         assert await _open_asks(server, 0) == []
     assert _asks(factory_home) == [("make test", "answered", "allow_once"), ("make lint", "withdrawn", None)]
+
+
+@pytest.mark.parametrize(("decision", "lines"), [("allow_once", "allow"), ("deny", "deny")])
+async def test_a_prompt_typed_while_the_turn_runs_leaves_a_sent_answer_waiting(
+    sidecar, factory_home, transcript_path, decision, lines,
+):
+    """A prompt typed while the turn runs carries the turn's prompt ID, and Claude Code hasn't written the
+    tool's result yet, so the card waits for the transcript."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            sent = await _answer(server, ask, decision)
+            await request
+        _opened_earlier(factory_home=factory_home, seconds=DIALOG_PROMPT_GRACE_SECONDS)
+        typed = {**STOP, **located, "hook_event_name": "UserPromptSubmit", "prompt": "also run lint", "prompt_id": "prompt"}
+        assert (await server.hooks.post(HOOKS_PATH, json=typed)).json() == {}
+        waiting, = await _open_asks(server, 1)
+        assert waiting["sent_at"]
+        if decision != "deny":
+            ran = _tool_hook("PostToolUse", tool_use_id="tool-use", **located)
+            assert (await server.hooks.post(HOOKS_PATH, json=ran)).json() == {}
+        _write_transcript(transcript_path, _transcript_lines(
+            decision=lines, source="hook", at=sent, attachment_at=sent + timedelta(milliseconds=40)))
+        assert (await server.hooks.post(HOOKS_PATH, json={**STOP, **located, "prompt_id": "prompt"})).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert _asks(factory_home) == [("make test", "answered", decision)]
+
+
+async def test_an_esc_on_a_sent_denials_dialog_marks_it_interrupted(sidecar, factory_home, transcript_path):
+    """The user's Esc rejects the dialog beside a sent deny. The card is the tab's, and no key in the tab answered it."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            sent = await _answer(server, ask, "deny")
+            await request
+        _write_transcript(transcript_path, _transcript_lines(decision="deny", source=None, at=sent, denial="user-rejected"))
+        interrupt = {**STOP, **located, "hook_event_name": "Interrupt", "reason": "permission_denied", "source": "user",
+                     "via": "terminal", "prompt_id": "prompt"}
+        assert (await server.hooks.post(HOOKS_PATH, json=interrupt)).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert factory_home.rows(sql="SELECT state, json_extract(hook_match, '$.interrupted') FROM asks") == [
+        ("answered_in_tab", 1),
+    ]
 
 
 async def test_a_delivered_answer_ends_the_agents_wait_before_its_card_settles(sidecar, factory_home, transcript_path):
