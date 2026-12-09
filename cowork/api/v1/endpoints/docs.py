@@ -373,7 +373,7 @@ async def export_doc(
 
 
 class _ClipboardBody(BaseModel):
-    tab: str | None = Field(default=None, max_length=100)
+    tab: str = Field(max_length=100)
     blocks: list[dict[str, Any]] = Field(min_length=1, max_length=MAX_BLOCKS_PER_TAB)
 
 
@@ -385,8 +385,7 @@ async def doc_clipboard(
     writes them, so the editor keeps no copy of the format. A reader may copy too."""
     _source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=False)
     try:
-        doc = await run_efs(partial(load_doc, folder), scope=scope)
-        markdown, html = await run_in_threadpool(clipboard, doc, body.tab, body.blocks)
+        markdown, html = await run_efs(partial(clipboard, body.tab, body.blocks, partial(load_doc, folder)), scope=scope)
     except DocError as err:
         raise _doc_error(err) from err
     return {"markdown": markdown, "html": html}

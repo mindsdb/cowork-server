@@ -1344,7 +1344,19 @@ def test_clipboard_draws_a_chart_from_a_source_table_left_out_of_the_copy(client
              "source": {"table": table["id"], "x": "Role", "y": ["Status"]}}
     res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart]})
     assert res.status_code == 200, res.text
-    assert "<th>Backend</th>" in res.json()["html"] and "<th>Design</th>" in res.json()["html"]
+    got = res.json()
+    assert "<th>Backend</th>" in got["html"] and "<th>Design</th>" in got["html"]
+    # The Markdown holds the data too, not a table id that means nothing outside the doc.
+    assert '"x": ["Backend", "Design"]' in got["markdown"] and "source" not in got["markdown"]
+
+
+def test_clipboard_reads_the_doc_only_for_a_chart_drawn_from_a_table():
+    from cowork.docs.export import clipboard
+
+    def load():
+        raise AssertionError("the doc was read")
+
+    assert clipboard("t_1", [{"id": "b_1", "type": "paragraph", "text": "Hi"}], load) == ("Hi", "<p>Hi</p>")
 
 
 @pytest.mark.parametrize("blocks", [
@@ -1353,9 +1365,11 @@ def test_clipboard_draws_a_chart_from_a_source_table_left_out_of_the_copy(client
     ["text"],
 ])
 def test_clipboard_refuses_a_malformed_block_with_a_422(client, doc, blocks):
-    res = client.post(_url(doc, "/clipboard"), json={"blocks": blocks})
+    tab = doc["doc"]["tabs"][0]
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": blocks})
     assert res.status_code == 422, res.text
 
 
 def test_clipboard_needs_a_block(client, doc):
-    assert client.post(_url(doc, "/clipboard"), json={"blocks": []}).status_code == 422
+    tab = doc["doc"]["tabs"][0]
+    assert client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": []}).status_code == 422

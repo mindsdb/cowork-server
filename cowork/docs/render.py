@@ -408,7 +408,7 @@ def inline_html(text: str) -> str:
     return "".join(out)
 
 
-def _chart_rows(doc_tab: dict[str, Any], b: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+def chart_rows(doc_tab: dict[str, Any], b: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
     """A chart's labels and series, from its own data or its source table."""
     src = b.get("source")
     if not src:
@@ -838,7 +838,7 @@ def _table_html(tab: Tab, b: Block, rich: bool) -> str:
 
 
 def _chart_html(tab: Tab, b: Block, rich: bool) -> str:
-    labels, series = _chart_rows(tab, b)
+    labels, series = chart_rows(tab, b)
     unit = f" ({html.escape(b['unit'])})" if b.get("unit") else ""
     title = f"<figcaption><strong>{html.escape(b.get('title', ''))}</strong>{unit}</figcaption>"
     body = _chart_svg(b, labels, series) if rich else _chart_table_html(labels, series)

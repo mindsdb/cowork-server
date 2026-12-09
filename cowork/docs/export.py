@@ -12,13 +12,14 @@ HTML need no conversion and are always offered.
 from __future__ import annotations
 
 import html
+from collections.abc import Callable
 
 from cowork.common.paths import PinnedDir
 from cowork.services import artifact_export
 
 from .markdown import blocks_to_markdown, doc_to_markdown
-from .model import Doc, DocError, normalize_block
-from .render import PDF_CSS, blocks_html, doc_html, export_body_html
+from .model import Doc, DocError, find_tab, normalize_block
+from .render import PDF_CSS, blocks_html, chart_rows, doc_html, export_body_html
 
 MEDIA_TYPES = {
     "md": "text/markdown; charset=utf-8",
@@ -85,14 +86,15 @@ def export_filename(doc: Doc, fmt: str) -> str:
     return ("-".join(keep.split())[:80] or "doc") + f".{fmt}"
 
 
-def clipboard(doc: Doc, tab_id: str | None, raw_blocks: list) -> tuple[str, str]:
+def clipboard(tab_id: str, raw_blocks: list, load: Callable[[], Doc]) -> tuple[str, str]:
     """Blocks the editor sends as Markdown and as HTML for a paste elsewhere.
 
     The editor sends the blocks as it shows them (a selection's edge blocks cut
     to the selected text, text not saved yet), so they are rendered as sent,
-    not read from the doc. The doc's tab is only where a chart finds a source
-    table the selection left out. The HTML is the Word export's: no editor
-    classes, a chart as its table. Raises DocError for a malformed block.
+    not read from the doc. A chart drawn from a table gets the table's data
+    written in, so the copy reads on its own; ``load`` reads the doc only for
+    that. The HTML is the Word export's: no editor classes, a chart as its
+    table. Raises DocError for a malformed block or an unknown tab.
     """
     blocks = []
     for n, raw in enumerate(raw_blocks):
@@ -101,8 +103,20 @@ def clipboard(doc: Doc, tab_id: str | None, raw_blocks: list) -> tuple[str, str]
         except (TypeError, AttributeError, ValueError) as exc:
             # A field of the wrong shape is the caller's to fix, not a server error.
             raise DocError("bad_block", f"block {n}: a field has the wrong type or shape ({exc}).") from exc
-    saved = next((t for t in doc["tabs"] if t["id"] == tab_id), {"blocks": []})
-    sent = {b["id"]: b for b in blocks}
-    kept = [sent.pop(b["id"], b) for b in saved["blocks"]]
-    context = {**saved, "blocks": kept + list(sent.values())}
-    return blocks_to_markdown(blocks).rstrip("\n"), blocks_html(context, blocks, rich=False, highlight=False)
+    if any(b["type"] == "chart" and b.get("source") for b in blocks):
+        saved = find_tab(load(), tab_id)
+        # The sent blocks stand in for their saved selves, so a chart finds a
+        # table it was copied with, and its place in the tab, as the page shows them.
+        sent = {b["id"]: b for b in blocks}
+        tab = {**saved, "blocks": [sent.pop(b["id"], b) for b in saved["blocks"]] + list(sent.values())}
+        blocks = [_with_chart_data(tab, b) for b in blocks]
+    return blocks_to_markdown(blocks).rstrip("\n"), blocks_html({"blocks": blocks}, blocks, rich=False, highlight=False)
+
+
+def _with_chart_data(tab: dict, b: dict) -> dict:
+    if b["type"] != "chart" or not b.get("source"):
+        return b
+    labels, series = chart_rows(tab, b)
+    if not series:
+        return b
+    return {**{k: v for k, v in b.items() if k != "source"}, "x": labels, "series": series}
