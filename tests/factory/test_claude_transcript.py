@@ -119,17 +119,27 @@ def test_a_failed_read_is_not_an_empty_transcript(transcript, monkeypatch):
         read_transcript_calls(path)
 
 
+# The running system's root: "/" on macOS and Linux, a drive such as "C:\\" on Windows, where a path without one isn't absolute.
+ROOT = os.path.abspath(os.sep)
+
+
 @pytest.mark.parametrize(("path", "conversation"), [
-    ("/Users/me/.claude/projects/-Users-me-work/abc-123.jsonl", "abc-123"),
-    ("/custom/config/projects/folder/abc.jsonl", "abc"),
+    (f"{ROOT}Users/me/.claude/projects/-Users-me-work/abc-123.jsonl", "abc-123"),
+    (f"{ROOT}custom/config/projects/folder/abc.jsonl", "abc"),
     (None, None),
     ("", None),
     ("relative/projects/folder/abc.jsonl", None),
-    ("/Users/me/.claude/projects/abc.jsonl", None),
-    ("/Users/me/.claude/sessions/folder/abc.jsonl", None),
-    ("/Users/me/.claude/projects/folder/abc.json", None),
-    ("/etc/passwd", None),
-    ("/Users/me/.claude/projects/folder/abc\x00.jsonl", None),
+    (f"{ROOT}Users/me/.claude/projects/abc.jsonl", None),
+    (f"{ROOT}Users/me/.claude/sessions/folder/abc.jsonl", None),
+    (f"{ROOT}Users/me/.claude/projects/folder/abc.json", None),
+    (f"{ROOT}etc/passwd", None),
+    (f"{ROOT}Users/me/.claude/projects/folder/abc\x00.jsonl", None),
 ])
 def test_only_claude_codes_transcript_paths_name_a_conversation(path, conversation):
     assert transcript_conversation(path) == conversation
+
+
+def test_a_windows_transcript_path_names_its_conversation_only_on_windows():
+    """Claude Code on Windows writes backslashed paths under a drive; elsewhere they aren't absolute."""
+    path = "C:\\Users\\me\\.claude\\projects\\C--Users-me-work\\abc-123.jsonl"
+    assert transcript_conversation(path) == ("abc-123" if sys.platform == "win32" else None)
