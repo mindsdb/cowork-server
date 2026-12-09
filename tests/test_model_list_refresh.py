@@ -140,16 +140,6 @@ def test_a_failed_refresh_keeps_the_saved_copy_and_never_raises(session, org, fa
     assert len(org.fetched) == 1
 
 
-def test_an_org_off_mindshub_mints_nothing(session, org):
-    scope = TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)
-    service = SettingService(session, TenantScope(org_mode=True, org_id=ORG))
-    service.upsert_setting("anthropic_api_key", "sk-ant-org")
-    for role in ("planning_provider", "coding_provider", "router_provider"):
-        service.upsert_setting(role, "anthropic")
-    asyncio.run(refresh.refresh_saved_model_list_if_stale(scope))
-    assert org.minted == [] and org.fetched == []
-
-
 def test_the_desktop_refreshes_with_its_stored_key(session, monkeypatch):
     _mode(monkeypatch, "local")
     asked = []

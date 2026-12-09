@@ -102,17 +102,14 @@ async def refresh_saved_model_list_if_stale(scope: TenantScope) -> None:
 
 
 async def _refresh(scope: TenantScope) -> None:
-    from cowork.common.settings.user_settings import Provider
     from cowork.db.units import run_db
     from cowork.services.settings import unit_setting_service
 
     if scope.org_mode and not scope.org_id:
         return
     prior = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
+    # Org mode always runs on MindsHub (UserSettings._resolve_provider).
     if scope.org_mode:
-        roles = (prior.resolved_planning_provider, prior.resolved_coding_provider, prior.resolved_router_provider)
-        if Provider.MINDS_CLOUD not in roles:
-            return
         listing = await _org_listing(scope, workspace_id=prior.hub_workspace_id or None)
     elif prior.minds_api_key is not None and prior.minds_url:
         listing = await fetch_minds_models(
