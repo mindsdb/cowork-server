@@ -320,6 +320,8 @@ EVERY_KIND: list[ev.FactoryEvent] = [
     ev.AskOpened(**SESSION, source="hook", data=ev.AskOpenedData(
         ask_id="ask-1", kind="permission", session_id="s-1", harness="claude_code", summary="Run ls",
         answerable_in=["inbox", "tab"], tool_name="Bash")),
+    ev.AskSent(**SESSION, source="window", data=ev.AskSentData(ask_id="ask-1", opened_seq=4, decision="allow_once")),
+    ev.AskReturned(**SESSION, source="agent_view", data=ev.AskReturnedData(ask_id="ask-1", opened_seq=4, tool_name="Bash")),
     ev.AskAnswered(**SESSION, source="window", data=ev.AskAnsweredData(
         ask_id="ask-1", decision="allow_once", answered_in="inbox", waited_seconds=3.5, memory_level="normal")),
     ev.AskWithdrawn(**SESSION, source="hook", data=ev.AskWithdrawnData(ask_id="ask-1", reason="session_ended")),

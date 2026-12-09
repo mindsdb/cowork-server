@@ -492,8 +492,10 @@ def test_every_relayed_hook_carries_its_relays_start():
     the PostToolBatch body it cuts to these fields included. A value that
     isn't an aware ISO 8601 time reads as unknown and costs nothing."""
     assert "started_at" in hook_inputs.HookInput.model_fields
+    # ``transcript_path`` comes with every hook input's fields. The relay's cut leaves it out, so it reads None.
     assert sorted(hook_inputs.PostToolBatch.model_fields) == [
         "agent_id", "agent_type", "cwd", "hook_event_name", "permission_mode", "prompt_id", "session_id", "started_at",
+        "transcript_path",
     ]
     body = {"session_id": "conversation", "hook_event_name": "Stop", "last_assistant_message": ""}
     relayed = hook_inputs.HOOK_INPUT.validate_python({**body, "started_at": "2026-12-06T09:00:04.900Z"})

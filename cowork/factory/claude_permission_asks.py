@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
+from collections import Counter
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from threading import Event, Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -24,9 +26,10 @@ from cowork.factory.ask_broker import AskBroker, AskHold, HoldLost, finish_in_tr
 from cowork.factory.ask_records import Ask, AskKind, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
 from cowork.factory.claude_permission_grants import hook_decision, permission_grant
+from cowork.factory.claude_transcript import TranscriptCalls, TranscriptUnreadable, read_transcript_calls, transcript_conversation
 from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
 from cowork.factory.hook_inputs import (
-    ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolUse, PostToolUseFailure,
+    ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolBatch, PostToolUse, PostToolUseFailure,
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit,
 )
 from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow
@@ -36,6 +39,8 @@ if TYPE_CHECKING:
     from sqlmodel.sql.expression import SelectOfScalar
 
     from cowork.factory.hooks import ReceivedHook
+
+logger = logging.getLogger(__name__)
 
 _RELEASE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
 _ELICITATION_NOTICES = {"elicitation_dialog", "elicitation_url_dialog"}
@@ -53,21 +58,29 @@ _PROMPT_GRACE = timedelta(seconds=DIALOG_PROMPT_GRACE_SECONDS)
 
 
 class ClaudePermissions:
-    """One socket's observer. A sent denial stays indexed until the broker releases its hold."""
+    """One socket's observer. A sent answer stays indexed until the broker releases its hold.
+
+    While it does, every hook of its conversation reaches ``_settle``, which reads the
+    transcript again until Claude Code has written which answer it applied."""
 
     def __init__(self, db_uri: str):
         self.db_uri = db_uri
-        self._denials: dict[tuple[int, str], str] = {}
+        #: The asks whose answer was sent and whose hold the broker hasn't released, per conversation.
+        #: A subagent's asks share the main thread's conversation, so several can wait at once.
+        self._sent: dict[tuple[int, str], set[str]] = {}
         self._lock = Lock()
 
-    def sent_deny(self, key: tuple[int, str], ask_id: str) -> None:
+    def sent_answer(self, key: tuple[int, str], ask_id: str) -> None:
         with self._lock:
-            self._denials[key] = ask_id
+            self._sent.setdefault(key, set()).add(ask_id)
 
-    def clear_deny(self, key: tuple[int, str], ask_id: str) -> None:
+    def clear_sent(self, key: tuple[int, str], ask_id: str) -> None:
         with self._lock:
-            if self._denials.get(key) == ask_id:
-                del self._denials[key]
+            waiting = self._sent.get(key)
+            if waiting is not None:
+                waiting.discard(ask_id)
+                if not waiting:
+                    del self._sent[key]
 
     def observe(
         self, db: Session, hook: ReceivedHook, launch: FactoryEventRow, changes: PermissionChanges,
@@ -79,8 +92,13 @@ class ClaudePermissions:
                     scope.user_id, scope.project_id, scope.harness, scope.work_item_id)):
             return
         if not _changes_asks(hook.payload):
+            # A hook that changes no ask comes in only to read a sent answer's transcript. Desktop main's relay
+            # cuts PostToolBatch's body, so its hook names no transcript and must not read as a conversation
+            # without one.
+            if isinstance(hook.payload, PostToolBatch):
+                return
             with self._lock:
-                if (launch.seq, hook.payload.session_id) not in self._denials:
+                if (launch.seq, hook.payload.session_id) not in self._sent:
                     return
         _observe_hook(db, self, hook, launch, changes, exact_prompt_only=exact_prompt_only)
 
@@ -143,12 +161,11 @@ class PermissionWait(AskHold):
     def deliver(self, *, answer: WindowAnswer) -> None:
         if self.response.done() or not isinstance(answer, PermissionAnswer):
             raise HoldLost
-        if answer.decision == "deny":
-            self.observer.sent_deny(self.key, self.ask_id)
+        self.observer.sent_answer(self.key, self.ask_id)
         self.response.set_result(hook_decision(self.grant, answer))
 
     def release(self) -> None:
-        self.observer.clear_deny(self.key, self.ask_id)
+        self.observer.clear_sent(self.key, self.ask_id)
         self.released.set()
         if not self.response.done():
             self.response.set_result({})
@@ -166,12 +183,15 @@ def _digest(value: str | None) -> str | None:
 
 
 def _input_key(payload: ToolHook) -> str:
+    return _tool_key(payload.tool_name, payload.tool_input)
+
+
+def _tool_key(name: str, fields: dict[str, JsonValue]) -> str:
     # The native question dialog adds answers after the opening. Its original
     # questions survive both observations, and the user's answer stays private.
-    fields = payload.tool_input
-    if payload.tool_name == "AskUserQuestion":
+    if name == "AskUserQuestion":
         fields = {key: value for key, value in fields.items() if key != "answers"}
-    canonical = json.dumps([payload.tool_name, fields], sort_keys=True, separators=(",", ":"))
+    canonical = json.dumps([name, fields], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
@@ -290,9 +310,107 @@ def _interrupt_list_closed(db: Session, owned: SelectOfScalar[AskRow], payload: 
             db.add(row)
 
 
+Verdict = Literal["applied", "terminal", "pending", "unknown"]
+
+
+class _Transcript:
+    """The hook's transcript, read at most once per hook and only when a sent ask needs it."""
+
+    def __init__(self, path: str | None):
+        self.path = path
+        self._read = False
+        self._calls: TranscriptCalls | None = None
+        self._error: TranscriptUnreadable | None = None
+
+    def calls(self, conversation: str | None) -> TranscriptCalls | None:
+        """The conversation's calls, or None when the hook names no transcript of it.
+
+        Raises ``TranscriptUnreadable`` when the file exists but can't be read now."""
+        named = transcript_conversation(self.path)
+        if self.path is None or named is None or _digest(named) != conversation:
+            return None
+        if not self._read:
+            self._read = True
+            try:
+                self._calls = read_transcript_calls(self.path)
+            except TranscriptUnreadable as error:
+                # The error's text names the file, whose folder holds the user's working directory.
+                logger.warning("Claude Code's transcript could not be read now: %s", error.reason)
+                self._error = error
+        if self._error is not None:
+            raise self._error
+        return self._calls
+
+
+def _no_transcript(transcript: _Transcript, mark: HookMatch) -> bool:
+    """Whether the hook names no transcript of the ask's conversation. One that can't be read now still counts."""
+    try:
+        return transcript.calls(mark.conversation) is None
+    except TranscriptUnreadable:
+        return False
+
+
+def _to_ms(at: datetime) -> datetime:
+    """Claude Code stamps its lines in milliseconds, so a moment compares with them truncated."""
+    return at.replace(microsecond=at.microsecond // 1000 * 1000)
+
+
+def _verdict(row: AskRow, mark: HookMatch, transcript: _Transcript, *, twins: bool) -> Verdict:
+    """Which answer Claude Code applied to this sent ask, as its transcript records it.
+
+    "applied": the hook's decision won, and it is the one the window sent after it was sent.
+    "terminal": the person answered Claude Code's own dialog. "pending": the tool's result
+    isn't written yet. "unknown": nothing will tell, so the card must not claim either."""
+    if mark.agent or mark.input is None or row.decision is None or row.sent_at is None:
+        return "unknown"
+    try:
+        calls = transcript.calls(mark.conversation)
+    except TranscriptUnreadable:
+        return "pending"
+    if calls is None:
+        return "unknown"
+    if mark.reported_tool_id is not None and not twins:
+        ids = [tool_id for tool_id in calls.results if _digest(tool_id) == mark.reported_tool_id]
+    else:
+        # A denied tool never runs, so no report names its call, and a twin ask's report can name the other
+        # ask's call. Find the call by its input in the ask's prompt, among the calls this ask's dialog can
+        # belong to: made before the ask opened, and settled after. The same command's earlier run settled
+        # before the dialog opened, and a later run was made after it. The ask's own call always qualifies,
+        # so a second one leaves the ask unknown.
+        opened = _to_ms(row.opened_at)
+        ids = [tool_id for tool_id, result in calls.results.items()
+               if _digest(result.prompt_id) == mark.prompt and (use := calls.uses.get(tool_id)) is not None
+               and _tool_key(use.name, use.input) == mark.input and use.at <= row.opened_at and result.at >= opened]
+    if not ids:
+        return "pending"
+    if len(ids) > 1:
+        return "unknown"
+    result, decided = calls.results[ids[0]], calls.hook_decisions.get(ids[0])
+    permission = result.permission
+    denied = row.decision == "deny"
+    if (decided is not None and permission is not None and permission.source == "hook"
+            and decided.decision == ("deny" if denied else "allow")
+            and permission.decision == ("reject" if denied else "accept")
+            # Claude Code stamps the decision when it reads the hook's answer. An earlier one came
+            # from some other hook, before the window's answer existed.
+            and decided.at >= _to_ms(row.sent_at)):
+        return "applied"
+    if (permission is not None and permission.source.startswith("user_")) or result.denial_kind == "user-rejected":
+        return "terminal"
+    return "unknown"
+
+
 def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
-    """Settle only correlated dialogs. The source ID and the resulting receipts commit together."""
+    """Settle only correlated dialogs. The source ID and the resulting receipts commit together.
+
+    A sent answer settles as the user's only when the transcript shows Claude Code applied it.
+    The terminal's dialog stays open beside the held hook, and its answer looks the same in every
+    hook input, so a report alone can't say whose answer ran (cowork.factory.claude_transcript)."""
     payload = hook.payload
+    marks = {row.ask_id: HookMatch.model_validate(row.hook_match) for row in rows}
+    transcript = _Transcript(payload.transcript_path)
+    # A hook received before the reservation cannot confirm the window's answer.
+    sent = {row.ask_id: row.sent_at is not None and row.sent_at <= hook.received_at for row in rows}
     matched = None
     report_id = None
     if isinstance(payload, (PostToolUse, PostToolUseFailure)):
@@ -300,38 +418,65 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
         if rows and payload.prompt_id:
             key = _input_key(payload)
             prompt = _digest(payload.prompt_id)
-            # A teammate's later tool report carries the lead's prompt ID of
-            # its own time, which may differ from its request's.
-            matched = next((row for row in rows if row.hook_match["input"] == key and (
-                row.hook_match["prompt"] == prompt or (payload.agent_id is not None and _owners(row, payload))
-            )), None)
+            # A teammate's later tool report carries the lead's prompt ID of its own time, which may differ
+            # from its request's. A row already bound to its call keeps it: a rule's later run of the same command
+            # reports too. The denied call never runs, so a report of the same command after a sent denial is
+            # either that call run on the terminal's answer or another run. The transcript tells them apart. With
+            # no transcript, the report is the only witness, and it reads as the terminal's answer.
+            matched = next((row for row in rows if (mark := marks[row.ask_id]).input == key
+                            and (mark.prompt == prompt or (payload.agent_id is not None and _owners(row, payload)))
+                            and mark.agent == (payload.agent_id is not None)
+                            and mark.reported_tool_id in (None, report_id)
+                            and not (sent[row.ask_id] and row.decision == "deny" and not _no_transcript(transcript, mark))),
+                           None)
     elif isinstance(payload, Notification) and payload.notification_type == "elicitation_response":
         matched = _response_target(rows, payload)
 
+    calls = Counter((mark.prompt, mark.input) for mark in marks.values())
+    ends_turn = isinstance(payload, (Stop, StopFailure, Interrupt, SubagentStop))
+    hook_prompt = _digest(payload.prompt_id)
     closed = []
     for row in rows:
-        # A hook received before the reservation cannot confirm the window's answer.
-        sent = row.sent_at is not None and row.sent_at <= hook.received_at
-        reason = ""
+        mark = marks[row.ask_id]
+        twins = calls[(mark.prompt, mark.input)] > 1
+        same_prompt = hook_prompt is None or mark.prompt in (None, hook_prompt)
+        # The main thread moved to another prompt, so Claude Code has written every result of this one. A teammate's
+        # dialog outlives the lead's turns, so only its own hooks settle it.
+        later_prompt = not same_prompt and payload.agent_id is None and _writers_own(row)
+        verdict: Verdict | Literal["ended"]
         if isinstance(payload, SessionEnd):
-            reason = "Conversation ended" if payload.reason in ("clear", "resume") else "Agent ended"
+            if not sent[row.ask_id]:
+                verdict = "ended"
+            else:
+                # No later hook will read the file, so a sent answer it doesn't settle stays unconfirmed.
+                verdict = _verdict(row, mark, transcript, twins=twins)
+                if verdict == "pending":
+                    verdict = "unknown"
         elif row is matched:
             if report_id is not None:
-                row.hook_match = dict(row.hook_match, reported_tool_id=report_id)
-            if sent and not (row.decision == "deny" and isinstance(payload, PostToolUse)):
-                reason = "Answer source unconfirmed"
-        elif sent and row.decision == "deny":
-            reason = "Answer source unconfirmed"
-        elif isinstance(payload, (Stop, StopFailure, Interrupt, SubagentStop)):
+                mark = mark.model_copy(update={"reported_tool_id": report_id})
+                row.hook_match = mark.model_dump(mode="json")
+            if not sent[row.ask_id] or row.decision == "deny":
+                # The tool ran before the window answered or, with no transcript to tell, despite its denial.
+                verdict = "terminal"
+            else:
+                # Claude Code writes the tool's result after this hook returns. A later hook reads it.
+                verdict = _verdict(row, mark, transcript, twins=twins)
+                if verdict == "pending":
+                    continue
+        elif sent[row.ask_id] and (row.decision == "deny" or mark.reported_tool_id is not None):
+            verdict = _verdict(row, mark, transcript, twins=twins)
+            if verdict == "pending" and not ((ends_turn and _ends_with_turn(row, payload)) or later_prompt):
+                continue
+        elif ends_turn and _ends_with_turn(row, payload):
             # The turn ended, so the dialogs of its own agent are gone. An
             # Interrupt whose reason is permission_denied is the user's Esc on
             # the dialog.
-            if not _ends_with_turn(row, payload):
-                continue
             if isinstance(payload, Interrupt):
                 _interrupted(row)
-            if sent:
-                reason = "Answer source unconfirmed"
+            verdict = _verdict(row, mark, transcript, twins=twins) if sent[row.ask_id] else "terminal"
+        elif sent[row.ask_id] and later_prompt:
+            verdict = _verdict(row, mark, transcript, twins=twins)
         elif (isinstance(payload, UserPromptSubmit) and _writers_own(row) and not _question(row)
               and row.opened_at <= hook.received_at - _PROMPT_GRACE):
             # The user can't submit a prompt while a dialog has focus, so a
@@ -342,8 +487,7 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
             # payload doesn't tell the user's prompt from a task notification's,
             # which can start the writer's turn while a teammate's dialog is on
             # screen, so a teammate's dialog stays open.
-            if sent:
-                reason = "Answer source unconfirmed"
+            verdict = _verdict(row, mark, transcript, twins=twins) if sent[row.ask_id] else "terminal"
         elif (isinstance(payload, Notification) and payload.notification_type == _IDLE_NOTICE
               and row.hook_match["origin"] == _WORKER_NOTICE and row.opened_at <= hook.received_at - _PROMPT_GRACE):
             # Claude Code sends its idle reminder only while no dialog is on
@@ -354,12 +498,19 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
             # dialog's hook, so only a dialog opened at least the grace before
             # the reminder closes. An in-process teammate's dialog closes at
             # its own hooks.
-            if sent:
-                reason = "Answer source unconfirmed"
+            verdict = "unknown" if sent[row.ask_id] else "terminal"
         else:
             continue
-        finish_in_transaction(session=db, row=row, state="withdrawn" if reason else "answered_in_tab",
-                              source="hook", reason=reason)
+        if verdict == "applied":
+            # The person answered when the window sent it, which can be a turn before this hook.
+            finish_in_transaction(session=db, row=row, state="answered", source="hook", at=row.sent_at)
+        elif verdict == "terminal":
+            finish_in_transaction(session=db, row=row, state="answered_in_tab", source="hook")
+        elif verdict == "ended":
+            finish_in_transaction(session=db, row=row, state="withdrawn", source="hook",
+                                  reason="Conversation ended" if payload.reason in ("clear", "resume") else "Agent ended")
+        else:
+            finish_in_transaction(session=db, row=row, state="withdrawn", source="hook", reason="Answer source unconfirmed")
         closed.append(row.ask_id)
     return closed
 
