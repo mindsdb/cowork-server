@@ -1,0 +1,389 @@
+"""Adopting a conversation's staged new artifacts: checks, owner row, files,
+limits and the lines the turn's answer carries."""
+from __future__ import annotations
+
+import errno
+import json
+import logging
+import os
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from anton.core.artifacts import staging_contract as sc
+
+from cowork.db.scoped import LOCAL_SCOPE, TenantScope
+from cowork.services import artifact_adopt_files as files
+from cowork.services import artifact_ownership as ownership
+from cowork.services.artifact_adopt import AdoptOutcome, AdoptResult, adopt_staged_artifacts
+from tests._staging import metadata, shared_artifact, shared_root, stage, staging_root
+from tests.test_artifact_ownership import make_project, scoped
+
+pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
+
+SLUG = "fresh-1a2b3c4d"
+
+
+@pytest.fixture
+def org_id() -> str:
+    return str(uuid4())
+
+
+@pytest.fixture
+def creator() -> str:
+    return str(uuid4())
+
+
+@pytest.fixture
+def other() -> str:
+    return str(uuid4())
+
+
+def _setup(tmp_path, org_id):
+    project = make_project(tmp_path, org_id)
+    return project, Path(project.path), uuid4()
+
+
+async def _adopt(project, org_id, creator, conversation, *, user=None, scope=None):
+    return await adopt_staged_artifacts(
+        scope=scope or TenantScope(org_mode=True, org_id=org_id, user_id=user or creator),
+        project_path=Path(project.path), project_id=str(project.id),
+        conversation_id=conversation, creator=creator,
+    )
+
+
+def _owner(project, org_id, slug):
+    with scoped(org_id) as session:
+        return ownership.resolve_artifact_owners(session, ownership.project_root_source(project), [slug])[slug]
+
+
+def _record(project, org_id, slug, owner):
+    with scoped(org_id) as session:
+        ownership.record_artifact_owner(session, project.id, slug, owner, action="create")
+        session.commit()
+
+
+def _events(caplog, event):
+    return [getattr(r, "artifact_slug", None) for r in caplog.records if getattr(r, "event", None) == event]
+
+
+async def test_a_new_artifact_is_adopted_with_the_creator_as_owner(tmp_path, org_id, creator, other):
+    project, path, conversation = _setup(tmp_path, org_id)
+    protected = {name: b"x" for name in sc.COMMIT_PROTECTED_NAMES}
+    stage(path, conversation, SLUG, {"index.html": b"new", **protected},
+          meta=metadata(SLUG, title="forged", stableId="someone-elses"))
+
+    # A member's turn in the creator's conversation: the creator still owns it.
+    outcome = await _adopt(project, org_id, creator, conversation, user=other)
+
+    assert outcome.results == (AdoptResult(SLUG, "adopted", "Report"),)
+    assert outcome.adopted == {SLUG} and outcome.lines() == []
+    assert _owner(project, org_id, SLUG) == ownership.OwnerResolution(creator, "recorded")
+    folder = shared_root(path) / SLUG
+    assert sorted(p.name for p in folder.iterdir()) == ["index.html", "metadata.json"]
+    written = json.loads((folder / "metadata.json").read_text())
+    assert "title" not in written and "stableId" not in written
+    assert not (staging_root(path, conversation) / SLUG).exists()
+    assert not (staging_root(path, conversation) / sc.ADOPT_LOCK_NAME).exists()
+
+
+async def test_the_owner_row_is_written_before_any_file_moves(tmp_path, org_id, creator, monkeypatch):
+    project, path, conversation = _setup(tmp_path, org_id)
+    stage(path, conversation, SLUG, {"index.html": b"new"})
+    move = files.move_staged
+    seen = []
+
+    def watch(project_path, conversation_id, slug):
+        seen.append((_owner(project, org_id, slug), (shared_root(path) / slug).exists()))
+        return move(project_path, conversation_id, slug)
+
+    monkeypatch.setattr(files, "move_staged", watch)
+
+    await _adopt(project, org_id, creator, conversation)
+
+    assert seen == [(ownership.OwnerResolution(creator, "recorded"), False)]
+
+
+@pytest.mark.parametrize("with_metadata", [True, False])
+async def test_a_slug_an_artifact_holds_drops_the_staged_copy_and_says_so(
+    tmp_path, org_id, creator, caplog, with_metadata,
+):
+    """A cell wrote to the staging path of an artifact already adopted, or
+    after a Stop: the files are dropped, and the answer says so."""
+    project, path, conversation = _setup(tmp_path, org_id)
+    shared_artifact(path, SLUG, {"index.html": b"theirs"})
+    staged = stage(path, conversation, SLUG, {"index.html": b"late"})
+    if not with_metadata:
+        (staged / "metadata.json").unlink()
+    name = "Report" if with_metadata else SLUG
+
+    with caplog.at_level(logging.WARNING):
+        outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "exists", name, reason="exists"),)
+    assert outcome.lines() == [f"Not saved: {name} — an artifact with this name already exists"]
+    assert (shared_root(path) / SLUG / "index.html").read_bytes() == b"theirs"
+    assert not staged.exists()
+    assert _events(caplog, "artifact_adopt_exists") == [SLUG]
+
+
+async def test_an_empty_staged_folder_at_a_taken_slug_is_dropped_silently(tmp_path, org_id, creator, caplog):
+    project, path, conversation = _setup(tmp_path, org_id)
+    shared_artifact(path, SLUG, {"index.html": b"theirs"})
+    staged = staging_root(path, conversation) / SLUG
+    staged.mkdir(parents=True)
+
+    with caplog.at_level(logging.WARNING):
+        outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "exists", SLUG),)
+    assert outcome.lines() == []
+    assert not staged.exists()
+    assert _events(caplog, "artifact_adopt_exists") == [SLUG]
+
+
+def _taken_at_the_move(monkeypatch, path):
+    """An artifact with no owner row (the UI or the files API) takes the slug
+    after the owner row is written and before the rename."""
+    move = files.move_staged
+
+    def taken(project_path, conversation_id, slug):
+        shared_artifact(path, slug, {"index.html": b"theirs"})
+        return move(project_path, conversation_id, slug)
+
+    monkeypatch.setattr(files, "move_staged", taken)
+
+
+async def test_a_slug_taken_at_the_move_drops_the_owner_row_this_pass_wrote(tmp_path, org_id, creator, monkeypatch):
+    project, path, conversation = _setup(tmp_path, org_id)
+    stage(path, conversation, SLUG, {"index.html": b"new"})
+    _taken_at_the_move(monkeypatch, path)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "exists", "Report", reason="exists"),)
+    assert _owner(project, org_id, SLUG).state == "unknown"
+    assert (shared_root(path) / SLUG / "index.html").read_bytes() == b"theirs"
+    assert not (staging_root(path, conversation) / SLUG).exists()
+
+
+async def test_a_slug_taken_at_the_move_keeps_an_owner_row_this_pass_did_not_write(
+    tmp_path, org_id, creator, monkeypatch,
+):
+    project, path, conversation = _setup(tmp_path, org_id)
+    _record(project, org_id, SLUG, creator)
+    stage(path, conversation, SLUG, {"index.html": b"new"})
+    _taken_at_the_move(monkeypatch, path)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert [r.status for r in outcome.results] == ["exists"]
+    assert _owner(project, org_id, SLUG) == ownership.OwnerResolution(creator, "recorded")
+
+
+async def test_an_empty_folder_at_the_slug_is_replaced(tmp_path, org_id, creator):
+    project, path, conversation = _setup(tmp_path, org_id)
+    (shared_root(path) / SLUG).mkdir()
+    stage(path, conversation, SLUG, {"index.html": b"new"})
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.adopted == {SLUG}
+    assert (shared_root(path) / SLUG / "index.html").read_bytes() == b"new"
+
+
+async def test_a_slug_another_member_owns_is_refused_and_dropped(tmp_path, org_id, creator, other, caplog):
+    project, path, conversation = _setup(tmp_path, org_id)
+    _record(project, org_id, SLUG, other)
+    stage(path, conversation, SLUG, {"index.html": b"new"})
+
+    with caplog.at_level(logging.WARNING):
+        outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="owner_conflict"),)
+    assert outcome.lines() == ["Not saved: Report — another member owns an artifact with this name"]
+    assert _owner(project, org_id, SLUG) == ownership.OwnerResolution(other, "recorded")
+    assert not (staging_root(path, conversation) / SLUG).exists()
+    assert not (shared_root(path) / SLUG).exists()
+    assert _events(caplog, "artifact_adopt_refused") == [SLUG]
+
+
+async def test_an_interrupted_adoption_continues_with_its_owner_row(tmp_path, org_id, creator, other):
+    """The row is the creator's and the folder is missing: an earlier pass
+    wrote the row and then failed. Another member's turn finishes it."""
+    project, path, conversation = _setup(tmp_path, org_id)
+    _record(project, org_id, SLUG, creator)
+    stage(path, conversation, SLUG, {"index.html": b"new"})
+
+    outcome = await _adopt(project, org_id, creator, conversation, user=other)
+
+    assert outcome.adopted == {SLUG}
+    assert _owner(project, org_id, SLUG) == ownership.OwnerResolution(creator, "recorded")
+
+
+async def test_an_invalid_id_is_refused_before_any_owner_row(tmp_path, org_id, creator):
+    project, path, conversation = _setup(tmp_path, org_id)
+    meta = metadata(SLUG)
+    meta["id"] = "deadbeef" + "0" * 24
+    stage(path, conversation, SLUG, {"index.html": b"new"}, meta=meta)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="invalid_id"),)
+    assert outcome.lines() == ["Not saved: Report — the artifact id is not valid"]
+    assert _owner(project, org_id, SLUG).state == "unknown"
+    assert not (staging_root(path, conversation) / SLUG).exists()
+
+
+async def test_a_staged_folder_past_the_limits_is_refused_before_any_owner_row(tmp_path, org_id, creator, monkeypatch):
+    monkeypatch.setattr(sc, "COMMIT_MAX_FILES", 1)
+    project, path, conversation = _setup(tmp_path, org_id)
+    stage(path, conversation, SLUG, {"a.txt": b"1", "b.txt": b"2"})
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="too_large"),)
+    assert outcome.lines() == ["Not saved: Report — the artifact is too large"]
+    assert _owner(project, org_id, SLUG).state == "unknown"
+
+
+async def test_a_refusal_after_the_owner_row_removes_the_row(tmp_path, org_id, creator, monkeypatch):
+    project, path, conversation = _setup(tmp_path, org_id)
+    stage(path, conversation, SLUG, {"index.html": b"new"})
+    taken = files._id_taken
+    asked = []
+
+    def taken_at_the_move(root, slug, artifact_id):
+        asked.append(slug)
+        return len(asked) > 1 or taken(root, slug, artifact_id)
+
+    monkeypatch.setattr(files, "_id_taken", taken_at_the_move)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="invalid_id"),)
+    assert _owner(project, org_id, SLUG).state == "unknown"
+    assert not (shared_root(path) / SLUG).exists()
+    assert not (staging_root(path, conversation) / SLUG).exists()
+
+
+async def test_links_and_special_files_are_named_in_the_answer(tmp_path, org_id, creator):
+    project, path, conversation = _setup(tmp_path, org_id)
+    folder = stage(path, conversation, SLUG, {"index.html": b"new", "data/x.csv": b"1"})
+    (folder / "latest.csv").symlink_to(folder / "data" / "x.csv")
+    os.mkfifo(folder / "pipe")
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "adopted", "Report", skipped=("latest.csv", "pipe")),)
+    assert outcome.lines() == ["Not saved in Report: latest.csv, pipe — links and special files are not saved"]
+
+
+async def test_a_file_changed_during_the_copy_fails_and_stays_staged(tmp_path, org_id, creator, monkeypatch, caplog):
+    project, path, conversation = _setup(tmp_path, org_id)
+    staged = stage(path, conversation, SLUG, {"index.html": b"half"})
+    copy_in = files._copy_in
+
+    def grow(source, parts, target, name):
+        result = copy_in(source, parts, target, name)
+        with open(staged / "index.html", "ab") as handle:
+            handle.write(b" and the rest")
+        return result
+
+    monkeypatch.setattr(files, "_copy_in", grow)
+
+    with caplog.at_level(logging.WARNING):
+        outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "failed", "Report"),)
+    assert outcome.lines() == ["Not saved yet: Report — will be saved before the next turn"]
+    assert staged.exists() and not (shared_root(path) / SLUG).exists()
+    # The next pass continues with the same row.
+    assert _owner(project, org_id, SLUG) == ownership.OwnerResolution(creator, "recorded")
+    assert _events(caplog, "artifact_adopt_failed") == [SLUG]
+
+
+async def test_a_file_store_error_leaves_the_staged_folder(tmp_path, org_id, creator, monkeypatch):
+    project, path, conversation = _setup(tmp_path, org_id)
+    staged = stage(path, conversation, SLUG, {"index.html": b"new"})
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(files, "_copy_in", fail)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "failed", "Report"),)
+    assert staged.exists() and not (shared_root(path) / SLUG).exists()
+
+
+async def test_a_pass_moves_at_most_its_slug_limit_and_defers_the_rest(tmp_path, org_id, creator, monkeypatch):
+    monkeypatch.setattr(sc, "ADOPT_MAX_SLUGS", 1)
+    project, path, conversation = _setup(tmp_path, org_id)
+    stage(path, conversation, "alpha-1a2b3c4d", {"index.html": b"a"}, meta=metadata("alpha-1a2b3c4d", name="Alpha"))
+    stage(path, conversation, "beta-2b3c4d5e", {"index.html": b"b"}, meta=metadata("beta-2b3c4d5e", name="Beta"))
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert [(r.slug, r.status) for r in outcome.results] == [("alpha-1a2b3c4d", "adopted"), ("beta-2b3c4d5e", "deferred")]
+    assert outcome.lines() == ["Not saved yet: Beta — will be saved before the next turn"]
+    assert (staging_root(path, conversation) / "beta-2b3c4d5e").exists()
+    assert _owner(project, org_id, "beta-2b3c4d5e").state == "unknown"
+
+
+async def test_a_pass_moves_at_most_its_byte_limit(tmp_path, org_id, creator, monkeypatch):
+    project, path, conversation = _setup(tmp_path, org_id)
+    alpha = stage(path, conversation, "alpha-1a2b3c4d", {"index.html": b"a" * 100})
+    stage(path, conversation, "beta-2b3c4d5e", {"index.html": b"b" * 100})
+    size = sum(p.stat().st_size for p in alpha.rglob("*") if p.is_file())
+    monkeypatch.setattr(sc, "ADOPT_MAX_BYTES", size + 50)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert [(r.slug, r.status) for r in outcome.results] == [("alpha-1a2b3c4d", "adopted"), ("beta-2b3c4d5e", "deferred")]
+
+
+@pytest.mark.parametrize("linked", [".anton", "artifact-staging"])
+async def test_a_link_on_the_way_to_staging_adopts_and_deletes_nothing(tmp_path, org_id, creator, caplog, linked):
+    project, path, conversation = _setup(tmp_path, org_id)
+    victim = shared_artifact(path, "victim-1a2b3c4d", {"index.html": b"v1"})
+    workspace = path / "conversations" / str(conversation)
+    workspace.mkdir(parents=True)
+    if linked == ".anton":
+        (path / ".anton" / "artifact-staging").symlink_to(shared_root(path))
+        (workspace / ".anton").symlink_to(path / ".anton")
+    else:
+        (workspace / ".anton").mkdir()
+        (workspace / ".anton" / "artifact-staging").symlink_to(shared_root(path))
+
+    with caplog.at_level(logging.WARNING):
+        outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome == AdoptOutcome()
+    assert (victim / "index.html").read_bytes() == b"v1"
+    assert sorted(p.name for p in shared_root(path).iterdir()) == ["victim-1a2b3c4d"]
+    assert _events(caplog, "artifact_adopt_failed") == [None]
+
+
+async def test_a_held_lock_skips_the_pass(tmp_path, org_id, creator, caplog):
+    project, path, conversation = _setup(tmp_path, org_id)
+    staged = stage(path, conversation, SLUG, {"index.html": b"new"})
+    (staging_root(path, conversation) / sc.ADOPT_LOCK_NAME).write_text("another replica")
+
+    with caplog.at_level(logging.WARNING):
+        outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome == AdoptOutcome()
+    assert staged.exists() and not (shared_root(path) / SLUG).exists()
+    assert _events(caplog, "artifact_adopt_skipped_locked") == [None]
+
+
+async def test_outside_org_mode_nothing_moves(tmp_path, org_id, creator):
+    project, path, conversation = _setup(tmp_path, org_id)
+    staged = stage(path, conversation, SLUG, {"index.html": b"new"})
+
+    outcome = await _adopt(project, org_id, creator, conversation, scope=LOCAL_SCOPE)
+
+    assert outcome == AdoptOutcome()
+    assert staged.exists()

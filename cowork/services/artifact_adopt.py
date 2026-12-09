@@ -1,0 +1,262 @@
+"""Adopt a conversation's staged new artifacts into the project's shared root.
+
+A cloud turn whose shared artifacts root is read-only creates new artifacts in
+its conversation's staging folder. The turn's end, and the conversation's next
+turn before its job is queued, move them into the shared root: the checks,
+then the owner row (the conversation's creator, as every new artifact gets),
+then the files (artifact_adopt_files). The owner row is written before any
+file, so the shared root never holds a new artifact without an owner.
+"""
+from __future__ import annotations
+
+import logging
+from contextlib import suppress
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import Literal
+from uuid import UUID
+
+from anton.core.artifacts import staging_contract as sc
+
+from cowork.common.logger import log_context
+from cowork.db.scoped import TenantScope
+from cowork.db.units import run_db, run_efs
+from cowork.models.project import Project
+from cowork.services import artifact_adopt_files as files
+from cowork.services.artifact_ownership import claim_artifact_owner, forget_artifact_owner, project_root_source
+from cowork.services.artifact_staging_read import StagingRefused, StagingTooLarge
+
+logger = logging.getLogger(__name__)
+
+AdoptStatus = Literal["adopted", "exists", "failed", "refused", "deferred"]
+REFUSAL_TEXT = {
+    "owner_conflict": "another member owns an artifact with this name",
+    "invalid_id": "the artifact id is not valid",
+    "too_large": "the artifact is too large",
+    # Not a refusal: the reason of an "exists" whose staged folder held entries.
+    "exists": "an artifact with this name already exists",
+}
+_SKIPPED_SHOWN = 10
+
+
+@dataclass(frozen=True)
+class AdoptResult:
+    slug: str
+    status: AdoptStatus
+    name: str
+    #: The refusal code for "refused": owner_conflict, invalid_id or too_large;
+    #: "exists" for an "exists" whose dropped staged folder held entries.
+    reason: str | None = None
+    #: Staged paths left out of an adopted artifact: links, special and unreadable files.
+    skipped: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AdoptOutcome:
+    results: tuple[AdoptResult, ...] = ()
+
+    @property
+    def adopted(self) -> frozenset[str]:
+        return frozenset(result.slug for result in self.results if result.status == "adopted")
+
+    def lines(self) -> list[str]:
+        """The lines the turn's answer carries: the model never saw these outcomes."""
+        lines: list[str] = []
+        for result in self.results:
+            if result.status in ("refused", "exists") and result.reason:
+                lines.append(f"Not saved: {result.name} — {REFUSAL_TEXT[result.reason]}")
+            elif result.status in ("deferred", "failed"):
+                lines.append(f"Not saved yet: {result.name} — will be saved before the next turn")
+            elif result.status == "adopted" and result.skipped:
+                shown = ", ".join(result.skipped[:_SKIPPED_SHOWN])
+                rest = len(result.skipped) - _SKIPPED_SHOWN
+                if rest > 0:
+                    shown += f" and {rest} more"
+                lines.append(f"Not saved in {result.name}: {shown} — links and special files are not saved")
+        return lines
+
+
+@dataclass(frozen=True)
+class _Pass:
+    scope: TenantScope
+    project_path: Path
+    project_id: str
+    conversation_id: UUID
+    creator: str | None
+
+    async def efs(self, fn, *args):
+        """Run an artifact_adopt_files step for this conversation on the file store's threads."""
+        return await run_efs(
+            partial(fn, self.project_path, self.conversation_id, *args), scope=self.scope, deadline=False,
+        )
+
+
+def _log(event: str, message: str, *, conversation_id: UUID, slug: str | None = None, exc_info: bool = False) -> None:
+    logger.warning(
+        message, exc_info=exc_info,
+        extra={"event": event, **log_context(conversation_id=conversation_id, artifact_slug=slug)},
+    )
+
+
+def _claim_owner(session, *, project_id: str, slug: str, creator: str | None) -> tuple[str | None, bool]:
+    return claim_artifact_owner(session, project_id, slug, creator, action="create")
+
+
+def _forget_owner(session, *, project_id: str, slug: str, actor_id: str) -> None:
+    project = session.get(Project, UUID(str(project_id)))
+    if project is not None:
+        forget_artifact_owner(session, project_root_source(project), slug, actor_id=actor_id)
+
+
+async def adopt_staged_artifacts(
+    *,
+    scope: TenantScope,
+    project_path: Path | None,
+    project_id: str | None,
+    conversation_id: UUID,
+    creator: str | None,
+) -> AdoptOutcome:
+    """Move the conversation's staged new artifacts into the shared root.
+    One pass at a time per conversation (its adoption lock), at most
+    sc.ADOPT_MAX_SLUGS slugs and sc.ADOPT_MAX_BYTES bytes per pass; the rest
+    is `deferred`. A slug an I/O error stopped is `failed` and stays staged
+    for the next pass. Outside org mode no owner row can be written, so
+    nothing moves."""
+    if not scope.org_mode or project_path is None or not project_id:
+        return AdoptOutcome()
+    run = _Pass(scope, Path(project_path), str(project_id), conversation_id, creator)
+    try:
+        lock = await run.efs(files.take_adopt_lock)
+    except (StagingRefused, OSError):
+        _log("artifact_adopt_failed", "artifact staging could not be opened; nothing is adopted",
+             conversation_id=conversation_id, exc_info=True)
+        return AdoptOutcome()
+    if lock is None:
+        return AdoptOutcome()
+    if lock == files.LOCK_BUSY:
+        _log("artifact_adopt_skipped_locked", "another adoption of this conversation is running; skipped",
+             conversation_id=conversation_id)
+        return AdoptOutcome()
+    try:
+        return AdoptOutcome(tuple(await _adopt_all(run)))
+    finally:
+        try:
+            await run.efs(files.release_adopt_lock, lock)
+        except Exception:
+            _log("artifact_adopt_failed", "the adoption lock could not be released; it goes stale",
+                 conversation_id=conversation_id, exc_info=True)
+
+
+async def _adopt_all(run: _Pass) -> list[AdoptResult]:
+    try:
+        slugs = await run.efs(files.staged_slugs)
+    except (StagingRefused, OSError):
+        _log("artifact_adopt_failed", "artifact staging could not be listed; nothing is adopted",
+             conversation_id=run.conversation_id, exc_info=True)
+        return []
+    results: list[AdoptResult] = []
+    moved_slugs = 0
+    moved_bytes = 0
+    for slug in slugs:
+        with suppress(OSError):
+            await run.efs(files.refresh_adopt_lock)
+        try:
+            inspection = await run.efs(files.inspect_staged, slug)
+        except (StagingRefused, OSError):
+            results.append(_failed(run, slug, slug, exc_info=True))
+            continue
+        if inspection is None:
+            continue
+        if inspection.status == "exists":
+            results.append(await _drop_existing(run, slug, inspection.name))
+            continue
+        if inspection.status == "refused":
+            results.append(await _refuse(run, slug, inspection.name, inspection.reason, forget=False))
+            continue
+        if moved_slugs >= sc.ADOPT_MAX_SLUGS or moved_bytes + inspection.total_bytes > sc.ADOPT_MAX_BYTES:
+            results.append(AdoptResult(slug, "deferred", inspection.name))
+            continue
+        moved_slugs += 1
+        moved_bytes += inspection.total_bytes
+        results.append(await _move(run, slug, inspection.name))
+    return results
+
+
+async def _move(run: _Pass, slug: str, name: str) -> AdoptResult:
+    try:
+        owner, created = await run_db(
+            partial(_claim_owner, project_id=run.project_id, slug=slug, creator=run.creator), scope=run.scope,
+        )
+    except Exception:
+        return _failed(run, slug, name, exc_info=True)
+    if owner is None:
+        return _failed(run, slug, name, why="no owner could be recorded")
+    if owner != str(run.creator):
+        return await _refuse(run, slug, name, "owner_conflict", forget=False)
+    try:
+        skipped = await run.efs(files.move_staged, slug)
+    except files.SlugTaken:
+        if created:
+            # Kept, the row would make the conversation's creator the owner
+            # of the artifact that took the slug.
+            await _forget_row(run, slug)
+        return await _drop_existing(run, slug, name)
+    except StagingTooLarge:
+        return await _refuse(run, slug, name, "too_large", forget=True)
+    except StagingRefused:
+        return await _refuse(run, slug, name, "invalid_id", forget=True)
+    except (files.StagedChanged, TimeoutError, OSError):
+        return _failed(run, slug, name, exc_info=True)
+    return AdoptResult(slug, "adopted", name, skipped=tuple(skipped))
+
+
+async def _remove(run: _Pass, slug: str) -> bool:
+    """Remove the staged folder; True when it held any entry. A folder that
+    could not be removed counts as empty: the next pass sees it again."""
+    try:
+        return await run.efs(files.remove_staged, slug)
+    except Exception:
+        _log("artifact_adopt_failed", "a staged folder could not be removed; the next pass sees it again",
+             conversation_id=run.conversation_id, slug=slug, exc_info=True)
+        return False
+
+
+async def _forget_row(run: _Pass, slug: str) -> None:
+    try:
+        await run_db(
+            partial(_forget_owner, project_id=run.project_id, slug=slug, actor_id=str(run.creator)),
+            scope=run.scope,
+        )
+    except Exception:
+        _log("artifact_adopt_failed", "the owner row this pass wrote could not be removed",
+             conversation_id=run.conversation_id, slug=slug, exc_info=True)
+
+
+async def _drop_existing(run: _Pass, slug: str, name: str) -> AdoptResult:
+    """An artifact holds the slug, so the staged copy goes. Entries in it
+    mean a cell wrote to the staging path of an artifact already adopted,
+    or after a Stop: the answer says they were not saved."""
+    written = await _remove(run, slug)
+    _log("artifact_adopt_exists", "an artifact holds the staged slug; the staged copy is dropped",
+         conversation_id=run.conversation_id, slug=slug)
+    return AdoptResult(slug, "exists", name, reason="exists" if written else None)
+
+
+async def _refuse(run: _Pass, slug: str, name: str, reason: str, *, forget: bool) -> AdoptResult:
+    """A final refusal: the staged copy goes, and so does the owner row this
+    pass wrote for it."""
+    if forget:
+        await _forget_row(run, slug)
+    await _remove(run, slug)
+    logger.warning(
+        "a staged new artifact was refused: %s", reason,
+        extra={"event": "artifact_adopt_refused", **log_context(conversation_id=run.conversation_id, artifact_slug=slug)},
+    )
+    return AdoptResult(slug, "refused", name, reason=reason)
+
+
+def _failed(run: _Pass, slug: str, name: str, *, why: str = "it stays staged", exc_info: bool = False) -> AdoptResult:
+    _log("artifact_adopt_failed", f"a staged new artifact could not be adopted: {why}",
+         conversation_id=run.conversation_id, slug=slug, exc_info=exc_info)
+    return AdoptResult(slug, "failed", name)
