@@ -407,14 +407,18 @@ async def test_liveness_answers_at_once_while_a_hostile_export_converts(
             )
         )
         try:
-            # Each probe is due every 0.1 s and timed from when it was due, so
-            # a loop that wakes late counts against it, not only a slow answer.
+            # Each probe is due 0.1 s after the last and timed from when it was
+            # due, so a loop that wakes late counts against it, not only a slow
+            # answer. After a stall the next probe is due at once, not on the old
+            # schedule, so one stall counts once rather than against every probe
+            # that fell due during it.
+            due = started
             while not export.done():
-                due = started + 0.1 * len(latencies)
                 await asyncio.sleep(max(0.0, due - loop.time()))
                 response = await client.get(LIVE)
                 latencies.append(loop.time() - due)
                 assert response.status_code == 200
+                due = max(due + 0.1, loop.time())
             answered = await export
         finally:
             beat.cancel()
