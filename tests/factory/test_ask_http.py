@@ -156,7 +156,9 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     route = sidecar.openapi()["paths"]["/api/v1/factory/asks/{ask_id}/answer"]["post"]
     body = route["requestBody"]
     content = body["content"]["application/json"]
-    permission, question, handoff, plan, first, not_now, proposal, rules, retry = content["schema"]["anyOf"]
+    permission, question, handoff, plan, first, not_now, proposal, rules, retry, memory = content["schema"]["anyOf"]
+    assert memory["required"] == ["decision", "external_version_id"]
+    assert memory["properties"]["decision"]["enum"] == ["keep", "revert"]
     assert first["required"] == ["decision", "opened_seq", "pick", "memory_level"]
     assert "start_line" not in first["properties"] and "start_line" in proposal["properties"]
     assert plan["properties"]["decision"]["const"] == "approve_review_edits"

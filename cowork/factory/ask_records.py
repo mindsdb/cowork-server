@@ -156,9 +156,22 @@ class RuleItem(BaseModel):
 
 class MemoryChange(BaseModel):
     slot: MemorySlot
-    scope: MemoryScope
+    scope: Literal["global", "project", "managed"]
     external_version_id: str
     diff: str
+    initial_snapshot: bool = False
+    suspected_writer: str | None = None
+    changed_at: AwareDatetime | None = None
+    # The file is gone. Revert writes the comparison version back; Keep leaves it removed.
+    removed: bool = Field(default=False, exclude_if=lambda value: not value)
+    revert_pending: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _journal_state(cls, data):
+        if isinstance(data, dict) and data.get("pending_revert_at"):
+            return {**data, "revert_pending": True}
+        return data
 
 
 class WorkItemChange(BaseModel):

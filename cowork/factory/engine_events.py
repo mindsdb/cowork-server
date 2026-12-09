@@ -105,7 +105,7 @@ def _high_water(*, db: Session, session_id: str, adapter: "EngineEventAdapter | 
     # the CodingService (which itself needs the Factory writer) inside this transaction.
     settings = get_app_settings()
     if str(db.get_bind().url) == settings.database.uri and not tenant_scope_required():
-        from cowork.coding.service import desktop_coding_root
+        from cowork.common.paths import desktop_coding_root
 
         root = desktop_coding_root()
         if (root / "sessions").is_dir():

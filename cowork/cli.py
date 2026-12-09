@@ -27,7 +27,6 @@ from cowork.common.settings.app_settings import (
     get_app_settings,
     get_export_pdf_settings,
 )
-from cowork.dev_setup import run_dev_setup
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 
 # Long enough for in-flight requests to finish, short enough that a supervisor
@@ -270,6 +269,8 @@ def _end_after_closed_stdin(*, code: int) -> NoReturn:
 
 def dev_setup_main() -> None:
     """Run local dev setup (schema create + base seed data)."""
+    from cowork.dev_setup import run_dev_setup
+
     run_dev_setup()
 
 

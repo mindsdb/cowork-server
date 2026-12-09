@@ -14,6 +14,7 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlmodel import col
 
+from cowork.db.migration_scripts import migration_script
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.foreign_keys import check_foreign_keys
 from cowork.factory.models import FactoryLineageCommit
@@ -67,7 +68,7 @@ def factory_alembic_config() -> Config:
 
 
 def factory_script() -> ScriptDirectory:
-    return ScriptDirectory(str(FACTORY_SCRIPT_LOCATION))
+    return migration_script(factory_alembic_config())
 
 
 def factory_heads(*, connection: sa.Connection) -> tuple[str, ...]:
@@ -217,9 +218,10 @@ def run_factory_migrations(*, db_uri: str) -> None:
         with engine.begin() as connection:
             config.attributes["connection"] = connection
             current = factory_heads(connection=connection)
-            pending = _pending_revisions(script=factory_script(), current=current)
+            pending = _pending_revisions(script=migration_script(config), current=current)
             try:
-                command.upgrade(config, "head")
+                if pending:
+                    command.upgrade(config, "head")
                 record_lineage_commit(connection=connection)
                 check_foreign_keys(
                     dbapi_connection=connection.connection.driver_connection, step="the factory migration"

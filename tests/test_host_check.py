@@ -100,7 +100,7 @@ def test_foreign_host_is_refused_on_every_sensitive_route(request, app_fixture, 
 def test_foreign_host_never_reaches_the_agent(auth_off):
     client = TestClient(auth_off, client=("127.0.0.1", 50000))
     body = {"input": "hi", "model": "x"}
-    with patch("cowork.api.v1.endpoints.responses.ResponsesHandler") as handler:
+    with patch("cowork.handlers.responses.ResponsesHandler") as handler:
         handler.return_value.handle = AsyncMock(return_value={})
         refused = client.post("/api/v1/responses/", json=body, headers={"host": FOREIGN_HOST})
         assert refused.status_code == 403

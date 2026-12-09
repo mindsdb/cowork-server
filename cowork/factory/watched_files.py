@@ -16,6 +16,10 @@ from cowork.common.paths import (
 FileRead = bytes | Literal["missing", "link", "too_large", "not_regular"]
 
 
+# Project ids are UUIDs. This key identifies the operator tier in the slot-version table.
+MANAGED_PROJECT_KEY = "managed"
+
+
 def is_link(*, info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0))
 
@@ -39,6 +43,8 @@ def _check_parts(*, parts: tuple[str, ...], host_root: bool) -> None:
 
 def memory_tier_folder(*, directory: Path, project_key: str) -> AbstractContextManager[PinnedDir]:
     root = directory.parent.parent if project_key else directory
+    if project_key == MANAGED_PROJECT_KEY:
+        root = directory.parent
     return named_folder(base=root.parent, parts=directory.relative_to(root.parent).parts, host_root=True)
 
 

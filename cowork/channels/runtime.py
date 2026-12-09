@@ -7,7 +7,7 @@ import io
 import logging
 import os
 import stat
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,7 +38,6 @@ from cowork.db.scoped import (
     unsafe_unscoped_session,
 )
 from cowork.db.units import FilesystemBusy, conversation_writes, run_db, run_efs, run_efs_unit
-from cowork.handlers.responses import stage_remote_workspace
 from cowork.harnesses.base import ChannelContext, HarnessProvider, get_harness
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.models.channel import ChannelBinding, ChannelSession
@@ -55,7 +54,6 @@ from cowork.services.files import store_file, upload_basename
 from cowork.services.settings import unit_setting_service
 from cowork.services.skills import SkillService
 from cowork.streaming.answer_text import accumulate_answer_text
-from cowork.turnqueue.remote_turn import RemoteTurnFailed, remote_turn_events
 
 log = logging.getLogger(__name__)
 
@@ -397,8 +395,10 @@ class AntonChannelRuntime:
         adapters: LiveAdapterRegistry,
         *,
         default_project_id: UUID | None = None,
+        wait_for_agent: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._adapters = adapters
+        self._wait_for_agent = wait_for_agent
         # None = resolve per scope. A fixed id only resolves for the seeded
         # desktop row; each org has its own, so pinning one here would 404 the
         # day channels are enabled in cloud (they are 403-gated today).
@@ -417,6 +417,8 @@ class AntonChannelRuntime:
         return f"{channel_type}:{event.address.platform_id}:{thread_key}"
 
     async def handle(self, channel_type: str, event: Any, org_id: str | None = None) -> None:
+        if self._wait_for_agent is not None:
+            await self._wait_for_agent()
         log.info(
             "channel %s: runtime received inbound from %s thread=%s",
             channel_type, event.address.platform_id, event.address.thread_id,
@@ -709,6 +711,9 @@ class AntonChannelRuntime:
                 conversation=conversation, input=blocks, channel_context=channel_context,
                 trace_metadata=build_trace_metadata(),
             )
+        from cowork.handlers.responses import stage_remote_workspace
+        from cowork.turnqueue.remote_turn import remote_turn_events
+
         await stage_remote_workspace(conv_id=conversation.id, scope=scope)
         # Known gap: channel_context (group/DM framing, per-channel instructions) has no
         # remote job field yet, so it's dropped here — unused on this path in org mode.
@@ -793,6 +798,8 @@ class AntonChannelRuntime:
                 harness, harness_id, scope, conversation, blocks, text, channel_context, turn_rows,
                 setup.settings,
             )
+            from cowork.turnqueue.remote_turn import RemoteTurnFailed
+
             remote_failure: RemoteTurnFailed | None = None
             try:
                 async for _chunk in harness.formatter(stream, harness_id, event_sink):
