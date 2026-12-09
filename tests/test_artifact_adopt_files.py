@@ -1,6 +1,8 @@
 """The file steps of adopting a conversation's staged new artifacts."""
 from __future__ import annotations
 
+import errno
+import json
 import os
 import time
 from uuid import uuid4
@@ -250,3 +252,233 @@ def test_the_name_is_one_bounded_line(tmp_path):
     stage(tmp_path, conversation, SLUG, {"index.html": b"new"}, meta=metadata(SLUG, name="Sales\nreport  " + "x" * 300))
 
     assert _inspect(tmp_path, conversation).name == ("Sales report " + "x" * 300)[:120]
+
+
+def _leftovers(project) -> list[str]:
+    return sorted(
+        p.name for p in shared_root(project).iterdir() if p.name.startswith((files.NEW_PREFIX, files.ID_LOCK_PREFIX))
+    )
+
+
+def test_a_new_artifact_appears_whole_in_one_rename(tmp_path, monkeypatch):
+    conversation = uuid4()
+    stage(tmp_path, conversation, SLUG, {"index.html": b"new", "data/x.csv": b"1"})
+    seen = []
+    copy_in = files._copy_in
+
+    def watch(*args, **kwargs):
+        seen.append((shared_root(tmp_path) / SLUG).exists())
+        return copy_in(*args, **kwargs)
+
+    monkeypatch.setattr(files, "_copy_in", watch)
+
+    assert files.move_staged(tmp_path, conversation, SLUG) == ()
+
+    folder = shared_root(tmp_path) / SLUG
+    assert seen and not any(seen)
+    assert (folder / "index.html").read_bytes() == b"new"
+    assert (folder / "data" / "x.csv").read_bytes() == b"1"
+    assert json.loads((folder / "metadata.json").read_text())["id"] == "1a2b3c4d" + "0" * 24
+    assert not (staging_root(tmp_path, conversation) / SLUG).exists()
+    assert _leftovers(tmp_path) == []
+
+
+def test_title_and_stable_id_never_come_from_staging(tmp_path):
+    conversation = uuid4()
+    stage(tmp_path, conversation, SLUG, {"index.html": b"new"},
+          meta=metadata(SLUG, title="forged", stableId="someone-elses"))
+
+    files.move_staged(tmp_path, conversation, SLUG)
+
+    written = json.loads((shared_root(tmp_path) / SLUG / "metadata.json").read_text())
+    assert "title" not in written and "stableId" not in written
+    assert written["name"] == "Report"
+
+
+def test_protected_names_are_never_adopted(tmp_path):
+    conversation = uuid4()
+    protected = {name: b"x" for name in sc.COMMIT_PROTECTED_NAMES}
+    stage(tmp_path, conversation, SLUG, {"index.html": b"new", **protected})
+
+    files.move_staged(tmp_path, conversation, SLUG)
+
+    assert sorted(p.name for p in (shared_root(tmp_path) / SLUG).iterdir()) == ["index.html", "metadata.json"]
+
+
+def test_links_and_special_files_are_skipped_and_the_rest_adopted(tmp_path):
+    conversation = uuid4()
+    folder = stage(tmp_path, conversation, SLUG, {"index.html": b"new", "data/x.csv": b"1"})
+    (folder / "latest.csv").symlink_to(folder / "data" / "x.csv")
+    os.mkfifo(folder / "pipe")
+
+    assert files.move_staged(tmp_path, conversation, SLUG) == ("latest.csv", "pipe")
+
+    adopted = shared_root(tmp_path) / SLUG
+    assert not (adopted / "latest.csv").exists() and not (adopted / "pipe").exists()
+    assert (adopted / "data" / "x.csv").read_bytes() == b"1"
+
+
+def test_an_executable_keeps_its_x_bit(tmp_path):
+    conversation = uuid4()
+    folder = stage(tmp_path, conversation, SLUG, {"run.sh": b"#!/bin/sh\n"})
+    (folder / "run.sh").chmod(0o755)
+
+    files.move_staged(tmp_path, conversation, SLUG)
+
+    assert os.stat(shared_root(tmp_path) / SLUG / "run.sh").st_mode & 0o111
+
+
+def test_a_file_changed_during_the_copy_fails_and_stays_staged(tmp_path, monkeypatch):
+    conversation = uuid4()
+    staged = stage(tmp_path, conversation, SLUG, {"index.html": b"half"})
+    copy_in = files._copy_in
+
+    def grow(source, parts, target, name):
+        result = copy_in(source, parts, target, name)
+        if parts == ("index.html",):
+            with open(staged / "index.html", "ab") as handle:
+                handle.write(b" and the rest")
+        return result
+
+    monkeypatch.setattr(files, "_copy_in", grow)
+
+    with pytest.raises(files.StagedChanged):
+        files.move_staged(tmp_path, conversation, SLUG)
+
+    assert not (shared_root(tmp_path) / SLUG).exists()
+    assert (staged / "index.html").read_bytes() == b"half and the rest"
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_file_gone_during_the_copy_fails_and_stays_staged(tmp_path, monkeypatch):
+    conversation = uuid4()
+    staged = stage(tmp_path, conversation, SLUG, {"index.html": b"new", "style.css": b"x"})
+    copy_in = files._copy_in
+
+    def vanish(source, parts, target, name):
+        if parts == ("index.html",):
+            (staged / "index.html").unlink()
+        return copy_in(source, parts, target, name)
+
+    monkeypatch.setattr(files, "_copy_in", vanish)
+
+    with pytest.raises(files.StagedChanged):
+        files.move_staged(tmp_path, conversation, SLUG)
+
+    assert not (shared_root(tmp_path) / SLUG).exists()
+    assert staged.exists() and _leftovers(tmp_path) == []
+
+
+def test_an_io_error_leaves_the_staged_folder_and_no_trace(tmp_path, monkeypatch):
+    conversation = uuid4()
+    staged = stage(tmp_path, conversation, SLUG, {"index.html": b"new"})
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(files, "_copy_in", fail)
+
+    with pytest.raises(OSError):
+        files.move_staged(tmp_path, conversation, SLUG)
+
+    assert staged.exists()
+    assert not (shared_root(tmp_path) / SLUG).exists()
+    assert _leftovers(tmp_path) == []
+
+
+def test_an_empty_folder_at_the_slug_is_replaced(tmp_path):
+    conversation = uuid4()
+    (shared_root(tmp_path) / SLUG).mkdir()
+    stage(tmp_path, conversation, SLUG, {"index.html": b"new"})
+
+    files.move_staged(tmp_path, conversation, SLUG)
+
+    assert (shared_root(tmp_path) / SLUG / "index.html").read_bytes() == b"new"
+
+
+def test_a_folder_an_interrupted_adoption_left_without_metadata_is_replaced(tmp_path, monkeypatch):
+    conversation = uuid4()
+    stage(tmp_path, conversation, SLUG, {"index.html": b"new"})
+    atomic_write = files.dir_atomic_write
+
+    def fail_once(d, name, **kwargs):
+        monkeypatch.setattr(files, "dir_atomic_write", atomic_write)
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(files, "dir_atomic_write", fail_once)
+    with pytest.raises(OSError):
+        files.move_staged(tmp_path, conversation, SLUG)
+    folder = shared_root(tmp_path) / SLUG
+    assert (folder / "index.html").exists() and not (folder / "metadata.json").exists()
+    assert files.inspect_staged(tmp_path, conversation, SLUG).status == "ready"
+
+    files.move_staged(tmp_path, conversation, SLUG)
+
+    assert json.loads((folder / "metadata.json").read_text())["id"] == "1a2b3c4d" + "0" * 24
+    assert not (staging_root(tmp_path, conversation) / SLUG).exists()
+    assert _leftovers(tmp_path) == []
+
+
+def test_an_artifact_that_took_the_slug_meanwhile_is_left_alone(tmp_path):
+    conversation = uuid4()
+    stage(tmp_path, conversation, SLUG, {"index.html": b"mine"})
+    shared_artifact(tmp_path, SLUG, {"index.html": b"theirs"})
+
+    with pytest.raises(files.SlugTaken):
+        files.move_staged(tmp_path, conversation, SLUG)
+
+    assert (shared_root(tmp_path) / SLUG / "index.html").read_bytes() == b"theirs"
+    assert (staging_root(tmp_path, conversation) / SLUG).exists()
+    assert _leftovers(tmp_path) == []
+
+
+def test_an_id_another_folder_took_meanwhile_is_refused_at_the_move(tmp_path):
+    conversation = uuid4()
+    shared_artifact(tmp_path, "report-1a2b3c4d", {"index.html": b"v1"})
+    stage(tmp_path, conversation, "copy-1a2b3c4d", {"index.html": b"copy"})
+
+    with pytest.raises(StagingRefused, match="another artifact already has this id"):
+        files.move_staged(tmp_path, conversation, "copy-1a2b3c4d")
+
+    assert not (shared_root(tmp_path) / "copy-1a2b3c4d").exists()
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_held_id_lock_fails_the_move_and_leaves_nothing(tmp_path, monkeypatch):
+    conversation = uuid4()
+    monkeypatch.setattr(files, "ID_LOCK_WAIT_S", 0.1)
+    (shared_root(tmp_path) / ".commit-id-1a2b3c4d.lock").write_text("other replica")
+    stage(tmp_path, conversation, SLUG, {"index.html": b"new"})
+
+    with pytest.raises(TimeoutError):
+        files.move_staged(tmp_path, conversation, SLUG)
+
+    assert not (shared_root(tmp_path) / SLUG).exists()
+    assert _leftovers(tmp_path) == [".commit-id-1a2b3c4d.lock"]
+
+
+def test_a_stale_id_lock_is_taken_over_and_released(tmp_path):
+    conversation = uuid4()
+    stale = shared_root(tmp_path) / ".commit-id-1a2b3c4d.lock"
+    stale.write_text("crashed replica")
+    os.utime(stale, (time.time() - 3600, time.time() - 3600))
+    stage(tmp_path, conversation, SLUG, {"index.html": b"new"})
+
+    files.move_staged(tmp_path, conversation, SLUG)
+
+    assert (shared_root(tmp_path) / SLUG / "index.html").exists()
+    assert _leftovers(tmp_path) == []
+
+
+def test_stale_hidden_folders_are_removed_and_fresh_ones_kept(tmp_path):
+    conversation = uuid4()
+    hidden = shared_root(tmp_path) / ".commit-new-old"
+    hidden.mkdir()
+    os.utime(hidden, (time.time() - 3600, time.time() - 3600))
+    fresh_hidden = shared_root(tmp_path) / ".commit-new-running"
+    fresh_hidden.mkdir()
+    stage(tmp_path, conversation, SLUG, {"index.html": b"new"})
+
+    files.move_staged(tmp_path, conversation, SLUG)
+
+    assert not hidden.exists() and fresh_hidden.exists()
