@@ -96,8 +96,8 @@ def clipboard(tab_id: str, raw_blocks: list, load: Callable[[], Doc]) -> tuple[s
     version shown, only for that), a list cut mid-way starts at its first
     level, an agent's placeholder is left out, and the HTML keeps web images,
     not paths beside the doc. The HTML is otherwise the Word export's: no
-    editor classes, a chart as its table. Raises DocError for a malformed block
-    or an unknown tab.
+    editor classes, a chart as its table. Raises DocError for a malformed block,
+    or for an unknown tab or version when a chart must read its table.
     """
     blocks = []
     for n, raw in enumerate(raw_blocks):
@@ -136,6 +136,6 @@ def _with_chart_data(tab: dict, b: dict) -> dict:
     if b["type"] != "chart" or not b.get("source"):
         return b
     labels, series = chart_rows(tab, b)
-    if not series:
-        return b
-    return {**{k: v for k, v in b.items() if k != "source"}, "x": labels, "series": series}
+    # The table id means nothing outside the doc, even when the table is gone.
+    own = {k: v for k, v in b.items() if k != "source"}
+    return {**own, "x": labels, "series": series} if series else own

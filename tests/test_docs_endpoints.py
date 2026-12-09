@@ -1350,6 +1350,15 @@ def test_clipboard_draws_a_chart_from_a_source_table_left_out_of_the_copy(client
     assert '"x": ["Backend", "Design"]' in got["markdown"] and "source" not in got["markdown"]
 
 
+def test_clipboard_drops_the_source_of_a_chart_whose_table_is_gone(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": "b_gone", "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart]})
+    assert res.status_code == 200, res.text
+    assert "b_gone" not in res.json()["markdown"] and "Roles" in res.json()["html"]
+
+
 def _no_doc():
     raise AssertionError("the doc was read")
 
@@ -1394,6 +1403,49 @@ def test_clipboard_reads_a_chart_table_from_the_version_shown(client, doc):
              "source": {"table": tab["blocks"][1]["id"], "x": "Role", "y": ["Status"]}}
     res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart], "rev": 999})
     assert res.status_code in (404, 422) and "version" in res.text
+
+
+def test_clipboard_draws_a_chart_from_the_version_named(client, doc, monkeypatch):
+    from cowork.api.v1.endpoints import docs
+
+    tab = doc["doc"]["tabs"][0]
+    table = tab["blocks"][1]
+    old = {**doc["doc"], "tabs": [{**tab, "blocks": [{**table, "rows": table["rows"][:1]}]}]}
+    asked = []
+    monkeypatch.setattr(docs, "read_version", lambda _folder, rev: asked.append(rev) or old)
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": table["id"], "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart], "rev": 1})
+    assert res.status_code == 200, res.text
+    assert asked == [1]
+    assert "<th>Backend</th>" in res.json()["html"] and "Design" not in res.json()["html"]
+
+
+def test_a_reviewer_copies_the_doc_but_not_an_earlier_version(monkeypatch, tmp_path, inline_units):
+    """A version can hold what was later taken out, so only the owner names one."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints import docs
+    from cowork.docs.service import create_doc
+
+    made = create_doc(tmp_path, title="Plan", markdown="Hi.")
+    tab = made.doc["tabs"][0]
+
+    async def reviewed(*_a):
+        return SimpleNamespace(), made.folder, {}, False
+
+    monkeypatch.setattr(docs, "review_artifact_for_request", reviewed)
+    monkeypatch.setattr(docs, "read_version", lambda *_a: pytest.fail("a version was read"))
+    scope = SimpleNamespace(org_mode=False)
+    body = docs._ClipboardBody(tab=tab["id"], blocks=tab["blocks"])
+    got = asyncio.run(docs.doc_clipboard("local", "0" * 32, body, scope))
+    assert got == {"markdown": "Hi.", "html": "<p>Hi.</p>"}
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(docs.doc_clipboard("local", "0" * 32, body.model_copy(update={"rev": 1}), scope))
+    assert err.value.status_code == 403
 
 
 @pytest.mark.parametrize("blocks", [

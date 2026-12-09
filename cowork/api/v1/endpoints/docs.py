@@ -384,8 +384,9 @@ async def doc_clipboard(
     project_ref: str, artifact_id: ArtifactIdDep, body: _ClipboardBody, scope: TenantScope = Depends(get_tenant_scope)
 ):
     """Blocks the editor copies, as ``{markdown, html}``: the doc's one serializer
-    writes them, so the editor keeps no copy of the format. A reader may copy too."""
-    _source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=False)
+    writes them, so the editor keeps no copy of the format. A reader may copy too,
+    but only the owner may name an earlier version, as the history routes allow."""
+    _source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=body.rev is not None)
     try:
         load = partial(read_version, folder, body.rev) if body.rev is not None else partial(load_doc, folder)
         markdown, html = await run_efs(partial(clipboard, body.tab, body.blocks, load), scope=scope)

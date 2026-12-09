@@ -820,8 +820,8 @@ def _image_html(tab: Tab, b: Block, rich: bool, images: str | None = None) -> st
     cap = f"<figcaption>{html.escape(b['caption'])}</figcaption>" if b.get("caption") else ""
     images = images or ("all" if rich else "local")
     src = b["src"].strip()
-    where = "web" if _WEB_ADDRESS.match(src) else None if is_web_image(src) else "local"
-    keep = image_src_ok(src) and (images == "all" or where in (None, images))
+    kind = "web" if _WEB_ADDRESS.match(src) else "inline" if is_web_image(src) else "local"
+    keep = image_src_ok(src) and (images == "all" or kind in ("inline", images))
     if keep:
         return (f"<figure class='image'><img src='{html.escape(b['src'])}' alt='{html.escape(b.get('alt', ''))}'/>"
                 f"{cap}</figure>")
