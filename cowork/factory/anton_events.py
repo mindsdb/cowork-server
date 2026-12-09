@@ -217,7 +217,7 @@ class _AntonTurn:
             self.turn_index, self.turn_seq = index, row.seq
 
     def change_picks(self, *, write: _Write, recorded: events.HarnessPick, at: datetime) -> None:
-        """The agent's model and effort changes, when the turn runs on other picks than the row recorded.
+        """The agent's model and effort changes, when the turn's send picked others than the row recorded.
         A pick Factory has no shape for, such as an effort the request never checks, is logged and
         skipped on its own, so the other pick's change and the turn are still recorded."""
         for change in (model_changed, effort_changed):

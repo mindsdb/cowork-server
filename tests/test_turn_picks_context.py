@@ -4,6 +4,8 @@ agent's recorded pick.
 
 - The harness runs on the send's own picks, so a pick the send leaves out
   runs on Model Router or the default effort, whatever the chat saved.
+- ``carried`` names the picks the send made: one it sent or one its reset
+  names. A pick it leaves out with no reset is not the person's.
 - A comparison side runs on its pin, whatever the send picked.
 """
 from __future__ import annotations
@@ -73,7 +75,7 @@ async def test_each_turn_gets_the_picks_its_send_carried(contexts):
     assert (saved["model"], saved["reasoningEffort"]) == ("picked-model", "high")
     assert [context.picks for context in contexts] == [
         TurnPicks(model="picked-model", effort="low"),
-        TurnPicks(model=None, effort="high"),
+        TurnPicks(model=None, effort="high", carried=frozenset({"reasoning_effort"})),
         TurnPicks(model=None, effort=None),
     ]
 

@@ -167,12 +167,20 @@ async def test_an_anton_send_that_keeps_another_harness_s_picks_changes_the_agen
     assert len(chat.pick_events()) == 2
 
 
-async def test_an_anton_send_with_no_model_changes_the_agents_to_model_router_whatever_the_chat_saved(chat):
-    """The window sends no model for a pinned model its picker no longer offers. The conversation
-    keeps the saved one for a later top-up, and Anton runs the turn on Model Router."""
+async def test_an_anton_send_that_carries_no_model_changes_none_of_the_agents_whatever_the_chat_saved(chat):
+    """The window sends no model for a pinned model its picker no longer offers, or with no model
+    picker at all. The person picked nothing, so the agent keeps its model, and the model another
+    harness's send saved in the chat never reaches it."""
     await chat.send(harness=SECOND, model=OTHER_MODEL, effort="medium")
     await chat.send(model=None, effort="medium")
     assert await chat.saved_picks() == (OTHER_MODEL, "medium")
+    assert chat.pick_events() == []
+    assert chat.agent_pick() == (MODEL, "medium")
+
+
+async def test_an_anton_send_back_to_model_router_stores_one_model_change(chat):
+    """The window's send when the person picks Model Router: no model, and its reset."""
+    await chat.send(model=None, effort="medium", reset=["model"])
     assert chat.pick_events() == [("model.changed", "window", MODEL, None)]
     assert chat.agent_pick() == (None, "medium")
 

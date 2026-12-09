@@ -137,17 +137,18 @@ def interrupted_by_restart(*, scope: AntonScope, at: datetime) -> events.Interru
     return events.Interrupted(**scope.envelope(source_event_id=None), at=at, data=events.InterruptedData())
 
 
-# The window's model and effort changes an Anton turn starts on, each under the turn's key. The
-# turn's picks (``TurnContext.picks``) are compared with the agent's own, as its row ``recorded``
-# them, never with the conversation's earlier ones: a send on another harness in the same chat
-# runs on its own picks, and the agent never ran on them. So a turn back on the agent's own picks
-# changes nothing, and an Anton turn on other picks changes the agent's.
+# The person's model and effort changes an Anton turn starts on, each under the turn's key. Each
+# pick the turn's send carried (``TurnContext.picks``) is compared with the agent's own, as its row
+# ``recorded`` it, never with the conversation's earlier ones: a send on another harness in the
+# same chat runs on its own picks, and the agent never ran on them. So a turn back on the agent's
+# own picks changes nothing, and an Anton turn on other picks changes the agent's. A pick the send
+# left out is none of the person's, so it changes nothing either.
 
 
 def model_changed(*, scope: AntonScope, run_id: str, recorded: events.HarnessPick, picks: TurnPicks,
                   at: datetime) -> events.ModelChanged | None:
-    """The agent's model change, when the turn runs on another model than its row recorded."""
-    if picks.model == recorded.model:
+    """The agent's model change, when the turn's send picked another model than its row recorded."""
+    if "model" not in picks.carried or picks.model == recorded.model:
         return None
     return events.ModelChanged(
         **scope.envelope(source_event_id=f"{run_id}:model", source="window"), at=at,
@@ -157,8 +158,8 @@ def model_changed(*, scope: AntonScope, run_id: str, recorded: events.HarnessPic
 
 def effort_changed(*, scope: AntonScope, run_id: str, recorded: events.HarnessPick, picks: TurnPicks,
                    at: datetime) -> events.EffortChanged | None:
-    """The agent's effort change, when the turn runs on another effort than its row recorded."""
-    if picks.effort == recorded.effort:
+    """The agent's effort change, when the turn's send picked another effort than its row recorded."""
+    if "reasoning_effort" not in picks.carried or picks.effort == recorded.effort:
         return None
     return events.EffortChanged(
         **scope.envelope(source_event_id=f"{run_id}:effort", source="window"), at=at,

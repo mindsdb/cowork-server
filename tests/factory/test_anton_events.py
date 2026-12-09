@@ -910,9 +910,11 @@ async def test_a_turn_on_other_picks_changes_the_agents_once_each_before_its_sta
 
 
 async def test_a_turn_with_no_picks_or_on_the_agents_own_changes_none(store, adapter, factory_work_item_project):
-    """A turn whose starter read no picks has none to compare."""
+    """A turn whose starter read no picks has none to compare, and a send that carried no pick, as
+    from a window with no model picker, runs on the defaults but changes none of the agent's."""
     agent = launch_anton(store=store, project=factory_work_item_project, effort="medium")
-    for picks in (None, TurnPicks(model=MODEL, effort="medium")):
+    for picks in (None, TurnPicks(model=MODEL, effort="medium"),
+                  TurnPicks(model=None, effort=None, carried=frozenset())):
         turn = AntonTurnDriver(adapter=adapter, conversation_id=agent, picks=picks)
         turn.feed(frames=await turn.frames())
         turn.end()

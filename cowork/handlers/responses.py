@@ -1503,7 +1503,10 @@ class ResponsesHandler:
             )
             # The harness runs on the send's own picks: one it leaves out runs on the default,
             # whatever the conversation saved.
-            picks = TurnPicks(model=request.model, effort=request.reasoning_effort)
+            picks = TurnPicks(model=request.model, effort=request.reasoning_effort, carried=frozenset(
+                pick for pick, value in (("model", request.model), ("reasoning_effort", request.reasoning_effort))
+                if value is not None or pick in request.reset_picks
+            ))
         else:
             picks = TurnPicks(model=comparison_pin.model, effort=comparison_pin.reasoning_effort)
         # turn_id: prior message count. The current user message is NOT

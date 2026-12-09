@@ -35,6 +35,7 @@ from pydantic import BaseModel, ConfigDict
 
 from cowork.common.event_clock import event_at_ms
 from cowork.common.logger import log_context
+from cowork.schemas.responses import TurnPick
 from cowork.streaming.liveness import MODEL_WAIT_PHASE
 from cowork.streaming.records import REASON_TO_TYPE
 from cowork.streaming.sse import SseFrame, parse_sse_frame, sse_frame
@@ -91,14 +92,20 @@ OBSERVER_BUILD_TIMEOUT_SECONDS = 2.0
 class TurnPicks(BaseModel):
     """The model and effort a turn's send picked, which its harness runs on, or
     a comparison side's pin. None stands for Model Router or the default
-    effort: a pick the send leaves out runs on the default, whatever the
-    conversation saved. A Router direct reply runs on the Router's own model
-    and still carries the send's picks, which the next turn runs on."""
+    effort. A Router direct reply runs on the Router's own model and still
+    carries the send's picks, which the next turn runs on.
+
+    ``carried`` names the picks the person made with this send: one it sent,
+    or one its ``reset_picks`` sends back to the default. A pick it leaves out
+    with no reset is none of the person's: the client sent none, as a window
+    with no model picker, or one whose pinned model the picker no longer
+    offers. The turn runs on the default for it all the same."""
 
     model_config = ConfigDict(frozen=True)
 
     model: str | None
     effort: str | None
+    carried: frozenset[TurnPick] = frozenset({"model", "reasoning_effort"})
 
 
 class TurnContext(BaseModel):
