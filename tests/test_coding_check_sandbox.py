@@ -241,10 +241,7 @@ def test_commit_without_checks_runs_no_repository_hook(tmp_path: Path) -> None:
     assert git(repo, "log", "-1", "--format=%s") == "Change"
 
 
-requires_sandbox = pytest.mark.skipif(
-    sys.platform != "darwin",
-    reason="the Codex sandbox profile is verified on macOS; Linux and Windows need their own run",
-)
+SANDBOX_VERIFIED_ON_MACOS = "the Codex sandbox profile is verified on macOS; Linux and Windows need their own run"
 
 
 @pytest.fixture
@@ -252,7 +249,7 @@ def checks(tmp_path: Path) -> CheckPolicy:
     return WorkspaceManager(tmp_path / "root").check_policy("project", PermissionMode.workspace, False)
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_project_checks_run_sandboxed_with_localhost_but_no_secrets_or_network(
     tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -297,7 +294,7 @@ def test_project_checks_run_sandboxed_with_localhost_but_no_secrets_or_network(
     assert "workspace write ok" in result.output
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_read_only_validation_can_read_but_cannot_modify_project_files(tmp_path: Path) -> None:
     repo = repository(tmp_path / "repo")
     original = (repo / "README.md").read_text()
@@ -328,7 +325,7 @@ def test_read_only_validation_can_read_but_cannot_modify_project_files(tmp_path:
     assert (repo / "README.md").read_text() == original
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_commit_hooks_run_sandboxed_and_may_restage_and_edit_the_message(
     tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -350,7 +347,7 @@ def test_commit_hooks_run_sandboxed_and_may_restage_and_edit_the_message(
     assert subprocess.run(["git", "config", "core.fsmonitor"], cwd=repo, capture_output=True).returncode != 0
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_staging_is_sandboxed_and_the_commit_is_recorded_on_the_host(
     tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -496,7 +493,7 @@ def test_local_task_preserves_control_file_in_existing_linked_worktree(
     assert git(worktree, "rev-parse", "HEAD") == original_head
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 @pytest.mark.parametrize("local_folder", [True, False])
 def test_a_hook_cannot_create_git_control_files_on_macos(tmp_path: Path, checks: CheckPolicy, local_folder: bool) -> None:
     if local_folder:
@@ -514,7 +511,7 @@ def test_a_hook_cannot_create_git_control_files_on_macos(tmp_path: Path, checks:
     assert git(folder, "log", "-1", "--format=%s") == "Change"
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_a_hook_may_stash_but_not_add_or_move_other_references(tmp_path: Path, checks: CheckPolicy) -> None:
     repo = repository(tmp_path / "repo")
     common = (repo / ".git").resolve()
@@ -533,7 +530,7 @@ def test_a_hook_may_stash_but_not_add_or_move_other_references(tmp_path: Path, c
     assert not (common / "refs" / "heads" / "moved").exists()
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_a_failing_commit_hook_stops_the_commit(tmp_path: Path, checks: CheckPolicy) -> None:
     repo = repository(tmp_path / "repo")
     hook(repo, "pre-commit", "echo 'lint failed: src/app.ts' >&2\nexit 1\n")
@@ -545,7 +542,7 @@ def test_a_failing_commit_hook_stops_the_commit(tmp_path: Path, checks: CheckPol
     assert git(repo, "log", "-1", "--format=%s") == "base"
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_commit_hooks_in_a_task_worktree_can_stage(tmp_path: Path, checks: CheckPolicy) -> None:
     repo = repository(tmp_path / "repo")
     worktree = tmp_path / "task"
@@ -638,7 +635,7 @@ def test_cowork_will_not_sign_with_a_program_inside_the_task(tmp_path: Path) -> 
     assert git(repo, "log", "-1", "--format=%s") == "base"
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_staging_runs_a_repository_filter_under_the_task_permissions(
     tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -785,7 +782,7 @@ def test_validation_in_plain_folder_without_git(tmp_path: Path, monkeypatch: pyt
     assert result.return_code == 0, result.output
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_filtered_git_reads_use_read_only_sandbox_and_can_export_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = repository(tmp_path / "repo")
     git(repo, "config", "filter.normalize.clean", "tr a-z A-Z")
@@ -860,7 +857,7 @@ def stateful_filter_repository(tmp_path: Path) -> Path:
     return repo
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_a_filter_that_stores_content_in_the_git_directory_still_commits_and_diffs(
     tmp_path: Path, checks: CheckPolicy,
 ) -> None:
@@ -880,7 +877,7 @@ def test_a_filter_that_stores_content_in_the_git_directory_still_commits_and_dif
     assert not task.dirty and git(worktree, "log", "-1", "--format=%s") == "Task"
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 @pytest.mark.parametrize("kind", [WorkspaceKind.git_worktree, WorkspaceKind.direct_folder])
 def test_a_filters_first_stored_file_commits_before_its_storage_folder_exists(
     tmp_path: Path, checks: CheckPolicy, kind: WorkspaceKind,
@@ -981,7 +978,7 @@ def test_an_invalid_signing_setting_stops_the_commit(tmp_path: Path) -> None:
     assert git(repo, "rev-parse", "HEAD") == head
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_a_required_filter_in_the_task_still_produces_a_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = repository(tmp_path / "repo")
     script = repo / "tools" / "clean.sh"
@@ -1003,7 +1000,7 @@ def test_a_required_filter_in_the_task_still_produces_a_patch(tmp_path: Path, mo
     assert "server-only" not in result.stderr
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_a_hook_cannot_remove_history_other_checkouts_share(tmp_path: Path, checks: CheckPolicy) -> None:
     repo = repository(tmp_path / "repo")
     git(repo, "gc", "-q")
@@ -1025,7 +1022,7 @@ def test_a_hook_cannot_remove_history_other_checkouts_share(tmp_path: Path, chec
     git(repo, "fsck", "--no-dangling")
 
 
-@requires_sandbox
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
 def test_a_required_filter_in_the_task_can_stage_and_be_saved_for_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

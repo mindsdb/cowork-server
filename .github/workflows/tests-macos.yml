@@ -68,6 +68,23 @@ jobs:
           --require-passed 'tests/test_coding_private_state.py::test_codex_refuses_private_reads_and_keeps_the_workspace_working[worker-read_only-2]'
           --require-passed 'tests/test_coding_private_state.py::test_codex_refuses_private_reads_and_keeps_the_workspace_working[desktop-workspace-24]'
           --require-passed 'tests/test_coding_private_state.py::test_codex_refuses_private_reads_and_keeps_the_workspace_working[worker-workspace-24]'
+          --require-passed tests/test_coding_check_sandbox.py::test_a_failing_commit_hook_stops_the_commit
+          --require-passed tests/test_coding_check_sandbox.py::test_a_filter_that_stores_content_in_the_git_directory_still_commits_and_diffs
+          --require-passed 'tests/test_coding_check_sandbox.py::test_a_filters_first_stored_file_commits_before_its_storage_folder_exists[direct_folder]'
+          --require-passed 'tests/test_coding_check_sandbox.py::test_a_filters_first_stored_file_commits_before_its_storage_folder_exists[git_worktree]'
+          --require-passed 'tests/test_coding_check_sandbox.py::test_a_hook_cannot_create_git_control_files_on_macos[False]'
+          --require-passed 'tests/test_coding_check_sandbox.py::test_a_hook_cannot_create_git_control_files_on_macos[True]'
+          --require-passed tests/test_coding_check_sandbox.py::test_a_hook_cannot_remove_history_other_checkouts_share
+          --require-passed tests/test_coding_check_sandbox.py::test_a_hook_may_stash_but_not_add_or_move_other_references
+          --require-passed tests/test_coding_check_sandbox.py::test_a_required_filter_in_the_task_can_stage_and_be_saved_for_release
+          --require-passed tests/test_coding_check_sandbox.py::test_a_required_filter_in_the_task_still_produces_a_patch
+          --require-passed tests/test_coding_check_sandbox.py::test_commit_hooks_in_a_task_worktree_can_stage
+          --require-passed tests/test_coding_check_sandbox.py::test_commit_hooks_run_sandboxed_and_may_restage_and_edit_the_message
+          --require-passed tests/test_coding_check_sandbox.py::test_filtered_git_reads_use_read_only_sandbox_and_can_export_patch
+          --require-passed tests/test_coding_check_sandbox.py::test_project_checks_run_sandboxed_with_localhost_but_no_secrets_or_network
+          --require-passed tests/test_coding_check_sandbox.py::test_read_only_validation_can_read_but_cannot_modify_project_files
+          --require-passed tests/test_coding_check_sandbox.py::test_staging_is_sandboxed_and_the_commit_is_recorded_on_the_host
+          --require-passed tests/test_coding_check_sandbox.py::test_staging_runs_a_repository_filter_under_the_task_permissions
 
       - name: Upload macOS unit evidence
         if: always()
