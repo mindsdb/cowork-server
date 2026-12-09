@@ -109,7 +109,7 @@ def test_remote_producer_records_artifacts_on_every_other_exit():
     src = _norm(r.ResponsesHandler._run_remote_turn)
     assert (
         "try: await record_artifacts(completed_cleanly=False) "
-        "finally: saved = await persist(clean=False) return saved"
+        "finally: note_not_saved() saved = await persist(clean=False) return saved"
     ) in src
     assert "await record_artifacts(completed_cleanly=False) return" in src
 
