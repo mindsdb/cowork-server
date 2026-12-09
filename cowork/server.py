@@ -109,6 +109,9 @@ _PROCESS_STARTED_AT = psutil.Process().create_time()
 # A lifespan step still running this long logs startup_step_running, and logs
 # startup_step_slow as it ends.
 _SLOW_STEP_S = 10.0
+# How long a shutdown, or a start that replaces an earlier start's Anton adapter,
+# waits for the Anton agents' queued events to reach the Factory store.
+ANTON_EVENTS_DRAIN_SECONDS = 3.0
 
 
 def _log_running_step(name: str, started: float) -> None:
@@ -881,6 +884,15 @@ async def lifespan(app: FastAPI):
             if factory_owner_user_id():
                 pr_worker = asyncio.create_task(follow_work_item_prs(db_uri=factory_store))
             await asyncio.to_thread(recover_asks_on_start, db_uri=factory_store)
+            from cowork.factory.anton_events import register_anton_hooks, sweep_interrupted_anton_agents
+
+            # After the recovery above closed their asks as "Cowork restarted", the
+            # Anton agents whose turns the previous process ran show as Interrupted.
+            await asyncio.to_thread(sweep_interrupted_anton_agents, db_uri=factory_store)
+            # Before the first turn starts: the Anton agents' turns, answers, picks and chat deletes reach Factory.
+            # On a worker thread, since an adapter a previous start left registered drains first.
+            await asyncio.to_thread(register_anton_hooks, db_uri=factory_store,
+                                    drain_seconds=ANTON_EVENTS_DRAIN_SECONDS)
             # The Claude Code tabs that kept running while no sidecar watched them.
             await asyncio.to_thread(record_sidecar_restart, db_uri=factory_store, now=datetime.now(UTC))
             # After the restart recovery above. What it or the engine adapter's
@@ -950,6 +962,10 @@ async def lifespan(app: FastAPI):
         else:
             _log_cancelled_turns(await registry.shutdown())
         await revoking_turn_keys
+        from cowork.factory.anton_events import close_anton_hooks
+
+        # After the turn drains above, whose endings each queued an Anton agent's turn end.
+        await asyncio.to_thread(close_anton_hooks, timeout_seconds=ANTON_EVENTS_DRAIN_SECONDS)
 
         await _cancel_and_wait(getattr(app.state, "channel_ingress_reconciler", None))
         await _cancel_and_wait(getattr(app.state, "artifact_owner_backfill", None))

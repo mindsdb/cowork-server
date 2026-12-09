@@ -137,6 +137,9 @@ EVENT_FIELDS = frozenset(
         # account root: "." or orgs/<organization id or bucket name>
         # (cowork.factory.records_delete._store_folder).
         "store_folder",
+        # A Factory ask whose stored deadline More time could not move
+        # (cowork.factory.ask_routes.more_time).
+        "ask_id",
     ]
 )
 HEALTH_PATHS = frozenset(

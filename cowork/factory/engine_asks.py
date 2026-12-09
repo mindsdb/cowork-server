@@ -33,8 +33,8 @@ from cowork.coding.questions import PendingQuestion, QuestionBroker, QuestionRes
 from cowork.coding.redaction import REDACTED
 from cowork.factory.ask_answers import PermissionAnswer, QuestionAnswer, WindowAnswer, invalid_answer
 from cowork.factory.ask_broker import (
-    AGENT_INTERRUPTED, COWORK_RESTARTED, AnswerDropped, AskHold, HoldLost, MovedOn, TerminalState, finish_in_transaction,
-    open_session_asks, record_opening_in_transaction,
+    AGENT_INTERRUPTED, COWORK_RESTARTED, QUESTION_WITHDRAWN, AnswerDropped, AskHold, HoldLost, MovedOn, TerminalState,
+    finish_in_transaction, open_session_asks, record_opening_in_transaction,
 )
 from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant
 from cowork.factory.claude_permission_grants import displayable_command
@@ -48,7 +48,6 @@ logger = logging.getLogger(__name__)
 _ENGINE_WITHDRAWALS: dict[str, EngineWithdrawal] = {
     "withdrawn": "Agent withdrew the request", "failed": "Approval could not start",
 }
-QUESTION_WITHDRAWN: EngineWithdrawal = "Agent withdrew the question"
 
 _ENGINE_DECISIONS = {"allow_once": ApprovalDecision.approve_once, "deny": ApprovalDecision.deny}
 _INBOX_DECISIONS = {engine: inbox for inbox, engine in _ENGINE_DECISIONS.items()}

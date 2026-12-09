@@ -222,6 +222,30 @@ def test_end_agents_window_routes_serve_the_mirrored_paths():
     assert (contract.SESSION_CLOSE_KEEP_PATH, "POST") in served
 
 
+def test_the_anton_ask_wire_values():
+    """cowork's Inbox answer, More time and Stop of an Anton agent send
+    each of these, as its paired contract test reads them from here."""
+    from fastapi.routing import APIRoute
+
+    from cowork.api.v1.endpoints.responses import CancelRequest
+    from cowork.factory.anton_asks import MORE_TIME_SECONDS
+    from cowork.server import create_app
+    from cowork.streaming.turn_observers import ANSWER_SOURCE_HEADER, ANSWER_SOURCE_INBOX, ASK_USER_EXTENDED_EVENT
+
+    assert (ANSWER_SOURCE_HEADER, ANSWER_SOURCE_INBOX) == ("X-Cowork-Answer-Source", "inbox")
+    assert ASK_USER_EXTENDED_EVENT == "response.ask_user_extended"
+    assert MORE_TIME_SECONDS == 300
+    assert contract.ASK_MORE_TIME_PATH == "/api/v1/factory/asks/{ask_id}/more-time"
+    # A renamed field would be dropped from cowork's body, and Stop would cancel whatever turn runs.
+    assert "expected_run_id" in CancelRequest.model_fields
+    served = {
+        (route.path, method)
+        for route in create_app().routes if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert (contract.ASK_MORE_TIME_PATH, "POST") in served
+
+
 def test_the_redirect_bodies():
     """The body desktop main posts holds ``at`` alone, as Date.toISOString()
     writes it, and the answer holds ``recorded``."""

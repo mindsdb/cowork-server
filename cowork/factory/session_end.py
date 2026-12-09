@@ -11,7 +11,9 @@ it. The end answers the agent's own ``session_close`` request instead, and
 every other ask outlives the agent.
 """
 
+import asyncio
 import logging
+from concurrent.futures import Future
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -20,6 +22,7 @@ from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.coding.service import get_coding_service
+from cowork.common.logger import log_context
 from cowork.factory.ask_broker import (
     get_ask_broker, open_session_asks, reopen_launch_ask, settle_in_transaction, withdraw_for_session_event, withdrawable,
 )
@@ -173,6 +176,45 @@ def _stop_engine_session(*, db_uri: str, session_id: str) -> None:
             coding.runtimes.close_session(session_id)
 
 
+def _cancel_anton_turn(*, session_id: str) -> None:
+    """Cancel an Anton agent's running turn. Its factory session id is its conversation id.
+
+    The end runs on a route's worker thread, and the turn runs on the server's
+    event loop, so the cancel is handed to that loop and the end does not wait
+    for it. The turn then ends as cancelled, and the Anton adapter writes
+    nothing for it, since the launch has ended. A failed cancel is logged and
+    does not fail the end, which is already stored.
+    """
+    from cowork.streaming.registry import registry
+
+    handle = registry.get(session_id)
+    if handle is None or not handle.is_running:
+        return
+
+    def log_failure(done: Future) -> None:
+        if not done.cancelled() and done.exception() is not None:
+            logger.warning("factory_end_anton_cancel_failed", exc_info=done.exception(), extra={
+                "event": "operation_failed", "operation": "end_anton_cancel", "session_id": session_id,
+                **log_context(conversation_id=session_id),
+            })
+
+    loop = handle.task.get_loop()
+    # Checked before the cancel coroutine is built, so a closed loop leaves no coroutine never awaited.
+    if loop.is_closed():
+        # Nothing runs the turn any more.
+        logger.info("factory_end_found_no_anton_loop", extra={"session_id": session_id})
+        return
+    coroutine = handle.cancel()
+    try:
+        cancel = asyncio.run_coroutine_threadsafe(coroutine, loop)
+    except RuntimeError:
+        # The loop closed after the check above.
+        coroutine.close()
+        logger.info("factory_end_found_no_anton_loop", extra={"session_id": session_id})
+        return
+    cancel.add_done_callback(log_failure)
+
+
 def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = None) -> None:
     """End the agent for the user, in one write: answer its ``session_close``
     request, store ``session.ended`` with reason ``end_agent``, and withdraw
@@ -183,7 +225,8 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
     as a set with the asks it would withdraw, inside its write, and raises
     ``CloseCheckChanged`` with nothing written when they differ. None ends
     without comparing. A second end writes nothing and compares nothing, and
-    only stops a Codex · MindsHub agent's engine session again.
+    only stops a Codex · MindsHub agent's engine session, or an Anton agent's
+    running turn, again.
     """
     released: list[str] = []
     with write_transaction(db_uri=db_uri) as db:
@@ -217,6 +260,8 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
     notifier_for(db_uri=db_uri).publish()
     if released:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
+    if row.harness == "anton":
+        _cancel_anton_turn(session_id=session_id)
     if row.harness == "codex_engine":
         _stop_engine_session(db_uri=db_uri, session_id=session_id)
         from cowork.factory.branch_worktrees import release_in_transaction

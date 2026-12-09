@@ -84,6 +84,7 @@ from cowork.streaming import liveness
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, WORKER_ALIVE_PHASE, ModelWaitTicker
 from cowork.streaming.records import TerminalReason
 from cowork.streaming.registry import RunHandle, RunIdentity, mark_question_saved
+from cowork.streaming.turn_observers import TurnPicksChange, note_turn_picks
 from cowork.turnqueue.addons import ADDON_STEP, relay_addon_step
 from cowork.turnqueue.host_tools import HOST_TOOL_CALL_STEP
 from cowork.turnqueue.preview_checks import ARTIFACT_CHECK_STEP, register_remote_check
@@ -554,6 +555,9 @@ class _TurnStart:
     # Set when the conversation is a contained model-comparison side: what it
     # was set up with, read here because the side row stays in the unit.
     comparison_pin: "_ComparisonPin | None" = None
+    # The model or effort pick this send saved over the conversation's, or
+    # None when it saved none (ConversationService.record_turn_picks).
+    picks_change: TurnPicksChange | None = None
 
 
 @dataclass(frozen=True)
@@ -1073,6 +1077,10 @@ class ResponsesHandler:
             ),
             scope=self.scope,
         )
+        # The unit has committed the picks. Only a send a person made in the
+        # app counts as their change; a scheduled run's picks are its own.
+        if start.picks_change is not None and self.interactive and self.schedule_id is None:
+            note_turn_picks(change=start.picks_change)
         first_take = bool(request.stream) and self.interactive and start.settings.first_take_enabled
         if start.always_on_unread:
             start = await self._settle_always_on(start, read_history=first_take)
@@ -1271,6 +1279,7 @@ class ResponsesHandler:
                         remote=TurnQueueSettings().is_remote,
                     ),
                     interactive=self.interactive,
+                    harness=self.harness_name,
                 )
 
                 def delegated(buffer: StreamBuffer, metadata: dict[str, str]):
@@ -1487,11 +1496,12 @@ class ResponsesHandler:
         conversation_id = conversation.id
         side = ComparisonService(session).contained_side(conversation)
         comparison_pin = _ComparisonPin(side.model, side.reasoning_effort) if side is not None else None
+        picks_change = None
         if comparison_pin is None:
             # A side runs on its own pin, so the request's picks never ran there.
-            conversation_service.record_turn_picks(
-                conversation=conversation, model=request.model, reasoning_effort=request.reasoning_effort,
-                reset=request.reset_picks,
+            picks_change = conversation_service.record_turn_picks(
+                conversation=conversation, harness=harness_name, model=request.model,
+                reasoning_effort=request.reasoning_effort, reset=request.reset_picks,
             )
         # turn_id: prior message count. The current user message is NOT
         # persisted yet (deferred to the producer for the streaming path), so
@@ -1539,6 +1549,7 @@ class ResponsesHandler:
             attached_files=attached_files,
             project_path=project_path,
             comparison_pin=comparison_pin,
+            picks_change=picks_change,
         )
 
     async def _settle_always_on(self, start: _TurnStart, *, read_history: bool) -> _TurnStart:
@@ -2045,7 +2056,8 @@ class ResponsesHandler:
             )
 
         # turn_id comes from handle(): same numbering as the delegated path.
-        lifecycle = TurnLifecycle(identity=RunIdentity(correlation_id=corr), interactive=self.interactive)
+        lifecycle = TurnLifecycle(identity=RunIdentity(correlation_id=corr), interactive=self.interactive,
+                                  harness=self.harness_name)
         handle = await registry.start(
             conversation_id=str(conversation_id),
             turn_id=turn_id,

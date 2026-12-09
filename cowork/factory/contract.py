@@ -294,6 +294,14 @@ SESSION_CLOSE_CHECK_PATH = "/api/v1/factory/sessions/{session_id}/close-check"
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_CLOSE_KEEP_PATH = "/api/v1/factory/sessions/{session_id}/close-request/keep"
 
+#: More time on an Anton question's card: Anton waits five more minutes, and
+#: the ask's ``expires_at`` moves with it. Answers the new deadline, or 409
+#: ``moved_on`` once Anton no longer waits on the question, 404 for an ask
+#: that isn't one of the signed-in account's, and 422 ``anton_only`` for any
+#: other ask.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+ASK_MORE_TIME_PATH = "/api/v1/factory/asks/{ask_id}/more-time"
+
 #: Delete one agent's records, from its row in Agents. Answers 204, or 409
 #: ``agent_running`` while the agent runs, or 404 ``unknown_agent`` for a
 #: session that isn't one of the signed-in account's agents. Like

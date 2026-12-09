@@ -39,6 +39,7 @@ from cowork.services.schedules import ScheduleService
 from cowork.services.scratchpad_sessions import remove_conversation_sessions
 from cowork.services.task_objects import TaskObjectService
 from cowork.streaming.answer_text import coalesce_text_deltas
+from cowork.streaming.turn_observers import TurnPicksChange, note_conversation_deleted
 
 # Defaults/bounds for GET /conversations/{id}/items's opt-in pagination
 # (see get_messages_page). Omitting both limit and before keeps the route's
@@ -667,10 +668,11 @@ class ConversationService:
         self,
         *,
         conversation: Conversation,
+        harness: str,
         model: str | None,
         reasoning_effort: str | None,
         reset: Collection[TurnPick] = (),
-    ) -> None:
+    ) -> TurnPicksChange | None:
         """Save a turn's model and reasoning-effort picks as the conversation's
         own, so a reopened chat comes back on the latest ones.
 
@@ -680,18 +682,30 @@ class ConversationService:
         wipe the pin a top-up brings back. A pick named in `reset` that the
         turn leaves out is cleared instead: the user went back to Model Router
         or the default effort. A pick the turn sends wins over its reset.
-        Commits only on a change.
+        Commits only on a change, and returns that change, which names the
+        `harness` the turn runs on; None when the picks stay as saved.
         """
+        before = (conversation.model, conversation.reasoning_effort)
         picks = (
             model or (None if "model" in reset else conversation.model),
             reasoning_effort or (None if "reasoning_effort" in reset else conversation.reasoning_effort),
         )
-        if picks == (conversation.model, conversation.reasoning_effort):
-            return
+        if picks == before:
+            return None
         conversation.model, conversation.reasoning_effort = picks
         self.session.add(conversation)
         self.session.commit()
         self.session.refresh(conversation)
+        return TurnPicksChange(
+            conversation_id=str(conversation.id),
+            harness=harness,
+            from_model=before[0],
+            to_model=picks[0],
+            model_changed=picks[0] != before[0],
+            from_effort=before[1],
+            to_effort=picks[1],
+            effort_changed=picks[1] != before[1],
+        )
 
     def update_history_compaction(
         self,
@@ -842,12 +856,19 @@ class ConversationService:
         *,
         cleanup_project_files: bool = True,
     ) -> None:
-        """Remove external state only after the staged DB transaction commits."""
+        """Remove external state only after the staged DB transaction commits,
+        and tell the conversation deleted hooks (turn_observers)."""
         from cowork.services.files import (
             remove_conversation_workspace_dir,
             unlink_file_dirs,
         )
 
+        # Before the stream discard below, whose cancelled turn ends as
+        # discarded: the hooks then see the delete first, so a turn still
+        # waiting on a question closes it as a deleted chat's. Before the
+        # file cleanup below too, which can raise. The hooks log and swallow
+        # their own failures.
+        note_conversation_deleted(conversation_id=str(stage.conversation_id))
         # Its buffers and turn-index entry outlive the rows otherwise: on the
         # Redis backend /in-flight keeps naming a turn whose conversation is
         # gone, and a reused turn_id would replay a deleted turn's answer.
