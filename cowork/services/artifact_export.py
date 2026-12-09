@@ -1,26 +1,24 @@
 """Export a document artifact's primary file to HTML, Word or PDF, beside the source.
 
 The export reads the primary through the pinned artifact folder, bounded by
-size. Markdown and text become HTML first. ``inline_artifact_html`` then makes
-the document self-contained: it keeps only files from the artifact's own folder
-and never reaches the network. A PDF comes from the render service the process
-environment names, and from nothing else. The result is written as a new file
-next to the source, under a name nothing else holds, so an export never
-replaces a file.
+size, and converts it in a process of its own that the server kills past its
+time or memory limit (``cowork.services.export_runner``). There Markdown and
+text become HTML first, and the inliner makes the document self-contained: it
+keeps only files from the artifact's own folder, which the server reads for
+it, and never reaches the network. A PDF comes from the render service the
+process environment names, and from nothing else. The result is written as a
+new file next to the source, under a name nothing else holds, so an export
+never replaces a file.
 """
 
 from __future__ import annotations
 
-import codecs
 import errno
-import html
-import json
 import os
 import secrets
-import stat
 from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -41,18 +39,21 @@ from cowork.schemas.artifact_export import (
     ExportPdfSettings,
     ExportResult,
     InlineLimits,
-    InlineMode,
     OmittedReason,
 )
+from cowork.schemas.export_child import ChildLimits, ConvertRequest
 from cowork.services import artifact_files
 from cowork.services.artifact_identity import (
-    _atomic_json,
     _read_no_follow,
+    _write_metadata,
     opened_artifact_folder,
 )
-from cowork.services.artifact_inline import inline_artifact_html
+from cowork.services.artifact_inline import folder_reader
+from cowork.services.artifact_metadata import ArtifactMetadata, MetadataNotAnObject
+from cowork.services.docx_writer import MAX_TITLE_LENGTH
 from cowork.services.artifacts import (
     ProjectArtifacts,
+    _is_single_named_file,
     _org_mode,
     _pick_primary,
     _pinned_directory_path,
@@ -60,20 +61,19 @@ from cowork.services.artifacts import (
     draft_url_for,
     serve_url_for,
 )
-from cowork.services.docx_writer import write_docx
-from cowork.services.markdown_render import MarkdownRefused, render_markdown
+from cowork.services.export_child import HTML_SOURCES, MARKDOWN_SOURCES, Conversion
+from cowork.services.export_runner import ConversionBusy, ConversionOverrun, convert_in_child
 from cowork.services.render_pdf_client import RenderServicePdf, pdf_request
 
 if TYPE_CHECKING:
     from cowork.db.scoped import TenantScope
+    from cowork.schemas.artifact_card import ArtifactCard
 
 
-_MARKDOWN_SOURCES = frozenset({".md", ".markdown"})
-_HTML_SOURCES = frozenset({".html", ".htm"})
 # HTML export is offered only where it makes a new document: an HTML source
 # would only be copied.
-_HTML_EXPORT_SOURCES = _MARKDOWN_SOURCES | {".txt"}
-_WORD_EXPORT_SOURCES = _HTML_EXPORT_SOURCES | _HTML_SOURCES
+_HTML_EXPORT_SOURCES = MARKDOWN_SOURCES | {".txt"}
+_WORD_EXPORT_SOURCES = _HTML_EXPORT_SOURCES | HTML_SOURCES
 
 # The most of a source an export reads. A page carries its own markup and
 # styles, so HTML gets more room than Markdown or text. Python-Markdown's slow
@@ -88,6 +88,27 @@ ORG_INLINE_BUDGET_BYTES = 10 * 1024 * 1024
 # A PDF's document travels to the render service as base64 inside JSON, so it
 # embeds less.
 PDF_INLINE_BUDGET_BYTES = 5 * 1024 * 1024
+# How long one conversion may run, its start included, before the server
+# kills it. The inliner and the Word writer each stop at 10 s and still write
+# the file with a note, and Markdown has no such stop, so a slow but ordinary
+# document needs more than 20 s on one CPU.
+CONVERSION_WALL_SECONDS = 30.0
+# The memory one conversion may hold. On the desktop and on a self-hosted
+# server it only stops a runaway: the largest ordinary export, with a 25 MiB
+# inline budget, stays well under it. In org mode the server and its one
+# conversion share a 1 GiB replica.
+CONVERSION_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
+ORG_CONVERSION_MEMORY_BYTES = 640 * 1024 * 1024
+
+
+def conversion_limits(*, org_mode: bool) -> ChildLimits:
+    """What one conversion process may spend: the same for export and for publish."""
+    return ChildLimits(
+        wall_seconds=CONVERSION_WALL_SECONDS,
+        memory_bytes=ORG_CONVERSION_MEMORY_BYTES if org_mode else CONVERSION_MEMORY_BYTES,
+    )
+
+
 # How many "name (n).ext" spellings an export tries before it gives up.
 _MAX_OUTPUT_NAMES = 100
 # The longest file name the volumes Cowork runs on all take: Linux allows 255
@@ -99,30 +120,28 @@ _MAX_NAME_BYTES = 255
 _NO_HARD_LINKS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM})
 
 _OUTPUT_EXTENSIONS: dict[ExportFormat, str] = {"html": ".html", "docx": ".docx", "pdf": ".pdf"}
-_INLINE_MODES: dict[ExportFormat, InlineMode] = {
-    "html": InlineMode.HTML,
-    "docx": InlineMode.WORD,
-    "pdf": InlineMode.PDF,
-}
 _METADATA = "metadata.json"
 _BUSY = "An export is already running; try again in a moment."
 _NOT_OFFERED = "This file can't be exported to that format."
+_CANT_EXPORT = "This file can't be exported."
+_TOO_LARGE = "This file is too large to export."
 
-# Org mode offers no export format, and the route answers 403 there. Measured
-# with docker --cpus=1 --memory=1g from a server's own baseline, single exports
-# within the org caps peak past 300 MiB: a 10 MiB page of one-word paragraphs
-# past 500 MiB, and a 512 KiB Markdown table or a report with five 2 MiB
-# images at 330 to 350 MiB. Short unclosed code fences still stall the event
-# loop for seconds and grow faster than their size;
-# scripts/measure_export_capacity.py holds the cases. A replica serves many
-# people at once, so org export waits until the conversion runs in a process
-# of its own that can be killed.
+# Org mode offers no export format, and the route answers 403 there. With the
+# conversion in a process of its own (export_runner), measured with
+# scripts/measure_export_capacity.py in the server's image at docker --cpus=1
+# --memory=1g, three runs, the last with no swap: the server's longest
+# event-loop stall stays under 80 ms, and it adds at most 30 MiB to its own
+# 251 MiB. The heaviest case the org caps allow, a 10 MiB page of one-word
+# paragraphs, peaks at 539 MiB in the conversion process, under its 640 MiB
+# limit, so the server and its one conversion fit a 1 GiB replica. Turning org
+# export on is a change of its own, once a live replica's own memory is read.
 ORG_EXPORT_ENABLED = False
 
 # HTML and Word export share one conversion at a time, PDF export has its own,
 # and each user and each organization runs one export at a time. All of them
-# hold per process, so every replica admits its own. Nothing waits for a slot:
-# a busy server answers at once.
+# hold per process, so every replica admits its own, and so does the one
+# conversion process a server runs at a time (export_runner). Nothing waits
+# for a slot: a busy server answers at once.
 _conversion_limiter = anyio.CapacityLimiter(1)
 _pdf_limiter = anyio.CapacityLimiter(1)
 _running_jobs: set[str] = set()
@@ -229,12 +248,9 @@ def offered_export_formats(
     )
 
 
-def _primary_parts(*, folder: Path, metadata: dict) -> tuple[str, ...] | None:
+def _primary_parts(*, folder: Path, metadata: ArtifactMetadata) -> tuple[str, ...] | None:
     """The primary file's path inside *folder*, picked the way the artifact card picks it."""
-    hint = metadata.get("primary")
-    primary = _pick_primary(
-        folder, _user_files(folder), primary_hint=hint if isinstance(hint, str) else None
-    )
+    primary = _pick_primary(folder, _user_files(folder), primary_hint=metadata.primary)
     if primary is None:
         return None
     try:
@@ -244,7 +260,7 @@ def _primary_parts(*, folder: Path, metadata: dict) -> tuple[str, ...] | None:
     return relative.parts or None
 
 
-def _exportable_primary_parts(*, folder: Path, metadata: dict) -> tuple[str, ...] | None:
+def _exportable_primary_parts(*, folder: Path, metadata: ArtifactMetadata) -> tuple[str, ...] | None:
     """The primary file's path inside *folder*, or None when the export's read would refuse it.
 
     A primary the read refuses for what it is on disk names no source: a file
@@ -253,29 +269,21 @@ def _exportable_primary_parts(*, folder: Path, metadata: dict) -> tuple[str, ...
     the route answers 422, as for any format the artifact doesn't offer.
     """
     parts = _primary_parts(folder=folder, metadata=metadata)
-    if parts is not None and not _single_link_file(folder.joinpath(*parts)):
+    if parts is not None and not _is_single_named_file(folder.joinpath(*parts)):
         return None
     return parts
 
 
-def primary_export_source(*, folder: Path, metadata: dict) -> ExportSource:
+def primary_export_source(*, folder: Path, metadata: ArtifactMetadata) -> ExportSource:
     """The export source of the artifact in *folder*: its primary file and its type."""
     parts = _exportable_primary_parts(folder=folder, metadata=metadata)
     return ExportSource(
         source_name="/".join(parts or ()),
-        is_backend=is_backend_type(metadata.get("type")),
+        is_backend=is_backend_type(metadata.type),
     )
 
 
-def _single_link_file(path: Path) -> bool:
-    try:
-        found = path.lstat()
-    except OSError:
-        return False
-    return stat.S_ISREG(found.st_mode) and found.st_nlink == 1
-
-
-def card_export_source(card: dict) -> ExportSource:
+def card_export_source(card: ArtifactCard) -> ExportSource:
     """The export source an artifact card describes, from its ``path``, ``folder`` and ``type``.
 
     A primary with a second hard link names no source, as in
@@ -284,20 +292,18 @@ def card_export_source(card: dict) -> ExportSource:
     offers a format then.
     """
     try:
-        relative = Path(str(card.get("path") or "")).relative_to(
-            Path(str(card.get("folder") or ""))
-        )
+        relative = Path(card.path).relative_to(Path(card.folder))
     except ValueError:
         relative = Path()
     if (
         relative.parts
         and not org_export_refused(org_mode=_org_mode())
-        and not _single_link_file(Path(str(card["path"])))
+        and not _is_single_named_file(Path(card.path))
     ):
         relative = Path()
     return ExportSource(
         source_name="/".join(relative.parts),
-        is_backend=is_backend_type(card.get("type")),
+        is_backend=is_backend_type(card.type),
     )
 
 
@@ -354,83 +360,88 @@ def _render_pdf(*, source_name: str, html: str) -> bytes:
     return anyio.from_thread.run(lambda: client.render(request=request))
 
 
-def _read_source(*, folder: PinnedDir, parts: tuple[str, ...], suffix: str) -> bytes:
-    max_bytes = HTML_SOURCE_MAX_BYTES if suffix in _HTML_SOURCES else TEXT_SOURCE_MAX_BYTES
+def _source_max_bytes(parts: tuple[str, ...]) -> int:
+    suffix = PurePosixPath(parts[-1]).suffix.lower()
+    return HTML_SOURCE_MAX_BYTES if suffix in HTML_SOURCES else TEXT_SOURCE_MAX_BYTES
+
+
+def _read_source(*, folder: PinnedDir, parts: tuple[str, ...]) -> bytes:
     try:
-        return artifact_files.read_artifact_file(folder=folder, parts=parts, max_bytes=max_bytes)
+        return artifact_files.read_artifact_file(
+            folder=folder, parts=parts, max_bytes=_source_max_bytes(parts)
+        )
     except artifact_files.ArtifactFileRefused as exc:
         if exc.reason is OmittedReason.TOO_LARGE:
-            raise ExportRefused(ExportRefusal.TOO_LARGE, "This file is too large to export.") from exc
+            raise ExportRefused(ExportRefusal.TOO_LARGE, _TOO_LARGE) from exc
         if exc.reason is OmittedReason.HOUSEKEEPING:
             raise ExportRefused(ExportRefusal.NOT_OFFERED, _NOT_OFFERED) from exc
         raise ExportRefused(ExportRefusal.NOT_FOUND, "Artifact source not found") from exc
 
 
-def _source_html(*, data: bytes, suffix: str, title: str) -> bytes:
-    """The source as one HTML document for the inliner.
+def _convert(
+    *, request: ConvertRequest, source: bytes, folder: PinnedDir, org_mode: bool
+) -> Conversion:
+    """Convert *source* in a conversion process that reads the artifact's files through *folder*.
 
-    An HTML page stays as it is. Markdown is rendered and text becomes a
-    ``pre`` block, and either is wrapped as the body of a minimal document
-    titled *title*, which is what an HTML export of it writes. Markdown that
-    ``render_markdown`` refuses is answered as a source over its read bound
-    is, before anything is written.
+    A busy conversion slot answers as a busy export. A conversion a limit
+    stopped, or Markdown ``render_markdown`` refuses, is answered as a source
+    over its read bound is, and nothing is written.
     """
-    if suffix in _HTML_SOURCES:
-        return data
-    text = _source_text(data)
-    if suffix in _MARKDOWN_SOURCES:
-        try:
-            body = render_markdown(text=text)
-        except MarkdownRefused as exc:
-            raise ExportRefused(ExportRefusal.TOO_LARGE, "This file can't be exported.") from exc
+    try:
+        return convert_in_child(
+            request=request,
+            source=source,
+            read_asset=folder_reader(folder=folder, max_bytes=request.limits.max_asset_bytes),
+            limits=conversion_limits(org_mode=org_mode),
+        )
+    except ConversionBusy as exc:
+        raise ExportRefused(ExportRefusal.BUSY, _BUSY) from exc
+    except ConversionOverrun as exc:
+        raise ExportRefused(ExportRefusal.TOO_LARGE, _CANT_EXPORT) from exc
+
+
+def convert_document(
+    *,
+    source: bytes,
+    parts: tuple[str, ...],
+    title: str,
+    folder: PinnedDir,
+    export_format: ExportFormat,
+    org_mode: bool,
+) -> Conversion:
+    """Convert *source*, the file *parts* names, to *export_format* as an export does, writing nothing.
+
+    The suffix of *parts* says how the source converts, and every file the
+    source names is read through *folder*, from the source's own folder or
+    below it. The conversion runs in a conversion process; a PDF is then the
+    render service's PDF of the inlined source. Blocking, like
+    ``_render_pdf``. Raises ``ExportRefused`` for a source over its read
+    bound and as ``_convert`` does, ``ConversionError`` for a conversion that
+    failed, and ``RenderPdfFailed`` when no usable PDF came back.
+    """
+    if len(source) > _source_max_bytes(parts):
+        raise ExportRefused(ExportRefusal.TOO_LARGE, _TOO_LARGE)
+    if export_format == "pdf":
+        budget = PDF_INLINE_BUDGET_BYTES
     else:
-        body = f"<pre>{html.escape(text)}</pre>"
-    return _wrap_html_document(body, title).encode("utf-8")
-
-
-def _source_text(data: bytes) -> str:
-    """A Markdown or text source's bytes as text.
-
-    They are read as UTF-8, and a UTF-8 byte order mark is dropped, so a first
-    line such as ``# Title`` stays a heading. A UTF-16 byte order mark, which
-    Windows editors write for "Unicode" text, reads the rest as UTF-16. Bytes
-    that don't decode become U+FFFD.
-    """
-    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return data.decode("utf-16", errors="replace")
-    return data.decode("utf-8-sig", errors="replace")
-
-
-def _html_export(document: str) -> bytes:
-    """The inlined document as the bytes of an ``.html`` file.
-
-    Written as the inliner serialized it, never parsed again: lxml's HTML
-    parser stops at about 10 MB unless its limits are lifted, and inlined
-    images can take a document past that.
-    """
-    if not document.lstrip()[:9].lower().startswith("<!doctype"):
-        document = "<!DOCTYPE html>" + document
-    return document.encode("utf-8")
-
-
-def _wrap_html_document(body_html: str, title: str) -> str:
-    """Wrap rendered body HTML in a minimal, print-friendly document."""
-    safe_title = html.escape(title or "Document")
-    return (
-        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-        f"<title>{safe_title}</title>"
-        "<style>"
-        "body{font-family:'Helvetica','Arial',sans-serif;font-size:11pt;"
-        "line-height:1.5;color:#1a1a1a;margin:2.5em;}"
-        "h1,h2,h3{line-height:1.25;}"
-        "table{border-collapse:collapse;width:100%;}"
-        "th,td{border:1px solid #ccc;padding:6px 10px;text-align:left;}"
-        "code,pre{font-family:'Courier New',monospace;background:#f5f5f5;}"
-        "pre{padding:10px;overflow-x:auto;white-space:pre-wrap;}"
-        "</style></head><body>"
-        f"{body_html}"
-        "</body></html>"
+        budget = ORG_INLINE_BUDGET_BYTES if org_mode else INLINE_BUDGET_BYTES
+    conversion = _convert(
+        request=ConvertRequest(
+            export_format=export_format,
+            suffix=PurePosixPath(parts[-1]).suffix.lower(),
+            # The request's header is bounded, and Word keeps no longer a title.
+            title=title[:MAX_TITLE_LENGTH],
+            base_parts=parts[:-1],
+            limits=InlineLimits(max_total_bytes=budget),
+        ),
+        source=source,
+        folder=folder,
+        org_mode=org_mode,
     )
+    if export_format != "pdf":
+        return conversion
+    pdf = _render_pdf(source_name=parts[-1], html=conversion.data.decode("utf-8"))
+    return replace(conversion, data=pdf)
 
 
 def _primary_names_a_file(*, folder: PinnedDir, primary: object) -> bool:
@@ -456,15 +467,19 @@ def _record_primary(*, folder: PinnedDir, primary: str) -> None:
     ``ensure_full_id`` widens an id, and the file's timestamps are put back
     because the artifact's content did not change. If the export then fails,
     the record stays: it names the file the card already shows. A primary
-    that names a file is never changed.
+    that names a file is never changed. A document that isn't an object gets
+    no record: its folder holds no id, so no card shows a primary. Any other
+    document the record can't be read or written to fails the export, before
+    the new file could take over the card.
     """
-    latest = json.loads(_read_no_follow(folder, _METADATA))
-    if not isinstance(latest, dict) or _primary_names_a_file(
-        folder=folder, primary=latest.get("primary")
-    ):
+    try:
+        latest = ArtifactMetadata.parse(_read_no_follow(folder, _METADATA))
+    except MetadataNotAnObject:
+        return
+    if _primary_names_a_file(folder=folder, primary=latest.primary):
         return
     before = dir_stat(folder, _METADATA, follow_symlinks=False)
-    _atomic_json(folder, _METADATA, {**latest, "primary": primary})
+    _write_metadata(folder, latest.with_value("primary", primary))
     times = (before.st_atime_ns, before.st_mtime_ns)
     try:
         if folder.fd is not None:
@@ -472,7 +487,7 @@ def _record_primary(*, folder: PinnedDir, primary: str) -> None:
         else:
             # Windows, the only place a pinned folder has no descriptor, can't
             # set times without following a link: follow_symlinks=False raises
-            # NotImplementedError there. _atomic_json has just put a regular
+            # NotImplementedError there. _write_metadata has just put a regular
             # file at this name.
             os.utime(folder.path / _METADATA, ns=times)
     except OSError:
@@ -655,19 +670,19 @@ def export_primary_file(
     *,
     source: ProjectArtifacts,
     folder_name: str,
-    metadata: dict,
+    metadata: ArtifactMetadata,
     artifact_id: str,
     export_format: ExportFormat,
     can_edit: bool,
 ) -> ExportResult:
     """Export the artifact's primary file, writing the result beside it.
 
-    Blocking: the route runs it in an anyio worker thread (``run_in_threadpool``),
+    Blocking: the route runs it in an anyio worker thread (``run_efs``),
     which a PDF export needs to reach the event loop. Raises ``ExportRefused``
-    for a format the artifact doesn't offer, a source over its size bound,
-    Markdown that ``render_markdown`` refuses or a source that can't be
-    opened, and ``RenderPdfFailed`` when no usable PDF came back, and writes
-    nothing then.
+    for a format the artifact doesn't offer, a source over its size bound, a
+    conversion that passed its limits or refused its source, a busy
+    conversion or a source that can't be opened, and ``RenderPdfFailed`` when
+    no usable PDF came back, and writes nothing then.
     """
     org_mode = _org_mode()
     with opened_artifact_folder(source, folder_name) as folder:
@@ -678,7 +693,7 @@ def export_primary_file(
         offered = offered_export_formats(
             source=ExportSource(
                 source_name="/".join(parts or ()),
-                is_backend=is_backend_type(metadata.get("type")),
+                is_backend=is_backend_type(metadata.type),
             ),
             can_edit=can_edit,
             org_mode=org_mode,
@@ -686,31 +701,19 @@ def export_primary_file(
         extension = _OUTPUT_EXTENSIONS.get(export_format)
         if parts is None or export_format not in offered or extension is None:
             raise ExportRefused(ExportRefusal.NOT_OFFERED, _NOT_OFFERED)
-        suffix = PurePosixPath(parts[-1]).suffix.lower()
-        title = PurePosixPath(parts[-1]).stem
-        data = _read_source(folder=folder, parts=parts, suffix=suffix)
-        if export_format == "pdf":
-            budget = PDF_INLINE_BUDGET_BYTES
-        else:
-            budget = ORG_INLINE_BUDGET_BYTES if org_mode else INLINE_BUDGET_BYTES
-        inlined = inline_artifact_html(
-            html=_source_html(data=data, suffix=suffix, title=title),
+        conversion = convert_document(
+            source=_read_source(folder=folder, parts=parts),
+            parts=parts,
+            title=PurePosixPath(parts[-1]).stem,
             folder=folder,
-            base_parts=parts[:-1],
-            mode=_INLINE_MODES[export_format],
-            limits=InlineLimits(max_total_bytes=budget),
+            export_format=export_format,
+            org_mode=org_mode,
         )
-        if export_format == "docx":
-            output = write_docx(document=inlined, title=title)
-        elif export_format == "pdf":
-            output = _render_pdf(source_name=parts[-1], html=inlined.html)
-        else:
-            output = _html_export(inlined.html)
         name = _write_beside(
             folder=folder,
             parts=parts,
             extension=extension,
-            data=output,
+            data=conversion.data,
             before_placing=lambda: _record_primary(folder=folder, primary="/".join(parts)),
         )
     rel_path = "/".join((*parts[:-1], name))
@@ -726,6 +729,6 @@ def export_primary_file(
             artifacts_base=Path(source.base),
             project_name=source.project_name,
         ),
-        omitted_count=len(inlined.omitted),
-        scripts_dropped=inlined.scripts_dropped,
+        omitted_count=conversion.omitted_count,
+        scripts_dropped=conversion.scripts_dropped,
     )

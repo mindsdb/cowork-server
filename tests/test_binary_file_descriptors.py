@@ -15,7 +15,7 @@ import pytest
 
 from cowork.api.v1.endpoints import project_files as project_files_ep
 from cowork.common import paths
-from cowork.harnesses.memory.registry import MemorySlot
+from cowork.harnesses.memory.registry import SLOT_REGISTRY, MemorySlot
 from cowork.harnesses.memory.store import GlobalMemoryStore
 from cowork.services import artifact_files
 from cowork.services import files as files_service
@@ -128,14 +128,15 @@ def test_project_file_open_is_binary(tmp_path, recorded_flags):
 COWORK_ROOT = Path(paths.__file__).resolve().parents[1]
 
 # Raw ``os.open`` calls that are allowed, by module, with their exact count.
-# ``common/paths.py``: ``open_fd`` itself plus four directory opens. The
+# ``common/paths.py``: ``open_fd`` itself plus five directory opens, one of
+# them ``dir_child_stat``'s ``O_PATH`` open, which reads nothing. The
 # revision journal opens a directory to fsync it. Text mode does not apply to
 # directories. A changed count means a new raw open: check whether it is a
 # regular file and belongs in ``open_fd``.
 # Limitation: only the ``os.open(...)`` form is detected, not
 # ``from os import open`` or ``posix.open``; the codebase uses neither.
 RAW_OS_OPEN_ALLOWED = {
-    "common/paths.py": 5,
+    "common/paths.py": 6,
     "services/artifact_revisions.py": 1,
 }
 
@@ -196,8 +197,7 @@ def test_stage_attachment_replaces_a_text_mode_copy(tmp_path):
 def _memory_slot_with_bytes(root: Path, payload: bytes) -> GlobalMemoryStore:
     store = GlobalMemoryStore(root=root)
     store.write(MemorySlot.RULES, "placeholder")
-    (slot_file,) = [entry for entry in root.iterdir() if entry.is_file()]
-    slot_file.write_bytes(payload)
+    (root / SLOT_REGISTRY[MemorySlot.RULES].filename).write_bytes(payload)
     return store
 
 

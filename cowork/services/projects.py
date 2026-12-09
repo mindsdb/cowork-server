@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import logging
 import os
 import re
+import secrets
 import threading
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -34,6 +35,7 @@ from cowork.db.scoped import (
 )
 from cowork.models.project import Project
 from cowork.services.shared_resources import RESOURCE_LOCK_TIMEOUT_SECONDS
+from cowork.turnqueue.redis_client import SYNC_CALL_BUDGET_S, redis_deadline
 
 if TYPE_CHECKING:
     from cowork.services.skills import ProjectReferenceRewrite
@@ -43,6 +45,45 @@ logger = logging.getLogger(__name__)
 
 GENERAL_PROJECT = "general"
 GENERAL_PROJECT_ID = UUID("00000000-0000-0000-0000-000000000001")
+
+# Name prefix of the hidden project each side of a model comparison runs in.
+# Reserved by construction: `_sanitize_name` strips leading `-._`, so no
+# project a person names can start with it, and only
+# `create_comparison_sandbox` bypasses the sanitizer. The prefix is the whole
+# marker -- no column -- because every reader that must tell a sandbox apart
+# (the filesystem artifact scan, the publish path) sees a directory name, not
+# a row.
+COMPARISON_SANDBOX_PREFIX = "_comparison-"
+
+
+# Name prefix of a person's own General (ENG-4943), one per person in an org.
+# Reserved like COMPARISON_SANDBOX_PREFIX: `_sanitize_name` strips a leading
+# `_`, so only `ProjectService.ensure_own_default` makes one. It answers to
+# `general` wherever a project is named for its default, such as a skill
+# scoped to `general` (cowork.services.skills._used_in).
+OWN_GENERAL_PREFIX = "_general-"
+
+
+def is_own_general(name: str | None) -> bool:
+    """Whether a project name is a person's own General."""
+    return bool(name) and name.startswith(OWN_GENERAL_PREFIX)
+
+
+def is_comparison_sandbox(name: str | None) -> bool:
+    """Whether a project name belongs to a model-comparison side."""
+    return bool(name) and name.startswith(COMPARISON_SANDBOX_PREFIX)
+
+
+def path_in_comparison_sandbox(path: Path | str) -> bool:
+    """Whether any component of `path` is a comparison sandbox's directory.
+
+    Any component rather than a fixed depth: artifacts sit at
+    `<project>/.anton/artifacts` for a project and deeper for a legacy
+    conversation workspace, and callers hand in either. A folder the user chose
+    that happens to be named like a sandbox reads as one, which only ever
+    refuses something (publishing); it never grants anything.
+    """
+    return any(part.startswith(COMPARISON_SANDBOX_PREFIX) for part in Path(path).parts)
 
 # The local deployment's project-name namespace, mirroring the distributed
 # lock an org create takes on `SKILL_PROJECT_REFERENCES`. `projects.name` has
@@ -170,6 +211,73 @@ class ProjectRenameStage:
     skill_rewrites_applied: bool = False
 
 
+def partition_of(scope: TenantScope) -> str | None:
+    """The partition of the shared root that holds `scope`'s projects, or None
+    when its projects are not kept per person."""
+    if not scope.partitioned_for(PersonalResource.PROJECTS) or scope.org_id is None:
+        return None
+    return str(scope.org_id)
+
+
+#: The shared root with its links resolved, by the value configured for it.
+_RESOLVED_SHARED_ROOTS: dict[str, Path] = {}
+
+
+def resolve_shared_root() -> Path:
+    """Resolve the configured shared root's links and keep the answer for
+    `resolved_shared_root`. File store work: the lifespan runs it once on the
+    file store's threads, before the port binds, so a database unit that
+    checks a project's partition makes no file store call. A shared root
+    whose link changes while the server runs keeps its startup answer."""
+    configured = get_app_settings().storage.shared_root
+    resolved = Path(os.path.realpath(configured))
+    _RESOLVED_SHARED_ROOTS[configured] = resolved
+    return resolved
+
+
+def resolved_shared_root() -> Path:
+    """The shared root `resolve_shared_root` resolved at startup, as
+    `sits_in_another_partition` compares against it. Resolved here only when
+    the configured value changed since, as a test's does. A check over every
+    project reads it once and passes it in."""
+    resolved = _RESOLVED_SHARED_ROOTS.get(get_app_settings().storage.shared_root)
+    return resolved if resolved is not None else resolve_shared_root()
+
+
+def sits_in_another_partition(
+    path: str, *, partition: str | None, shared_root: Path | None = None
+) -> bool:
+    """Whether a project folder at `path` sits in a partition of the shared
+    root other than `partition`, the caller's (partition_of).
+
+    Rows are stored resolved (`_project_path`), so a project recorded while
+    the person's partition folder was a link to someone else's, which agent
+    code from before the code sandbox could leave, names that person's
+    folder, and still names it once the link is gone. No folder on that path
+    is a link any more, so a walk that refuses links can't tell it apart.
+    It compares against the shared root resolved at startup
+    (`resolved_shared_root`), or `shared_root` when a check over every
+    project passes it in, so it does no file store work and a database unit
+    may run it.
+    """
+    if partition is None:
+        return False
+    root_parts = (shared_root or resolved_shared_root()).parts
+    # The first folder below the shared root, compared by parts,
+    # case-sensitive: on POSIX paths the same answer as Path.relative_to,
+    # without its walk over every parent. A partition needs an org, so this
+    # runs only in MindsHub mode, never on the desktop.
+    parts = Path(path).parts
+    if len(parts) <= len(root_parts) or parts[: len(root_parts)] != root_parts:
+        return False
+    name = parts[len(root_parts)]
+    try:
+        is_partition = str(UUID(name)) == name
+    except ValueError:
+        return False
+    return is_partition and name != partition
+
+
 class ProjectService:
     def __init__(self, session: ScopedSession) -> None:
         self.session = session
@@ -184,6 +292,9 @@ class ProjectService:
         partition its own: one seeded id can't serve N tenants (the first org
         claimed it, the rest got None → 404). `uq_projects_default_per_org`
         holds one per org_id. Idempotent — called on every request.
+
+        In MindsHub mode this is the org's General, shared with everyone; a
+        person's default is their own (`ensure_default_for_caller`, ENG-4943).
         """
         scope = self.session.scope
         if not scope.partitioned_for(PersonalResource.PROJECTS) or scope.org_id is None:
@@ -209,6 +320,100 @@ class ProjectService:
         self._insert_general_if_absent(path)
         return self.get_project_by_name_or_none(GENERAL_PROJECT)
 
+    def ensure_default_for_caller(self) -> Project | None:
+        """The caller's default project: in MindsHub mode their own private
+        General (`ensure_own_default`, ENG-4943), elsewhere, and for work with
+        no person in scope, the deployment's or org's General
+        (`ensure_general_for_scope`)."""
+        if self._per_person():
+            return self.ensure_own_default()
+        return self.ensure_general_for_scope()
+
+    def _per_person(self) -> bool:
+        """Whether projects are each person's own until shared (ENG-4943):
+        MindsHub mode, for a person."""
+        from cowork.services.project_access import visibility_applies
+
+        return visibility_applies(self.session.scope)
+
+    def own_default_or_none(self) -> Project | None:
+        """The person's own General, when it has been provisioned."""
+        from cowork.services.project_access import own_default_row
+
+        row = own_default_row(self.session, self.session.scope.user_id)
+        return self.session.get(Project, row.project_id) if row is not None else None
+
+    def ensure_own_default(self, *, make_dir: bool = True) -> Project:
+        """The person's own General, provisioned on first use: a private
+        project read as "General", in a folder of its own (`_general-<id>`:
+        names stay unique per org on disk). `uq_project_access_default_per_owner`
+        holds one per person; the loser of a race adopts the winner's row.
+
+        With `make_dir` off this is database work only, as a listing's
+        database unit may do: the row is written with the path its folder
+        will have, and the folder is made on first use (`ensure_dir_exists`,
+        or a turn's artifacts folder), as for any project that lost its
+        directory."""
+        from cowork.models.project_access import ProjectAccess
+        from cowork.services.project_access import OWN_DEFAULT_LABEL
+
+        existing = self.own_default_or_none()
+        if existing is not None:
+            if make_dir:
+                self.ensure_dir_exists(existing)
+            return existing
+        user_id = self.session.scope.user_id
+        # The reserved prefix keeps every other create off this name, so the
+        # database read is enough to pick it; the access row's index settles
+        # the same person's concurrent first requests.
+        name = self._unique_name(f"{OWN_GENERAL_PREFIX}{user_id.replace('-', '')[:12]}")
+        path = self._project_path(name) if make_dir else self._project_path_without_io(name)
+        project = Project(
+            name=name,
+            display_name=OWN_DEFAULT_LABEL,
+            path=str(path),
+            is_active=False,
+            created_by=user_id,
+        )
+        try:
+            self.session.add(project)
+            self.session.flush()
+            self.session.add(
+                ProjectAccess(project_id=project.id, owner_user_id=user_id, is_default=True)
+            )
+            self.session.commit()
+        except sa.exc.IntegrityError:
+            self.session.rollback()
+            winner = self.own_default_or_none()
+            if winner is None:
+                raise
+            if make_dir:
+                self.ensure_dir_exists(winner)
+            return winner
+        if make_dir:
+            self._mkdir_in_root(path, exist_ok=True)
+        return project
+
+    def _project_path_without_io(self, name: str) -> Path:
+        """`_project_path`'s answer without touching the file store: the
+        projects root under the shared root resolved at startup
+        (`resolved_shared_root`) instead of resolving it now. Only for a name
+        this service chose."""
+        if not name or _NAME_DISALLOWED.search(name) or name in {".", ".."}:
+            raise ValueError("Invalid project name")
+        root = self._root_dir()
+        configured = Path(get_app_settings().storage.shared_root)
+        try:
+            root = resolved_shared_root() / root.relative_to(configured)
+        except ValueError:
+            pass
+        return root / name
+
+    def is_immutable_default(self, project: Project) -> bool:
+        """The org's General, or a person's own: neither is renamed, deleted
+        or shared."""
+        return project.name == GENERAL_PROJECT or is_own_general(project.name)
+
     def default_project_id(self) -> UUID | None:
         """Id of the caller's default project — never the fixed constant.
 
@@ -216,7 +421,7 @@ class ProjectService:
         org mode (the seeded row keeps org_id NULL) and every "no project given"
         caller 404'd. Provisions on first use, so it doubles as the bootstrap.
         """
-        project = self.ensure_general_for_scope()
+        project = self.ensure_default_for_caller()
         return project.id if project is not None else None
 
     def _insert_general_if_absent(self, path: Path) -> None:
@@ -517,7 +722,9 @@ class ProjectService:
         cleaned = (raw or "").strip()
         return cleaned[:_DISPLAY_NAME_MAX_LEN] if cleaned else fallback
 
-    def _unique_display_name(self, base: str, *, exclude_id: UUID | None = None) -> str:
+    def _unique_display_name(
+        self, base: str, *, exclude_id: UUID | None = None, owner_id: str | None = None
+    ) -> str:
         """`base`, or `base 2` / `base 3` when another project already reads that way.
 
         Compared against the RESOLVED label of every other project, so a new
@@ -534,11 +741,14 @@ class ProjectService:
         same way in the sidebar -- which is where every non-Latin project
         already was before this ticket -- and renaming either one fixes it.
         """
-        taken = {
-            (p.display_name or p.name)
-            for p in self.session.exec(self.session.select(Project)).all()
-            if p.id != exclude_id
-        }
+        rows = self.session.exec(self.session.select(Project)).all()
+        if self._per_person():
+            # Labels may repeat across owners (ENG-4943): only the owner's
+            # own projects are compared (`owner_id`, a renamed project's
+            # creator; else the caller, who creates it).
+            owner = owner_id or self.session.scope.user_id
+            rows = [p for p in rows if p.created_by == owner]
+        taken = {(p.display_name or p.name) for p in rows if p.id != exclude_id}
         if base not in taken:
             return base
         i = 2
@@ -590,19 +800,70 @@ class ProjectService:
             cleaned = f"{cleaned}-x"
         return cleaned
 
-    def list_projects(self) -> list[Project]:
+    def list_org_projects(self) -> list[Project]:
+        """Every project in scope, whoever can see it. For work on the
+        partition itself (names, folders, give-back), never to answer a
+        person."""
         return list(self.session.exec(self.session.select(Project)).all())
 
+    def list_projects(self) -> list[Project]:
+        """Every project in scope the person can see, comparison sandboxes
+        included (cowork.services.project_access.visible_projects).
+
+        Lookups need the sandboxes. Anything that shows projects to a person
+        uses `list_visible_projects`; work on the whole partition (filesystem
+        inventories, give-back) uses `list_org_projects`.
+        """
+        from cowork.services.project_access import visible_projects
+
+        return visible_projects(self.session, self.list_org_projects())
+
+    def list_visible_projects(self) -> list[Project]:
+        """The projects a person sees in lists: everything but comparison sandboxes."""
+        return [p for p in self.list_projects() if not is_comparison_sandbox(p.name)]
+
+    def create_comparison_sandbox(self, label: str) -> Project:
+        """A hidden project for one side of a model comparison.
+
+        Named `_comparison-<hex>` so the name is collision-free without the
+        name-allocation lock and reads as a sandbox wherever only the
+        directory is visible. `label` is what the Compare screen shows.
+        """
+        name = f"{COMPARISON_SANDBOX_PREFIX}{secrets.token_hex(12)}"
+        path = self._project_path(name)
+        self._mkdir_in_root(path)
+        project = Project(
+            name=name,
+            display_name=(label.strip() or name)[:_DISPLAY_NAME_MAX_LEN],
+            path=str(path),
+            is_active=False,
+        )
+        self.session.add(project)
+        try:
+            self.session.commit()
+        except Exception:
+            self.session.rollback()
+            self._rmtree_in_root(path)
+            raise
+        return project
+
+    def _visible(self, project: Project | None) -> Project | None:
+        """``project`` when the person can see it (ENG-4943): one they can't
+        is not found, as a missing one is."""
+        if project is None or not self._per_person():
+            return project
+        from cowork.services.project_access import is_visible
+
+        return project if is_visible(self.session, project) else None
+
     def get_project(self, project_id: UUID) -> Project:
-        project = self.session.get(Project, project_id)
+        project = self._visible(self.session.get(Project, project_id))
         if project is None:
             raise ProjectNotFoundError("Project not found")
         return project
 
     def get_project_by_name(self, name: str) -> Project:
-        project = self.session.exec(
-            self.session.select(Project).where(Project.name == name)
-        ).first()
+        project = self.get_project_by_name_or_none(name)
         if project is None:
             raise ProjectNotFoundError("Project not found")
         return project
@@ -611,23 +872,27 @@ class ProjectService:
         # Ordered: `.first()` on an unordered select picks an arbitrary row, so a
         # pre-index duplicate would resolve differently per call. Oldest wins,
         # matching the migration's de-dupe.
-        return self.session.exec(
-            self.session.select(Project)
-            .where(Project.name == name)
-            .order_by(Project.created_at, Project.id)
-        ).first()
+        return self._visible(
+            self.session.exec(
+                self.session.select(Project)
+                .where(Project.name == name)
+                .order_by(Project.created_at, Project.id)
+            ).first()
+        )
 
     def get_or_provision_by_name_or_none(self, name: str) -> Project | None:
         """Resolve a name, provisioning the org's default on a `general` miss.
 
         `general` is lazily created per org, so a plain by-name lookup can 404 before the
         org's first `GET /projects/` provisions its row. Every other name stays exact.
+        In MindsHub mode `general` here is the person's default, their own General
+        (ENG-4943); the org's is addressed by its id like any shared project.
         The single home for this self-heal: callers that must not auto-provision stay on
         the plain primitives, and it can't fold into those (`ensure_general_for_scope`
         calls `get_project_by_name_or_none`, so self-healing there would recurse).
         """
         if name == GENERAL_PROJECT:
-            return self.ensure_general_for_scope()
+            return self.ensure_default_for_caller()
         return self.get_project_by_name_or_none(name)
 
     def get_or_provision_by_name(self, name: str) -> Project:
@@ -667,7 +932,7 @@ class ProjectService:
         (LOCAL_SCOPE) sees its directory under that partition's own root, not
         a folder somebody chose; reading it as one would list that person's
         artifacts in the operator view's list
-        (`artifact_roots._sources_outside_the_projects_root`).
+        (`artifact_roots._adopted_root`).
         """
         if (
             get_app_settings().tenancy_mode == "org"
@@ -834,7 +1099,9 @@ class ProjectService:
         untouched and still change what every member sees.
         """
         return self._unique_display_name(
-            self._display_base(name, project.name), exclude_id=project.id
+            self._display_base(name, project.name),
+            exclude_id=project.id,
+            owner_id=project.created_by,
         )
 
     def resolve_update_name(self, project: Project, name: str) -> str:
@@ -938,6 +1205,12 @@ class ProjectService:
     ) -> None:
         if is_active is None:
             return
+        if self._per_person():
+            # Each person's own selection (ENG-4943); the org-wide flag stays.
+            from cowork.services.project_access import stage_selection
+
+            stage_selection(self.session, project, is_active)
+            return
         if is_active:
             for other in self.session.exec(self.session.select(Project)).all():
                 if other.id != project.id and other.is_active:
@@ -966,13 +1239,13 @@ class ProjectService:
         `_sanitize_name`, which is lossy for exactly the input ENG-1676 is
         about: every Cyrillic name sanitizes to `untitled-project`.
         """
-        project = self.session.get(Project, project_id)
+        project = self._visible(self.session.get(Project, project_id))
         if project is None:
             raise ProjectNotFoundError("Project not found")
         stage = None
         try:
             if resolved_name is not None and resolved_name != project.name:
-                if project.name == GENERAL_PROJECT:
+                if self.is_immutable_default(project):
                     raise ValueError("Cannot rename the General project")
                 if self.directory_is_external(project):
                     # Refused here rather than inside the move: _rename_in_root
@@ -995,6 +1268,7 @@ class ProjectService:
                 project.display_name = self._unique_display_name(
                     self._display_base(display_label, project.name),
                     exclude_id=project.id,
+                    owner_id=project.created_by,
                 )
             self._apply_active_selection(project, is_active)
             self.session.add(project)
@@ -1095,9 +1369,7 @@ class ProjectService:
         name: str | None = None,
         is_active: bool | None = None,
     ) -> Project:
-        project = self.session.get(Project, project_id)
-        if project is None:
-            raise ProjectNotFoundError("Project not found")
+        project = self.get_project(project_id)
         # A rename allocates a name the same way a create does, so it takes the
         # same lock. Only when one is being resolved: an is_active toggle
         # touches no name and should not queue behind an unrelated create.
@@ -1125,10 +1397,10 @@ class ProjectService:
         *,
         before_commit: Callable[[], None] | None = None,
     ) -> bool:
-        project = self.session.get(Project, project_id)
+        project = self._visible(self.session.get(Project, project_id))
         if project is None:
             return False
-        if project.name == GENERAL_PROJECT:
+        if self.is_immutable_default(project):
             raise ValueError("Cannot delete the General project")
         self._refuse_while_others_use(project_id)
         # Cascade to the project's conversations FIRST (ENG-701). Deleting a
@@ -1140,6 +1412,7 @@ class ProjectService:
         # it while the conversation still exists so the cleanup is safe.
         from cowork.models.conversation import Conversation
         from cowork.services.conversations import ConversationService
+        from cowork.services.task_objects import TaskObjectService
 
         conv_svc = ConversationService(self.session)
         conv_ids = [
@@ -1152,6 +1425,7 @@ class ProjectService:
         ]
         conversation_stages = []
         try:
+            TaskObjectService(self.session).delete_for_project(project_id)
             for cid in conv_ids:
                 # Owner-agnostic: a project is org-shared and may hold several
                 # members' conversations. Fetch org-scoped (session.get validates
@@ -1209,7 +1483,7 @@ class ProjectService:
                     project.path,
                 )
         try:
-            if project.is_active:
+            if project.is_active and not self._per_person():
                 # By name, not the fixed id: an org's default row has its own
                 # uuid. Keep this selection change in the project-delete commit.
                 general = self.get_project_by_name_or_none(GENERAL_PROJECT)
@@ -1231,11 +1505,17 @@ class ProjectService:
                         extra=log_context(project_id=project_id),
                     )
             raise
-        for conversation_stage in conversation_stages:
-            conv_svc.finalize_staged_conversation_delete(
-                conversation_stage,
-                cleanup_project_files=staged_path is None,
-            )
+        # On the Redis stream backend each conversation's stream cleanup calls
+        # Redis (streaming.discard_conversation). One deadline for them all
+        # holds the delete for one call budget while Redis does not answer,
+        # not one per conversation. Once it passes, each later call fails at
+        # once without reaching Redis (redis_client._refuse_a_passed_deadline).
+        with redis_deadline(budget_s=SYNC_CALL_BUDGET_S):
+            for conversation_stage in conversation_stages:
+                conv_svc.finalize_staged_conversation_delete(
+                    conversation_stage,
+                    cleanup_project_files=staged_path is None,
+                )
         try:
             from cowork.services.memory import remove_project_memory_tiers
 
@@ -1269,8 +1549,7 @@ class ProjectService:
 
         A person's delete reaches only rows their scope can delete. The
         scoped select misses another partition's conversations, which the
-        ``conversations.project_id`` foreign key then refuses on Postgres, or
-        which are left pointing at nothing on SQLite; and the schedules
+        ``conversations.project_id`` foreign key then refuses; and the schedules
         cascade loads another partition's schedule, which the flush hook
         refuses. This covers a shared project another person still uses, and a
         personal project the operator view wrote into (a NULL-org row an

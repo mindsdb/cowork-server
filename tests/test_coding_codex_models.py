@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import itertools
 import json
+import stat
 import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import NamedTuple
 
 import httpx
 import pytest
@@ -48,7 +50,11 @@ def test_catalog_uses_scoped_proxy_and_preserves_metadata(monkeypatch, catalog):
     requests = mock_catalog(monkeypatch, catalog)
     with codex_models.model_catalog("https://gateway/inference/", "scoped-token", "0.147.0", "fable") as path:
         loaded = json.loads(path.read_text())
-        expected = {**catalog["models"][0], "supports_parallel_tool_calls": False}
+        expected = {
+            **catalog["models"][0],
+            "supports_parallel_tool_calls": False,
+            "auto_review_model_override": "fable",
+        }
         assert loaded == {"models": [expected]}
         assert path.parent.stat().st_mode & 0o077 == 0
         request = requests[0]
@@ -62,7 +68,25 @@ def test_catalog_preserves_explicit_parallel_tool_support(monkeypatch, catalog):
     catalog["models"][0]["supports_parallel_tool_calls"] = True
     mock_catalog(monkeypatch, catalog)
     with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable") as path:
-        assert json.loads(path.read_text()) == catalog
+        assert json.loads(path.read_text())["models"][0]["supports_parallel_tool_calls"] is True
+
+
+def test_catalog_reviews_approvals_with_a_served_model(monkeypatch, catalog):
+    # Codex's default reviewer model rides along as a hidden row MindsHub does
+    # not serve, so a review that used it would fail and deny every request.
+    catalog["models"].append({"slug": "codex-auto-review", "visibility": "hide"})
+    mock_catalog(monkeypatch, catalog)
+    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable") as path:
+        served, unserved = json.loads(path.read_text())["models"]
+    assert served["auto_review_model_override"] == "fable"
+    assert "auto_review_model_override" not in unserved
+
+
+def test_catalog_keeps_the_reviewer_model_the_gateway_names(monkeypatch, catalog):
+    catalog["models"][0]["auto_review_model_override"] = "fable-small"
+    mock_catalog(monkeypatch, catalog)
+    with codex_models.model_catalog("http://proxy", "token", "0.147.0", "fable") as path:
+        assert json.loads(path.read_text())["models"][0]["auto_review_model_override"] == "fable-small"
 
 
 @pytest.mark.parametrize("payload", [
@@ -137,6 +161,72 @@ def test_catalog_deadline_bounds_a_trickled_response(monkeypatch, catalog):
     assert len(chunks) < len(body)
 
 
+@dataclass
+class _FakeCodexConfig:
+    cwd: str
+    env: dict
+    config_overrides: tuple
+    client_name: str
+    client_title: str
+    client_version: str = "0.147.0"
+
+
+def _install_fake_codex_sdk(*, monkeypatch, client: type) -> None:
+    """Stand in for the Codex SDK with ``client``, and turn off the steps of a
+    session start that need a real app-server."""
+    sdk = ModuleType("openai_codex.client")
+    sdk.CodexConfig = _FakeCodexConfig
+    sdk.CodexClient = client
+    monkeypatch.setitem(sys.modules, "openai_codex.client", sdk)
+    monkeypatch.setattr(codex.CodexEngineSession, "_register_skill_roots", lambda self: None)
+    monkeypatch.setattr(codex.CodexEngineSession, "_route_global_notifications", lambda self: None)
+    monkeypatch.setattr(codex.CodexEngineSession, "_app_server_pid", lambda self: None)
+    monkeypatch.setattr(codex, "terminate_descendants", lambda pid: None)
+
+
+class _FakeCodexStart(NamedTuple):
+    session: codex.CodexEngineSession
+    #: The config overrides of each app-server start, parsed.
+    started: list[dict]
+    #: The params of each thread_start.
+    thread_params: list[dict]
+
+
+def _start_fake_codex_session(*, monkeypatch, tmp_path: Path) -> _FakeCodexStart:
+    """Start a local workspace session on the fake Codex SDK, and record what
+    it asks the app-server for."""
+    started: list[dict] = []
+    thread_params: list[dict] = []
+
+    class FakeClient:
+        def __init__(self, config, approval_handler):
+            self.config = config
+
+        def start(self):
+            started.append(tomllib.loads("\n".join(self.config.config_overrides)))
+
+        def initialize(self):
+            pass
+
+        def thread_start(self, params):
+            thread_params.append(params)
+            return SimpleNamespace(thread=SimpleNamespace(id="thread"))
+
+        def close(self):
+            pass
+
+    _install_fake_codex_sdk(monkeypatch=monkeypatch, client=FakeClient)
+    session = codex.CodexEngineSession(
+        cowork_root=tmp_path, workspace=tmp_path,
+        config=EngineSessionConfig(
+            model="fable", permission_mode=PermissionMode.workspace, inference_api_key="session-inference-token",
+        ),
+        credentials=EngineCredentials(minds_url="https://upstream", minds_api_key="real-secret"),
+        existing_session_id=None, approval_handler=lambda *args: {},
+    )
+    return _FakeCodexStart(session=session, started=started, thread_params=thread_params)
+
+
 @pytest.mark.parametrize("existing_session_id", [None, "existing-thread"])
 @pytest.mark.parametrize("remote", [False, True])
 @pytest.mark.parametrize("failure", [None, "start", "initialize", "thread"])
@@ -147,15 +237,6 @@ def test_session_loads_catalog_before_start_and_cleans_up(
     calls = []
     paths = []
 
-    @dataclass
-    class FakeConfig:
-        cwd: str
-        env: dict
-        config_overrides: tuple
-        client_name: str
-        client_title: str
-        client_version: str = "0.147.0"
-
     class FakeClient:
         def __init__(self, config, approval_handler):
             self.config = config
@@ -165,7 +246,7 @@ def test_session_loads_catalog_before_start_and_cleans_up(
             path = Path(overrides["model_catalog_json"])
             paths.append(path)
             assert json.loads(path.read_text())["models"][0]["slug"] == "fable"
-            assert overrides["model_auto_compact_token_limit"] == codex_config.auto_compact_token_limit()
+            assert "model_auto_compact_token_limit" not in overrides
             assert "real-secret" not in str(self.config)
             calls.append("start")
             if failure == "start":
@@ -176,6 +257,7 @@ def test_session_loads_catalog_before_start_and_cleans_up(
                 raise RuntimeError("startup failed")
 
         def thread_start(self, params):
+            assert params["approvalsReviewer"] == "auto_review"
             calls.append("thread_start")
             if failure == "thread":
                 raise RuntimeError("startup failed")
@@ -183,6 +265,7 @@ def test_session_loads_catalog_before_start_and_cleans_up(
 
         def thread_resume(self, session_id, params):
             assert session_id == existing_session_id
+            assert params["approvalsReviewer"] == "auto_review"
             calls.append("thread_resume")
             if failure == "thread":
                 raise RuntimeError("startup failed")
@@ -192,18 +275,13 @@ def test_session_loads_catalog_before_start_and_cleans_up(
             assert paths[0].exists()
             calls.append("close")
 
-    sdk = ModuleType("openai_codex.client")
-    sdk.CodexConfig = FakeConfig
-    sdk.CodexClient = FakeClient
-    monkeypatch.setitem(sys.modules, "openai_codex.client", sdk)
-    monkeypatch.setattr(codex.CodexEngineSession, "_register_skill_roots", lambda self: None)
-    monkeypatch.setattr(codex.CodexEngineSession, "_route_global_notifications", lambda self: None)
-    monkeypatch.setattr(codex.CodexEngineSession, "_app_server_pid", lambda self: None)
-    monkeypatch.setattr(codex, "terminate_descendants", lambda pid: None)
+    _install_fake_codex_sdk(monkeypatch=monkeypatch, client=FakeClient)
+    # A local session's key is the inference capability token
+    # RuntimeManager.open_locked mints for it; a remote one's is the lease's.
     config = EngineSessionConfig(
         model="fable", permission_mode=PermissionMode.workspace,
         inference_base_url="https://gateway/inference" if remote else "",
-        inference_api_key="scoped-token" if remote else "",
+        inference_api_key="scoped-token" if remote else "session-inference-token",
     )
 
     def open_session():
@@ -224,7 +302,7 @@ def test_session_loads_catalog_before_start_and_cleans_up(
         session.close()
     assert calls[-1] == "close"
     assert not paths[0].exists()
-    token = "scoped-token" if remote else codex_config.LOCAL_PROXY_TOKEN
+    token = "scoped-token" if remote else "session-inference-token"
     assert requests[0].headers["Authorization"] == f"Bearer {token}"
     assert requests[0].url.host == ("gateway" if remote else "127.0.0.1")
 
@@ -232,46 +310,57 @@ def test_session_loads_catalog_before_start_and_cleans_up(
 def test_session_starts_on_fallback_metadata_for_unlisted_model(monkeypatch, tmp_path, catalog):
     catalog["models"][0]["slug"] = "fable-alias"
     mock_catalog(monkeypatch, catalog)
-    started = []
+    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    assert "model_catalog_json" not in start.started[0]
+    assert start.started[0]["model_auto_compact_token_limit"] == codex_config.FALLBACK_AUTO_COMPACT_TOKEN_LIMIT
+    # Only the catalog points the reviewer at a served model, so without it an
+    # Approve for me task asks the person rather than failing every review.
+    assert start.thread_params[0]["approvalsReviewer"] == "user"
+    assert start.session._approvals_reviewer == "user"
+    start.session.close()
 
-    @dataclass
-    class FakeConfig:
-        cwd: str
-        env: dict
-        config_overrides: tuple
-        client_name: str
-        client_title: str
-        client_version: str = "0.147.0"
 
-    class FakeClient:
-        def __init__(self, config, approval_handler):
-            self.config = config
+def test_session_tells_the_person_once_that_approvals_come_to_them(monkeypatch, tmp_path):
+    mock_catalog(monkeypatch, {"error": "upstream error"}, 500)
+    session = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path).session
+    monkeypatch.setattr(session._client, "next_turn_notification", lambda turn_id: SimpleNamespace(
+        method="turn/completed", payload={"turn": {"id": turn_id, "status": "completed"}},
+    ), raising=False)
+    monkeypatch.setattr(session._client, "unregister_turn_notifications", lambda turn_id: None, raising=False)
+    monkeypatch.setattr(session, "_reap_turn_commands", lambda: None)
 
-        def start(self):
-            started.append(tomllib.loads("\n".join(self.config.config_overrides)))
+    def notices(turn_id):
+        return [event.turn_id for event in session.events(turn_id) if event.title == "Approvals will come to you"]
 
-        def initialize(self):
-            pass
-
-        def thread_start(self, params):
-            return SimpleNamespace(thread=SimpleNamespace(id="thread"))
-
-        def close(self):
-            pass
-
-    sdk = ModuleType("openai_codex.client")
-    sdk.CodexConfig = FakeConfig
-    sdk.CodexClient = FakeClient
-    monkeypatch.setitem(sys.modules, "openai_codex.client", sdk)
-    monkeypatch.setattr(codex.CodexEngineSession, "_register_skill_roots", lambda self: None)
-    monkeypatch.setattr(codex.CodexEngineSession, "_route_global_notifications", lambda self: None)
-    monkeypatch.setattr(codex.CodexEngineSession, "_app_server_pid", lambda self: None)
-    monkeypatch.setattr(codex, "terminate_descendants", lambda pid: None)
-    session = codex.CodexEngineSession(
-        cowork_root=tmp_path, workspace=tmp_path,
-        config=EngineSessionConfig(model="fable", permission_mode=PermissionMode.workspace),
-        credentials=EngineCredentials(minds_url="https://upstream", minds_api_key="real-secret"),
-        existing_session_id=None, approval_handler=lambda *args: {},
-    )
-    assert "model_catalog_json" not in started[0]
+    assert notices("turn-1") == ["turn-1"]
+    assert notices("turn-2") == []
     session.close()
+
+
+def test_session_with_a_catalog_keeps_the_reviewer_without_a_notice(monkeypatch, tmp_path, catalog):
+    mock_catalog(monkeypatch, catalog)
+    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    assert start.thread_params[0]["approvalsReviewer"] == "auto_review"
+    assert not start.session._reviewer_notice_pending
+    start.session.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.parametrize("left_by_an_earlier_start", [False, True])
+def test_a_session_start_leaves_codex_home_open_to_this_user_alone(
+    monkeypatch, tmp_path, catalog, left_by_an_earlier_start,
+):
+    """Codex's shell snapshot under codex-home records the session's
+    inference token, so each start leaves the home 0700: a new one, and one
+    an earlier start created with the default mode."""
+    mock_catalog(monkeypatch, catalog)
+    home = codex_config.persistent_home(tmp_path)
+    if left_by_an_earlier_start:
+        home.mkdir()
+        home.chmod(0o755)
+    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    try:
+        assert start.session._config_path.parent == home
+        assert stat.S_IMODE(home.stat().st_mode) == 0o700
+    finally:
+        start.session.close()

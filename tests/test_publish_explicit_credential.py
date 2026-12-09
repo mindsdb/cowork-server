@@ -7,10 +7,13 @@ can be discovered inside these functions.
 from __future__ import annotations
 
 import inspect
+import io
 import json
+from urllib.error import HTTPError
 
 import pytest
 
+from cowork.schemas.artifact_access import ArtifactAccessRequest
 from cowork.services import publish as p
 
 # What the autopublish reconciler will publish a NEW artifact with. `owner_only`
@@ -18,8 +21,8 @@ from cowork.services import publish as p
 # with neither emails, nor org, nor owner_only to `public`
 # (anton/publish_access.py), so without it every auto-published artifact would be
 # world-readable. It is what makes "only the owner" expressible at all, and an
-# artifact stays private until its owner shares it (ENG-2316).
-AUTOPUBLISH_ACCESS = {"mode": "restricted", "emails": [], "owner_only": True}
+# artifact stays private until its owner shares it.
+AUTOPUBLISH_ACCESS = ArtifactAccessRequest(mode="restricted", allowed_emails=[], owner_only=True)
 
 
 def test_installed_publisher_accepts_stable_artifact_key():
@@ -67,7 +70,7 @@ def test_publish_passes_caller_key_and_url_to_publisher(artifact, monkeypatch):
     out = p.publish_artifact(
         folder, artifacts_base=base,
         api_key="turnkey-abc", publish_url="https://api.staging.mindshub.ai",
-        access=dict(AUTOPUBLISH_ACCESS),
+        access=AUTOPUBLISH_ACCESS,
     )
 
     assert out["url"] == "https://view.example/r/1"
@@ -94,7 +97,7 @@ def test_publish_writes_published_json_with_report_id(artifact, monkeypatch):
 
     p.publish_artifact(folder, artifacts_base=base, api_key="k",
                        publish_url="https://api.staging.mindshub.ai",
-                       access=dict(AUTOPUBLISH_ACCESS))
+                       access=AUTOPUBLISH_ACCESS)
 
     entry = json.loads((folder / ".published.json").read_text())["report.html"]
     assert entry["report_id"] == "rid-1"
@@ -118,7 +121,7 @@ def test_republish_reuses_stored_report_id(artifact, monkeypatch):
     monkeypatch.setattr("anton.publisher.publish", fake_publish)
     kw = dict(artifacts_base=base, api_key="k",
               publish_url="https://api.staging.mindshub.ai",
-              access={"mode": "restricted", "emails": []})
+              access=ArtifactAccessRequest(mode="restricted", allowed_emails=[]))
 
     p.publish_artifact(folder, **kw)
     p.publish_artifact(folder, **kw)
@@ -136,7 +139,7 @@ def test_published_json_write_is_atomic_no_tmp_left_behind(artifact, monkeypatch
 
     p.publish_artifact(folder, artifacts_base=base, api_key="k",
                        publish_url="https://api.staging.mindshub.ai",
-                       access=dict(AUTOPUBLISH_ACCESS))
+                       access=AUTOPUBLISH_ACCESS)
 
     leftovers = [x.name for x in folder.iterdir() if x.name.startswith(".published.json.")]
     assert leftovers == []
@@ -162,7 +165,7 @@ def test_restricted_without_org_or_emails_degrades_to_public(artifact, monkeypat
 
     p.publish_artifact(folder, artifacts_base=base, api_key="k",
                        publish_url="https://api.staging.mindshub.ai",
-                       access={"mode": "restricted", "emails": []})
+                       access=ArtifactAccessRequest(mode="restricted", allowed_emails=[]))
 
     assert seen["access"] == {"mode": "public"}
 
@@ -184,7 +187,7 @@ def test_unpublish_uses_caller_key_and_soft_deletes(artifact, monkeypatch):
     )
     p.publish_artifact(folder, artifacts_base=base, api_key="k",
                        publish_url="https://api.staging.mindshub.ai",
-                       access=dict(AUTOPUBLISH_ACCESS))
+                       access=AUTOPUBLISH_ACCESS)
 
     seen = {}
     monkeypatch.setattr("anton.publisher.unpublish",
@@ -209,7 +212,7 @@ def test_unpublish_404_is_treated_as_already_gone_and_logs_orphan(artifact, monk
     )
     p.publish_artifact(folder, artifacts_base=base, api_key="k",
                        publish_url="https://api.staging.mindshub.ai",
-                       access=dict(AUTOPUBLISH_ACCESS))
+                       access=AUTOPUBLISH_ACCESS)
 
     def boom(ident, **kw):
         raise RuntimeError("HTTP Error 404: Not Found")
@@ -227,6 +230,108 @@ def test_unpublish_404_is_treated_as_already_gone_and_logs_orphan(artifact, monk
     assert "rid-1" in caplog.text
 
 
+def test_desktop_remembers_the_original_publisher_after_restart(
+    artifact, private_inference_launch, offline_publisher_transport, monkeypatch,
+):
+    folder, base = artifact
+    viewer = "https://viewer.example/report/one"
+    monkeypatch.setattr("anton.publisher.publish", lambda *a, **kw: {"view_url": viewer, "report_id": "one"})
+    p.publish_artifact(folder, artifacts_base=base, api_key="k", publish_url=private_inference_launch)
+    record = folder / ".published.json"
+    previous = record.read_text()
+    assert json.loads(previous)["report.html"]["publisher_origin"] == private_inference_launch
+
+    other = "https://other.example"
+    monkeypatch.setattr(p, "desktop_publish_url", lambda: other)
+    monkeypatch.setattr("anton.publisher.unpublish", lambda *a, **kw: pytest.fail("contacted a different publisher"))
+    with pytest.raises(ValueError, match="current publisher"):
+        p.unpublish_artifact(folder, artifacts_base=base, api_key="k", publish_url=other)
+    assert record.read_text() == previous
+
+
+@pytest.mark.parametrize(("listed_link", "can_confirm_absence"), [
+    ("https://viewer.example/report/one", True), ("https://different-viewer.example/report/one", False),
+])
+def test_legacy_take_down_confirms_the_link_with_the_current_account(
+    artifact, private_inference_launch, offline_publisher_transport, monkeypatch, listed_link, can_confirm_absence,
+):
+    folder, base = artifact
+    entry = {"url": "https://viewer.example/report/one", "report_id": "one", "published": True}
+    record = folder / ".published.json"
+    record.write_text(json.dumps({"report.html": entry}))
+    calls = []
+
+    def list_pages(*, api_key, publish_url, ssl_verify):
+        calls.append(("list", publish_url))
+        return [{"report_id": "one", "view_url": listed_link}]
+
+    def removed_before_delete(identifier, *, api_key, publish_url, ssl_verify):
+        calls.append(("delete", publish_url))
+        raise HTTPError(f"{publish_url}/delete/{identifier}", 404, "Not Found", {}, io.BytesIO(b"Report not found"))
+
+    monkeypatch.setattr("anton.publisher.list_published", list_pages)
+    monkeypatch.setattr("anton.publisher.unpublish", removed_before_delete)
+    args = dict(artifacts_base=base, api_key="key", publish_url=private_inference_launch)
+    if can_confirm_absence:
+        assert p.unpublish_artifact(folder, **args)["takenDown"]
+        assert p.unpublish_artifact(folder, **args)["takenDown"]
+        assert calls == [("list", private_inference_launch), ("delete", private_inference_launch)]
+    else:
+        with pytest.raises(ValueError, match="link may still be live"):
+            p.unpublish_artifact(folder, **args)
+        assert calls == [("list", private_inference_launch)]
+    assert json.loads(record.read_text())["report.html"] == {**entry, "published": not can_confirm_absence}
+
+
+@pytest.mark.parametrize(("answer", "error"), [
+    (b'{"detail":"Not Found"}', p.PublisherUnavailable),
+    (b'{"error":"Report not found"}', RuntimeError),
+    (b"unrecognized response", RuntimeError),
+])
+def test_unconfirmed_desktop_take_down_keeps_the_share_and_its_folder(
+    artifact, private_inference_launch, offline_publisher_transport, monkeypatch, answer, error,
+):
+    from cowork.services.artifacts import delete_artifact
+
+    folder, base = artifact
+    entry = {"url": f"{private_inference_launch}/view/one", "report_id": "one",
+             "published": True, "publisher_origin": private_inference_launch}
+    record = folder / ".published.json"
+    record.write_text(json.dumps({"report.html": entry}))
+
+    def refused(identifier, *, api_key, publish_url, ssl_verify):
+        assert publish_url == private_inference_launch
+        raise HTTPError(f"{publish_url}/delete/{identifier}", 404, "Not Found", {}, io.BytesIO(answer))
+
+    monkeypatch.setattr("anton.publisher.unpublish", refused)
+    args = dict(artifacts_base=base, api_key="key", publish_url=private_inference_launch)
+    with pytest.raises(error):
+        p.unpublish_artifact(folder, **args)
+    # Removing a folder whose primary has gone takes the recorded-id path.
+    (folder / "report.html").unlink()
+    with pytest.raises(error):
+        delete_artifact(folder, **args)
+    assert json.loads(record.read_text()) == {"report.html": entry}
+
+
+@pytest.mark.parametrize("answer", [
+    {}, {"deleted": False}, {"deleted": True}, {"deleted": True, "md5": "unrelated-version"},
+    {"deleted": True, "report_id": "some-other-report"},
+])
+def test_desktop_requires_confirmation_of_the_requested_deletion(
+    artifact, private_inference_launch, offline_publisher_transport, monkeypatch, answer,
+):
+    folder, base = artifact
+    entry = {"url": "https://viewer.example/link", "report_id": "one", "published": True,
+             "publisher_origin": private_inference_launch}
+    record = folder / ".published.json"
+    record.write_text(json.dumps({"report.html": entry}))
+    monkeypatch.setattr("anton.publisher.unpublish", lambda *a, **kw: answer)
+    with pytest.raises(RuntimeError, match="Could not confirm removal"):
+        p.unpublish_artifact(folder, artifacts_base=base, api_key="key", publish_url=private_inference_launch)
+    assert json.loads(record.read_text()) == {"report.html": entry}
+
+
 def test_unpublish_other_error_propagates(artifact, monkeypatch):
     folder, base = artifact
     monkeypatch.setattr(
@@ -236,7 +341,7 @@ def test_unpublish_other_error_propagates(artifact, monkeypatch):
     )
     p.publish_artifact(folder, artifacts_base=base, api_key="k",
                        publish_url="https://api.staging.mindshub.ai",
-                       access=dict(AUTOPUBLISH_ACCESS))
+                       access=AUTOPUBLISH_ACCESS)
 
     def boom(ident, **kw):
         raise RuntimeError("HTTP Error 500: Server Error")
@@ -294,6 +399,6 @@ def test_agent_publish_tool_wrapper_still_works(artifact, monkeypatch):
         lambda raw, *, scope: (folder, base, "desktop-key", "https://api.staging.mindshub.ai"),
     )
 
-    out = htools._publish_artifact(str(folder), access={"mode": "public"})
+    out = htools._publish_artifact(str(folder), access=ArtifactAccessRequest(mode="public"))
 
     assert out["status"] == "ok"

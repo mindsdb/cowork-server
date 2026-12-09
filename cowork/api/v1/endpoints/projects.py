@@ -1,23 +1,39 @@
-import ipaddress
+import logging
+import os
+from collections.abc import Mapping
 from contextlib import ExitStack
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
+from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import JSONResponse
 
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
-from cowork.db.scoped import ScopedSessionDep
+from cowork.api.v1.permissions import Authenticated, AuthenticatedInOrgMode, WindowProof, require
+from cowork.db.scoped import ScopedSession, TenantScopeDep
+from cowork.db.units import run_db, run_efs_unit
 from cowork.harnesses.memory.registry import MemorySlot
 from cowork.harnesses.memory.store import PROJECT_SLOTS, ProjectMemoryStore
 from cowork.models.project import Project
 from cowork.principal import Principal, get_principal
 from cowork.schemas.projects import (
+    OthersWorkAction,
+    ProjectArtifactRemoveRequest,
+    ProjectArtifactRemoveResponse,
     ProjectCreateRequest,
+    ProjectDeleteImpact,
     ProjectResponse,
+    ProjectSharingRequest,
+    ProjectSharingResponse,
     ProjectUpdateRequest,
 )
 from cowork.schemas.shared_resources import ProjectCapabilities
 from cowork.api.v1.endpoints.guards import require_local
+from cowork.api.v1.endpoints.skills import SkillViewerDep
+from cowork.services import project_access as project_sharing
+from cowork.services.project_access import ProjectAudience, visibility_applies
 from cowork.services.projects import (
     GENERAL_PROJECT,
     ProjectInUseError,
@@ -25,6 +41,7 @@ from cowork.services.projects import (
     ProjectNotFoundError,
     ProjectPathNotAllowedError,
     ProjectService,
+    display_label,
 )
 from cowork.services.shared_resources import (
     PROJECT,
@@ -32,21 +49,25 @@ from cowork.services.shared_resources import (
     PROJECT_MEMORY,
     SKILL,
     SKILL_PROJECT_REFERENCES,
+    AttributionSnapshot,
     ResourceDeletion,
     SharedResourceAccess,
     project_memory_resource_key,
     project_resource_key,
 )
+from cowork.services.skill_sharing import OrgMemberLookup, get_org_member_lookup
 from cowork.services.skills import SkillService
 from cowork.services.shared_projects import SharedProjectFiles
 
 
-# AuthenticatedInOrgMode, declared explicitly: ScopedSessionDep already fails
+# AuthenticatedInOrgMode, declared explicitly: a ScopedSession already fails
 # closed on its own (MissingTenantScopeError -> 401, cowork/db/scoped.py)
 # whenever org mode has no org in scope. Declaring it too makes the
 # requirement visible to a route walker instead of something only
 # discoverable by reading scoped.py.
 router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
+
+logger = logging.getLogger(__name__)
 
 
 def _project_memory_slot_has_content(
@@ -209,24 +230,74 @@ def _guard_project_memory_for_move(
         )
 
 
-def _project_response(project: Project, access: SharedResourceAccess) -> dict:
+@dataclass
+class _Viewing:
+    """What a project payload needs about the caller in MindsHub mode
+    (ENG-4943): each project's audience, and the project they selected.
+    ``per_person`` false everywhere else, where payloads read as before."""
+
+    per_person: bool = False
+    user_id: str | None = None
+    audiences: dict[UUID, ProjectAudience] = field(default_factory=dict)
+    selected_id: UUID | None = None
+
+
+def _viewing(session: ScopedSession, projects: list[Project]) -> _Viewing:
+    if not visibility_applies(session.scope):
+        return _Viewing()
+    own = ProjectService(session).own_default_or_none()
+    return _Viewing(
+        per_person=True,
+        user_id=session.scope.user_id,
+        audiences=project_sharing.audiences(session, projects),
+        selected_id=project_sharing.selected_project_id(
+            session, default_id=own.id if own is not None else None
+        ),
+    )
+
+
+def _project_response(
+    project: Project,
+    access: SharedResourceAccess,
+    *,
+    snapshots: Mapping[str, AttributionSnapshot] | None = None,
+    viewing: _Viewing | None = None,
+) -> dict:
+    """One project as the API returns it.
+
+    ``snapshots`` is every project attribution row, as a listing reads them
+    once (SharedResourceAccess.snapshots); without it, this reads the one row.
+    ``viewing`` is the caller's sharing view of every listed project
+    (_viewing); without it, this reads the one project's.
+    """
+    if viewing is None:
+        viewing = _viewing(access.session, [project])
     key = project_resource_key(project.id)
-    if access.org_mode and access.has_trusted_actor:
+    snapshot = access.listed_snapshot(PROJECT, key, snapshots)
+    if (
+        access.org_mode
+        and access.has_trusted_actor
+        and snapshot is not None
+        and snapshot.may_be_recoverable()
+    ):
         access.recover_stale_claim(
             PROJECT,
             key,
             resource_exists=lambda: access.session.get(Project, project.id) is not None,
         )
-    pending = access.claim_is_pending(PROJECT, key)
+        snapshot = access.snapshot(PROJECT, key)
+    pending = snapshot is not None and snapshot.pending
     creator_id = project.created_by
-    is_general = project.name == GENERAL_PROJECT
-    can_change = not pending and not is_general and access.can_change(creator_id)
+    audience = viewing.audiences.get(project.id) if viewing.per_person else None
+    # The org's General, or (MindsHub mode) a person's own: immutable.
+    is_general = ProjectService(access.session).is_immutable_default(project)
+    can_change_project = access.can_change_project(project, creator_id=creator_id, audience=audience)
+    can_change = not pending and not is_general and can_change_project
     directory_is_external = ProjectService(access.session).directory_is_external(project)
-    return {
+    payload = {
         **project.model_dump(),
-        "attribution": access.attribution(
-            PROJECT,
-            key,
+        "attribution": access.attribution_of(
+            snapshot,
             fallback_creator_id=project.created_by,
             fallback_modified_at=project.modified_at,
         ),
@@ -235,38 +306,86 @@ def _project_response(project: Project, access: SharedResourceAccess) -> dict:
             # projects root. A folder the user chose is theirs, not ours to move.
             can_rename=can_change and not directory_is_external,
             can_delete=can_change,
-            can_edit_instructions=not pending and access.can_change(project.created_by),
+            can_edit_instructions=not pending and can_change_project,
             directory_is_external=directory_is_external,
+            can_share=bool(
+                audience is not None and not pending and project_sharing.can_share(project, audience, viewing.user_id)
+            ),
         ),
     }
+    if audience is None:
+        payload["access"] = project_sharing.local_access_view(project)
+        payload["display_label"] = display_label(project)
+        payload["is_default"] = project.name == GENERAL_PROJECT
+        return payload
+    payload["access"] = project_sharing.access_view(audience, viewing.user_id)
+    payload["display_label"] = display_label(project)
+    payload["is_default"] = audience.is_default and audience.owner_user_id == viewing.user_id
+    payload["is_active"] = project.id == viewing.selected_id
+    return payload
 
 
 @router.get("/", response_model=list[ProjectResponse])
-def list_projects(
-    session: ScopedSessionDep,
+async def list_projects(
+    scope: TenantScopeDep,
     principal: Principal | None = Depends(get_principal),
 ):
+    # In org tenancy, once the org's general row exists, the listing reads rows
+    # only: a database unit, which file store slots held by stuck artifact
+    # lookups cannot refuse, and which a stuck mount cannot hold. The org's
+    # first listing makes the general folder, which is file store work.
+    listed = await run_db(partial(_list_projects, principal=principal), scope=scope)
+    if listed is None:
+        listed = await run_efs_unit(partial(_list_projects, principal=principal, provision=True), scope=scope)
+    return listed
+
+
+def _list_projects(
+    session: ScopedSession,
+    *,
+    principal: Principal | None,
+    provision: bool = False,
+) -> list[dict | ProjectResponse] | None:
+    # None in org tenancy when the org has no general project yet and
+    # `provision` is off: making it is file store work, which a database unit
+    # must not do. Outside org tenancy the general project's folder is on a
+    # local disk, so it is checked here as before.
     service = ProjectService(session)
-    # Bootstrap site: adopt the seeded GENERAL project into this org before
-    # the first listing (no-op in local mode / once claimed).
-    service.ensure_general_for_scope()
+    if visibility_applies(session.scope):
+        # MindsHub mode (ENG-4943): the person's own General, and their
+        # conversations in projects they no longer see given back to their
+        # own `personal-<project>`. Both are file store work.
+        from cowork.services.project_give_back import give_back_stranded, stranded_project_ids
+
+        # The person's own General: its row here, its folder on first use,
+        # so a listing stays a database unit (ENG-4943).
+        service.ensure_own_default(make_dir=provision)
+        stranded = stranded_project_ids(service, {p.id for p in service.list_projects()})
+        if stranded:
+            if not provision:
+                return None
+            give_back_stranded(service, stranded)
+    elif provision or not session.scope.org_mode:
+        # Bootstrap site: adopt the seeded GENERAL project into this org before
+        # the first listing (no-op in local mode / once claimed).
+        service.ensure_general_for_scope()
+    elif service.get_project_by_name_or_none(GENERAL_PROJECT) is None:
+        return None
     access = SharedResourceAccess(session, principal)
-    owned = [_project_response(project, access) for project in service.list_projects()]
+    projects = service.list_visible_projects()
+    viewing = _viewing(session, projects)
+    # Read after the projects: create_project commits its claim
+    # (SharedResourceAccess.reserve_claim) before ProjectService.create_project
+    # commits the project row, so every listed project's claim is in this read.
+    snapshots = access.snapshots(PROJECT)
+    owned = [
+        _project_response(project, access, snapshots=snapshots, viewing=viewing)
+        for project in projects
+    ]
     return [*owned, *SharedProjectFiles(session).list_projects()]
 
 
-def _is_loopback_address(host: str | None) -> bool:
-    """Whether an address literal names the loopback interface."""
-    value = (host or "").strip().strip("[]").casefold()
-    if value == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(value).is_loopback
-    except ValueError:
-        return False
-
-
-def require_local_for_chosen_folder(
+async def require_local_for_chosen_folder(
     body: ProjectCreateRequest, request: Request
 ) -> None:
     """A caller-chosen project folder is only accepted over loopback.
@@ -275,41 +394,37 @@ def require_local_for_chosen_folder(
     the server user can reach, so this has to hold on a deployment that is
     local-mode but not local-only.
 
-    Neither of the obvious signals can carry it. The peer address is forgeable:
-    the image runs uvicorn with ``--forwarded-allow-ips "*"``, so
-    ``X-Forwarded-For`` rewrites ``request.client``. The configured host is
-    blind: that same CMD passes ``--host 0.0.0.0`` on argv and sets no
-    ``COWORK_SERVER_HOST``, so ``AppSettings.host`` still reads its loopback
-    default inside the container.
-
-    ``scope["server"]`` is the local address of the accepted socket. The proxy
-    middleware rewrites only ``client`` and ``scheme``, and a caller cannot
-    choose which interface their connection lands on, so a request that
-    arrived over loopback really did. The desktop sidecar binds 127.0.0.1, so
-    nothing legitimate is refused. ``require_local`` stays as a second layer
-    and the service refuses org deployments outright as a third.
+    ``require_local`` carries it, because it reads the socket the request
+    landed on, not only the peer address an ``X-Forwarded-For`` rewrites. The
+    configured host can't: the image's CMD passes ``--host 0.0.0.0`` on argv
+    and sets no ``COWORK_SERVER_HOST``, so ``AppSettings.host`` still reads its
+    loopback default inside the container. The service refuses org
+    deployments outright as a second layer.
     """
     if body.path is None:
         return
     require_local(request)
-    server = request.scope.get("server") or ()
-    if not _is_loopback_address(server[0] if server else None):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="a chosen project folder needs a request over loopback",
-        )
 
 
 @router.post(
     "/",
     status_code=status.HTTP_201_CREATED,
     response_model=ProjectResponse,
-    dependencies=[Depends(require_local_for_chosen_folder)],
+    dependencies=[Depends(require(WindowProof)), Depends(require_local_for_chosen_folder)],
 )
-def create_project(
+async def create_project(
     body: ProjectCreateRequest,
-    session: ScopedSessionDep,
+    scope: TenantScopeDep,
     principal: Principal | None = Depends(get_principal),
+):
+    return await run_efs_unit(partial(_create_project, body=body, principal=principal), scope=scope)
+
+
+def _create_project(
+    session: ScopedSession,
+    *,
+    body: ProjectCreateRequest,
+    principal: Principal | None,
 ):
     access = SharedResourceAccess(session, principal)
     access.require_actor()
@@ -376,11 +491,23 @@ def create_project(
 
 
 @router.patch("/{project_id}", response_model=ProjectResponse)
-def update_project(
+async def update_project(
     project_id: UUID,
     body: ProjectUpdateRequest,
-    session: ScopedSessionDep,
+    scope: TenantScopeDep,
     principal: Principal | None = Depends(get_principal),
+):
+    return await run_efs_unit(
+        partial(_update_project, project_id=project_id, body=body, principal=principal), scope=scope
+    )
+
+
+def _update_project(
+    session: ScopedSession,
+    *,
+    project_id: UUID,
+    body: ProjectUpdateRequest,
+    principal: Principal | None,
 ):
     service = ProjectService(session)
     access = SharedResourceAccess(session, principal)
@@ -388,6 +515,15 @@ def update_project(
     legacy_guards: list[object] = []
     try:
         current = service.get_project(project_id)
+        if (
+            body.name is not None
+            and service.is_immutable_default(current)
+            and body.name.strip().lower()
+            in {current.name.lower(), display_label(current).lower(), GENERAL_PROJECT}
+        ):
+            # A client selecting a General echoes its name: its slug, its
+            # label or `general`. Nothing to rename (ENG-4943).
+            body = body.model_copy(update={"name": None})
         resource_key = project_resource_key(current.id)
         access.recover_stale_claim(
             PROJECT,
@@ -452,18 +588,14 @@ def update_project(
                     # must clear the same creator/admin gate as a slug rename
                     # rather than riding the unprotected active-selection path
                     # above.
-                    if current.name == GENERAL_PROJECT:
+                    if service.is_immutable_default(current):
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
                             detail="The General project is immutable",
                         )
-                    access.require_change(
-                        (
-                            attribution.created_by_id
-                            if attribution is not None
-                            else current.created_by
-                        )
-                        or current.created_by,
+                    access.require_change_project(
+                        current,
+                        creator_id=attribution.created_by_id if attribution is not None else None,
                         detail="Only the project creator or an organization admin can rename this project",
                     )
                     updated, label_stage = service.stage_project_update(
@@ -487,18 +619,14 @@ def update_project(
                         session.rollback()
                         raise
                 else:
-                    if current.name == GENERAL_PROJECT:
+                    if service.is_immutable_default(current):
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
                             detail="The General project is immutable",
                         )
-                    access.require_change(
-                        (
-                            attribution.created_by_id
-                            if attribution is not None
-                            else current.created_by
-                        )
-                        or current.created_by,
+                    access.require_change_project(
+                        current,
+                        creator_id=attribution.created_by_id if attribution is not None else None,
                         detail="Only the project creator or an organization admin can rename this project",
                     )
                     _guard_project_instructions_for_move(
@@ -619,10 +747,236 @@ def update_project(
 
 
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_project(
+async def delete_project(
     project_id: UUID,
-    session: ScopedSessionDep,
+    scope: TenantScopeDep,
     principal: Principal | None = Depends(get_principal),
+    others_work: OthersWorkAction = Query("return"),
+):
+    # Other people's work is given back before anything is taken down
+    # (ENG-4943), so their published pages stay up with their artifacts,
+    # unless the owner chose to delete it with the project.
+    if others_work == "return":
+        await run_efs_unit(
+            partial(_give_back_before_delete, project_id=project_id, principal=principal), scope=scope
+        )
+    await _take_down_published_pages(scope, project_id=project_id, principal=principal)
+    return await run_efs_unit(partial(_delete_project, project_id=project_id, principal=principal), scope=scope)
+
+
+def _deletable_project(session: ScopedSession, *, project_id: UUID, principal: Principal | None) -> Project:
+    """The project, once the caller may delete it: the checks `_take_down_plan`
+    makes first."""
+    service = ProjectService(session)
+    try:
+        project = service.get_project(project_id)
+    except ProjectNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    if service.is_immutable_default(project):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="The General project is immutable",
+        )
+    SharedResourceAccess(session, principal).require_change_project(
+        project,
+        detail="Only the project creator or an organization admin can delete this project",
+    )
+    return project
+
+
+def _project_owner_id(session: ScopedSession, project: Project) -> str | None:
+    return project_sharing.project_audience(session, project).owner_user_id or project.created_by
+
+
+def _give_back_before_delete(
+    session: ScopedSession, *, project_id: UUID, principal: Principal | None
+) -> None:
+    """MindsHub mode (ENG-4943): give every other person's conversations, and
+    the artifacts they own, back to their own `personal-<project>` before the
+    project is deleted, instead of deleting them with it. Their owner is the
+    project's: what is theirs goes with it."""
+    if not visibility_applies(session.scope):
+        return
+    from cowork.services.project_give_back import give_back_for_delete
+
+    project = _deletable_project(session, project_id=project_id, principal=principal)
+    give_back_for_delete(ProjectService(session), project, _project_owner_id(session, project))
+
+
+@router.get("/{project_id}/delete-impact", response_model=ProjectDeleteImpact)
+async def project_delete_impact(
+    project_id: UUID,
+    scope: TenantScopeDep,
+    principal: Principal | None = Depends(get_principal),
+):
+    """What deleting the project gives back (ENG-4943): each other person's
+    conversations and artifacts that move to their own `personal-<project>`
+    instead of being deleted. Empty outside MindsHub mode."""
+    return await run_efs_unit(
+        partial(_project_delete_impact, project_id=project_id, principal=principal), scope=scope
+    )
+
+
+def _project_delete_impact(
+    session: ScopedSession, *, project_id: UUID, principal: Principal | None
+) -> dict:
+    project = _deletable_project(session, project_id=project_id, principal=principal)
+    if not visibility_applies(session.scope):
+        return {"returned": []}
+    from cowork.services.project_give_back import delete_impact
+
+    owner_id = _project_owner_id(session, project)
+    return {"returned": delete_impact(ProjectService(session), project, owner_id).as_list()}
+
+
+_TAKE_DOWN_FAILED = (
+    "Could not take down the published page of {name}, so the project was not "
+    "deleted. Try again in a moment."
+)
+
+
+def _take_down_plan(session: ScopedSession, *, project_id: UUID, principal: Principal | None):
+    """The roots of a project its delete takes published pages down from,
+    once the caller may delete it: the checks `_delete_project` makes before
+    it changes anything, so a refused delete takes no page down. Every
+    member's legacy conversation roots are included, since the delete removes
+    them all.
+
+    None when the delete leaves the project's folder in place (a folder the
+    user chose, or a stored path that is not the derived one): its artifacts
+    stay on disk, so their pages stay up too."""
+    from cowork.services.artifact_roots import plan_project_roots
+
+    service = ProjectService(session)
+    try:
+        project = service.get_project(project_id)
+        if service.is_immutable_default(project):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="The General project is immutable",
+            )
+        if session.scope.org_mode:
+            SharedResourceAccess(session, principal).require_change_project(
+                project,
+                detail="Only the project creator or an organization admin can delete this project",
+            )
+        service._refuse_while_others_use(project_id)
+        if not _delete_removes_folder(service, project):
+            return None
+        return plan_project_roots(session, project_id, include_other_members=True)
+    except ProjectNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except ProjectInUseError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+
+
+def _delete_removes_folder(service: ProjectService, project) -> bool:
+    """Whether `delete_project` removes this project's folder: only when its
+    stored path is the derived one (the same test the delete makes). A folder
+    the user chose, or one at a path that does not match, is left in place."""
+    path = Path(project.path)
+    if not path.exists():
+        return True
+    try:
+        safe = service._project_path(project.name)
+    except ValueError:
+        return False
+    return safe.resolve() == path.resolve()
+
+
+def _published_folders(plan) -> list[tuple[object, str]]:
+    """(source, folder name) of each artifact folder under the plan's roots
+    whose publish record still names a live page. A root that fails to list
+    raises (``strict``): a page left up under a folder about to be removed
+    would have nothing left pointing at it."""
+    from cowork.services.artifact_roots import discover_roots
+    from cowork.services.artifacts import has_live_pages
+
+    found: list[tuple[object, str]] = []
+    for source in discover_roots(plan, strict=True).unfiltered():
+        try:
+            entries = list(os.scandir(source.base))
+        except FileNotFoundError:
+            continue
+        for entry in sorted(entries, key=lambda item: item.name):
+            if entry.is_dir(follow_symlinks=False) and has_live_pages(Path(entry.path)):
+                found.append((source, entry.name))
+    return found
+
+
+async def _take_down_published_pages(
+    scope, *, project_id: UUID, principal: Principal | None
+) -> None:
+    """Take down every published page of the project's artifacts before its
+    files go, with the take-down an artifact delete uses, so the pages, their
+    access rules and their viewer analytics are purged upstream.
+
+    Like an artifact delete, a page that fails to come down aborts: the
+    project and its files stay, the pages already down stay recorded as down,
+    and the error says which artifact failed, so a retry finishes the job.
+    """
+    from cowork.api.v1.endpoints.artifacts import take_down_credential
+    from cowork.db.units import FilesystemBusy, run_efs
+    from cowork.services.artifacts import take_down_artifact_pages
+
+    plan = await run_efs_unit(
+        partial(_take_down_plan, project_id=project_id, principal=principal), scope=scope
+    )
+    if plan is None:
+        return
+    try:
+        folders = await run_efs(partial(_published_folders, plan), scope=scope)
+    except OSError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not read the project's artifacts, so the project was not deleted. Try again in a moment.",
+        ) from e
+    if not folders:
+        return
+    publish_url, api_key = await take_down_credential(scope)
+    for source, folder_name in folders:
+        try:
+            await take_down_artifact_pages(
+                source=source,
+                folder_name=folder_name,
+                api_key=api_key,
+                publish_url=publish_url,
+                scope=scope,
+            )
+        except FileNotFoundError:
+            # Gone, or not an artifact folder (no metadata.json): nothing to pin.
+            continue
+        except (HTTPException, FilesystemBusy):
+            raise
+        except OSError:
+            # The folder or its root could not be opened safely (a link, a
+            # replaced directory): the same refusal an artifact delete answers
+            # 404 to. Aborting here would leave the project undeletable.
+            logger.warning(
+                "orphaned_publish project=%s folder=%s reason=folder_unopenable",
+                project_id,
+                folder_name,
+                exc_info=True,
+            )
+            continue
+        except ValueError as e:
+            # No publish credential on desktop: the page cannot come down.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{_TAKE_DOWN_FAILED.format(name=repr(folder_name))} ({e})",
+            ) from e
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=_TAKE_DOWN_FAILED.format(name=repr(folder_name)),
+            ) from e
+
+
+def _delete_project(
+    session: ScopedSession,
+    *,
+    project_id: UUID,
+    principal: Principal | None,
 ):
     service = ProjectService(session)
     access = SharedResourceAccess(session, principal)
@@ -659,13 +1013,13 @@ def delete_project(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Project creation is still being finalized",
             )
-        if project.name == GENERAL_PROJECT:
+        if service.is_immutable_default(project):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="The General project is immutable",
             )
-        access.require_change(
-            project.created_by,
+        access.require_change_project(
+            project,
             detail="Only the project creator or an organization admin can delete this project",
         )
 
@@ -818,8 +1172,8 @@ def delete_project(
             # Re-read after waiting for all resource locks. Any writer that won
             # before the guard is now reflected in both bytes and attribution.
             project = service.get_project(project_id)
-            access.require_change(
-                project.created_by,
+            access.require_change_project(
+                project,
                 detail="Only the project creator or an organization admin can delete this project",
             )
             instructions_path = Path(project.path) / ".anton" / "anton.md"
@@ -890,3 +1244,319 @@ def delete_project(
             child_coordination.close()
         if project_coordination is not None:
             project_coordination.__exit__(None, None, None)
+
+
+# ── Sharing (ENG-4943) ─────────────────────────────────────────────────────
+#
+# A project is private to its owner until they share it, with the choices an
+# artifact's Share dialog offers: everyone at the org, teams, people. Only in
+# MindsHub mode; elsewhere every project in scope is the caller's, as before.
+# Who sees a project is cowork.services.project_access's.
+
+PROJECT_SHARING_UNAVAILABLE = "Project sharing is available in organizations only"
+PROJECT_SHARING_OWNER_REFUSAL = "Only the project's owner can change who it is shared with."
+PROJECT_GENERAL_SHARING_REFUSAL = "The General project's sharing can't be changed"
+PEOPLE_OUTSIDE_ORG_REFUSAL = "Projects can only be shared with people in your organization"
+
+
+def _project_org_refusal() -> str:
+    from cowork.services.sharing_contract import ARTIFACTS_SHARE_ORG
+
+    return (
+        "Sharing a project with everyone in the organization requires the "
+        f"{ARTIFACTS_SHARE_ORG} permission or an organization admin."
+    )
+
+
+def _sharing_view(session: ScopedSession, project: Project) -> dict:
+    audience = project_sharing.project_audience(session, project)
+    user_id = session.scope.user_id
+    return {
+        "access": project_sharing.access_view(audience, user_id),
+        "capabilities": {"canShare": project_sharing.can_share(project, audience, user_id)},
+    }
+
+
+def _visible_project_or_404(session: ScopedSession, project_id: UUID) -> Project:
+    try:
+        return ProjectService(session).get_project(project_id)
+    except ProjectNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+
+
+def _owned_project(session: ScopedSession, project_id: UUID) -> Project:
+    """The project, once the caller is its owner: 404 when they can't see it,
+    403 when they see it and don't own it, or it is a General."""
+    if not visibility_applies(session.scope):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=PROJECT_SHARING_UNAVAILABLE)
+    project = _visible_project_or_404(session, project_id)
+    if not project_sharing.owns_project(session, project):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PROJECT_SHARING_OWNER_REFUSAL)
+    if ProjectService(session).is_immutable_default(project):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PROJECT_GENERAL_SHARING_REFUSAL)
+    return project
+
+
+@router.get("/{project_id}/sharing", response_model=ProjectSharingResponse)
+async def get_project_sharing(project_id: UUID, scope: TenantScopeDep):
+    """Who the project is shared with, as the caller reads it, and whether
+    they may change it (its owner). 404 for a project they can't see."""
+    return await run_db(partial(_get_project_sharing, project_id=project_id), scope=scope)
+
+
+def _get_project_sharing(session: ScopedSession, *, project_id: UUID) -> dict:
+    project = _visible_project_or_404(session, project_id)
+    if not visibility_applies(session.scope):
+        return {
+            "access": project_sharing.local_access_view(project),
+            "capabilities": {"canShare": False},
+        }
+    return _sharing_view(session, project)
+
+
+def _stored_audience(session: ScopedSession, *, project_id: UUID) -> ProjectAudience:
+    return project_sharing.project_audience(session, _owned_project(session, project_id))
+
+
+@router.put(
+    "/{project_id}/sharing",
+    response_model=ProjectSharingResponse,
+)
+async def set_project_sharing(
+    project_id: UUID,
+    body: ProjectSharingRequest,
+    scope: TenantScopeDep,
+    principal: Principal = Depends(require(Authenticated)),
+    # The caller's MindsHub permissions and teams, as skill sharing reads them.
+    viewer: SkillViewerDep = None,
+    members: Annotated[OrgMemberLookup, Depends(get_org_member_lookup)] = None,
+):
+    """Set who the project is shared with: its whole audience. Owner only
+    (403 otherwise, 404 for a project the caller can't see); never a
+    General. The checks an artifact's Share dialog makes: everyone at the org
+    takes ``artifacts.share_org`` (403 ``share_org_required``), a team added
+    must be one the caller belongs to (an admin's exempt), the org's default
+    team means everyone, and a person added must be a member of the org. A
+    refusal that rests on what MindsHub couldn't answer is a 503. Clears the
+    migration's notice. ``notify`` posts a notice to each person added."""
+    from cowork.api.v1.endpoints.skill_sharing import refuse_foreign_teams
+    from cowork.services.mindshub_client import PERMISSIONS_UNREACHABLE, MindsHubUnreachable
+    from cowork.services.publish import ShareOrgRequired
+    from cowork.services.skill_sharing import (
+        default_team_as_org,
+        members_checked,
+        normalize_team_ids,
+        normalize_user_ids,
+    )
+
+    if viewer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=PROJECT_SHARING_UNAVAILABLE)
+    try:
+        team_ids = normalize_team_ids(body.allowed_team_ids, subject="a project")
+        user_ids = normalize_user_ids(body.allowed_user_ids, subject="a project")
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+    stored = await run_db(partial(_stored_audience, project_id=project_id), scope=scope)
+    teams = default_team_as_org(team_ids, viewer.default_team_id)
+    org_allowed = bool(body.org_allowed or teams.named_default)
+    team_ids = teams.team_ids
+    refuse_foreign_teams(viewer, [t for t in team_ids if t not in stored.allowed_team_ids])
+    if org_allowed and not stored.org_allowed and not viewer.can_share_artifacts_org:
+        if not viewer.permissions_known:
+            raise MindsHubUnreachable(PERMISSIONS_UNREACHABLE)
+        refusal = ShareOrgRequired(_project_org_refusal())
+        return JSONResponse(refusal.refusal().model_dump(), status_code=refusal.status_code)
+    me = (viewer.user_id or "").lower()
+    user_ids = tuple(u for u in user_ids if u != me)
+    added_people = [u for u in user_ids if u not in stored.allowed_user_ids]
+    if added_people:
+        await members_checked(members, added=added_people, refusal=PEOPLE_OUTSIDE_ORG_REFUSAL)
+    # A file store unit: the save gives back the conversations of anyone it
+    # takes out of the project, which moves their folders.
+    return await run_efs_unit(
+        partial(
+            _save_project_sharing,
+            project_id=project_id,
+            org_allowed=org_allowed,
+            team_ids=team_ids,
+            user_ids=user_ids,
+            notify=added_people if body.notify else [],
+        ),
+        scope=scope,
+    )
+
+
+def _save_project_sharing(
+    session: ScopedSession,
+    *,
+    project_id: UUID,
+    org_allowed: bool,
+    team_ids: tuple[str, ...],
+    user_ids: tuple[str, ...],
+    notify: list[str],
+) -> dict:
+    from cowork.services.project_give_back import give_back_unshared
+
+    project = _owned_project(session, project_id)
+    owner_id = _project_owner_id(session, project)
+    try:
+        project_sharing.stage_audience(
+            session,
+            project,
+            owner_user_id=owner_id,
+            org_allowed=org_allowed,
+            team_ids=team_ids,
+            user_ids=user_ids,
+        )
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    # Whoever the save took out gets their conversations back now, so none
+    # of them keeps working in a project no longer shared with them.
+    give_back_unshared(ProjectService(session), project, owner_id)
+    if notify:
+        _notify_shared(session, project, notify)
+    return _sharing_view(session, project)
+
+
+PROJECT_SHARED_NOTICE = "project.shared"
+
+
+def _notify_shared(session: ScopedSession, project: Project, user_ids: list[str]) -> None:
+    """A notice in each added person's inbox. Best-effort: the share is saved."""
+    from cowork.db.scoped import unsafe_unscoped_session
+    from cowork.schemas.notices import NoticeDestination, NoticeFallback
+    from cowork.services.notices import post_notice
+
+    raw = unsafe_unscoped_session(session)
+    label = display_label(project)
+    for user_id in user_ids:
+        try:
+            post_notice(
+                raw,
+                org_id=session.scope.org_id,
+                user_id=user_id,
+                kind=PROJECT_SHARED_NOTICE,
+                subject=label,
+                target={"project_id": str(project.id), "shared_by": session.scope.user_id},
+                fallback=NoticeFallback(
+                    summary=f"A project was shared with you: {label}",
+                    destination=NoticeDestination(kind="project", id=project.id),
+                ),
+                source_id=str(project.id),
+            )
+        except Exception:
+            raw.rollback()
+            logger.warning("Could not post a project-shared notice", exc_info=True)
+
+
+@router.post(
+    "/{project_id}/sharing/notice/dismiss",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+)
+async def dismiss_project_sharing_notice(project_id: UUID, scope: TenantScopeDep):
+    """The owner read the notice that the migration shared their project with
+    everyone (ENG-4943): it stops showing, and the project stays shared as it
+    is. Owner only."""
+    await run_db(partial(_dismiss_notice, project_id=project_id), scope=scope)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _dismiss_notice(session: ScopedSession, *, project_id: UUID) -> None:
+    if not visibility_applies(session.scope):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=PROJECT_SHARING_UNAVAILABLE)
+    project = _visible_project_or_404(session, project_id)
+    if not project_sharing.owns_project(session, project):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PROJECT_SHARING_OWNER_REFUSAL)
+    project_sharing.dismiss_notice(session, project)
+
+
+# ── Removing someone else's artifact (ENG-4943) ───────────────────────────
+
+ARTIFACT_REMOVE_OWNER_REFUSAL = "Only the project's owner can remove someone else's artifact from it."
+ARTIFACT_REMOVE_OWN_REFUSAL = "This artifact is yours: delete it instead."
+
+
+@router.post(
+    "/{project_id}/artifacts/{slug}/remove",
+    response_model=ProjectArtifactRemoveResponse,
+)
+async def remove_project_artifact(
+    project_id: UUID,
+    slug: str,
+    body: ProjectArtifactRemoveRequest,
+    scope: TenantScopeDep,
+    principal: Principal | None = Depends(get_principal),
+):
+    """The project's owner removes an artifact someone else owns: ``delete``
+    it (the artifact delete, which takes its published page down), or
+    ``return`` it to its owner's own `personal-<project>`, with its owner
+    record, sharing and published page. ``slug`` is the artifact's id, or its
+    folder name, as the artifact delete takes it. 403 for anyone but the
+    project's owner, and for an artifact the caller owns or nobody is
+    recorded as owning; 404 for a project or artifact they can't see."""
+    from cowork.api.v1.endpoints.artifacts import (
+        _artifact_delete_ref,
+        delete_artifact_for_request,
+        resolve_artifact_for_request,
+    )
+
+    ref = _artifact_delete_ref(slug)
+    await run_db(partial(_require_project_owner, project_id=project_id), scope=scope)
+    source, folder = await resolve_artifact_for_request(
+        scope, ref, project_id=project_id, hide_owner_only=False
+    )
+    folder_name = folder.name
+    owner_id = await run_db(
+        partial(_others_artifact_owner, source=source, folder_name=folder_name), scope=scope
+    )
+    if body.action == "delete":
+        await delete_artifact_for_request(
+            scope, ref, project_id=project_id, principal=principal, removed_by_project_owner=True
+        )
+        return {"action": "delete", "moved_to_project_id": None}
+    moved_to = await run_efs_unit(
+        partial(_return_artifact, project_id=project_id, folder_name=folder_name, owner_id=owner_id),
+        scope=scope,
+    )
+    return {"action": "return", "moved_to_project_id": moved_to}
+
+
+def _require_project_owner(session: ScopedSession, *, project_id: UUID) -> None:
+    if not visibility_applies(session.scope):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=PROJECT_SHARING_UNAVAILABLE)
+    project = _visible_project_or_404(session, project_id)
+    if not project_sharing.owns_project(session, project):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ARTIFACT_REMOVE_OWNER_REFUSAL)
+
+
+def _others_artifact_owner(session: ScopedSession, *, source, folder_name: str) -> str:
+    """The recorded owner of an artifact of the project's shared root, when it
+    is someone other than the caller."""
+    from cowork.services.artifact_ownership import is_project_root, resolve_artifact_owner
+
+    if not is_project_root(source):
+        # A legacy per-conversation root: its owner's conversation holds it,
+        # and giving the conversation back takes it along.
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ARTIFACT_REMOVE_OWNER_REFUSAL)
+    resolution = resolve_artifact_owner(session, source, folder_name)
+    if resolution.state != "recorded" or not resolution.owner_user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Artifact owner is unknown")
+    if resolution.owner_user_id == session.scope.user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ARTIFACT_REMOVE_OWN_REFUSAL)
+    return resolution.owner_user_id
+
+
+def _return_artifact(session: ScopedSession, *, project_id: UUID, folder_name: str, owner_id: str) -> UUID:
+    from cowork.services.project_give_back import give_back_artifact
+
+    _require_project_owner(session, project_id=project_id)
+    service = ProjectService(session)
+    project = service.get_project(project_id)
+    try:
+        dest = give_back_artifact(service, project, folder_name, owner_id)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found") from e
+    return dest.id

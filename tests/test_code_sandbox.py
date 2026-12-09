@@ -40,7 +40,7 @@ from cowork.code_sandbox import NO_CODE_MODE_DETAIL, PlantedLinkError, build_cel
 from cowork.common.paths import makedirs_below_nofollow
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import current_settings_scope
-from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
+from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, STORE_RESOURCE, PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, MissingTenantScopeError, TenantScope
 from cowork.harnesses.anton_harness import harness
 from cowork.principal import personal_partition_id
@@ -341,6 +341,47 @@ def test_a_link_at_one_of_cowork_homes_own_entries_is_refused(stack, tmp_path, n
     assert list(where_it_leads.iterdir()) == []
 
 
+@pytest.mark.parametrize("store", [None, *STORE_RESOURCE], ids=["partition", *STORE_RESOURCE])
+def test_a_link_at_a_persons_partition_or_store_is_refused(stack, tmp_path, store):
+    """Agent code before the sandbox could swap B's partition folder, or one
+    of its stores, for a link to A's, and the server would read and write A's
+    projects, memory and connections as B's."""
+    home = tmp_path / "home"
+    if store is None:
+        alices, bobs = _project(home, PARTITION_A), home / PARTITION_B
+    else:
+        alices, bobs = _project(home, PARTITION_A, store), _project(home, PARTITION_B) / store
+    _plant_link(bobs, alices)
+    message = _refusal()
+    assert message.startswith(f"COWORK_CODE_SANDBOX=landlock: {bobs} is a link")
+    assert "remove the link and put the real folder back" in message
+    assert list(alices.iterdir()) == []
+
+
+def test_real_partitions_and_stores_start(stack, tmp_path):
+    home = tmp_path / "home"
+    for partition in (PARTITION_A, PARTITION_B):
+        for store in STORE_RESOURCE:
+            _project(home, partition, store)
+    # A link that names no partition is left to the other checks.
+    _plant_link(home / "not-a-partition", _project(tmp_path, "elsewhere"))
+    cowork_server.create_app()
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="root reads any folder")
+def test_a_partition_the_server_cant_read_is_refused_by_name(stack, tmp_path):
+    """The server can't tell whether a store in an unreadable partition is a
+    link, so it refuses to start and names the folder."""
+    bobs = _project(tmp_path / "home", PARTITION_B, "projects").parent
+    bobs.chmod(0)
+    try:
+        message = _refusal()
+    finally:
+        bobs.chmod(0o755)
+    assert message.startswith(f"COWORK_CODE_SANDBOX=landlock: the server can't check whether {bobs / 'projects'}")
+    assert "Give the server's user access to it" in message
+
+
 def test_cowork_homes_own_entries_start_as_real_files_and_folders(stack, tmp_path):
     home = tmp_path / "home"
     for name in ("streams", "tmp", "shared"):
@@ -367,11 +408,74 @@ def test_identity_headers_never_copy_the_token(stack, tmp_path):
     assert not env.exists() or TOKEN not in env.read_text(encoding="utf-8")
 
 
+def test_identity_headers_take_the_token_a_local_launch_moved_out_of_the_environment(stack):
+    """cowork.cli.main moves COWORK_AUTH_TOKEN out of os.environ before
+    create_app runs (cowork.common.launch_environment); the value it captured
+    is the token the server checks."""
+    from types import MappingProxyType
+
+    from fastapi.testclient import TestClient
+
+    from cowork.common import launch_environment
+
+    stack.delenv("COWORK_AUTH_TOKEN")
+    stack.setattr(launch_environment, "_captured", MappingProxyType({"COWORK_AUTH_TOKEN": TOKEN}))
+    get_app_settings.cache_clear()
+    client = TestClient(cowork_server.create_app())
+    try:
+        assert client.get("/api/v1/conversations/").status_code == 401
+        authed = client.get("/api/v1/conversations/", headers={"Authorization": f"Bearer {TOKEN}"})
+        assert authed.status_code != 401
+    finally:
+        client.close()
+
+
 def test_identity_headers_need_the_token_in_the_environment(stack):
     stack.setenv("COWORK_AUTH_TOKEN", "")
     assert _refusal().startswith(
-        "COWORK_TRUST_IDENTITY_HEADERS needs COWORK_AUTH_TOKEN in the server's environment"
+        "COWORK_TRUST_IDENTITY_HEADERS needs COWORK_AUTH_TOKEN or COWORK_AUTH_TOKEN_FILE "
+        "in the server's environment"
     )
+
+
+def test_identity_headers_take_the_token_from_its_file(stack, tmp_path):
+    token_file = tmp_path / "run" / "COWORK_AUTH_TOKEN"
+    token_file.parent.mkdir()
+    token_file.write_text("token-from-the-file\n", encoding="utf-8")
+    stack.delenv("COWORK_AUTH_TOKEN")
+    stack.setenv("COWORK_AUTH_TOKEN_FILE", str(token_file))
+    get_app_settings.cache_clear()
+
+    app = cowork_server.create_app()
+
+    bearer = [m for m in app.user_middleware if m.cls is cowork_server.BearerTokenMiddleware]
+    assert [m.kwargs["token"] for m in bearer] == ["token-from-the-file"]
+    env = tmp_path / "home" / ".env"
+    assert not env.exists() or "token-from-the-file" not in env.read_text(encoding="utf-8")
+
+
+def test_a_token_from_its_file_gets_no_copy_with_identity_headers_off(stack, tmp_path):
+    """A token the file COWORK_AUTH_TOKEN_FILE names stays off the disk with
+    identity headers off too: no copy goes in cowork-home's .env, and a copy
+    an earlier start wrote there is removed."""
+    token_file = tmp_path / "run" / "COWORK_AUTH_TOKEN"
+    token_file.parent.mkdir()
+    token_file.write_text("token-from-the-file\n", encoding="utf-8")
+    env = tmp_path / "home" / ".env"
+    env.parent.mkdir(parents=True)
+    env.write_text("A=1\nCOWORK_AUTH_TOKEN=an-earlier-copy\n", encoding="utf-8")
+    stack.setenv("COWORK_TRUST_IDENTITY_HEADERS", "false")
+    stack.setenv("COWORK_AUTH_TOKEN", "")
+    stack.setenv("COWORK_AUTH_TOKEN_FILE", str(token_file))
+    get_app_settings.cache_clear()
+
+    app = cowork_server.create_app()
+
+    bearer = [m for m in app.user_middleware if m.cls is cowork_server.BearerTokenMiddleware]
+    assert [m.kwargs["token"] for m in bearer] == ["token-from-the-file"]
+    left = env.read_text(encoding="utf-8")
+    assert "COWORK_AUTH_TOKEN" not in left
+    assert "A=1" in left
 
 
 def test_identity_headers_never_take_the_token_from_cowork_homes_env(stack, tmp_path):
@@ -389,7 +493,8 @@ def test_identity_headers_never_take_the_token_from_cowork_homes_env(stack, tmp_
     get_app_settings.cache_clear()
     assert get_app_settings().auth_token == "only-in-the-file"
     assert _refusal().startswith(
-        "COWORK_TRUST_IDENTITY_HEADERS needs COWORK_AUTH_TOKEN in the server's environment"
+        "COWORK_TRUST_IDENTITY_HEADERS needs COWORK_AUTH_TOKEN or COWORK_AUTH_TOKEN_FILE "
+        "in the server's environment"
     )
 
 
@@ -401,6 +506,31 @@ def test_remove_auth_token_keeps_every_other_line(tmp_path):
     )
     assert remove_auth_token(env) is True
     assert env.read_text(encoding="utf-8") == "A=1\nCOWORK_AUTH_TOKEN_NOTE=kept\nB=2"
+
+
+def test_remove_auth_token_drops_every_spelling_of_the_key(tmp_path):
+    """python-dotenv reads a single-quoted key, and the settings read the name
+    in any case, so each of these lines is the token. A double-quoted key goes
+    too, as the desktop app's filter drops it. Names that only contain the key,
+    and a key with mismatched quotes, stay."""
+    env = tmp_path / ".env"
+    env.write_text(
+        "A=1\n"
+        "'COWORK_AUTH_TOKEN'=one\n"
+        "export 'COWORK_AUTH_TOKEN' = two\n"
+        '"COWORK_AUTH_TOKEN"=three\n'
+        "cowork_auth_token=four\n"
+        "  export Cowork_Auth_Token=five\n"
+        "COWORK_AUTH_TOKEN_OLD=kept\n"
+        "MY_COWORK_AUTH_TOKEN=kept\n"
+        "'COWORK_AUTH_TOKEN\"=kept\n"
+        "B=2\n",
+        encoding="utf-8",
+    )
+    assert remove_auth_token(env) is True
+    assert env.read_text(encoding="utf-8") == (
+        "A=1\nCOWORK_AUTH_TOKEN_OLD=kept\nMY_COWORK_AUTH_TOKEN=kept\n'COWORK_AUTH_TOKEN\"=kept\nB=2\n"
+    )
 
 
 def test_remove_auth_token_replaces_the_file_and_keeps_its_mode(tmp_path):
@@ -1342,14 +1472,23 @@ def test_the_env_fallback_still_applies_with_the_sandbox_off(monkeypatch):
 # ── the credential probe ─────────────────────────────────────────────────────
 
 
+def _cowork_home_files(home: Path) -> list[Path]:
+    return sorted(path for path in home.rglob("*") if path.is_file()) if home.exists() else []
+
+
 class _PromptRecordingSession:
-    """A probe session whose turn records the prompt it is given and ends."""
+    """A probe session whose turn records the prompt it is given, and the
+    files under Cowork's home while the turn runs, and ends."""
 
     def __init__(self) -> None:
         self.prompts: list[str] = []
+        self.home_files_during_turn: list[Path] = []
 
     async def turn_stream(self, prompt: str, *, trace_tags: list[str]):
+        from cowork.common.paths import cowork_home
+
         self.prompts.append(prompt)
+        self.home_files_during_turn = _cowork_home_files(cowork_home())
         return
         yield
 
@@ -1378,49 +1517,52 @@ async def _run_probe(
     return probe, calls[-1], events
 
 
-async def test_a_sandboxed_probe_hands_the_credentials_to_the_pad(stack, monkeypatch, tmp_path):
+@pytest.mark.parametrize("sandboxed", [True, False], ids=["sandboxed", "sandbox-off"])
+async def test_a_probe_hands_the_credentials_to_the_pad_without_a_file(
+    stack, monkeypatch, tmp_path, sandboxed
+):
     """The probe's prompt names the flat DS_<KEY> variables, and anton's
     connection listing in its system prompt the namespaced ones: the pad
-    holds every name either one gives, and neither holds a value."""
+    holds every name either one gives, and neither holds a value. With the
+    sandbox on or off, nothing holding the credentials lands under Cowork's
+    home, which a sandbox denies to the pad."""
     import re
 
     from anton.core.backends.manager import ScratchpadManager
     from anton.utils.datasources import build_datasource_context
 
-    from cowork.services.connectors.probe import (
-        CandidateCredentialsVault,
-        CredentialProbe,
-        _probe_tmp_dir,
+    from cowork.common.paths import cowork_home
+    from cowork.services.connectors.probe import CandidateCredentialsVault
+
+    policy = (
+        build_cell_sandbox(
+            scope=ALICE, project_dir=_project(tmp_path / "home", PARTITION_A, "sandbox", "probes", "p")
+        )
+        if sandboxed
+        else None
     )
-
-    written: list[str] = []
-    real_write = CredentialProbe._write_credentials_env
-
-    def recording_write(self):
-        path, names = real_write(self)
-        written.append(path)
-        return path, names
-
-    monkeypatch.setattr(CredentialProbe, "_write_credentials_env", recording_write)
-    policy = build_cell_sandbox(
-        scope=ALICE, project_dir=_project(tmp_path / "home", PARTITION_A, "sandbox", "probes", "p")
-    )
+    home = cowork_home()
+    before = _cowork_home_files(home)
     session = _PromptRecordingSession()
     _, kwargs, events = await _run_probe(
         monkeypatch, cell_sandbox=policy, credentials={"host": "db", "password": "hunter2"},
         session=session,
     )
 
-    # No plaintext credentials file, and a prompt that names none.
-    assert written == []
+    assert session.home_files_during_turn == before
+    assert _cowork_home_files(home) == before
+    for path in before:
+        assert b"hunter2" not in path.read_bytes()
     (prompt,) = session.prompts
-    assert "Path: `" not in prompt and "dotenv_values" not in prompt
-    assert str(_probe_tmp_dir()) not in prompt
+    assert "Path: `" not in prompt and "dotenv_values" not in prompt and ".env file" not in prompt
     assert "Variable names: DS_HOST, DS_PASSWORD\n" in prompt
     assert "read them from `os.environ` by the variable names above." in prompt
     assert "hunter2" not in prompt
+    if sandboxed:
+        assert kwargs["cell_sandbox"] is policy
+    else:
+        assert "cell_sandbox" not in kwargs
     # The pad gets them as its DS_*: anton's own manager derives them.
-    assert kwargs["cell_sandbox"] is policy
     vault = kwargs["data_vault"]
     assert isinstance(vault, CandidateCredentialsVault)
     manager = ScratchpadManager(
@@ -1438,50 +1580,17 @@ async def test_a_sandboxed_probe_hands_the_credentials_to_the_pad(stack, monkeyp
     assert listed <= pad_env.keys() and {"DS_HOST", "DS_PASSWORD"} <= pad_env.keys()
     assert "hunter2" not in listing and "Host: db" not in listing
     assert vault.load("postgres", "probe") is None
-    tmp = _probe_tmp_dir()
-    assert not tmp.exists() or list(tmp.iterdir()) == []
     assert events[-1][0] == "verdict"
 
 
-async def test_a_probe_off_writes_its_file_and_passes_no_policy(monkeypatch, tmp_path):
-    from anton.core.datasources.data_vault import LocalDataVault
-
-    from cowork.services.connectors.probe import _probe_tmp_dir
-
-    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("COWORK_CODE_SANDBOX", raising=False)
-    get_app_settings.cache_clear()
-    written: list[str] = []
-    from cowork.services.connectors.probe import CredentialProbe
-
-    real_write = CredentialProbe._write_credentials_env
-
-    def recording_write(self):
-        path, names = real_write(self)
-        written.append(Path(path).read_text(encoding="utf-8"))
-        return path, names
-
-    monkeypatch.setattr(CredentialProbe, "_write_credentials_env", recording_write)
-    _, kwargs, _ = await _run_probe(monkeypatch, cell_sandbox=None, credentials={"password": "hunter2"})
-
-    assert "cell_sandbox" not in kwargs
-    assert isinstance(kwargs["data_vault"], LocalDataVault)
-    assert kwargs["data_vault"]._dir == _probe_tmp_dir() / "empty-vault"
-    assert written == ['DS_PASSWORD="hunter2"\n']
-    assert list(_probe_tmp_dir().glob("cowork-vault-*.env")) == []
-
-
-def test_a_sandboxed_probe_prompt_names_the_environment_not_a_file():
+def test_the_probe_prompt_names_the_environment_not_a_file():
     from cowork.services.connectors.probe import CredentialProbe
 
     probe = CredentialProbe(engine="postgres", credentials={}, llm_client=None, workspace=None)
-    sandboxed = probe._build_prompt(None, ["DS_HOST"])
-    assert "Path: `" not in sandboxed and "dotenv_values" not in sandboxed
-    assert "The user-submitted credentials are in the scratchpad's environment:\n  Variable names: DS_HOST\n" in sandboxed
-    assert "read them from `os.environ` by the variable names above." in sandboxed
-    off = probe._build_prompt("/x/c.env", ["DS_HOST"])
-    assert "The user-submitted credentials are in a temporary `.env` file:\n  Path: `/x/c.env`\n" in off
-    assert "2. In the scratchpad, parse the .env file (e.g. `dotenv_values('/x/c.env')`). NEVER print" in off
+    prompt = probe._build_prompt(["DS_HOST"])
+    assert "Path: `" not in prompt and "dotenv_values" not in prompt
+    assert "The user-submitted credentials are in the scratchpad's environment:\n  Variable names: DS_HOST\n" in prompt
+    assert "2. In the scratchpad, read them from `os.environ` by the variable names above. NEVER print" in prompt
 
 
 def _run_probe_handler(monkeypatch, *, scope: TenantScope) -> list[dict]:
@@ -1564,7 +1673,7 @@ def test_a_backend_pad_without_the_policy_is_refused_under_the_sandbox(landlock_
     monkeypatch.setattr(_RecordingRuntime, "calls", [])
     monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime", _RecordingRuntime)
     monkeypatch.setattr(scratchpad_runtime, "_pads", {})
-    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda **coding: tuple(coding.values()))
+    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda settings=None, **coding: tuple(coding.values()))
     refusal = "a backend pool's scratchpad was built without a code-sandbox policy"
 
     with pytest.raises(RuntimeError, match=refusal):
@@ -1733,7 +1842,7 @@ async def test_the_pool_hands_its_policy_to_each_pad(monkeypatch, tmp_path):
     monkeypatch.setattr(_RecordingRuntime, "calls", [])
     monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime", _RecordingRuntime)
     monkeypatch.setattr(scratchpad_runtime, "_pads", {})
-    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda **coding: tuple(coding.values()))
+    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda settings=None, **coding: tuple(coding.values()))
     pool = scratchpad_runtime.WorkspaceScopedPool(str(tmp_path), cell_sandbox=policy)
 
     await pool.get_or_create("app")
@@ -1753,7 +1862,7 @@ def test_a_pad_is_never_handed_to_a_caller_under_another_policy(monkeypatch, tmp
     monkeypatch.setattr(_RecordingRuntime, "calls", [])
     monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime", _RecordingRuntime)
     monkeypatch.setattr(scratchpad_runtime, "_pads", {})
-    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda **coding: tuple(coding.values()))
+    monkeypatch.setattr(scratchpad_runtime, "_resolve_coding", lambda settings=None, **coding: tuple(coding.values()))
     workspace = str(tmp_path)
 
     pad = scratchpad_runtime.get_or_create("app", workspace_path=workspace, cell_sandbox=alices)
@@ -1841,6 +1950,34 @@ async def _launch_on_port(monkeypatch, *, project: Path, folder: Path, port: int
     monkeypatch.setattr("anton.core.artifacts.backend_launcher.launch_artifact_backend", fake_launch)
     monkeypatch.setattr(artifacts, "_LAUNCHED_BACKENDS", {})
     return await artifacts._launch_backend_locked(folder, project_root=project.resolve(), scope=LOCAL_SCOPE)
+
+
+async def test_a_preview_launch_reuses_a_running_backend(monkeypatch, tmp_path):
+    """The preview only needs the backend up, so it asks anton to hand back the
+    folder's running backend: one the agent has just started must not be
+    stopped and replaced."""
+    from cowork.services import artifacts
+
+    project = _project(tmp_path, "project")
+    folder = _project(project, ".anton", "artifacts", "app")
+    (folder / "metadata.json").write_text(json.dumps({"slug": "app", "port": 1}), encoding="utf-8")
+    seen: dict = {}
+
+    async def fake_launch(
+        *, slug, artifact_folder, scratchpad_pool, tracked_backends, ds_env, health_timeout,
+        reuse_running=False,
+    ):
+        seen["reuse_running"] = reuse_running
+        return {"port": 4242, "pid": 1, "proc": None, "reused": True}
+
+    monkeypatch.setattr("anton.core.artifacts.backend_launcher.launch_artifact_backend", fake_launch)
+    monkeypatch.setattr(artifacts, "_LAUNCHED_BACKENDS", {})
+
+    status = await artifacts._launch_backend_locked(folder, project_root=project.resolve(), scope=LOCAL_SCOPE)
+
+    assert seen == {"reuse_running": True}
+    assert status == (True, "already_running", 4242)
+    assert json.loads((folder / "metadata.json").read_text(encoding="utf-8"))["port"] == 4242
 
 
 async def test_a_launch_writes_its_port_into_metadata(monkeypatch, tmp_path):

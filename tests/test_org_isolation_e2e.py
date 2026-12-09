@@ -21,11 +21,14 @@ tests/test_*_tenancy.py files for conversations, files, schedules and settings.
 from __future__ import annotations
 
 import os
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from _project_sharing import projects_shared_with_the_org  # noqa: F401
 
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.session import get_open_session
+from cowork.models.conversation import Conversation
 
 ORG_A = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 ORG_B = "0f7f0b6a-3f0f-4c58-9e0c-6dbb3ac0f0a1"
@@ -166,6 +169,7 @@ def test_projects_isolated(client):
     assert a_after == a_before  # row unchanged, not merely present
 
 
+@pytest.mark.usefixtures("projects_shared_with_the_org")
 def test_shared_resource_authorization_and_contract_through_http(client):
     """Exercise same-org policy through middleware, DI, routes, and storage."""
     project_name = f"shared-{uuid4().hex[:8]}"
@@ -189,6 +193,8 @@ def test_shared_resource_authorization_and_contract_through_http(client):
         "canWriteFiles": True,
         # Org deployments never adopt a folder, so this is always False there.
         "directoryIsExternal": False,
+        # Its creator owns it and may share it (ENG-4943).
+        "canShare": True,
     }
 
     denied = client.patch(
@@ -207,14 +213,18 @@ def test_shared_resource_authorization_and_contract_through_http(client):
     assert selected.status_code == 200, selected.text
     assert selected.json()["name"] == project_name
 
-    renamed_name = f"{project_name}-admin"
-    renamed = client.patch(
+    # MindsHub mode (ENG-4943): an admin gets no extra rights over a project
+    # someone owns; its owner renames it.
+    admin_rename = client.patch(
         f"/api/v1/projects/{project_id}",
-        json={"name": renamed_name},
+        json={"name": f"{project_name}-admin"},
         headers=A_OTHER_ADMIN,
     )
+    assert admin_rename.status_code == 403, admin_rename.text
+    renamed_name = f"{project_name}-owner"
+    renamed = client.patch(f"/api/v1/projects/{project_id}", json={"name": renamed_name}, headers=A)
     assert renamed.status_code == 200, renamed.text
-    assert renamed.json()["attribution"]["lastModifiedBy"]["userId"] == USER_A_ADMIN
+    assert renamed.json()["attribution"]["lastModifiedBy"]["userId"] == USER_A
 
     skill_label = f"http skill {uuid4().hex[:8]}"
     skill_created = client.post(
@@ -226,14 +236,17 @@ def test_shared_resource_authorization_and_contract_through_http(client):
     skill = skill_created.json()
     assert skill["attribution"]["createdBy"]["userId"] == USER_A
     assert set(skill["capabilities"]) == {"canEdit", "canDelete", "canDisable", "canShare"}
-    # Hosted org tenancy shares no skill one at a time.
-    assert skill["capabilities"]["canShare"] is False
+    # Sharing in MindsHub mode: the owner chooses who a new skill reaches,
+    # and it starts as theirs alone.
+    assert skill["capabilities"]["canShare"] is True
+    assert (skill["section"], skill["access"]["orgAllowed"]) == ("mine", False)
     denied = client.put(
         f"/api/v1/skills/{skill['id']}",
         json={"instructions": "Peer overwrite"},
         headers=A_PEER,
     )
-    assert denied.status_code == 403, denied.text
+    # A new skill is its creator's alone, so a peer doesn't find it at all.
+    assert denied.status_code == 404, denied.text
     skill_updated = client.put(
         f"/api/v1/skills/{skill['id']}",
         json={"enabled": False},
@@ -312,10 +325,11 @@ def test_shared_resource_authorization_and_contract_through_http(client):
         "canDelete": True,
     }
 
+    # The peer's own General (ENG-4943), which they select echoing `general`.
     general = next(
         row
         for row in client.get("/api/v1/projects/", headers=A_PEER).json()
-        if row["name"] == "general"
+        if row["is_default"]
     )
     general_selected = client.patch(
         f"/api/v1/projects/{general['id']}",
@@ -604,7 +618,7 @@ A_ADMIN = {**A, "X-User-Roles": "manage-organization"}
 B_ADMIN = {**B, "X-User-Roles": "manage-organization"}
 
 
-def test_settings_writes_are_org_isolated(client):
+def test_settings_writes_are_org_isolated(client, isolated_settings_database):
     # org A's admin stores a provider credential
     assert client.put("/api/v1/settings/openai_api_key", json={"value": "sk-A"}, headers=A_ADMIN).status_code == 200
     # org B must NOT resolve it (reads fall back to global rows only, never A's org row)
@@ -659,3 +673,18 @@ def test_member_can_save_and_clear_favicon_without_changing_peers(client):
     )
     assert cleared.status_code == 200, cleared.text
     assert _setting(client, A, "favicon")["value"] == ""
+
+
+def test_a_client_cannot_mark_its_conversation_as_a_channel_conversation(client):
+    created = client.post(
+        "/api/v1/conversations/",
+        json={"topic": "discord: 123", "projectId": _project(client, A), "channelType": "discord"},
+        headers=A,
+    )
+    assert created.status_code == 201, created.text
+
+    session = get_open_session()
+    try:
+        assert session.get(Conversation, UUID(created.json()["id"])).channel_type is None
+    finally:
+        session.close()

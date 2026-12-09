@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+
 from cowork.coding.contracts import (
     TerminalPage,
     TerminalShellPreference,
@@ -14,6 +16,9 @@ class CodingTerminalOperations:
     """Thin compatibility facade over the task-owned terminal service."""
 
     task_terminals: TaskTerminalService
+
+    def ensure_workspace(self, session_id: str, *, reserved: bool = False) -> None:  # pragma: no cover - mixin contract
+        raise NotImplementedError
 
     def terminals(self, session_id: str) -> TerminalTabPage:
         return self.task_terminals.list(session_id)
@@ -36,8 +41,10 @@ class CodingTerminalOperations:
         terminal_id: str,
         after: int,
         timeout: float = 15.0,
+        *,
+        stop: threading.Event | None = None,
     ) -> TerminalPage:
-        return self.task_terminals.wait(session_id, terminal_id, after, timeout)
+        return self.task_terminals.wait(session_id, terminal_id, after, timeout, stop=stop)
 
     def start_terminal_tab(
         self,
@@ -48,6 +55,7 @@ class CodingTerminalOperations:
         rows: int,
         shell: TerminalShellPreference = TerminalShellPreference.auto,
     ) -> TerminalPage:
+        self.ensure_workspace(session_id)
         return self.task_terminals.start(session_id, terminal_id, credentials, cols, rows, shell)
 
     def write_terminal_tab(self, session_id: str, terminal_id: str, data_base64: str) -> TerminalPage:
@@ -65,8 +73,15 @@ class CodingTerminalOperations:
     def terminal(self, session_id: str, after: int = 0) -> TerminalPage:
         return self.task_terminals.legacy_page(session_id, after)
 
-    def wait_for_terminal(self, session_id: str, after: int, timeout: float = 15.0) -> TerminalPage:
-        return self.task_terminals.legacy_wait(session_id, after, timeout)
+    def wait_for_terminal(
+        self,
+        session_id: str,
+        after: int,
+        timeout: float = 15.0,
+        *,
+        stop: threading.Event | None = None,
+    ) -> TerminalPage:
+        return self.task_terminals.legacy_wait(session_id, after, timeout, stop=stop)
 
     def start_terminal(
         self,
@@ -76,6 +91,7 @@ class CodingTerminalOperations:
         rows: int,
         shell: TerminalShellPreference = TerminalShellPreference.auto,
     ) -> TerminalPage:
+        self.ensure_workspace(session_id)
         return self.task_terminals.legacy_start(session_id, credentials, cols, rows, shell)
 
     def write_terminal(self, session_id: str, data_base64: str) -> TerminalPage:

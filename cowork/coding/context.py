@@ -5,6 +5,7 @@ import json
 import re
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from cowork.coding.contracts import CodingSession, InputReference
@@ -56,6 +57,17 @@ def workspace_files(session: CodingSession, query: str = "", limit: int = 40) ->
                 if len(matches) >= requested:
                     return matches
     return matches
+
+
+def message_attachments(attachments: list[InputReference] | tuple[InputReference, ...]) -> dict:
+    """What the timeline shows of a message's attachments, as event data.
+
+    Only the label the composer showed and the kind: the transcript needs no
+    disk path, so none is stored with the message.
+    """
+    if not attachments:
+        return {}
+    return {"attachments": [{"name": item.name, "kind": item.kind} for item in attachments]}
 
 
 def require_attachments_exist(attachments: list[InputReference] | tuple[InputReference, ...]) -> None:
@@ -156,9 +168,30 @@ class EngineFailure:
     code: str = ""
     detail: str = ""
     model: str = ""
+    # Whose budget a budget_exceeded failure names, and its period, so the card can say so.
+    budget_scope: str = ""
+    budget_period: str = ""
+    # A per-model budget's alias; the app turns it into the catalog label.
+    budget_model: str = ""
+    # A spent window's name ("5h"/"7d") and reset instant, for the composer lip.
+    window: str = ""
+    reset_at: str = ""
+    # "off" when a plan stop happened only because balance use beyond the plan is off.
+    balance_use: str = ""
 
     def event_data(self) -> dict[str, str]:
-        return {key: value for key, value in (("code", self.code), ("detail", self.detail), ("model", self.model)) if value}
+        fields = (
+            ("code", self.code),
+            ("detail", self.detail),
+            ("model", self.model),
+            ("budget_scope", self.budget_scope),
+            ("budget_period", self.budget_period),
+            ("budget_model", self.budget_model),
+            ("window", self.window),
+            ("reset_at", self.reset_at),
+            ("balance_use", self.balance_use),
+        )
+        return {key: value for key, value in fields if value}
 
 
 FAILURE_MESSAGES = {
@@ -169,11 +202,83 @@ FAILURE_MESSAGES = {
     "model_unavailable": "This model is not available to your account. Choose another model.",
     "model_upstream_unavailable": "The model service is temporarily unavailable. Try again in a moment.",
     "rate_limited": "MindsHub is receiving requests from your organization too quickly. Wait a moment, then continue.",
-    "included_allowance_exhausted": "Your included allowance is used up. Add credits to continue now, or wait for it to refill.",
+    "included_allowance_exhausted": "You have no free allowance left. Add credits to continue now.",
+    "window_allowance_exhausted": (
+        "You've used your plan's allowance for now. Add credits to continue now, or wait for it to reset."
+    ),
+    "model_not_in_tier": "Your plan doesn't include this model. Upgrade your plan, add credits, or choose another model.",
     "free_air_daily_spend_fuse_exceeded": (
-        "Free MindsHub Air is paused until the daily budget resets. Add credits to continue now."
+        "Free models are paused until the daily budget resets. Add credits to continue now."
+    ),
+    "budget_exceeded": (
+        "A spending budget is used up. An administrator can raise it in Budgets, "
+        "or choose a model that is still available."
     ),
 }
+
+# The gateway's `balance_use` on a plan stop made only because balance use beyond the plan is off.
+# Older inference builds omit it, and the stop then reads as the empty-wallet one.
+BALANCE_USE_OFF = "off"
+BALANCE_USE_CODES = frozenset({"window_allowance_exhausted", "model_not_in_tier"})
+_PLAN_WINDOW_NAMES = {"5h": "5-hour", "7d": "weekly"}
+MODEL_NOT_IN_TIER_BALANCE_OFF_MESSAGE = (
+    "Your plan doesn't include this model. Upgrade, or turn on balance use in Billing "
+    "(and add funds if your balance is empty) to use it at API rates."
+)
+
+
+def window_balance_off_message(window: str | None, reset_at: str | None, *, now: datetime | None = None) -> str:
+    """The spent-window copy while balance use beyond the plan is off."""
+    name = _PLAN_WINDOW_NAMES.get(window or "")
+    lead = f"You've used your {name} allowance." if name else "You've used your plan's allowance."
+    until = _paused_until(reset_at, now)
+    paused = f" Paused until {until}." if until else ""
+    return (
+        f"{lead}{paused} Turn on balance use in Billing, and add funds if your balance is empty, "
+        "to keep going at API rates."
+    )
+
+
+def balance_off_message(code: str, window: str | None = None, reset_at: str | None = None) -> str | None:
+    """Copy pointing at the Billing setting for a plan stop made with balance use off, else None."""
+    if code == "window_allowance_exhausted":
+        return window_balance_off_message(window, reset_at)
+    if code == "model_not_in_tier":
+        return MODEL_NOT_IN_TIER_BALANCE_OFF_MESSAGE
+    return None
+
+
+def _paused_until(reset_at: str | None, now: datetime | None) -> str:
+    # UTC, as the server knows no timezone: "14:00 UTC" today, "9 Dec 14:00 UTC" later.
+    if not isinstance(reset_at, str):
+        return ""
+    try:
+        when = datetime.fromisoformat(reset_at)
+    except ValueError:
+        return ""
+    if when.utcoffset() is None:
+        return ""
+    when = when.astimezone(UTC)
+    today = (now or datetime.now(UTC)).astimezone(UTC).date()
+    if when.date() == today:
+        return when.strftime("%H:%M UTC")
+    return f"{when.day} {when.strftime('%b %H:%M')} UTC"
+
+
+# Whose budget a budget_exceeded failure names; any other scope keeps neutral wording.
+_BUDGET_SCOPE_OWNERS = {
+    "org": "Your organization's",
+    "workspace": "This workspace's",
+    "api_key": "This API key's",
+    "team": "Your team's",
+    "user": "Your",
+    "all_members": "Your",
+}
+BUDGET_SCOPE_PATTERN = re.compile(r"[a-z_]{1,32}")
+# The periods a budget_exceeded failure can name; anything else is left out.
+BUDGET_PERIOD_ADJECTIVES = {"day": "daily", "month": "monthly", "year": "yearly"}
+# A per-model budget's catalog alias, as the gateway sends it.
+BUDGET_MODEL_PATTERN = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 
 _FAILURE_MARKERS = (
     ("insufficient_credits", ("402 payment required", "wallet has no balance", "insufficient credits")),
@@ -207,27 +312,71 @@ def classify_engine_failure(
     for responses that reached it without the rewrite.
     """
     safe = safe_engine_error(message, credentials)
-    code = _embedded_error_code(safe) or next(
+    error = _embedded_error(safe)
+    code = _string_field(error, "code") or next(
         (code for code, markers in _FAILURE_MARKERS if any(marker in safe.casefold() for marker in markers)),
         "",
     )
     if code not in FAILURE_MESSAGES:
         return EngineFailure(message=safe)
     detail = _URL_SUFFIX.sub("", safe).strip() if code == "model_upstream_unavailable" else safe
+    if code == "budget_exceeded":
+        scope = _string_field(error, "budget_scope")
+        scope = scope if BUDGET_SCOPE_PATTERN.fullmatch(scope) else ""
+        period = _string_field(error, "budget_period")
+        period = period if period in BUDGET_PERIOD_ADJECTIVES else ""
+        budget_model = _string_field(error, "budget_model")
+        budget_model = budget_model if BUDGET_MODEL_PATTERN.fullmatch(budget_model) else ""
+        adjective = BUDGET_PERIOD_ADJECTIVES.get(period)
+        budget = f"{adjective} spending budget" if adjective else "spending budget"
+        if budget_model:
+            budget = f"{budget} for {_budget_model_label(budget_model)}"
+        owner = _BUDGET_SCOPE_OWNERS.get(scope)
+        lead = f"{owner} {budget}" if owner else f"A {budget}"
+        others = " Other models still work." if budget_model else ""
+        who = "An owner or admin" if scope == "org" else "An administrator"
+        text = (
+            f"{lead} is used up.{others} {who} can raise it in Budgets, or choose a model that is still available."
+        )
+        return EngineFailure(
+            message=text, code=code, detail=detail, model=model, budget_scope=scope, budget_period=period,
+            budget_model=budget_model,
+        )
+    if code in BALANCE_USE_CODES:
+        window = _string_field(error, "window") if code == "window_allowance_exhausted" else ""
+        window = window if window in _PLAN_WINDOW_NAMES else ""
+        reset_at = _string_field(error, "reset_at") if code == "window_allowance_exhausted" else ""
+        balance_use = BALANCE_USE_OFF if _string_field(error, "balance_use") == BALANCE_USE_OFF else ""
+        text = balance_off_message(code, window, reset_at) if balance_use else FAILURE_MESSAGES[code]
+        return EngineFailure(
+            message=text, code=code, detail=detail, model=model, window=window, reset_at=reset_at,
+            balance_use=balance_use,
+        )
     return EngineFailure(message=FAILURE_MESSAGES[code], code=code, detail=detail, model=model)
 
 
-def _embedded_error_code(text: str) -> str:
+def _budget_model_label(model: str) -> str:
+    # Imported lazily: providers pulls in the settings stack, which coding modules avoid at import.
+    from cowork.services.providers import budget_model_label
+
+    return budget_model_label(model)
+
+
+def _embedded_error(text: str) -> dict:
     start = text.find("{")
     if start < 0:
-        return ""
+        return {}
     try:
         payload = json.loads(text[start:])
     except json.JSONDecodeError:
-        return ""
+        return {}
     error = payload.get("error") if isinstance(payload, dict) else None
-    code = error.get("code") if isinstance(error, dict) else None
-    return code if isinstance(code, str) else ""
+    return error if isinstance(error, dict) else {}
+
+
+def _string_field(error: dict, key: str) -> str:
+    value = error.get(key)
+    return value if isinstance(value, str) else ""
 
 
 def is_context_exhaustion_error(message: str | None) -> bool:

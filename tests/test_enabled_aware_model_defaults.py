@@ -303,6 +303,32 @@ def test_fully_drained_map_keeps_a_still_served_pin():
     assert s.resolved_coding_model == "haiku"
 
 
+# ENG-4707: balance use off with a window spent locks every chat row, so each role
+# keeps its stored model (stop card) rather than moving onto a balance-paid one.
+PLAN_STOPPED_MAP = json.dumps({
+    "mindshub_air": False,  # window_allowance_exhausted
+    "sonnet": False,  # window_allowance_exhausted
+    "haiku": False,  # window_allowance_exhausted
+    "opus": False,  # model_not_in_tier
+})
+
+
+def test_a_plan_stop_on_every_chat_row_keeps_every_stored_role_model():
+    s = _pinned(
+        minds_model_enabled=PLAN_STOPPED_MAP, planning_model="sonnet", coding_model="haiku", router_model="opus",
+    )
+    assert s.resolved_planning_model == "sonnet"
+    assert s.resolved_coding_model == "haiku"
+    assert s.resolved_router_model == "opus"
+
+
+def test_a_plan_stop_on_every_chat_row_keeps_the_unset_roles_default():
+    s = _pinned(minds_model_enabled=PLAN_STOPPED_MAP)
+    assert s.coding_model == "mindshub_air"
+    assert s.resolved_coding_model == "mindshub_air"
+    assert s.resolved_gate_model == "mindshub_air"
+
+
 def test_retired_pin_with_nothing_enabled_falls_back_to_first_served():
     # Hard-block: pin absent from a non-empty catalogue (retired/foreign)
     # and nothing enabled — the removed id 404s every turn, so fall back to a
@@ -375,18 +401,18 @@ def test_recommended_models_caches_enabled_map(monkeypatch):
     from cowork.db.session import get_open_session
     from cowork.services.settings import SettingService
 
-    async def fake_fetch(base_url, api_key, force_refresh=False, tenant_key=None):
+    async def fake_fetch(base_url, api_key, force_refresh=False, tenant_key=None, **_kw):
         from cowork.services.providers import MindsModelListing
 
         return MindsModelListing(
-            ["mindshub_air", "sonnet"], {}, {"mindshub_air": True, "sonnet": False}, {}, {}, {}, {}, {}
+            ["mindshub_air", "sonnet"], {}, {"mindshub_air": True, "sonnet": False}, {}, {}, {}, {}, {}, {}, {}
         )
 
     monkeypatch.setattr(settings_endpoint, "fetch_minds_models", fake_fetch)
     session = get_open_session()
     try:
         _set_settings(session, minds_api_key="mdb_test")
-        asyncio.run(recommended_models(FakeRequest(), session, LOCAL_SCOPE))
+        asyncio.run(recommended_models(FakeRequest(), LOCAL_SCOPE))
         cached = SettingService(session).load().minds_model_enabled
         assert json.loads(cached) == {"mindshub_air": True, "sonnet": False}
     finally:
@@ -400,7 +426,7 @@ def test_recommended_models_failed_fetch_preserves_cache(monkeypatch):
     from cowork.db.session import get_open_session
     from cowork.services.settings import SettingService
 
-    async def fake_fetch(base_url, api_key, force_refresh=False, tenant_key=None):
+    async def fake_fetch(base_url, api_key, force_refresh=False, tenant_key=None, **_kw):
         from cowork.services.providers import _empty_listing
 
         return _empty_listing()  # fetch failed
@@ -409,7 +435,7 @@ def test_recommended_models_failed_fetch_preserves_cache(monkeypatch):
     session = get_open_session()
     try:
         _set_settings(session, minds_api_key="mdb_test", minds_model_enabled=FREE_MAP)
-        asyncio.run(recommended_models(FakeRequest(), session, LOCAL_SCOPE))
+        asyncio.run(recommended_models(FakeRequest(), LOCAL_SCOPE))
         cached = SettingService(session).load().minds_model_enabled
         assert json.loads(cached) == json.loads(FREE_MAP)  # untouched
     finally:

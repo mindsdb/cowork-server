@@ -42,9 +42,14 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # does leak, and reads identically to this.
 #
 # Order matters: the sync must resolve the version before .git is gone.
+#
+# pdf.js is not committed. The wheel build hook fetches it, but uv may take
+# the project from its cache without running the hook, so it is fetched here
+# first; the hook then finds it in place.
 COPY . /app
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev \
+    python cowork/services/pdf_viewer/fetch_pdfjs.py \
+    && uv sync --locked --no-dev \
     && v="$(.venv/bin/python -c 'from importlib.metadata import version; print(version("cowork-server"))')" \
     && echo "cowork-server version: $v" \
     && case "$v" in 0.0.0*) \
@@ -98,9 +103,18 @@ WORKDIR /app
 COPY --from=builder --chown=app:app /app /app
 
 # Put the venv on PATH; run the app directly from it.
+#
+# MALLOC_ARENA_MAX bounds glibc's malloc arenas. Without it, glibc gives each
+# new thread its own arena, up to 8 per CPU the process sees. A pod sees its
+# node's CPUs, not its CPU limit, so an 8-CPU node allows 64. FastAPI's worker
+# threads and asyncio.to_thread keep making threads, and each arena keeps the
+# memory its threads freed. A prod pod with 15 live threads held 619MB of its
+# 1Gi limit in 27 thread-arena heaps, climbing at each busy hour until the next
+# deploy. Two arenas keep the freed memory reusable by every thread.
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX=2 \
     HOME=/home/app
 
 USER app

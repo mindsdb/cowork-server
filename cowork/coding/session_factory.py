@@ -7,7 +7,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from cowork.coding.context import validate_directories
+from cowork.common.settings import runtime_credential
+from cowork.coding.context import message_attachments, validate_directories
 from cowork.coding.contracts import (
     CodingEvent,
     CodingSession,
@@ -18,13 +19,15 @@ from cowork.coding.contracts import (
     SourceContext,
     TaskWorkspace,
     WorkspaceKind,
+    WorkspaceMode,
 )
 from cowork.coding.control_models import RunStatus, TaskControlSnapshot, TaskResourceScope
 from cowork.coding.control_service import ControlPlaneService
 from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.playbooks import PlaybookService
-from cowork.coding.project_models import CodeProject, ProjectCommand, canonical_model_id
+from cowork.coding.integrations import code_provider_mcp_url
+from cowork.coding.project_models import CodeProject, ProjectCommand, ProjectConnection, canonical_model_id
 from cowork.coding.project_service import CodeProjectService
 from cowork.coding.project_workspaces import CommandResult, ProjectWorkspaceManager
 from cowork.coding.repository_setup import task_project
@@ -32,11 +35,26 @@ from cowork.coding.reasoning import ModelLevels, resolve_reasoning_effort
 from cowork.coding.skill_models import SkillResolution
 from cowork.coding.skill_runtime import SkillRuntimeResolver
 from cowork.coding.store import CodingStore
-from cowork.coding.workspace import WorkspaceManager
+from cowork.coding.workspace import (
+    NO_REVIEW_WITHOUT_COMMITS,
+    NO_REVIEW_WITHOUT_GIT,
+    WRITES_HELD,
+    WorkspaceError,
+    WorkspaceManager,
+    _org_mode,
+)
+from cowork.coding.workspace_mode import resolve_workspace_mode
 from cowork.services.skills import CodeSkillService
 
 EventEmitter = Callable[[str, CodingEvent], CodingEvent]
 TASK_TITLE_MAX_LENGTH = 72
+ISOLATED_PROJECT_INSTRUCTION = (
+    "Never modify the user's source folders directly; work only in the isolated task workspace paths below."
+)
+IN_PLACE_PROJECT_INSTRUCTION = (
+    "These are the user's own checkouts, on whatever branch each is on; your changes land there directly. "
+    "Do not switch branches unless asked."
+)
 
 
 @dataclass(frozen=True)
@@ -54,6 +72,22 @@ class LocalSessionPreparation:
 
 
 @dataclass(frozen=True)
+class RemoteSessionSettings:
+    environment: dict[str, str]
+    instructions: str
+    guidance_summary: str | None
+    skills: SkillResolution
+
+    def apply(self, session: CodingSession) -> None:
+        session.environment = self.environment
+        session.developer_instructions = self.instructions
+        session.guidance_summary = self.guidance_summary
+        session.resolved_skills = self.skills.items
+        session.skill_roots = self.skills.roots
+        session.skill_instructions = self.skills.developer_instructions
+
+
+@dataclass(frozen=True)
 class PendingLocalSession:
     """A local task recorded by ``begin`` whose workspace is not prepared yet."""
 
@@ -64,6 +98,7 @@ class PendingLocalSession:
     adapter_version: str
     model: str
     reasoning_effort: str | None
+    workspace_mode: WorkspaceMode
     control_snapshot: TaskControlSnapshot
     code_skills: CodeSkillService | None
 
@@ -93,6 +128,8 @@ _PREPARED_FIELDS = (
 def _adopt_preparation(current: CodingSession, prepared: CodingSession) -> None:
     for name in _PREPARED_FIELDS:
         setattr(current, name, getattr(prepared, name))
+    # Writes allowed while the task prepared stay allowed.
+    current.writes_allowed = current.writes_allowed and prepared.writes_allowed
     # Other project folders are prepared as extra directories; keep any the
     # user added while the task prepared.
     current.additional_dirs = list(dict.fromkeys([*prepared.additional_dirs, *current.additional_dirs]))
@@ -108,14 +145,23 @@ def task_title(prompt: str) -> str:
     return f"{compact[: TASK_TITLE_MAX_LENGTH - 1].rstrip()}…"
 
 
+def _connection_line(connection: ProjectConnection, *, local: bool) -> str:
+    line = f"- {connection.provider}: {connection.label or connection.name}"
+    # Only the local plane forwards a provider's own server; remote grants are per resource.
+    if local and code_provider_mcp_url(connection.provider):
+        return line + f" — {connection.provider}'s own read-only tools on the mindshub_code server, named {connection.provider}__*"
+    return line + " — read one item by URL with mindshub_read_developer_context"
+
+
 def _project_setup_instructions(
     project: CodeProject,
     workspaces: list[TaskWorkspace],
 ) -> list[str]:
+    in_place = any(item.workspace_kind == WorkspaceKind.direct_folder for item in workspaces)
     sections = [
         f"You are working in the MindsHub Code Project {project.name!r}.",
         "Treat every listed task workspace as part of one project. Inspect and change multiple folders when the outcome requires it.",
-        "Never modify the user's source folders directly; work only in the isolated task workspace paths below.",
+        IN_PLACE_PROJECT_INSTRUCTION if in_place else ISOLATED_PROJECT_INSTRUCTION,
     ]
     if workspaces:
         sections.append("Project folders:\n" + "\n".join(
@@ -131,7 +177,7 @@ def _project_setup_instructions(
     if project.connections:
         sections.append(
             "Connected developer tools available to the project:\n"
-            + "\n".join(f"- {item.provider}: {item.label or item.name}" for item in project.connections)
+            + "\n".join(_connection_line(item, local=bool(workspaces)) for item in project.connections)
             + "\nExternal writes require an explicit user action in MindsHub Code. Do not post or publish merely because work completed."
         )
     return sections
@@ -173,6 +219,7 @@ class CodingSessionFactory:
         project_workspaces: ProjectWorkspaceManager,
         emit: EventEmitter,
         control: ControlPlaneService,
+        on_workspace_ready: Callable[[], None] = lambda: None,
     ) -> None:
         self.registry = registry
         self.store = store
@@ -183,6 +230,8 @@ class CodingSessionFactory:
         self.project_workspaces = project_workspaces
         self.emit = emit
         self.control = control
+        # Called once a task's workspace exists, before its path is visible.
+        self.on_workspace_ready = on_workspace_ready
 
     def begin(
         self,
@@ -192,12 +241,14 @@ class CodingSessionFactory:
         default_model: str,
         code_skills: CodeSkillService | None = None,
         model_levels: ModelLevels | None = None,
+        folder_busy: Callable[[set[Path]], bool] | None = None,
     ) -> CodingSession | PendingLocalSession:
         """Validate a new task and record it before any slow workspace work.
 
         A connected-computer task is complete here and returns its session. A
         local task returns a PendingLocalSession whose placeholder session is
-        already visible; ``complete`` prepares its workspace.
+        already visible; ``complete`` prepares its workspace. ``folder_busy``
+        says whether another task holds any of the given folders.
         """
         project = self.projects.get(request.project_id) if request.project_id else None
         if request.repository_setup is not None and project is not None:
@@ -222,7 +273,7 @@ class CodingSessionFactory:
         if not capabilities.available:
             raise RuntimeError(capabilities.reason or f"{capabilities.label} is unavailable")
         if not credentials.minds_api_key:
-            raise RuntimeError("MindsHub is not connected. Sign in or configure a MindsHub API key first.")
+            raise RuntimeError(runtime_credential.missing_minds_key_message())
 
         session_id = str(uuid.uuid4())
         if request.task_mode == "plan" and request.computer_id not in {None, self.control.local_computer.id}:
@@ -238,7 +289,27 @@ class CodingSessionFactory:
             repository_setup=request.repository_setup,
             standalone_computer_id=self.control.local_computer.id if project is None else None,
         )
-        if control_snapshot.computer.id != self.control.local_computer.id:
+        runs_locally = control_snapshot.computer.id == self.control.local_computer.id
+        explicit_mode = request.explicit_workspace_mode
+        moved_from_busy_folder = False
+        try:
+            workspace_mode = resolve_workspace_mode(
+                explicit_mode,
+                (request.workspace_mode if request.workspace_mode_is_default else None)
+                or (project.default_workspace_mode if project else None),
+                runs_locally=runs_locally,
+                org_mode=_org_mode(),
+            )
+            if workspace_mode == WorkspaceMode.in_place and request.repository_setup is not None:
+                if explicit_mode is not None:
+                    raise ValueError("Branch choices start an isolated worktree; choose Worktree")
+                # The project default is a preference; branch choices need a worktree.
+                workspace_mode = WorkspaceMode.worktree
+        except ValueError:
+            with suppress(KeyError, ValueError):
+                self.control.set_run_status(control_snapshot.run.id, RunStatus.failed)
+            raise
+        if not runs_locally:
             return self._create_remote_session(
                 session_id,
                 request,
@@ -249,12 +320,53 @@ class CodingSessionFactory:
                 control_snapshot,
                 code_skills,
                 reasoning_effort,
+                workspace_mode,
             )
         try:
             # Preparation runs in the background, so reject a folder it would
             # refuse now, while the composer can still show the error.
-            if project is None:
-                self.workspaces.check_source(request.path or "", request.allow_direct_folder)
+            if workspace_mode == WorkspaceMode.in_place:
+                try:
+                    roots = self.in_place_roots(project, request.resource_ids, request.path)
+                except (WorkspaceError, ValueError):
+                    if explicit_mode is not None:
+                        raise
+                    # A project default of working in place is a preference:
+                    # folders that cannot be worked in directly are isolated.
+                    workspace_mode = WorkspaceMode.worktree
+                else:
+                    # A default of working in place gives way to a worktree
+                    # when another task already holds the folder, rather than
+                    # refusing the task. An explicit Local choice is refused
+                    # later, under the lock that serialises in-place starts.
+                    if (
+                        explicit_mode is None
+                        and folder_busy is not None
+                        and folder_busy(roots)
+                        and self._worktree_problem(project, request) is None
+                    ):
+                        workspace_mode = WorkspaceMode.worktree
+                        moved_from_busy_folder = True
+            if workspace_mode != WorkspaceMode.in_place and project is None:
+                self.workspaces.check_source(request.path or "")
+            elif workspace_mode != WorkspaceMode.in_place and project is not None:
+                problem = self.project_workspaces.worktree_problem(
+                    self._selected_project(project, request.resource_ids)
+                )
+                if problem:
+                    # Like the options endpoint, treat an unusable project
+                    # default as a preference. An explicit mode or branch
+                    # choice must never silently change where the task works.
+                    if explicit_mode is not None or request.repository_setup is not None:
+                        raise problem
+                    try:
+                        workspace_mode = resolve_workspace_mode(
+                            WorkspaceMode.in_place, None,
+                            runs_locally=runs_locally, org_mode=_org_mode(),
+                        )
+                        self.in_place_roots(project, request.resource_ids, request.path)
+                    except (ValueError, WorkspaceError) as exc:
+                        raise problem from exc
             validate_directories(request.additional_dirs)
         except Exception:
             with suppress(KeyError, ValueError):
@@ -269,6 +381,7 @@ class CodingSessionFactory:
             adapter_version=capabilities.adapter_version,
             model=model,
             reasoning_effort=reasoning_effort,
+            workspace_mode=workspace_mode,
             control_snapshot=control_snapshot,
             code_skills=code_skills,
         )
@@ -281,14 +394,35 @@ class CodingSessionFactory:
             # which stays ``preparing`` until the workspace exists.
             self.store.append_event(
                 session_id,
-                CodingEvent(type=EventType.user_message, title="You", text=request.prompt, phase="completed"),
+                CodingEvent(
+                    type=EventType.user_message,
+                    title="You",
+                    text=request.prompt,
+                    phase="completed",
+                    data=message_attachments(request.attachments),
+                ),
             )
+            if moved_from_busy_folder:
+                self.store.append_event(
+                    session_id,
+                    CodingEvent(
+                        type=EventType.session,
+                        title="Working in a worktree",
+                        text="Another task is working in this folder, so this one works in a worktree.",
+                        phase="completed",
+                        data={"reason": "folder_busy"},
+                    ),
+                )
             self.store.append_event(
                 session_id,
                 CodingEvent(
                     type=EventType.session,
                     title="Preparing task workspace",
-                    text="Creating an isolated copy of the task folders.",
+                    text=(
+                        "Working in the original folder."
+                        if workspace_mode == WorkspaceMode.in_place
+                        else "Creating an isolated copy of the task folders."
+                    ),
                     phase="pending",
                 ),
             )
@@ -297,17 +431,34 @@ class CodingSessionFactory:
             raise
         return pending
 
-    def complete(self, pending: PendingLocalSession, cancelled: Callable[[], bool]) -> CodingSession:
+    def in_place_roots(
+        self,
+        project: CodeProject | None,
+        resource_ids: list[str] | None,
+        path: str | None,
+    ) -> set[Path]:
+        """The repositories an in-place task would work in; refuses any it cannot."""
+        if project is None:
+            return {self.workspaces.in_place_root(path or "")}
+        selected = self._selected_project(project, resource_ids)
+        return {root for _, root in self.project_workspaces.in_place_roots(selected)}
+
+    def complete(
+        self, pending: PendingLocalSession, cancelled: Callable[[], bool], *, deleted: Callable[[], bool],
+    ) -> CodingSession:
         """Prepare a pending task's workspace and run its setup commands.
 
         On failure the workspace is released and the Run fails, but the task
-        record stays so the user can see why it did not start.
+        record stays so the user can see why it did not start. A task deleted
+        during preparation instead rolls back without saving recovery data.
         """
         session_id = pending.session_id
         request = pending.request
         preparation: LocalSessionPreparation | None = None
         try:
-            preparation = self._prepare_local_session(session_id, request, pending.project)
+            preparation = self._prepare_local_session(
+                session_id, request, pending.project, pending.workspace_mode, deleted=deleted,
+            )
             contexts = list(request.source_contexts)
             skill_resolution = self.skills.resolve(session_id, preparation.project, pending.code_skills)
             session = self._build_local_session(
@@ -321,10 +472,15 @@ class CodingSessionFactory:
                 skill_resolution=skill_resolution,
                 contexts=contexts,
                 reasoning_effort=pending.reasoning_effort,
+                workspace_mode=pending.workspace_mode,
             )
             # The placeholder has been visible and editable since ``begin``:
             # queued follow-ups, title, pin and config changes stay, and only
             # what preparation produced is merged in.
+            # Anything measured while the workspace was being made is out of
+            # date. Say so before publishing the path, which clients react to,
+            # and before setup commands, which can take a while.
+            self.on_workspace_ready()
             session = self.store.update_session(session_id, lambda current: _adopt_preparation(current, session))
             self.control.attach_prepared_workspaces(
                 pending.control_snapshot.run.id,
@@ -332,13 +488,15 @@ class CodingSessionFactory:
             )
             self.control.set_run_status(pending.control_snapshot.run.id, RunStatus.ready)
             self._emit_workspace_ready(session)
-            if preparation.project and not cancelled():
+            # The user's own checkouts are already set up; setup commands are
+            # for the fresh folders an isolated task gets.
+            if preparation.project and session.workspace_mode != WorkspaceMode.in_place and not cancelled():
                 self._run_setup(session, preparation.project, cancelled)
             return self.store.load_session(session.id)
         except Exception:
             self.skills.cleanup(session_id)
             if preparation is not None:
-                self._release_workspaces(session_id, preparation)
+                self._release_workspaces(session_id, preparation, keep_recovery=not deleted())
                 if request.repository_setup and request.repository_setup.branch:
                     for workspace in preparation.task_workspaces:
                         self.project_workspaces.rollback_task_branch(workspace)
@@ -378,6 +536,9 @@ class CodingSessionFactory:
             task_id=snapshot.task.id,
             run_id=snapshot.run.id,
             computer_id=snapshot.computer.id,
+            # Until preparation fills it in, the requested scope lets an
+            # in-place task's repositories be found while it prepares.
+            resource_ids=list(request.resource_ids or []),
             scope_all_project_resources=request.resource_ids is None,
             runtime_epoch=snapshot.run.epoch,
             project_id=project.id if project else None,
@@ -387,6 +548,7 @@ class CodingSessionFactory:
             # a local task without one.
             workspace_path="",
             workspace_kind=WorkspaceKind.local_copy,
+            workspace_mode=pending.workspace_mode,
             status=SessionStatus.running,
             source_contexts=list(request.source_contexts),
         )
@@ -394,7 +556,7 @@ class CodingSessionFactory:
     def release(self, session: CodingSession, request: SessionCreateRequest) -> None:
         """Release a prepared task's workspaces, task branches and skills after it was deleted."""
         if session.workspaces:
-            self.project_workspaces.cleanup(session.id, session.workspaces)
+            self.project_workspaces.cleanup(session.id, session.workspaces, keep_recovery=False)
             if request.repository_setup and request.repository_setup.branch:
                 # Only a branch still at its base revision is deleted.
                 for workspace in session.workspaces:
@@ -406,12 +568,15 @@ class CodingSessionFactory:
                 session.workspace_path,
                 session.workspace_kind,
                 session.base_revision,
+                keep_recovery=False,
             )
         self.skills.cleanup(session.id)
 
-    def _release_workspaces(self, session_id: str, preparation: LocalSessionPreparation) -> None:
+    def _release_workspaces(
+        self, session_id: str, preparation: LocalSessionPreparation, *, keep_recovery: bool = True,
+    ) -> None:
         if preparation.task_workspaces:
-            self.project_workspaces.cleanup(session_id, list(preparation.task_workspaces))
+            self.project_workspaces.cleanup(session_id, list(preparation.task_workspaces), keep_recovery=keep_recovery)
             return
         workspace = preparation.fallback_workspace
         if workspace and workspace.workspace_kind in {WorkspaceKind.git_worktree, WorkspaceKind.local_copy}:
@@ -421,6 +586,7 @@ class CodingSessionFactory:
                 workspace.workspace_path,
                 workspace.workspace_kind,
                 workspace.base_revision,
+                keep_recovery=keep_recovery,
             )
 
     @staticmethod
@@ -435,10 +601,17 @@ class CodingSessionFactory:
         session_id: str,
         request: SessionCreateRequest,
         project: CodeProject | None,
+        workspace_mode: WorkspaceMode = WorkspaceMode.worktree,
+        *,
+        deleted: Callable[[], bool],
     ) -> LocalSessionPreparation:
         requested_dirs = validate_directories(request.additional_dirs)
         if project is None:
-            prepared = self.workspaces.prepare(session_id, request.path or "", request.allow_direct_folder)
+            prepared = (
+                self.workspaces.prepare_in_place(request.path or "")
+                if workspace_mode == WorkspaceMode.in_place
+                else self.workspaces.prepare(session_id, request.path or "")
+            )
             workspace = TaskWorkspace(
                 folder_id="folder",
                 folder_name=Path(prepared.source_path).name,
@@ -468,7 +641,11 @@ class CodingSessionFactory:
             if selected_project.playbook
             else ("", None)
         )
-        prepared = self.project_workspaces.prepare(session_id, selected_project, request.repository_setup)
+        prepared = (
+            self.project_workspaces.prepare_in_place(session_id, selected_project)
+            if workspace_mode == WorkspaceMode.in_place
+            else self.project_workspaces.prepare(session_id, selected_project, request.repository_setup, deleted=deleted)
+        )
         permission_mode = (
             request.permission_mode
             if "permission_mode" in request.model_fields_set
@@ -493,6 +670,16 @@ class CodingSessionFactory:
             },
         )
 
+    def _worktree_problem(self, project: CodeProject | None, request: SessionCreateRequest) -> WorkspaceError | None:
+        """Why a worktree cannot be made for this task's folders, if it cannot."""
+        if project is not None:
+            return self.project_workspaces.worktree_problem(self._selected_project(project, request.resource_ids))
+        try:
+            self.workspaces.check_source(request.path or "")
+        except WorkspaceError as exc:
+            return exc
+        return None
+
     @staticmethod
     def _selected_project(project: CodeProject, resource_ids: list[str] | None) -> CodeProject:
         if resource_ids is None:
@@ -516,6 +703,7 @@ class CodingSessionFactory:
         skill_resolution: SkillResolution,
         contexts: list[SourceContext],
         reasoning_effort: str | None,
+        workspace_mode: WorkspaceMode,
     ) -> CodingSession:
         project = preparation.project
         instructions = project_instructions(
@@ -527,6 +715,11 @@ class CodingSessionFactory:
         if skill_resolution.developer_instructions:
             instructions = f"{instructions}\n\n{skill_resolution.developer_instructions}".strip()
         primary = preparation.primary
+        # Working in place without a starting commit leaves nothing to review
+        # or restore, so such a task starts read-only.
+        untracked = workspace_mode == WorkspaceMode.in_place and any(
+            not item.base_revision for item in (preparation.task_workspaces or (primary,))
+        )
         return CodingSession(
             id=session_id,
             title=task_title(request.prompt),
@@ -541,6 +734,7 @@ class CodingSessionFactory:
             network_access=request.network_access or preparation.permission_mode.value == "full_access",
             web_search=request.web_search,
             additional_dirs=list(dict.fromkeys(preparation.additional_dirs)),
+            writes_allowed=not untracked,
             task_id=control_snapshot.task.id,
             run_id=control_snapshot.run.id,
             computer_id=control_snapshot.computer.id,
@@ -552,6 +746,7 @@ class CodingSessionFactory:
             source_path=primary.source_path,
             workspace_path=primary.workspace_path,
             workspace_kind=primary.workspace_kind,
+            workspace_mode=workspace_mode,
             workspaces=list(preparation.task_workspaces),
             repository_root=primary.repository_root,
             base_revision=primary.base_revision,
@@ -568,6 +763,19 @@ class CodingSessionFactory:
             source_contexts=contexts,
         )
 
+    def remote_settings(
+        self, session_id: str, project: CodeProject, contexts: list[SourceContext], code_skills: CodeSkillService | None,
+    ) -> RemoteSessionSettings:
+        guidance, summary = self.playbooks.guidance(project) if project.playbook else ("", None)
+        skills = self.skills.resolve(session_id, project, code_skills)
+        instructions = project_instructions(project, [], contexts, guidance)
+        if skills.developer_instructions:
+            instructions = f"{instructions}\n\n{skills.developer_instructions}".strip()
+        return RemoteSessionSettings(
+            environment=project.environment.variables, instructions=instructions, skills=skills,
+            guidance_summary=" · ".join(part for part in (summary, skills.summary) if part) or None,
+        )
+
     def _create_remote_session(
         self,
         session_id: str,
@@ -579,6 +787,7 @@ class CodingSessionFactory:
         control_snapshot: TaskControlSnapshot,
         code_skills: CodeSkillService | None,
         reasoning_effort: str | None,
+        workspace_mode: WorkspaceMode,
     ) -> CodingSession:
         if project is None:
             raise RuntimeError("A folder on this computer cannot run on another computer")
@@ -588,16 +797,6 @@ class CodingSessionFactory:
             **project.model_dump(mode="python"),
             "resources": selected_resources,
         })
-        guidance, playbook_summary = self.playbooks.guidance(project.id) if project.playbook else ("", None)
-        skill_resolution = self.skills.resolve(session_id, selected_project, code_skills)
-        instructions = project_instructions(
-            selected_project,
-            [],
-            list(request.source_contexts),
-            guidance,
-        )
-        if skill_resolution.developer_instructions:
-            instructions = f"{instructions}\n\n{skill_resolution.developer_instructions}".strip()
         primary = selected_resources[0]
         source_path = getattr(primary, "local_path", None) or getattr(primary, "source_url", None) or ""
         permission_mode = (
@@ -628,18 +827,12 @@ class CodingSessionFactory:
             source_path=source_path,
             workspace_path="",
             workspace_kind=WorkspaceKind.local_copy,
+            workspace_mode=workspace_mode,
             workspace_warning=f"Waiting for {control_snapshot.computer.name}",
-            guidance_summary=" · ".join(
-                part for part in (playbook_summary, skill_resolution.summary) if part
-            ) or None,
-            developer_instructions=instructions,
-            resolved_skills=skill_resolution.items,
-            skill_roots=skill_resolution.roots,
-            skill_instructions=skill_resolution.developer_instructions,
-            environment=project.environment.variables,
             source_contexts=list(request.source_contexts),
         )
         try:
+            self.remote_settings(session.id, selected_project, session.source_contexts, code_skills).apply(session)
             self.store.save_session(session)
             task = self.control.store.get_task(control_snapshot.task.id)
             task.source_contexts = list(request.source_contexts)
@@ -666,12 +859,26 @@ class CodingSessionFactory:
 
     def _emit_workspace_ready(self, session: CodingSession) -> None:
         count = len(session.workspaces) or 1
+        if session.workspace_mode == WorkspaceMode.in_place:
+            text = "Working in the original folder; the agent's changes are made there directly." + (
+                " It already had uncommitted changes, which appear in this task's review alongside the agent's."
+                if session.source_dirty
+                else ""
+            )
+            if not session.base_revision and len(session.workspaces) <= 1:
+                text += " " + (NO_REVIEW_WITHOUT_COMMITS if session.repository_root else NO_REVIEW_WITHOUT_GIT)
+            if not session.writes_allowed and session.permission_mode != PermissionMode.full_access:
+                text += " " + WRITES_HELD
+        elif count > 1:
+            text = f"Created an isolated task workspace across {count} folders."
+        else:
+            text = "Created an isolated task workspace."
         self.emit(
             session.id,
             CodingEvent(
                 type=EventType.session,
                 title="Task workspace ready",
-                text=f"Created an isolated task workspace across {count} folders." if count > 1 else "Created an isolated task workspace.",
+                text=text,
                 phase="completed",
                 data={
                     "workspaceKind": session.workspace_kind.value,

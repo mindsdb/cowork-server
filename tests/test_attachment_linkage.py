@@ -104,7 +104,7 @@ def test_list_attachments_returns_legacy_row_shape(session):
     assert len(list_attachments("general", sid, ScopedSession(session, LOCAL_SCOPE), ids=[row["id"]])) == 1
 
 
-def test_attachment_raw_serves_inline(session, tmp_path):
+async def test_attachment_raw_serves_inline(session, tmp_path):
     """Row click opens the raw URL in a browser tab expecting the file to
     render — attachment disposition silently downloads instead."""
     from cowork.api.v1.endpoints.compat.stubs import attachment_raw
@@ -122,7 +122,7 @@ def test_attachment_raw_serves_inline(session, tmp_path):
     session.commit()
     session.refresh(file)
 
-    response = attachment_raw("general", "ignored", file.id, ScopedSession(session, LOCAL_SCOPE))
+    response = await attachment_raw("general", "ignored", file.id, LOCAL_SCOPE)
     assert response.headers["content-disposition"].startswith("inline")
     assert "photo.png" in response.headers["content-disposition"]
 
@@ -198,7 +198,7 @@ def test_upload_rejects_colon_bearing_session_ids():
 
     async def flow():
         transport = httpx.ASGITransport(app=create_app())
-        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             r = await client.post(
                 "/api/v1/attachments/general/bad:id/upload",
                 files={"files": ("a.txt", b"hi", "text/plain")},
@@ -221,7 +221,7 @@ def test_generic_files_endpoint_rejects_reserved_attachment_namespace():
 
     async def flow():
         transport = httpx.ASGITransport(app=create_app())
-        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             r = await client.post(
                 "/api/v1/files/",
                 data={"purpose": "attachment:room:42"},

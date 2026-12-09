@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import itertools
 import logging
@@ -10,21 +11,23 @@ import time
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from coding_service_fakes import (
+from tests.support.coding.service_fakes import (
     CREDS,
+    copy_folders_without_git,
     FakeEngine,
     git,
     repository,
     service_with,
+    wait_for_run_to_follow,
     wait_for_status,
     wait_for_turn_thread,
     wait_for_workspace,
+    wait_for_steerable_turn,
     wait_for_steers,
 )
 
@@ -44,16 +47,22 @@ from cowork.coding.contracts import (
     SessionUpdateRequest,
     SourceContext,
     TaskCapabilities,
+    TerminalPage,
+    TerminalStatus,
+    TerminalTab,
     WorkspaceKind,
     utc_now,
+    WorkspaceMode,
 )
 from cowork.api.v1.endpoints import coding
 from cowork.api.v1.endpoints.guards import require_local
 from cowork.coding.context import is_context_exhaustion_error
-from cowork.coding.control_errors import StateConflict
+from cowork.coding.control_errors import StateConflict, WaitStopped
 from cowork.coding.control_models import (
     CodeTask,
+    Computer,
     ComputerCapabilities,
+    ComputerStatus,
     RunStatus,
     RuntimeEvent,
     TaskCapability,
@@ -68,13 +77,17 @@ from cowork.coding.project_models import (
     ProjectCommand,
     ProjectCreateRequest,
     ProjectFolder,
+    ProjectEnvironment,
     ProjectUpdateRequest,
     PublishRequest,
     PullRequestActionRequest,
+    CodeProject,
+    LocalFolderResource,
     RepositoryResource,
 )
 from cowork.coding.project_service import CodeProjectService
 from cowork.coding.remote_execution import RemoteExecutionCoordinator
+from cowork.coding import service as coding_service_module
 from cowork.coding.store import CodingStore
 from cowork.coding.turns import EventBuffer, finish_turn, mark_running, terminal_status
 from cowork.coding.workspace import WorkspaceError
@@ -175,6 +188,120 @@ def stored_local_session(tmp_path: Path, status: SessionStatus) -> CodingSession
     return session
 
 
+def test_concurrent_first_requests_share_one_coding_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    built: list[object] = []
+
+    class SlowService:
+        def __init__(self, _root: Path) -> None:
+            time.sleep(0.05)
+            built.append(self)
+
+    monkeypatch.setattr(coding_service_module, "CodingService", SlowService)
+    monkeypatch.setattr(
+        coding_service_module,
+        "get_app_settings",
+        lambda: SimpleNamespace(coding=SimpleNamespace(root_dir="unused")),
+    )
+    coding_service_module.get_coding_service.cache_clear()
+    try:
+        barrier = threading.Barrier(8)
+
+        def first_request() -> object:
+            barrier.wait()
+            return coding_service_module.get_coding_service()
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            services = list(pool.map(lambda _: first_request(), range(8)))
+    finally:
+        coding_service_module.get_coding_service.cache_clear()
+
+    assert len(built) == 1
+    assert all(item is built[0] for item in services)
+
+
+def test_task_bound_to_a_duplicate_local_computer_recovers_on_restart(tmp_path: Path) -> None:
+    session = stored_local_session(tmp_path, SessionStatus.completed)
+    service = service_with(tmp_path, FakeEngine())
+    local_id = service.control.local_computer.id
+    remote, _ = service.control.register_runtime(
+        service.control.issue_registration_token(),
+        "Build computer",
+        service.control.local_computer.capabilities,
+    )
+    # Reproduce what a lost first-start race left behind: a second local
+    # record that never heartbeats, with the task and a project folder on it.
+    duplicate = service.control.store.save_computer(Computer(
+        id="computer-duplicate",
+        name="This computer",
+        is_local=True,
+        status=ComputerStatus.offline,
+        capabilities=service.control.local_computer.capabilities,
+    ))
+    bound = service.get_session(session.id)
+    service.control.store.update_run(bound.run_id, lambda run: setattr(run, "computer_id", duplicate.id))
+    for workspace in service.control.store.list_workspaces(bound.run_id):
+        workspace.computer_id = duplicate.id
+        service.control.store.save_workspace(workspace)
+    service.store.save_session(
+        service.store.load_session(session.id).model_copy(update={"computer_id": duplicate.id}),
+        touch_updated_at=False,
+    )
+    service.project_store.save(CodeProject(
+        id="stranded-project",
+        name="Stranded",
+        resources=[LocalFolderResource(id="notes", name="Notes", path=str(tmp_path), computer_id=duplicate.id)],
+    ))
+    service.close_all()
+
+    restarted = service_with(tmp_path, FakeEngine())
+
+    recovered = restarted.get_session(session.id)
+    assert restarted.control.local_computer.id == local_id
+    assert recovered.computer_id == local_id
+    assert recovered.computer_is_local
+    assert recovered.computer_status == "online"
+    assert restarted.control.continue_task(recovered.task_id, recovered.run_id).computer_id == local_id
+    assert restarted.project_store.get("stranded-project").resources[0].computer_id == local_id
+    listed = {item.id: item for item in restarted.control.list_computers().items}
+    assert [item.id for item in listed.values() if item.is_local] == [local_id]
+    assert remote.id in listed
+
+
+def test_repaired_project_task_can_fork_without_expanding_its_frozen_scope(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="Scoped", default_engine_id="fake", default_model="fake-model",
+        folders=[ProjectFolder(id="repo", name="Repo", path=str(repo))],
+        environment=ProjectEnvironment(port_names=[]),
+    ))
+    session = service.create_session(
+        SessionCreateRequest(project_id=project.id, prompt="Go", workspace_mode=WorkspaceMode.in_place),
+        CREDS, "fake", "fake-model",
+    )
+    session = wait_for_status(service, session.id, SessionStatus.completed)
+    snapshot = service.control.store.get_task(session.task_id).execution_project.model_dump(mode="json")
+    old_id = service.control.local_computer.id
+    # A newer live project must not replace the task's frozen resources.
+    changed = service.project_store.get(project.id)
+    changed.resources.append(LocalFolderResource(id="later", name="Later", path=str(tmp_path), computer_id=old_id))
+    service.project_store.save(changed)
+    service.close_all()
+    (service.control.root / "control" / "local-computer-id").write_text("computer-survivor\n")
+
+    for _ in range(2):
+        service = service_with(tmp_path, FakeEngine())
+        repaired = service.control.store.get_task(session.task_id).execution_project.model_dump(mode="json")
+        expected = {**snapshot, "resources": [
+            {**resource, "computer_id": "computer-survivor"} for resource in snapshot["resources"]
+        ]}
+        assert repaired == expected
+        child = service.fork_session(session.id, CREDS)
+        assert child.computer_id == "computer-survivor"
+        assert child.resource_ids == ["repo"]
+        service.close_all()
+
+
 def test_finishing_a_turn_with_a_pending_approval_completes_the_run(tmp_path: Path) -> None:
     session = stored_local_session(tmp_path, SessionStatus.ready)
     service = service_with(tmp_path, FakeEngine())
@@ -265,6 +392,7 @@ def test_remote_runtime_claims_a_portable_task_without_receiving_local_paths(tmp
     ))
     created = service.create_session(
         SessionCreateRequest(
+            workspace_mode=WorkspaceMode.worktree,
             project_id=code_project.id,
             computer_id=remote.id,
             prompt="Build remotely",
@@ -349,6 +477,7 @@ def test_compatibility_events_cannot_overwrite_a_remote_runtime_lifecycle(tmp_pa
     ))
     created = service.create_session(
         SessionCreateRequest(
+            workspace_mode=WorkspaceMode.worktree,
             project_id=project.id,
             computer_id=remote.id,
             prompt="Build remotely",
@@ -465,6 +594,7 @@ def test_remote_cancel_is_deduplicated_per_turn_not_per_runtime_epoch(tmp_path: 
     ))
     created = service.create_session(
         SessionCreateRequest(
+            workspace_mode=WorkspaceMode.worktree,
             project_id=project.id,
             computer_id=remote.id,
             prompt="First turn",
@@ -537,6 +667,7 @@ def test_active_remote_task_must_stop_before_deletion(tmp_path: Path) -> None:
     ))
     created = service.create_session(
         SessionCreateRequest(
+            workspace_mode=WorkspaceMode.worktree,
             project_id=project.id,
             computer_id=remote.id,
             prompt="Keep working",
@@ -584,6 +715,52 @@ def test_deleting_task_survives_a_moved_source_repository(tmp_path: Path) -> Non
     assert not workspace.exists()
 
 
+def test_deleting_a_changed_folder_copy_task_leaves_no_recovery_data(tmp_path: Path) -> None:
+    folder = tmp_path / "plain-folder"
+    folder.mkdir()
+    (folder / "notes.txt").write_text("v1\n", encoding="utf-8")
+    service = service_with(tmp_path, FakeEngine())
+    copy_folders_without_git(service.workspaces)
+    created = service.create_session(
+        SessionCreateRequest(path=str(folder), prompt="Edit it", workspace_mode=WorkspaceMode.worktree),
+        CREDS,
+        "fake",
+        "fake-model",
+    )
+    created = wait_for_status(service, created.id, SessionStatus.completed)
+    assert created.workspace_kind == WorkspaceKind.local_copy
+    workspace = Path(created.workspace_path)
+    (workspace / "notes.txt").write_text("v2\n", encoding="utf-8")
+    recovery = service.workspaces.snapshots_root / created.id
+
+    service.delete_session(created.id)
+
+    assert not workspace.exists()
+    assert not recovery.exists()
+    assert (folder / "notes.txt").read_text(encoding="utf-8") == "v1\n"
+
+
+def test_deleting_a_released_task_removes_its_saved_recovery_data(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Edit it", workspace_mode=WorkspaceMode.worktree),
+        CREDS,
+        "fake",
+        "fake-model",
+    )
+    created = wait_for_status(service, created.id, SessionStatus.completed)
+    (Path(created.workspace_path) / "draft.txt").write_text("unsaved\n", encoding="utf-8")
+    service.retention.release(created.id)
+    recovery = service.workspaces.snapshots_root / created.id
+    # Releasing keeps the task's changes so reopening it can restore them.
+    assert recovery.is_dir()
+
+    service.delete_session(created.id)
+
+    assert not recovery.exists()
+
+
 def test_remote_runtime_reuses_one_run_for_follow_ups_and_persisted_queue(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     service = service_with(tmp_path, FakeEngine())
@@ -611,6 +788,7 @@ def test_remote_runtime_reuses_one_run_for_follow_ups_and_persisted_queue(tmp_pa
     ))
     created = service.create_session(
         SessionCreateRequest(
+            workspace_mode=WorkspaceMode.worktree,
             project_id=project.id,
             computer_id=remote.id,
             prompt="Build remotely",
@@ -709,6 +887,7 @@ def test_remote_run_state_is_projected_and_can_be_restored(tmp_path: Path) -> No
     ))
     created = service.create_session(
         SessionCreateRequest(
+            workspace_mode=WorkspaceMode.worktree,
             project_id=project.id,
             computer_id=remote.id,
             prompt="Build remotely",
@@ -762,7 +941,7 @@ def remote_task(tmp_path: Path, service, prompt: str = "Build remotely"):
         )],
     ))
     created = service.create_session(
-        SessionCreateRequest(project_id=project.id, computer_id=remote.id, prompt=prompt, engine_id="fake"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, computer_id=remote.id, prompt=prompt, engine_id="fake"),
         CREDS,
         "fake",
         "fake-model",
@@ -819,6 +998,40 @@ def test_release_workspace_timeout_reports_the_offline_computer(
 
     assert service.control.store.get_run(run.id).status == RunStatus.ready
     assert {command.kind for command in service.control.store.list_commands(run.id)} == {"start", "release"}
+
+
+def test_a_remote_terminal_wait_raises_wait_stopped_soon_after_stop(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created, _remote = remote_task(tmp_path, service)
+    service.store.update_session(
+        created.id,
+        lambda current: current.terminal_tabs.append(TerminalTab(id="terminal-1", label="Terminal 1")),
+        touch_updated_at=False,
+    )
+    stop = threading.Event()
+    stopped: list[float] = []
+
+    def wait(read) -> None:
+        try:
+            read()
+        except WaitStopped:
+            stopped.append(time.monotonic())
+
+    for read in (
+        lambda: service.wait_for_terminal_tab(created.id, "terminal-1", 0, 15.0, stop=stop),
+        lambda: service.wait_for_terminal(created.id, 0, 15.0, stop=stop),
+    ):
+        stop.clear()
+        stopped.clear()
+        waiter = threading.Thread(target=wait, args=(read,))
+        waiter.start()
+        time.sleep(0.2)
+        stopped_at = time.monotonic()
+        stop.set()
+        waiter.join(timeout=2)
+
+        assert stopped, "the remote terminal wait did not stop"
+        assert stopped[0] - stopped_at < 0.2
 
 
 def spy_on_control_store_writes(store, monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -1130,7 +1343,7 @@ def test_interrupted_local_task_resumes_on_a_follow_up_run(tmp_path: Path) -> No
     wait_for_status(restarted, created.id, SessionStatus.completed)
 
     assert resumed.run_id != interrupted_run.id
-    finished = restarted.get_session(created.id)
+    finished = wait_for_run_to_follow(restarted, created.id)
     assert finished.run_status == "completed"
     assert finished.runtime_epoch == interrupted_run.epoch + 1
     assert restarted.control.store.get_run(interrupted_run.id).status == RunStatus.interrupted
@@ -1222,7 +1435,7 @@ def test_local_context_exhaustion_recovers_ready_with_a_fresh_agent_session(tmp_
         "fake-model",
     )
     wait_for_status(service, created.id, SessionStatus.failed)
-    failed = service.get_session(created.id)
+    failed = wait_for_run_to_follow(service, created.id)
     original_workspace = failed.workspace_path
     assert failed.engine_session_id == "engine-session-1"
     context_error = (
@@ -1237,7 +1450,9 @@ def test_local_context_exhaustion_recovers_ready_with_a_fresh_agent_session(tmp_
     run.last_error = context_error
     service.control.store.save_run(run)
 
-    restored = service.recover(created.id)
+    [option] = service.recovery_plan(created.id).options
+    assert (option.computer.id, option.mode) == (service.control.local_computer.id, "restore")
+    restored = service.recover(created.id, option.computer.id)
 
     assert restored.status == SessionStatus.ready
     assert restored.run_status == RunStatus.ready.value
@@ -1252,31 +1467,35 @@ def test_local_context_exhaustion_recovers_ready_with_a_fresh_agent_session(tmp_
     )
 
 
-def test_non_git_session_reports_its_isolated_local_copy(tmp_path: Path) -> None:
+def test_a_folder_without_git_is_worked_in_place_and_never_copied(tmp_path: Path) -> None:
     folder = tmp_path / "plain-folder"
     folder.mkdir()
     service = service_with(tmp_path, FakeEngine())
 
+    # Older clients still send the copy flag; it no longer makes a copy.
     created = service.create_session(
-        SessionCreateRequest(
-            path=str(folder),
-            prompt="Use the folder",
-            allow_direct_folder=True,
-        ),
+        SessionCreateRequest(path=str(folder), prompt="Use the folder", allow_folder_copy=True),
         CREDS,
         "fake",
         "fake-model",
     )
     created = wait_for_status(service, created.id, SessionStatus.completed)
 
+    assert created.workspace_mode == WorkspaceMode.in_place
+    assert created.workspace_kind == WorkspaceKind.direct_folder
+    assert created.workspace_path == str(folder.resolve())
     ready = next(event for event in service.events(created.id).items if event.title == "Task workspace ready")
-    assert ready.text == "Created an isolated task workspace."
-    assert ready.data["workspaceKind"] == "local_copy"
-    assert created.workspace_path != str(folder.resolve())
-    assert created.source_path == str(folder.resolve())
+    assert "Initialize Git to review them" in (ready.text or "")
+    with pytest.raises(WorkspaceError, match="Initialize Git to use a Worktree"):
+        service.create_session(
+            SessionCreateRequest(path=str(folder), prompt="Isolate it", workspace_mode=WorkspaceMode.worktree),
+            CREDS,
+            "fake",
+            "fake-model",
+        )
 
 
-def test_repository_without_commits_can_start_a_coding_session(tmp_path: Path) -> None:
+def test_repository_without_commits_can_start_a_coding_session_in_place(tmp_path: Path) -> None:
     repo = tmp_path / "unborn-repo"
     repo.mkdir()
     git(repo, "init")
@@ -1291,9 +1510,9 @@ def test_repository_without_commits_can_start_a_coding_session(tmp_path: Path) -
     )
     created = wait_for_status(service, created.id, SessionStatus.completed)
 
-    assert created.workspace_kind == WorkspaceKind.local_copy
-    assert created.workspace_path != str(repo.resolve())
-    assert Path(created.workspace_path, "README.md").read_text(encoding="utf-8") == "uncommitted source\n"
+    assert created.workspace_kind == WorkspaceKind.direct_folder
+    assert created.workspace_path == str(repo.resolve())
+    assert created.base_revision is None
 
 
 def test_git_mutation_cannot_race_a_new_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1428,6 +1647,277 @@ def test_service_shutdown_marks_an_active_turn_interrupted(tmp_path: Path) -> No
     assert sum(event.title == "Task interrupted" for event in service.events(created.id).items) == 1
 
 
+def test_a_stream_that_raises_once_shutdown_closes_its_runtime_leaves_the_task_interrupted(tmp_path: Path) -> None:
+    """The app's shutdown asks every running turn to cancel and to stop as
+    interrupted, then closes the runtimes, and a closed Codex client makes the
+    turn's stream raise. The task stays interrupted, with its resume notice,
+    after close_all and after a restart; it is not "Task stopped"."""
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    engine.block_until_release = True
+    engine.events_error_when_closed = True
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=1)
+
+    service.close_all()
+    wait_for_turn_thread(created.id)
+
+    closed = wait_for_run_to_follow(service, created.id)
+    assert (closed.status, closed.run_status) == (SessionStatus.interrupted, "interrupted")
+    titles = [event.title for event in service.events(created.id).items]
+    assert "Task interrupted" in titles
+    assert "Task stopped" not in titles
+    restarted = service_with(tmp_path, FakeEngine())
+    after_restart = restarted.get_session(created.id)
+    assert (after_restart.status, after_restart.run_status) == (SessionStatus.interrupted, "interrupted")
+
+
+def test_a_restart_after_the_server_died_mid_turn_interrupts_the_run_too(tmp_path: Path) -> None:
+    """A server that dies before close_all leaves the task and its run
+    running. The next start marks the task interrupted, and its run follows,
+    so the task reads as interrupted and not as working."""
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    engine.block_until_release = True
+    # The first server never gets past this turn while the test runs, as if
+    # it had died there.
+    engine.release_timeout = 60
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=1)
+    running = wait_for_run_to_follow(service, created.id)
+    assert (running.status, running.run_status) == (SessionStatus.running, "running")
+
+    restarted = service_with(tmp_path, FakeEngine())
+
+    after_restart = restarted.get_session(created.id)
+    assert (after_restart.status, after_restart.run_status) == (SessionStatus.interrupted, "interrupted")
+
+
+@pytest.mark.parametrize(
+    ("run_status", "session_status", "expected", "new_notices"),
+    [
+        (RunStatus.ready, SessionStatus.running, RunStatus.interrupted, 1),
+        (RunStatus.running, SessionStatus.interrupted, RunStatus.interrupted, 0),
+        (RunStatus.interrupted, SessionStatus.awaiting_approval, RunStatus.interrupted, 1),
+        (RunStatus.recovering, SessionStatus.ready, RunStatus.interrupted, 1),
+        (RunStatus.running, SessionStatus.completed, RunStatus.completed, 0),
+        (RunStatus.completed, SessionStatus.completed, RunStatus.completed, 0),
+        (RunStatus.ready, SessionStatus.ready, RunStatus.ready, 0),
+    ],
+)
+def test_restart_reconciles_partial_local_writes_once(
+    tmp_path: Path, run_status: RunStatus, session_status: SessionStatus, expected: RunStatus, new_notices: int,
+) -> None:
+    legacy = stored_local_session(tmp_path, SessionStatus.ready)
+    first = service_with(tmp_path, FakeEngine())
+    session = first.store.load_session(legacy.id)
+    run = first.control.store.get_run(session.run_id)
+    run.status = run_status
+    if run_status == RunStatus.interrupted:
+        run.lease_id = "old-local-lease"
+        run.lease_expires_at = utc_now() + timedelta(minutes=1)
+    saved = first.control.store.save_run(run)
+    session.status = session_status
+    if session_status == SessionStatus.awaiting_approval:
+        session.active_turn_id = "turn"
+        session.pending_approval = PendingApproval(
+            id="approval", method="command", kind="command", title="Run", detail="ls", risk="low", scope="once",
+        )
+    first.store.save_session(session)
+
+    previous = saved
+    for restart in range(2):
+        restarted = service_with(tmp_path, FakeEngine())
+        recovered = restarted.get_session(session.id)
+        durable = restarted.control.store.get_run(run.id)
+        assert durable.lease_id is None
+        assert durable.lease_expires_at is None
+        if restart or (run_status == expected and saved.lease_id is None):
+            assert durable == previous
+        previous = durable
+        assert recovered.run_status == recovered.status.value == expected.value
+        assert recovered.active_turn_id is None
+        assert recovered.pending_approval is None
+        assert [event.title for event in restarted.events(session.id).items].count("Task interrupted") == new_notices
+
+
+def test_retry_after_an_interrupted_startup_keeps_one_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session = stored_local_session(tmp_path, SessionStatus.running)
+    save_session = CodingStore.save_session
+
+    def stop_during_recovery(store, current, **kwargs):
+        if current.status == SessionStatus.interrupted:
+            raise OSError("stopped after appending the interruption notice")
+        save_session(store, current, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodingStore, "save_session", stop_during_recovery)
+        with pytest.raises(OSError, match="after appending"):
+            service_with(tmp_path, FakeEngine())
+
+    restarted = service_with(tmp_path, FakeEngine())
+    restored = restarted.get_session(session.id)
+    assert (restored.status, restored.run_status) == (SessionStatus.interrupted, "interrupted")
+    assert [event.title for event in restarted.events(session.id).items] == ["Task interrupted"]
+    assert restored.event_count == 1
+
+
+def test_restart_interrupts_a_local_run_saved_before_its_session(tmp_path: Path) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    run = first.control.store.save_run(TaskRun(
+        id="run-before-session", task_id="task", computer_id=first.control.local_computer.id, status=RunStatus.preparing,
+    ))
+
+    restarted = service_with(tmp_path, FakeEngine())
+
+    assert restarted.control.store.get_run(run.id).status == RunStatus.interrupted
+    assert restarted.control.list_computers().items[0].active_run_count == 0
+
+
+def test_recreated_build_leases_the_original_project_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    portable_task, remote = remote_task(tmp_path, first)
+    assert first.remote.acquire_lease(remote.id).task.id == portable_task.id
+    project = first.projects.get(portable_task.project_id)
+    environment = ProjectEnvironment(variables={"APP_STAGE": "review"})
+    first.projects.update(project.id, ProjectUpdateRequest(
+        environment=environment,
+        resources=[*project.resources, RepositoryResource(
+            id="extra", name="Unselected repository", source_url="https://example.test/extra.git",
+        )],
+    ))
+    repo = tmp_path / "repo"
+    (repo / "AGENTS.md").write_text("Run the project checks before delivery.\n", encoding="utf-8")
+    git(repo, "add", "AGENTS.md")
+    git(repo, "commit", "-m", "Project guidance")
+    git(repo, "branch", "review-playbook")
+    first.playbooks.configure(project.id, str(repo), "review-playbook")
+    request = SessionCreateRequest(
+        project_id=project.id, resource_ids=["repo"], computer_id=remote.id,
+        prompt="Build", engine_id="fake", workspace_mode="worktree",
+    )
+    original = first.create_session(request, CREDS, "fake", "fake-model")
+    ordinary = first.remote.acquire_lease(remote.id)
+    assert ordinary.task.id == original.id
+    pending = first.session_factory.begin(
+        request.model_copy(update={"computer_id": first.control.local_computer.id}),
+        CREDS, "fake", "fake-model",
+    )
+    first.projects.update(project.id, ProjectUpdateRequest(environment=ProjectEnvironment(variables={"APP_STAGE": "later"})))
+    first.playbooks.set_enabled(project.id, [])
+    restarted = service_with(tmp_path, FakeEngine())
+    [option] = restarted.recovery_plan(pending.session_id).options
+    assert (option.computer.id, option.mode, option.recommended) == (remote.id, "recreate", True)
+
+    def fail_save(*_args, **_kwargs):
+        raise OSError("could not persist worker settings")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restarted.store, "save_session", fail_save)
+        with pytest.raises(OSError, match="worker settings"):
+            restarted.recover(pending.session_id, option.computer.id, allow_recreate=True)
+    assert restarted.remote.acquire_lease(remote.id) is None
+    assert restarted.get_session(pending.session_id).run_status == "interrupted"
+    moved = restarted.recover(pending.session_id, option.computer.id, allow_recreate=True)
+    assert (moved.computer_id, moved.run_status) == (remote.id, RunStatus.recovering.value)
+    recreated = restarted.remote.acquire_lease(remote.id)
+    assert recreated.task.id == moved.id
+    assert recreated.execution.environment == ordinary.execution.environment == {"APP_STAGE": "review"}
+    assert recreated.execution.developer_instructions == ordinary.execution.developer_instructions
+    assert "Run the project checks before delivery." in recreated.execution.developer_instructions
+    assert "Unselected repository" not in recreated.execution.developer_instructions
+
+
+def test_legacy_build_without_a_workspace_or_snapshot_stays_on_its_original_computer(tmp_path: Path) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    session, worker = remote_task(tmp_path, first)
+    task = first.control.store.get_task(session.task_id)
+    task.execution_project = None
+    first.control.store.save_task(task)
+    # Before snapshots, recovery could move an unprepared remote task to the desktop.
+    run = first.control.store.get_run(session.run_id)
+    run.computer_id = first.control.local_computer.id
+    run.status = RunStatus.recovering
+    first.control.store.save_run(run)
+    first.store.update_session(session.id, lambda current: setattr(current, "computer_id", run.computer_id))
+
+    restarted = service_with(tmp_path, FakeEngine())
+    before = restarted.control.store.get_run(run.id)
+    assert restarted.recovery_plan(session.id).options == []
+    with pytest.raises(RuntimeError, match="resources that only exist on its original computer"):
+        restarted.recover(session.id, worker.id, allow_recreate=True)
+    assert restarted.control.store.get_task(task.id).execution_project is None
+    assert restarted.control.store.get_run(run.id) == before
+    assert restarted.remote.acquire_lease(worker.id) is None
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_plan_recovery_only_reopens_a_prepared_local_workspace(tmp_path: Path, prepared: bool) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    portable_task, remote = remote_task(tmp_path, first)
+    local_id = first.control.local_computer.id
+    pending = first.session_factory.begin(SessionCreateRequest(
+        project_id=portable_task.project_id, computer_id=local_id, task_mode="plan", prompt="Plan", engine_id="fake",
+    ), CREDS, "fake", "fake-model")
+    if prepared:
+        first.session_factory.complete(pending, lambda: False, deleted=lambda: False)
+    restarted = service_with(tmp_path, FakeEngine())
+    options = restarted.recovery_plan(pending.session_id).options
+    assert [(option.computer.id, option.mode) for option in options] == ([(local_id, "restore")] if prepared else [])
+    with pytest.raises(RuntimeError, match="Plan mode"):
+        restarted.recover(pending.session_id, remote.id, allow_recreate=True)
+    if prepared:
+        reopened = restarted.recover(pending.session_id)
+        assert (reopened.computer_id, reopened.task_mode, reopened.run_status) == (local_id, "plan", "ready")
+    else:
+        with pytest.raises(RuntimeError, match="no prepared workspace"):
+            restarted.recover(pending.session_id)
+        assert restarted.get_session(pending.session_id).run_status == "interrupted"
+
+
+def test_old_assignment_cannot_recover_or_lease_a_plan_on_a_worker(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    task, remote = remote_task(tmp_path, service)
+    service.store.update_session(task.id, lambda current: setattr(current, "task_mode", "plan"))
+    run = service.control.store.get_run(task.run_id)
+    run.status = RunStatus.recovering
+    service.control.store.save_run(run)
+    assert service.recovery_plan(task.id).options == []
+    with pytest.raises(RuntimeError, match="Plan mode"):
+        service.recover(task.id, remote.id, allow_recreate=True)
+    assert service.remote.acquire_lease(remote.id) is None
+    stopped = service.control.store.get_run(run.id)
+    assert stopped.status == RunStatus.failed and stopped.lease_id is None
+
+
+def test_restart_preserves_a_remote_approval_even_with_a_stale_session_computer(tmp_path: Path) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    created, remote = remote_task(tmp_path, first)
+    run, lease = first.control.acquire_lease(remote.id)
+    runtime_event(first, run, lease, 1, "status", {"status": "ready"})
+    runtime_event(first, run, lease, 2, "status", {"status": "running"})
+    runtime_event(first, run, lease, 3, "status", {"status": "awaiting_approval"})
+    runtime_event(first, run, lease, 4, "approval", {"approvalId": "approval-1", "method": "command"})
+    before = first.control.store.get_run(run.id)
+    session = first.store.load_session(created.id)
+    session.computer_id = "stale-owner"
+    first.store.save_session(session)
+
+    restarted = service_with(tmp_path, FakeEngine())
+
+    assert restarted.control.store.get_run(run.id) == before
+    assert restarted.store.load_session(created.id) == session
+    assert restarted.get_session(created.id).pending_approval.id == "approval-1"
+    runtime_event(restarted, run, lease, 5, "turn_completed", {"status": "completed"})
+    assert restarted.get_session(created.id).status == SessionStatus.completed
+
+
 def test_terminal_replays_output_and_shares_runtime_across_turns(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     engine = FakeEngine()
@@ -1523,6 +2013,42 @@ def test_task_terminals_run_independently_and_keep_their_names(tmp_path: Path) -
     assert service.terminals(created.id).items == []
     assert second_process in engine.terminal_stops
     assert service.get_session(created.id).updated_at == task_updated_at
+
+
+def test_a_local_terminal_wait_returns_soon_after_stop(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    tab = service.create_terminal_tab(created.id)
+    service.start_terminal_tab(created.id, tab.id, CREDS, 100, 30)
+    stop = threading.Event()
+    returned: list[float] = []
+    pages: list[TerminalPage] = []
+
+    def wait(read) -> None:
+        pages.append(read())
+        returned.append(time.monotonic())
+
+    for read in (
+        lambda: service.wait_for_terminal_tab(created.id, tab.id, 0, 15.0, stop=stop),
+        lambda: service.wait_for_terminal(created.id, 0, 15.0, stop=stop),
+    ):
+        stop.clear()
+        returned.clear()
+        pages.clear()
+        waiter = threading.Thread(target=wait, args=(read,))
+        waiter.start()
+        time.sleep(0.2)
+        stopped_at = time.monotonic()
+        stop.set()
+        waiter.join(timeout=2)
+
+        assert returned, "the local terminal wait did not return after stop"
+        assert returned[0] - stopped_at < 0.5
+        assert (pages[0].status, pages[0].items) == (TerminalStatus.running, [])
 
 
 def test_terminal_start_reads_config_after_acquiring_runtime_lock(tmp_path: Path) -> None:
@@ -1783,6 +2309,25 @@ def test_task_controls_persist_and_restart_idle_runtime(tmp_path: Path) -> None:
     assert config.web_search is True
 
 
+
+def test_task_controls_clear_the_effort_only_on_an_explicit_null(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    service.update_session_config(created.id, SessionUpdateRequest(reasoning_effort="max"))
+
+    kept = service.update_session_config(created.id, SessionUpdateRequest(model="other-model"))
+    assert kept.reasoning_effort == "max"
+
+    cleared = service.update_session_config(
+        created.id, SessionUpdateRequest(model="no-levels-model", reasoning_effort=None)
+    )
+    assert cleared.model == "no-levels-model"
+    assert cleared.reasoning_effort is None
+
 def test_steering_reaches_active_engine_and_is_recorded(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     engine = FakeEngine(block_until_cancel=True)
@@ -1927,7 +2472,7 @@ def test_queued_instruction_runs_as_the_next_turn_and_is_persisted(tmp_path: Pat
         time.sleep(0.01)
     assert engine.prompts == ["First turn", "Long second turn", "Run this after the current work"]
     wait_for_status(service, created.id, SessionStatus.completed)
-    finished = service.get_session(created.id)
+    finished = wait_for_run_to_follow(service, created.id)
     assert finished.queued_instructions == []
     assert finished.run_id != queued.run_id
     assert finished.run_status == "completed"
@@ -2001,6 +2546,7 @@ def test_failed_queue_promotion_restores_the_instruction(tmp_path: Path) -> None
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
     assert engine.started.wait(timeout=1)
+    wait_for_steerable_turn(service, created.id)
 
     queued = service.queue_turn(created.id, "Try this immediately")
     instruction_id = queued.queued_instructions[0].id
@@ -2060,6 +2606,69 @@ def test_turn_accepts_native_file_references_and_workspace_mentions(tmp_path: Pa
         "path": str(Path(created.workspace_path, "src")),
         "kind": "mention",
     }
+
+
+def test_a_messages_attachments_are_recorded_with_it(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    notes = tmp_path / "notes.txt"
+    notes.write_text("context\n", encoding="utf-8")
+    shot = tmp_path / "screen.png"
+    shot.write_bytes(b"png")
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+
+    def user_messages(session_id: str) -> list:
+        return [item for item in service.events(session_id).items if item.type == EventType.user_message]
+
+    created = service.create_session(
+        SessionCreateRequest(
+            path=str(repo),
+            prompt="Use the notes",
+            attachments=[
+                InputReference(name="notes.txt", path=str(notes)),
+                InputReference(name="screen.png", path=str(shot), kind="local_image"),
+            ],
+        ),
+        CREDS,
+        "fake",
+        "fake-model",
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert user_messages(created.id)[0].data == {"attachments": [
+        {"name": "notes.txt", "kind": "mention"},
+        {"name": "screen.png", "kind": "local_image"},
+    ]}
+
+    engine.block_until_release = True
+    engine.started.clear()
+    service.submit_turn(created.id, "Again", CREDS, [InputReference(name="notes.txt", path=str(notes))])
+    assert engine.started.wait(timeout=1)
+    assert user_messages(created.id)[-1].data == {"attachments": [{"name": "notes.txt", "kind": "mention"}]}
+
+    service.steer(created.id, "Look here too", [InputReference(name="screen.png", path=str(shot), kind="local_image")])
+    wait_for_steers(engine)
+    assert user_messages(created.id)[-1].data["attachments"] == [{"name": "screen.png", "kind": "local_image"}]
+
+    queued = service.queue_turn(created.id, "Then this", [InputReference(name="notes.txt", path=str(notes))])
+    assert user_messages(created.id)[-1].data == {
+        "queueId": queued.queued_instructions[0].id,
+        "attachments": [{"name": "notes.txt", "kind": "mention"}],
+    }
+    # Nothing beyond the label and kind: no disk path in the timeline.
+    assert all(str(tmp_path) not in str(item.data) for item in user_messages(created.id))
+    service.cancel(created.id)
+    wait_for_status(service, created.id, SessionStatus.cancelled)
+
+
+def test_a_message_without_attachments_records_none(tmp_path: Path) -> None:
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="Plain"), CREDS, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    first = next(item for item in service.events(created.id).items if item.type == EventType.user_message)
+    assert first.data == {}
 
 
 def test_missing_attachment_is_rejected_before_a_turn_starts(tmp_path: Path) -> None:
@@ -2193,16 +2802,16 @@ def test_tasks_inheriting_a_legacy_default_model_run_with_the_catalog_id(tmp_pat
     ))
 
     from_project = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Use the project default"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Use the project default"),
         CREDS,
         "fake",
         "gpt-5.6-sol",
     )
     from_settings = service.create_session(
-        SessionCreateRequest(path=str(repo), prompt="Use the settings default"), CREDS, "fake", "gpt-5.6-sol"
+        SessionCreateRequest(path=str(repo), prompt="Use the settings default", workspace_mode=WorkspaceMode.worktree), CREDS, "fake", "gpt-5.6-sol"
     )
     explicit = service.create_session(
-        SessionCreateRequest(path=str(repo), prompt="Use an unknown id", model="fable"), CREDS, "fake", "gpt"
+        SessionCreateRequest(path=str(repo), prompt="Use an unknown id", model="fable", workspace_mode=WorkspaceMode.worktree), CREDS, "fake", "gpt"
     )
 
     assert (from_project.model, from_settings.model, explicit.model) == ("gpt", "gpt", "fable")
@@ -2220,10 +2829,10 @@ def test_a_project_default_reasoning_effort_applies_unless_the_task_chooses_its_
     ))
 
     inherited = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Use the project default"), CREDS, "fake", "fake-model"
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Use the project default"), CREDS, "fake", "fake-model"
     )
     chosen = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Pick my own", reasoning_effort="xhigh"), CREDS, "fake", "fake-model"
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Pick my own", reasoning_effort="xhigh"), CREDS, "fake", "fake-model"
     )
 
     assert inherited.reasoning_effort == "low"
@@ -2252,16 +2861,16 @@ def test_effort_levels_follow_what_the_gateway_advertises_for_the_task_model(tmp
 
     with pytest.raises(ValueError, match='Reasoning effort "xhigh" isn\'t available for fake-model. It offers: low, high, max.'):
         service.create_session(
-            SessionCreateRequest(project_id=project.id, prompt="Ask for a level it lacks", reasoning_effort="xhigh"),
+            SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Ask for a level it lacks", reasoning_effort="xhigh"),
             CREDS, "fake", "fake-model", model_levels=levels,
         )
     assert service.list_sessions(False).items == []
 
     inherited = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Inherit max"), CREDS, "fake", "fake-model", model_levels=levels
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Inherit max"), CREDS, "fake", "fake-model", model_levels=levels
     )
     other_model = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="A model without max", model="fake-small"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="A model without max", model="fake-small"),
         CREDS, "fake", "fake-model", model_levels=levels,
     )
 
@@ -2284,7 +2893,7 @@ def test_failed_fork_preparation_does_not_leave_control_records(
         default_model="fake-model",
     ))
     parent = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Prepare parent"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Prepare parent"),
         CREDS,
         "fake",
         "fake-model",
@@ -2311,6 +2920,7 @@ def test_project_fork_keeps_every_folder_change_isolated_and_reviewable(tmp_path
     (notes / "plan.txt").write_text("base\n", encoding="utf-8")
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
+    copy_folders_without_git(service.workspaces)
     project = service.projects.create(
         ProjectCreateRequest(
             name="Product",
@@ -2323,7 +2933,7 @@ def test_project_fork_keeps_every_folder_change_isolated_and_reviewable(tmp_path
         )
     )
     parent = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Build across both folders"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Build across both folders"),
         CREDS,
         "fake",
         "fake-model",
@@ -2366,7 +2976,7 @@ def test_existing_task_can_adopt_commands_added_to_the_project_later(tmp_path: P
         )
     )
     early = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Started before any checks existed"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Started before any checks existed"),
         CREDS,
         "fake",
         "fake-model",
@@ -2405,7 +3015,7 @@ def test_existing_task_can_adopt_commands_added_to_the_project_later(tmp_path: P
 
     # New tasks keep receiving the saved commands without any extra step.
     late = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Started after"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Started after"),
         CREDS,
         "fake",
         "fake-model",
@@ -2519,6 +3129,7 @@ def test_scoped_task_validation_and_fork_use_immutable_project_snapshot(tmp_path
     )
     parent = service.create_session(
         SessionCreateRequest(
+            workspace_mode=WorkspaceMode.worktree,
             project_id=project.id,
             resource_ids=["app"],
             prompt="Work only on the app",
@@ -2564,6 +3175,7 @@ def test_project_runtime_opens_in_primary_workspace_and_keeps_other_folders_avai
     (notes / "plan.txt").write_text("base\n", encoding="utf-8")
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
+    copy_folders_without_git(service.workspaces)
     project = service.projects.create(
         ProjectCreateRequest(
             name="Product",
@@ -2577,7 +3189,7 @@ def test_project_runtime_opens_in_primary_workspace_and_keeps_other_folders_avai
     )
 
     task = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Build across both folders"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Build across both folders"),
         CREDS,
         "fake",
         "fake-model",
@@ -2606,7 +3218,7 @@ def test_project_delivery_is_planned_then_explicitly_publishes_a_draft_pr(tmp_pa
         )
     )
     task = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Prepare delivery"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Prepare delivery"),
         CREDS,
         "fake",
         "fake-model",
@@ -2660,7 +3272,7 @@ def test_pull_request_actions_are_limited_to_deliveries_linked_to_the_task(tmp_p
         default_model="fake-model",
     ))
     task = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Prepare delivery"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Prepare delivery"),
         CREDS,
         "fake",
         "fake-model",
@@ -2709,6 +3321,7 @@ def test_external_updates_are_limited_to_work_items_linked_to_the_task(tmp_path:
     ))
     task = service.create_session(
         SessionCreateRequest(
+            workspace_mode=WorkspaceMode.worktree,
             project_id=project.id,
             prompt="Implement the issue",
             source_contexts=[SourceContext(
@@ -2787,7 +3400,7 @@ def test_project_delivery_can_publish_a_selected_repository_with_its_own_copy(tm
         default_model="fake-model",
     ))
     task = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Prepare both repositories"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Prepare both repositories"),
         CREDS,
         "fake",
         "fake-model",
@@ -2882,7 +3495,7 @@ def test_failed_project_setup_is_visible_to_the_agent_without_stranding_the_task
     )
 
     task = service.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Recover and finish the feature"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Recover and finish the feature"),
         CREDS,
         "fake",
         "fake-model",
@@ -2902,6 +3515,7 @@ def test_project_task_resumes_same_workspaces_and_ports_after_service_restart(tm
     notes.mkdir()
     engine = FakeEngine()
     first = service_with(tmp_path, engine)
+    copy_folders_without_git(first.workspaces)
     project = first.projects.create(
         ProjectCreateRequest(
             name="Restart",
@@ -2914,7 +3528,7 @@ def test_project_task_resumes_same_workspaces_and_ports_after_service_restart(tm
         )
     )
     task = first.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="First turn"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="First turn"),
         CREDS,
         "fake",
         "fake-model",
@@ -2927,11 +3541,12 @@ def test_project_task_resumes_same_workspaces_and_ports_after_service_restart(tm
 
     restarted_engine = FakeEngine()
     restarted = service_with(tmp_path, restarted_engine)
+    copy_folders_without_git(restarted.workspaces)
     loaded = restarted.get_session(task.id)
     restarted.submit_turn(task.id, "Continue", CREDS)
     wait_for_status(restarted, task.id, SessionStatus.completed)
     next_task = restarted.create_session(
-        SessionCreateRequest(project_id=project.id, prompt="Parallel task"),
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Parallel task"),
         CREDS,
         "fake",
         "fake-model",
@@ -2978,3 +3593,55 @@ def test_a_read_only_command_does_not_continue_a_completed_task(tmp_path: Path) 
     assert len(status_events) == 1
     assert status_events[0].text.startswith("Status: completed")
     assert status_events[0].data["command"] == "status"
+
+
+def test_a_task_on_a_folder_without_git_starts_read_only_until_writes_are_allowed(tmp_path: Path) -> None:
+    folder = tmp_path / "plain-folder"
+    folder.mkdir()
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(folder), prompt="Edit a file"), CREDS, "fake", "fake-model"
+    )
+    created = wait_for_status(service, created.id, SessionStatus.completed)
+
+    assert created.writes_allowed is False
+    assert engine.configs[-1].writes_allowed is False
+    ready = next(event for event in service.events(created.id).items if event.title == "Task workspace ready")
+    assert "Until you allow writes" in (ready.text or "")
+
+    allowed = service.update_session_config(created.id, SessionUpdateRequest(writes_allowed=True))
+    assert allowed.writes_allowed is True
+    assert engine.closed == 1
+    engine.is_closed = False
+    service.submit_turn(created.id, "Edit it now", CREDS)
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert engine.configs[-1].writes_allowed is True
+
+
+def test_a_repository_without_commits_starts_read_only(tmp_path: Path) -> None:
+    repo = tmp_path / "unborn"
+    repo.mkdir()
+    git(repo, "init")
+    service = service_with(tmp_path, FakeEngine())
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Edit a file"), CREDS, "fake", "fake-model"
+    )
+
+    assert wait_for_status(service, created.id, SessionStatus.completed).writes_allowed is False
+
+
+@pytest.mark.parametrize("mode", [WorkspaceMode.in_place, WorkspaceMode.worktree])
+def test_a_task_on_a_git_repository_keeps_write_access(tmp_path: Path, mode: WorkspaceMode) -> None:
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Edit a file", workspace_mode=mode), CREDS, "fake", "fake-model"
+    )
+    created = wait_for_status(service, created.id, SessionStatus.completed)
+
+    assert created.writes_allowed is True
+    assert engine.configs[-1].writes_allowed is True
+    ready = next(event for event in service.events(created.id).items if event.title == "Task workspace ready")
+    assert "Until you allow writes" not in (ready.text or "")

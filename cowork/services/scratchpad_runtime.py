@@ -12,6 +12,7 @@ during artifact creation.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import time
 from pathlib import Path
@@ -21,9 +22,17 @@ from cowork.code_sandbox import refuse_a_missing_policy
 
 if TYPE_CHECKING:
     from anton.core.backends.sandbox import CellSandbox
+    from anton.core.backends.seatbelt import SeatbeltSandbox
 
 
 MAX_PADS = int(os.environ.get("ANTON_SERVER_MAX_PADS", "5"))
+
+# The variables a pad's image helper may read its model from: the name of
+# anton's own setting, and the pad-specific one that follows
+# ANTON_SCRATCHPAD_MODEL (the only one of the two the code sandbox's allowlist
+# passes when anton sets it). Laid in through the workspace overlay, which the
+# sandbox judges by its own rule, both reach the pad.
+IMAGE_MODEL_ENV_NAMES = ("ANTON_IMAGE_MODEL", "ANTON_SCRATCHPAD_IMAGE_MODEL")
 
 
 # Keyed by resolved workspace, then by pad name. An artifact's slug names its
@@ -44,6 +53,8 @@ class _CachedPad(NamedTuple):
 
     runtime: object  # LocalScratchpadRuntime
     cell_sandbox: CellSandbox | None
+    # The desktop's Seatbelt sandbox (cowork.desktop_sandbox), bound the same way.
+    seatbelt_sandbox: SeatbeltSandbox | None = None
 
 
 def _touch_activity() -> None:
@@ -65,6 +76,7 @@ def _resolve_coding(
     coding_model: str,
     coding_api_key: str,
     coding_base_url: str,
+    settings=None,
 ) -> tuple[str, str, str, str]:
     """Fill in any blank coding fields from cowork's UserSettings.
 
@@ -78,11 +90,11 @@ def _resolve_coding(
     from cowork.common.settings.user_settings import (
         UI_TYPE_TO_PROVIDER,
         get_user_settings,
-        provider_api_key_str,
+        inference_api_key_str,
     )
     from cowork.services.providers import provider_base_url
 
-    us = get_user_settings()
+    us = settings if settings is not None else get_user_settings()
     # Normalize to the dash form up front so every return value (and the lookups
     # below) is consistent — anton's scratchpad_boot only understands the dash
     # spellings; the snake form would silently fall through to AnthropicProvider.
@@ -100,7 +112,7 @@ def _resolve_coding(
     if coding_api_key:
         api_key = coding_api_key
     elif enum_provider is not None:
-        api_key = provider_api_key_str(us, enum_provider)
+        api_key = inference_api_key_str(us, enum_provider)
     else:
         api_key = ""
 
@@ -124,6 +136,53 @@ def _resolve_coding(
     return provider, model, api_key, base_url
 
 
+def _resolve_image_model(settings=None) -> str:
+    """The image model a pad's helper draws with: resolved, like the coding
+    model above, so a pin MindsHub no longer serves or the wallet cannot pay for
+    never reaches it. Empty where no image model can be served
+    (UserSettings.image_model_for_agent), so the pad gets none."""
+    from cowork.common.settings.user_settings import get_user_settings
+
+    us = settings if settings is not None else get_user_settings()
+    return us.image_model_for_agent or ""
+
+
+class _PadSettings(NamedTuple):
+    """What a new pad is built with from the user's settings."""
+
+    coding: tuple[str, str, str, str]  # provider, model, api key, base URL
+    image_model: str
+
+
+def _resolve_pad_settings() -> _PadSettings:
+    """A new pad's coding credentials and image model from one settings load."""
+    from cowork.common.settings.user_settings import get_user_settings
+
+    us = get_user_settings()
+    coding = _resolve_coding(
+        coding_provider="", coding_model="", coding_api_key="", coding_base_url="", settings=us,
+    )
+    return _PadSettings(coding, _resolve_image_model(us))
+
+
+def _image_model_kwargs(runtime_cls, image_model: str) -> dict:
+    """How to hand ``image_model`` to anton's LocalScratchpadRuntime, or {}.
+
+    Its own ``image_model`` keyword when the installed anton takes one, which
+    then sets the pad's variable itself. Otherwise the workspace overlay, which
+    lays the variables into the pad's environment. Neither on an anton that
+    takes neither: passing an unknown keyword would fail every pad.
+    """
+    if not image_model:
+        return {}
+    params = inspect.signature(runtime_cls).parameters
+    if "image_model" in params:
+        return {"image_model": image_model}
+    if "workspace_env_overlay" in params:
+        return {"workspace_env_overlay": dict.fromkeys(IMAGE_MODEL_ENV_NAMES, image_model)}
+    return {}
+
+
 def _make_runtime(
     name: str,
     *,
@@ -133,6 +192,8 @@ def _make_runtime(
     coding_api_key: str,
     coding_base_url: str,
     cell_sandbox: CellSandbox | None = None,
+    image_model: str = "",
+    seatbelt_sandbox: SeatbeltSandbox | None = None,
 ):
     refuse_a_missing_policy(cell_sandbox, site="a backend pool's scratchpad")
     from anton.core.backends.local import LocalScratchpadRuntime
@@ -144,8 +205,11 @@ def _make_runtime(
         coding_api_key=coding_api_key,
         coding_base_url=coding_base_url,
         workspace_path=workspace,
-        # Passed only when set, so with the sandbox off the call is today's.
+        # Both passed only when set, so with the sandbox off and no image model
+        # the call is today's.
+        **_image_model_kwargs(LocalScratchpadRuntime, image_model),
         **({} if cell_sandbox is None else {"cell_sandbox": cell_sandbox}),
+        **({} if seatbelt_sandbox is None else {"seatbelt_sandbox": seatbelt_sandbox}),
     )
 
 
@@ -164,14 +228,18 @@ def get_or_create(
     coding_api_key: str = "",
     coding_base_url: str = "",
     cell_sandbox: CellSandbox | None = None,
+    pad_settings: _PadSettings | None = None,
+    seatbelt_sandbox: SeatbeltSandbox | None = None,
 ):
+    """The named pad, built on first use. ``pad_settings`` (resolved off the
+    loop by the caller) replaces the settings reads for a new pad."""
     refuse_a_missing_policy(cell_sandbox, site="a backend pool's scratchpad")
     _touch_activity()
     workspace = _resolve_workspace(workspace_path)
     pads = _pads.setdefault(workspace, {})
     cached = pads.get(name)
     if cached is not None:
-        if cached.cell_sandbox != cell_sandbox:
+        if cached.cell_sandbox != cell_sandbox or cached.seatbelt_sandbox != seatbelt_sandbox:
             raise RuntimeError(
                 f"Scratchpad {name!r} in {workspace} runs under another code-sandbox "
                 "policy than this caller's; close it before starting it under this one."
@@ -182,12 +250,17 @@ def get_or_create(
             f"Maximum concurrent scratchpads ({MAX_PADS}) reached. "
             f"Close an existing pad first."
         )
-    provider, model, api_key, base_url = _resolve_coding(
-        coding_provider=coding_provider,
-        coding_model=coding_model,
-        coding_api_key=coding_api_key,
-        coding_base_url=coding_base_url,
-    )
+    if pad_settings is None:
+        pad_settings = _PadSettings(
+            _resolve_coding(
+                coding_provider=coding_provider,
+                coding_model=coding_model,
+                coding_api_key=coding_api_key,
+                coding_base_url=coding_base_url,
+            ),
+            _resolve_image_model(),
+        )
+    provider, model, api_key, base_url = pad_settings.coding
     pad = _make_runtime(
         name,
         workspace=workspace,
@@ -196,13 +269,23 @@ def get_or_create(
         coding_api_key=api_key,
         coding_base_url=base_url,
         cell_sandbox=cell_sandbox,
+        image_model=pad_settings.image_model,
+        seatbelt_sandbox=seatbelt_sandbox,
     )
-    pads[name] = _CachedPad(pad, cell_sandbox)
+    pads[name] = _CachedPad(pad, cell_sandbox, seatbelt_sandbox)
     return pad
 
 
 def remove(name: str, *, workspace_path: Optional[str] = None) -> None:
     _pads.get(_resolve_workspace(workspace_path), {}).pop(name, None)
+
+
+def release_workspace(workspace_path: str) -> int:
+    """Forget every pad registered for one workspace, for a project that is
+    going away. The pads a backend preview registers only hold a venv path
+    (see ``WorkspaceScopedPool``), so there is no process to stop. Returns how
+    many were released."""
+    return len(_pads.pop(_resolve_workspace(workspace_path), {}))
 
 
 def list_pads(*, workspace_path: Optional[str] = None) -> list[str]:
@@ -246,21 +329,38 @@ class WorkspaceScopedPool:
     when it is set.
     """
 
-    def __init__(self, workspace_path: str, *, cell_sandbox: CellSandbox | None = None):
+    def __init__(
+        self,
+        workspace_path: str,
+        *,
+        cell_sandbox: CellSandbox | None = None,
+        seatbelt_sandbox: SeatbeltSandbox | None = None,
+    ):
         self._workspace_path = workspace_path
         self.cell_sandbox = cell_sandbox
+        # anton's launcher reads this off the pool and starts the backend under it.
+        self.seatbelt_sandbox = seatbelt_sandbox
 
     async def venv_python(self, name: str) -> Optional[str]:
-        pad = self._pad(name)
+        pad = await self._pad(name)
         # Off-thread because `_ensure_venv` may shell out to `uv venv` /
         # `python -m venv` on first call (cold-start cost is seconds).
         await asyncio.to_thread(pad._ensure_venv)
         return pad._venv_python
 
     async def get_or_create(self, name: str):
-        return self._pad(name)
+        return await self._pad(name)
 
-    def _pad(self, name: str):
+    async def _pad(self, name: str):
+        # A new pad's settings are a DB read, so they are resolved off the loop.
+        from cowork.db.units import run_on_unit_threads
+
+        cached = _pads.get(_resolve_workspace(self._workspace_path), {}).get(name)
+        pad_settings = None if cached is not None else await run_on_unit_threads(_resolve_pad_settings)
         return get_or_create(
-            name, workspace_path=self._workspace_path, cell_sandbox=self.cell_sandbox
+            name,
+            workspace_path=self._workspace_path,
+            cell_sandbox=self.cell_sandbox,
+            pad_settings=pad_settings,
+            seatbelt_sandbox=self.seatbelt_sandbox,
         )
