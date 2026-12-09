@@ -17,7 +17,7 @@ from coverage.exceptions import CoverageException
 
 from scripts.blocking_guard_evidence import sidecar
 from scripts.pytest_inventory import source_identity
-from scripts.test_inventory import Report, compare, preserve, read_report, summary, validate, validate_junit
+from scripts.test_inventory import Report, compare, main, preserve, read_report, summary, validate, validate_junit
 from scripts.test_shards import aggregate, latest_artifact, partition
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -140,6 +140,29 @@ def test_unexpected():
     assert result.returncode == 0
     calls = [event for event in report["phases"] if event["phase"] == "call"]
     assert [(event["outcome"], event["xfail"]) for event in calls] == [("skipped", True), ("passed", True)]
+
+
+def test_required_case_must_execute_and_pass_every_phase(inventory_suite):
+    _, run = inventory_suite
+    result, _, path = run(source="""
+import pytest
+
+def test_pass(): pass
+
+@pytest.mark.skip(reason="native prerequisite unavailable")
+def test_skip(): pass
+
+@pytest.mark.xfail(reason="expected failure")
+def test_xfail(): assert False
+
+@pytest.mark.xfail(reason="unexpected pass")
+def test_xpass(): pass
+""")
+    assert result.returncode == 0
+    check = ["check", str(path), "--require-passed", "test_sample.py::test_pass"]
+    assert main(check) == 0
+    for case in ("missing", "skip", "xfail", "xpass"):
+        assert main([*check, "--require-passed", f"test_sample.py::test_{case}"]) == 1
 
 
 @pytest.mark.parametrize("args,source", [
@@ -337,6 +360,31 @@ def test_double_failure(resource):
     xml.write_text("<testsuite/>")
     with pytest.raises(ValueError, match="count"):
         validate_junit(read_report(path), xml)
+
+
+@pytest.mark.parametrize("workers", ["0", "2"])
+def test_subtests_fold_into_their_case_and_a_failed_subtest_fails_the_call(inventory_suite, workers):
+    """Each case keeps one setup, call, and teardown, so the report reconciles with pytest's XML."""
+    root, run = inventory_suite
+    xml = root.parent / f"subtests-{workers}.xml"
+    result, report, path = run("-n", workers, f"--junitxml={xml}", source='''
+import unittest
+class Sample(unittest.TestCase):
+    def test_all_pass(self):
+        for value in (1, 2):
+            with self.subTest(value=value):
+                self.assertTrue(value)
+    def test_one_fails(self):
+        for value in (1, 2):
+            with self.subTest(value=value):
+                self.assertEqual(value, 1)
+''')
+    assert result.returncode == report["completion"]["exitstatus"] == 1
+    phases = {(event["nodeid"].rsplit("::", 1)[1], event["phase"]): event["outcome"] for event in report["phases"]}
+    assert len(report["phases"]) == len(phases) == 6
+    assert phases[("test_all_pass", "call")] == "passed"
+    assert phases[("test_one_fails", "call")] == "failed"
+    validate_junit(read_report(path), xml)
 
 
 def test_invalid_report_values_are_rejected_without_echoing_payload(tmp_path):

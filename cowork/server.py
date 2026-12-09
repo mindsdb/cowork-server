@@ -42,6 +42,7 @@ from cowork.auth_middleware import (
     sync_auth_token,
 )
 from cowork.code_sandbox import check_startup as check_code_sandbox_startup
+from cowork.desktop_sandbox import check_startup as check_desktop_sandbox_startup
 from cowork.coding.inference_proxy import INFERENCE_PATHS
 from cowork.db.personal_resources import PersonalResource, check_personal_resource_dependencies
 from cowork.db.scoped import MissingTenantScopeError, ScopedSession
@@ -582,6 +583,17 @@ def _warm_agent_runtime() -> None:
             logger.debug("agent runtime warm-up skipped %s", name, exc_info=True)
 
 
+async def _revoke_turn_keys() -> None:
+    from cowork.services.inference_key import revoke_held_inference_keys
+
+    try:
+        # Bounded by the revoke timeout, inside the desktop's SIGTERM grace. A no-op once
+        # the desktop's pre-stop request has revoked them.
+        await asyncio.to_thread(revoke_held_inference_keys)
+    except Exception:
+        logger.warning("Could not revoke turn keys at shutdown", extra={"event": "turn_key_revoke_failed"})
+
+
 async def _run_sealing_start_check(*, check: Callable[[], None]) -> None:
     """Run a sealing start check off the event loop, and log why it refused.
 
@@ -829,6 +841,9 @@ async def lifespan(app: FastAPI):
         await pause_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))
         if watchdog is not None:
             watchdog.stop()
+        # First, beside the turn drain, so a later step that raises can't skip it: a quit or
+        # restart would otherwise leave each turn key live for up to an hour.
+        revoking_turn_keys = asyncio.create_task(_revoke_turn_keys())
         # Early, so no draft request is still reading files or the database
         # while the steps below close them.
         await stop_draft_listener(draft_listener)
@@ -839,6 +854,7 @@ async def lifespan(app: FastAPI):
         from cowork.coding.inference_proxy import close_inference_client
         from cowork.handlers.jev_route import close_client as close_jev_client
         from cowork.services.artifacts import shutdown_launched_backends
+        from cowork.services.memory_compaction import cancel_compactions
         from cowork.services.scratchpad_runtime import close_all as close_scratchpads
         from cowork.coding.service import get_coding_service
 
@@ -851,6 +867,7 @@ async def lifespan(app: FastAPI):
             await _end_remote_turns()
         else:
             _log_cancelled_turns(await registry.shutdown())
+        await revoking_turn_keys
 
         await _cancel_and_wait(getattr(app.state, "channel_ingress_reconciler", None))
         await _cancel_and_wait(getattr(app.state, "artifact_owner_backfill", None))
@@ -862,6 +879,7 @@ async def lifespan(app: FastAPI):
 
         await app.state.channel_ingress.stop_all()
         await drain_background_tasks()
+        await cancel_compactions()
         # After the turn drains above, whose endings may each have started a
         # push, and the scheduled runs, which push when they finish.
         await drain_push_notifications()
@@ -1299,6 +1317,8 @@ def create_app() -> FastAPI:
     # Identity headers need the code sandbox, and the sandbox needs a kernel
     # and an anton that hold it (cowork.code_sandbox.check_startup).
     check_code_sandbox_startup(settings, remote_turns=TurnQueueSettings().is_remote)
+    # And COWORK_DESKTOP_SANDBOX=on needs an anton that carries Seatbelt.
+    check_desktop_sandbox_startup()
     # The edge's access check and stopped page for each live-app slot carry
     # only the visitor's viewer sign-in cookie, and a slot's stop report
     # carries nothing; each route checks its caller itself
@@ -1445,6 +1465,7 @@ def create_app() -> FastAPI:
             "/api/v1/settings",
             "/api/v1/connectors/oauth",
             "/api/v1/capabilities",
+            "/api/v1/runtime-credential/minds/inference-key",
         ),
     )
 

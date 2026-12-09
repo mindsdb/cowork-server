@@ -164,7 +164,7 @@ def _change(
     ) as attribution:
         project = _project(session, project_id)
         creator = attribution.created_by_id if attribution is not None else None
-        access.require_change(creator or project.created_by, detail=_CHANGE_DETAIL)
+        access.require_change_project(project, creator_id=creator, detail=_CHANGE_DETAIL)
         return _answered(lambda: apply(service, project))
 
 

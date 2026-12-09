@@ -5,6 +5,7 @@ import json
 import re
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from cowork.coding.contracts import CodingSession, InputReference
@@ -172,6 +173,11 @@ class EngineFailure:
     budget_period: str = ""
     # A per-model budget's alias; the app turns it into the catalog label.
     budget_model: str = ""
+    # A spent window's name ("5h"/"7d") and reset instant, for the composer lip.
+    window: str = ""
+    reset_at: str = ""
+    # "off" when a plan stop happened only because balance use beyond the plan is off.
+    balance_use: str = ""
 
     def event_data(self) -> dict[str, str]:
         fields = (
@@ -181,6 +187,9 @@ class EngineFailure:
             ("budget_scope", self.budget_scope),
             ("budget_period", self.budget_period),
             ("budget_model", self.budget_model),
+            ("window", self.window),
+            ("reset_at", self.reset_at),
+            ("balance_use", self.balance_use),
         )
         return {key: value for key, value in fields if value}
 
@@ -206,6 +215,55 @@ FAILURE_MESSAGES = {
         "or choose a model that is still available."
     ),
 }
+
+# The gateway's `balance_use` on a plan stop made only because balance use beyond the plan is off.
+# Older inference builds omit it, and the stop then reads as the empty-wallet one.
+BALANCE_USE_OFF = "off"
+BALANCE_USE_CODES = frozenset({"window_allowance_exhausted", "model_not_in_tier"})
+_PLAN_WINDOW_NAMES = {"5h": "5-hour", "7d": "weekly"}
+MODEL_NOT_IN_TIER_BALANCE_OFF_MESSAGE = (
+    "Your plan doesn't include this model. Upgrade, or turn on balance use in Billing "
+    "(and add funds if your balance is empty) to use it at API rates."
+)
+
+
+def window_balance_off_message(window: str | None, reset_at: str | None, *, now: datetime | None = None) -> str:
+    """The spent-window copy while balance use beyond the plan is off."""
+    name = _PLAN_WINDOW_NAMES.get(window or "")
+    lead = f"You've used your {name} allowance." if name else "You've used your plan's allowance."
+    until = _paused_until(reset_at, now)
+    paused = f" Paused until {until}." if until else ""
+    return (
+        f"{lead}{paused} Turn on balance use in Billing, and add funds if your balance is empty, "
+        "to keep going at API rates."
+    )
+
+
+def balance_off_message(code: str, window: str | None = None, reset_at: str | None = None) -> str | None:
+    """Copy pointing at the Billing setting for a plan stop made with balance use off, else None."""
+    if code == "window_allowance_exhausted":
+        return window_balance_off_message(window, reset_at)
+    if code == "model_not_in_tier":
+        return MODEL_NOT_IN_TIER_BALANCE_OFF_MESSAGE
+    return None
+
+
+def _paused_until(reset_at: str | None, now: datetime | None) -> str:
+    # UTC, as the server knows no timezone: "14:00 UTC" today, "9 Dec 14:00 UTC" later.
+    if not isinstance(reset_at, str):
+        return ""
+    try:
+        when = datetime.fromisoformat(reset_at)
+    except ValueError:
+        return ""
+    if when.utcoffset() is None:
+        return ""
+    when = when.astimezone(UTC)
+    today = (now or datetime.now(UTC)).astimezone(UTC).date()
+    if when.date() == today:
+        return when.strftime("%H:%M UTC")
+    return f"{when.day} {when.strftime('%b %H:%M')} UTC"
+
 
 # Whose budget a budget_exceeded failure names; any other scope keeps neutral wording.
 _BUDGET_SCOPE_OWNERS = {
@@ -283,6 +341,16 @@ def classify_engine_failure(
         return EngineFailure(
             message=text, code=code, detail=detail, model=model, budget_scope=scope, budget_period=period,
             budget_model=budget_model,
+        )
+    if code in BALANCE_USE_CODES:
+        window = _string_field(error, "window") if code == "window_allowance_exhausted" else ""
+        window = window if window in _PLAN_WINDOW_NAMES else ""
+        reset_at = _string_field(error, "reset_at") if code == "window_allowance_exhausted" else ""
+        balance_use = BALANCE_USE_OFF if _string_field(error, "balance_use") == BALANCE_USE_OFF else ""
+        text = balance_off_message(code, window, reset_at) if balance_use else FAILURE_MESSAGES[code]
+        return EngineFailure(
+            message=text, code=code, detail=detail, model=model, window=window, reset_at=reset_at,
+            balance_use=balance_use,
         )
     return EngineFailure(message=FAILURE_MESSAGES[code], code=code, detail=detail, model=model)
 

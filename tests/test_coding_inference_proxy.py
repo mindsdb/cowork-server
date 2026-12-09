@@ -384,6 +384,48 @@ async def test_proxy_keeps_a_model_outside_the_tier_apart_from_a_rejected_creden
 
 
 @pytest.mark.asyncio
+async def test_proxy_passes_balance_use_off_and_the_window_to_codex(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ENG-4707: the copy names the Billing setting and the pause, so the rewrite keeps both."""
+    upstream = httpx.Response(
+        429,
+        json={
+            "error": {"message": "Spent.", "code": "window_allowance_exhausted"},
+            "window": "5h", "balance_use": "off",
+        },
+        headers={"x-mindshub-reset-at": "2026-09-26T19:00:00Z"},
+    )
+    _mock_upstream(monkeypatch, [upstream])
+
+    error = json.loads((await _proxy()).body)["error"]
+
+    assert error["balance_use"] == "off"
+    assert error["window"] == "5h"
+    assert error["reset_at"] == "2026-09-26T19:00:00Z"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "window"),
+    [
+        (429, {"error": {"message": "Spent.", "code": "window_allowance_exhausted"}, "window": "5h"}, "5h"),
+        (429, {"error": {"message": "Spent.", "code": "window_allowance_exhausted"}, "balance_use": "on"}, None),
+        (403, {"error": {"message": "No.", "code": "model_not_in_tier"}, "window": "5h", "balance_use": "on"}, None),
+        (402, {"error": {"message": "Spent.", "code": "budget_exceeded"}, "balance_use": "off"}, None),
+    ],
+    ids=["older-inference", "not-off", "not-in-tier", "other-code"],
+)
+async def test_proxy_sends_balance_use_only_when_off(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: dict, window: str | None
+) -> None:
+    _mock_upstream(monkeypatch, [httpx.Response(status, json=body)])
+
+    error = json.loads((await _proxy()).body)["error"]
+
+    assert "balance_use" not in error
+    assert error.get("window") == window
+
+
+@pytest.mark.asyncio
 async def test_proxy_keeps_reading_an_unexplained_403_as_a_rejected_credential(monkeypatch: pytest.MonkeyPatch) -> None:
     _mock_upstream(monkeypatch, [httpx.Response(403, json={"error": {"message": "Forbidden", "code": "budget_exceeded"}})])
 
