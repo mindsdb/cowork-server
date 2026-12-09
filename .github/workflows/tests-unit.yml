@@ -84,6 +84,18 @@ jobs:
             number: 7
           - shard: 7
             number: 8
+          - shard: 8
+            number: 9
+          - shard: 9
+            number: 10
+          - shard: 10
+            number: 11
+          - shard: 11
+            number: 12
+          - shard: 12
+            number: 13
+          - shard: 13
+            number: 14
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
