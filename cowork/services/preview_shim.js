@@ -856,7 +856,7 @@
         window.print();
       } catch (inner) { /* never break the page */ }
     });
-  } catch (e) { /* no print: Export falls back to the deck's own tab */ }
+  } catch (e) { /* no print listener: Export > PDF does nothing here */ }
 
   /* The page's own state, for a page shown inside a chat reply:
      a checklist the user ticks, then confirms. `window.anton` is the page's
