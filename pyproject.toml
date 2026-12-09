@@ -282,3 +282,8 @@ markers = [
     "redis_service: needs a Redis at COWORK_TEST_REDIS_URL; runs in make test/services",
     "postgres_service: needs a disposable PostgreSQL at COWORK_TEST_POSTGRES_URI; runs in make test/services",
 ]
+
+[tool.uv.sources]
+# Development only: the v2 artifact staging contract is not in a released anton yet.
+# The release task removes this source and raises the floor to the release that has it.
+anton-agent = { git = "https://github.com/mindsdb/anton", branch = "feat/ENG-4315-v2" }
