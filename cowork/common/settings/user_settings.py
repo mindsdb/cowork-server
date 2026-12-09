@@ -122,6 +122,15 @@ def provider_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     return val.get_secret_value() if isinstance(val, SecretStr) else ""
 
 
+def mindshub_url_configured(settings: "UserSettings") -> bool:
+    """Whether ``minds_url`` may be used as a MindsHub fallback. A self-hosted
+    server uses it only when the operator set it (``MINDS_URL`` or a stored row),
+    never the default MindsHub host."""
+    if get_app_settings().deployment_kind != "self-hosted":
+        return True
+    return "minds_url" in settings.model_fields_set and bool(settings.minds_url.strip())
+
+
 def inference_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     """The key an LLM call or model listing sends: on a desktop, the turn key pinned to its organization.
 

@@ -1,0 +1,58 @@
+"""A self-hosted server treats minds_url as usable only when the operator set it;
+the default MindsHub host never counts there."""
+from __future__ import annotations
+
+import pytest
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine
+
+import cowork.models.setting  # noqa: F401  (registers the settings table)
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.common.settings.user_settings import UserSettings, mindshub_url_configured
+from cowork.services.settings import SettingService
+from _self_hosted import enable_self_hosted
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    monkeypatch.delenv("COWORK_DEPLOYMENT_KIND", raising=False)
+    monkeypatch.delenv("MINDS_URL", raising=False)
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    get_app_settings.cache_clear()
+    yield
+    get_app_settings.cache_clear()
+
+
+@pytest.fixture
+def self_hosted(monkeypatch):
+    enable_self_hosted(monkeypatch)
+    get_app_settings.cache_clear()
+
+
+def test_self_hosted_with_no_minds_url_is_not_configured(self_hosted):
+    assert UserSettings().minds_url
+    assert mindshub_url_configured(UserSettings()) is False
+
+
+def test_self_hosted_with_an_empty_minds_url_is_not_configured(self_hosted, monkeypatch):
+    monkeypatch.setenv("MINDS_URL", "  ")
+    assert mindshub_url_configured(UserSettings()) is False
+
+
+def test_self_hosted_with_minds_url_in_the_environment_is_configured(self_hosted, monkeypatch):
+    monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
+    assert mindshub_url_configured(UserSettings()) is True
+
+
+def test_self_hosted_with_a_stored_minds_url_is_configured(self_hosted):
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        service = SettingService(session)
+        assert mindshub_url_configured(service.load()) is False
+        service.upsert_setting("minds_url", "https://hub.example.com/v1")
+        assert mindshub_url_configured(service.load()) is True
+
+
+def test_a_server_that_is_not_self_hosted_is_always_configured():
+    assert mindshub_url_configured(UserSettings()) is True
