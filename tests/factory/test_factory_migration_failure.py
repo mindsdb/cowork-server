@@ -10,6 +10,9 @@ from cowork.app_secret import SERVER_REFUSAL_PREFIX
 from cowork.dev_setup import run_dev_setup
 from cowork.factory.lineage import FactoryMigrationFailed
 
+# These tests run the factory lineage from a first start.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
+
 BASE_REVISION = "f1f33d061ffb"
 GOOD = "2c3d4e5f6a7b"
 BROKEN = "3d4e5f6a7b8c"

@@ -19,6 +19,9 @@ from cowork.db import session as db_session
 from cowork.factory import connection_rules, write_path
 from cowork.factory.connection_rules import BUSY_TIMEOUT_MS, migration_engine
 
+# These tests read the settings a fresh database file starts with.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
+
 ROOT = Path(__file__).resolve().parents[2]
 
 

@@ -784,7 +784,7 @@ def _seed_old_store(*, db_uri: str, title: str):
         engine.dispose()
 
 
-def test_migration_backfills_the_note_in_the_database_and_recovers_its_file(factory_home):
+def test_migration_backfills_the_note_in_the_database_and_recovers_its_file(factory_home, empty_factory_database):
     _seed_old_store(db_uri=factory_home.db_uri, title="Café")
     run_factory_migrations(db_uri=factory_home.db_uri)
     page_id, = factory_home.rows(sql="SELECT notes_page_id FROM factory_work_items")[0]
@@ -800,7 +800,7 @@ def test_migration_backfills_the_note_in_the_database_and_recovers_its_file(fact
     assert factory_home.rows(sql="SELECT count(*) FROM factory_events") == [(0,)]
 
 
-def test_replaying_a_restored_store_reuses_its_published_note(factory_home):
+def test_replaying_a_restored_store_reuses_its_published_note(factory_home, empty_factory_database):
     _seed_old_store(db_uri=factory_home.db_uri, title="Café")
     with closing(sqlite3.connect(":memory:")) as backup:
         with closing(factory_home.connect()) as database:
@@ -818,7 +818,7 @@ def test_replaying_a_restored_store_reuses_its_published_note(factory_home):
     assert (folder / relative_path).read_bytes() == "Café\n\nhttps://example.test/path".encode()
 
 
-def test_oversized_historical_note_names_the_work_item_and_rolls_back(factory_home):
+def test_oversized_historical_note_names_the_work_item_and_rolls_back(factory_home, empty_factory_database):
     _seed_old_store(db_uri=factory_home.db_uri, title="é" * (LIBRARY_MAX_BODY_BYTES // 2))
     with pytest.raises(FactoryMigrationFailed) as error:
         run_factory_migrations(db_uri=factory_home.db_uri)

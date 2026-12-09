@@ -3,6 +3,7 @@
 import json
 from datetime import UTC, datetime, timedelta
 
+import pytest
 import sqlalchemy as sa
 from alembic import command
 
@@ -13,6 +14,10 @@ from cowork.factory.event_stream import bounded_data
 from cowork.factory.events import AskOpened
 from cowork.factory.lineage import factory_alembic_config, factory_script, run_factory_migrations
 from cowork.factory.snapshot import read_factory_state
+
+
+# These tests upgrade a store from an older revision.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 
 ASK_PARENT = "a3f69bc21480"
