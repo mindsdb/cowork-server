@@ -844,7 +844,7 @@ async def test_an_excluded_connector_is_a_blocked_outcome_when_the_run_stops(tmp
     buffer = FileStreamBuffer(tmp_path / "turn.jsonl")
     report = _sse("response.in_progress", {
         "tool_use_id": "report", "tool_name": REPORT_BLOCKED_CONNECTOR,
-        "content": '{"blocked_connector": "Work mail (gmail)"}',
+        "content": '{"blocked_connector": "Gmail"}',
     })
     await buffer.append("sse", {"sse": report})
     if continued:
@@ -859,7 +859,7 @@ async def test_an_excluded_connector_is_a_blocked_outcome_when_the_run_stops(tmp
         assert end.outcome == AttemptOutcome.completed
     else:
         assert end.outcome == AttemptOutcome.connector_blocked
-        assert "Work mail (gmail)" in end.error
+        assert "Gmail" in end.error
 
 
 _WORK_MAIL = {"engine": "gmail", "name": "Work mail"}
@@ -875,8 +875,8 @@ def _leaving_out_work_mail() -> scheduler._ScheduledTurn:
     ("frames", "blocked"),
     [
         # anton streams the report call's name and input, and no result.
-        (_tool_frames("t1", "report_blocked_connector", _WORK_MAIL)[:2], "Work mail (gmail)"),
-        (_tool_frames("t1", "report_blocked_connector", _WORK_MAIL), "Work mail (gmail)"),
+        (_tool_frames("t1", "report_blocked_connector", _WORK_MAIL)[:2], "Gmail"),
+        (_tool_frames("t1", "report_blocked_connector", _WORK_MAIL), "Gmail"),
         # The tool refuses a connection the task does not leave out.
         (_tool_frames("t1", "report_blocked_connector", {"engine": "gmail", "name": "Personal"}), None),
         (_tool_frames("t1", "report_blocked_connector", "not json"), None),
@@ -889,7 +889,7 @@ def _leaving_out_work_mail() -> scheduler._ScheduledTurn:
         (
             _tool_frames("t1", "scratchpad", {"action": "exec"})
             + _tool_frames("t2", "report_blocked_connector", _WORK_MAIL),
-            "Work mail (gmail)",
+            "Gmail",
         ),
     ],
 )
