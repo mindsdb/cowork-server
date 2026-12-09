@@ -873,8 +873,12 @@ _BLOCK_HTML: dict[str, Callable[[Tab, Block, bool], str]] = {
 
 
 def tab_html(tab: Tab, *, rich: bool = True, highlight: bool) -> str:
+    return blocks_html(tab, tab["blocks"], rich=rich, highlight=highlight)
+
+
+def blocks_html(tab: Tab, blocks: list[Block], *, rich: bool = True, highlight: bool) -> str:
+    """``blocks`` as page markup; ``tab`` is where a chart finds its source table."""
     out: list[str] = []
-    blocks = tab["blocks"]
     i = 0
     while i < len(blocks):
         if blocks[i]["type"] in LIST_TYPES:

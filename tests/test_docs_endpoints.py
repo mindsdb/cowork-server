@@ -1307,3 +1307,55 @@ def test_a_queued_nudge_past_the_poll_deadline_keeps_its_client_id(monkeypatch, 
     (_n1, f1), (n2, f2) = asyncio.run(scenario())
     assert f1.get("clientId") == "tab-1"
     assert n2 == "doc.updated" and f2["rev"] == 3 and f2.get("clientId") == "tab-2"
+
+
+def test_clipboard_writes_the_blocks_as_sent_in_markdown_and_clean_html(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    table = tab["blocks"][1]
+    sent = [
+        # An edge block cut to the selected words keeps its type.
+        {"id": "b_h", "type": "heading", "level": 2, "text": "plan"},
+        {"id": "b_1", "type": "bullet", "text": "One **bold**"},
+        {"id": "b_2", "type": "task", "text": "Two", "done": True},
+        table,
+    ]
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": sent})
+    assert res.status_code == 200, res.text
+    got = res.json()
+    assert got["markdown"] == ("## plan\n\n- One **bold**\n- [x] Two\n\n"
+                               "| Role | Status |\n| --- | --- |\n| Backend | Open |\n| Design | Hired |")
+    assert got["html"].startswith("<h2>plan</h2>\n<ul><li>One <strong>bold</strong></li><li>☑ Two</li></ul>")
+    assert "<table><thead>" in got["html"]
+    # No editor classes and no page ids for the comment layer.
+    assert "doc-" not in got["html"] and "id=" not in got["html"]
+
+
+def test_clipboard_reads_text_the_editor_has_not_saved_yet(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    lead = {**tab["blocks"][0], "text": "We hire 6 engineers"}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [lead]})
+    assert res.json() == {"markdown": "We hire 6 engineers", "html": "<p>We hire 6 engineers</p>"}
+
+
+def test_clipboard_draws_a_chart_from_a_source_table_left_out_of_the_copy(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    table = tab["blocks"][1]
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": table["id"], "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart]})
+    assert res.status_code == 200, res.text
+    assert "<th>Backend</th>" in res.json()["html"] and "<th>Design</th>" in res.json()["html"]
+
+
+@pytest.mark.parametrize("blocks", [
+    [{"type": "explode"}],
+    [{"type": "table", "columns": 5}],
+    ["text"],
+])
+def test_clipboard_refuses_a_malformed_block_with_a_422(client, doc, blocks):
+    res = client.post(_url(doc, "/clipboard"), json={"blocks": blocks})
+    assert res.status_code == 422, res.text
+
+
+def test_clipboard_needs_a_block(client, doc):
+    assert client.post(_url(doc, "/clipboard"), json={"blocks": []}).status_code == 422

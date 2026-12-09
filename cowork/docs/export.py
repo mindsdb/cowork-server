@@ -1,4 +1,5 @@
-"""A doc as a file to download: Markdown, its page as HTML, Word or PDF.
+"""A doc as a file to download: Markdown, its page as HTML, Word or PDF; and
+some of its blocks for the clipboard.
 
 Word and PDF convert the doc's page as an artifact's export converts its
 source (``artifact_export.convert_document``), so an image comes from the doc
@@ -15,9 +16,9 @@ import html
 from cowork.common.paths import PinnedDir
 from cowork.services import artifact_export
 
-from .markdown import doc_to_markdown
-from .model import Doc
-from .render import PDF_CSS, doc_html, export_body_html
+from .markdown import blocks_to_markdown, doc_to_markdown
+from .model import Doc, DocError, normalize_block
+from .render import PDF_CSS, blocks_html, doc_html, export_body_html
 
 MEDIA_TYPES = {
     "md": "text/markdown; charset=utf-8",
@@ -82,3 +83,26 @@ def export_filename(doc: Doc, fmt: str) -> str:
     """The doc's title as a file name (Unicode kept; the header encodes it)."""
     keep = "".join(ch if ch.isalnum() or ch in " -_" else " " for ch in doc["title"]).strip()
     return ("-".join(keep.split())[:80] or "doc") + f".{fmt}"
+
+
+def clipboard(doc: Doc, tab_id: str | None, raw_blocks: list) -> tuple[str, str]:
+    """Blocks the editor sends as Markdown and as HTML for a paste elsewhere.
+
+    The editor sends the blocks as it shows them (a selection's edge blocks cut
+    to the selected text, text not saved yet), so they are rendered as sent,
+    not read from the doc. The doc's tab is only where a chart finds a source
+    table the selection left out. The HTML is the Word export's: no editor
+    classes, a chart as its table. Raises DocError for a malformed block.
+    """
+    blocks = []
+    for n, raw in enumerate(raw_blocks):
+        try:
+            blocks.append(normalize_block(raw))
+        except (TypeError, AttributeError, ValueError) as exc:
+            # A field of the wrong shape is the caller's to fix, not a server error.
+            raise DocError("bad_block", f"block {n}: a field has the wrong type or shape ({exc}).") from exc
+    saved = next((t for t in doc["tabs"] if t["id"] == tab_id), {"blocks": []})
+    sent = {b["id"]: b for b in blocks}
+    kept = [sent.pop(b["id"], b) for b in saved["blocks"]]
+    context = {**saved, "blocks": kept + list(sent.values())}
+    return blocks_to_markdown(blocks).rstrip("\n"), blocks_html(context, blocks, rich=False, highlight=False)
