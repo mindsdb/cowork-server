@@ -8,6 +8,7 @@ conversion needs and writes the result. Nothing here is pickled, so a process
 that a hostile document took over can send only these shapes, which the
 server validates before it uses a field.
 """
+from dataclasses import dataclass
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -113,6 +114,15 @@ ServerMessage = Annotated[
 # What the server asks a conversion process to do.
 ConversionRequest = ConvertRequest | PublishMarkdownRequest | PublishFileRequest
 ChildMessage = Annotated[AssetRequest | Converted | ConversionFailed, Field(discriminator="type")]
+
+
+@dataclass(frozen=True)
+class Conversion:
+    """A finished conversion: the output, and what the export reports about it."""
+
+    data: bytes
+    omitted_count: int
+    scripts_dropped: bool
 
 
 class ChildLimits(BaseModel, frozen=True):
