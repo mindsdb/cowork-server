@@ -460,6 +460,18 @@ def test_an_engine_agents_read_stores_its_mindshub_total(priced_store, factory_w
     assert (retry.mark_seq, retry.attempts, retry.due_at) == (2, 1, at + READ_DELAY + RETRY_DELAY)
 
 
+def test_another_sources_pending_request_is_never_parsed(priced_store, factory_work_item_project):
+    """Only the engine's pending requests are read, so another source's payload can't fail the read."""
+    _engine_session(store=priced_store, project=factory_work_item_project, settle=False)
+    with write_transaction(db_uri=priced_store.db_uri) as session:
+        session.add(PendingMeasurement(
+            session_id="engine", request_id="hook-1", attempt_key=0, turn_index=0, agent_key="session",
+            source="hook", began_at=_at(6), payload={"source": "hook"},
+        ))
+    with read_transaction(db_uri=priced_store.db_uri) as session:
+        assert engine_langfuse_ids(session=session, session_id="engine") == ["h-engine", "thread-sub"]
+
+
 def test_an_engine_agents_read_waits_for_a_minds_key(priced_store, factory_work_item_project, mindshub, minds_key):
     minds_key["value"] = ""
     _engine_session(store=priced_store, project=factory_work_item_project)
