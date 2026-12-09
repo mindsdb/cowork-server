@@ -66,6 +66,7 @@ class StagedFile:
 class StagedListing:
     files: dict[str, StagedFile] = field(default_factory=dict)
     skipped: list[str] = field(default_factory=list)
+    dirs: list[str] = field(default_factory=list)
 
 
 def is_staged_slug(name: object) -> bool:
@@ -152,9 +153,9 @@ def read_json_object(d: PinnedDir, name: str, max_bytes: int) -> dict[str, Any] 
 
 
 def walk_staged(folder: PinnedDir) -> StagedListing:
-    """Every regular file of a staged folder by relative path, with the paths
-    that are links, special files, unreadable or deeper than
-    sc.COMMIT_MAX_DEPTH in ``skipped``. Protected names are left out. Raises
+    """Every regular file of a staged folder by relative path, the folders it
+    walked into in ``dirs``, and the paths that are links, special files,
+    unreadable or deeper than sc.COMMIT_MAX_DEPTH in ``skipped``. Protected names are left out. Raises
     StagingTooLarge past the file count or byte limit."""
     listing = StagedListing()
     total = 0
@@ -188,6 +189,7 @@ def walk_staged(folder: PinnedDir) -> StagedListing:
                 listing.skipped.append(relpath)
                 continue
             if child is not None:
+                listing.dirs.append(relpath)
                 try:
                     visit(child, parts)
                 finally:

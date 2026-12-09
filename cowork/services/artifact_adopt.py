@@ -229,9 +229,9 @@ async def _move(run: _Pass, slug: str, name: str, *, drop_stale: bool) -> AdoptR
             await _forget_row(run, slug)
         return await _drop_existing(run, slug, name)
     except StagingTooLarge:
-        return await _refuse(run, slug, name, "too_large", forget=True)
+        return await _refuse(run, slug, name, "too_large", forget=created)
     except StagingRefused:
-        return await _refuse(run, slug, name, "invalid_id", forget=True)
+        return await _refuse(run, slug, name, "invalid_id", forget=created)
     except Exception:
         failed = _failed(run, slug, name, exc_info=True)
         if created:

@@ -269,6 +269,27 @@ async def test_a_refusal_after_the_owner_row_removes_the_row(tmp_path, org_id, c
     assert not (staging_root(path, conversation) / SLUG).exists()
 
 
+async def test_a_refusal_after_the_owner_row_keeps_an_owner_row_this_pass_did_not_write(
+    tmp_path, org_id, creator, monkeypatch,
+):
+    project, path, conversation = _setup(tmp_path, org_id)
+    _record(project, org_id, SLUG, creator)
+    stage(path, conversation, SLUG, {"index.html": b"new"})
+    taken = files._id_taken
+    asked = []
+
+    def taken_at_the_move(root, slug, artifact_id):
+        asked.append(slug)
+        return len(asked) > 1 or taken(root, slug, artifact_id)
+
+    monkeypatch.setattr(files, "_id_taken", taken_at_the_move)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="invalid_id"),)
+    assert _owner(project, org_id, SLUG) == ownership.OwnerResolution(creator, "recorded")
+
+
 async def test_links_and_special_files_are_named_in_the_answer(tmp_path, org_id, creator):
     project, path, conversation = _setup(tmp_path, org_id)
     folder = stage(path, conversation, SLUG, {"index.html": b"new", "data/x.csv": b"1"})
@@ -303,6 +324,37 @@ async def test_a_file_changed_during_the_copy_fails_and_stays_staged(tmp_path, o
     # The row this pass wrote goes with the failure; the next pass writes it again.
     assert _owner(project, org_id, SLUG).state == "unknown"
     assert _events(caplog, "artifact_adopt_failed") == [SLUG]
+
+
+@pytest.mark.parametrize("added", ["late.json", "late-dir"])
+async def test_a_path_added_during_the_copy_fails_and_stays_staged(tmp_path, org_id, creator, monkeypatch, added):
+    """A background process of the new artifact writes into its staged folder
+    after the walk: the move must not remove that path with the folder."""
+    project, path, conversation = _setup(tmp_path, org_id)
+    staged = stage(path, conversation, SLUG, {"index.html": b"new"})
+    before = sorted(p.name for p in shared_root(path).iterdir())
+    copy_in = files._copy_in
+
+    def add(source, parts, target, name, listed):
+        result = copy_in(source, parts, target, name, listed)
+        if added.endswith(".json"):
+            (staged / added).write_text("{}")
+        else:
+            (staged / added).mkdir()
+        return result
+
+    monkeypatch.setattr(files, "_copy_in", add)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "failed", "Report"),)
+    assert (staged / added).exists() and (staged / "index.html").exists()
+    assert sorted(p.name for p in shared_root(path).iterdir()) == before
+
+    monkeypatch.setattr(files, "_copy_in", copy_in)
+    retried = await _adopt(project, org_id, creator, conversation)
+
+    assert retried.adopted == {SLUG}
 
 
 async def test_a_failed_move_keeps_an_owner_row_this_pass_did_not_write(tmp_path, org_id, creator, monkeypatch):

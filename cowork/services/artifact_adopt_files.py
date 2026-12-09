@@ -79,7 +79,7 @@ _BUILD_TOUCH_S = 60.0
 
 
 class StagedChanged(Exception):
-    """A staged file changed or went away while it was copied: the pod still writes it."""
+    """The staged folder changed while it was copied: the pod still writes it."""
 
 
 class SlugTaken(Exception):
@@ -485,6 +485,23 @@ def _copy_in(
         os.close(fd)
 
 
+def _walk_shape(listing: StagedListing) -> tuple[dict[str, tuple[int, int]], set[str], set[str]]:
+    files = {relpath: (found.size, found.mtime_ns) for relpath, found in listing.files.items()}
+    return files, set(listing.dirs), set(listing.skipped)
+
+
+def _check_walk_unchanged(staged: PinnedDir, listing: StagedListing) -> None:
+    """Walk the staged folder again after the copy. The folder is removed
+    after the move, so a path that appeared, went away or changed since the
+    first walk would be lost: raise StagedChanged and leave it staged."""
+    try:
+        again = walk_staged(staged)
+    except StagingTooLarge as exc:
+        raise StagedChanged("the staged folder grew past its limits") from exc
+    if _walk_shape(again) != _walk_shape(listing):
+        raise StagedChanged("the staged folder changed during the copy")
+
+
 def _drop_stale_new(root: PinnedDir) -> None:
     """Remove hidden folders of new artifacts older than TMP_MAX_AGE_S, left
     by a server that stopped while it built one."""
@@ -555,6 +572,7 @@ def _build_and_place(
                         continue
                     if not _unchanged_since(staged_dirs, parts, listed):
                         raise StagedChanged(relpath)
+            _check_walk_unchanged(staged, listing)
         finally:
             building.close()
         aside = None
@@ -592,7 +610,7 @@ def move_staged(project_path: Path, conversation_id: UUID, slug: str, *, drop_st
     servers left there. Returns the staged paths that were skipped: links,
     special and unreadable files, paths past the depth limit. Raises StagingTooLarge
     or StagingRefused for a refusal, SlugTaken when an artifact took the
-    slug, StagedChanged when the pod changed a file during the copy, and
+    slug, StagedChanged when the pod changed the staged folder during the copy, and
     TimeoutError or OSError for a failure; the staged folder then stays."""
     with opened_staging(project_path, conversation_id) as staging:
         if staging is None:

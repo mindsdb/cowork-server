@@ -70,6 +70,7 @@ def test_the_walk_skips_links_and_special_files_and_protected_names(tmp_path):
 
     assert sorted(listing.files) == ["data/x.csv", "index.html", "metadata.json"]
     assert sorted(listing.skipped) == ["latest.csv", "linked-dir", "pipe"]
+    assert listing.dirs == ["data"]
 
 
 @pytest.mark.parametrize("limit,make", [
