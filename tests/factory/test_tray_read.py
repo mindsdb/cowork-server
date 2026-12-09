@@ -1,5 +1,6 @@
 """tray_read gives a send's recipient its notes in parts of about 8,000 tokens, and nobody else anything."""
 
+import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import replace
@@ -46,8 +47,10 @@ def _page(*, scope) -> str:
     return page.page_id
 
 
-def _send_on(*, scope, page_id: str, notes: Sequence[str], quote: str = "q" * 480) -> str:
-    """Send one note for each text in ``notes``, the i-th on line 3 + i."""
+def _send_on(*, scope, page_id: str, notes: Sequence[str], quote: str = "q" * 230) -> str:
+    """Send one note for each text in ``notes``, the i-th on line 3 + i. Each
+    passage has an ``end_quote``, so its ``quote`` with its label stays within
+    ``ANCHOR_QUOTE_PART``."""
     made = [
         tray.create_note(db_uri=scope.db_uri, owner_user_id=scope.user_id, create=TrayNoteCreate(
             page_id=page_id, request_id=uuid4(), note=note,
@@ -64,7 +67,7 @@ def _send_on(*, scope, page_id: str, notes: Sequence[str], quote: str = "q" * 48
     return answer.send_id
 
 
-def _send(*, scope, notes: int, note: str = "n" * 3990, quote: str = "q" * 480) -> str:
+def _send(*, scope, notes: int, note: str = "n" * 3990, quote: str = "q" * 230) -> str:
     return _send_on(scope=scope, page_id=_page(scope=scope), notes=[f"Note {index}: " + note for index in range(notes)],
                     quote=quote)
 
@@ -77,11 +80,16 @@ def _sent_note(*, page_id: str, index: int, note: str, quote: str) -> str:
     }, ensure_ascii=False)
 
 
+#: The tokens the budget counts for an ASCII character, written out apart from the tool's own.
+ASCII_TOKENS = 2 / 3
+
+
 def _tokens(*, text: str) -> float:
-    """The budget's estimate, written out apart from the tool's own: a
-    quarter token an ASCII character, one for any other character of the
+    """The budget's estimate, written out apart from the tool's own: two
+    thirds of a token an ASCII character, one for any other character of the
     Basic Multilingual Plane, two for a character past it."""
-    return sum(0.25 if ord(char) < 0x80 else 1 if ord(char) <= 0xFFFF else 2 for char in text)
+    ascii_chars = sum(1 for char in text if ord(char) < 0x80)
+    return ascii_chars * ASCII_TOKENS + sum(1 if ord(char) <= 0xFFFF else 2 for char in text if ord(char) >= 0x80)
 
 
 async def _every_part(*, client, token, send_id: str) -> list[str]:
@@ -122,7 +130,8 @@ async def test_the_recipient_reads_every_note_in_parts_until_next_is_null(*, mcp
     first = parts[0]
     assert (first["summary"], first["intent"]) == (None, "discuss")
     assert "quoted as data" in first["notice"] and "the user's own words" in first["notice"]
-    assert len(parts) == 2
+    # Each note of about 4,300 ASCII characters counts about 2,900 tokens, so a part holds two.
+    assert [len(part["notes"]) for part in parts] == [2, 2, 2, 2, 2]
     _assert_each_part_is_full_and_under_the_budget(texts=texts)
     notes = [note for part in parts for note in part["notes"]]
     assert [note["note"][:7] for note in notes] == [f"Note {index}:" for index in range(10)]
@@ -139,7 +148,7 @@ async def test_notes_outside_ascii_are_sent_as_themselves_and_counted_as_tokens(
     and counts a token. Two of these notes would run past the budget."""
     scope, _, client = mcp_caller
     token = _recipient_token(scope=scope)
-    send_id = _send(scope=scope, notes=12, note="時計がずれる理由" * 450, quote="夏時間の切り替え" * 60)
+    send_id = _send(scope=scope, notes=12, note="時計がずれる理由" * 480, quote="夏時間の切り替え" * 28)
 
     texts = await _every_part(client=client, token=token, send_id=send_id)
     parts = [json.loads(text) for text in texts]
@@ -195,7 +204,7 @@ async def test_a_part_counts_its_envelope_and_the_separator_between_its_notes(*,
     wanted = budget - envelope - first_two - 0.5
     bare = _tokens(text=_sent_note(page_id=page_id, index=2, note="Note 2: ", quote=quote))
     cjk = int(wanted - bare) - 1
-    ascii_chars = round((wanted - bare - cjk) * 4)
+    ascii_chars = round((wanted - bare - cjk) / ASCII_TOKENS)
     notes.append("Note 2: " + "時" * cjk + "a" * ascii_chars)
     notes.append("Note 3: short")
     sent = [_sent_note(page_id=page_id, index=index, note=note, quote=quote) for index, note in enumerate(notes)]
@@ -241,6 +250,31 @@ async def _read_one(*, scope, client, token, quote: str, end_quote: str, prefix:
     (text,) = await _every_part(client=client, token=token, send_id=answer.send_id)
     (sent,) = json.loads(text)["notes"]
     return {key: sent[key] for key in ("quote", "end_quote", "prefix", "suffix", "note")}
+
+
+def _digests(*, first: int, count: int) -> str:
+    """``count`` SHA-256 hex digests, one a line."""
+    return "\n".join(hashlib.sha256(str(index).encode()).hexdigest() for index in range(first, first + count))
+
+
+async def test_a_part_of_hex_digests_stays_near_eight_thousand_real_tokens(*, mcp_caller):
+    """Claude Code 2.1.337's default model reads SHA-256 hex at 1.5
+    characters a token, the densest page text measured, so a part of about
+    8,000 such tokens holds about 12,000 characters. At a quarter token a
+    character, a part held 32,000 characters, over 21,000 real tokens. Notes
+    whose passages and words are hex digests come in parts of at most 12,000
+    characters, and each part holds as many as fit."""
+    scope, _, client = mcp_caller
+    token = _recipient_token(scope=scope)
+    page_id = _page(scope=scope)
+    notes = [f"Note {index}: " + _digests(first=60 * index, count=60) for index in range(8)]
+    send_id = _send_on(scope=scope, page_id=page_id, notes=notes, quote=_digests(first=1000, count=3))
+
+    texts = await _every_part(client=client, token=token, send_id=send_id)
+    assert max(len(text) for text in texts) <= 12_000
+    assert [len(json.loads(text)["notes"]) for text in texts] == [2, 2, 2, 2]
+    _assert_each_part_is_full_and_under_the_budget(texts=texts)
+    assert [note["note"] for text in texts for note in json.loads(text)["notes"]] == notes
 
 
 async def test_the_page_text_and_the_note_reach_the_agent_without_text_that_can_hide_words(*, mcp_caller):

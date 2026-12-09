@@ -1,6 +1,6 @@
-"""Desktop main's ``hooks_running`` and ``hooks_done`` reports (C20), and the drained turn's second
-prompt hook, replayed from round 13's live recordings r13-120x32-a on Claude Code 2.1.337 and round
-12's L1b. Claude Code queues Cowork's message only once the user's own UserPromptSubmit hooks for it
+"""Desktop main's ``hooks_running`` and ``hooks_done`` reports, and the drained turn's second prompt
+hook, replayed from the live recordings r13-120x32-a and o120x32-b on Claude Code 2.1.337. Claude Code
+queues Cowork's message only once the user's own UserPromptSubmit hooks for it
 end, so the running turn's tool step folds it into that turn only after the hooks row clears. While
 the row shows, the running turn's Stop drains it, and the drained turn's own Stop answers the send.
 Times count milliseconds from each recording's start."""
@@ -248,7 +248,7 @@ def test_the_users_identical_prompt_a_second_after_an_esc_drain_queues_under_the
 ):
     """The reentry timeline with the user's Up and Enter a person's second
     later: the Esc's Interrupt at 3129 ms drained SIX into a drained turn,
-    and the user's identical SIX came 1074 ms later, as in round 12's L1b.
+    and the user's identical SIX came 1074 ms later, as in o120x32-b.
     It queues under the drained turn, so the drained turn's Stop at 9000 ms
     drains it and the writer still works, until its own Stop at 15000 ms."""
     _page_id, capability = writer
@@ -271,7 +271,7 @@ def test_the_users_identical_prompt_a_second_after_an_esc_drain_queues_under_the
 def test_the_users_identical_prompt_under_a_drained_turn_is_no_second_prompt_hook(
     *, factory_home, library_api, writer, reentry_ms,
 ):
-    """Round 12's L1b (o120x32-b): the running turn's Stop at 4809 ms drained
+    """Live o120x32-b: the running turn's Stop at 4809 ms drained
     the user's SNOW, and the user entered SNOW again at 5883 ms, which queued
     under the drained turn. A Stop's drain never fires a prompt hook again,
     so it queues there even 300 ms after the Stop, at 5109 ms. The drained

@@ -502,8 +502,11 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
             # of that end, as when End agent cancels an engine turn, so one End
             # counts once. An Esc before the end still counts when its report
             # arrives after the end. A turn Stop already recorded counts once too.
+            # An abort Claude Code pins on the system or the session is no
+            # intervention of the user's (``TurnEndedData.by_user``).
             if (
-                event.data.reason == "interrupt" and (record.ended_at is None or at < record.ended_at)
+                event.data.reason == "interrupt" and event.data.by_user is not False
+                and (record.ended_at is None or at < record.ended_at)
                 and not _already_stopped(session=session, session_id=session_id, turn_index=event.data.turn_index)
             ):
                 _add_intervention(

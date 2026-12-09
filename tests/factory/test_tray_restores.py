@@ -1,5 +1,5 @@
-"""Desktop main's ``restored`` reports (C11), replayed from round 10's and round 11's live recordings:
-Claude Code puts Cowork's message back in the writer's input box with no key at all when the user's
+"""Desktop main's ``restored`` reports, replayed from live recordings on Claude Code 2.1.337, which
+each test names: Claude Code puts Cowork's message back in the writer's input box with no key at all when the user's
 UserPromptSubmit hook blocks the prompt, and an Esc in the first tens of milliseconds after Enter can
 land before the prompt's hook starts. Desktop main reports each restore at the time its mirror first
 drew it, so the send returns, its turn ends, and only a prompt whose hook started after the draw reads
@@ -237,7 +237,7 @@ def test_the_interrupt_after_a_landing_restored_end_is_kept_historical(*, factor
 
 @pytest.mark.parametrize("order", ["key_first", "hook_first"])
 def test_a_kept_key_never_returns_a_prompt_whose_hook_started_after_it(*, factory_home, library_api, writer, order):
-    """Round 10's landed probe A: a key with no evidence 50 ms after Cowork's
+    """Live on Claude Code 2.1.337: a key with no evidence 50 ms after Cowork's
     Enter is kept for the prompt that reads the send. The prompt that comes
     is the user's own submit, whose hook started 2.9 s after the key, so it
     reads the send and its notes leave the tray once, whether the key's
@@ -517,8 +517,10 @@ def test_a_returned_send_stays_watched_until_its_writers_launch_ends(*, factory_
     drawn = entered + timedelta(milliseconds=120)
     returned = _take_back(library_api=library_api, send_id=send_id, at=drawn, evidence="restored").json()
     assert _watched(library_api=library_api, page_id=page_id) == [(send_id, "returned", False)]
-    # The Sent tab never lists it: its notes are back in the tray.
-    assert sends(client=library_api, page_id=page_id, open=False) == []
+    # The Sent tab lists it with its reason while its note is back in the tray.
+    assert [(row["send_id"], row["reason"]) for row in sends(client=library_api, page_id=page_id, open=False)] == [
+        (send_id, "taken_back"),
+    ]
 
     if how == "end_agent":
         end_session(db_uri=factory_home.db_uri, session_id=WRITER)

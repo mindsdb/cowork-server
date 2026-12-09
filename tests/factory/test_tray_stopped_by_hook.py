@@ -1,7 +1,7 @@
-"""Desktop main's ``stopped`` reports (C15), replayed from round 11's live recording s120x32-a on
-Claude Code 2.1.337: the user's UserPromptSubmit hook answers ``{"continue": false}`` for Cowork's
+"""Desktop main's ``stopped`` reports, replayed from the live recording s120x32-a on Claude Code
+2.1.337: the user's UserPromptSubmit hook answers ``{"continue": false}`` for Cowork's
 message, and Claude Code draws "Operation stopped by hook" for it, runs nothing of the prompt and fires
-no Stop for it. Claude Code keeps the stopped prompt in the writer's conversation (round 12's live L1:
+no Stop for it. Claude Code keeps the stopped prompt in the writer's conversation (live on 2.1.337,
 the writer answered the next prompt with the stopped message's codeword), so the send returns with
 ``stopped_by_hook``, closes for good, drops its reply, and its reading turn ends."""
 
@@ -137,7 +137,7 @@ def test_the_users_resubmit_after_a_stop_reads_nothing_and_its_stop_row_only_end
     the user submitted it again from the box's history 3 s later. That
     prompt reads nothing, so the notes stay in the tray (the writer may get
     them twice). The hook stops it again, and desktop main, which keeps
-    reporting a closed send's prompt (C21), reports the second stop row: the
+    reporting a closed send's prompt, reports the second stop row: the
     send stays as it is, the resubmitted prompt's turn ends, and the end is
     published. A retried report of the first stop row changes nothing."""
     page_id, capability = writer

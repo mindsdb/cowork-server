@@ -7,6 +7,7 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -268,23 +269,44 @@ def test_a_save_in_the_reading_turn_answers_the_send_with_its_version(*, factory
     assert (stored.state, stored.answered_version, stored.reply) == ("answered", saved.version, "Rewrote the paragraph.")
 
 
-@pytest.mark.parametrize("working", [True, False])
+def _page_file(*, factory_home, page_id: str) -> Path:
+    """The page's file, where the writer's Edit tool writes it."""
+    page = library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
+    return factory_home.home / "library" / page.project_id / page.path
+
+
+def _edit_step(
+    *, capability, path: Path, prompt_id: str = "p-1", succeeded: bool = True, tool_name: str = "Edit",
+    received_at: datetime | None = None,
+) -> None:
+    """The writer's Edit tool call on ``path``, as Claude Code's PostToolUse,
+    or its PostToolUseFailure when the call failed."""
+    fields = dict(
+        tool_name=tool_name, tool_use_id="toolu-edit", prompt_id=prompt_id, received_at=received_at,
+        tool_input={"file_path": str(path), "old_string": "The clock drifts.", "new_string": "Mondays run late."},
+    )
+    if succeeded:
+        hook(capability=capability, kind="PostToolUse", tool_response={"filePath": str(path)}, **fields)
+    else:
+        hook(capability=capability, kind="PostToolUseFailure", error="String to replace not found in file.",
+             **fields)
+
+
 def test_the_writers_own_edit_of_the_page_file_in_the_reading_turn_answers_the_send(
-    *, factory_home, library_api, writer, working,
+    *, factory_home, library_api, writer,
 ):
     """The writer answered with its Edit tool, which saves no version of its
-    own: the outside edit is kept as a version and answers the send when the
-    writer is the project's one working session. An edit while no session
-    works names no writer and answers nothing."""
+    own: the outside edit is kept as a version and answers the send, since
+    the reading turn holds the writer's Edit step on the page's file."""
     page_id, capability = writer
     answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
     hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
-    set_state(db_uri=factory_home.db_uri, state="working" if working else "idle")
-    page = library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
-    (factory_home.home / "library" / page.project_id / page.path).write_text("# Clock test\n\nMondays run late.\n")
+    path = _page_file(factory_home=factory_home, page_id=page_id)
+    _edit_step(capability=capability, path=path)
+    path.write_text("# Clock test\n\nMondays run late.\n")
     assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page_id) == "kept"
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
-    assert (stored.state, stored.answered_version) == (("answered", 2) if working else ("read", None))
+    assert (stored.state, stored.answered_version) == ("answered", 2)
 
 
 @contextmanager
@@ -326,15 +348,17 @@ def test_an_outside_edit_answers_a_send_only_when_it_lands_inside_the_reading_tu
     *, factory_home, library_api, writer, prompt_after,
 ):
     """An edit of the page file kept before the reading prompt came can't be
-    the writer's answer, even though the turn is open when the hook lands."""
+    the writer's answer, even though the turn is open when the hook lands
+    and the writer's Edit step on the file came with the edit."""
     page_id, capability = writer
     answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
     received = datetime.now(UTC) + (timedelta(seconds=30) if prompt_after else timedelta())
     hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1",
          received_at=received)
     set_state(db_uri=factory_home.db_uri, state="working")
-    page = library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
-    (factory_home.home / "library" / page.project_id / page.path).write_text("# Clock test\n\nMondays run late.\n")
+    path = _page_file(factory_home=factory_home, page_id=page_id)
+    _edit_step(capability=capability, path=path)
+    path.write_text("# Clock test\n\nMondays run late.\n")
     assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page_id) == "kept"
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
     assert (stored.state, stored.answered_version) == (("read", None) if prompt_after else ("answered", 2))
@@ -1431,6 +1455,8 @@ def _returned_undelivered(*, factory_home, library_api, page_id: str, send_id: s
     assert (stored.state, stored.reason, stored.reading_turn_index, stored.reading_prompt_id, stored.read_at) == (
         "returned", "not_delivered", None, None, None,
     )
+    # Its delivery and the hooks row desktop main reported after Cowork's Enter go too.
+    assert (stored.entered_at, stored.hooks_running_at, stored.hooks_done_at) == (None, None, None)
     assert len(tray_notes(client=library_api, page_id=page_id)) == 1
     assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "returned", "not_delivered", "sidecar")
 
@@ -1476,6 +1502,11 @@ def test_the_launchs_end_returns_a_send_whose_queued_prompt_never_drained(
     answer = _working_send(factory_home=factory_home, library_api=library_api, page_id=page_id,
                            capability=capability, at=datetime.now(UTC))
     hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    for result in ("hooks_running", "hooks_done"):
+        reported = library_api.post(_delivery(send_id=answer["send_id"]), headers=MAIN, json={
+            "result": result, "at": datetime.now(UTC).isoformat(),
+        })
+        assert reported.status_code == 200, reported.text
     kind = _end_launch(factory_home=factory_home, how=how)
     assert _stored_at(factory_home=factory_home, kind=kind) is not None
     if how == "process_crash":
@@ -1755,6 +1786,8 @@ def test_a_typed_send_no_prompt_holds_returns_once_the_sending_timeout_passes(
     with write_transaction(db_uri=factory_home.db_uri) as session:
         row = session.get(LibraryTraySendRow, answer["send_id"])
         row.updated_at = datetime.now(UTC) - timedelta(seconds=seconds)
+        # Desktop main saw the hooks row draw after Cowork's Enter.
+        row.hooks_running_at = datetime.now(UTC) - timedelta(seconds=seconds)
         session.add(row)
     sends(client=library_api, page_id=page_id)
     if seconds < TRAY_SENDING_TIMEOUT.total_seconds():
@@ -2002,10 +2035,14 @@ def _save(*, factory_home, version: int = 2) -> None:
 
 
 @pytest.mark.parametrize("prompt_lands", ["before_the_drain", "after_the_drain"])
-def test_a_save_between_the_queued_prompt_and_its_drain_answers_the_send(
+def test_a_save_between_the_queued_prompt_and_its_drain_leaves_the_send_read(
     *, factory_home, library_api, writer, prompt_lands,
 ):
-    """A save stores the time it happened, so the prompt comes just before it."""
+    """No tool step folded the queued prompt into the running turn, so its
+    notes reach the writer only in the drained turn, which starts at the
+    drain. A save before the drain came in the turn the prompt queued under,
+    so it answers nothing. A save stores the time it happened, so the prompt
+    comes just before it."""
     page_id, capability = writer
     answer = _working_send(factory_home=factory_home, library_api=library_api, page_id=page_id,
                            capability=capability, at=datetime.now(UTC))
@@ -2025,11 +2062,9 @@ def test_a_save_between_the_queued_prompt_and_its_drain_answers_the_send(
         queue()
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
     assert (stored.state, stored.read_at, stored.answered_version, stored.answered_at, stored.updated_at) == (
-        "answered", drained, 2, drained, drained,
+        "read", drained, None, None, drained,
     )
-    assert [event[1] for event in tray_events(db_uri=factory_home.db_uri)] == [
-        "sending", "next_step", "read", "answered",
-    ]
+    assert [event[1] for event in tray_events(db_uri=factory_home.db_uri)] == ["sending", "next_step", "read"]
 
 
 def test_a_save_after_the_reading_turn_ended_leaves_a_send_a_late_prompt_hook_reads(
@@ -2055,17 +2090,25 @@ def test_a_save_after_the_reading_turn_ended_leaves_a_send_a_late_prompt_hook_re
     assert (stored.state, stored.read_at, stored.answered_version) == ("read", ended, None)
 
 
-def test_the_newest_save_between_the_queued_prompt_and_its_drain_answers_the_send(*, factory_home, library_api, writer):
+def test_the_newest_save_of_the_drained_turn_answers_a_send_whose_prompt_hook_lands_after_it(
+    *, factory_home, library_api, writer,
+):
+    """The queued prompt's hook stalled past the drain and past two saves the
+    drained turn made, so no join saw the send read while they came. The
+    prompt's own join reads it at the drain and answers it with the newer."""
     page_id, capability = writer
     answer = _working_send(factory_home=factory_home, library_api=library_api, page_id=page_id,
                            capability=capability, at=datetime.now(UTC))
-    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    prompted = datetime.now(UTC)
+    drained = prompted + timedelta(milliseconds=1)
+    hook(capability=capability, kind="Stop", last_assistant_message="Summarized.", prompt_id="p-1",
+         received_at=drained)
     _save(factory_home=factory_home, version=2)
     _save(factory_home=factory_home, version=3)
-    hook(capability=capability, kind="Stop", last_assistant_message="Summarized.", prompt_id="p-1",
-         received_at=datetime.now(UTC) + timedelta(seconds=5))
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1",
+         received_at=prompted)
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
-    assert (stored.state, stored.answered_version) == ("answered", 3)
+    assert (stored.state, stored.read_at, stored.answered_version) == ("answered", drained, 3)
 
 
 def test_a_save_before_the_queued_prompt_leaves_the_send_read(*, factory_home, library_api, writer):

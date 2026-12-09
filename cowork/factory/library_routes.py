@@ -86,7 +86,7 @@ def library_owner() -> str:
     return owner
 
 
-def _refuse_without_handoff(request: Request) -> None:
+def refuse_without_handoff(request: Request) -> None:
     """Refuse a window-only route outside a desktop launch, where WindowProof
     has no handoff to validate."""
     if app_secret.held_handoff() is None:
@@ -134,14 +134,14 @@ def _action_errors():
 
 @router.post("/actions", dependencies=[Depends(require(WindowProof))])
 def act_on_library_pages(request: Request, action: LibraryActionRequest) -> LibraryActionResult:
-    _refuse_without_handoff(request)
+    refuse_without_handoff(request)
     with _action_errors():
         return apply_action(db_uri=get_app_settings().database.uri, owner=library_owner(), request=action)
 
 
 @router.post("/actions/{action_id}/undo", dependencies=[Depends(require(WindowProof))])
 def undo_library_action(request: Request, action_id: UUID, undo: LibraryUndoRequest) -> LibraryActionResult:
-    _refuse_without_handoff(request)
+    refuse_without_handoff(request)
     with _action_errors():
         return undo_action(
             db_uri=get_app_settings().database.uri, owner=library_owner(), project=undo.project_id, action_id=action_id,
@@ -179,7 +179,7 @@ def read_library_page_versions(page_id: str) -> PageVersionList:
 )
 def restore_library_page_version(request: Request, page_id: str, version: int, restore: PageRestore) -> PageWriteResult:
     # A restore saves a version as the user, so it comes only from Cowork's window.
-    _refuse_without_handoff(request)
+    refuse_without_handoff(request)
     try:
         with _page_or_404():
             return restore_page_version(
@@ -195,7 +195,7 @@ def restore_library_page_version(request: Request, page_id: str, version: int, r
 @router.delete("/{page_id}", status_code=204, dependencies=[Depends(require(WindowProof))])
 def move_library_page_to_trash(request: Request, page_id: str) -> Response:
     # Moving a page toward the purge deletes the user's records, so only Cowork's window may.
-    _refuse_without_handoff(request)
+    refuse_without_handoff(request)
     try:
         with _page_or_404():
             trash_page(db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id)
@@ -206,7 +206,7 @@ def move_library_page_to_trash(request: Request, page_id: str) -> Response:
 
 @router.post("/{page_id}/restore", status_code=204, dependencies=[Depends(require(WindowProof))])
 def restore_library_page_from_trash(request: Request, page_id: str) -> Response:
-    _refuse_without_handoff(request)
+    refuse_without_handoff(request)
     with _page_or_404():
         restore_trashed_page(db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id)
     return Response(status_code=204)
@@ -215,7 +215,7 @@ def restore_library_page_from_trash(request: Request, page_id: str) -> Response:
 @router.post("/{page_id}/file", status_code=204, dependencies=[Depends(require(WindowProof))])
 def restore_library_page_file(request: Request, page_id: str, restore: FileRestore | None = None) -> Response:
     # Writes over the page's file for the user, so only Cowork's window may.
-    _refuse_without_handoff(request)
+    refuse_without_handoff(request)
     try:
         with _page_or_404():
             restore_page_file(
@@ -228,7 +228,7 @@ def restore_library_page_file(request: Request, page_id: str, restore: FileResto
 
 
 def _mark_page(request: Request, page_id: str, opened_version: int | None) -> Response:
-    _refuse_without_handoff(request)
+    refuse_without_handoff(request)
     with _page_or_404():
         set_page_read_state(
             db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id,
@@ -250,7 +250,7 @@ def mark_page_unread(request: Request, page_id: str) -> Response:
 def signed_in_owner(
     request: Request, signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER),
 ) -> str:
-    _refuse_without_handoff(request)
+    refuse_without_handoff(request)
     if signed_in != "1" or tenant_scope_required():
         raise HTTPException(status_code=401, detail="signed_in_account_required")
     return library_owner()

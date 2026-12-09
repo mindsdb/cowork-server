@@ -1189,6 +1189,10 @@ class LibraryTraySendRow(FactoryModel, table=True):
     #: ``idle`` or ``working`` on a send that answered ``to_type``.
     writer_state: str | None = None
     inline: bool
+    #: The notes the send carried when it was made. A note the user removes
+    #: from the tray later takes its ``library_tray_send_notes`` row with it,
+    #: so this count, not those rows, says how many notes the send carried.
+    note_count: int
     #: Each part of the typed message: its kind, its text and its code-point offset.
     parts: list[dict[str, Any]] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
     #: The message's span labels, in code points from the message's start.

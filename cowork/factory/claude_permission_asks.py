@@ -308,6 +308,10 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
     elif isinstance(payload, Notification) and payload.notification_type == "elicitation_response":
         matched = _response_target(rows, payload)
 
+    # The grace counts from when the hook's shim started, which Claude Code
+    # runs as it fires the hook, a prompt's at its Enter, so a hook the relay
+    # delivered late still reads as fired before a dialog it raced.
+    began = hook.relay_started_at() or hook.received_at
     closed = []
     for row in rows:
         # A hook received before the reservation cannot confirm the window's answer.
@@ -332,8 +336,8 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
                 _interrupted(row)
             if sent:
                 reason = "Answer source unconfirmed"
-        elif (isinstance(payload, UserPromptSubmit) and _writers_own(row) and not _question(row)
-              and row.opened_at <= hook.received_at - _PROMPT_GRACE):
+        elif (isinstance(payload, UserPromptSubmit) and payload.agent_id is None and _writers_own(row)
+              and not _question(row) and row.opened_at <= began - _PROMPT_GRACE):
             # The user can't submit a prompt while a dialog has focus, so a
             # dialog of the writer's own opened well before the prompt is
             # closed. A prompt the user queued while the dialog's own hook was
@@ -341,11 +345,14 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
             # plan's dialog draws after its hook (``_question``). Claude Code's
             # payload doesn't tell the user's prompt from a task notification's,
             # which can start the writer's turn while a teammate's dialog is on
-            # screen, so a teammate's dialog stays open.
+            # screen, so a teammate's dialog stays open. A prompt that names an
+            # agent starts that agent's turn, which a teammate's message can
+            # start while the writer's dialog is on screen, so it closes none,
+            # as desktop main's closesDialog reads it.
             if sent:
                 reason = "Answer source unconfirmed"
         elif (isinstance(payload, Notification) and payload.notification_type == _IDLE_NOTICE
-              and row.hook_match["origin"] == _WORKER_NOTICE and row.opened_at <= hook.received_at - _PROMPT_GRACE):
+              and row.hook_match["origin"] == _WORKER_NOTICE and row.opened_at <= began - _PROMPT_GRACE):
             # Claude Code sends its idle reminder only while no dialog is on
             # screen. A teammate in its own pane asks through its
             # notification and sends no hook of its own that closes the

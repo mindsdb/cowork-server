@@ -9,7 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
-from cowork.factory import contract, hook_inputs, tray_contracts
+from cowork.factory import ask_records, contract, hook_inputs, tray, tray_contracts
 from cowork.factory.events import TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
 
@@ -92,6 +92,9 @@ def test_the_mirrored_tray_values():
     assert contract.TRAY_RECENT_PROMPTS == 20
     assert contract.DIALOG_PROMPT_GRACE_SECONDS == 2
     assert contract.TRAY_DRAIN_MARGIN_SECONDS == 2
+    assert contract.TRAY_SENDING_TIMEOUT_SECONDS == 120
+    # The tray's sweep returns a lost send on the mirrored clock.
+    assert tray.TRAY_SENDING_TIMEOUT == timedelta(seconds=contract.TRAY_SENDING_TIMEOUT_SECONDS)
 
 
 def test_the_tray_literals_and_bodies():
@@ -118,6 +121,8 @@ def test_the_tray_literals_and_bodies():
         "delivery_pending", "page_check_failed", "invalid_argument",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
+    # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
+    assert get_args(tray_contracts.TrayWriterHarness) == get_args(ask_records.Harness)
     assert get_args(tray_contracts.TrayDeliveryResult) == (
         "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done",
     )

@@ -119,13 +119,15 @@ def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpene
                 effort=stop_effort_level(payload=payload),
             ))
         case hook_inputs.Interrupt():
-            # The user's Esc or Ctrl+C ended the turn, which fires no Stop. A
-            # user stop is the user's own key in the terminal on a running
-            # turn, as desktop main's claimStopKey reads it: not a client's
-            # interrupt, and not an Esc that rejected a dialog.
+            # An aborted turn ended, which fires no Stop. A user stop is the
+            # user's own key in the terminal on a running turn, as desktop
+            # main's claimStopKey reads it: not a client's interrupt, and not
+            # an Esc that rejected a dialog. Any abort Claude Code pins on the
+            # user is the user's intervention, a client's stop included.
             user_stop = payload.source == "user" and payload.via != "client" and payload.reason == "stop"
             return events.TurnEnded(**envelope, data=events.TurnEndedData(
-                turn_index=turn_index, reason="interrupt", user_stop=user_stop,
+                turn_index=turn_index, reason="interrupt", user_stop=user_stop, by_user=payload.source == "user",
+                hook_started_at=hook.relay_started_at(),
             ))
         case hook_inputs.PostToolUse() | hook_inputs.PostToolUseFailure():
             return events.ToolUsed(**envelope, data=_tool_data(payload=payload))

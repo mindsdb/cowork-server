@@ -62,13 +62,13 @@ itself is stored cut, as before.
 
 import logging
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from operator import attrgetter
 from typing import NamedTuple
 
-from sqlalchemy import ColumnElement, and_, func, or_, true
+from sqlalchemy import ColumnElement, and_, or_, true
 from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import redact_text
@@ -104,7 +104,6 @@ from cowork.factory.tray_turns import (
     PendingEnd,
     PendingPrompt,
     Place,
-    PromptQueue,
     launch_of,
     placed_after,
     stored_prompt_digest,
@@ -151,12 +150,6 @@ def closed_for_good(*, send: LibraryTraySendRow, launch: FactoryEventRow | None,
     return launch is None or not active or send.taken_back_at is None or send.taken_back_at < launch.at
 
 
-def note_count(*, session: Session, send_id: str) -> int:
-    return session.exec(
-        select(func.count()).select_from(LibraryTraySendNoteRow).where(LibraryTraySendNoteRow.send_id == send_id)
-    ).one()
-
-
 def send_changed(
     *, session: Session, send: LibraryTraySendRow, source: EventSource, at: datetime | None = None,
 ) -> TraySendChanged:
@@ -167,7 +160,7 @@ def send_changed(
         harness=send.harness, work_item_id=send.work_item_id, source=source, at=at or send.updated_at,
         data=TraySendChangedData(
             send_id=send.send_id, page_id=send.page_id, state=send.state, reason=send.reason,
-            note_count=note_count(session=session, send_id=send.send_id),
+            note_count=send.note_count,
         ),
     )
 
@@ -262,20 +255,35 @@ def taken_back_before_relay(*, send: LibraryTraySendRow, key: datetime | None, b
     )
 
 
-def _prompt_queue(*, session: Session, started: TurnStarted, at: datetime) -> PromptQueue:
+class _PendingQueue(NamedTuple):
+    """``LaunchTurns.place`` of a prompt the stream is about to store, and
+    the turn end that drained it into a drained turn (``LaunchTurns.drain``)."""
+
+    queued: bool
+    drained_at: datetime | None
+    ended_at: datetime | None = None
+    drain: Place | None = None
+
+
+def _prompt_queue(*, session: Session, started: TurnStarted, at: datetime) -> _PendingQueue:
     """Whether Claude Code queued the prompt ``started`` holds, which isn't
     stored yet, under a running turn of the writer's newest launch, and when
     a turn end stored before it drained that queue."""
     assert started.session_id is not None
     launch = launch_of(session=session, session_id=started.session_id, seq=UNSTORED_SEQ)
     if launch is None:
-        return PromptQueue(queued=False, drained_at=None)
+        return _PendingQueue(queued=False, drained_at=None)
     stored = bounded_data(event=started)
     prompt = PendingPrompt(
         place=Place(at=at, seq=UNSTORED_SEQ), turn_index=started.data.turn_index, prompt_id=started.prompt_id,
-        digest=stored_prompt_digest(data=stored),
+        digest=stored_prompt_digest(data=stored), started_at=started.data.hook_started_at,
     )
-    return LaunchTurns(session=session, launch=launch, prompt=prompt).place(turn_index=started.data.turn_index)
+    turns = LaunchTurns(session=session, launch=launch, prompt=prompt)
+    queue = turns.place(turn_index=started.data.turn_index)
+    return _PendingQueue(
+        queued=queue.queued, drained_at=queue.drained_at, ended_at=queue.ended_at,
+        drain=turns.drain(turn_index=started.data.turn_index),
+    )
 
 
 def _named_sends(*, session: Session, started: TurnStarted, prompt: str) -> Sequence[LibraryTraySendRow]:
@@ -302,7 +310,7 @@ def _read(
     at = started.at or datetime.now(UTC)
     began = prompt_began(at=at, hook_started_at=started.data.hook_started_at)
     relay_began = None if started.data.hook_started_at is None else began
-    queue: PromptQueue | None = None
+    queue: _PendingQueue | None = None
     labels: list[PromptSpan] = []
     changes: list[FactoryEvent] = []
     restored: TurnEnded | None = None
@@ -383,8 +391,8 @@ def _read(
             changes.append(send_changed(session=session, send=send, source="sidecar"))
         if queue.drained_at is not None:
             changes.extend(_answer_with_save(
-                session=session, send=send, prompt=Place(at=at, seq=UNSTORED_SEQ), drained=queue.drained_at,
-                until=queue.ended_at,
+                session=session, send=send, after=queue.drain or Place(at=at, seq=UNSTORED_SEQ),
+                drained=queue.drained_at, until=queue.ended_at,
             ))
     if restored is not None:
         changes.append(restored)
@@ -420,12 +428,27 @@ def _replied_turns(*, session: Session, ended: TurnEnded) -> frozenset[int]:
     return turns.replied_at(place=place) | turns.list_closed(prompt_id=ended.prompt_id)
 
 
-def _reply(*, ended: TurnEnded) -> str | None:
-    """The reply ``ended`` carries, when the turn stopped with one."""
-    if ended.data.reason != "stop":
+def _stop_reply(*, data: Mapping[str, object]) -> str | None:
+    """The reply a turn end's stored ``data`` carries, when the turn stopped with one."""
+    if data.get("reason") != "stop":
         return None
-    reply = bounded_data(event=ended).get("reply")
+    reply = data.get("reply")
     return reply if isinstance(reply, str) and reply.strip() else None
+
+
+def _reply(*, ended: TurnEnded) -> str | None:
+    """The reply ``ended`` carries, as the stream stores it, when the turn stopped with one."""
+    return None if ended.data.reason != "stop" else _stop_reply(data=bounded_data(event=ended))
+
+
+def _stored_reply(*, session: Session, end: Place) -> tuple[str, datetime] | None:
+    """The reply of the stored turn end at ``end``, and its time, when the
+    turn stopped with one. A ``stopped`` event carries none."""
+    row = session.get(FactoryEventRow, end.seq)
+    if row is None or row.kind != "turn.ended" or not isinstance(row.data, dict):
+        return None
+    reply = _stop_reply(data=row.data)
+    return None if reply is None else (reply, row.at)
 
 
 def answered_sends(*, session: Session, ended: TurnEnded) -> list[LibraryTraySendRow]:
@@ -440,45 +463,45 @@ def answered_sends(*, session: Session, ended: TurnEnded) -> list[LibraryTraySen
     return [send for send in sends if send.reading_turn_index in reading]
 
 
-def _answer(
-    *, session: Session, ended: TurnEnded, sends: Sequence[LibraryTraySendRow] | None = None,
-) -> list[TraySendChanged]:
-    """Answer with the reply of ``ended`` each of ``sends``, or by default
-    each read send whose reading turn ``ended`` ends."""
+def _answer(*, session: Session, ended: TurnEnded) -> list[TraySendChanged]:
+    """Answer with the reply of ``ended`` each read send whose reading turn ``ended`` ends."""
     reply = _reply(ended=ended)
     if reply is None:
         return []
-    if sends is None:
-        sends = answered_sends(session=session, ended=ended)
+    return _answer_with_reply(
+        session=session, sends=answered_sends(session=session, ended=ended), reply=reply,
+        at=ended.at or datetime.now(UTC),
+    )
+
+
+def _answer_with_reply(
+    *, session: Session, sends: Sequence[LibraryTraySendRow], reply: str, at: datetime,
+) -> list[TraySendChanged]:
+    """Answer each of ``sends`` with ``reply``, the reply of a turn end at ``at``."""
     changes = []
     for send in sends:
         if send.reply == reply:
             continue
         send.state = "answered"
         send.reply = reply
-        send.updated_at = ended.at or datetime.now(UTC)
-        send.answered_at = send.answered_at or send.updated_at
+        send.updated_at = at
+        send.answered_at = send.answered_at or at
         session.add(send)
         changes.append(send_changed(session=session, send=send, source="sidecar"))
     return changes
 
 
-def return_taken_back(
-    *, session: Session, send: LibraryTraySendRow, taken_at: datetime, evidence: TrayTakeBackEvidence | None,
-    reason: TrayReason = "taken_back",
-) -> None:
-    """Return ``send`` to the tray as taken back by the user's key at
-    ``taken_at``, with what the screen showed at the key, ``evidence``, for
-    ``reason``: ``taken_back``, or ``stopped_by_hook`` when the user's hook
-    stopped the prompt, which closes the send for good. A prompt that reads
-    it later is the user's own submit, not Cowork's Enter, so the send drops
-    its reply and the hooks row desktop main reported after Cowork's Enter.
-    A return that may still read closes the writer's oldest such sends past
-    ``TRAY_REOPENABLE_KEPT`` for good."""
+def return_send(*, send: LibraryTraySendRow, reason: TrayReason, at: datetime) -> None:
+    """Return ``send`` to the tray for ``reason`` at ``at``, so its notes come
+    back. A prompt that reads it later is the user's own submit, not Cowork's
+    Enter, so the send drops its delivery (``entered_at``), its reading turn
+    and read time, its reply and answer, and the hooks row desktop main
+    reported after Cowork's Enter. Back to tray (``tray.take_back_send``)
+    keeps its own code: it keeps the send's reading turn and an answered
+    send's reply."""
     send.state = "returned"
     send.reason = reason
-    send.taken_back_at = taken_at
-    send.taken_back_evidence = evidence
+    send.updated_at = at
     send.entered_at = None
     send.read_at = None
     send.reading_turn_index = None
@@ -488,6 +511,21 @@ def return_taken_back(
     send.answered_version = None
     send.hooks_running_at = None
     send.hooks_done_at = None
+
+
+def return_taken_back(
+    *, session: Session, send: LibraryTraySendRow, taken_at: datetime, evidence: TrayTakeBackEvidence | None,
+    reason: TrayReason = "taken_back",
+) -> None:
+    """Return ``send`` to the tray as taken back by the user's key at
+    ``taken_at``, with what the screen showed at the key, ``evidence``, for
+    ``reason``: ``taken_back``, or ``stopped_by_hook`` when the user's hook
+    stopped the prompt, which closes the send for good (``return_send``). A
+    return that may still read closes the writer's oldest such sends past
+    ``TRAY_REOPENABLE_KEPT`` for good."""
+    return_send(send=send, reason=reason, at=taken_at)
+    send.taken_back_at = taken_at
+    send.taken_back_evidence = evidence
     session.add(send)
     if reason in TRAY_REOPENABLE_REASONS:
         _close_surplus_returns(session=session, send=send)
@@ -641,6 +679,12 @@ class ReadingPrompt(NamedTuple):
     #: When Cowork's relay started the prompt's hook, never after ``place``;
     #: None when the relay sent no start.
     began: datetime | None = None
+    #: The turn end that drained the prompt into a drained turn, which
+    #: starts there (``LaunchTurns.drain``).
+    drain: Place | None = None
+    #: The turn end that ended the reading turn as its own
+    #: (``LaunchTurns.own_end``).
+    end: Place | None = None
 
 
 def reading_prompt(
@@ -659,28 +703,34 @@ def reading_prompt(
     launch = launch_of(session=session, session_id=send.session_id, seq=before)
     if launch is None or launch.seq > prompt.seq:
         return ReadingPrompt(place=place, queued=True, drained_at=None, began=began)
-    queue = LaunchTurns(session=session, launch=launch).place(turn_index=send.reading_turn_index)
+    turns = LaunchTurns(session=session, launch=launch)
+    queue = turns.place(turn_index=send.reading_turn_index)
     return ReadingPrompt(
         place=place, queued=queue.queued, drained_at=queue.drained_at if queue.queued else prompt.at,
-        ended_at=queue.ended_at, began=began,
+        ended_at=queue.ended_at, began=began, drain=turns.drain(turn_index=send.reading_turn_index),
+        end=turns.own_end(turn_index=send.reading_turn_index),
     )
 
 
 def _answer_with_save(
-    *, session: Session, send: LibraryTraySendRow, prompt: Place, drained: datetime, until: datetime | None,
+    *, session: Session, send: LibraryTraySendRow, after: Place, drained: datetime, until: datetime | None,
 ) -> list[TraySendChanged]:
     """Answer a send read at a drain with the newest version of its page the
-    recipient saved after the prompt and by the end of its reading turn,
-    ``until``, or since the prompt while that turn runs, as a save in the
-    reading turn answers a send read at its prompt. A save before the drain
-    came in the turn the prompt queued under."""
+    recipient saved in the reading turn: after ``after`` and by the end of
+    that turn, ``until``, or since ``after`` while it runs, as a save in the
+    reading turn answers a send read at its prompt. ``after`` is the drain
+    when Claude Code ran the prompt in a drained turn, which starts there: a
+    save before it came in the turn the prompt queued under, whose notes
+    the writer did not hold yet. It is the prompt when a tool step folded
+    the prompt into the running turn, which holds its notes from that
+    step."""
     if send.state != "read":
         return []
     data = col(FactoryEventRow.data)
     saved = session.exec(select(data["version"].as_integer()).where(
         FactoryEventRow.session_id == send.session_id, FactoryEventRow.user_id == send.owner_user_id,
         FactoryEventRow.project_id == send.project_id, FactoryEventRow.kind == "report.written",
-        data["page_id"].as_string() == send.page_id, placed_after(place=prompt),
+        data["page_id"].as_string() == send.page_id, placed_after(place=after),
         true() if until is None else col(FactoryEventRow.at) <= until,
     ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
     if saved is None:
@@ -696,12 +746,8 @@ def _answer_with_save(
 def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEventRow) -> None:
     """At a turn end of the recipient's, stored as ``row``, read each
     ``next_step`` send whose whole message a queued prompt holds, once that
-    prompt's queue drained, at the time it drained, and answer it with a save
-    of its page made since the prompt. When the end also ends the send's
-    reading turn, as when a tool step folded the prompt into the turn it ends,
-    the end's reply answers the send too. A prompt the end drained into a
-    drained turn is answered by that turn's own end. Runs in the transaction
-    that stores ``end``, after it is stored."""
+    prompt's queue drained, at the time it drained (``_read_drained``). Runs
+    in the transaction that stores ``end``, after it is stored."""
     with _join(session=session, join="drain"):
         pending = session.exec(select(LibraryTraySendRow).where(
             LibraryTraySendRow.session_id == end.session_id, LibraryTraySendRow.owner_user_id == end.user_id,
@@ -709,19 +755,11 @@ def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEvent
             col(LibraryTraySendRow.reading_turn_index).is_not(None), col(LibraryTraySendRow.read_at).is_(None),
         ).order_by(col(LibraryTraySendRow.created_at), col(LibraryTraySendRow.send_id))).all()
         changes: list[TraySendChanged] = []
-        drained = []
         for send in pending:
             reading = reading_prompt(session=session, send=send)
             if reading is None or reading.drained_at is None:
                 continue
             changes.extend(_read_drained(session=session, send=send, reading=reading, drained=reading.drained_at))
-            drained.append(send)
-        launch = launch_of(session=session, session_id=row.session_id, seq=UNSTORED_SEQ) if drained else None
-        if isinstance(end, TurnEnded) and launch is not None:
-            ended = LaunchTurns(session=session, launch=launch).ended_at(place=Place(at=row.at, seq=row.seq))
-            replied = [send for send in drained if send.reading_turn_index in ended]
-            if replied:
-                changes.extend(_answer(session=session, ended=end, sends=replied))
         for change in changes:
             append_in_transaction(session=session, event=change)
 
@@ -729,13 +767,29 @@ def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEvent
 def _read_drained(
     *, session: Session, send: LibraryTraySendRow, reading: ReadingPrompt, drained: datetime,
 ) -> list[TraySendChanged]:
+    """Read ``send`` at ``drained``, the drain of its queued prompt, and
+    answer it with a save of its page in the reading turn
+    (``_answer_with_save``). When a turn end already ended the reading turn
+    as its own, as when a tool step folded the prompt into the turn that
+    end ended, that end's reply answers the send too; a prompt drained into
+    a drained turn is answered by that turn's own end when it comes. The
+    reply is read from the end's stored row, since the event that runs the
+    drain may carry none: Cowork's confirmed Stop drains the send at a
+    ``stopped`` event, and a Stop hook that Cowork's Stop in flight held
+    (``session_rows``) is replayed with its turn's boundary facts alone
+    when that stop resolves without the writer's own Esc."""
     send.state = "read"
     send.read_at = send.updated_at = drained
     session.add(send)
-    read = send_changed(session=session, send=send, source="sidecar")
-    return [read, *_answer_with_save(
-        session=session, send=send, prompt=reading.place, drained=drained, until=reading.ended_at,
+    changes = [send_changed(session=session, send=send, source="sidecar"), *_answer_with_save(
+        session=session, send=send, after=reading.drain or reading.place, drained=drained,
+        until=reading.ended_at,
     )]
+    replied = None if reading.end is None else _stored_reply(session=session, end=reading.end)
+    if replied is not None:
+        reply, at = replied
+        changes.extend(_answer_with_reply(session=session, sends=[send], reply=reply, at=at))
+    return changes
 
 
 def return_undrainable_sends(*, session: Session, end: FactoryEvent, row: FactoryEventRow) -> None:
@@ -799,16 +853,9 @@ def close_sends_at_records_delete(*, session: Session, session_id: str, user_id:
         if send.state == "answered":
             send.state = "resolved"
             send.resolved_at = now
+            send.updated_at = now
         else:
-            send.state = "returned"
-            send.reason = "not_delivered"
-            send.entered_at = None
-            send.read_at = None
-            send.reading_turn_index = None
-            send.reading_prompt_id = None
-            send.hooks_running_at = None
-            send.hooks_done_at = None
-        send.updated_at = now
+            return_send(send=send, reason="not_delivered", at=now)
         session.add(send)
     session.flush()
     for send in changed:
@@ -829,12 +876,7 @@ def _return_undrainable(
             if reading is not None and reading.drained_at is not None:
                 changes.extend(_read_drained(session=session, send=send, reading=reading, drained=reading.drained_at))
                 continue
-            send.state = "returned"
-            send.reason = "not_delivered"
-            send.entered_at = None
-            send.reading_turn_index = None
-            send.reading_prompt_id = None
-            send.updated_at = at
+            return_send(send=send, reason="not_delivered", at=at)
             session.add(send)
             changes.append(send_changed(session=session, send=send, source="sidecar"))
         for change in changes:
