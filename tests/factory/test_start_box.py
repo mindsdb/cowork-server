@@ -60,6 +60,20 @@ def _events(*, home):
     return events_after(db_uri=home.db_uri, after=0)
 
 
+# The words each first agent's start line uses to name its skills, under both harnesses' names.
+SKILLS_LINE = {
+    "small_fix": ("load your Factory skills small-fix and start-work (in Claude Code, cowork-factory:small-fix and "
+                  "cowork-factory:start-work) and follow them"),
+    "pr_review": "load your Factory skills pr-review (in Claude Code, cowork-factory:pr-review) and follow them",
+}
+# Start work's line ends with its approval and its hand-off, after what it saves; PR review's has none.
+APPROVAL_LINE = {
+    "small_fix": (" Before any hand-off, open your Approve or Revise ask for the draft with ask_user, as start-work says. "
+                  "After Approve, hand off with step_done."),
+    "pr_review": "",
+}
+
+
 @pytest.mark.parametrize(("kind", "agent", "label", "skills"), [
     ("small_fix", "start_work", "Start work", ["small-fix", "start-work", "findings-format"]),
     ("pr_review", "pr_review", "PR review", ["pr-review", "findings-format"]),
@@ -84,7 +98,7 @@ async def test_one_click_records_the_source_and_launches_once(api, body, factory
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
         line = (f"{label} on work item 1 ({kind.replace('_', ' ')}). Read it with work_item_get for wi_1, "
-                "follow the Factory skills for your kind and agent, and save your findings with library_write.")
+                f"{SKILLS_LINE[kind]}. Then save your findings with library_write.{APPROVAL_LINE[kind]}")
         assert [skill["name"] for skill in launch.json()["plugin_skills"]] == skills
         assert launch.json()["start_line"] == line
         assert launch.json()["permission_mode"] is None
@@ -516,10 +530,10 @@ async def test_a_start_that_names_a_page_lets_its_first_agent_update_that_page(a
     # The start line sends the agent to the page, so it saves a version there rather than a new page.
     label = "PR review" if kind == "pr_review" else "Start work"
     assert launch.json()["start_line"] == (
-        f"{label} on work item 1 ({kind.replace('_', ' ')}). Read it with work_item_get for wi_1, follow the Factory "
-        f"skills for your kind and agent, and update Library page {page_id}: read it with library_read, and save a new "
+        f"{label} on work item 1 ({kind.replace('_', ' ')}). Read it with work_item_get for wi_1, {SKILLS_LINE[kind]}. "
+        f"Then update Library page {page_id}: read it with library_read, and save a new "
         "version with library_write, its page_id and the "
-        "base_version you read."
+        f"base_version you read.{APPROVAL_LINE[kind]}"
     )
     (launching,) = [event for event in _events(home=factory_home) if event.kind == "session.launching"]
     assert (launching.data["started_by"], launching.data["update_page_id"]) == ("library_update", page_id)
@@ -625,7 +639,7 @@ async def test_a_failed_launch_keeps_the_page_for_the_next_go_of_its_start(api, 
         assert (await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=answer)).status_code == 200
         launch = await check(client, session_id=second, ask_id=ask)
         assert launch.status_code == 200, launch.text
-    assert f"and update Library page {page_id}:" in launch.json()["start_line"]
+    assert f". Then update Library page {page_id}:" in launch.json()["start_line"]
     record = read_session_record(db_uri=factory_home.db_uri, session_id=second)
     assert isinstance(record, LibraryUpdateSessionRecord)
     assert (record.update_page_id, record.work_item_id) == (page_id, receipt["id"])
@@ -661,7 +675,7 @@ async def test_a_new_kind_keeps_the_page_for_its_new_first_agent(api, body, fact
         assert (await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=answer)).status_code == 200
         launch = await check(client, session_id=session_id, ask_id=ask)
         assert launch.status_code == 200
-    assert f"and update Library page {page_id}:" in launch.json()["start_line"]
+    assert f". Then update Library page {page_id}:" in launch.json()["start_line"]
     record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
     assert isinstance(record, LibraryUpdateSessionRecord)
     assert (record.flow_agent, record.update_page_id) == ("pr_review", page_id)

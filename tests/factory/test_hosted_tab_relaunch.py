@@ -192,6 +192,7 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
                 "name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
             } for name in ("start-work", "findings-format")],
             "tab_open": True, "ports": {}, "start_line": None, "trust_step": False, "ask_first": False,
+            "pick_hint": None,
         }
         assert "Never touch the vendored folder." in answer["memory_md"]
         # The new launch keeps the agent's name, role, start and attempt, and names its intent.

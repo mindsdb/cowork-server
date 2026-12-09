@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import ColumnElement, ScalarSelect
 from sqlmodel import Session, col, select
 
+from cowork.factory.contract import HOSTED_HARNESSES
 from cowork.factory.events import Stopped
 from cowork.factory.claude_hook_watch import open_window
 from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHostedTab, FactorySessionRow
@@ -168,7 +169,7 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
         session.add(stored)
     else:
         stored.projection = payload
-    if updated.harness in {"claude_code", "codex_tab"} and (updated.state == "stopped" or (current and current.state == "stopped")):
+    if updated.harness in HOSTED_HARNESSES and (updated.state == "stopped" or (current and current.state == "stopped")):
         tab = session.get(FactoryHostedTab, row.session_id)
         if tab is not None:
             tab.state = updated.state

@@ -23,13 +23,12 @@ from cowork.factory.contract import (
     HOSTED_TAB_PATH,
     LAUNCH_FAILED_PATH,
     SESSION_END_PATH,
-    RelaunchAnswer,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import GoPick
-from cowork.factory.models import AskRow, FactoryHostedTab
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab
 from cowork.factory.records import read_session_record
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import AgentProposal, FactoryCoordinatorStartRequest, propose_agent
@@ -50,6 +49,8 @@ body = test_start_box.body
 
 CODEX_PICK = GoPick(flow_agent="start_work", harness="codex_tab", model="gpt-5.5", effort="ultra", mode="manual")
 PID = 5151
+#: A Codex conversation id: a UUIDv7, which Claude Code's v4 session id pattern refuses.
+CODEX_CONVERSATION = "0199a2b4-7c1d-7e2f-8a3b-4c5d6e7f8091"
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +62,7 @@ def signed_in(monkeypatch):
 async def codex_check(client: httpx.AsyncClient, *, session_id: str, harness: str = "codex_tab", ask_id: str = ASK,
                       **extra) -> httpx.Response:
     return await client.post(GO_CHECK_PATH, headers=DESKTOP, json={
-        "ask_id": ask_id, "session_id": session_id, "telemetry": "cowork", "harness_version": "codex-cli 0.173.0",
+        "ask_id": ask_id, "session_id": session_id, "telemetry": "cowork", "harness_version": "0.173.0",
         "harness": harness, **extra,
     })
 
@@ -84,9 +85,11 @@ async def codex_launched(client: httpx.AsyncClient, store: Store, *, pick: GoPic
     return session_id, seq
 
 
-async def exit_tab(client: httpx.AsyncClient, *, session_id: str, seq: int, quitting: bool, exit_code: int | None) -> None:
+async def exit_tab(client: httpx.AsyncClient, *, session_id: str, seq: int, quitting: bool, exit_code: int | None,
+                   pid: int | None = PID) -> None:
+    """``pid`` None is desktop main's exit for a relaunch that started no process (its ``closeRelaunch``)."""
     posted = await client.post(HOSTED_TAB_EXIT_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
-                               json={"quitting": quitting, "exit_code": exit_code, "pid": PID})
+                               json={"quitting": quitting, "exit_code": exit_code, "pid": pid})
     assert posted.status_code == 204, posted.text
 
 
@@ -130,24 +133,6 @@ def test_a_codex_tab_start_records_a_go_with_no_launch_mode_or_permission_flag()
     )
 
 
-@pytest.mark.parametrize("change", [{"start_line": "Build wi_1"}, {"trust_step": True}, {"ask_first": True}])
-def test_a_claude_code_relaunch_answer_has_no_codex_tab_field(change):
-    answer = {
-        "session_id": str(uuid4()), "launch_seq": 2, "name": "build-1", "flow_agent": "build", "work_item_id": None,
-        "harness": "claude_code", "harness_session_id": str(uuid4()), "cwd": "/w", "worktree": None, "extra_dirs": [],
-        "model": None, "effort": None, "ultracode": False, "resume_effort": None, "resume_model": None,
-        "permission_pick": None, "permission_mode": None, "conversation_empty": False, "memory_md": "", "plugin_skills": [],
-        "tab_open": True,
-    }
-    RelaunchAnswer(**answer)
-    with pytest.raises(ValidationError):
-        RelaunchAnswer(**{**answer, **change})
-    codex = {**answer, "harness": "codex_tab", "harness_session_id": None, **change}
-    RelaunchAnswer(**codex)
-    with pytest.raises(ValidationError):
-        RelaunchAnswer(**{**codex, "start_line": "Build wi_1", "trust_step": True})
-
-
 # The go check.
 
 
@@ -171,7 +156,8 @@ async def test_a_codex_tab_go_launches_with_its_codex_pick_and_no_claude_flags(s
     )
     assert "trust_step" not in launch.data
     record = read_session_record(db_uri=store.db_uri, session_id=session_id)
-    assert (record.agent, record.harness_version) == ("codex_tab", "codex-cli 0.173.0")
+    # Desktop main sends the version it parsed from ``codex --version``, never the raw line.
+    assert (record.agent, record.harness_version) == ("codex_tab", "0.173.0")
     row = agent_row(store, session_id)
     assert (row.harness, row.state, row.watch_level) == ("codex_tab", "starting", "none")
     assert row.watch_codes == ["asks_in_terminal", "chat_unavailable", "cost_unavailable"]
@@ -232,12 +218,15 @@ async def test_a_codex_tab_launch_that_failed_reopens_its_go(store):
 # The tab row and the exit.
 
 
-async def test_a_claude_code_spawn_needs_its_session_id_and_a_codex_tab_registers_without_one(store):
+@pytest.mark.parametrize("conversation", [None, CODEX_CONVERSATION])
+async def test_a_claude_code_spawn_needs_its_session_id_and_a_codex_tab_registers_without_one(store, conversation):
+    """``--resume`` takes only Claude Code's v4 session id, so a Codex conversation id on its spawn is no id."""
     recorded_go(store)
     claude = str(uuid4())
     async with _client() as client:
         assert (await codex_check(client, session_id=claude, harness="claude_code")).status_code == 200
-        refused = await client.put(HOSTED_TAB_PATH.format(session_id=claude), headers=DESKTOP, json=codex_spawn())
+        refused = await client.put(HOSTED_TAB_PATH.format(session_id=claude), headers=DESKTOP,
+                                   json={**codex_spawn(), "harness_session_id": conversation})
         assert (refused.status_code, refused.json()) == (422, {"detail": "harness_session_id_required"})
         with read_transaction(db_uri=store.db_uri) as db:
             assert db.get(FactoryHostedTab, claude) is None
@@ -263,7 +252,8 @@ async def test_a_codex_tab_exit_alone_reads_as_its_exit_code_says(store, release
     async with _client() as client:
         session_id, seq = await codex_launched(client, store)
         await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=exit_code)
-    assert agent_row(store, session_id).state == state
+    row = agent_row(store, session_id)
+    assert (row.state, row.owes_start_line) == (state, False)
     assert releases == ([session_id] if released else [])
 
 
@@ -296,6 +286,7 @@ async def test_start_again_starts_the_agent_with_its_gos_start_line(store, quitt
     assert (answer["harness"], answer["start_line"], answer["trust_step"], answer["harness_session_id"]) == (
         "codex_tab", START_LINE, False, None,
     )
+    assert answer["pick_hint"] is None
     first, second = launches_of(store)
     assert (second.data["relaunch"], "trust_step" in second.data) == ("start_again", False)
     row = agent_row(store, session_id)
@@ -318,6 +309,9 @@ async def test_start_again_is_refused_after_end_agent(store):
         response = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
     assert (response.status_code, response.json()["detail"]) == (409, "not_startable_again")
     assert len(launches_of(store)) == 1
+    # The launch still owes the start line, and the row's Done group is what closes Start again.
+    row = agent_row(store, session_id)
+    assert (row.group, row.owes_start_line) == ("ended", True)
 
 
 async def test_start_again_is_refused_on_claude_code(store):
@@ -332,6 +326,7 @@ async def test_start_again_is_refused_on_claude_code(store):
         await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
         response = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
     assert (response.status_code, response.json()["detail"]) == (409, "not_startable_again")
+    assert agent_row(store, session_id).owes_start_line is False
 
 
 async def test_start_again_takes_the_start_line_from_the_go_that_launched_the_session(store):
@@ -341,6 +336,126 @@ async def test_start_again_takes_the_start_line_from_the_go_that_launched_the_se
             db.get(AskRow, ASK).go_start_line = "Start work on wi_1 again"
         response = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
     assert response.json()["start_line"] == "Start work on wi_1 again"
+
+
+async def test_a_stopped_trust_step_names_its_launch_so_start_again_reaches_it_after_a_restart(store):
+    """The trust step's own exit closes its launch, so no restore brings it back. Its row says it opened the
+    trust step and names the launch, so desktop main's Start again reaches it with no tab of its own."""
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store, trust_step=True)
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=0)
+        assert await restorable(client=client) == []
+        row = agent_row(store, session_id)
+        assert (row.state, row.trust_step, row.owes_start_line, row.launch_seq) == ("stopped", True, True, seq)
+        response = await relaunch(client=client, session_id=session_id, intent="start_again", seq=row.launch_seq)
+    assert (response.status_code, response.json()["start_line"]) == (200, START_LINE)
+    row = agent_row(store, session_id)
+    assert (row.state, row.trust_step, row.launch_seq) == ("starting", False, response.json()["launch_seq"])
+
+
+async def start_again_unregistered(client: httpx.AsyncClient, store: Store) -> tuple[str, int]:
+    """A trust step, then a Start again that no process registered on: the session id and the Start again's
+    launch seq. Desktop main stops the trust step's process as a quit does before it starts the agent."""
+    session_id, seq = await codex_launched(client, store, trust_step=True)
+    await exit_tab(client, session_id=session_id, seq=seq, quitting=True, exit_code=None)
+    response = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
+    assert response.status_code == 200, response.text
+    return session_id, response.json()["launch_seq"]
+
+
+@pytest.mark.parametrize("spawn_failed", [False, True])
+async def test_a_start_again_no_process_registered_on_starts_again(store, spawn_failed):
+    """Desktop main lost the answer, or the spawn failed and its exit ended the launch: the go's start line
+    never reached Codex, so the next Start again, which names that launch, sends it."""
+    async with _client() as client:
+        session_id, seq = await start_again_unregistered(client, store)
+        if spawn_failed:
+            await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=None, pid=None)
+        response = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert (answer["start_line"], answer["trust_step"], answer["pick_hint"]) == (START_LINE, False, None)
+    assert [launch.data["relaunch"] for launch in launches_of(store)[1:]] == ["start_again", "start_again"]
+
+
+async def test_a_start_again_a_process_registered_on_never_starts_again(store):
+    async with _client() as client:
+        session_id, seq = await start_again_unregistered(client, store)
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
+                               json=codex_spawn())
+        assert put.status_code == 204, put.text
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
+        response = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
+    assert (response.status_code, response.json()["detail"]) == (409, "not_startable_again")
+    row = agent_row(store, session_id)
+    assert (row.state, row.owes_start_line) == ("failed", False)
+
+
+async def test_a_failed_start_again_leaves_start_again_on_its_row_after_a_restart(store):
+    """A step before the spawn failed, so desktop main's exit with no process ended the Start again's launch, and
+    no restore brings it back. The row reads Failed and its launch opened no trust step, yet it still owes the
+    agent its start line and names that launch, so desktop main's Start again reaches it with no tab of its own.
+    The next Start again owes the line too, until its process registers."""
+    async with _client() as client:
+        session_id, seq = await start_again_unregistered(client, store)
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=None, pid=None)
+        assert await restorable(client=client) == []
+        row = agent_row(store, session_id)
+        assert (row.state, row.group, row.trust_step, row.owes_start_line, row.launch_seq) == (
+            "failed", "stopped", False, True, seq,
+        )
+        response = await relaunch(client=client, session_id=session_id, intent="start_again", seq=row.launch_seq)
+        assert (response.status_code, response.json()["start_line"]) == (200, START_LINE)
+        again = response.json()["launch_seq"]
+        row = agent_row(store, session_id)
+        assert (row.owes_start_line, row.launch_seq) == (True, again)
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=again),
+                               json=codex_spawn())
+        assert put.status_code == 204, put.text
+    row = agent_row(store, session_id)
+    assert (row.state, row.owes_start_line, row.launch_seq) == ("starting", False, again)
+
+
+async def test_a_codex_launch_whose_data_no_longer_reads_leaves_the_snapshot_whole(store, caplog):
+    """The snapshot still reads, and the row reads without Start again, since the relaunch can't read that
+    launch either. The skip is logged."""
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store, trust_step=True)
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=0)
+    assert agent_row(store, session_id).owes_start_line is True
+    with write_transaction(db_uri=store.db_uri) as db:
+        launch = db.get(FactoryEventRow, seq)
+        launch.data = {**launch.data, "flow_agent": "nobody"}
+        db.add(launch)
+    with caplog.at_level("WARNING", logger="cowork.factory.session_launches"):
+        row = agent_row(store, session_id)
+    assert (row.state, row.trust_step, row.owes_start_line) == ("stopped", True, False)
+    (record,) = [record for record in caplog.records if record.name == "cowork.factory.session_launches"]
+    assert (record.levelname, record.event, record.session_id, record.seq) == (
+        "WARNING", "agent_row_launch_unreadable", session_id, seq,
+    )
+
+
+@pytest.mark.parametrize(("intent", "quitting"), [("restore", None), ("restore", True), ("resume", False)])
+async def test_a_relaunch_of_a_start_again_no_process_registered_on_opens_the_trust_step_again(store, intent,
+                                                                                               quitting):
+    """A lost answer, a quit under the spawn, or a failed spawn: the go's start line never reached Codex, so
+    the relaunch opens the trust step again rather than a picker with no conversation, and its Start again
+    starts the agent."""
+    async with _client() as client:
+        session_id, seq = await start_again_unregistered(client, store)
+        if quitting is not None:
+            await exit_tab(client, session_id=session_id, seq=seq, quitting=quitting, exit_code=None, pid=None)
+        if intent == "restore":
+            (listed,) = await restorable(client=client)
+            assert listed["launch_seq"] == seq
+        response = await relaunch(client=client, session_id=session_id, intent=intent, seq=seq)
+        assert response.status_code == 200, response.text
+        answer = response.json()
+        assert (answer["trust_step"], answer["start_line"], answer["pick_hint"]) == (True, None, None)
+        again = await relaunch(client=client, session_id=session_id, intent="start_again", seq=answer["launch_seq"])
+    assert (again.status_code, again.json()["start_line"]) == (200, START_LINE)
+    assert launches_of(store)[2].data["trust_step"] is True
 
 
 @pytest.mark.parametrize(("intent", "quitting", "exit_code"), [("resume", False, 0), ("restore", True, None)])
@@ -354,7 +469,7 @@ async def test_a_relaunch_of_the_trust_step_opens_the_trust_step_again(store, in
         response = await relaunch(client=client, session_id=session_id, intent=intent, seq=seq)
     assert response.status_code == 200, response.text
     answer = response.json()
-    assert (answer["trust_step"], answer["start_line"]) == (True, None)
+    assert (answer["trust_step"], answer["start_line"], answer["pick_hint"]) == (True, None, None)
     first, second = launches_of(store)
     assert (second.data["relaunch"], second.data["trust_step"]) == (intent, True)
     assert agent_row(store, session_id).state == "starting"
@@ -381,23 +496,52 @@ async def test_a_codex_tab_resumes_with_its_codex_pick_and_no_claude_fields(stor
     assert (answer["plugin_skills"], answer["ask_first"], answer["trust_step"], answer["start_line"]) == (
         [], True, False, None,
     )
+    # No conversation id reached Cowork, so ``codex resume`` opens Codex's picker, where the go's start line
+    # shows which conversation is this agent's.
+    assert answer["pick_hint"] == START_LINE
     first, second = launches_of(store)
     assert (second.data["effort"], "trust_step" in second.data) == ("ultra", False)
 
 
-async def test_a_codex_tab_resumes_only_a_conversation_codex_takes(store):
+async def test_a_codex_tab_whose_go_has_no_start_line_resumes_with_no_pick_hint(store):
     async with _client() as client:
         session_id, seq = await codex_launched(client, store)
         await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
         with write_transaction(db_uri=store.db_uri) as db:
-            db.get(FactoryHostedTab, session_id).harness_session_id = "not-a-codex-conversation"
+            db.get(AskRow, ASK).go_start_line = None
+        response = await relaunch(client=client, session_id=session_id, intent="resume", seq=seq)
+    assert (response.status_code, response.json()["harness_session_id"], response.json()["pick_hint"]) == (
+        200, None, None,
+    )
+
+
+@pytest.mark.parametrize("unknown", [
+    "not-a-codex-conversation", "--dangerously-bypass-approvals-and-sandbox", "0199a2b4 7c1d",
+    CODEX_CONVERSATION.upper(),
+])
+async def test_a_codex_tab_resumes_only_a_conversation_codex_takes(store, unknown):
+    """The id becomes ``codex resume``'s operand, so one that reads as a flag or holds a space is refused, and
+    the new process registers with the conversation it resumed, which the row keeps."""
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store)
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.get(FactoryHostedTab, session_id).harness_session_id = unknown
         refused = await relaunch(client=client, session_id=session_id, intent="resume", seq=seq)
         assert (refused.status_code, refused.json()["detail"]) == (409, "conversation_unknown")
-        conversation = "0199a2b4-7c1d-7e2f-8a3b-4c5d6e7f8091"
         with write_transaction(db_uri=store.db_uri) as db:
-            db.get(FactoryHostedTab, session_id).harness_session_id = conversation
+            db.get(FactoryHostedTab, session_id).harness_session_id = CODEX_CONVERSATION
         resumed = await relaunch(client=client, session_id=session_id, intent="resume", seq=seq)
-    assert (resumed.status_code, resumed.json()["harness_session_id"]) == (200, conversation)
+        assert resumed.status_code == 200, resumed.text
+        answer = resumed.json()
+        assert (answer["harness_session_id"], answer["pick_hint"]) == (CODEX_CONVERSATION, None)
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id),
+                               headers=seq_headers(seq=answer["launch_seq"]),
+                               json={**codex_spawn(), "harness_session_id": CODEX_CONVERSATION})
+    assert put.status_code == 204, put.text
+    with read_transaction(db_uri=store.db_uri) as db:
+        tab = db.get(FactoryHostedTab, session_id)
+    assert (tab.launch_seq, tab.harness_session_id) == (answer["launch_seq"], CODEX_CONVERSATION)
 
 
 # The Start box and the coordinator.

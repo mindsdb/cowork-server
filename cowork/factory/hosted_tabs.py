@@ -1,12 +1,13 @@
 """Persist the lifecycle of the desktop process separately from its terminal's visibility."""
 
+import re
 from datetime import UTC, datetime
 
 from sqlmodel import Session, col, select
 
 from cowork.factory import branch_worktrees
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
-from cowork.factory.contract import HOSTED_HARNESSES, HostedTabExit, HostedTabSpawned
+from cowork.factory.contract import HOSTED_HARNESSES, SESSION_ID_PATTERN, HostedTabExit, HostedTabSpawned
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     Failed, FailedData, Interrupted, InterruptedData, ReasonData, SessionEnded, SessionLaunchingData, SessionStarted,
@@ -36,8 +37,8 @@ class LaunchEnded(HostedTabNotFound):
 
 
 class SessionIdMissing(ValueError):
-    """A Claude Code spawn named no session id: a restore resumes it with ``--resume``, so its row needs one.
-    Only a Codex tab registers before its first id reaches Cowork."""
+    """A Claude Code spawn named no v4 session id: a restore resumes it with ``--resume``, so its row needs one.
+    Only a Codex tab registers with no id, before its first one reaches Cowork, or with a Codex conversation id."""
 
 
 def _launch(*, db: Session, session_id: str, expected_seq: int | None) -> FactoryEventRow:
@@ -62,7 +63,9 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
     published_start = False
     with write_transaction(db_uri=db_uri) as db:
         launch = _launch(db=db, session_id=session_id, expected_seq=expected_seq)
-        if launch.harness == "claude_code" and spawned.harness_session_id is None:
+        if launch.harness == "claude_code" and (
+            spawned.harness_session_id is None or not re.fullmatch(SESSION_ID_PATTERN, spawned.harness_session_id)
+        ):
             raise SessionIdMissing(session_id)
         if ended_by_user_in_transaction(session=db, launch=launch):
             raise LaunchEnded(session_id)

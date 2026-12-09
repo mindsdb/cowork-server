@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol
 from typing_extensions import TypedDict
@@ -103,7 +103,23 @@ class HarnessProvider(Protocol):
         ...
 
 
-_registry: dict[str, type[HarnessProvider]] = {}
+@dataclass(frozen=True)
+class _UnloadedHarness:
+    load: Callable[[], type[HarnessProvider]]
+    supports_org_mode: bool
+
+
+def _load_anton() -> type[HarnessProvider]:
+    from cowork.harnesses.anton_harness.harness import AntonHarness
+
+    return AntonHarness
+
+
+# Listing harnesses or opening a memory slot needs only the provider's metadata.
+# Its registration decorator replaces this entry when a turn first loads the runtime.
+_registry: dict[str, type[HarnessProvider] | _UnloadedHarness] = {
+    "anton": _UnloadedHarness(_load_anton, supports_org_mode=True),
+}
 
 
 def register(cls: type[HarnessProvider]) -> type[HarnessProvider]:
@@ -116,6 +132,8 @@ def get_harness(name: str) -> HarnessProvider:
     if cls is None:
         available = ", ".join(_registry) or "none"
         raise ValueError(f"Unknown harness {name!r}. Available: {available}")
+    if isinstance(cls, _UnloadedHarness):
+        cls = cls.load()
     # available_harness_ids() only HIDES a single-tenant harness from the
     # picker. The chosen harness is an org-scoped user setting, so a stored row
     # naming one would still resolve here and run it against unscoped

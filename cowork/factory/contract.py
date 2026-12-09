@@ -15,7 +15,6 @@ cowork's ``src/main/update-logic.ts``), so the other lines here reach the dev
 without a mirror.
 """
 
-import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Annotated, Literal, Self, get_args
@@ -270,6 +269,13 @@ StartHarness = Literal["claude_code", "codex_engine", "codex_tab"]
 #: src/shared/factory-contract.ts.
 HostedHarness = Literal["claude_code", "codex_tab"]
 HOSTED_HARNESSES: frozenset[HostedHarness] = frozenset(get_args(HostedHarness))
+
+
+def start_launch_mode(*, harness: str) -> Literal["own_login"] | None:
+    """The launch mode a Start's pick names on ``harness``: the user's own login on Claude Code. A Codex tab runs
+    on the user's own Codex sign-in and a Codex engine session on MindsHub, and neither names a launch mode."""
+    return "own_login" if harness == "claude_code" else None
+
 
 #: Effort values supported by the hosted Claude Start box, mirrored in cowork src/shared/factory-contract.ts.
 ClaudeStartEffort = Literal["low", "medium", "high", "xhigh", "max"]
@@ -600,7 +606,7 @@ GoRefusal = Literal[
     "go_not_found",
     # 409: the go already started a launch.
     "go_used",
-    # 409: Auto recorded the go with no click on a Claude · your sign-in pick.
+    # 409: Auto recorded the go with no click on a pick on the user's own sign-in, Claude's or Codex's.
     "go_auto_own_login",
     # 409: the go's pick is a harness or launch mode this build can't launch.
     "go_unsupported",
@@ -844,9 +850,11 @@ class HostedTabSpawned(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    #: Claude Code's session id. None on a Codex tab, whose first id reaches
-    #: Cowork through its hooks.
-    harness_session_id: SessionIdText | None
+    #: The conversation the process runs: Claude Code's v4 session id, which
+    #: ``hosted_tabs.record_spawned`` requires on Claude Code, or the Codex
+    #: conversation a restore resumed. None on a Codex tab whose first id
+    #: hasn't reached Cowork.
+    harness_session_id: CodexConversationIdText | None
     pid: int = Field(gt=0)
     cwd: str = Field(min_length=1)
     #: The sidecar's worktree id of the working folder; None for a Project's
@@ -988,9 +996,8 @@ class RelaunchRequest(BaseModel):
     shell_effort_override: ClaudeStartEffort | None = None
 
 
-class RelaunchAnswer(BaseModel):
-    """What desktop main needs to start the agent again. Mirrored in cowork's
-    src/shared/factory-contract.ts."""
+class _RelaunchAnswerFields(BaseModel):
+    """The fields a relaunch answers on either hosted harness."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -1000,35 +1007,12 @@ class RelaunchAnswer(BaseModel):
     name: str
     flow_agent: FlowAgent
     work_item_id: str | None
-    harness: HostedHarness
-    #: The conversation a resume reopens: ``claude --resume <id>``, or
-    #: ``codex resume <id>``. None only on a Codex tab whose id never reached
-    #: Cowork, which runs ``codex resume`` with no id in ``cwd``.
-    harness_session_id: CodexConversationIdText | None
     cwd: str
     worktree: str | None
     extra_dirs: list[str]
     #: The agent's current pick, for a fresh session in place of an empty
     #: conversation. None also when the pick's model is no model id ``--model`` takes.
     model: ModelId | None
-    #: A Claude Code start effort on Claude Code, and a ``CodexEffort`` on Codex.
-    effort: CodexEffort | None
-    ultracode: bool
-    #: The effort a resume passes; None once the agent reported another level,
-    #: or when the recorded value is not one of the harness's efforts.
-    resume_effort: CodexEffort | None
-    #: The model a resume passes. ``--resume`` takes the model of the
-    #: conversation's last reply, so a model the user picked with ``/model``
-    #: after the last turn is lost without it. It is the agent's current model
-    #: while no turn of the conversation that started after that pick has
-    #: replied, and None otherwise, so the resume keeps the conversation's own
-    #: model. None also when the model is no model id ``--model`` takes, and
-    #: always on Codex, whose resume keeps the conversation's own model.
-    resume_model: ModelId | None
-    #: The ``--permission-mode`` the go picked for this agent.
-    permission_pick: PermissionModeFlag | None
-    #: The last mode a hook reported; None when it is not a ``--permission-mode`` value.
-    permission_mode: PermissionModeFlag | None
     #: True when the session's newest conversation holds no history: none yet,
     #: or a first start or a ``/clear`` with no turn since. Desktop main then
     #: starts a fresh session instead of ``--resume``. A ``/resume`` or
@@ -1040,31 +1024,88 @@ class RelaunchAnswer(BaseModel):
     #: The ports the session reserved with its branch folders, by variable
     #: name, which the new process gets in its environment as the go's did.
     ports: dict[str, int] = Field(default_factory=dict)
-    #: Codex tab only: the go's start line, set exactly when the intent is
-    #: ``start_again``, so the new process starts with it as a first launch
-    #: does. None on every other relaunch, which resumes a conversation.
+
+
+class ClaudeRelaunchAnswer(_RelaunchAnswerFields):
+    """A Claude Code agent's relaunch: ``claude --resume`` on its recorded
+    session. It carries a Codex tab's fields too, always empty, so both
+    answers name the same fields. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    harness: Literal["claude_code"]
+    #: The session ``claude --resume <id>`` reopens.
+    harness_session_id: SessionIdText
+    effort: ClaudeStartEffort | None
+    ultracode: bool
+    #: The effort a resume passes; None once the agent reported another level,
+    #: or when the recorded value is not one of Claude Code's efforts.
+    resume_effort: ClaudeStartEffort | None
+    #: The model a resume passes. ``--resume`` takes the model of the
+    #: conversation's last reply, so a model the user picked with ``/model``
+    #: after the last turn is lost without it. It is the agent's current model
+    #: while no turn of the conversation that started after that pick has
+    #: replied, and None otherwise, so the resume keeps the conversation's own
+    #: model. None also when the model is no model id ``--model`` takes.
+    resume_model: ModelId | None
+    #: The ``--permission-mode`` the go picked for this agent.
+    permission_pick: PermissionModeFlag | None
+    #: The last mode a hook reported; None when it is not a ``--permission-mode`` value.
+    permission_mode: PermissionModeFlag | None
+    start_line: None = None
+    trust_step: Literal[False] = False
+    #: Claude Code resumes its recorded permission flags, not Ask in the Inbox.
+    ask_first: Literal[False] = False
+    pick_hint: None = None
+
+
+class CodexRelaunchAnswer(_RelaunchAnswerFields):
+    """A Codex tab's relaunch: ``codex resume``, Codex's trust step again,
+    or Start again's first start. It carries Claude Code's fields too, always
+    empty, so both answers name the same fields. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    harness: Literal["codex_tab"]
+    #: The conversation ``codex resume <id>`` reopens. None while no id
+    #: reached Cowork, and then ``codex resume`` runs with no id in ``cwd``
+    #: and opens Codex's picker.
+    harness_session_id: CodexConversationIdText | None
+    effort: CodexEffort | None
+    #: The effort a resume passes; None once the agent reported another level,
+    #: or when the recorded value is not one of Codex's efforts.
+    resume_effort: CodexEffort | None
+    #: The go's start line on Start again, which starts the agent with it as
+    #: a first launch does. None on every relaunch that resumes a
+    #: conversation or opens the trust step.
     start_line: str | None = None
-    #: Codex tab only: the relaunched launch was Codex's trust step, so
-    #: desktop main opens the trust step again, and the user's Start again
-    #: then starts the agent.
+    #: The relaunch opens Codex's trust step again: the relaunched launch
+    #: opened it, or was a Start again that no process registered on. The
+    #: user's Start again then starts the agent.
     trust_step: bool = False
-    #: Codex tab only: the go's Ask in the Inbox, as the go check answered it,
-    #: so the new process gets the same Codex flags.
+    #: The go's Ask in the Inbox, as the go check answered it, so the new
+    #: process gets the same Codex flags.
     ask_first: bool = False
+    #: The go's start line on a relaunch that opens Codex's picker: no
+    #: conversation id, no start line and no trust step. Codex shows each
+    #: conversation by its first message, so the user picks the one that
+    #: starts with it, or pastes it when none does. None otherwise.
+    pick_hint: str | None = None
+    #: Codex's resume keeps the conversation's own model and takes no Claude Code flag.
+    ultracode: Literal[False] = False
+    resume_model: None = None
+    permission_pick: None = None
+    permission_mode: None = None
 
     @model_validator(mode="after")
-    def _fits_the_harness(self) -> Self:
-        if self.harness == "claude_code":
-            if self.harness_session_id is None or not re.fullmatch(SESSION_ID_PATTERN, self.harness_session_id):
-                raise ValueError("a Claude Code relaunch resumes a recorded session id")
-            if "ultra" in (self.effort, self.resume_effort):
-                raise ValueError("Claude Code takes no ultra effort")
-            if self.start_line is not None or self.trust_step:
-                raise ValueError("only a Codex tab has a trust step to start again from")
-            if self.ask_first:
-                raise ValueError("a Claude Code relaunch resumes its recorded permission flags, not Ask in the Inbox")
-        elif self.ultracode or self.resume_model is not None or self.permission_pick or self.permission_mode:
-            raise ValueError("a Codex relaunch takes no Ultracode, resume model or Claude Code permission flag")
+    def _one_way_to_start(self) -> Self:
         if self.start_line is not None and self.trust_step:
             raise ValueError("Start again leaves the trust step, so it opens no trust step")
+        if self.pick_hint is not None and (
+            self.harness_session_id is not None or self.start_line is not None or self.trust_step
+        ):
+            raise ValueError("only a relaunch that opens Codex's picker has a conversation to pick")
         return self
+
+
+#: What desktop main needs to start the agent again, by the session's
+#: harness. Mirrored in cowork's src/shared/factory-contract.ts.
+RelaunchAnswer = Annotated[ClaudeRelaunchAnswer | CodexRelaunchAnswer, Field(discriminator="harness")]

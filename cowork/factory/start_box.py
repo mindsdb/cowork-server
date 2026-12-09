@@ -28,6 +28,7 @@ from cowork.factory.contract import (
     CodexEffort,
     ModelId,
     StartHarness,
+    start_launch_mode,
 )
 from cowork.factory.coordinator import coordinator_project, coordinator_start_line
 from cowork.factory.events import MemoryLevel
@@ -108,8 +109,8 @@ class FactoryStartRequest(BaseModel):
     def _launchable_opening(cls, value: StartPrefill | None) -> StartPrefill | None:
         if value is not None:
             pick = value.prefill
-            expected_path = "own_login" if pick.harness == "claude_code" else None
-            if pick.harness not in get_args(StartHarness) or pick.launch_mode != expected_path or pick.mode != "manual":
+            if (pick.harness not in get_args(StartHarness) or pick.mode != "manual"
+                    or pick.launch_mode != start_launch_mode(harness=pick.harness)):
                 raise ValueError("the opening must be a supported first Start pick")
             displayed_pick(pick.model_dump())
         return value
@@ -374,7 +375,7 @@ def _record_click(
     coordinator = proposal.flow_agent == "coordinator"
     by_coordinator = proposal.proposed_by_session_id is not None
     if (proposal.flow_agent not in _STARTABLE_AGENTS or proposal.harness not in get_args(StartHarness)
-            or proposal.launch_mode != ("own_login" if proposal.harness == "claude_code" else None)
+            or proposal.launch_mode != start_launch_mode(harness=proposal.harness)
             or (coordinator and (proposal.harness not in HOSTED_HARNESSES or pick.harness != proposal.harness))
             or (by_coordinator and (proposal.harness, pick.harness) != ("claude_code", "claude_code"))
             or _coordinator_proposal_refused(session=session, row=row, proposal=proposal)):
@@ -383,10 +384,17 @@ def _record_click(
         session=session, user_id=row.user_id, project_id=row.project_id, flow_agent="coordinator",
     ) is not None:
         raise AskError(status_code=409, body={"reason": COORDINATOR_RUNNING})
+    start_line = proposal.start_line
+    if not coordinator and not by_coordinator and pick.harness != proposal.harness:
+        # The Start box's line names its first agent's skills for the harness the box showed, and the box never
+        # lets the user edit it, so a click on another harness records the line for that harness.
+        item = _proposal_item(session=session, row=row)
+        if item is not None and item.work_kind is not None:
+            start_line = first_proposal(item=item, pick=pick, update_page_id=row.update_page_id).start_line
     try:
         return record_go_in_transaction(
             db=session, ask_id=row.ask_id, pick=pick.go_pick(flow_agent=proposal.flow_agent),
-            start_line=proposal.start_line, memory_level=memory_level, go_by="click",
+            start_line=start_line, memory_level=memory_level, go_by="click",
         )
     except GoAskClosed:
         raise AskError(status_code=409, body={"reason": "ask_closed"}) from None

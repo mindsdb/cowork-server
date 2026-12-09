@@ -75,7 +75,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         check_deadline()
         with read_transaction(db_uri=db_uri) as session:
             row, pick, item = approved_launch(session=session, request=request)
-            # Only the coordinator launches on no work item, and it runs on Claude Code.
+            # Only the coordinator launches on no work item, and it runs in a hosted tab.
             assert item is not None
             skill_names = starter_skill_names(item.work_kind, pick.flow_agent)
             try:

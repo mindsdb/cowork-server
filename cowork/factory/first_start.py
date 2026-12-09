@@ -8,11 +8,14 @@ from sqlmodel import Session, col, select
 from cowork.coding.contracts import PermissionMode, ReasoningEffort
 from cowork.factory.ask_broker import reopen_launch_ask
 from cowork.factory.ask_records import Proposal
-from cowork.factory.contract import ClaudeStartEffort, CodexEffort, FirstAgent, ModelId, StartHarness
+from cowork.factory.contract import (
+    ClaudeStartEffort, CodexEffort, FirstAgent, ModelId, StartHarness, start_launch_mode,
+)
 from cowork.factory.go_records import GoPick
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.models import AskRow, FactoryEventRow
+from cowork.factory.starter_skills import approval_instruction, skills_instruction
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind
 
 FIRST_AGENT_LABELS: dict[FirstAgent, str] = {agent: FLOW_AGENT_LABELS[agent] for agent in get_args(FirstAgent)}
@@ -49,7 +52,7 @@ class FactoryStartPick(BaseModel):
 
     @property
     def launch_mode(self) -> Literal["own_login"] | None:
-        return "own_login" if self.harness == "claude_code" else None
+        return start_launch_mode(harness=self.harness)
 
     def go_pick(self, *, flow_agent: FlowAgent) -> GoPick:
         """The go this click records for ``flow_agent``. Ask in the Inbox starts Claude Code with
@@ -115,18 +118,27 @@ def update_page_instruction(page_id: str) -> str:
             "library_write, its page_id and the base_version you read.")
 
 
-def first_proposal(*, item: WorkItem, pick: FactoryStartPick, update_page_id: str | None = None) -> Proposal:
+def _first_start_line(*, item: WorkItem, agent: FirstAgent, harness: StartHarness, update_page_id: str | None) -> str:
     assert item.work_kind is not None
-    agent = first_agent(item.work_kind)
-    label = FIRST_AGENT_LABELS[agent]
     kind = item.work_kind.replace("_", " ")
     # A Start that names a Library page has its agent update that page, not write a new one.
     then = update_page_instruction(update_page_id) if update_page_id else "save your findings with library_write."
+    skills = skills_instruction(item.work_kind, agent, harness=harness)
+    read = f"Read it with work_item_get for {item.id}" + (f", {skills}" if skills else "")
+    return (f"{FIRST_AGENT_LABELS[agent]} on work item {item.number} ({kind}). {read}. Then {then}"
+            f"{approval_instruction(agent, harness=harness)}")
+
+
+def first_proposal(*, item: WorkItem, pick: FactoryStartPick, update_page_id: str | None = None) -> Proposal:
+    """The first agent's proposal on ``pick``'s harness. Its line is all the sidecar's words, so the line on each
+    harness the card can pick is its head there."""
+    assert item.work_kind is not None
+    agent = first_agent(item.work_kind)
+    lines = {harness: _first_start_line(item=item, agent=agent, harness=harness, update_page_id=update_page_id)
+             for harness in get_args(StartHarness)}
     return Proposal(
-        work_item_id=item.id, work_kind=item.work_kind, flow_agent=agent,
-        start_line=(f"{label} on work item {item.number} ({kind}). Read it with work_item_get for {item.id}, "
-                    f"follow the Factory skills for your kind and agent, and {then}"),
-        launch_mode=pick.launch_mode, repositories=item.repositories,
+        work_item_id=item.id, work_kind=item.work_kind, flow_agent=agent, start_line=lines[pick.harness],
+        start_line_heads=lines, launch_mode=pick.launch_mode, repositories=item.repositories,
         working_folder="", **pick.model_dump(),
     )
 

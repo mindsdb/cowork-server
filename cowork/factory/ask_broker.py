@@ -15,12 +15,12 @@ from threading import Lock
 from abc import ABC, abstractmethod
 from typing import Literal, NamedTuple
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import and_, or_
 from sqlmodel import Session, col, select
 
-from cowork.factory.ask_answers import AskError, WindowAnswer, prepare_opening, validate_answer
-from cowork.factory.contract import AnswerRefusal, EngineWithdrawal
+from cowork.factory.ask_answers import AskError, WindowAnswer, invalid_answer, prepare_opening, validate_answer
+from cowork.factory.contract import HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal
 from cowork.factory.ask_records import (
     Ask, AskOpenedData, Harness, OpenAsk, Proposal, ask_from_row, ask_row,
 )
@@ -173,6 +173,8 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
         close_port_previews(session=session, ask_id=row.ask_id, opened_seq=row.opened_seq)
     scope = _scope(row=row)
     receipt = {"ask_id": row.ask_id, "opened_seq": row.opened_seq or None}
+    if row.kind == "memory_change":
+        receipt["display_kind"] = row.kind
     if row.hook_match and row.hook_match.get("enriched") and not row.secret:
         # The prepared label can be replayed without any grant or form contents.
         receipt.update(display_kind=row.kind, display_summary=row.summary)
@@ -210,7 +212,7 @@ def tab_only_in_transaction(*, session: Session, row: AskRow) -> None:
 def _lose_hold(*, session: Session, row: AskRow) -> None:
     # A tab keeps its own prompt, and a Codex engine keeps its own card in the
     # agent's Chat, which the engine's next record closes.
-    tab_keeps_prompt = row.harness in ("claude_code", "codex_tab") and not (row.source == "mcp" and row.kind == "question")
+    tab_keeps_prompt = row.harness in HOSTED_HARNESSES and not (row.source == "mcp" and row.kind == "question")
     if tab_keeps_prompt or (row.harness == "codex_engine" and row.source == "engine"):
         tab_only_in_transaction(session=session, row=row)
     else:
@@ -601,7 +603,7 @@ class AskBroker:
     def _reserve(self, *, session: Session, ask_id: str, body: object, owner_for_mcp: Callable[[], str] | None) -> _Reservation:
         row = _require_row(session=session, ask_id=ask_id)
         mcp_question = row.source == "mcp" and row.kind == "question"
-        if mcp_question or row.kind == "rule_proposal":
+        if mcp_question or row.kind in {"rule_proposal", "memory_change"}:
             if owner_for_mcp is None:
                 raise AskError(status_code=401, body={"detail": "signed_in_account_required"})
             if row.user_id != owner_for_mcp():
@@ -609,6 +611,21 @@ class AskBroker:
         if row.state != "open" or row.sent_at is not None:
             raise _window_conflict(row=row)
         now = datetime.now(UTC)
+        if row.kind == "memory_change":
+            from cowork.factory.memory_change_asks import MemoryChangeAnswer, stale_change
+            from cowork.factory.memory_change_versions import stage_memory_change
+
+            if (row.source != "sidecar" or row.session_id is not None or row.memory_change is None
+                    or row.secret or "inbox" not in row.answerable_in):
+                raise invalid_answer()
+            try:
+                choice = MemoryChangeAnswer.model_validate(body)
+            except ValidationError:
+                raise invalid_answer() from None
+            result = stage_memory_change(session=session, row=row, decision=choice.decision,
+                                         external_version_id=choice.external_version_id, at=now)
+            # Commit an edit discovered during this click before telling the window to reload.
+            return _Reservation(ask_from_row(row=row), refusal=stale_change() if result == "stale" else None)
         if row.kind == "rule_proposal":
             from cowork.factory.rule_decisions import decide
 
@@ -685,12 +702,16 @@ class AskBroker:
             with write_transaction(db_uri=self.db_uri) as db:
                 reservation = self._reserve(session=db, ask_id=ask_id, body=body, owner_for_mcp=owner_for_mcp)
             if reservation.refusal is not None:
-                if reservation.ask.kind == "rule_proposal":
+                if reservation.ask.kind in {"rule_proposal", "memory_change"}:
                     notifier_for(db_uri=self.db_uri).publish_state_change()
                     raise reservation.refusal
                 self.release_closed(ask_ids=[ask_id])
                 self._notify_hold_loss(ask=reservation.ask)
                 raise reservation.refusal
+            if reservation.ask.kind == "memory_change" and reservation.ask.state == "open":
+                from cowork.factory.memory_change_versions import publish_memory_revert
+
+                return ask_from_row(row=publish_memory_revert(db_uri=self.db_uri, ask_id=ask_id))
             if reservation.ask.kind == "rule_proposal":
                 from cowork.factory.memory_versions import publish_rule_slots
 

@@ -45,6 +45,7 @@ from cowork.factory.contract import (
     LaunchFailedReason,
     PluginSkill,
     StartHarness,
+    start_launch_mode,
 )
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
@@ -90,17 +91,6 @@ from cowork.factory.work_items import (
 )
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 from cowork.services.skills import BUILTIN_SKILLS_DIR
-
-#: The launch mode of a Claude Code hosted tab: the user's own login. A Codex
-#: tab runs on the user's own Codex sign-in, which its pick names with no
-#: launch mode.
-HOSTED_LAUNCH_MODE = "own_login"
-
-
-def _launch_mode(*, harness: str) -> str | None:
-    """The launch mode a go's pick must carry for ``harness``."""
-    return HOSTED_LAUNCH_MODE if harness == "claude_code" else None
-
 
 class GoRefused(Exception):
     """The go check's no. ``detail`` is the contract's ``GoRefusal``, or
@@ -345,7 +335,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
     # other agent joins one.
     coordinator = pick.flow_agent == "coordinator"
     # Only a Codex tab opens Codex's trust step before its agent starts.
-    if (pick.harness != request.harness or pick.launch_mode != _launch_mode(harness=request.harness)
+    if (pick.harness != request.harness or pick.launch_mode != start_launch_mode(harness=request.harness)
             or coordinator != (row.work_item_id is None) or (coordinator and pick.harness not in HOSTED_HARNESSES)
             or (request.trust_step and pick.harness != "codex_tab")):
         raise GoRefused(status_code=409, detail="go_unsupported")

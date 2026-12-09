@@ -168,7 +168,7 @@ def launch_failed(session_id: SessionIdText, body: LaunchFailedRequest, db_uri: 
         "launch_ended: the user ended this launch with End agent; "
         "launch_not_found: the session has no hosted launch to record the tab against"
     )},
-    422: {"description": "harness_session_id_required: a Claude Code spawn named no session id"},
+    422: {"description": "harness_session_id_required: a Claude Code spawn named no v4 session id"},
 })
 def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: RegistrationStore,
                    launch_seq: LaunchSequence = None) -> Response:

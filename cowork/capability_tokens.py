@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.contract import HOSTED_HARNESSES
 
 if TYPE_CHECKING:
     from cowork.factory.events import FlowAgent, Harness
@@ -115,7 +116,7 @@ def register_hashes(
         now = time.monotonic()
         launch_key = (scope.db_uri, session_id)
         launch = None
-        if scope.launch_seq is not None and scope.harness in ("claude_code", "codex_tab"):
+        if scope.launch_seq is not None and scope.harness in HOSTED_HARNESSES:
             launch = _hosted_launches.get(launch_key)
             if launch is None or scope.launch_seq > launch.seq:
                 launch = _HostedLaunch(scope.launch_seq)
@@ -140,7 +141,7 @@ def register_hashes(
                 del _records[key]
             elif row.scope is not None and row.scope.db_uri == scope.db_uri and row.session_id == session_id:
                 superseded = (
-                    launch is not None and row.scope.harness in ("claude_code", "codex_tab")
+                    launch is not None and row.scope.harness in HOSTED_HARNESSES
                     and row.scope.launch_seq != launch.seq
                 )
                 if superseded or (row.purpose in registered and key != hashes[row.purpose]):
@@ -220,7 +221,7 @@ def revoke_session(
             elif row.scope.db_uri == active_store and (include_hosted or row.scope.harness == "codex_engine"):
                 owned.append((digest, row))
         for digest, row in owned:
-            if row.scope and row.scope.harness in ("claude_code", "codex_tab"):
+            if row.scope and row.scope.harness in HOSTED_HARNESSES:
                 if row.expires_at is None:
                     _records[digest] = replace(row, expires_at=deadline)
             else:

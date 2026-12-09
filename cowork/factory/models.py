@@ -62,7 +62,8 @@ class KindOfWorkRow(FactoryModel, table=True):
 
 
 class UserDefaultPickRow(FactoryModel, table=True):
-    """One default across all projects and either path of the same harness."""
+    """One default per ``DefaultFamily`` across all projects. The Codex engine and the user's own Codex keep
+    separate rows, since they share neither model ids nor efforts."""
 
     __tablename__ = "factory_user_default_picks"
 

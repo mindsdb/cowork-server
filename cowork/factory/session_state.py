@@ -116,6 +116,16 @@ class SessionRow(BaseModel):
     permission_mode: str | None = None
     #: When the latest launch began: the Agents list shows how long a coordinator has been open.
     launched_at: AwareDatetime | None = None
+    #: The seq of the latest launch, which a relaunch names in
+    #: ``X-Cowork-Launch-Seq`` when desktop main holds no tab of the agent,
+    #: as after a restart.
+    launch_seq: int | None = None
+    #: The latest launch opened a Codex tab's trust step. Its process's exit
+    #: leaves the agent Stopped for the user's Start again, never Failed or
+    #: Done, and that Start again names ``launch_seq``. A Start again that no
+    #: process registered on also leaves Start again open, which only the
+    #: snapshot's ``schemas.SnapshotSessionRow.owes_start_line`` says.
+    trust_step: bool = False
     state: SessionState
     state_since: AwareDatetime
     last_signal_at: AwareDatetime
@@ -184,9 +194,6 @@ class SessionProjection(SessionRow):
     launched_at: AwareDatetime
     relaunched: bool = False
     awaiting_relaunch_start: bool = False
-    #: The launch opened a Codex tab's trust step. Its process's exit leaves
-    #: the agent Stopped for the user's Start again, never Failed or Done.
-    trust_step: bool = Field(default=False, exclude_if=lambda value: not value)
     conversation_had_turn: bool = False
     #: Claude's StopFailure ends a turn but leaves its process available for /exit.
     failed_in_hook: bool = False
@@ -322,7 +329,8 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         conversation_count=previous.conversation_count if previous else 0,
         harness_session_id=previous.harness_session_id if previous else None,
         turn_index=previous.turn_index if stopped else None,
-        launched_at=event.at, relaunched=previous is not None, awaiting_relaunch_start=previous is not None and not fresh,
+        launched_at=event.at, launch_seq=event.seq,
+        relaunched=previous is not None, awaiting_relaunch_start=previous is not None and not fresh,
         conversation_had_turn=previous.conversation_had_turn if previous else False,
         restoring=resumed or (previous is not None and previous.state == "interrupted" and not fresh),
         restoring_limit=LineArguments(until=limit.until) if limit is not None else None,
@@ -671,7 +679,7 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         return _failed(row, event)
     if kind == "session.ended" and source in {"launcher", harness_source}:
         reason = data.get("reason")
-        if row.state == "stopped" and row.harness in {"claude_code", "codex_tab"} and source == "hook" and reason != "end_agent":
+        if row.state == "stopped" and row.harness in HOSTED_HARNESSES and source == "hook" and reason != "end_agent":
             # The same hook arrives for /exit and for Cowork closing the PTY.
             # The launcher's exit receipt distinguishes them in either order.
             return row
@@ -751,7 +759,7 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         return row
     if kind in {"turn.started", "turn.ended"}:
         return _turn(row, event)
-    if (kind == "limit.reached" and row.harness in {"claude_code", "codex_tab"} and source == "hook"
+    if (kind == "limit.reached" and row.harness in HOSTED_HARNESSES and source == "hook"
             and row.state not in INACTIVE_SESSION_STATES):
         if row.pick.launch_mode == "mindshub":
             return _failed(row, event)

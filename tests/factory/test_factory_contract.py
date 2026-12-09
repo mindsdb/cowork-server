@@ -6,7 +6,7 @@ from datetime import timedelta
 from typing import get_args
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
 from cowork.factory import contract, hook_inputs, tray_contracts
@@ -72,6 +72,18 @@ def test_the_agent_rows_records_deleted_flag_keeps_its_name_and_type():
     field = SessionRow.model_fields["records_deleted"]
     assert (field.annotation, field.default) == (bool, False)
     assert field.alias is None and field.serialization_alias is None
+
+
+def test_every_snapshot_agent_row_says_whether_its_launch_owes_the_start_line():
+    """cowork's window needs ``owes_start_line`` to offer Start again on a Codex tab's row when desktop main holds
+    no tab of the agent, as after a restart. A renamed or dropped field would read as false on every row and
+    leave the agent with no Start again."""
+    from cowork.factory.schemas import FactoryState, SnapshotSessionRow
+
+    field = SnapshotSessionRow.model_fields["owes_start_line"]
+    assert (field.annotation, field.is_required()) == (bool, True)
+    assert field.alias is None and field.serialization_alias is None
+    assert FactoryState.model_fields["sessions"].annotation == list[SnapshotSessionRow]
 
 
 def test_the_mirrored_tray_values():
@@ -339,6 +351,9 @@ def test_the_launch_routes_and_codes():
     )
     assert contract.MODEL_ID_PATTERN == r"^[A-Za-z][A-Za-z0-9._:\[\]-]{0,255}$"
     assert contract.SESSION_ID_PATTERN == r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    assert contract.CODEX_CONVERSATION_ID_PATTERN == r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    assert get_args(contract.HostedHarness) == ("claude_code", "codex_tab")
+    assert contract.HOSTED_HARNESSES == frozenset(get_args(contract.HostedHarness))
     assert contract.ASK_ID_MAX_CHARS == 256
     assert (contract.GO_CHECK_BUDGET_SECONDS, contract.GO_CHECK_TIMEOUT_SECONDS) == (10, 15)
     assert contract.PLUGIN_SKILL_NAME_PATTERN == r"^[a-z0-9][a-z0-9-]{0,63}$"
@@ -356,6 +371,26 @@ def test_the_launch_routes_and_codes():
     )
 
 
+#: A Claude Code session id (v4), a Codex conversation id (v7), and ids
+#: neither resume takes: one that reads as a flag, one with a space, and an
+#: uppercase UUID.
+CLAUDE_SESSION = "3b2f6a9e-1c44-4d5e-9e8a-6f0b2a1c7d55"
+CODEX_CONVERSATION = "0199a2b4-7c1d-7e2f-8a3b-4c5d6e7f8091"
+REFUSED_CONVERSATIONS = (
+    "not-a-session-id", "--dangerously-bypass-approvals-and-sandbox", "0199a2b4 7c1d", CODEX_CONVERSATION.upper(),
+)
+RELAUNCH_ANSWER = TypeAdapter(contract.RelaunchAnswer)
+CLAUDE_ANSWER = {
+    "session_id": "s", "launch_seq": 2, "name": "build-1", "flow_agent": "build", "work_item_id": None,
+    "harness": "claude_code", "harness_session_id": CLAUDE_SESSION, "cwd": "/work", "worktree": None,
+    "extra_dirs": [], "model": None, "effort": None, "ultracode": False, "resume_effort": "xhigh",
+    "resume_model": None, "permission_pick": None, "permission_mode": None, "conversation_empty": False, "memory_md": "",
+    "plugin_skills": [], "tab_open": True,
+}
+CODEX_ANSWER = {**CLAUDE_ANSWER, "harness": "codex_tab", "harness_session_id": CODEX_CONVERSATION, "effort": "ultra",
+                "resume_effort": "ultra"}
+
+
 def test_the_launch_bodies():
     assert list(contract.GoCheckRequest.model_fields) == [
         "ask_id", "session_id", "telemetry", "harness_version", "expected_opened_seq",
@@ -370,6 +405,24 @@ def test_the_launch_bodies():
     assert list(contract.HostedTabSpawned.model_fields) == [
         "harness_session_id", "pid", "cwd", "worktree", "extra_dirs", "resume_effort", "permission_pick",
     ]
+    # A Codex tab registers with no conversation id, or with the Codex
+    # conversation a restore resumed; ``hosted_tabs.record_spawned`` keeps
+    # Claude Code on its v4 session id.
+    spawned = {"pid": 42, "cwd": "/work", "worktree": None, "extra_dirs": [], "resume_effort": None,
+               "permission_pick": None}
+    for conversation in (None, CODEX_CONVERSATION, CLAUDE_SESSION):
+        assert contract.HostedTabSpawned.model_validate(
+            {**spawned, "harness_session_id": conversation},
+        ).harness_session_id == conversation
+    for conversation in REFUSED_CONVERSATIONS:
+        with pytest.raises(ValidationError):
+            contract.HostedTabSpawned.model_validate({**spawned, "harness_session_id": conversation})
+    # A Codex tab's go check may open Codex's trust step.
+    check = contract.GoCheckRequest.model_validate({
+        "ask_id": "ask-1", "session_id": CLAUDE_SESSION, "telemetry": "cowork", "harness_version": "0.175.0",
+        "harness": "codex_tab", "trust_step": True,
+    })
+    assert (check.harness, check.trust_step) == ("codex_tab", True)
     assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid"]
     assert list(contract.HostedTabVisibility.model_fields) == ["tab_open"]
     assert list(contract.SessionEndRequest.model_fields) == ["ask_ids"]
@@ -407,26 +460,29 @@ def test_the_relaunch_bodies():
     assert list(contract.RelaunchRequest.model_fields) == [
         "intent", "harness_version", "telemetry", "shell_effort_override",
     ]
-    assert list(contract.RelaunchAnswer.model_fields) == [
+    # Both harnesses' answers name the same fields, so desktop main reads one shape and narrows it on ``harness``.
+    fields = sorted([
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
         "permission_mode", "conversation_empty", "memory_md", "plugin_skills", "tab_open", "ports", "start_line",
-        "trust_step", "ask_first",
-    ]
-    assert contract.RelaunchAnswer.model_fields["conversation_empty"].annotation is bool
+        "trust_step", "ask_first", "pick_hint",
+    ])
+    for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
+        assert sorted(model.model_fields) == fields
+        assert model.model_fields["conversation_empty"].annotation is bool
+    assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
+    assert get_args(contract.CodexRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.CodexEffort
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,
     # so each holds only a value those flags take.
-    answer = {
-        "session_id": "s", "launch_seq": 2, "name": "build-1", "flow_agent": "build", "work_item_id": None,
-        "harness": "claude_code", "harness_session_id": "3b2f6a9e-1c44-4d5e-9e8a-6f0b2a1c7d55", "cwd": "/work", "worktree": None,
-        "extra_dirs": [], "model": None, "effort": None, "ultracode": False, "resume_effort": "xhigh",
-        "resume_model": None, "permission_pick": None, "permission_mode": None, "conversation_empty": False, "memory_md": "",
-        "plugin_skills": [], "tab_open": True,
+    claude = RELAUNCH_ANSWER.validate_python(CLAUDE_ANSWER)
+    assert (type(claude), claude.resume_effort) == (contract.ClaudeRelaunchAnswer, "xhigh")
+    assert RELAUNCH_ANSWER.dump_python(claude, mode="json") == {
+        **CLAUDE_ANSWER, "ports": {}, "start_line": None, "trust_step": False, "ask_first": False, "pick_hint": None,
     }
-    assert contract.RelaunchAnswer.model_validate(answer).resume_effort == "xhigh"
-    for field, value in (("harness_session_id", "not-a-session-id"), ("resume_effort", "ultrathink")):
-        with pytest.raises(ValidationError):
-            contract.RelaunchAnswer.model_validate({**answer, field: value})
+    codex = RELAUNCH_ANSWER.validate_python(CODEX_ANSWER)
+    assert (type(codex), codex.harness_session_id, codex.effort) == (
+        contract.CodexRelaunchAnswer, CODEX_CONVERSATION, "ultra",
+    )
     # Desktop main sends every field but the override, which an older desktop leaves out.
     with pytest.raises(ValidationError):
         contract.RelaunchRequest.model_validate_json('{"intent":"restore","telemetry":"cowork"}')
@@ -434,6 +490,37 @@ def test_the_relaunch_bodies():
         '{"intent":"restore","harness_version":null,"telemetry":"cowork"}'
     )
     assert request.shell_effort_override is None
+
+
+@pytest.mark.parametrize("change", [
+    *({"harness_session_id": conversation} for conversation in (None, CODEX_CONVERSATION, *REFUSED_CONVERSATIONS)),
+    {"effort": "ultra"}, {"resume_effort": "ultra"}, {"resume_effort": "ultrathink"},
+    {"start_line": "Build wi_1"}, {"trust_step": True}, {"ask_first": True}, {"pick_hint": "Build wi_1"},
+])
+def test_a_claude_code_relaunch_answer_takes_only_what_claude_code_resumes(change):
+    """A recorded v4 session at a Claude Code effort, and no Codex tab field."""
+    with pytest.raises(ValidationError):
+        RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, **change})
+
+
+@pytest.mark.parametrize("change", [
+    *({"harness_session_id": conversation} for conversation in REFUSED_CONVERSATIONS),
+    {"effort": "minimal"}, {"ultracode": True}, {"resume_model": "gpt-5.5"}, {"permission_pick": "default"},
+    {"permission_mode": "default"},
+    {"harness_session_id": None, "start_line": "Build wi_1", "trust_step": True},
+    # The hint names the conversation to pick, so only a relaunch that opens Codex's picker carries one.
+    {"pick_hint": "Build wi_1"},
+    {"harness_session_id": None, "pick_hint": "Build wi_1", "start_line": "Build wi_1"},
+    {"harness_session_id": None, "pick_hint": "Build wi_1", "trust_step": True},
+])
+def test_a_codex_relaunch_answer_takes_only_what_codex_resumes(change):
+    with pytest.raises(ValidationError):
+        RELAUNCH_ANSWER.validate_python({**CODEX_ANSWER, **change})
+
+
+def test_a_codex_relaunch_answer_that_opens_the_picker_carries_its_pick_hint():
+    answer = RELAUNCH_ANSWER.validate_python({**CODEX_ANSWER, "harness_session_id": None, "pick_hint": "Build wi_1"})
+    assert (answer.harness_session_id, answer.pick_hint) == (None, "Build wi_1")
 
 
 def test_the_relaunch_routes_are_served_at_the_mirrored_paths():

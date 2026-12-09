@@ -30,7 +30,7 @@ def test_turn_stream_uses_the_harness_when_backend_is_not_remote(monkeypatch):
 
     called_remote = []
     monkeypatch.setattr(
-        runtime_mod, "remote_turn_events",
+        "cowork.turnqueue.remote_turn.remote_turn_events",
         lambda **kwargs: called_remote.append(kwargs) or _empty_async_gen(),
     )
 
@@ -79,7 +79,7 @@ def test_turn_stream_uses_the_remote_worker_when_backend_is_remote(monkeypatch):
         return
         yield  # pragma: no cover
 
-    monkeypatch.setattr(runtime_mod, "remote_turn_events", fake_remote_turn_events)
+    monkeypatch.setattr("cowork.turnqueue.remote_turn.remote_turn_events", fake_remote_turn_events)
 
     # Declared outside scenario() so the post-await assertions below can see
     # them too — a nested function's locals don't leak to its enclosing scope.
@@ -132,7 +132,7 @@ def _remote_turn_whose_staging_unit(monkeypatch, *, unit_session) -> list:
         return
         yield  # pragma: no cover
 
-    monkeypatch.setattr(runtime_mod, "remote_turn_events", fake_remote_turn_events)
+    monkeypatch.setattr("cowork.turnqueue.remote_turn.remote_turn_events", fake_remote_turn_events)
     return started
 
 

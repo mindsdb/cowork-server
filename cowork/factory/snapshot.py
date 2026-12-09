@@ -37,7 +37,10 @@ from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission, engine_permission
 from cowork.factory.permission_setting import project_permission_mode
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
-from cowork.factory.schemas import INBOX_CHANGE_KINDS, INBOX_USER_FIELDS, FactoryState, SnapshotWorkItem
+from cowork.factory.schemas import (
+    INBOX_CHANGE_KINDS, INBOX_USER_FIELDS, FactoryState, SnapshotSessionRow, SnapshotWorkItem,
+)
+from cowork.factory.session_launches import start_lines_owed_in_transaction
 from cowork.factory.session_rows import agents_row_name, read_session_rows
 from cowork.factory.work_item_contracts import FlowAgent, public_work_item_id
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
@@ -227,7 +230,10 @@ def _open_asks(
     rows = [
         (row, name, proposal_of(row=row), None if row.handoff is None else Handoff.model_validate(row.handoff))
         for row, name in session.exec(
-            _asks_with_agent_name().where(AskRow.state == "open", or_(AskRow.kind != "rule_proposal", AskRow.user_id == owner)).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
+            _asks_with_agent_name().where(
+                AskRow.state == "open",
+                or_(col(AskRow.kind).not_in(("rule_proposal", "memory_change")), AskRow.user_id == owner),
+            ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
         )
     ]
     page_ids = {row.page_id for row, *_ in rows if row.page_id is not None}
@@ -312,15 +318,16 @@ def _read_snapshot(
 ) -> FactoryState:
     with read_transaction(db_uri=db_uri) as session:
         position = read_stream_position(session=session)
-        sessions = read_session_rows(session=session)
+        rows = read_session_rows(session=session)
+        owed = start_lines_owed_in_transaction(session=session, rows=rows)
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch,
             open_asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting),
             recent_rule_saves=_recent_rule_saves(session=session, owner=owner_user_id, now=now),
             recent_expired_asks=_recent_expired_asks(session=session, owner=owner_user_id),
-            sessions=sessions,
+            sessions=[SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed) for row in rows],
             work_items=_work_items(session=session, owner_user_id=owner_user_id),
-            session_costs=read_session_costs(session=session, rows=sessions, owner_user_id=owner_user_id),
+            session_costs=read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id),
             today=read_today(session=session, owner_user_id=owner_user_id, since=local_midnight(now=now)),
         )
 

@@ -1359,8 +1359,12 @@ def test_the_turn_reads_the_callers_teams_with_the_gateway_credential(monkeypatc
     async def _admit(**_kwargs) -> None:
         return None
 
-    monkeypatch.setattr(responses_ep, "ResponsesHandler", _Handler)
+    async def _runtime_ready(_request) -> None:
+        return None
+
+    monkeypatch.setattr("cowork.handlers.responses.ResponsesHandler", _Handler)
     monkeypatch.setattr(responses_ep, "_refuse_while_answering", _admit)
+    monkeypatch.setattr(responses_ep, "wait_for_request_agent_runtime", _runtime_ready)
     with pytest.raises(RuntimeError):
         asyncio.run(responses_ep.responses(SimpleNamespace(conversation=None), member_request(), None))
     assert built == [MEMBER_BEARER]

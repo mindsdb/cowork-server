@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from typing import Annotated, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 from sqlmodel import Session, col, select
 
 from cowork.factory import handoffs, worktrees
@@ -14,7 +15,8 @@ from cowork.factory.contract import ASK_ID_MAX_CHARS
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import (
-    GoPermissionChanged, GoPickInvalid, claude_command_line, engine_go_holds, record_go_in_transaction,
+    CODEX_START_LINE_SHELL, CodexStartLineShell, GoPermissionChanged, GoPickInvalid, claude_command_line,
+    codex_shell_line, engine_go_holds, record_go_in_transaction,
 )
 from cowork.factory.library_update import update_page_of
 from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactorySessionRecordRow
@@ -98,11 +100,19 @@ class HandoffStart(BaseModel):
         if self.start_line is not None and self.pick.harness == "claude_code":
             if claude_command_line(start_line=self.start_line):
                 raise ValueError("The start line is a Claude command")
+        # The card's line is the one line of a Codex tab the user can edit. Refused here, before the branch and
+        # the go, a line that opens with ``!`` answers its own 422 detail, which the error's type carries.
+        if self.start_line is not None and self.pick.harness == "codex_tab" and codex_shell_line(start_line=self.start_line):
+            raise PydanticCustomError(CODEX_START_LINE_SHELL, "Codex would run the start line as a shell command")
         return self
 
 
 def _invalid_answer() -> AskError:
     return AskError(status_code=422, body={"detail": "Invalid answer for this ask"})
+
+
+def _codex_start_line_shell() -> AskError:
+    return AskError(status_code=422, body={"detail": CODEX_START_LINE_SHELL})
 
 
 def _redo_predecessor(*, session: Session, item: WorkItem, role: FlowAgent) -> str:
@@ -196,18 +206,24 @@ def branch_start(
         proposal.repositories, proposal.branch = item.repositories, item.branch
         row.proposal = proposal.model_dump(mode="json")
         if complete:
-            _record_start(session=session, row=row, proposal=proposal, answer=answer, routed=routed)
+            _record_start(session=session, row=row, item=item, proposal=proposal, answer=answer, routed=routed)
 
 
 def _record_start(
-    *, session: Session, row: AskRow, proposal: Proposal, answer: HandoffStart, routed: AskRow | None,
+    *, session: Session, row: AskRow, item: WorkItem, proposal: Proposal, answer: HandoffStart, routed: AskRow | None,
 ) -> Ask:
     """Record the hand-off's go. A coordinator proposal's Start also answers that proposal, and the go names it,
-    so its coordinator hears what started and a reopened hand-off reopens its card."""
+    so its coordinator hears what started and a reopened hand-off reopens its card. The hand-off's own line names
+    the agent's skills for the harness the go picked; a coordinator proposal's line is that card's as it stands."""
     pick = answer.pick.go_pick(flow_agent=proposal.flow_agent)
+    start_line = answer.start_line or proposal.start_line
+    if routed is None:
+        start_line = handoffs.start_line_for_harness(
+            start_line=start_line, item=item, next_agent=proposal.flow_agent, update_page_id=row.update_page_id,
+            proposed=proposal.harness, picked=pick.harness,
+        )
     try:
-        ask = record_go_in_transaction(db=session, ask_id=row.ask_id, pick=pick,
-                                       start_line=answer.start_line or proposal.start_line,
+        ask = record_go_in_transaction(db=session, ask_id=row.ask_id, pick=pick, start_line=start_line,
                                        memory_level=answer.memory_level, go_by="click")
     except GoPermissionChanged:
         raise AskError(status_code=409, body={"reason": "go_changed"}) from None
@@ -236,7 +252,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         if proposal.flow_agent in CODE_FIRST_AGENTS:
             raise AskError(status_code=409, body={"reason": "branch_required"})
         routed = _routed_proposal(session=session, row=row, item=item, proposal=proposal, answer=answer)
-        return _record_start(session=session, row=row, proposal=proposal, answer=answer, routed=routed)
+        return _record_start(session=session, row=row, item=item, proposal=proposal, answer=answer, routed=routed)
 
     choice = HandoffAnswer.model_validate(body)
     if choice.opened_seq != row.opened_seq:
@@ -301,7 +317,13 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
                 if row.project_id != item.project_id:
                     raise WorkItemNotFound(item.id)
                 ask = _decide(session=session, row=row, handoff=handoff, item=item, body=body)
-    except (ValidationError, GoPickInvalid, UnicodeEncodeError):
+    except CodexStartLineShell:
+        raise _codex_start_line_shell() from None
+    except ValidationError as error:
+        if any(entry["type"] == CODEX_START_LINE_SHELL for entry in error.errors()):
+            raise _codex_start_line_shell() from None
+        raise _invalid_answer() from None
+    except (GoPickInvalid, UnicodeEncodeError):
         raise _invalid_answer() from None
     except WorkItemNotFound:
         raise AskError(status_code=404, body={"detail": "work_item_not_found"}) from None

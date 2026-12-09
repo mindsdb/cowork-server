@@ -116,17 +116,83 @@ def test_each_agent_reports_all_its_steps_and_writes_a_resume_card_before_handof
 def test_start_work_retains_an_uncreated_draft_and_hands_off_to_the_kinds_second_agent():
     body = prose("start-work")
     in_order(body, "open questions", "goal", "out of scope", "linear_issue_create", "edit the draft", "create the ticket")
-    in_order(body, "unavailable linear_issue_create", "leave the draft on the work item", "no ticket was created")
+    in_order(body, "on a denial", "leave the draft on the work item", "no ticket was created", "approve or revise ask")
     assert "manual and auto" in body
     for recommendation in PICKS:
         assert recommendation in body
     in_order(body, "resume_card_write", "step_done", "summary", "next", "build", "debug", "answer")
     general = prose("general")
-    in_order(general, "skip ticket creation", "wait for the person's approval", "after approval", "hand off to answer")
+    in_order(general, "skip ticket creation", "ask_user", "approve and revise", "wait for approve", "after approval",
+             "hand off to answer")
     in_order(body, "sources", "provider linear", "pasted ticket link", "reuse its ref and url", "never request a second ticket")
-    in_order(body, "skips ticket creation", "already has a linear source", "approve the retained draft", "manual and auto",
-             "until the person approves", "hold the hand-off", "after approval", "without calling linear_issue_create",
-             "existing issue", "fresh item", "submit the draft through linear_issue_create")
+    in_order(body, "manual and auto", "skips ticket creation", "already has a linear source",
+             "linear_issue_create is absent from your tools or refused", "the ticket waits", "hold the hand-off",
+             "after approval", "without calling linear_issue_create", "existing issue", "fresh item",
+             "while linear_issue_create is in your tools", "submit the draft through it")
+
+
+START_WORK_KINDS = tuple(kind for kind, roles in KINDS.items() if "start-work" in roles)
+
+
+def test_start_works_approval_is_an_ask_user_ask_on_every_kind_and_is_asked_again():
+    sign_off = prose("start-work")
+    sign_off = sign_off[sign_off.index("4. your sign-off."):sign_off.index("5. create the ticket.")]
+    assert "never a step_done sign-off" in sign_off
+    in_order(sign_off, 'step_done(agent_step="sign_off") and no summary', "before any hand-off",
+             "call ask_user with the draft", "choices approve and revise", "on every kind")
+    in_order(sign_off, "on revise", "ask_user with no choices", "ask approve or revise again")
+    in_order(sign_off, "ends with no answer", "call ask_user again", "stays in the inbox", "hand off only after approve")
+
+
+@pytest.mark.parametrize("kind", START_WORK_KINDS)
+def test_every_kind_with_start_work_names_its_ask_user_approval(kind):
+    # The launch line sends Start work to the kind's skill too, so each kind names the approval tool itself.
+    body = prose(kind)
+    in_order(body, "ask_user", "approve and revise")
+    assert "step_done" not in body or "never use step_done for this approval" in body
+
+
+def test_pr_reviews_only_agent_keeps_its_own_sign_off():
+    assert "ask_user" not in prose("pr-review")
+    assert 'step_done(agent_step="sign_off", summary=...)' in prose("pr-review")
+
+
+@pytest.mark.parametrize("kind", tuple(KINDS))
+def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(kind):
+    from cowork.factory.first_start import first_agent
+    from cowork.factory.starter_skills import approval_instruction, skills_instruction
+
+    work_kind = kind.replace("-", "_")
+    agent = first_agent(work_kind)
+    names = tuple(dict.fromkeys((kind, KINDS[kind]["pr-review" if agent == "pr_review" else "start-work"])))
+    # The Codex engine lists the skills by slug, and Claude Code under the inline plugin's prefix.
+    for harness in ("claude_code", "codex_engine"):
+        assert skills_instruction(work_kind, agent, harness=harness) == (
+            f"load your Factory skills {' and '.join(names)} "
+            f"(in Claude Code, {' and '.join('cowork-factory:' + name for name in names)}) and follow them"
+        )
+        # Start work's line names both tools it needs past its findings: the approval's, then the hand-off's.
+        assert approval_instruction(agent, harness=harness) == (
+            " Before any hand-off, open your Approve or Revise ask for the draft with ask_user, as start-work says. "
+            "After Approve, hand off with step_done." if agent == "start_work" else "")
+    for name in names:
+        # Claude Code's plugin and Codex's snapshot both carry the named skill.
+        assert name in starter_skill_names(work_kind, agent)
+    # No Factory skill reaches a Codex tab, and Codex stops a turn on a named skill it can't find, so its line
+    # names none, not even in the approval's sentence.
+    assert skills_instruction(work_kind, agent, harness="codex_tab") == ""
+    assert approval_instruction(agent, harness="codex_tab") == (
+        " Before any hand-off, open your Approve or Revise ask for the draft with ask_user. "
+        "After Approve, hand off with step_done." if agent == "start_work" else "")
+
+
+def test_the_plugin_name_matches_the_desktops_inline_plugin():
+    from cowork.factory.starter_skills import FACTORY_PLUGIN_NAME, FACTORY_PLUGIN_SKILL_PREFIX
+    from cowork.services.skills import FACTORY_CATALOG_PREFIX
+
+    # cowork's session-files.ts names the plugin COWORK_PLUGIN_NAME, and session-files.test.ts pins it there.
+    assert FACTORY_PLUGIN_NAME == "cowork-factory"
+    assert FACTORY_CATALOG_PREFIX == FACTORY_PLUGIN_SKILL_PREFIX == "cowork-factory:"
 
 
 @pytest.mark.parametrize("name", ("kickoff-ticket", "find-and-fix", "review-own-pr"))

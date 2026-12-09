@@ -14,7 +14,7 @@ from cowork import capability_tokens
 from cowork.api.v1.endpoints.guards import require_single_user
 from cowork.api.v1.permissions import LoopbackDesktopOnly, require
 from cowork.capability_tokens import CapabilityPurpose, HashConflict, LaunchClosed, SessionScope
-from cowork.factory.contract import LAUNCH_SEQ_HEADER
+from cowork.factory.contract import HOSTED_HARNESSES, LAUNCH_SEQ_HEADER
 from cowork.factory.events import Harness, SessionLaunchingData
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.session_launches import LaunchSequenceError, launch_for_sequence
@@ -88,7 +88,7 @@ def _session_scope(*, db_uri: str, session_id: str, expected_seq: int | None) ->
     if row is None:
         raise HTTPException(status_code=404, detail="unknown session")
     # Only the desktop's launcher registers hashes via HTTP. Engine tokens are minted in process.
-    if row.harness not in ("claude_code", "codex_tab"):
+    if row.harness not in HOSTED_HARNESSES:
         raise HTTPException(status_code=403, detail="session is not hosted")
     launch = SessionLaunchingData.model_validate(row.data)
     return SessionScope(

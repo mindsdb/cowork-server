@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from cowork.agent_warmup import wait_for_agent_runtime
 from cowork.common.datetime_utils import ensure_utc
 from cowork.common.logger import get_logger, log_context
 from cowork.db.scoped import (
@@ -336,10 +337,11 @@ _active_run_ids: set[UUID] = set()
 _active_run_lock = threading.Lock()
 
 
-async def run_admitted(schedule_id: UUID, **kwargs) -> None:
+async def run_admitted(schedule_id: UUID, *, agent_warmup: asyncio.Task | None = None, **kwargs) -> None:
     """execute_schedule for a run that already reserved its place, giving the
     place back when the run ends."""
     try:
+        await wait_for_agent_runtime(agent_warmup)
         await execute_schedule(schedule_id, **kwargs)
     finally:
         _admission.release()
@@ -2010,7 +2012,7 @@ def _poll(
     return due
 
 
-async def _scheduler_loop() -> None:
+async def _scheduler_loop(*, agent_warmup: asyncio.Task | None = None) -> None:
     from cowork.services.artifact_autopublish import start_due_self_heals
     from cowork.services.artifact_heal_sweep import start_heal_sweep
 
@@ -2047,7 +2049,8 @@ async def _scheduler_loop() -> None:
                     extra={"event": "schedule_admission_full", "count": len(due) - index},
                 )
                 break
-            run = asyncio.create_task(run_admitted(slot.schedule_id, is_manual=False, slot_at=slot.slot_at))
+            run = asyncio.create_task(run_admitted(slot.schedule_id, is_manual=False, slot_at=slot.slot_at,
+                                                  agent_warmup=agent_warmup))
             _scheduled_runs.add(run)
             run.add_done_callback(_scheduled_runs.discard)
         # The artifact self-heals remote turn ends asked for, each project at
@@ -2059,11 +2062,11 @@ async def _scheduler_loop() -> None:
         start_heal_sweep()
 
 
-def start_scheduler() -> None:
+def start_scheduler(*, agent_warmup: asyncio.Task | None = None) -> None:
     global _scheduler_task
     if _scheduler_task is not None and not _scheduler_task.done():
         return
-    _scheduler_task = asyncio.create_task(_scheduler_loop())
+    _scheduler_task = asyncio.create_task(_scheduler_loop(agent_warmup=agent_warmup))
     logger.info("Scheduler background task created")
 
 

@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from pathlib import Path
@@ -192,6 +193,23 @@ def _error(*, request_id: int | str | None, code: int, message: str) -> bytes:
     return json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}).encode()
 
 
+#: The reply to a stdio line longer than MAX_MESSAGE_BYTES.
+_TOO_LARGE_REPLY = _error(request_id=None, code=-32600, message="MCP message is too large")
+
+
+def _stdio_bodies(source: BinaryIO) -> Iterator[bytes | None]:
+    """Each stdio message without its line ending, until EOF. A line longer than MAX_MESSAGE_BYTES yields None,
+    after the rest of it is read, so the next message starts on its own line."""
+    while line := source.readline(MAX_MESSAGE_BYTES + 2):
+        body = line.removesuffix(b"\n").removesuffix(b"\r")
+        if len(body) > MAX_MESSAGE_BYTES:
+            while line and not line.endswith(b"\n"):
+                line = source.readline(MAX_MESSAGE_BYTES + 2)
+            yield None
+        else:
+            yield body
+
+
 class Message:
     """A stdio message and the fields needed to route its reply."""
 
@@ -327,13 +345,10 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
 
     # Cancellations must reach the sidecar even when every ordinary slot holds a question.
     with ThreadPoolExecutor(max_workers=MAX_IN_FLIGHT) as workers, ThreadPoolExecutor(max_workers=1) as control:
-        while line := source.readline(MAX_MESSAGE_BYTES + 2):
+        for body in _stdio_bodies(source):
             deadline = time.monotonic() + CONNECT_SECONDS
-            body = line.removesuffix(b"\n").removesuffix(b"\r")
-            if len(body) > MAX_MESSAGE_BYTES:
-                while line and not line.endswith(b"\n"):
-                    line = source.readline(MAX_MESSAGE_BYTES + 2)
-                write(_error(request_id=None, code=-32600, message="MCP message is too large"))
+            if body is None:
+                write(_TOO_LARGE_REPLY)
                 continue
             try:
                 message = Message(body=body)
@@ -420,12 +435,9 @@ def hooks_main(*, source: BinaryIO, output: BinaryIO) -> None:
 
     It reads no session folder or token and reaches no sidecar, so Codex can
     load and trust the hooks before Cowork starts its agent."""
-    while line := source.readline(MAX_MESSAGE_BYTES + 2):
-        body = line.removesuffix(b"\n").removesuffix(b"\r")
-        if len(body) > MAX_MESSAGE_BYTES:
-            while line and not line.endswith(b"\n"):
-                line = source.readline(MAX_MESSAGE_BYTES + 2)
-            reply = _error(request_id=None, code=-32600, message="MCP message is too large")
+    for body in _stdio_bodies(source):
+        if body is None:
+            reply = _TOO_LARGE_REPLY
         elif not body.strip():
             continue
         else:

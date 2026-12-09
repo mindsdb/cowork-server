@@ -18,6 +18,7 @@ from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.handoff_answers import (
     HANDOFF_DECISIONS, CoordinatorProposalLink, FactoryPlanAnswer, HandoffAnswer, HandoffStart, answer_gate,
 )
+from cowork.factory.memory_change_asks import MemoryChangeAnswer, MemoryChangeDiff, read_diff
 from cowork.factory.rule_decisions import RuleAnswer, RuleChoice, RuleSource, source, undo
 from cowork.factory.start_box import FactoryProposalNotNow, FactoryProposalStart
 from cowork.factory.start_routes import start_owner
@@ -46,6 +47,23 @@ def get_question_hunks(
         return JSONResponse(error.body, status_code=error.status_code, headers={"Cache-Control": "no-store"})
 
 
+@router.get("/asks/{ask_id}/memory-change/diff", dependencies=[Depends(require(WindowProof))], response_model=MemoryChangeDiff)
+def get_memory_change_diff(
+    ask_id: str, external_version_id: str, request: Request, response: Response,
+    id_encoding: Literal["base64url"] | None = None,
+) -> MemoryChangeDiff | JSONResponse:
+    owner = start_owner(request=request)
+    target = decode_ask_id(ask_id, id_encoding)
+    if target is None:
+        raise HTTPException(status_code=422, detail="Invalid encoded ask ID")
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return read_diff(db_uri=get_app_settings().database.uri, owner=owner, ask_id=target,
+                         external_version_id=external_version_id)
+    except AskError as error:
+        return JSONResponse(error.body, status_code=error.status_code, headers={"Cache-Control": "no-store"})
+
+
 def _answer_schema() -> dict:
     # Embed the nested item so it resolves inside the complete OpenAPI document.
     question = QuestionAnswer.model_json_schema()
@@ -68,7 +86,7 @@ def _answer_schema() -> dict:
     return {"anyOf": [
         PermissionAnswer.model_json_schema(), question, HandoffAnswer.model_json_schema(),
         FactoryPlanAnswer.model_json_schema(), first, FactoryProposalNotNow.model_json_schema(), handoff_start,
-        rules, retry,
+        rules, retry, MemoryChangeAnswer.model_json_schema(),
     ]}
 
 

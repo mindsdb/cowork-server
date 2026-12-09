@@ -26,12 +26,14 @@ api = start_box.api
 body = start_box.body
 
 
-def running(caller, project, *, role="start_work", kind="feature"):
+def running(caller, project, *, role="start_work", kind="feature", harness=None):
+    """``harness`` is the agent's, by default the caller's."""
     original, _, client = caller
     item = create_work_item(db_uri=original.db_uri, owner_user_id=original.user_id, project_id=project,
                             item=WorkItemCreate(title="The title remains on the work item", work_kind=kind))
     name = f"{role}-{item.number}"
-    scope = replace(original, project_id=project, work_item_id=item.id, flow_agent=role)
+    scope = replace(original, project_id=project, work_item_id=item.id, flow_agent=role,
+                    harness=harness or original.harness)
     token = mcp.agent_token(scope, name)
     item = start_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id,
                            session_id=name, flow_step=role, launch_id=name, start_line="Read the work item")
@@ -80,7 +82,11 @@ async def test_one_manual_opening_takes_a_late_summary_and_a_deliberate_retry(ca
         row, = asks(scope)
         assert (row.ask_id, row.source, row.summary, row.state) == (opening["gate_ask_id"], "window", request["summary"], "open")
         assert row.handoff == {"kind": "next", "flow_agent": "start_work", "report_written": False, "redo_of": None}
-        assert row.proposal["start_line"] == f"Build on work item {item.number} (feature). Read it with work_item_get for {item.id}."
+        assert row.proposal["start_line"] == (
+            f"Build on work item {item.number} (feature). Read it with work_item_get for {item.id}, and load your Factory "
+            "skills feature and kickoff-ticket (in Claude Code, cowork-factory:feature and cowork-factory:kickoff-ticket) "
+            "and follow them."
+        )
         assert row.start_opening["prefill"]["model"] == row.proposal["model"]
         assert [event.kind for event in events_after(db_uri=scope.db_uri, after=0)].count("ask.opened") == 1
         with write_transaction(db_uri=scope.db_uri) as db:
@@ -377,6 +383,37 @@ async def test_general_starter_submits_its_retained_draft_and_handoff(caller, fa
     question, gate = asks(scope)
     assert question.state == "answered" and gate.ask_id == receipt["gate_ask_id"] and gate.proposal["flow_agent"] == "answer"
     assert await mcp.library_call(client, token, "step_done", agent_step="create_ticket") == "invalid_argument"
+
+#: The refusal's words beside its pointer to the start-work skill, which only a harness that skill reaches gets.
+SIGN_OFF_REFUSAL = (
+    "invalid_argument: Start work's approval is not a step_done sign-off. Call ask_user with the draft and the choices "
+    "Approve or Revise, and wait for the answer{skill}. step_done(agent_step=\"sign_off\") with no summary still "
+    "reports the step."
+)
+
+
+@pytest.mark.parametrize(("harness", "skill"), [
+    ("codex_engine", ", as the start-work skill's Your sign-off step says"),
+    ("claude_code", ", as the start-work skill's Your sign-off step says"),
+    # No Factory skill reaches a Codex tab, so its refusal names none.
+    ("codex_tab", ""),
+])
+@pytest.mark.parametrize("kind", ("general", "docs"))
+async def test_a_start_work_sign_off_is_refused_with_a_pointer_to_ask_user(
+    caller, factory_work_item_project, api, kind, harness, skill,
+):
+    item, scope, _, token, client = running(caller, factory_work_item_project, kind=kind, harness=harness)
+    refused = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Draft: run npm test once")
+    assert refused == SIGN_OFF_REFUSAL.format(skill=skill)
+    assert asks(scope) == []
+    # The progress report the hint points to still works, and the window's route keeps its bare code.
+    assert await mcp.library_call(client, token, "step_done", agent_step="sign_off") == {"agent_step": "sign_off"}
+    async with api as web:
+        response = await web.post(f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START,
+                                  json={"kind": "sign_off"})
+    assert (response.status_code, response.json()["detail"]) == (422, "invalid_argument")
+    assert asks(scope) == []
+
 
 async def test_only_a_late_summary_requests_a_full_snapshot_refresh(caller, factory_work_item_project, api, monkeypatch):
     from cowork.factory.notifier import notifier_for
