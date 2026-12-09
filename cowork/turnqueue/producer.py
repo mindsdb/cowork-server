@@ -1662,6 +1662,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               "interactive": interactive,
               # The runner owns this reporting tool. Only an actual scheduled
               # turn gets excluded labels. Its connector blocks stay filtered.
+              **({"scheduled": True} if scheduled and not interactive else {}),
               **({"scheduled_excluded_connectors": [
                   {"engine": connection["engine"], "name": connection["name"]} for connection in disabled
               ]} if scheduled and disabled and not interactive else {}),

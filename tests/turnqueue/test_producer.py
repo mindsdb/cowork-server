@@ -3280,6 +3280,7 @@ async def test_only_a_scheduled_job_carries_excluded_labels(monkeypatch, schedul
         scheduled=scheduled, interactive=interactive,
     ))
     params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params.get("scheduled", False) is (scheduled and not interactive)
     assert params.get("scheduled_excluded_connectors") == expected
 
 
