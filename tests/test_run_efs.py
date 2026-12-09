@@ -47,7 +47,8 @@ async def holding(count: int, scope: TenantScope):
         started.release()
         release.wait(timeout=30)
 
-    calls = [asyncio.create_task(run_efs(blocked, scope=scope)) for _ in range(count)]
+    # The held calls wait for their slots: the one-second pool timeout is for the call a test expects refused.
+    calls = [asyncio.create_task(run_efs(blocked, scope=scope, deadline=False)) for _ in range(count)]
     try:
         for _ in range(count):
             assert await asyncio.to_thread(started.acquire, True, 5), "a held call never started"
