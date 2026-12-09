@@ -104,7 +104,7 @@ from cowork.turnqueue.redis_client import (
 from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_block
 from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
-from cowork.services.artifact_adopt import adopt_before_turn
+from cowork.services.artifact_adopt import adopt_before_turn, adopt_staged_artifacts
 from cowork.services.artifact_writable import writable_artifacts_for_turn
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
 from cowork.turnqueue.schedule_tools import RemoteScheduleTools, start_remote_schedule_tools
@@ -3109,6 +3109,23 @@ class ResponsesHandler:
             collected_events.append(data)
             accumulate_answer_text(collected_text, event_type, data)
 
+        def note_not_saved() -> None:
+            """Put the "Not saved" lines no stream frame carried into the saved
+            answer, ahead of the turn's terminal event."""
+            if not not_saved:
+                return
+            from cowork.schemas.responses import StreamingResponseEvent
+
+            text = "\n\n" + "\n".join(not_saved)
+            not_saved.clear()
+            at = len(collected_events)
+            if collected_events and collected_events[-1].get("type") in (STOPPED_EVENT, "response.failed"):
+                at -= 1
+            collected_events.insert(at, {
+                "type": StreamingResponseEvent.output_text_delta.value, "delta": text, "at_ms": event_at_ms(),
+            })
+            collected_text.append(text)
+
         async def record_artifacts(
             *, completed_cleanly: bool, touched: set[str] | None = None,
         ) -> ArtifactChanges | None:
@@ -3170,7 +3187,10 @@ class ResponsesHandler:
                 # On every pass, not only the first: each pass records with its own `touched`.
                 if touched is not None:
                     touched = touched | doc_tools.writes.slugs()
-            if turn_artifacts is None or not turn_artifacts.writes_allowed or turn_artifacts.recorded:
+            if turn_artifacts is None or turn_artifacts.recorded:
+                return None
+            # A turn that may not write still records what the adoption before it moved.
+            if not turn_artifacts.writes_allowed and not turn_artifacts.adopted_before:
                 return None
             turn_artifacts.recorded = True
             directory = turn_artifacts.directory
@@ -3179,6 +3199,30 @@ class ResponsesHandler:
             repairs = turn_artifacts.repairs if touched is not None else None
 
             async def record() -> ArtifactChanges | None:
+                adopted = set(turn_artifacts.adopted_before)
+                if turn_artifacts.writes_allowed:
+                    # First: what it moves into the shared root joins this turn's new artifacts.
+                    try:
+                        outcome = await adopt_staged_artifacts(
+                            scope=scope, project_path=directory.project_path,
+                            project_id=directory.project_id, conversation_id=conv_id,
+                            creator=directory.creator,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "[responses] could not adopt the turn's staged artifacts; they stay staged",
+                            exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
+                    else:
+                        adopted |= outcome.adopted
+                        not_saved.extend(outcome.lines())
+                if not turn_artifacts.writes_allowed:
+                    tracked: set[str] | None = adopted
+                elif touched is None:
+                    # Provenance claims the adopted folders: their metadata names this conversation.
+                    tracked = None
+                else:
+                    tracked = set(touched) | adopted
                 try:
                     # It waits on each touched artifact's lock and parses its
                     # journal, so it runs off the event loop the server shares.
@@ -3199,8 +3243,8 @@ class ResponsesHandler:
                             # a folder whose provenance names this conversation
                             # is its own.
                             attribute_by_provenance=True,
-                            tracked_new=touched,
-                            tracked_edits=touched,
+                            tracked_new=tracked,
+                            tracked_edits=tracked,
                             completed_cleanly=completed_cleanly,
                             repair_slugs=repairs.slugs if repairs is not None else None,
                             schedule_id=self.schedule_id,
@@ -3394,6 +3438,7 @@ class ResponsesHandler:
             try:
                 await record_artifacts(completed_cleanly=False)
             finally:
+                note_not_saved()
                 saved = await persist(clean=False)
             return saved
 
@@ -3800,6 +3845,11 @@ class ResponsesHandler:
             # the in-process path, where Stop/error produce no cards. Outside
             # org mode the next turn in the project reconciles the publish.
             changes = await record_artifacts(completed_cleanly=completed_cleanly, touched=pod_touched)
+            if not_saved:
+                # One delta, so the saved answer (collected_text) carries the lines too.
+                lines = "\n".join(not_saved)
+                not_saved.clear()
+                yield StreamTextDelta(text="\n\n" + lines)
             if changes is not None:
                 for card in await publish_and_card_turn_artifacts(
                     turn_artifacts.directory.base,
