@@ -41,7 +41,7 @@ from cowork.coding.inference_trace import _turn_id
 from cowork.factory import events
 from cowork.factory.engine_events import owns_engine_launch
 from cowork.factory.engine_mcp import desktop_engine_store
-from cowork.factory.measurement_contracts import Maker, RequestInput, Tokens
+from cowork.factory.measurement_contracts import Maker, QuerySource, RequestInput, Tokens
 from cowork.factory.measurement_writer import record_request
 from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow
 from cowork.factory.price_store import current_prices
@@ -72,7 +72,6 @@ TURN_POLL_SECONDS = 0.1
 _MAX_REMEMBERED_BODIES = 4096
 
 _EFFORT = TypeAdapter(ReasoningEffort)
-QuerySource = Literal["main", "subagent", "compaction", "other"]
 
 
 @dataclass(frozen=True)
@@ -431,7 +430,7 @@ def _turn_by_time(*, db: Session, session_id: str, at: datetime) -> TurnMatch | 
     ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
     if started is None:
         return None
-    return TurnMatch(index=started.data["turn_index"])
+    return TurnMatch(index=events.TurnStartedData.model_validate(started.data).turn_index)
 
 
 def find_turn(*, call: EngineCall, waited_out: bool) -> TurnMatch | None:
