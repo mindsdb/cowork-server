@@ -3344,6 +3344,31 @@ async def test_host_tools_reach_the_job_only_for_a_persistent_workspace(monkeypa
     assert params.get("host_tools") == (host_tools if expected else None)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writable,expected", [
+    (["new-mine", "old-mine"], ["new-mine", "old-mine"]),
+    ([], []),
+    (None, []),
+])
+async def test_writable_artifacts_always_reach_the_job(monkeypatch, writable, expected):
+    """scratchpad-controller decides whether to use the list; an absent list
+    would leave every artifact read-only, so the field is always sent."""
+    params = await _enqueued_params(monkeypatch, None, writable_artifacts=writable)
+
+    assert params["writable_artifacts"] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_turn_without_a_writable_workspace_gets_no_writable_artifacts(monkeypatch):
+    monkeypatch.setattr(prod, "require_product_permission", AsyncMock())
+    monkeypatch.setattr(prod.product_permissions, "has_product_permission", AsyncMock(return_value=False))
+
+    params = await _enqueued_params(monkeypatch, None, writable_artifacts=["mine-1"])
+
+    assert params["workspace_mode"] == "ephemeral"
+    assert params["writable_artifacts"] == []
+
+
 @pytest.mark.parametrize("enabled, expected", [(True, True), (False, False), (None, True)])
 async def test_the_job_carries_the_inline_visuals_setting(monkeypatch, enabled, expected):
     """ENG-4904: the pod teaches inline charts and widgets only when the agent

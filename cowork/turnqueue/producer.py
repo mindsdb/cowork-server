@@ -1421,6 +1421,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                                 connector_drafts: bool = False,
                                 preview_checks: bool = False,
                                 host_tools: list[dict] | None = None,
+                                writable_artifacts: list[str] | None = None,
                                 ui_locale: str | None = None,
                                 reasoning_effort: str | None = None,
                                 memory_off: bool = False):
@@ -1450,6 +1451,11 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     this server whatever the pod mounts, but without artifact.manage the
     caller may not change artifacts, and the turn end records nothing for a
     workspace that is not persistent. Channel turns never send them.
+    `writable_artifacts` are the slugs of the project's artifacts the turn's
+    user owns, newest first (artifact_writable). scratchpad-controller
+    mounts them writable when it keeps the shared artifacts root read-only.
+    Always sent, empty for a workspace that is not persistent: the
+    controller reads a missing list as an empty one too.
     `ui_locale` is the app's language (cowork.common.ui_locale), which the
     pod's anton replies in when the user's message does not say; None for a
     turn with no request behind it.
@@ -1680,6 +1686,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               **({"preview_checks": True} if preview_checks and interactive else {}),
               # Tools this server runs for the pod; their answers come back on stdin.
               **({"host_tools": host_tools} if offered_host_tools else {}),
+              # The turn user's own artifacts (artifact_writable); the controller
+              # mounts them writable when the shared root is read-only.
+              "writable_artifacts": list(writable_artifacts or []) if workspace_mode == "persistent" else [],
               # False when the organization opted out of Jev: the pod's
               # completion check then never asks it. A controller that
               # predates the field drops it, and the pod keeps Jev on.
