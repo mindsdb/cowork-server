@@ -551,6 +551,9 @@ async def test_only_the_observed_terminal_submission_marks_one_turn(sidecar, fac
             await post(server=server, hook=payload("UserPromptSubmit", prompt=text, **fields))
             return rows(home=factory_home, session_id=session_id)[-1][2]["spans"]
 
+        def turns_started():
+            return sum(kind == "turn.started" for kind, _, _ in rows(home=factory_home, session_id=session_id))
+
         await attest()
         assert await submit(message, prompt_id="correct") == spans
         assert (await server.api.post(path, headers=START, json=body)).status_code == 409
@@ -559,7 +562,10 @@ async def test_only_the_observed_terminal_submission_marks_one_turn(sidecar, fac
         assert await submit("other") == []
         assert await submit(message) == []
         await attest()
-        assert await submit(message, agent_id="child") == []
+        # A prompt that names an agent starts no turn of the writer's, so it stores no turn.started.
+        started = turns_started()
+        await post(server=server, hook=payload("UserPromptSubmit", prompt=message, agent_id="child"))
+        assert turns_started() == started
         await attest()
         await attest()
         assert await submit(message) == []

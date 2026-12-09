@@ -277,12 +277,13 @@ def _page_file(*, factory_home, page_id: str) -> Path:
 
 def _edit_step(
     *, capability, path: Path, prompt_id: str = "p-1", succeeded: bool = True, tool_name: str = "Edit",
-    received_at: datetime | None = None,
+    received_at: datetime | None = None, tool_use_id: str = "toolu-edit",
 ) -> None:
     """The writer's Edit tool call on ``path``, as Claude Code's PostToolUse,
-    or its PostToolUseFailure when the call failed."""
+    or its PostToolUseFailure when the call failed. The stream keeps one step
+    per ``tool_use_id``."""
     fields = dict(
-        tool_name=tool_name, tool_use_id="toolu-edit", prompt_id=prompt_id, received_at=received_at,
+        tool_name=tool_name, tool_use_id=tool_use_id, prompt_id=prompt_id, received_at=received_at,
         tool_input={"file_path": str(path), "old_string": "The clock drifts.", "new_string": "Mondays run late."},
     )
     if succeeded:
@@ -2067,6 +2068,28 @@ def test_a_save_between_the_queued_prompt_and_its_drain_leaves_the_send_read(
     assert [event[1] for event in tray_events(db_uri=factory_home.db_uri)] == ["sending", "next_step", "read"]
 
 
+def test_a_save_after_a_tool_step_folded_the_queued_prompt_answers_the_send_at_the_turns_end(
+    *, factory_home, library_api, writer,
+):
+    """A tool step folded the queued prompt into the running turn, which
+    holds its notes from then on, so a save after the step answers the send
+    at the end that ends that turn and drains the prompt's queue."""
+    page_id, capability = writer
+    answer = _working_send(factory_home=factory_home, library_api=library_api, page_id=page_id,
+                           capability=capability, at=datetime.now(UTC))
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    _ran(capability=capability, prompt_id="p-1", call="test")
+    _save(factory_home=factory_home)
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "next_step"
+    ended = datetime.now(UTC) + timedelta(seconds=5)
+    hook(capability=capability, kind="Stop", last_assistant_message="Mondays run the poll late.", prompt_id="p-1",
+         received_at=ended)
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.read_at, stored.answered_version, stored.reply) == (
+        "answered", ended, 2, "Mondays run the poll late.",
+    )
+
+
 def test_a_save_after_the_reading_turn_ended_leaves_a_send_a_late_prompt_hook_reads(
     *, factory_home, library_api, writer,
 ):
@@ -3144,7 +3167,8 @@ def test_a_late_stop_the_agent_lists_end_left_unstored_leaves_no_turn_running_fo
 ):
     """The agent list's idle rows ended the user's turn, nothing was queued
     under it, and its late Stop answered no send, so it keeps only its
-    receipt (factory-m0's ENG-4531). The next prompt carries a new prompt
+    receipt and stores no turn end, since the agent list's end already
+    settled the writer. The next prompt carries a new prompt
     id, which Claude Code gives only a prompt at an idle writer, so the
     tray's send in it reads at once."""
     page_id, capability = writer
@@ -3302,55 +3326,6 @@ def test_a_drained_end_names_the_newest_turn_that_ran_not_a_taken_back_one(*, fa
             FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "hook",
         ).order_by(col(FactoryEventRow.seq).desc())).first()
     assert (end.data["turn_index"], end.data.get("historical")) == (2, True)
-
-
-def _batch(*, capability, prompt_id: str, received_at: datetime, **fields) -> None:
-    """Claude Code's PostToolBatch: the turn's batch of tool calls has its results."""
-    hook(capability=capability, kind="PostToolBatch", prompt_id=prompt_id, received_at=received_at, **fields)
-
-
-def test_a_tool_batch_builds_no_turn_model(*, factory_home, library_api, writer, monkeypatch):
-    """A batch's hook stores only the batch, so it costs the same however
-    many turns the launch ran. Desktop main registers no PostToolBatch hook,
-    and a batch folds no queued prompt."""
-    _, capability = writer
-    start = datetime.now(UTC)
-    hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1", received_at=start)
-    hook(capability=capability, kind="UserPromptSubmit", prompt="Then the lint.", prompt_id="p-1",
-         received_at=start + timedelta(seconds=1))
-    built = []
-    real = tray_turns.LaunchTurns.__init__
-
-    def counted(self, **fields) -> None:
-        built.append(fields["launch"].seq)
-        real(self, **fields)
-
-    monkeypatch.setattr(tray_turns.LaunchTurns, "__init__", counted)
-    _batch(capability=capability, prompt_id="p-1", received_at=start + timedelta(seconds=2))
-    assert built == []
-
-
-def test_a_tool_batch_folds_nothing_and_the_main_agents_next_tool_step_folds_the_queued_prompt(
-    *, factory_home, library_api, writer,
-):
-    """A tool batch, which desktop main registers no hook for, neither folds
-    a queued prompt nor stops the main agent's tool step after the prompt
-    from folding it: the turn's Stop answers the send and the writer is idle."""
-    page_id, capability = writer
-    start = datetime.now(UTC)
-    answer = _working_send(factory_home=factory_home, library_api=library_api, page_id=page_id,
-                           capability=capability, at=start)
-    _ran(capability=capability, prompt_id="p-1", call="test", received_at=start + timedelta(seconds=1))
-    _batch(capability=capability, prompt_id="p-1", received_at=start + timedelta(seconds=2))
-    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1",
-         received_at=start + timedelta(seconds=3))
-    _batch(capability=capability, prompt_id="p-1", received_at=start + timedelta(seconds=3.5))
-    _ran(capability=capability, prompt_id="p-1", call="lint", received_at=start + timedelta(seconds=4))
-    hook(capability=capability, kind="Stop", last_assistant_message="Tests pass; Mondays run late.", prompt_id="p-1",
-         received_at=start + timedelta(seconds=8))
-    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
-    assert (stored.state, stored.reply) == ("answered", "Tests pass; Mondays run late.")
-    assert _projection(factory_home=factory_home).state == "idle"
 
 
 def test_a_tray_prompts_labels_replace_the_input_receipts_spans_they_overlap(*, factory_home, library_api, writer):

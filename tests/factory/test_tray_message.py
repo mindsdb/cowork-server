@@ -443,7 +443,7 @@ def _mentions(*, text: str) -> list[str]:
 
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
 def test_a_message_whose_page_text_had_a_mention_says_once_what_the_fullwidth_at_sign_is(*, harness):
-    """Live on Claude Code 2.1.337 (recordings s120x32-a to d): a word joiner,
+    """Live on Claude Code 2.1.337, in four recordings: a word joiner,
     a zero-width space or joiner or a soft hyphen before the "@", or a word
     joiner after it, still made Claude Code read the file, since it drops
     them before it looks for mentions. With the fullwidth at sign and this

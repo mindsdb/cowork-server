@@ -342,13 +342,16 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
             # dialog of the writer's own opened well before the prompt is
             # closed. A prompt the user queued while the dialog's own hook was
             # in flight says nothing about the dialog, and a question's or a
-            # plan's dialog draws after its hook (``_question``). Claude Code's
-            # payload doesn't tell the user's prompt from a task notification's,
-            # which can start the writer's turn while a teammate's dialog is on
-            # screen, so a teammate's dialog stays open. A prompt that names an
-            # agent starts that agent's turn, which a teammate's message can
-            # start while the writer's dialog is on screen, so it closes none,
-            # as desktop main's closesDialog reads it.
+            # plan's dialog draws after its hook (``_question``). Claude Code
+            # 2.1.337 fires a task notification's UserPromptSubmit, whose prompt
+            # starts with ``<task-notification>``, only when its queue drains
+            # after the writer's dialog closed, so that prompt comes after the
+            # dialog too. A teammate's own dialog can still be on screen when
+            # the writer's turn starts, so a teammate's dialog stays open. A
+            # prompt that names an agent starts that agent's turn, which a
+            # teammate's message can start while the writer's dialog is on
+            # screen, so it closes none, as desktop main's closesDialog reads
+            # it.
             if sent:
                 reason = "Answer source unconfirmed"
         elif (isinstance(payload, Notification) and payload.notification_type == _IDLE_NOTICE

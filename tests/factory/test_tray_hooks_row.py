@@ -1,5 +1,5 @@
 """Desktop main's ``hooks_running`` and ``hooks_done`` reports, and the drained turn's second prompt
-hook, replayed from the live recordings r13-120x32-a and o120x32-b on Claude Code 2.1.337. Claude Code
+hook, replayed from live recordings on Claude Code 2.1.337, which each test describes. Claude Code
 queues Cowork's message only once the user's own UserPromptSubmit hooks for it
 end, so the running turn's tool step folds it into that turn only after the hooks row clears. While
 the row shows, the running turn's Stop drains it, and the drained turn's own Stop answers the send.
@@ -61,14 +61,15 @@ def _tool_step(*, capability, prompt_id: str, at: datetime, tool_use_id: str) ->
 
 @pytest.mark.parametrize("debounced", [True, False])
 def test_a_tool_step_while_the_users_slow_hook_runs_folds_nothing(*, factory_home, library_api, writer, debounced):
-    """Live qtool: Cowork's message entered at 2390 ms while the writer ran
-    three sleeps, the relay's hook at 2426 ms under the running turn's id,
-    and the user's 5 s hook for it ran until 7435 ms. The hooks row drew at
-    2462 ms and cleared at 7321 ms; a tool result's render cleared it from
-    5310 to 5373 ms, which a desktop main that doesn't wait out a clear
-    reports too. The three tool steps at 5288 ms came while the hook ran, so
-    the running turn's Stop at 7595 ms drains the message and answers
-    nothing, and the drained turn's Stop at 8786 ms answers the send."""
+    """Live on Claude Code 2.1.337: Cowork's message entered at 2390 ms
+    while the writer ran three sleeps, the relay's hook at 2426 ms under the
+    running turn's id, and the user's 5 s hook for it ran until 7435 ms. The
+    hooks row drew at 2462 ms and cleared at 7321 ms; a tool result's render
+    cleared it from 5310 to 5373 ms, which a desktop main that doesn't wait
+    out a clear reports too. The three tool steps at 5288 ms came while the
+    hook ran, so the running turn's Stop at 7595 ms drains the message and
+    answers nothing, and the drained turn's Stop at 8786 ms answers the
+    send."""
     page_id, capability = writer
     start = datetime.now(UTC)
     answer = _queued_send(factory_home=factory_home, library_api=library_api, page_id=page_id, capability=capability,
@@ -99,14 +100,14 @@ def test_a_tool_step_while_the_users_slow_hook_runs_folds_nothing(*, factory_hom
 def test_a_users_hook_that_outlasts_the_running_turn_leaves_the_send_to_the_drained_turn(
     *, factory_home, library_api, writer, done,
 ):
-    """Live qlong: Cowork's message entered at 2359 ms, the relay's hook at
-    2392 ms, and the user's 10 s hook for it ran until 12398 ms. The hooks
-    row drew at 2479 ms, a tool result's render cleared it from 4536 to
-    4649 ms, and the running turn's Stop at 5226 ms cleared it at 5244 ms,
-    though the hook still ran. The tool step at 4530 ms folds nothing, so
-    that Stop answers nothing, whether the report of the clear lands before
-    or after the Stop's hook, and the drained turn's Stop at 13517 ms
-    answers the send."""
+    """Live on Claude Code 2.1.337: Cowork's message entered at 2359 ms,
+    the relay's hook at 2392 ms, and the user's 10 s hook for it ran until
+    12398 ms. The hooks row drew at 2479 ms, a tool result's render cleared
+    it from 4536 to 4649 ms, and the running turn's Stop at 5226 ms cleared
+    it at 5244 ms, though the hook still ran. The tool step at 4530 ms
+    folds nothing, so that Stop answers nothing, whether the report of the
+    clear lands before or after the Stop's hook, and the drained turn's
+    Stop at 13517 ms answers the send."""
     page_id, capability = writer
     start = datetime.now(UTC)
     answer = _queued_send(factory_home=factory_home, library_api=library_api, page_id=page_id, capability=capability,
@@ -134,10 +135,10 @@ def test_a_users_hook_that_outlasts_the_running_turn_leaves_the_send_to_the_drai
 
 
 def test_a_tool_step_after_the_hooks_row_clears_folds_the_message(*, factory_home, library_api, writer):
-    """qtool's timeline with a user's hook that ends at 3000 ms, before the
-    tool steps at 5288 ms: the row clears then, Claude Code queues the
-    message, and the next tool step folds it into the running turn, whose
-    Stop at 7595 ms answers the send."""
+    """The first test's timeline with a user's hook that ends at 3000 ms,
+    before the tool steps at 5288 ms: the row clears then, Claude Code
+    queues the message, and the next tool step folds it into the running
+    turn, whose Stop at 7595 ms answers the send."""
     page_id, capability = writer
     start = datetime.now(UTC)
     answer = _queued_send(factory_home=factory_home, library_api=library_api, page_id=page_id, capability=capability,
@@ -157,16 +158,16 @@ def test_a_tool_step_after_the_hooks_row_clears_folds_the_message(*, factory_hom
 def test_a_stop_by_the_users_hook_on_a_queued_message_leaves_the_users_own_message_unattributed(
     *, factory_home, library_api, writer,
 ):
-    """Live l2fine: Cowork's message entered at 2544 ms under the running
-    turn, the relay's hook at 2585 ms, and the user's instant hook answered
-    ``{"continue": false}``, so no hooks row drew. The user's PEAR queued
-    beside it at 4140 ms. The running turn's Stop at 10425 ms drained the
-    queue, the stop row drew at 10546 ms, and PEAR ran as a drained turn
-    until 12087 ms. The sidecar sees nothing of the stop before its row
-    draws, so it reads the tool step at 9728 ms as a fold, as it reads any
-    queued prompt with no hooks row. The stop row's report returns the send,
-    closes it, and drops the reply that Stop gave it, and the PEAR turn's
-    Stop answers nothing."""
+    """Live on Claude Code 2.1.337: Cowork's message entered at 2544 ms
+    under the running turn, the relay's hook at 2585 ms, and the user's
+    instant hook answered ``{"continue": false}``, so no hooks row drew. The
+    user's PEAR queued beside it at 4140 ms. The running turn's Stop at
+    10425 ms drained the queue, the stop row drew at 10546 ms, and PEAR ran
+    as a drained turn until 12087 ms. The sidecar sees nothing of the stop
+    before its row draws, so it reads the tool step at 9728 ms as a fold, as
+    it reads any queued prompt with no hooks row. The stop row's report
+    returns the send, closes it, and drops the reply that Stop gave it, and
+    the PEAR turn's Stop answers nothing."""
     page_id, capability = writer
     start = datetime.now(UTC)
     answer = _queued_send(factory_home=factory_home, library_api=library_api, page_id=page_id, capability=capability,
@@ -193,13 +194,13 @@ def test_a_stop_by_the_users_hook_on_a_queued_message_leaves_the_users_own_messa
 def test_an_esc_while_the_users_slow_hook_runs_fires_the_prompt_hook_again_in_the_drained_turn(
     *, factory_home, library_api, writer,
 ):
-    """Live refire: Cowork's message entered at 2304 ms under the running
-    turn, the relay's hook at 2355 ms, and the user's 8 s hook ran. The
-    hooks row drew at 2394 ms. The user's Esc at 3832 ms interrupted the
-    turn at 3954 ms, which drained the message, and Claude Code fired its
-    UserPromptSubmit again 17 ms later under the drained turn's new id. That
-    prompt is the drained turn's own, so the drained turn's Stop at 13727 ms
-    answers the send and leaves the writer idle."""
+    """Live on Claude Code 2.1.337: Cowork's message entered at 2304 ms
+    under the running turn, the relay's hook at 2355 ms, and the user's 8 s
+    hook ran. The hooks row drew at 2394 ms. The user's Esc at 3832 ms
+    interrupted the turn at 3954 ms, which drained the message, and Claude
+    Code fired its UserPromptSubmit again 17 ms later under the drained
+    turn's new id. That prompt is the drained turn's own, so the drained
+    turn's Stop at 13727 ms answers the send and leaves the writer idle."""
     page_id, capability = writer
     start = datetime.now(UTC)
     answer = _queued_send(factory_home=factory_home, library_api=library_api, page_id=page_id, capability=capability,
@@ -222,13 +223,13 @@ def test_an_esc_while_the_users_slow_hook_runs_fires_the_prompt_hook_again_in_th
 
 
 def test_a_resubmit_of_the_queued_prompt_right_after_an_esc_runs_as_one_turn(*, factory_home, library_api, writer):
-    """Live reentry: the user's SIX queued under the running turn at 2208 ms
-    with an instant hook. A script pressed Esc at 3005 ms, which interrupted
-    the turn at 3129 ms, then Up at 3175 ms, which drew SIX from the history
-    in an empty box, and Enter at 3289 ms. The prompt hook came under a new
-    id at 3321 ms, 192 ms after the Interrupt, and one turn ran SIX until
-    its Stop at 11136 ms. The sidecar reads that hook as the drained turn's
-    own, so that Stop leaves the writer idle."""
+    """Live on Claude Code 2.1.337: the user's SIX queued under the running
+    turn at 2208 ms with an instant hook. A script pressed Esc at 3005 ms,
+    which interrupted the turn at 3129 ms, then Up at 3175 ms, which drew
+    SIX from the history in an empty box, and Enter at 3289 ms. The prompt
+    hook came under a new id at 3321 ms, 192 ms after the Interrupt, and one
+    turn ran SIX until its Stop at 11136 ms. The sidecar reads that hook as
+    the drained turn's own, so that Stop leaves the writer idle."""
     _page_id, capability = writer
     start = datetime.now(UTC)
     hook(capability=capability, kind="UserPromptSubmit", prompt=ONE, prompt_id="8405adca", received_at=_ms(start, 401))
@@ -246,11 +247,12 @@ def test_a_resubmit_of_the_queued_prompt_right_after_an_esc_runs_as_one_turn(*, 
 def test_the_users_identical_prompt_a_second_after_an_esc_drain_queues_under_the_drained_turn(
     *, factory_home, library_api, writer,
 ):
-    """The reentry timeline with the user's Up and Enter a person's second
-    later: the Esc's Interrupt at 3129 ms drained SIX into a drained turn,
-    and the user's identical SIX came 1074 ms later, as in o120x32-b.
-    It queues under the drained turn, so the drained turn's Stop at 9000 ms
-    drains it and the writer still works, until its own Stop at 15000 ms."""
+    """The previous test's timeline with the user's Up and Enter a person's
+    second later: the Esc's Interrupt at 3129 ms drained SIX into a drained
+    turn, and the user's identical SIX came 1074 ms later, as the user's
+    re-entry after a Stop came in the next test's recording. It queues
+    under the drained turn, so the drained turn's Stop at 9000 ms drains it
+    and the writer still works, until its own Stop at 15000 ms."""
     _page_id, capability = writer
     start = datetime.now(UTC)
     hook(capability=capability, kind="UserPromptSubmit", prompt=ONE, prompt_id="8405adca", received_at=_ms(start, 401))
@@ -271,13 +273,13 @@ def test_the_users_identical_prompt_a_second_after_an_esc_drain_queues_under_the
 def test_the_users_identical_prompt_under_a_drained_turn_is_no_second_prompt_hook(
     *, factory_home, library_api, writer, reentry_ms,
 ):
-    """Live o120x32-b: the running turn's Stop at 4809 ms drained
-    the user's SNOW, and the user entered SNOW again at 5883 ms, which queued
-    under the drained turn. A Stop's drain never fires a prompt hook again,
-    so it queues there even 300 ms after the Stop, at 5109 ms. The drained
-    turn's Stop at 9946 ms drains it, a tray send typed at 10500 ms queues
-    under its turn, and that turn's Stop at 12815 ms drains the send, which
-    no reply answers."""
+    """Live on Claude Code 2.1.337: the running turn's Stop at 4809 ms
+    drained the user's SNOW, and the user entered SNOW again at 5883 ms,
+    which queued under the drained turn. A Stop's drain never fires a prompt
+    hook again, so it queues there even 300 ms after the Stop, at 5109 ms.
+    The drained turn's Stop at 9946 ms drains it, a tray send typed at 10500
+    ms queues under its turn, and that turn's Stop at 12815 ms drains the
+    send, which no reply answers."""
     page_id, capability = writer
     start = datetime.now(UTC)
     hook(capability=capability, kind="UserPromptSubmit", prompt=RAIN, prompt_id="2975", received_at=_ms(start, 424))

@@ -260,10 +260,12 @@ class TurnEndedData(EventData):
     user_stop: bool = Field(default=False, exclude_if=lambda value: not value)
     #: Whether a Claude Code Interrupt names the user as its source: the
     #: user's Esc or Ctrl+C, the Esc that rejects a dialog, a rewind and a
-    #: client's stop. False for an abort Claude Code pins on the system or
-    #: the session, which books no intervention of the user's (``records``).
-    #: None for an end that names no source: a Stop's, and the engine's and
-    #: the agent list's interrupts, which book the user's intervention.
+    #: client's stop. False for an Interrupt whose source isn't ``user``, a
+    #: missing source included, as an abort Claude Code pins on the system
+    #: or the session, which books no intervention of the user's
+    #: (``records``). None for an end that isn't a Claude Code Interrupt: a
+    #: Stop's, and the engine's and the agent list's interrupts, which book
+    #: the user's intervention.
     by_user: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     #: When the shim of a Claude Code Interrupt's hook started, as a
     #: prompt's ``TurnStartedData.hook_started_at``. The tray measures a
@@ -287,11 +289,6 @@ class TurnEndedData(EventData):
     #: The effort level a main-thread Claude Code Stop reported
     #: (``cowork.factory.resume_effort.stop_effort_level``).
     effort: Effort | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
-class ToolBatchData(EventData):
-    #: A subagent's or a teammate's batch, whose hook names its agent.
-    from_agent: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ToolUsedData(EventData):
@@ -673,16 +670,6 @@ class ToolUsed(_Envelope):
     data: ToolUsedData
 
 
-class ToolBatch(_Envelope):
-    """Claude Code's PostToolBatch: a turn's batch of tool calls has its
-    results. Cowork's launches register no PostToolBatch hook, and nothing
-    reads the event: the tray folds a queued prompt only at a main-agent
-    tool step's ``tool.used`` (``tray_turns``)."""
-
-    kind: Literal["tool.batch"] = "tool.batch"
-    data: ToolBatchData
-
-
 class AskOpened(_Envelope):
     kind: Literal["ask.opened"] = "ask.opened"
     data: AskOpenedData
@@ -868,7 +855,6 @@ FactoryEvent = Annotated[
     | TurnStarted
     | TurnEnded
     | ToolUsed
-    | ToolBatch
     | AskOpened
     | AskAnswered
     | AskWithdrawn

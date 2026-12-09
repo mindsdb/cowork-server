@@ -316,7 +316,6 @@ EVERY_KIND: list[ev.FactoryEvent] = [
         session_crons=ev.SessionCrons(count=1, recurring=True))),
     ev.ToolUsed(**SESSION, source="hook", source_event_id="tu-1", data=ev.ToolUsedData(
         tool_name="Bash", tool_use_id="tu-1", success=False, input={"command": "ls"}, output="a\nb")),
-    ev.ToolBatch(**SESSION, source="hook", data=ev.ToolBatchData(from_agent=True)),
     ev.AskOpened(**SESSION, source="hook", data=ev.AskOpenedData(
         ask_id="ask-1", kind="permission", session_id="s-1", harness="claude_code", summary="Run ls",
         answerable_in=["inbox", "tab"], tool_name="Bash")),

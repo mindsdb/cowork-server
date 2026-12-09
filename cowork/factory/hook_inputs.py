@@ -81,17 +81,6 @@ class PostToolUse(ToolHook):
     tool_response: JsonValue = None
 
 
-class PostToolBatch(HookInput):
-    """Claude Code 2.1.337 fires it once a turn's batch of tool calls has
-    its results, a call a PreToolUse hook denied or a blocked call's
-    included, and absorbs a queued prompt only after its hooks return.
-    Cowork's launches register no PostToolBatch hook, since Claude Code
-    waits on it before the batch's next step. Only the batch's arrival
-    crosses into the adapter."""
-
-    hook_event_name: Literal["PostToolBatch"]
-
-
 class PostToolUseFailure(ToolHook):
     hook_event_name: Literal["PostToolUseFailure"]
     tool_use_id: str
@@ -209,7 +198,7 @@ class PostModelSwitch(HookInput):
 
 
 ClaudeHook = Annotated[
-    SessionStart | UserPromptSubmit | PermissionRequest | PostToolUse | PostToolUseFailure | PostToolBatch
+    SessionStart | UserPromptSubmit | PermissionRequest | PostToolUse | PostToolUseFailure
     | Notification | Stop | StopFailure | Interrupt | SubagentStart | SubagentStop | PreCompact
     | PostCompact | SessionEnd | Elicitation | PostModelSwitch,
     Field(discriminator="hook_event_name"),

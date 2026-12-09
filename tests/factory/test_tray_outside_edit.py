@@ -1,8 +1,11 @@
 """An edit of a page's file that the sidecar keeps as an ``external`` version
 answers a send on the page only when the recipient's reading turn holds its
-own Edit, Write or MultiEdit step on that file. Claude Code's PostToolUse for
-the step can land before or after the sidecar keeps the edit, so each order
-answers. Which agents of the project work at the time decides nothing."""
+own Edit, Write or MultiEdit step on that file that made it. Claude Code's
+PostToolUse for the step can land before or after the sidecar keeps the
+edit, so each order answers. Which agents of the project work at the time
+decides nothing."""
+
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -11,18 +14,22 @@ from tests.factory.test_tray_joins import (  # noqa: F401
     _edit_step,
     _page_file,
     _prompt,
+    _ran,
     _send,
     _typed_send,
+    _working_send,
     writer,
 )
 from tests.factory.tray_setup import hook, launch, set_state, spawn, write
 
 OTHER = "7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
 EDITED = "# Clock test\n\nMondays run late.\n"
+#: The person's own edit of the page's file, which no step of the writer's made.
+ASIDE = "# Clock test\n\nThe clock drifts. (my own aside)\n"
 
 
-def _edit_the_file(*, factory_home, page_id: str) -> None:
-    _page_file(factory_home=factory_home, page_id=page_id).write_text(EDITED)
+def _edit_the_file(*, factory_home, page_id: str, text: str = EDITED) -> None:
+    _page_file(factory_home=factory_home, page_id=page_id).write_text(text)
     assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page_id) == "kept"
 
 
@@ -124,3 +131,193 @@ def test_an_edit_step_kept_before_a_later_save_never_takes_the_answer_back_to_an
     _edit_step(capability=capability, path=_page_file(factory_home=factory_home, page_id=page_id))
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
     assert (stored.state, stored.answered_version) == ("answered", saved.version)
+
+
+def test_an_edit_step_on_the_page_file_before_the_reading_turn_answers_nothing(
+    *, factory_home, library_api, writer,
+):
+    """The writer edited the page's file in an earlier turn, and the person
+    edits it while the writer, the project's one working agent, reads its
+    notes. Only a step in the reading turn ties the edit to the writer."""
+    page_id, capability = writer
+    path = _page_file(factory_home=factory_home, page_id=page_id)
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Tidy the intro.", prompt_id="p-0")
+    _edit_step(capability=capability, path=path, prompt_id="p-0")
+    hook(capability=capability, kind="Stop", last_assistant_message="Tidied the intro.", prompt_id="p-0")
+    answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    set_state(db_uri=factory_home.db_uri, state="working")
+    _edit_the_file(factory_home=factory_home, page_id=page_id)
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.answered_version) == ("read", None)
+
+
+def test_a_subagents_edit_step_in_the_reading_turn_answers_the_send(*, factory_home, library_api, writer):
+    """The writer handed its notes to a subagent, whose Edit of the page's
+    file runs in the writer's reading turn, so it is the writer's answer."""
+    page_id, capability = writer
+    answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    _another_agent_works(factory_home=factory_home)
+    path = _page_file(factory_home=factory_home, page_id=page_id)
+    hook(capability=capability, kind="PostToolUse", tool_name="Edit", tool_use_id="toolu-agent-edit", prompt_id="p-1",
+         agent_id="a1b2c3d4e5f60718", agent_type="general-purpose", tool_response={"filePath": str(path)},
+         tool_input={"file_path": str(path), "old_string": "The clock drifts.", "new_string": "Mondays run late."})
+    _edit_the_file(factory_home=factory_home, page_id=page_id)
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.answered_version) == ("answered", 2)
+
+
+def test_a_persons_edit_after_the_writers_own_edit_leaves_the_writers_version_as_the_answer(
+    *, factory_home, library_api, writer,
+):
+    """The writer answered with its Edit tool, and the sidecar kept that
+    edit as version 2. The person then edits the page's file while the
+    reading turn still runs. The writer's step came before the sidecar kept
+    version 2, so it made version 2 and not the person's version 3."""
+    page_id, capability = writer
+    answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    set_state(db_uri=factory_home.db_uri, state="working")
+    _edit_step(capability=capability, path=_page_file(factory_home=factory_home, page_id=page_id))
+    _edit_the_file(factory_home=factory_home, page_id=page_id)
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).answered_version == 2
+    _edit_the_file(factory_home=factory_home, page_id=page_id, text=ASIDE)
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.answered_version) == ("answered", 2)
+
+    hook(capability=capability, kind="Stop", last_assistant_message="Rewrote the paragraph.", prompt_id="p-1")
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.answered_version, stored.reply) == ("answered", 2, "Rewrote the paragraph.")
+
+
+def test_a_persons_edit_kept_before_the_writers_step_is_not_the_writers_answer(*, factory_home, library_api, writer):
+    """The person edits the page's file while the writer reads its notes,
+    and the sidecar keeps that edit as version 2. The writer's Edit then
+    writes the file, and its PostToolUse lands before the sidecar keeps that
+    write. The file no longer holds version 2, so the step didn't make it.
+    The sidecar then keeps the writer's write as version 3, which answers
+    the send."""
+    page_id, capability = writer
+    answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    set_state(db_uri=factory_home.db_uri, state="working")
+    _edit_the_file(factory_home=factory_home, page_id=page_id, text=ASIDE)
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "read"
+    path = _page_file(factory_home=factory_home, page_id=page_id)
+    path.write_text(ASIDE.replace("The clock drifts.", "Mondays run late."))
+    _edit_step(capability=capability, path=path)
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.answered_version) == ("read", None)
+
+    assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page_id) == "kept"
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.answered_version) == ("answered", 3)
+
+
+@pytest.mark.parametrize("persons_edit", [False, True], ids=["writer-only", "then-the-person"])
+def test_an_edit_tool_answer_after_a_tool_step_folded_the_queued_prompt_answers_the_send_at_the_turns_end(
+    *, factory_home, library_api, writer, persons_edit,
+):
+    """A tool step folded the queued prompt into the running turn, so the
+    send stays at the next step until the turn's end reads it. The writer
+    answered with its Edit tool in that turn, which saves no version of its
+    own, and the sidecar kept the edit as version 2 before the read. The
+    turn's end reads the send and answers it with that version, as it
+    answers a save, and with its reply. A person's edit after it, kept as
+    version 3, is not the writer's answer."""
+    page_id, capability = writer
+    answer = _working_send(factory_home=factory_home, library_api=library_api, page_id=page_id,
+                           capability=capability, at=datetime.now(UTC))
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    _ran(capability=capability, prompt_id="p-1", call="test")
+    _edit_step(capability=capability, path=_page_file(factory_home=factory_home, page_id=page_id))
+    _edit_the_file(factory_home=factory_home, page_id=page_id)
+    if persons_edit:
+        _edit_the_file(factory_home=factory_home, page_id=page_id, text=ASIDE)
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "next_step"
+    ended = datetime.now(UTC) + timedelta(seconds=5)
+    hook(capability=capability, kind="Stop", last_assistant_message="Rewrote it.", prompt_id="p-1", received_at=ended)
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.read_at, stored.answered_version, stored.reply) == (
+        "answered", ended, 2, "Rewrote it.",
+    )
+
+
+def test_the_drained_turns_edit_tool_answer_answers_a_send_whose_prompt_hook_lands_after_it(
+    *, factory_home, library_api, writer,
+):
+    """The queued prompt's hook stalled past the drain and past the drained
+    turn's Edit of the page's file, which the sidecar kept as version 2, so
+    no join saw the send read while they came. The prompt's own join reads
+    it at the drain and answers it with that version."""
+    page_id, capability = writer
+    answer = _working_send(factory_home=factory_home, library_api=library_api, page_id=page_id,
+                           capability=capability, at=datetime.now(UTC))
+    prompted = datetime.now(UTC)
+    drained = prompted + timedelta(milliseconds=1)
+    hook(capability=capability, kind="Stop", last_assistant_message="Summarized.", prompt_id="p-1",
+         received_at=drained)
+    _edit_step(capability=capability, path=_page_file(factory_home=factory_home, page_id=page_id), prompt_id="p-2")
+    _edit_the_file(factory_home=factory_home, page_id=page_id)
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1",
+         received_at=prompted)
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.read_at, stored.answered_version) == ("answered", drained, 2)
+
+
+def test_a_persons_edit_after_a_step_whose_join_answered_the_kept_edit_is_not_the_writers_answer(
+    *, factory_home, library_api, writer,
+):
+    """The sidecar kept the writer's edit as version 2 before the step's
+    PostToolUse landed, and the step's join answered the send with it. The
+    person then edits the page's file while the reading turn still runs.
+    The step came after version 2's keep, but the send's answer already used
+    it, so it made no later version, and version 3 is not the writer's."""
+    page_id, capability = writer
+    answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    set_state(db_uri=factory_home.db_uri, state="working")
+    _edit_the_file(factory_home=factory_home, page_id=page_id)
+    _edit_step(capability=capability, path=_page_file(factory_home=factory_home, page_id=page_id))
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).answered_version == 2
+    _edit_the_file(factory_home=factory_home, page_id=page_id, text=ASIDE)
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.answered_version) == ("answered", 2)
+
+
+SECOND = "# Clock test\n\nMondays run late, and so does the poll.\n"
+
+
+def _writers_edit(*, factory_home, capability, page_id: str, text: str, order: str, call: str) -> None:
+    """The writer's Edit ``call`` writes ``text`` to the page's file, and its
+    PostToolUse lands before or after the sidecar keeps the write."""
+    path = _page_file(factory_home=factory_home, page_id=page_id)
+    path.write_text(text)
+    if order == "step_then_keep":
+        _edit_step(capability=capability, path=path, tool_use_id=call)
+    assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page_id) == "kept"
+    if order == "keep_then_step":
+        _edit_step(capability=capability, path=path, tool_use_id=call)
+
+
+@pytest.mark.parametrize("second", ["step_then_keep", "keep_then_step"])
+@pytest.mark.parametrize("first", ["step_then_keep", "keep_then_step"])
+def test_two_edits_of_the_writers_in_a_row_each_answer_the_send_in_turn(
+    *, factory_home, library_api, writer, first, second,
+):
+    """The writer edits the page's file twice in its reading turn. Each
+    step's PostToolUse lands before or after the sidecar keeps its write,
+    and each edit answers the send with its own version in turn."""
+    page_id, capability = writer
+    answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    set_state(db_uri=factory_home.db_uri, state="working")
+    _writers_edit(
+        factory_home=factory_home, capability=capability, page_id=page_id, text=EDITED, order=first, call="toolu-1",
+    )
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).answered_version == 2
+    _writers_edit(
+        factory_home=factory_home, capability=capability, page_id=page_id, text=SECOND, order=second, call="toolu-2",
+    )
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).answered_version == 3

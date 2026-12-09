@@ -132,12 +132,15 @@ _DRAIN_MARGIN = timedelta(seconds=TRAY_DRAIN_MARGIN_SECONDS)
 #: A ``tray_read`` part's budget, in tokens as ``estimated_tokens`` counts
 #: them on the text the tool sends.
 TRAY_READ_PART_TOKENS = 8_000
-#: The tokens ``estimated_tokens`` counts for each ASCII character. Claude
-#: Code 2.1.337's default model read SHA-256 hex at 1.5 characters a token,
-#: minified JSON at 1.9, a ``tray_read`` part's JSON and a Python stack trace
-#: at 2.1, TypeScript at 2.6 and English prose at 3.0. At two thirds of a
-#: token a character, a part of hex holds about 8,000 real tokens, and a part
-#: of any other text measured holds fewer.
+#: The tokens ``estimated_tokens`` counts for each ASCII character. Measured
+#: on claude-opus-5-5, Claude Code 2.1.337's default model, SHA-256 hex
+#: digests run 1.5 characters a token, minified JSON 1.9, a ``tray_read``
+#: part's JSON and a Python stack trace 2.1, and English prose 3.0. At two
+#: thirds of a token a character, a part holds about 12,000 ASCII
+#: characters: about 8,000 real tokens of hex digests, and fewer of the other
+#: text measured, but for base64. Base64 ran 1.05 characters a token, so a
+#: full part of it comes to about 11,400 real tokens, still under Claude
+#: Code's 25,000-token limit on an MCP tool's output.
 TRAY_ASCII_TOKENS_PER_CHAR = 2 / 3
 _CURSOR_PREFIX = "c_"
 #: The longest cursor ``tray_read`` takes. A send carries at most
@@ -1085,10 +1088,12 @@ def _sent_tab_returns(*, session: Session, owner_user_id: str, page_id: str) -> 
     the tray, the newest return of a message Cowork entered that carried it
     (``_entered_return``). So a return keeps its row, with its reason, while
     one of its notes is in the tray and no newer such return carries that
-    note. The row goes once newer sends that typed their message carry each
-    of those notes, since their own rows speak for them, or once its notes
-    leave the tray, sent again or removed. A newer send held before any
-    typing gave the writer nothing, so the older row stays."""
+    note. The row goes once newer sends carry each of those notes, from the
+    moment such a send is ``sending`` (``_carried``), since their own rows
+    speak for them, or once its notes are removed. It comes back when
+    desktop main holds the newer send before any typing: the held send gives
+    the notes back to the tray, and it gave the writer nothing, so it lists
+    no row of its own."""
     in_tray = select(LibraryTrayNoteRow.note_id).where(
         LibraryTrayNoteRow.owner_user_id == owner_user_id, LibraryTrayNoteRow.page_id == page_id, ~_carried(),
     )

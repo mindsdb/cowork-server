@@ -129,44 +129,6 @@ async def test_registration_authentication_denials_and_delete_grace(sidecar, fac
     assert json.loads(data) == {"route": HOOKS_PATH, "reason": "wrong_purpose"}
 
 
-async def test_a_tool_batch_reaches_the_store_as_its_arrival_only(sidecar, factory_home):
-    """The body Claude Code 2.1.337 sends once a parallel batch of two calls
-    has its results. Only its arrival is stored, none of the calls' input or
-    output. Cowork's launches register no PostToolBatch hook, and the tray
-    folds a queued prompt only at a main-agent tool step's PostToolUse."""
-    batch = {
-        **STOP, "hook_event_name": "PostToolBatch", "transcript_path": "/tmp/transcript.jsonl", "cwd": "/tmp",
-        "prompt_id": "prompt-1", "permission_mode": "default", "effort": {"level": "medium"},
-        "tool_calls": [
-            {"tool_name": "Bash", "tool_input": {"command": "sleep 1", "description": "Sleep for one second"},
-             "tool_use_id": "toolu_1", "tool_response": "(Bash completed with no output)"},
-            {"tool_name": "Bash", "tool_input": {"command": "echo PARA", "description": "Print PARA"},
-             "tool_use_id": "toolu_2", "tool_response": "PARA"},
-        ],
-    }
-    async with sidecar() as server:
-        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
-        answer = await server.hooks.post(HOOKS_PATH, json=batch)
-        assert (answer.status_code, answer.json()) == (200, {})
-    [(prompt_id, data)] = factory_home.rows(sql="SELECT prompt_id, data FROM factory_events WHERE kind = 'tool.batch'")
-    assert prompt_id == "prompt-1"
-    assert "PARA" not in data and "sleep" not in data
-    assert not json.loads(data).get("from_agent")
-
-
-@pytest.mark.parametrize("agent", [{}, {"agent_id": "aworker2-abf942eec50562f7", "agent_type": "worker2"}])
-async def test_a_tool_batch_with_only_the_fields_the_sidecar_reads_is_stored(sidecar, factory_home, agent):
-    """A batch that carries only the fields the sidecar reads is stored,
-    marked as an agent's when its hook names one."""
-    batch = {"session_id": STOP["session_id"], "hook_event_name": "PostToolBatch", "prompt_id": "prompt-1", **agent}
-    async with sidecar() as server:
-        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
-        answer = await server.hooks.post(HOOKS_PATH, json=batch)
-        assert (answer.status_code, answer.json()) == (200, {})
-    [(prompt_id, data)] = factory_home.rows(sql="SELECT prompt_id, data FROM factory_events WHERE kind = 'tool.batch'")
-    assert (prompt_id, json.loads(data).get("from_agent", False)) == ("prompt-1", bool(agent))
-
-
 async def test_retries_body_limit_and_independent_permission_responses(sidecar, factory_home):
     tool = {**STOP, "hook_event_name": "PostToolUse", "tool_name": "Read", "tool_input": {}, "tool_use_id": "call"}
     permission = {**STOP, "hook_event_name": "PermissionRequest", "tool_name": "Read", "tool_input": {}}

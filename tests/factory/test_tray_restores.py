@@ -1,5 +1,5 @@
 """Desktop main's ``restored`` reports, replayed from live recordings on Claude Code 2.1.337, which
-each test names: Claude Code puts Cowork's message back in the writer's input box with no key at all when the user's
+each test describes: Claude Code puts Cowork's message back in the writer's input box with no key at all when the user's
 UserPromptSubmit hook blocks the prompt, and an Esc in the first tens of milliseconds after Enter can
 land before the prompt's hook starts. Desktop main reports each restore at the time its mirror first
 drew it, so the send returns, its turn ends, and only a prompt whose hook started after the draw reads
@@ -64,7 +64,7 @@ def _next_prompt_runs_at_once(*, factory_home, library_api, page_id: str, capabi
 def test_a_blocked_prompt_at_an_idle_writer_returns_and_only_a_resubmit_reads_it_again(
     *, factory_home, library_api, writer,
 ):
-    """Live c120x32n1-c fastblock: the relay's hook started 61 ms after
+    """Live on Claude Code 2.1.337: the relay's hook started 61 ms after
     Cowork's Enter and read the send, the user's hook blocked the prompt, and
     Claude Code put the message back in the box with no key, no Stop and no
     Interrupt. The restore's report returns the send and ends its turn. The
@@ -112,12 +112,13 @@ def _working_sent(*, factory_home, library_api, page_id: str, capability, start:
 def test_a_blocked_prompt_queued_under_a_working_turn_returns_and_the_drain_reads_nothing(
     *, factory_home, library_api, writer, order, relay_ms,
 ):
-    """Live c120x32n1-c blockq: Cowork's Enter came while the writer worked,
-    the queued prompt's hook started 39 ms later under the running turn's
-    prompt id, and the user's hook blocked it, so the message never left the
-    box. The restore's report, landing before or after that hook's, and the
-    hook's receipt before or after the draw, return the send, the prompt
-    never drains, and the running turn's Stop leaves the writer idle."""
+    """Live on Claude Code 2.1.337: Cowork's Enter came while the writer
+    worked, the queued prompt's hook started 39 ms later under the running
+    turn's prompt id, and the user's hook blocked it, so the message never
+    left the box. The restore's report, landing before or after that hook's,
+    and the hook's receipt before or after the draw, return the send, the
+    prompt never drains, and the running turn's Stop leaves the writer
+    idle."""
     page_id, capability = writer
     start = datetime.now(UTC)
     entered = start + timedelta(seconds=2)
@@ -152,10 +153,10 @@ def test_a_blocked_prompt_queued_under_a_working_turn_returns_and_the_drain_read
 def test_a_restore_that_lands_before_the_blocked_prompts_hook_ends_its_turn_as_it_lands(
     *, factory_home, library_api, writer,
 ):
-    """Live c120x32n1-a block2: the box held the message again 138 ms after
-    Enter, and the relay's hook, which started at 104 ms, reached the sidecar
-    after the restore's report. That hook reads nothing and its turn ends as
-    it lands, so the writer's next prompt runs at once."""
+    """Live on Claude Code 2.1.337: the box held the message again 138 ms
+    after Enter, and the relay's hook, which started at 104 ms, reached the
+    sidecar after the restore's report. That hook reads nothing and its turn
+    ends as it lands, so the writer's next prompt runs at once."""
     page_id, capability = writer
     entered = datetime.now(UTC)
     answer = _sent_and_entered(factory_home=factory_home, library_api=library_api, page_id=page_id, entered=entered)
@@ -178,15 +179,15 @@ def test_a_restore_that_lands_before_the_blocked_prompts_hook_ends_its_turn_as_i
 def test_an_early_esc_whose_hook_started_after_the_key_returns_at_the_restore(
     *, factory_home, library_api, writer, key_evidence, order,
 ):
-    """Live r10 earlyesc: the user's Esc came 67 ms after Cowork's Enter,
-    the relay's hook started 30 ms after the Esc, and Claude Code drew the
-    message back in the box 135 ms after the Esc, then fired the Interrupt.
-    By the key's time alone the prompt came after the key, so its hook reads
-    the send. With ``fresh`` evidence the key's report already returned the
-    send, and desktop main's watch of the returned send still reports the
-    restore. The restore's draw, which came after the hook started, returns
-    it in either order, and its turn ends once: the Interrupt that lands
-    after the restored end is kept historical."""
+    """Live on Claude Code 2.1.337: the user's Esc came 67 ms after Cowork's
+    Enter, the relay's hook started 30 ms after the Esc, and Claude Code
+    drew the message back in the box 135 ms after the Esc, then fired the
+    Interrupt. By the key's time alone the prompt came after the key, so its
+    hook reads the send. With ``fresh`` evidence the key's report already
+    returned the send, and desktop main's watch of the returned send still
+    reports the restore. The restore's draw, which came after the hook
+    started, returns it in either order, and its turn ends once: the
+    Interrupt that lands after the restored end is kept historical."""
     page_id, capability = writer
     entered = datetime.now(UTC)
     answer = _sent_and_entered(factory_home=factory_home, library_api=library_api, page_id=page_id, entered=entered)
@@ -217,9 +218,10 @@ def test_an_early_esc_whose_hook_started_after_the_key_returns_at_the_restore(
 
 
 def test_the_interrupt_after_a_landing_restored_end_is_kept_historical(*, factory_home, library_api, writer):
-    """Live r10 R5: the relay's hook started before the Esc and landed after
-    its report, so the prompt's turn ended as restored as it landed. Claude
-    Code's Interrupt for the same Esc lands after that and ends nothing new."""
+    """Live on Claude Code 2.1.337: the relay's hook started before the Esc and
+    landed after its report, so the prompt's turn ended as restored as it
+    landed. Claude Code's Interrupt for the same Esc lands after that and ends
+    nothing new."""
     page_id, capability = writer
     entered = datetime.now(UTC)
     answer = _sent_and_entered(factory_home=factory_home, library_api=library_api, page_id=page_id, entered=entered)
@@ -361,14 +363,15 @@ def _watched(*, library_api, page_id: str) -> list[tuple[str, str, bool]]:
 
 
 def test_a_hook_that_blocks_each_resubmit_returns_the_send_each_time(*, factory_home, library_api, writer):
-    """Live v120x32-a reblock: the relay's hook started 62 ms after Cowork's
-    Enter, the user's hook blocked the prompt, and the box held the message
-    again by 120 ms. The user pressed Enter on it at 2069 ms, the relay's
-    hook started at 2112 ms under a new prompt id, the user's hook blocked it
-    again, and the box held the message again. Desktop main still watches the
-    returned send, so it reports that second restore too: the resubmit reads
-    the send, the second restore returns it and ends the resubmit's turn, and
-    the writer's next prompt runs at once and answers nothing."""
+    """Live on Claude Code 2.1.337: the relay's hook started 62 ms after
+    Cowork's Enter, the user's hook blocked the prompt, and the box held the
+    message again by 120 ms. The user pressed Enter on it at 2069 ms, the
+    relay's hook started at 2112 ms under a new prompt id, the user's hook
+    blocked it again, and the box held the message again. Desktop main still
+    watches the returned send, so it reports that second restore too: the
+    resubmit reads the send, the second restore returns it and ends the
+    resubmit's turn, and the writer's next prompt runs at once and answers
+    nothing."""
     page_id, capability = writer
     entered = datetime.now(UTC)
     answer = _sent_and_entered(factory_home=factory_home, library_api=library_api, page_id=page_id, entered=entered)
@@ -409,11 +412,11 @@ def test_a_hook_that_blocks_each_resubmit_returns_the_send_each_time(*, factory_
 def test_an_early_esc_whose_restore_is_reported_after_its_interrupt_still_returns_the_send(
     *, factory_home, library_api, writer,
 ):
-    """Live r10 earlyesc, the restore's report retried past the Interrupt:
-    the key's ``fresh`` report returned the send, the relay's hook, which
-    started 30 ms after the key, read it, and the Interrupt ended its turn.
-    The restore drawn 135 ms after the key still returns the send, and ends
-    nothing more."""
+    """The early Esc above, live on Claude Code 2.1.337, with the restore's
+    report retried past the Interrupt: the key's ``fresh`` report returned
+    the send, the relay's hook, which started 30 ms after the key, read it,
+    and the Interrupt ended its turn. The restore drawn 135 ms after the
+    key still returns the send, and ends nothing more."""
     page_id, capability = writer
     entered = datetime.now(UTC)
     answer = _sent_and_entered(factory_home=factory_home, library_api=library_api, page_id=page_id, entered=entered)
@@ -450,12 +453,13 @@ def _historical_sidecar_ends(*, factory_home) -> list[tuple[int, bool]]:
 
 
 def test_one_up_that_recalls_two_queued_sends_returns_both(*, factory_home, library_api, writer):
-    """Live q100x24: the writer ran ``sleep 20``. Cowork typed send A at
-    3166 ms and send B at 5237 ms, each queued under the running turn with
-    its id, and the user's Up at 6083 ms took both back into one box taller
-    than the screen. Desktop main reports a restore for each send whose own
-    text shows in the box: both return, neither queued prompt ever drains,
-    and the running turn's Interrupt at 12800 ms leaves the writer idle."""
+    """Live on Claude Code 2.1.337: the writer ran ``sleep 20``. Cowork
+    typed send A at 3166 ms and send B at 5237 ms, each queued under the
+    running turn with its id, and the user's Up at 6083 ms took both back
+    into one box taller than the screen. Desktop main reports a restore for
+    each send whose own text shows in the box: both return, neither queued
+    prompt ever drains, and the running turn's Interrupt at 12800 ms leaves
+    the writer idle."""
     page_id, capability = writer
     start = datetime.now(UTC)
     hook(capability=capability, kind="UserPromptSubmit", prompt="Run the Bash command sleep 20.", prompt_id="p-1",
@@ -546,7 +550,7 @@ def test_a_returned_send_stays_watched_until_its_writers_launch_ends(*, factory_
 def test_an_esc_while_the_queued_messages_own_hook_runs_drains_it_with_a_second_prompt_hook(
     *, factory_home, library_api, writer, second,
 ):
-    """Live v120x32-c qhook-during-esc: Cowork's message queued under the
+    """Live on Claude Code 2.1.337: Cowork's message queued under the
     running turn p-1, the relay's hook at 84 ms under p-1's id, while the
     user's 9 s UserPromptSubmit hook still ran. The user's Esc interrupted
     p-1 at 1774 ms, which drained the message, and Claude Code fired its

@@ -161,6 +161,23 @@ def test_a_newer_send_held_before_any_typing_leaves_the_returned_row(*, factory_
     assert _sent_tab(library_api=library_api, page_id=page) == [(older, "returned", "stopped_by_hook", 1)]
 
 
+def test_a_returned_row_leaves_while_a_newer_send_of_its_note_is_sending_and_comes_back_when_it_is_held(
+    *, library_api, page, writer,
+):
+    """A newer send carries the note from its ``sending`` on, so the note leaves the tray and the older
+    return's row leaves the Sent tab. Desktop main then holds that send before any typing, which gives
+    the note back to the tray and the writer nothing, so the older row comes back."""
+    note = add_note(client=library_api, page_id=page)
+    older = _typed(library_api=library_api, page_id=page, notes=[note])
+    _back(library_api=library_api, send_id=older)
+    newer = send(client=library_api, page_id=page, notes=[note]).json()
+    assert newer["delivered"] == "to_type"
+    assert _sent_tab(library_api=library_api, page_id=page) == [(newer["send_id"], "sending", None, 1)]
+
+    _report(library_api=library_api, send_id=newer["send_id"], body={"result": "queued", "reason": "input_not_clear"})
+    assert _sent_tab(library_api=library_api, page_id=page) == [(older, "returned", "taken_back_by_user", 1)]
+
+
 def test_removing_a_returned_send_s_notes_keeps_its_count_and_then_drops_its_row(*, library_api, page, writer):
     """The row counts the notes its send carried, so removing one of them from the tray leaves the count
     at two. Once the user removed every note it gave back, the row leaves the Sent tab."""

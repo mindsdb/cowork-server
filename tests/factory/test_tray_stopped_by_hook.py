@@ -1,4 +1,4 @@
-"""Desktop main's ``stopped`` reports, replayed from the live recording s120x32-a on Claude Code
+"""Desktop main's ``stopped`` reports, replayed from a live recording on Claude Code
 2.1.337: the user's UserPromptSubmit hook answers ``{"continue": false}`` for Cowork's
 message, and Claude Code draws "Operation stopped by hook" for it, runs nothing of the prompt and fires
 no Stop for it. Claude Code keeps the stopped prompt in the writer's conversation (live on 2.1.337,
@@ -23,11 +23,11 @@ NEXT = "Reply with the snd_ id my previous message began with, or the single wor
 def test_a_hook_that_stops_the_prompt_at_an_idle_writer_returns_and_closes_the_send(
     *, factory_home, library_api, writer, order,
 ):
-    """Live continuefalse: the relay's hook started 94 ms after Cowork's
-    Enter and read the send, the user's hook answered ``{"continue": false}``,
-    and the stop row drew at 132 ms with an empty box, no Stop and no
-    Interrupt. The report of the stop row returns the send with
-    ``stopped_by_hook``, closes it for good and ends the prompt's turn in
+    """Live on Claude Code 2.1.337: the relay's hook started 94 ms after
+    Cowork's Enter and read the send, the user's hook answered
+    ``{"continue": false}``, and the stop row drew at 132 ms with an empty
+    box, no Stop and no Interrupt. The report of the stop row returns the send
+    with ``stopped_by_hook``, closes it for good and ends the prompt's turn in
     either order. Desktop main's open list drops it, so its watch ends. The
     user's next prompt at 4974 ms runs at once, and its Stop at 8405 ms
     answers nothing, though its reply named the send: the writer had the
@@ -73,7 +73,7 @@ def test_a_hook_that_stops_the_prompt_at_an_idle_writer_returns_and_closes_the_s
 def test_a_hook_that_stops_a_queued_prompt_returns_and_closes_the_send_at_the_drain(
     *, factory_home, library_api, writer,
 ):
-    """Live continuefalse-working: Cowork's Enter came while the writer
+    """Live on Claude Code 2.1.337: Cowork's Enter came while the writer
     wrote about clouds, the relay's hook started 44 ms later under the
     running turn's prompt id, and the user's hook answered
     ``{"continue": false}``. The message showed queued until the running

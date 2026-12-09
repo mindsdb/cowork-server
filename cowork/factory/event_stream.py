@@ -214,6 +214,10 @@ def _project_records(session: Session, event: FactoryEvent, row: FactoryEventRow
         from cowork.factory.tray_joins import read_drained_sends
 
         read_drained_sends(session=session, end=event, row=row)
+    if isinstance(event, ToolUsed) and event.source == "hook":
+        from cowork.factory.tray_joins import answer_sends_at_edit_step
+
+        answer_sends_at_edit_step(session=session, step=event, row=row)
     if event.kind in {"session.ended", "interrupted"} or (event.kind == "session.launching" and event.source == "launcher"):
         from cowork.factory.tray_joins import return_undrainable_sends
 

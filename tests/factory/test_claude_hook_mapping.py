@@ -151,20 +151,6 @@ def test_a_subagents_or_teammates_tool_is_marked_as_an_agents():
     assert map_observation(hook, turn_index=1).data.model_dump()["from_agent"] is True
 
 
-@pytest.mark.parametrize(("fields", "data"), [
-    ({}, {}),
-    ({"agent_id": "aworker2-abf942eec50562f7", "agent_type": "worker2"}, {"from_agent": True}),
-])
-def test_a_tool_batch_keeps_only_its_arrival_and_whether_an_agent_ran_it(fields, data):
-    """Only the batch's arrival is stored, marked as an agent's when its hook names one. The tray
-    folds a queued prompt only at a main-agent tool step's PostToolUse, never at a batch."""
-    hook = observation("PostToolBatch", **fields, tool_calls=[{"tool_name": "Bash", "tool_input": {"command": "ls"}}])
-    event = map_observation(hook, turn_index=2)
-    assert (event.kind, event.prompt_id, event.at, event.source) == ("tool.batch", "prompt", hook.received_at, "hook")
-    assert event.data.model_dump() == data
-    assert "ls" not in event.model_dump_json()
-
-
 @pytest.mark.parametrize("kind", ["PostToolUse", "PostToolUseFailure"])
 def test_private_command_and_its_echo_are_omitted_from_tool_history(kind):
     marker = "example-fixture-value"

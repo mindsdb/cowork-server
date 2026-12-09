@@ -131,8 +131,6 @@ def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpene
             ))
         case hook_inputs.PostToolUse() | hook_inputs.PostToolUseFailure():
             return events.ToolUsed(**envelope, data=_tool_data(payload=payload))
-        case hook_inputs.PostToolBatch():
-            return events.ToolBatch(**envelope, data=events.ToolBatchData(from_agent=payload.agent_id is not None))
         case hook_inputs.StopFailure():
             if payload.error == "rate_limit" and hook.capability.scope.launch_mode == "own_login":
                 return events.LimitReached(**envelope, data=events.LimitReachedData())

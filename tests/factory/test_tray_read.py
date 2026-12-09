@@ -258,12 +258,16 @@ def _digests(*, first: int, count: int) -> str:
 
 
 async def test_a_part_of_hex_digests_stays_near_eight_thousand_real_tokens(*, mcp_caller):
-    """Claude Code 2.1.337's default model reads SHA-256 hex at 1.5
-    characters a token, the densest page text measured, so a part of about
-    8,000 such tokens holds about 12,000 characters. At a quarter token a
-    character, a part held 32,000 characters, over 21,000 real tokens. Notes
-    whose passages and words are hex digests come in parts of at most 12,000
-    characters, and each part holds as many as fit."""
+    """claude-opus-5-5, Claude Code 2.1.337's default model, reads SHA-256
+    hex at 1.5 characters a token, the densest page text measured but for
+    base64, so a part of about 8,000 such tokens holds about 12,000
+    characters. Base64 ran 1.05 characters a token, so a full part of it
+    comes to about 11,400 real tokens, still under Claude Code's
+    25,000-token limit on an MCP tool's output. A quarter token a
+    character would let a part hold 32,000 characters, over 21,000 real
+    tokens. Notes whose passages and words are hex digests come in parts
+    whose text, the ``json.dumps`` without ASCII escapes the tool sends, is
+    at most 12,000 characters, and each part holds as many as fit."""
     scope, _, client = mcp_caller
     token = _recipient_token(scope=scope)
     page_id = _page(scope=scope)

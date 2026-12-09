@@ -493,13 +493,10 @@ def test_the_coordinator_values():
 
 
 def test_every_relayed_hook_carries_its_relays_start():
-    """Desktop main's relay adds ``started_at`` to every hook body it posts,
-    the PostToolBatch body it cuts to these fields included. A value that
-    isn't an aware ISO 8601 time reads as unknown and costs nothing."""
+    """Desktop main's relay adds ``started_at`` to every hook body it posts.
+    A value that isn't an aware ISO 8601 time reads as unknown and costs
+    nothing."""
     assert "started_at" in hook_inputs.HookInput.model_fields
-    assert sorted(hook_inputs.PostToolBatch.model_fields) == [
-        "agent_id", "agent_type", "cwd", "hook_event_name", "permission_mode", "prompt_id", "session_id", "started_at",
-    ]
     body = {"session_id": "conversation", "hook_event_name": "Stop", "last_assistant_message": ""}
     relayed = hook_inputs.HOOK_INPUT.validate_python({**body, "started_at": "2026-12-06T09:00:04.900Z"})
     assert relayed.started_at is not None and relayed.started_at.tzinfo is not None
