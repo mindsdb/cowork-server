@@ -155,6 +155,7 @@ class MindsHubUsageView(CamelResponse):
     # Cowork reads its presence as the sign that entitlements/me answered. Fill
     # it from entitlements/me alone, never from the wallet read.
     wallet_can_consume: Optional[bool] = None
-    # None when entitlements/me did not answer, or answered for a caller who is
-    # not a member of the organization, so a client keeps its older rule.
+    # None when entitlements/me did not answer, or answered with no role (the
+    # caller is not a member, or auth could not resolve the membership), so a
+    # client keeps its older rule.
     billing_access: Optional[MindsHubBillingAccess] = None

@@ -308,9 +308,9 @@ _MANAGE_AUTO_TOP_UP = "organization.billing.auto_recharge.manage"
 def _billing_access(entitlements: Any) -> Optional[MindsHubBillingAccess]:
     """The caller's wallet permissions from entitlements/me, or None when it says nothing about them.
 
-    auth sends ``permissions`` with ``org_role`` null and an empty list for a
-    caller who is not a member of the organization; that says nothing about
-    what a member may do, so it is None too.
+    auth sends ``org_role`` null and an empty list when the caller is not a
+    member of the organization, or when it could not resolve the membership.
+    Neither says what the caller may do, so both are None too.
     """
     if not isinstance(entitlements, dict) or entitlements.get("org_role") is None:
         return None
