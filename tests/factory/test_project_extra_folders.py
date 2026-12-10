@@ -21,7 +21,7 @@ from cowork.coding.contracts import EventType, SessionStatus
 from cowork.coding.engines.codex_config import prepare_launch
 from cowork.coding.project_models import LocalFolderResource, RepositoryResource
 from cowork.db.session import get_engine
-from cowork.factory import engine_launch, project_extra_folders
+from cowork.factory import engine_launch, library, project_extra_folders
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_PATH, FACTORY_PROJECT_EXTRA_FOLDERS_PATH, FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH,
     GO_CHECK_PATH, ExtraFoldersWrite,
@@ -554,13 +554,17 @@ async def test_an_engine_go_whose_folder_is_unavailable_is_refused_and_a_runtime
     assert str(shared) in failure.text
 
 
+@pytest.mark.parametrize("place", ["home", "library"])
 async def test_a_build_writes_an_extra_folder_after_its_plan_go(
-    api, body, local_engine, factory_home, tmp_path, user, add_work_item_project_resources,
+    api, body, local_engine, factory_home, tmp_path, user, add_work_item_project_resources, place,
 ):
     """Build reads the folder while it plans, and writes in it once the plan has its go from the Inbox, with the
-    folder's ``.claude`` and ``.git`` still read only."""
+    folder's ``.claude`` and ``.git`` still read only. The Project's Library folder sits inside Cowork's private
+    storage, beside the database, and the profile opens it the same way while the rest of that storage stays
+    denied."""
     service, engine = local_engine
-    shared = _folder(user / "shared")
+    library_folder = library._library_directory(db_uri=factory_home.db_uri).resolve() / body["project_id"]
+    shared = _folder(user / "shared") if place == "home" else _folder(library_folder)
     _save(factory_home.db_uri, body["project_id"], shared)
     _parser_repository(tmp_path, add_work_item_project_resources)
     _project_mode(factory_home, body["project_id"], "supervised")
@@ -588,4 +592,8 @@ async def test_a_build_writes_an_extra_folder_after_its_plan_go(
     filesystem = _filesystem(built, workspace)
     assert filesystem[str(shared)] == "write"
     assert (filesystem[str(shared / ".claude")], filesystem[str(shared / ".git")]) == ("read", "read")
+    if place == "library":
+        assert factory_home.home.resolve() in shared.parents
+        assert filesystem[str(factory_home.home.resolve())] == "read"
+        assert "none" in {filesystem[path] for path in filesystem if path.startswith(f"{shared.parent}/")}
 

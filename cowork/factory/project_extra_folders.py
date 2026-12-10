@@ -10,6 +10,11 @@ A folder that fails there is ``extra_folder_unavailable``.
 Every comparison follows links and matches by file identity
 (``codex_config.within``), so another spelling of a folder on a
 case-insensitive disk is the same folder.
+
+The Library keeps its pages beside the database, inside Cowork's private
+storage, so the Library folder and the folders inside it are the one place
+there a user may list. The private stores no grant opens, such as the
+database and the keys, stay refused even there.
 """
 
 import errno
@@ -24,7 +29,12 @@ from uuid import UUID
 from sqlmodel import Session
 
 from cowork.coding.context import EngineFailure, FolderUnavailable, NotAFolder, validate_directories
-from cowork.coding.engines.codex_config import contains_private_storage, inside_private_storage, within
+from cowork.coding.engines.codex_config import (
+    contains_private_storage,
+    inside_private_storage,
+    private_workspace_roots,
+    within,
+)
 from cowork.coding.project_models import LocalFolderResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.contract import (
@@ -37,6 +47,7 @@ from cowork.factory.contract import (
     ExtraFolders,
     ExtraFoldersWrite,
 )
+from cowork.factory.library import _library_directory
 from cowork.factory.models import AskRow, FactoryProjectExtraFolders
 from cowork.factory.worktrees import worktrees_folder
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -171,10 +182,22 @@ def _resolved(*, folder: str) -> _Checked:
     return _Checked(path=path, identity=(found.st_dev, found.st_ino))
 
 
-def _checked(*, folder: str, overlaps: Sequence[Path]) -> _Checked:
+def _library_folder(*, db_uri: str) -> Path:
+    """Where the Library keeps its pages: beside the database, unless ``COWORK_LIBRARY_DIR`` moves it."""
+    return _library_directory(db_uri=db_uri).expanduser().resolve()
+
+
+def _in_the_library(*, path: Path, library: Path) -> bool:
+    """Whether ``path`` is the Library folder or a folder inside it, and none of the private stores no grant
+    opens."""
+    _roots, protected = private_workspace_roots()
+    return within(path=path, roots=(library,)) and not within(path=path, roots=protected)
+
+
+def _checked(*, folder: str, overlaps: Sequence[Path], library: Path) -> _Checked:
     """Run every check Save runs on one folder, in order. Raises ``ExtraFolderRefused`` with the first refusal."""
     checked = _resolved(folder=folder)
-    if inside_private_storage(path=checked.path):
+    if inside_private_storage(path=checked.path) and not _in_the_library(path=checked.path, library=library):
         code = ExtraFolderRefusalCode.inside_private_storage
     elif contains_private_storage(path=checked.path):
         code = ExtraFolderRefusalCode.contains_private_storage
@@ -216,10 +239,11 @@ def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrit
         ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
         project_folders = _project_folders(session=session) if write.folders else []
     overlaps = _overlap_roots(project_folders=project_folders)
+    library = _library_folder(db_uri=db_uri)
     folders: list[str] = []
     seen: set[tuple[int, int]] = set()
     for folder in write.folders:
-        checked = _checked(folder=folder, overlaps=overlaps)
+        checked = _checked(folder=folder, overlaps=overlaps, library=library)
         if checked.identity not in seen:
             seen.add(checked.identity)
             folders.append(str(checked.path))
@@ -234,15 +258,16 @@ def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrit
     return ExtraFolders(project_id=str(project_id), folders=folders)
 
 
-def _launch_folders(*, reads: _Reads, besides: Iterable[str]) -> list[str]:
+def _launch_folders(*, db_uri: str, reads: _Reads, besides: Iterable[str]) -> list[str]:
     if not reads.stored:
         return []
     overlaps = _overlap_roots(project_folders=reads.project_folders)
+    library = _library_folder(db_uri=db_uri)
     seen = _identities(paths=besides)
     folders = []
     for folder in reads.stored:
         try:
-            checked = _checked(folder=folder, overlaps=overlaps)
+            checked = _checked(folder=folder, overlaps=overlaps, library=library)
         except ExtraFolderRefused:
             raise ExtraFolderUnavailable(folder=folder) from None
         if checked.identity not in seen:
@@ -257,7 +282,7 @@ def launch_extra_folders(*, db_uri: str, project_id: str, besides: Iterable[str]
     stored folder that fails. Empty for a Project with no list."""
     with read_transaction(db_uri=db_uri) as session:
         reads = _reads(session=session, project_id=project_id)
-    return _launch_folders(reads=reads, besides=besides)
+    return _launch_folders(db_uri=db_uri, reads=reads, besides=besides)
 
 
 def go_extra_folders(*, db_uri: str, ask_id: str) -> list[str]:
@@ -266,4 +291,4 @@ def go_extra_folders(*, db_uri: str, ask_id: str) -> list[str]:
     with read_transaction(db_uri=db_uri) as session:
         row = session.get(AskRow, ask_id)
         reads = _reads(session=session, project_id=row.project_id) if row is not None else _Reads([], [])
-    return _launch_folders(reads=reads, besides=())
+    return _launch_folders(db_uri=db_uri, reads=reads, besides=())

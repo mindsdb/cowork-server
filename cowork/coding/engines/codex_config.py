@@ -356,7 +356,15 @@ def task_private_rules(config: EngineSessionConfig, workspace: Path) -> tuple[di
         factory_reads.update(map(Path, config.factory_workspaces))
         granted.update(factory_reads)
     grant_factory_branch_writes(config, granted, managed)
-    allowed_workspaces = managed | factory_reads
+    # The runtime checked each of the Project's extra folders again as it opened, and that check lets only the
+    # Library folder and the folders inside it sit in Cowork's private storage. Grant each such folder like a
+    # workspace, so its parents stay traversable and every other child of them stays denied.
+    library_grants = {
+        folder for folder in (Path(path).resolve() for path in config.extra_folders)
+        if within(path=folder, roots=roots) and not within(path=folder, roots=protected)
+    }
+    granted.update(library_grants)
+    allowed_workspaces = managed | factory_reads | library_grants
     for path in (workspace, *map(Path, config.additional_dirs)):
         selected = path.resolve()
         if within(path=selected, roots=protected) or (

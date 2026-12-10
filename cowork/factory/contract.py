@@ -728,7 +728,7 @@ class ExtraFolderRefusalCode(StrEnum):
     #: The path doesn't exist or can't be read.
     folder_missing = "folder_missing"
     not_a_folder = "not_a_folder"
-    #: Cowork's private storage, or a folder inside it.
+    #: Cowork's private storage, or a folder inside it, other than the Library folder and the folders inside it.
     inside_private_storage = "inside_private_storage"
     #: A folder that holds any of Cowork's private storage, such as the home folder.
     contains_private_storage = "contains_private_storage"
