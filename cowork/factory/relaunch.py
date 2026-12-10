@@ -76,6 +76,7 @@ from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.go_records import GoPick
+from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.launches import plugin_skills, reinstall_mcp_shim_if_missing, unique_launch_name
 from cowork.factory.models import (
@@ -468,7 +469,12 @@ def _relaunch_in_transaction(
         work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=tab.extra_dirs,
         model=_known(adapter=_MODEL_ID, value=pick.model),
         conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
-        memory_md=memory_md, tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
+        # Only Claude Code reads memory.md today, so only its relaunch takes the frame.
+        memory_md=memory_md if codex else with_frame(agent_frame(
+            item=item, flow_agent=started.flow_agent, harness="claude_code",
+            part_label=launch_part_label(session=session, session_id=session_id),
+        ), memory_md),
+        tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
         sideload_locked=sideload_locked(session=session, user_id=launch.user_id),
     )
     if codex:

@@ -134,6 +134,16 @@ async def test_closed_items_and_final_summary(caller, factory_work_item_project,
     item, scope, _, token, client = running(caller, factory_work_item_project, kind="general", role="answer")
     assert await mcp.library_call(client, token, "step_done", summary="Answered") == "invalid_argument"
     assert await mcp.library_call(client, token, "step_done", summary="Answered", next="review") == "invalid_argument"
+    combined = {"agent_step": "answer", "summary": "Answered", "next": None}
+    refused = await mcp.library_call(client, token, "step_done", **combined)
+    assert refused == (
+        "invalid_argument: Report the step with step_done(agent_step=...) alone. Then hand off with "
+        "step_done(summary=..., next=...), omitting agent_step."
+    )
+    assert asks(scope) == []
+    assert get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id).agent_step is None
+    assert await mcp.library_call(client, token, "step_done", agent_step="answer") == {"agent_step": "answer"}
+    assert asks(scope) == []
     receipt = await mcp.library_call(client, token, "step_done", summary="Answered", next=None)
     final, = asks(scope)
     assert final.ask_id == receipt["gate_ask_id"] and final.handoff["kind"] == "final" and final.proposal is None
@@ -150,6 +160,36 @@ async def test_closed_items_and_final_summary(caller, factory_work_item_project,
             response = await web.post(f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START)
             assert (response.status_code, response.json()["detail"]) == (409, "not_open")
     assert len(asks(scope)) == 1
+
+
+@pytest.mark.parametrize(("role", "kind", "next_agent"), [
+    ("start_work", "general", "answer"),
+    ("build", "docs", "review"),
+    ("debug", "debug", "review"),
+    ("review", "docs", None),
+    ("pr_review", "pr_review", None),
+])
+async def test_combined_sign_off_and_handoff_explains_the_sign_off(
+    caller, factory_work_item_project, api, role, kind, next_agent,
+):
+    item, scope, _, token, client = running(caller, factory_work_item_project, role=role, kind=kind)
+    combined = {"agent_step": "sign_off", "summary": "Checks pass", "next": next_agent}
+    refused = await mcp.library_call(client, token, "step_done", **combined)
+    opening = 'invalid_argument: Open Your sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
+    if next_agent:
+        assert refused == f"{opening} End your turn. On Sign off, Cowork offers Start {next_agent.capitalize()}."
+    else:
+        assert refused == f"{opening} After approval, hand off with step_done(summary=..., next=...), omitting agent_step."
+    async with api as web:
+        response = await web.post(
+            f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START, json=combined,
+        )
+    assert response.status_code == 422
+    assert {tuple(error["loc"]) for error in response.json()["detail"]} == {
+        ("body", field) for field in combined
+    }
+    assert asks(scope) == []
+    assert get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id).agent_step is None
 
 
 async def test_only_the_current_agents_confirmed_end_creates_a_recovery_ask(caller, factory_work_item_project):
@@ -370,6 +410,13 @@ async def test_draft_requires_a_person_and_sign_off_opens_one_successor(caller, 
     finish = {"next": successor, "summary": "Ready"}
     report = {"agent_step": "sign_off", "summary": draft}
     path = f"/api/v1/factory/work-items/{item.id}/gate"
+    if kind == "general":
+        from tests.factory.test_starter_skills import prose
+
+        assert "recommended_" not in prose("start-work")
+        listed = (await mcp.rpc(client, token, "tools/list"))["result"]["tools"]
+        schema = next(t for t in listed if t["name"] == "step_done")["inputSchema"]
+        assert not any(field.startswith("recommended_") for field in schema["properties"])
     for step in ("picks", "draft", "ticket_draft", "sign_off"):
         assert await mcp.library_call(client, token, "step_done", agent_step=step) == {"agent_step": step}
     if kind == "general":
@@ -443,13 +490,17 @@ async def test_old_successor_requires_approval_and_a_revised_draft_supersedes_a_
 async def test_sign_off_waits_for_a_draft_pr_only_when_offered_to_this_agent(
     caller, factory_work_item_project, api, monkeypatch, kind, role, harness, pr_due,
 ):
+    from cowork.factory.launch_frame import agent_frame
     from cowork.factory.mcp_tools import STEP_DONE, TOOLS
 
     # A registered action for just one writer and harness. Its handler must never run on sign-off.
     draft_pr = replace(STEP_DONE, name="pr_create_draft", allowed_agents=frozenset({"build"}),
                        allowed_harnesses=frozenset({"codex_engine"}), handler=lambda *_: pytest.fail("unexpected push"))
     monkeypatch.setitem(TOOLS, draft_pr.name, draft_pr)
-    _, scope, _, token, client = running(caller, factory_work_item_project, kind=kind, role=role, harness=harness)
+    item, scope, _, token, client = running(caller, factory_work_item_project, kind=kind, role=role, harness=harness)
+    frame = agent_frame(item=item, flow_agent=role, harness=harness)
+    assert ("separately approved draft PR requests" in frame) == pr_due
+    assert ("On Sign off, Cowork offers Start Review." in frame) == (not pr_due)
     await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Tests passed")
     sign_off, = asks(scope)
     async with api as web:

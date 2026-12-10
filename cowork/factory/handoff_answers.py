@@ -238,18 +238,6 @@ def _record_start(
     return ask
 
 
-def _next_after_sign_off(*, row: AskRow, handoff: Handoff, item: WorkItem) -> FlowAgent | None:
-    from cowork.factory.mcp_tools import TOOLS
-
-    # Build and Debug must request their draft PR on its own go before handing off to Review.
-    draft_pr = TOOLS.get("pr_create_draft")
-    if handoff.flow_agent in CODE_FIRST_AGENTS and draft_pr is not None and draft_pr.offered_to(
-        flow_agent=handoff.flow_agent, harness=row.harness, work_item_id=row.work_item_id,
-    ):
-        return None
-    return handoffs.following_agent(work_kind=item.work_kind, flow_agent=handoff.flow_agent)
-
-
 def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, body: object) -> Ask:
     _check_subject(session=session, row=row, handoff=handoff, item=item)
 
@@ -289,7 +277,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         case "sign_off", "sign_off":
             if handoff.flow_agent == "start_work" and not row.summary:
                 raise AskError(status_code=409, body={"reason": "draft_required"})
-            next_agent = _next_after_sign_off(row=row, handoff=handoff, item=item)
+            next_agent = handoffs.sign_off_successor(item=item, flow_agent=handoff.flow_agent, harness=row.harness)
         case "sign_off", "send_back" if handoff.flow_agent == "start_work":
             next_agent = "start_work"
             redo_of = row.session_id

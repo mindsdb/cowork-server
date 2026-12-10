@@ -64,6 +64,7 @@ from cowork.factory.first_start import first_agent, is_original_opening, reopen_
 from cowork.factory.go_records import GO_DECISION, GoPick, auto_may_start, engine_go_holds
 from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
+from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation
 from cowork.factory.notifier import notifier_for
@@ -464,6 +465,13 @@ def use_go_in_transaction(
         user_id=row.user_id, project_id=row.project_id, session_id=request.session_id,
         work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
     ))
+    if pick.harness == "claude_code":
+        # The engine reads its frame when its runtime opens, and nothing reads a Codex tab's memory.md yet, so only
+        # Claude Code's memory.md takes it here.
+        memory_md = with_frame(agent_frame(
+            item=work_item, flow_agent=pick.flow_agent, harness="claude_code",
+            part_label=proposal.part_label if proposal is not None else None,
+        ), memory_md)
     return GoCheckAnswer(
         session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,

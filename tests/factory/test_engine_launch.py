@@ -329,6 +329,11 @@ async def test_engine_launch_runs_in_its_prepared_folders_and_direct_code_stays_
         )
         assert [Path(task.workspace_path), *map(Path, task.additional_dirs)] == paths
         assert "Never push unreviewed changes." in engine.configs[0].developer_instructions
+        # The agent's frame opens the developer instructions, before the session's own and the memory.
+        instructions = engine.configs[0].developer_instructions
+        assert instructions.startswith("You are Start work on work item ")
+        assert "Your job skill is start-work." in instructions
+        assert instructions.index("Your job skill is") < instructions.index("Never push unreviewed changes.")
         assert invalid_slot.read_bytes() == b"\xff"
         diagnostics = [json.loads(line) for line in slot_log.output().splitlines()]
         assert any(event.get("message") == "Skipping memory slot with invalid UTF-8"
@@ -390,20 +395,22 @@ async def test_engine_launch_runs_in_its_prepared_folders_and_direct_code_stays_
         assert not any(row.session_id in outsiders for row in events_after(db_uri=factory_home.db_uri, after=0))
 
 
-async def test_an_engine_start_takes_a_level_its_model_advertises(api, body, local_engine, factory_home):
-    """A Codex engine Start takes a level its model advertises outside Codex's own set, such as none. The
-    reopened card's stored proposal reads back in the open asks and the first-start read, and the go launches
-    the engine task at that level."""
+@pytest.mark.parametrize("effort", ["none", "max", "ultra"])
+async def test_an_engine_start_takes_a_level_its_model_advertises(api, body, local_engine, factory_home, monkeypatch, effort):
+    """The reopened card and the approved launch keep the model's advertised effort."""
     service, _ = local_engine
+    catalog = SimpleNamespace(ids=["gpt"], efforts={"gpt": {"efforts": ["none", "max", "ultra"]}})
+    monkeypatch.setattr("cowork.factory.kind_of_work.cached_minds_models", lambda url, *, api_key: catalog)
+    monkeypatch.setattr(coding, "_model_levels", lambda _: catalog)
     (factory_home.home / "projects" / "alpha").mkdir(parents=True)
-    pick = {"harness": "codex_engine", "model": "gpt", "effort": "none", "ultracode": False}
+    pick = {"harness": "codex_engine", "model": "gpt", "effort": effort, "ultracode": False}
     with write_transaction(db_uri=factory_home.db_uri) as session:
         session.add(KindOfWorkRow(
             id=str(uuid4()), owner_user_id=OWNER, project_id=body["project_id"], work_kind="docs", harness="codex_engine",
-            model="gpt", effort="none", ultracode=False, mode="manual",
+            model="gpt", effort=effort, ultracode=False, mode="manual",
         ))
     async with api as client:
-        receipt = await _start(client=client, body=body, effort="none")
+        receipt = await _start(client=client, body=body, effort=effort)
         ask = receipt["proposal_ask_id"]
         status_path = f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start"
         approved = (await client.get(status_path, headers=START)).json()
@@ -412,7 +419,7 @@ async def test_an_engine_start_takes_a_level_its_model_advertises(api, body, loc
         changed = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}", headers=START, json={"work_kind": "docs"})
         assert changed.status_code == 200, changed.text
         (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
-        assert (card.ask_id, card.proposal.harness, card.proposal.effort) == (ask, "codex_engine", "none")
+        assert (card.ask_id, card.proposal.harness, card.proposal.effort) == (ask, "codex_engine", effort)
         opening = (await client.get(status_path, headers=START)).json()
         assert (opening["state"], opening["work_kind"], opening["pick"]) == ("open", "docs", pick)
         assert opening["opening"]["prefill_source"] == "kind_of_work_table"
@@ -423,11 +430,11 @@ async def test_an_engine_start_takes_a_level_its_model_advertises(api, body, loc
         await _prepare(client=client, receipt=receipt, session_id=session_id)
         launch = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
         assert launch.status_code == 200, launch.text
-        assert (launch.json()["harness"], launch.json()["effort"]) == ("codex_engine", "none")
+        assert (launch.json()["harness"], launch.json()["effort"]) == ("codex_engine", effort)
         task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
-        assert task.reasoning_effort == "none"
+        assert task.reasoning_effort == effort
     record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
-    assert (record.launch.prefill.effort, record.launch.launched.effort) == ("none", "none")
+    assert (record.launch.prefill.effort, record.launch.launched.effort) == (effort, effort)
 
 
 async def test_missing_engine_starter_reopens_approval_and_allows_a_fresh_launch(

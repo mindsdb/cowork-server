@@ -29,7 +29,7 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, owes_start_line, session_boundary,
 )
 from cowork.factory.starter_skills import approval_instruction, skills_instruction
-from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, work_item_row_id
+from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, work_item_row_id
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, report_agent_step
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -87,13 +87,15 @@ def following_agent(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> Flo
     return flow[index] if index < len(flow) else None
 
 
-_STEPS = {
-    "start_work": {"picks", "draft", "ticket_draft", "sign_off", "create_ticket"},
-    "build": {"picks", "plan", "code", "sign_off"},
-    "review": {"picks", "fix_plan", "push_fixes", "sign_off", "ask_for_reviews"},
-    "debug": {"picks", "reproduce", "find_cause", "plan_fix", "fix", "sign_off"},
-    "pr_review": {"picks", "read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"},
-    "answer": {"picks", "answer"},
+#: Each work-item agent's step ids. Review's ``verify`` and Start work's ``create_ticket`` depend on the kind of
+#: work, so callers check a step with ``step_allowed``.
+AGENT_STEPS: dict[FlowAgent, frozenset[str]] = {
+    "start_work": frozenset({"picks", "draft", "ticket_draft", "sign_off", "create_ticket"}),
+    "build": frozenset({"picks", "plan", "code", "sign_off"}),
+    "review": frozenset({"picks", "fix_plan", "push_fixes", "sign_off", "ask_for_reviews"}),
+    "debug": frozenset({"picks", "reproduce", "find_cause", "plan_fix", "fix", "sign_off"}),
+    "pr_review": frozenset({"picks", "read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"}),
+    "answer": frozenset({"picks", "answer"}),
 }
 
 
@@ -115,14 +117,19 @@ WRITER_PLANS: dict[FlowAgent, WriterPlan] = {
 PLAN_STEPS: dict[FlowAgent, str] = {writer: plan.plan_step for writer, plan in WRITER_PLANS.items()}
 
 
+def step_allowed(*, work_kind: WorkKind | None, flow_agent: FlowAgent, step: str) -> bool:
+    """Whether the sidecar takes this step id from this agent on this kind of work."""
+    if flow_agent == "review" and step == "verify":
+        return work_kind == "debug"
+    if flow_agent == "start_work" and work_kind == "general" and step == "create_ticket":
+        return False
+    return step in AGENT_STEPS.get(flow_agent, frozenset())
+
+
 def _valid_step(*, item: WorkItem, step: str) -> bool:
     if item.flow_step not in flow_agents(item.work_kind):
         return False
-    if item.flow_step == "review" and step == "verify":
-        return item.work_kind == "debug"
-    if item.flow_step == "start_work" and item.work_kind == "general" and step == "create_ticket":
-        return False
-    return step in _STEPS[item.flow_step]
+    return step_allowed(work_kind=item.work_kind, flow_agent=item.flow_step, step=step)
 
 
 def current_flow_session(*, session: Session, item: WorkItem) -> str | None:
@@ -327,8 +334,23 @@ def open_next_in_transaction(
     )
 
 
+_SIGN_OFF_AGENTS = {"start_work", "build", "debug", "review", "pr_review"}
+
+
+def sign_off_successor(*, item: WorkItem, flow_agent: FlowAgent, harness: Harness | None) -> FlowAgent | None:
+    """The successor Cowork proposes on approval, once this writer has no separate draft PR action due."""
+    from cowork.factory.mcp_tools import TOOLS
+
+    draft_pr = TOOLS.get("pr_create_draft")
+    if flow_agent in CODE_FIRST_AGENTS and draft_pr is not None and draft_pr.offered_to(
+        flow_agent=flow_agent, harness=harness, work_item_id=item.id,
+    ):
+        return None
+    return following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
+
+
 def _check_sign_off(*, item: WorkItem) -> None:
-    if item.flow_step not in {"start_work", "build", "debug", "review", "pr_review"}:
+    if item.flow_step not in _SIGN_OFF_AGENTS:
         raise HandoffError("invalid_argument")
 
 
@@ -434,7 +456,7 @@ def _submit(
     existing = _outstanding(session=session, item=item, subject_session_id=session_id)
     if args.agent_step is not None and not _valid_step(item=item, step=args.agent_step):
         raise HandoffError("invalid_argument")
-    if args.next and args.next == following_agent(work_kind=item.work_kind, flow_agent=item.flow_step):
+    if args.next and args.agent_step is None and args.next == following_agent(work_kind=item.work_kind, flow_agent=item.flow_step):
         _require_start_draft(session=session, item=item, subject_session_id=session_id)
     sign_off_digest = None
     if args.agent_step == "sign_off" and args.summary and "next" not in args.model_fields_set:
@@ -483,7 +505,22 @@ def _submit(
             return {"gate_ask_id": plan.ask_id}, "event" if changed else None
     if "next" in args.model_fields_set:
         target = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
-        if args.next != target or args.agent_step is not None:
+        if args.agent_step is not None:
+            if args.agent_step == "sign_off" and item.flow_step in _SIGN_OFF_AGENTS:
+                opening = 'Open Your sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
+                successor = sign_off_successor(item=item, flow_agent=item.flow_step, harness=scope.harness)
+                if successor is not None:
+                    raise HandoffError("invalid_argument", hint=(
+                        f"{opening} End your turn. On Sign off, Cowork offers Start {FLOW_AGENT_LABELS[successor]}."
+                    ))
+                first_call = f"{opening} After approval,"
+            else:
+                first_call = "Report the step with step_done(agent_step=...) alone. Then"
+            raise HandoffError(
+                "invalid_argument",
+                hint=f"{first_call} hand off with step_done(summary=..., next=...), omitting agent_step.",
+            )
+        if args.next != target:
             raise HandoffError("invalid_argument")
         kind = "next" if target else "final"
     elif args.agent_step == "sign_off":
