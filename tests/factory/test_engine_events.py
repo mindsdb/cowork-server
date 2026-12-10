@@ -124,7 +124,8 @@ def test_live_turn_and_unowned_controls(db, code, factory_work_item_project):
             sdk(code=code, session=current, method="turn/started", turnId="t1")
             for name in ("a", "b"):
                 sdk(code=code, session=current, method="item/completed", turnId="t1",
-                    item={"id": name, "type": "commandExecution", "command": "private command", "aggregatedOutput": "private output"})
+                    item={"id": name, "type": "commandExecution", "command": "private command", "exitCode": 0,
+                          "aggregatedOutput": "private output"})
             last = sdk(code=code, session=current, method="turn/completed", turn={"id": "t1", "status": "completed"})
         code.copy_event_history(direct.id, fork)
         source(code=code, session=fork, title="Task forked")
@@ -134,7 +135,11 @@ def test_live_turn_and_unowned_controls(db, code, factory_work_item_project):
         assert [r.source_event_id for r in copied[1:]] == [f"engine:{n}" for n in range(1, 6)]
         assert copied[-1].data["reason"] == "stop"
         assert all(r.project_id == factory_work_item_project for r in copied)
-        assert "private" not in json.dumps([r.data for r in copied])
+        # A command keeps the text the agent ran, which it cites as a repository fact's evidence; never its output.
+        assert [(r.data.get("input"), r.data.get("exit_code")) for r in copied if r.kind == "tool.used"] == [
+            ({"command": "private command"}, 0)] * 2
+        assert "private output" not in json.dumps([r.data for r in copied])
+        assert "private prompt" not in json.dumps([r.data for r in copied])
         lag = max((r.received_at - r.at).total_seconds() for r in copied[1:])
         print(f"maximum engine-to-Factory delay: {1000 * lag:.1f} ms (5 events)")
         assert lag <= 1

@@ -151,6 +151,20 @@ def test_a_subagents_or_teammates_tool_is_marked_as_an_agents():
     assert map_observation(hook, turn_index=1).data.model_dump()["from_agent"] is True
 
 
+@pytest.mark.parametrize(("tool_input", "response", "background"), [
+    ({"command": "make test", "run_in_background": True}, {"stdout": ""}, True),
+    # The task id can sit past the 8 KiB the stored output keeps.
+    ({"command": "make test"}, {"stdout": "x" * 9000, "backgroundTaskId": "bash_1"}, True),
+    ({"command": "make test"}, {"stdout": "ok", "backgroundTaskId": ""}, False),
+    ({"command": "make test", "run_in_background": "true"}, "ok", False),
+])
+def test_a_background_command_is_marked_from_its_whole_response(tool_input, response, background):
+    hook = observation("PostToolUse", tool_use_id="b1", tool_name="Bash", tool_input=tool_input, tool_response=response)
+    event = map_observation(hook, turn_index=1)
+    assert event.data.background is background
+    assert ("background" in bounded_data(event=event)) is background
+
+
 @pytest.mark.parametrize("kind", ["PostToolUse", "PostToolUseFailure"])
 def test_private_command_and_its_echo_are_omitted_from_tool_history(kind):
     marker = "example-fixture-value"

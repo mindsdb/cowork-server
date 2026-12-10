@@ -94,9 +94,12 @@ def _tool_data(*, payload: hook_inputs.PostToolUse | hook_inputs.PostToolUseFail
             output = response
         else:
             output = json.dumps(sanitize(response), ensure_ascii=False)
+    # The stored output keeps only its first 8 KiB, so the background mark is read from the whole response here.
+    background = payload.tool_input.get("run_in_background") is True or (
+        isinstance(response, dict) and bool(response.get("backgroundTaskId")))
     return events.ToolUsedData(
         tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, success=success, input=tool_input, output=output,
-        from_agent=payload.agent_id is not None,
+        from_agent=payload.agent_id is not None, background=background,
     )
 
 

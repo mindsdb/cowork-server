@@ -9,7 +9,9 @@ from cowork.coding.contracts import (
     STOPPING_TASK, CodingEvent, CodingSession, EventType, PermissionMode, ReasoningEffort, SessionStatus,
 )
 from cowork.factory import events
+from cowork.factory.engine_capture import SHELL_COMMAND_FIELD
 from cowork.factory.models import EngineAdapterCursor, FactoryEventRow
+from cowork.factory.shell_commands import shown_command
 
 
 class EngineData(BaseModel):
@@ -22,6 +24,8 @@ class EngineData(BaseModel):
     exit_code: int | None = Field(default=None, alias="exitCode")
     #: On the "Agent started" of a turn Code ran for a /compact.
     command: Literal["compact"] | None = None
+    #: A finished command item's shell text (``engine_capture.SHELL_COMMAND_FIELD``).
+    shell_command: str | None = Field(default=None, alias=SHELL_COMMAND_FIELD)
     #: On the contextCompaction item of a /compact's turn. Codex's own compaction has none.
     trigger: Literal["manual", "auto"] | None = None
     initial_mode: PermissionMode | None = Field(default=None, alias="factory_initial_mode")
@@ -136,8 +140,9 @@ def project_engine_event(
             return
         name = "command" if raw.type == EventType.command else (data.tool or data.name or data.type or "tool")
         success = raw.phase == "completed" and data.exit_code in {0, None} and data.status not in {"failed", "error", "declined"}
+        shown = {"command": shown_command(data.shell_command)} if data.shell_command is not None else None
         yield events.ToolUsed(**envelope, at=raw.timestamp, data=events.ToolUsedData(
-            tool_name=name, tool_use_id=raw.item_id, success=success,
+            tool_name=name, tool_use_id=raw.item_id, success=success, input=shown, exit_code=data.exit_code,
         ))
         return
     if raw.type == EventType.child_work:

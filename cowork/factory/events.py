@@ -331,6 +331,11 @@ class ToolUsedData(EventData):
     input: Any = None
     #: The tool's output; the append keeps its first 8 KiB.
     output: str | None = None
+    #: A Codex engine command's exit code, when the engine reported one.
+    exit_code: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: A Claude Code Bash call that went on in the background: run that way, or
+    #: moved there while it ran. Its output is not the finished command's.
+    background: bool = Field(default=False, exclude_if=lambda value: not value)
     #: An Anton ``ask_user`` call the person answered by typing: the typed
     #: answer's length in characters. The answer's text is never stored.
     answer_chars: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
