@@ -163,6 +163,16 @@ def app_settings_rebuilt_after_a_test_replaced_them():
 
 
 @pytest.fixture(autouse=True)
+def forget_org_zdr_answers():
+    """Read ZDR answers stand in for failed reads, so one test's answer must not reach the next."""
+    from cowork.services.mindshub_teams import _org_zdr_seen
+
+    _org_zdr_seen.clear()
+    yield
+    _org_zdr_seen.clear()
+
+
+@pytest.fixture(autouse=True)
 def close_coding_services():
     yield
     from tests.support.coding.service_fakes import close_services

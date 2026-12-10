@@ -72,10 +72,19 @@ async def test_a_run_leaves_out_the_connections_its_task_does(schedule_id, turns
 async def test_only_a_connector_excluded_from_this_run_can_be_reported():
     tool = build_blocked_connector_tool([GMAIL])
     accepted = await tool.handler(None, GMAIL)
-    assert json.loads(accepted) == {"blocked_connector": "Work mail (gmail)"}
+    assert json.loads(accepted) == {"blocked_connector": "Gmail"}
     assert await tool.handler(None, {"engine": "gmail", "name": "Personal mail"}) == (
         "Choose a connector that this task excludes."
     )
+
+
+def test_a_reported_connector_is_named_by_its_app_not_its_slug():
+    from cowork.harnesses.anton_harness.schedule_connector_reporting import reported_connector
+
+    hosted = {"engine": "linear", "name": "paul-mindsdb-com-ce246b94-2592-437e-a848-c9e25936b4db"}
+    assert reported_connector([hosted], hosted) == "Linear"
+    unknown = {"engine": "acme_crm", "name": "acme-1"}
+    assert reported_connector([unknown], unknown) == "Acme Crm"
 
 
 def test_chat_lists_the_task_exclusions(schedule_id):

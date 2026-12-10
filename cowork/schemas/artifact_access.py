@@ -358,6 +358,10 @@ class ArtifactPublishResult(ArtifactAudienceView):
     # The old link, when this publish shared a new one because no owner
     # record names the old page, which stays live with the earlier version.
     replaced_link: str | None = None
+    # Whether MindsHub took the request to email the people this save added:
+    # None when the save asked to email nobody. Taking the request is not
+    # delivery; MindsHub sends the email afterwards.
+    notified: bool | None = None
     result: dict[str, Any] = Field(default_factory=dict)
     # Saved connections the backend went without because nobody approved
     # them: metadata.json named them after the approval check.

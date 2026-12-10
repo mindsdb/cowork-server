@@ -13,6 +13,8 @@ from cowork.turnqueue.redis_client import cancel_flag_key
 
 from cowork.handlers import turn_errors as te
 from cowork.services import providers as pv
+from cowork.common.settings.user_settings import Provider
+from cowork.services.mindshub_teams import ZdrState
 from cowork.turnqueue import producer as prod
 from cowork.turnqueue.auth_keys import DATASOURCE_CONNECTIONS_ROUTE, DATASOURCE_GRANTS_ROUTE, MintedTurnKey
 
@@ -450,6 +452,31 @@ async def test_turn_failed_drops_a_plan_field_it_cannot_use(monkeypatch, error, 
 
 
 @pytest.mark.asyncio
+async def test_turn_failed_with_balance_use_off_points_at_the_setting(monkeypatch):
+    # ENG-4707: a worker that names balance use as off gets the Billing-setting copy and the flag.
+    data = await _failed_turn(
+        monkeypatch, {"error": _WINDOW_STOP, "reset_at": _RESET_AT, "window": "7d", "balance_use": "off"},
+    )
+    assert data["code"] == te.WINDOW_ALLOWANCE_EXHAUSTED_CODE
+    assert data["balance_use"] == "off"
+    assert data["message"].startswith("You've used your weekly allowance. Paused until ")
+    assert data["message"].endswith("Turn on balance use in Billing, and add funds if your balance is empty, to keep going at API rates.")
+
+    data = await _failed_turn(monkeypatch, {"error": _TIER_STOP, "balance_use": "off"})
+    assert data["balance_use"] == "off"
+    assert data["message"].startswith("Your plan doesn't include this model. Upgrade, or turn on balance use")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "value"), [(_WINDOW_STOP, "on"), (_WINDOW_STOP, None), (_WALLET_STOP, "off")])
+async def test_turn_failed_drops_a_balance_use_it_cannot_use(monkeypatch, error, value):
+    reply = {"error": error} if value is None else {"error": error, "balance_use": value}
+    data = await _failed_turn(monkeypatch, reply)
+    assert "balance_use" not in data
+    assert "balance use" not in data["message"]
+
+
+@pytest.mark.asyncio
 async def test_turn_failed_from_an_older_worker_is_unchanged(monkeypatch):
     # An older worker sends no reset_at, and the reply keeps exactly the shape
     # it had before the worker could send one.
@@ -765,6 +792,88 @@ async def test_stream_remote_replies_forwards_reasoning_effort_only_when_selecte
     without = json.loads(fake.added[1][1]["payload"])["params"]
     assert with_it["reasoning_effort"] == "some-future-level"
     assert "reasoning_effort" not in without
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("saved_model", "saved_effort", "selected", "queued"), [
+    ("m", "low", None, "low"),
+    ("m", "low", "high", "high"),
+    ("other", "low", None, "absent"),
+    ("m", None, None, "absent"),
+])
+async def test_a_turn_that_names_no_effort_takes_the_one_saved_for_its_model(
+    monkeypatch, org_settings, saved_model, saved_effort, selected, queued,
+):
+    """As on desktop: the saved planning effort applies only while the saved
+    planning model is the one the turn runs, and the composer's pick wins."""
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    scope = TenantScope(org_mode=True, org_id="effort-saved", user_id="u1")
+    snapshot = UserSettings(planning_model=saved_model, planning_reasoning_effort=saved_effort)
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "effort-saved", reasoning_effort=selected)
+    assert params.get("reasoning_effort", "absent") == queued
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("saved", "queued"), [("low", "low"), (None, "absent")])
+async def test_a_stale_pick_the_model_no_longer_offers_falls_to_the_saved_effort(
+    monkeypatch, org_settings, saved, queued,
+):
+    """A task can still carry Max after its model dropped it. The pill then
+    names the saved effort, so the turn runs at it, not at the model's default."""
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    await _seed_org_catalog(monkeypatch, [{"id": "m", "reasoning_efforts": ["low", "high"]}])
+    scope = TenantScope(org_mode=True, org_id="o1", user_id="u1")
+    snapshot = UserSettings(planning_model="m", planning_reasoning_effort=saved)
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "o1", reasoning_effort="max")
+    assert params.get("reasoning_effort", "absent") == queued
+
+
+@pytest.mark.asyncio
+async def test_a_model_swapped_in_for_the_saved_one_does_not_take_its_effort(monkeypatch, org_settings):
+    """When the balance can't pay for the saved planning model, resolution
+    answers with another one; the effort chosen for the saved model stays behind."""
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    class _Swapped(UserSettings):
+        @property
+        def resolved_planning_model(self):
+            return "mindshub_air"
+
+    scope = TenantScope(org_mode=True, org_id="effort-swap", user_id="u1")
+    snapshot = _Swapped(planning_model="astra", planning_reasoning_effort="low")
+    with use_turn_settings(scope, snapshot):
+        fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+        monkeypatch.setattr(prod, "get_redis", lambda: fake)
+        monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+        monkeypatch.setattr(prod, "_mint_oauth_block", AsyncMock(return_value=None))
+        await _drain(prod.stream_remote_replies(
+            conversation_id="conv-1", org_id="effort-swap", user_id="u1", input_text="hi", model=None,
+        ))
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params["model"] == "mindshub_air"
+    assert "reasoning_effort" not in params
+
+
+@pytest.mark.asyncio
+async def test_a_saved_effort_the_model_no_longer_offers_is_left_out_of_the_job(
+    monkeypatch, org_settings,
+):
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    await _seed_org_catalog(monkeypatch, [{"id": "m", "reasoning_efforts": ["low", "high"]}])
+    scope = TenantScope(org_mode=True, org_id="o1", user_id="u1")
+    snapshot = UserSettings(planning_model="m", planning_reasoning_effort="max")
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "o1")
+    assert "reasoning_effort" not in params
 
 
 def _seed_org_catalog(monkeypatch, rows):
@@ -1657,6 +1766,83 @@ async def test_mint_llm_block_coding_model_override():
     settings = TurnQueueSettings(minds_base_url="https://x/v1", minds_coding_model="sonnet")
     block = await prod.mint_llm_block(org_id="o", user_id="u", correlation_id="c", settings=settings)
     assert block["coding_model"] == "sonnet"
+
+
+@pytest.mark.asyncio
+async def test_mint_llm_block_uses_the_callers_coding_model():
+    # The pod's coding calls and its summaries run on the caller's resolved coding model.
+    from cowork.common.settings.app_settings import TurnQueueSettings
+
+    settings = TurnQueueSettings(minds_base_url="https://x/v1", minds_coding_model="")
+    block = await prod.mint_llm_block(
+        org_id="o", user_id="u", correlation_id="c", settings=settings, coding_model="kimi",
+    )
+    assert block["coding_model"] == "kimi"
+
+
+@pytest.mark.asyncio
+async def test_the_deployment_override_beats_the_callers_coding_model():
+    from cowork.common.settings.app_settings import TurnQueueSettings
+
+    settings = TurnQueueSettings(minds_base_url="https://x/v1", minds_coding_model="sonnet")
+    block = await prod.mint_llm_block(
+        org_id="o", user_id="u", correlation_id="c", settings=settings, coding_model="kimi",
+    )
+    assert block["coding_model"] == "sonnet"
+
+
+@pytest.mark.parametrize(
+    ("provider", "zdr", "expected"),
+    [
+        # Without ZDR the pod keeps the free model, whatever the caller picked.
+        (Provider.MINDS_CLOUD, False, None),
+        (Provider.ANTHROPIC, False, None),
+        # ZDR blocks the free model: the caller's MindsHub coding model, else the first allowed one.
+        (Provider.MINDS_CLOUD, True, "glm"),
+        (Provider.ANTHROPIC, True, "kimi"),
+    ],
+)
+def test_the_pod_keeps_the_free_model_unless_zdr_blocks_it(provider, zdr, expected):
+    import json
+
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.common.settings.user_settings import UserSettings
+
+    user_settings = UserSettings(
+        coding_provider=provider,
+        coding_model="glm" if provider is Provider.MINDS_CLOUD else "claude-haiku-4-5-20251001",
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: not zdr, "kimi": True, "glm": True}),
+        minds_model_zdr_blocked=json.dumps([MINDS_FREE_MODEL] if zdr else []),
+    )
+    assert prod.turn_coding_model(user_settings) == expected
+    assert prod.turn_coding_model(None) is None
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected"),
+    [(Provider.MINDS_CLOUD, "glm"), (Provider.ANTHROPIC, "kimi")],
+)
+def test_the_orgs_zdr_answer_covers_a_saved_list_that_predates_it(provider, expected):
+    # ZDR was just turned on and the saved list still allows the free model.
+    import json
+    import time
+
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.services import mindshub_teams
+
+    user_settings = UserSettings(
+        coding_provider=provider,
+        coding_model="glm" if provider is Provider.MINDS_CLOUD else "claude-haiku-4-5-20251001",
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: True, "kimi": True, "glm": True}),
+        minds_model_zdr_blocked=json.dumps([]),
+    )
+    mindshub_teams._org_zdr_seen["org-zdr"] = (ZdrState.ON, time.monotonic())
+    try:
+        assert prod.turn_coding_model(user_settings, "org-zdr") == expected
+        assert prod.turn_coding_model(user_settings, "org-other") is None
+    finally:
+        mindshub_teams._org_zdr_seen.pop("org-zdr", None)
 
 
 @pytest.mark.asyncio
@@ -2804,7 +2990,12 @@ def browser_router(monkeypatch, org_deployment):
     when it was made; ``refuse`` makes the next one fail."""
     from cowork.common.settings import user_settings
     from cowork.common.settings.app_settings import get_app_settings
-    from cowork.services import browser
+    from cowork.services import browser, mindshub_zdr
+
+    async def _zdr_off(**kwargs):
+        return False
+
+    monkeypatch.setattr(mindshub_zdr, "browser_zdr_on", _zdr_off)
 
     monkeypatch.setenv("COWORK_BROWSER_ROUTER_URL", ROUTER)
     get_app_settings.cache_clear()
@@ -2838,6 +3029,26 @@ async def _web_turn(*, user_id="u1", project_id="proj-1"):
         conversation_id="conv-1", org_id="o1", user_id=user_id, input_text="hi", model="mindshub_air",
         workspace=workspace,
     ))
+
+
+@pytest.mark.asyncio
+async def test_under_zdr_a_web_turn_gets_no_browser_jev_would_drive(browser_router, monkeypatch):
+    """MindsHub refuses Jev under ZDR: the key is still scoped, to no session, and the job has no browser."""
+    from cowork.services import mindshub_zdr
+
+    asked = []
+
+    async def _zdr_on(**kwargs):
+        asked.append(kwargs["turn_key"])
+        return True
+
+    monkeypatch.setattr(mindshub_zdr, "browser_zdr_on", _zdr_on)
+    await _web_turn()
+
+    [(turn_key, config, _queued)] = browser_router.scoped
+    assert (turn_key, config) == ("mdb_turnkey", None)
+    assert "browser" not in json.loads(browser_router.fake.added[0][1]["payload"])["params"]
+    assert asked == ["mdb_turnkey"]
 
 
 @pytest.mark.asyncio
@@ -3021,9 +3232,101 @@ async def test_the_job_carries_the_organizations_jev_opt_out(monkeypatch, enable
     monkeypatch.setattr(prod, "get_redis", lambda: fake)
     monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
     await _drain(prod.stream_remote_replies(
-        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m", zdr=ZdrState.OFF))
 
     assert json.loads(fake.added[0][1]["payload"])["params"]["jev_decisions"] is enabled
+
+
+@pytest.mark.parametrize(("handed", "read", "sent"), [
+    (ZdrState.ON, None, False),
+    (ZdrState.OFF, None, True),
+    (None, ZdrState.ON, False),
+    (None, ZdrState.OFF, True),
+])
+@pytest.mark.asyncio
+async def test_zdr_keeps_the_pods_completion_check_and_classify_off_jev(monkeypatch, handed, read, sent):
+    # Under ZDR MindsHub refuses Jev, so neither asks it; the handler's answer is used, else it's read with the turn key.
+    from cowork.common.settings import user_settings
+    from cowork.services import mindshub_zdr
+
+    monkeypatch.setattr(
+        user_settings, "get_user_settings",
+        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id="", jev_decisions_enabled=True,
+                                      jev_classify_enabled=True),
+    )
+    asked = []
+
+    async def zdr_state_for(**kwargs):
+        asked.append(kwargs["turn_key"])
+        return read
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_for", zdr_state_for)
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    noted = []
+    await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m", zdr=handed,
+        note_zdr=noted.append))
+
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params["jev_decisions"] is sent
+    assert params["jev_classify"] is sent
+    assert params["web_search"] is sent
+    assert asked == ([] if handed is not None else ["mdb_turnkey"])
+    # The state the turn ran with is handed back for its push.
+    assert noted == [handed or read]
+
+
+@pytest.mark.parametrize(("read", "sent"), [
+    (ZdrState.ON, False), (ZdrState.OFF, True), (ZdrState.UNKNOWN, True), (RuntimeError("down"), True),
+])
+@pytest.mark.asyncio
+async def test_zdr_turns_off_the_pods_web_search_even_with_jev_opted_out(monkeypatch, read, sent):
+    # web_search() follows ZDR alone, so ZDR is read even when Jev is already off; only a known on turns it off.
+    from cowork.common.settings import user_settings
+    from cowork.services import mindshub_zdr
+
+    monkeypatch.setattr(
+        user_settings, "get_user_settings",
+        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id="",
+                                      jev_decisions_enabled=False, jev_classify_enabled=False),
+    )
+
+    async def zdr_state_for(**kwargs):
+        if isinstance(read, Exception):
+            raise read
+        return read
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_for", zdr_state_for)
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
+
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params["web_search"] is sent
+    assert params["jev_classify"] is False and params["jev_decisions"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_zdr_keeps_jev_off_but_web_search_on(monkeypatch):
+    from cowork.common.settings import user_settings
+
+    monkeypatch.setattr(
+        user_settings, "get_user_settings",
+        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id="",
+                                      jev_decisions_enabled=True, jev_classify_enabled=True),
+    )
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m", zdr=ZdrState.UNKNOWN))
+
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert (params["jev_decisions"], params["jev_classify"], params["web_search"]) == (False, False, True)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -3039,7 +3342,7 @@ async def test_the_job_carries_the_organizations_classify_switch(monkeypatch, en
     monkeypatch.setattr(prod, "get_redis", lambda: fake)
     monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
     await _drain(prod.stream_remote_replies(
-        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m", zdr=ZdrState.OFF))
 
     params = json.loads(fake.added[0][1]["payload"])["params"]
     assert params["jev_classify"] is enabled
@@ -3255,6 +3558,7 @@ async def test_only_a_scheduled_job_carries_excluded_labels(monkeypatch, schedul
         scheduled=scheduled, interactive=interactive,
     ))
     params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params.get("scheduled", False) is (scheduled and not interactive)
     assert params.get("scheduled_excluded_connectors") == expected
 
 
@@ -3336,3 +3640,60 @@ async def test_the_job_carries_the_inline_visuals_setting(monkeypatch, enabled, 
         conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
 
     assert json.loads(fake.added[0][1]["payload"])["params"]["inline_visuals"] is expected
+
+
+@pytest.mark.parametrize("enabled, expected", [(True, True), (False, False), (None, True)])
+async def test_the_job_carries_the_suggest_next_steps_setting(monkeypatch, enabled, expected):
+    """ENG-5349: proactive mode rides every turn, on unless the setting is off."""
+    from cowork.common.settings import user_settings
+
+    extra = {} if enabled is None else {"proactive_mode": enabled}
+    monkeypatch.setattr(
+        user_settings, "get_user_settings",
+        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id="", **extra),
+    )
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
+
+    assert json.loads(fake.added[0][1]["payload"])["params"]["proactive_mode"] is expected
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_the_job_carries_where_the_person_is_only_with_suggestions_on(monkeypatch, enabled):
+    """ENG-5349: with "Suggest next steps" on, the pod hears what the person has
+    done so far; off, nothing is read or sent."""
+    from cowork.common.settings import user_settings
+
+    monkeypatch.setattr(
+        user_settings, "get_user_settings",
+        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id="",
+                                      proactive_mode=enabled),
+    )
+    calls = []
+
+    async def fake_progress(scope, conversation_id, *, connectors_total=None, plan=None):
+        calls.append((conversation_id, connectors_total, plan))
+        return {"artifacts_total": 0, "schedules_total": 0, "connectors_total": connectors_total}
+
+    monkeypatch.setattr(prod, "user_progress", fake_progress)
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
+
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    if enabled:
+        assert calls == [("conv-1", 0, None)]
+        assert params["user_progress"] == {"artifacts_total": 0, "schedules_total": 0, "connectors_total": 0}
+    else:
+        assert calls == [] and "user_progress" not in params
+
+
+def test_a_connection_block_counts_its_connections():
+    assert prod._connection_count({"connections": [{}, {}]}) == 2
+    for empty in (None, {}, {"connections": None}, {"connections": "x"}, []):
+        assert prod._connection_count(empty) == 0
