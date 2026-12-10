@@ -15,7 +15,7 @@ import time
 import uuid
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple
+from typing import Any, TYPE_CHECKING, NamedTuple
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -41,6 +41,7 @@ from cowork.handlers.turn_errors import (
 )
 from cowork.coding.reasoning import advertised_levels
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills, turn_skills_wire
+from cowork.services.user_progress import user_progress
 from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url
 from cowork.db.scoped import TenantScope, scope_for_identity
 from cowork.db.units import run_db
@@ -469,6 +470,12 @@ async def _oauth_block_and_connector_key(*, org_id: str | None, user_id: str | N
         others = [c for c in connections if c.get("engine") not in mcp_engines]
         return ({**oauth_connections, "connections": others} if others else None), None
     return oauth_connections, connector_key
+
+
+def _connection_count(block: Any) -> int:
+    """How many connections a turn block lists (``{"connections": [...]}``), 0 for none."""
+    connections = block.get("connections") if isinstance(block, dict) else None
+    return len(connections) if isinstance(connections, list) else 0
 
 
 def _connectors_block(oauth_connections: dict | None, project_name: str | None = None) -> dict | None:
@@ -1646,6 +1653,16 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     # Chart blocks, inline artifacts and widgets (ENG-4684): the cowork UI
     # draws them, so on unless the agent setting turned them off (ENG-4904).
     inline_visuals = getattr(turn_settings, "inline_visuals", True) is not False
+    # "Suggest next steps" (ENG-5349): on unless the agent setting turned it off.
+    proactive_mode = getattr(turn_settings, "proactive_mode", True) is not False
+    # With it on, what the person has done so far: one DB unit, plus the
+    # connections this turn already listed. The plan needs the person's own
+    # MindsHub token, which a queued turn does not hold, so it is left out.
+    progress = await user_progress(
+        scope, conversation_id,
+        connectors_total=sum(_connection_count(block) for block in (
+            oauth_connections, datasource_block, custom_api_connections, custom_mcp_block)),
+    ) if proactive_mode else {}
     # A key shorter than the time-limited window comes from an auth that
     # refused that window (auth_keys._request_turn_key), so the turn runs
     # untimed: no "Keep going" ask the key couldn't outlive.
@@ -1672,6 +1689,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # The pod teaches inline charts and widgets only with a JSON true;
               # an older pod ignores the key.
               "inline_visuals": inline_visuals,
+              # An older pod ignores the key.
+              "proactive_mode": proactive_mode,
+              **({"user_progress": progress} if progress else {}),
               **({"connector_drafts": True} if offer_connector_drafts else {}),
               # The pod asks the app's preview to check its edits only when
               # this is a real true, and only an interactive turn keeps the

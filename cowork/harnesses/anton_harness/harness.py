@@ -58,6 +58,7 @@ from cowork.services.connectors.connections import service
 from cowork.services.connectors.notion_pages import describe_project_pages
 from cowork.services.conversation_folders import ConversationFolderService, folder_refusal
 from cowork.services.conversations import read_earlier_answers
+from cowork.services.user_progress import desktop_plan, user_progress
 from cowork.services.live_apps import (
     TurnLiveApps,
     current_live_app_launcher,
@@ -2398,6 +2399,16 @@ class AntonHarness:
                 None if comparison_side else live_app_host_for_turn(project_id=conversation.project.id)
             )
 
+            # "Suggest next steps" (ENG-5349): what the person has done so
+            # far, read only with the setting on. Never fails the turn; the
+            # plan gives up after a moment rather than hold it.
+            progress: dict = {}
+            if user.proactive_mode is not False:
+                progress = await user_progress(
+                    _units_scope(), conversation.id,
+                    connectors_total=len(vault_connections), plan=await desktop_plan(),
+                )
+
             deployment = identity_for_turn()
             deployment_kwargs = {} if deployment is None else {
                 "deployment_identity": deployment,
@@ -2468,6 +2479,10 @@ class AntonHarness:
                 # (ENG-4904). Dropped by an anton without the field, which
                 # still decides from `surface`.
                 **supported_kwargs(ChatSessionConfig, inline_visuals=user.inline_visuals is not False),
+                # "Suggest next steps" (ENG-5349): on unless the agent setting
+                # turned it off. Dropped by an anton without the fields.
+                **supported_kwargs(ChatSessionConfig, proactive_mode=user.proactive_mode is not False),
+                **supported_kwargs(ChatSessionConfig, user_progress=progress or None),
                 # The app's language (ENG-4149): one line in anton's prompt.
                 # Dropped by an anton without the field, which then answers
                 # in the user's language as it always has.
