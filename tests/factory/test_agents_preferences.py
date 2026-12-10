@@ -74,10 +74,9 @@ def test_every_harness_an_agent_row_holds_saves_as_the_filter(client, harness):
 @pytest.mark.parametrize("body", [
     {"sort": "name"},
     {"show_cost": True, "sort": "name"},
-    {"harness": "codex_tab"},
     {"show_cost": "yes"},
     {"work_item_id": ""},
-], ids=["unknown-field", "unknown-beside-known", "codex-tab", "string-toggle", "empty-work-item"])
+], ids=["unknown-field", "unknown-beside-known", "string-toggle", "empty-work-item"])
 def test_a_refused_patch_changes_nothing(client, body):
     desktop = client()
     try:

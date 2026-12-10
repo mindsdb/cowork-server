@@ -1,7 +1,8 @@
-"""The go check and its failure path, for a hosted Claude Code tab or a Codex engine session.
+"""The go check and its failure path, for a hosted tab or a Codex engine session.
 
-For a Claude Code tab, desktop main asks ``use_go`` whether a next-agent
-ask's go is recorded and unused, and launches only on its yes. For a Codex
+For a hosted tab, Claude Code's or Codex's (``codex_tab``), desktop main asks
+``use_go`` whether a next-agent ask's go is recorded and unused, and launches
+only on its yes. For a Codex
 engine session, ``engine_launch.launch_engine`` runs the same check through
 ``approved_launch`` and ``use_go_in_transaction`` before the engine task
 starts. The yes is one write: it marks the go used for the new session, joins
@@ -9,13 +10,13 @@ the session to the work item and saves the exact start line there, and
 appends ``session.launching``. A hand-off's yes in a hosted tab reserves the
 click instead, and its work item advances when desktop main registers the
 spawned process (``hosted_tabs.record_spawned``). The project's coordinator
-works on no work item and runs only on Claude Code, so its yes joins none.
-For a Claude Code tab, desktop main then registers the session's tokens
-against that event's ``seq``.
+works on no work item and runs in a hosted tab, so its yes joins none.
+For a hosted tab, desktop main then registers the session's tokens against
+that event's ``seq``.
 
 When a step after the yes fails, ``fail_launch`` ends that launch with
 ``session.ended`` and reopens the ask for a fresh click. Desktop main calls
-it for a Claude Code tab through the launch-failed route, and
+it for a hosted tab through the launch-failed route, and
 ``engine_launch`` calls it with harness ``codex_engine`` when a Codex task
 fails to start. The work item keeps the join, and a retried go on an
 in-progress work item joins again and saves its start line under the same
@@ -25,6 +26,7 @@ coordinator's start card opens a fresh one on each Start.
 
 import sys
 import time
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Literal, NamedTuple
 
@@ -36,6 +38,7 @@ from cowork.factory.ask_records import Proposal, proposal_of
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
     GO_CHECK_BUDGET_SECONDS,
+    HOSTED_HARNESSES,
     GoCheckAnswer,
     GoCheckRequest,
     GoRefusal,
@@ -43,6 +46,7 @@ from cowork.factory.contract import (
     PluginSkill,
     SideloadAnswer,
     StartHarness,
+    start_launch_mode,
 )
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
@@ -89,11 +93,6 @@ from cowork.factory.work_items import (
 )
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 from cowork.services.skills import BUILTIN_SKILLS_DIR
-
-#: The harness and launch mode this build launches in a hosted tab.
-HOSTED_HARNESS = "claude_code"
-HOSTED_LAUNCH_MODE = "own_login"
-
 
 class GoRefused(Exception):
     """The go check's no. ``detail`` is the contract's ``GoRefusal``, or
@@ -332,13 +331,15 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
     if row.go_by == "auto" and not auto_may_start(pick=pick):
         raise GoRefused(status_code=409, detail="go_auto_own_login")
     # The go's pick names the harness the request launches: Claude Code with
-    # the user's own login, or a Codex engine session with no launch mode. The
-    # coordinator launches on Claude Code and on no work item, and every other
-    # agent joins one.
-    supported_mode = HOSTED_LAUNCH_MODE if request.harness == HOSTED_HARNESS else None
+    # the user's own login, a Codex tab on the user's own Codex sign-in, or a
+    # Codex engine session; neither Codex path has a launch mode. The
+    # coordinator launches in a hosted tab and on no work item, and every
+    # other agent joins one.
     coordinator = pick.flow_agent == "coordinator"
-    if (pick.harness != request.harness or pick.launch_mode != supported_mode
-            or coordinator != (row.work_item_id is None) or (coordinator and pick.harness != HOSTED_HARNESS)):
+    # Only a Codex tab opens Codex's trust step before its agent starts.
+    if (pick.harness != request.harness or pick.launch_mode != start_launch_mode(harness=request.harness)
+            or coordinator != (row.work_item_id is None) or (coordinator and pick.harness not in HOSTED_HARNESSES)
+            or (request.trust_step and pick.harness != "codex_tab")):
         raise GoRefused(status_code=409, detail="go_unsupported")
     if _session_has_launched(session=session, session_id=request.session_id):
         raise GoRefused(status_code=409, detail="session_launched")
@@ -428,7 +429,7 @@ def use_go_in_transaction(
     # leaving the predecessor in charge until the desktop confirms the spawn.
     # The coordinator joins no work item.
     row.launch_session_id = request.session_id
-    if row.handoff is None or pick.harness != HOSTED_HARNESS:
+    if row.handoff is None or pick.harness not in HOSTED_HARNESSES:
         row.go_used_at = datetime.now(UTC)
         if work_item is not None:
             _join(session=session, row=row, work_item=work_item, pick=pick, session_id=request.session_id)
@@ -443,16 +444,16 @@ def use_go_in_transaction(
     approved = HarnessPick.model_validate(pick.model_dump())
     launched_pick = approved
     # The effort the user's shell exports overrides the pick on every Claude Code launch, the coordinator's included.
-    if pick.harness == HOSTED_HARNESS and request.shell_effort_override:
+    if pick.harness == "claude_code" and request.shell_effort_override:
         launched_pick = approved.model_copy(update={"effort": request.shell_effort_override})
     data = SessionLaunchingData(
         name=name, flow_agent=pick.flow_agent, launch_mode=pick.launch_mode, model=pick.model,
         effort=launched_pick.effort, ultracode=pick.ultracode, mode=pick.mode,
-        telemetry=request.telemetry if pick.harness == HOSTED_HARNESS else None,
+        telemetry=request.telemetry if pick.harness in HOSTED_HARNESSES else None,
         launch=launch_pick(launched=launched_pick, approved=approved, prefill=prefill, prefill_source=prefill_source,
                            by_auto=row.go_by == "auto"),
         started_by=_started_by(row=row, flow_agent=pick.flow_agent), update_page_id=row.update_page_id,
-        harness_version=request.harness_version, attempt=attempt, redo_of=redo_of,
+        harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, trust_step=request.trust_step,
     )
     launched = append_in_transaction(session=session, event=SessionLaunching(
         user_id=row.user_id, project_id=row.project_id, session_id=request.session_id,
@@ -462,10 +463,12 @@ def use_go_in_transaction(
         session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
         model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
-        permission_mode=pick.permission_mode, start_line=row.go_start_line, memory_md=memory_md,
+        permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=row.go_start_line,
+        memory_md=memory_md,
+        # Only Claude Code loads the session's plugin, so a Codex tab gets no skills here.
         plugin_skills=(
             plugin_skills(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent)
-            if pick.harness == HOSTED_HARNESS else []
+            if pick.harness == "claude_code" else []
         ),
         sideload_locked=sideload_locked(session=session, user_id=row.user_id),
     )
@@ -499,7 +502,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
     Prepare the shim and memory first. Reading the approved bundle inside the
     transaction keeps a failed plugin read from consuming the go.
     """
-    if request.harness != HOSTED_HARNESS:
+    if request.harness not in HOSTED_HARNESSES:
         raise GoRefused(status_code=409, detail="go_unsupported")
     started = time.monotonic()
     try:
@@ -521,10 +524,13 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
 
 def fail_launch(
     *, db_uri: str, session_id: str, reason: LaunchFailedReason, ask_id: str | None = None,
-    expected_opened_seq: int | None = None, harness: StartHarness = "claude_code",
+    expected_opened_seq: int | None = None, harnesses: Collection[StartHarness] = HOSTED_HARNESSES,
 ) -> None:
     """Cancel an attempt once, including a check still queued when desktop timed out. The go's ask reopens
-    for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one."""
+    for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one.
+
+    ``harnesses`` names the harnesses the caller launches: the launch-failed route's hosted tabs by default,
+    and the Codex engine for ``engine_launch``. A launch of any other harness is not the caller's to end."""
     with write_transaction(db_uri=db_uri) as db:
         prior = db.get(FactoryLaunchCancellation, session_id)
         if prior is not None:
@@ -539,7 +545,7 @@ def fail_launch(
                 raise LaunchNotFound(session_id)
             launch = active_launch_in_transaction(session=db, session_id=session_id)
             process_recorded = db.get(FactoryHostedTab, session_id) or db.get(FactoryHostedExit, session_id)
-            if launch is None or launch.harness != harness or process_recorded is not None:
+            if launch is None or launch.harness not in harnesses or process_recorded is not None:
                 raise LaunchNotFound(session_id)
             if go.handoff is not None:
                 from cowork.factory.handoffs import current_flow_session
@@ -568,7 +574,7 @@ def fail_launch(
             # The check may be queued, or its transport may never have reached us.
             # Bind the cancellation to its attempt before any later check may commit.
             go = db.get(AskRow, ask_id)
-            if go is None or go.kind != "next_agent" or (go.go_pick and go.go_pick.get("harness") != harness):
+            if go is None or go.kind != "next_agent" or (go.go_pick and go.go_pick.get("harness") not in harnesses):
                 raise LaunchNotFound(session_id)
         else:
             raise LaunchNotFound(session_id)

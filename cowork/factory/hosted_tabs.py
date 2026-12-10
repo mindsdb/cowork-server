@@ -1,12 +1,13 @@
 """Persist the lifecycle of the desktop process separately from its terminal's visibility."""
 
+import re
 from datetime import UTC, datetime
 
 from sqlmodel import Session, col, select
 
 from cowork.factory import branch_worktrees
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
-from cowork.factory.contract import HostedTabExit, HostedTabSpawned
+from cowork.factory.contract import HOSTED_HARNESSES, SESSION_ID_PATTERN, HostedTabExit, HostedTabSpawned
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     AdapterDegraded, AdapterDegradedData, Failed, FailedData, Interrupted, InterruptedData, ReasonData, SessionEnded,
@@ -18,7 +19,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
-    after_launch, ended_by_user_in_transaction, launch_for_sequence, session_boundary,
+    after_launch, ended_by_user_in_transaction, launch_for_sequence, opened_the_trust_step, session_boundary,
 )
 from cowork.factory.session_rows import finish_managed_hook_gap
 from cowork.factory.session_state import SessionProjection
@@ -36,9 +37,14 @@ class LaunchEnded(HostedTabNotFound):
     """The user's End agent already ended this launch, so no process may register for it."""
 
 
+class SessionIdMissing(ValueError):
+    """A Claude Code spawn named no v4 session id: a restore resumes it with ``--resume``, so its row needs one.
+    Only a Codex tab registers with no id, before its first one reaches Cowork, or with a Codex conversation id."""
+
+
 def _launch(*, db: Session, session_id: str, expected_seq: int | None) -> FactoryEventRow:
     launch = launch_for_sequence(session=db, session_id=session_id, expected_seq=expected_seq)
-    if launch is None or launch.harness not in ("claude_code", "codex_tab") or db.get(FactoryLaunchCancellation, session_id):
+    if launch is None or launch.harness not in HOSTED_HARNESSES or db.get(FactoryLaunchCancellation, session_id):
         raise HostedTabNotFound(session_id)
     return launch
 
@@ -65,6 +71,10 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
     published_start = False
     with write_transaction(db_uri=db_uri) as db:
         launch = _launch(db=db, session_id=session_id, expected_seq=expected_seq)
+        if launch.harness == "claude_code" and (
+            spawned.harness_session_id is None or not re.fullmatch(SESSION_ID_PATTERN, spawned.harness_session_id)
+        ):
+            raise SessionIdMissing(session_id)
         if ended_by_user_in_transaction(session=db, launch=launch):
             raise LaunchEnded(session_id)
         receipt = db.get(FactoryHostedExit, session_id)
@@ -192,16 +202,20 @@ def _releases(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExi
     """Whether this exit ends the session's hold on its branch folders and its ports.
 
     End agent is the agent's end, even when its exit posts while Cowork
-    quits. Otherwise a quit keeps them for the restore. A Claude Code process
-    that ends alone with a code other than 0, or with none, keeps them for
-    Resume, as the desktop's page offers it; exit 0 is the agent's end.
+    quits. Otherwise a quit keeps them for the restore. A hosted process,
+    Claude Code's or Codex's, that ends alone with a code other than 0, or
+    with none, keeps them for Resume, as the desktop's page offers it; exit 0
+    is the agent's end.
     """
     if ended_by_user_in_transaction(session=db, launch=launch):
         return True
     if receipt.quitting:
         return False
-    if launch.harness != "claude_code":
+    if launch.harness not in HOSTED_HARNESSES:
         return True
+    if opened_the_trust_step(launch=launch):
+        # The user's Start again after Codex's trust step runs the agent on them.
+        return False
     return receipt.exit_code == 0
 
 
@@ -274,11 +288,15 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
         event = Interrupted(**scope, data=InterruptedData(exit_code=receipt.exit_code))
     else:
         # A process that never reached the harness (for example a declined
-        # trust prompt) also failed to start even if its CLI returned zero.
-        observed = reseeded or db.exec(events.where(
+        # trust prompt) also failed to start even if its CLI returned zero. A
+        # Codex tab reports no event to Cowork yet, so only its exit code says
+        # whether it failed.
+        observed = reseeded or launch.harness == "codex_tab" or db.exec(events.where(
             col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
         ).limit(1)).first() is not None
-        if receipt.exit_code != 0 or (last_end is None and hook_end is None and not observed):
+        # The trust step's exit, whatever its code, leaves the agent Stopped for Start again.
+        failed = receipt.exit_code != 0 or (last_end is None and hook_end is None and not observed)
+        if failed and not opened_the_trust_step(launch=launch):
             append_in_transaction(session=db, event=Failed(**scope, data=FailedData(
                 reason="process_exit", exit_code=receipt.exit_code,
             )))

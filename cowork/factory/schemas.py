@@ -13,7 +13,7 @@ from cowork.factory.work_item_contracts import WorkItem
 #: it relies on any other factory route. cowork's
 #: src/renderer/cowork/factory/factoryVersion.js mirrors the route's path and
 #: the ``factory_api_version`` field.
-FACTORY_API_VERSION = 33
+FACTORY_API_VERSION = 34
 
 #: The longest branch name ``FactoryVersion`` carries, in code points as
 #: Python's ``len()`` counts them; ``cowork.factory.checkout`` answers no branch
@@ -67,6 +67,22 @@ class SnapshotWorkItem(WorkItem):
     #: agents', or of its creation or the user's last change to a field in
     #: ``INBOX_USER_FIELDS``; 0 when no such event is left.
     changed_seq: NonNegativeInt
+
+
+class SnapshotSessionRow(SessionRow):
+    """An Agents row as the snapshot carries it, with whether its newest launch still owes the agent its go's
+    start line."""
+
+    #: The newest launch, the one ``launch_seq`` names, owes the agent its go's
+    #: start line (``session_launches.owes_start_line``): it opened a Codex
+    #: tab's trust step, as ``trust_step`` says, or it is a Start again that no
+    #: process registered on. The trust step's own exit leaves such a row
+    #: Stopped, and a Start again whose start failed leaves it Failed; in both
+    #: the group is ``stopped``, and the relaunch accepts Start again on
+    #: ``launch_seq``. End agent leaves the flag as it was and moves the row to
+    #: Done (group ``ended``), and the relaunch then refuses Start again.
+    #: False on every other row.
+    owes_start_line: bool
 
 
 class SessionCost(BaseModel):
@@ -133,7 +149,7 @@ class FactoryState(BaseModel):
     #: and ``withdrawal_reason``. A window that loads after the relaunch never
     #: saw the close's event, so this list is how it shows the card closed.
     recent_restarted_asks: list[OpenAsk] = Field(default_factory=list)
-    sessions: list[SessionRow] = Field(default_factory=list)
+    sessions: list[SnapshotSessionRow] = Field(default_factory=list)
     #: The signed-in owner's work items, open and closed, in number order;
     #: empty when no owner is signed in.
     work_items: list[SnapshotWorkItem] = Field(default_factory=list)

@@ -146,7 +146,7 @@ class SessionLaunchingData(EventData):
     redo_of: str | None = None
     #: The session this one continues from its resume card.
     continues: str | None = None
-    #: Claude Code only: whether the launcher wrote Cowork's telemetry block
+    #: Hosted tabs only: whether the launcher wrote Cowork's telemetry block
     #: (``cowork``) or left it out because the user already exports telemetry
     #: (``user_exporter``). The choice only, never a variable's value or an
     #: endpoint. ``None`` from a launcher that records no choice.
@@ -154,8 +154,14 @@ class SessionLaunchingData(EventData):
     #: Set on a launch that starts an agent's process again on its recorded
     #: conversation (``cowork.factory.relaunch``), which opens with no start
     #: line, so its first ``session.started`` leaves the agent idle, or at a
-    #: usage limit that has not reset yet.
+    #: usage limit that has not reset yet. ``start_again`` is the exception:
+    #: it starts a Codex tab's agent after its trust step with its go's start
+    #: line.
     relaunch: RelaunchIntent | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Codex tab only: the launch opened Codex's trust step, with Cowork's
+    #: hook definitions and no start line. Left out of the stored data when
+    #: False, so every other launch stores the keys it always did.
+    trust_step: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _only_a_library_update_names_its_page(self) -> SessionLaunchingData:

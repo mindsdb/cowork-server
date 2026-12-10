@@ -1,6 +1,6 @@
-"""Desktop main's routes for a hosted Claude Code launch: the checks before
-it, the go check, a failed launch, the tab's row, an agent's end, and the
-restorable list and relaunch that bring an agent's process back.
+"""Desktop main's routes for a hosted launch, Claude Code's or a Codex tab's: the
+checks before it, the go check, a failed launch, the tab's row, an agent's end,
+and the restorable list and relaunch that bring an agent's process back.
 
 Only desktop main calls these, from its own fetches. Each takes the loopback
 desktop guard, the single-user guard, the bearer token, which
@@ -55,7 +55,9 @@ from cowork.factory.stop_commands import (
     NoSuchAgent, StaleObservation, StopBatch, StopObservation, StopRequest, observe_stop, request_stops,
 )
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
-from cowork.factory.hosted_tabs import HostedTabNotFound, LaunchEnded, record_exit, record_spawned, set_visibility
+from cowork.factory.hosted_tabs import (
+    HostedTabNotFound, LaunchEnded, SessionIdMissing, record_exit, record_spawned, set_visibility,
+)
 from cowork.factory.launches import (
     CheckoutChanged, GoRefused, LaunchNotFound, PermissionChanged, fail_launch, read_sideload, refresh_changed_checkout,
     reinstall_mcp_shim_if_missing, reopen_changed_permission, use_go,
@@ -169,6 +171,7 @@ def launch_failed(session_id: SessionIdText, body: LaunchFailedRequest, db_uri: 
         "launch_ended: the user ended this launch with End agent; "
         "launch_not_found: the session has no hosted launch to record the tab against"
     )},
+    422: {"description": "harness_session_id_required: a Claude Code spawn named no v4 session id"},
 })
 def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: RegistrationStore,
                    launch_seq: LaunchSequence = None) -> Response:
@@ -180,6 +183,8 @@ def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: Re
         raise HTTPException(status_code=404, detail="launch_ended") from None
     except HostedTabNotFound:
         raise HTTPException(status_code=404, detail="launch_not_found") from None
+    except SessionIdMissing:
+        raise HTTPException(status_code=422, detail="harness_session_id_required") from None
     return Response(status_code=204)
 
 
@@ -259,7 +264,7 @@ def sideload(db_uri: RegistrationStore, project_id: str | None = None) -> Sidelo
 
 @router.get(factory_route(HOSTED_TABS_RESTORABLE_PATH), response_model=RestorableTabs)
 def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
-    """The signed-in account's hosted Claude Code agents that desktop main's start relaunches."""
+    """The signed-in account's hosted agents, on Claude Code or Codex, that desktop main's start relaunches."""
     return restorable_tabs(db_uri=db_uri, owner=_owner())
 
 
@@ -268,8 +273,8 @@ def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
         "session_not_found: no launcher launch and no agent row for the session in the signed-in account"
     )},
     409: {"description": (
-        "relaunch_unsupported, launch_cancelled, not_restorable, not_resumable, not_reopenable, branch_not_held or "
-        "conversation_unknown; nothing was written"
+        "relaunch_unsupported, launch_cancelled, not_restorable, not_resumable, not_reopenable, not_startable_again, "
+        "branch_not_held or conversation_unknown; nothing was written"
     )},
     412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},
     503: {"description": (
@@ -279,7 +284,8 @@ def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
 })
 def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, db_uri: RegistrationStore,
                         launch_seq: LaunchSequence = None) -> RelaunchAnswer:
-    """Record a new launch of the agent on its recorded conversation, and answer how to start its process."""
+    """Record a new launch of the agent on its recorded conversation, or with its go's start line after a Codex
+    tab's trust step, and answer how to start its process."""
     try:
         return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq)
     except RelaunchRefused as refusal:

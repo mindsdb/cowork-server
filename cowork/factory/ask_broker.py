@@ -20,7 +20,7 @@ from sqlalchemy import and_, or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_answers import AskError, WindowAnswer, invalid_answer, prepare_opening, validate_answer
-from cowork.factory.contract import AnswerRefusal, EngineWithdrawal
+from cowork.factory.contract import HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal
 from cowork.factory.ask_records import (
     Ask, AskOpenedData, Harness, HookMatch, OpenAsk, Proposal, ask_from_row, ask_row,
 )
@@ -262,7 +262,7 @@ def return_to_tab_in_transaction(*, session: Session, row: AskRow, at: datetime)
 def _lose_hold(*, session: Session, row: AskRow) -> None:
     # A tab keeps its own prompt, and a Codex engine keeps its own card in the
     # agent's Chat, which the engine's next record closes.
-    tab_keeps_prompt = row.harness in ("claude_code", "codex_tab") and not (row.source == "mcp" and row.kind == "question")
+    tab_keeps_prompt = row.harness in HOSTED_HARNESSES and not (row.source == "mcp" and row.kind == "question")
     if tab_keeps_prompt or (row.harness == "codex_engine" and row.source == "engine"):
         tab_only_in_transaction(session=session, row=row)
     else:

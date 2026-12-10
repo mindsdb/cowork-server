@@ -16,7 +16,7 @@ from cowork.coding.reasoning import advertised_levels
 from cowork.common.settings.user_settings import Provider, inference_api_key_str
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.ask_records import Harness
-from cowork.factory.contract import MODEL_ID_PATTERN, ClaudeStartEffort, StartHarness
+from cowork.factory.contract import MODEL_ID_PATTERN, ClaudeStartEffort, CodexEffort, StartHarness, start_launch_mode
 from cowork.factory.events import HarnessPick
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS, DefaultFamily, KindOfWorkPick, KindPickWrite, StartPrefill
 from cowork.factory.models import KindOfWorkRow, KindOfWorkSeedRow, UserDefaultPickRow
@@ -28,8 +28,10 @@ from cowork.services.settings import SettingService
 
 logger = logging.getLogger(__name__)
 
+#: The default-pick family each harness's start reads. Mirrored in cowork's
+#: DEFAULT_FAMILY (src/shared/factory-contract.ts).
 _DEFAULT_FAMILY: dict[Harness, DefaultFamily] = {
-    "claude_code": "claude_code", "codex_engine": "codex", "codex_tab": "codex", "anton": "anton",
+    "claude_code": "claude_code", "codex_engine": "codex", "codex_tab": "codex_tab", "anton": "anton",
 }
 
 
@@ -163,6 +165,8 @@ def resolve_start_prefill(
             return pick.launch_mode == "own_login" and (pick.effort is None or pick.effort in get_args(ClaudeStartEffort))
         if pick.harness == "codex_engine" and not engine_efforts.offers(pick.model, pick.effort):
             return False
+        if pick.harness == "codex_tab" and pick.effort is not None and pick.effort not in get_args(CodexEffort):
+            return False
         return pick.launch_mode is None and not pick.ultracode
 
     rows = list_kind_of_work(session=session, owner=owner, project_id=project_id, work_kind=work_kind)
@@ -193,11 +197,11 @@ def resolve_start_prefill(
     if default is None:
         stored = session.get(UserDefaultPickRow, (owner, _DEFAULT_FAMILY[selected]))
         if stored is not None and (stored.model is not None or stored.effort is not None or stored.ultracode):
-            candidate = HarnessPick(harness=selected, launch_mode="own_login" if selected == "claude_code" else None,
+            candidate = HarnessPick(harness=selected, launch_mode=start_launch_mode(harness=selected),
                                     model=stored.model, effort=stored.effort, ultracode=stored.ultracode, mode="manual")
             if available(candidate):
                 default = candidate
     if default is not None:
         return StartPrefill(prefill=default.model_copy(update={"mode": "manual"}), prefill_source="user_default")
-    pick = HarnessPick(harness=selected, launch_mode="own_login" if selected == "claude_code" else None, mode="manual")
+    pick = HarnessPick(harness=selected, launch_mode=start_launch_mode(harness=selected), mode="manual")
     return StartPrefill(prefill=pick, prefill_source="harness_default")

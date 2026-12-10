@@ -11,20 +11,25 @@ from sqlmodel import Session, col, select
 from cowork.capability_tokens import SessionScope
 from cowork.factory.ask_answers import prepare_opening
 from cowork.factory.ask_broker import finish_in_transaction, record_opening_in_transaction
-from cowork.factory.ask_records import Ask, Handoff, Proposal, ProposedPart, ask_from_row
-from cowork.factory.contract import LaunchFailedReason
-from cowork.factory.events import EventSource, SessionEnded
+from cowork.factory.ask_records import Ask, Handoff, Harness, Proposal, ProposedPart, ask_from_row
+from cowork.factory.contract import LaunchFailedReason, StartHarness
+from cowork.factory.events import END_AGENT_REASON, EventSource, SessionEnded
 from cowork.factory.first_start import first_start_row, update_page_instruction
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.library_update import update_page_of
 from cowork.factory.mindshub_reads import mark_read_due
 from cowork.factory.models import (
-    AskRow, FactoryEventRow, FactoryLaunchCancellation, FactoryWorkItemRow, LibraryPageRow, PageVersionRow,
+    AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactoryWorkItemRow, LibraryPageRow,
+    PageVersionRow,
 )
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import active_launch_in_transaction, last_launch_state_in_transaction, session_boundary
-from cowork.factory.starter_skills import START_WORK_APPROVAL_TOOL, approval_instruction, skills_instruction
+from cowork.factory.session_launches import (
+    active_launch_in_transaction, last_launch_state_in_transaction, owes_start_line, session_boundary,
+)
+from cowork.factory.starter_skills import (
+    START_WORK_APPROVAL_TOOL, approval_instruction, factory_skills_reach, skills_instruction,
+)
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, work_item_row_id
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, report_agent_step
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -42,11 +47,15 @@ class HandoffError(ValueError):
         return f"{self}: {self.hint}" if self.hint else str(self)
 
 
-START_WORK_SIGN_OFF_HINT = (
-    f"Start work's approval is not a step_done sign-off. Call {START_WORK_APPROVAL_TOOL} with the draft and the "
-    "choices Approve or Revise, and wait for the answer, as the start-work skill's Your sign-off step says. "
-    "step_done(agent_step=\"sign_off\") with no summary still reports the step."
-)
+def start_work_sign_off_hint(harness: Harness) -> str:
+    """What a Start work agent on ``harness`` does instead of a step_done sign-off. It points to the start-work
+    skill only where that skill reaches."""
+    skill = ", as the start-work skill's Your sign-off step says" if factory_skills_reach(harness) else ""
+    return (
+        f"Start work's approval is not a step_done sign-off. Call {START_WORK_APPROVAL_TOOL} with the draft and the "
+        f"choices Approve or Revise, and wait for the answer{skill}. "
+        "step_done(agent_step=\"sign_off\") with no summary still reports the step."
+    )
 
 
 class StepDoneInput(BaseModel):
@@ -188,24 +197,52 @@ def _report_written(*, session: Session, item: WorkItem, subject_session_id: str
     ).limit(1)).first() is not None
 
 
+def _start_line_head(*, item: WorkItem, next_agent: FlowAgent, harness: Harness, update_page_id: str | None) -> str:
+    """The sidecar's own words that open a hand-off's start line on ``harness``. A note follows on its own line."""
+    kind = item.work_kind
+    if kind is None:
+        raise HandoffError("invalid_argument")
+    skills = skills_instruction(kind, next_agent, harness=harness)
+    head = (
+        f"{FLOW_AGENT_LABELS[next_agent]} on work item {item.number} ({kind.replace('_', ' ')}). "
+        f"Read it with work_item_get for {item.id}" + (f", and {skills}." if skills else ".")
+    )
+    if update_page_id:
+        head += f" Then {update_page_instruction(update_page_id)}"
+    return head + approval_instruction(next_agent, harness=harness)
+
+
+def start_line_for_harness(
+    *, start_line: str, item: WorkItem, next_agent: FlowAgent, update_page_id: str | None, proposed: Harness,
+    picked: Harness,
+) -> str:
+    """A hand-off go's start line on the harness the user picked. The card already puts the picked harness's
+    opening words in place (``Proposal.start_line_heads``), so its line passes unchanged. A line that still opens
+    with the words for the proposal's harness names skills that may not reach ``picked``, so those words are
+    rebuilt for ``picked``, and the rest of the line, the note and any edit after those words, stays. A line
+    whose opening words the user edited stays as written."""
+    head = _start_line_head(item=item, next_agent=next_agent, harness=proposed, update_page_id=update_page_id)
+    if picked == proposed or not start_line.startswith(head):
+        return start_line
+    rebuilt = _start_line_head(item=item, next_agent=next_agent, harness=picked, update_page_id=update_page_id)
+    return rebuilt + start_line.removeprefix(head)
+
+
 def _proposal(
     *, item: WorkItem, next_agent: FlowAgent, note: str | None, opening: StartPrefill, update_page_id: str | None,
 ) -> Proposal:
     kind = item.work_kind
     if kind is None:
         raise HandoffError("invalid_argument")
-    start_line = (
-        f"{FLOW_AGENT_LABELS[next_agent]} on work item {item.number} ({kind.replace('_', ' ')}). "
-        f"Read it with work_item_get for {item.id}, and {skills_instruction(kind, next_agent)}."
-    )
-    if update_page_id:
-        start_line += f" Then {update_page_instruction(update_page_id)}"
-    start_line += approval_instruction(next_agent)
+    start_line = _start_line_head(item=item, next_agent=next_agent, harness=opening.prefill.harness,
+                                  update_page_id=update_page_id)
     if note:
         start_line += "\n" + note
+    heads = {harness: _start_line_head(item=item, next_agent=next_agent, harness=harness, update_page_id=update_page_id)
+             for harness in get_args(StartHarness)}
     return Proposal(
         flow_agent=next_agent, work_item_id=item.id, work_kind=kind, start_line=start_line,
-        repositories=item.repositories, branch=item.branch, working_folder="",
+        repositories=item.repositories, branch=item.branch, working_folder="", start_line_heads=heads,
         **opening.prefill.model_dump(exclude={"mode"}),
     )
 
@@ -277,10 +314,12 @@ def open_next_in_transaction(
     )
 
 
-def _check_sign_off(item: WorkItem) -> None:
+def _check_sign_off(item: WorkItem, *, harness: Harness | None = None) -> None:
+    """``harness`` is the calling agent's, whose refusal says what to do instead. The window's route passes none,
+    since it shows only the bare code."""
     # Start work's approval is its ask_user Approve or Revise ask, and creating a ticket has its own.
     if item.flow_step == "start_work":
-        raise HandoffError("invalid_argument", hint=START_WORK_SIGN_OFF_HINT)
+        raise HandoffError("invalid_argument", hint=start_work_sign_off_hint(harness) if harness else None)
     if item.flow_step not in {"build", "debug", "review", "pr_review"}:
         raise HandoffError("invalid_argument")
 
@@ -429,7 +468,7 @@ def _submit(
             raise HandoffError("invalid_argument")
         kind = "next" if target else "final"
     elif args.agent_step == "sign_off":
-        _check_sign_off(item)
+        _check_sign_off(item, harness=scope.harness)
         target = None
         kind = "sign_off"
     else:
@@ -509,6 +548,13 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
         return
     subject = last_launch_state_in_transaction(session=session, session_id=event.session_id)
     if not subject or subject[0].harness != event.harness or subject[0].data["flow_agent"] != item.flow_step:
+        return
+    users_end = event.source == "launcher" and event.data.reason == END_AGENT_REASON
+    if not users_end and owes_start_line(launch=subject[0], tab=session.get(FactoryHostedTab, event.session_id)):
+        # No agent ran yet: Codex's trust step sends no start line, and a Start again that no process registered
+        # on started nothing. The user's Start again starts this agent, and an ended card's Run again would start
+        # a second one beside it. End agent rules Start again out, so it opens the ended card, whose Run again
+        # runs the step again on any harness.
         return
     asks = _subject_asks(item=item, subject_session_id=event.session_id)
     for gate in session.exec(asks).all():

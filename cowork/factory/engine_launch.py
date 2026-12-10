@@ -78,14 +78,14 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         nonlocal answer
         if answer is not None:
             fail_launch(db_uri=db_uri, session_id=request.session_id, reason="spawn_failed",
-                        ask_id=request.ask_id, harness="codex_engine")
+                        ask_id=request.ask_id, harnesses=("codex_engine",))
             answer = None
 
     with session_worktree_lock(request.session_id), writer_lock(db_uri=db_uri):
         check_deadline()
         with read_transaction(db_uri=db_uri) as session:
             row, pick, item = approved_launch(session=session, request=request)
-            # Only the coordinator launches on no work item, and it runs on Claude Code.
+            # Only the coordinator launches on no work item, and it runs in a hosted tab.
             assert item is not None
             skill_names = starter_skill_names(item.work_kind, pick.flow_agent)
             try:
@@ -165,7 +165,7 @@ def recover_unprepared_engine_launch(*, db_uri: str, session_id: str, pending: b
             ask_id = db.exec(select(AskRow.ask_id).where(AskRow.launch_session_id == session_id)).first()
             cancelled = db.get(FactoryLaunchCancellation, session_id) is not None
         if active and ask_id is not None:
-            fail_launch(db_uri=db_uri, session_id=session_id, reason="spawn_failed", ask_id=ask_id, harness="codex_engine")
+            fail_launch(db_uri=db_uri, session_id=session_id, reason="spawn_failed", ask_id=ask_id, harnesses=("codex_engine",))
         elif not cancelled:
             return False
     # A reopened ask gets a fresh session ID. Release the old folders after

@@ -791,7 +791,7 @@ TRIGGERS = ("turn_end", "stop", "end", "process_exit", "process_failed", "handof
 ANTON_TRIGGERS = {"failed_mid_turn", "interrupted_mid_turn", "ended_after_handoff"}
 #: The harnesses Factory keeps no agent state for (``session_state.AgentHarness``), so
 #: Stop and End agent refuse them, and only their own events report a stop or an end.
-UNPROJECTED = {"codex_tab"}
+UNPROJECTED: set[str] = set()
 
 
 def _triggers(kind: str) -> tuple[str, ...]:

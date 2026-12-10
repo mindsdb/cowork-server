@@ -37,7 +37,7 @@ PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2024-11-05")
 # The contract's COWORK_MCP_SERVER and SESSION_FOLDER_ENV; a test pins these literals to them.
 SERVER_NAME = "cowork"
 SESSION_FOLDER_ENV = "COWORK_SESSION_FOLDER"
-USAGE = "usage: cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
+USAGE = "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
 CONNECT_SECONDS = 30.0
 MAX_IN_FLIGHT = 8
 QUESTION_RECEIPTS_SUPPORTED = "X-Cowork-MCP-Question-Receipts"
@@ -207,18 +207,32 @@ def _error(*, request_id: int | str | None, code: int, message: str) -> bytes:
     return json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}).encode()
 
 
-def _stdio_messages[Parsed](
-    *, source: BinaryIO, write: Callable[[bytes], None], parse: Callable[[bytes], Parsed],
-) -> Iterator[Parsed]:
-    """Each newline-framed stdio message, as ``parse`` reads it, until stdin closes. A message over
-    ``MAX_MESSAGE_BYTES`` is read to its end and answered ``MCP message is too large``, and one ``parse`` refuses
-    is answered ``Invalid JSON``; neither is yielded."""
+#: The reply to a stdio line longer than MAX_MESSAGE_BYTES.
+_TOO_LARGE_REPLY = _error(request_id=None, code=-32600, message="MCP message is too large")
+
+
+def _stdio_bodies(source: BinaryIO) -> Iterator[bytes | None]:
+    """Each stdio message without its line ending, until EOF. A line longer than MAX_MESSAGE_BYTES yields None,
+    after the rest of it is read, so the next message starts on its own line."""
     while line := source.readline(MAX_MESSAGE_BYTES + 2):
         body = line.removesuffix(b"\n").removesuffix(b"\r")
         if len(body) > MAX_MESSAGE_BYTES:
             while line and not line.endswith(b"\n"):
                 line = source.readline(MAX_MESSAGE_BYTES + 2)
-            write(_error(request_id=None, code=-32600, message="MCP message is too large"))
+            yield None
+        else:
+            yield body
+
+
+def _stdio_messages[Parsed](
+    *, source: BinaryIO, write: Callable[[bytes], None], parse: Callable[[bytes], Parsed],
+) -> Iterator[Parsed]:
+    """Each stdio message from ``_stdio_bodies``, as ``parse`` reads it, until stdin closes. A message over
+    ``MAX_MESSAGE_BYTES`` is answered ``MCP message is too large``, and one ``parse`` refuses is answered
+    ``Invalid JSON``; neither is yielded."""
+    for body in _stdio_bodies(source):
+        if body is None:
+            write(_TOO_LARGE_REPLY)
             continue
         try:
             message = parse(body)
@@ -441,6 +455,66 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
                     control.submit(notify, QUESTION_DISCONNECTED, request_id)
 
 
+#: The one tool of ``cowork-mcp hooks``, which Codex's PermissionRequest hook calls in a Codex tab.
+HOOKS_PERMISSION_TOOL = {
+    "name": "permission_request",
+    "description": "Cowork's ask broker for a Codex tab's permission requests.",
+    "inputSchema": {"type": "object", "additionalProperties": True},
+}
+#: The protocol version ``cowork-mcp hooks`` answers when the client names none.
+HOOKS_PROTOCOL_VERSION = "2025-06-18"
+
+
+def _hooks_reply(*, request: object) -> bytes:
+    """The reply of ``cowork-mcp hooks`` to one message, empty for a notification."""
+    if not isinstance(request, dict) or not isinstance(request.get("method"), str):
+        return _error(request_id=None, code=-32600, message="Invalid request")
+    if "id" not in request:
+        return b""
+    request_id, method = request["id"], request["method"]
+    params = request.get("params")
+    params = params if isinstance(params, dict) else {}
+    if method == "initialize":
+        version = params.get("protocolVersion")
+        result: dict = {
+            "protocolVersion": version if isinstance(version, str) else HOOKS_PROTOCOL_VERSION,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "cowork-hooks", "version": "1"},
+        }
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": [HOOKS_PERMISSION_TOOL]}
+    elif method == "tools/call":
+        if params.get("name") != HOOKS_PERMISSION_TOOL["name"]:
+            return _error(request_id=request_id, code=-32602, message="Unknown tool")
+        # An empty result decides nothing, so Codex asks in its own tab.
+        result = {"content": [{"type": "text", "text": ""}], "isError": False}
+    else:
+        return _error(request_id=request_id, code=-32601, message="Method not found")
+    return json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}).encode()
+
+
+def hooks_main(*, source: BinaryIO, output: BinaryIO) -> None:
+    """Serve ``cowork-mcp hooks``, the MCP server a Codex tab's hook definitions name.
+
+    It reads no session folder or token and reaches no sidecar, so Codex can
+    load and trust the hooks before Cowork starts its agent."""
+    for body in _stdio_bodies(source):
+        if body is None:
+            reply = _TOO_LARGE_REPLY
+        elif not body.strip():
+            continue
+        else:
+            try:
+                reply = _hooks_reply(request=json.loads(body))
+            except (ValueError, RecursionError):
+                reply = _error(request_id=None, code=-32700, message="Invalid JSON")
+        if reply:
+            output.write(reply + b"\n")
+            output.flush()
+
+
 def run(*, argv: list[str], named: str | None, source: BinaryIO, output: BinaryIO) -> None:
     """The command line: a folder argument relays as before. With none, ``named``, the value of
     ``SESSION_FOLDER_ENV``, relays the same way once it is an absolute, normalized path, and an unset or empty
@@ -460,4 +534,7 @@ def run(*, argv: list[str], named: str | None, source: BinaryIO, output: BinaryI
 
 
 if __name__ == "__main__":
-    run(argv=sys.argv, named=os.environ.get(SESSION_FOLDER_ENV), source=sys.stdin.buffer, output=sys.stdout.buffer)
+    if sys.argv[1:] == ["hooks"]:
+        hooks_main(source=sys.stdin.buffer, output=sys.stdout.buffer)
+    else:
+        run(argv=sys.argv, named=os.environ.get(SESSION_FOLDER_ENV), source=sys.stdin.buffer, output=sys.stdout.buffer)

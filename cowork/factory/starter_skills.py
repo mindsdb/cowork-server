@@ -1,8 +1,11 @@
 """The packaged starter bundle for each Factory work kind and agent."""
 
-from typing import get_args
+from typing import TYPE_CHECKING, get_args
 
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
+
+if TYPE_CHECKING:
+    from cowork.factory.ask_records import Harness
 
 
 AGENT_SKILLS: dict[FlowAgent, str] = {
@@ -47,19 +50,30 @@ def role_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tuple
     return tuple(dict.fromkeys(names))
 
 
-def skills_instruction(work_kind: WorkKind | None, flow_agent: FlowAgent) -> str:
-    """The start line's words that name the agent's skills. Codex lists them by slug, and Claude Code under the
-    plugin's prefix, so the line gives both names and holds when the person changes the harness at the go."""
+def factory_skills_reach(harness: "Harness") -> bool:
+    """Whether the agent's Factory skills reach ``harness``. None reaches a Codex tab, and Codex stops a turn on a
+    skill its prompt names and it can't find, so no text a Codex tab's agent reads names one."""
+    return harness != "codex_tab"
+
+
+def skills_instruction(work_kind: WorkKind | None, flow_agent: FlowAgent, *, harness: "Harness") -> str:
+    """The start line's words that name the agent's skills on ``harness``, or none where they don't reach. The
+    Codex engine lists them by slug, and Claude Code under the plugin's prefix, so the line gives both names and
+    holds when the person moves between those two at the go."""
+    if not factory_skills_reach(harness):
+        return ""
     names = role_skill_names(work_kind, flow_agent)
     plain = " and ".join(names)
     prefixed = " and ".join(FACTORY_PLUGIN_SKILL_PREFIX + name for name in names)
     return f"load your Factory skills {plain} (in Claude Code, {prefixed}) and follow them"
 
 
-def approval_instruction(flow_agent: FlowAgent) -> str:
+def approval_instruction(flow_agent: FlowAgent, *, harness: "Harness") -> str:
     """The start line's last sentences for Start work: the tool of its approval, then the tool of its hand-off.
-    An agent that loads only the tools its line names would otherwise end its turn at Approve. Other agents get none."""
+    An agent that loads only the tools its line names would otherwise end its turn at Approve. Other agents get none.
+    A harness that the start-work skill doesn't reach gets no pointer to it."""
     if flow_agent != "start_work":
         return ""
-    return (f" Before any hand-off, open your Approve or Revise ask for the draft with {START_WORK_APPROVAL_TOOL}, "
-            "as start-work says. After Approve, hand off with step_done.")
+    skill = ", as start-work says" if factory_skills_reach(harness) else ""
+    return (f" Before any hand-off, open your Approve or Revise ask for the draft with {START_WORK_APPROVAL_TOOL}"
+            f"{skill}. After Approve, hand off with step_done.")

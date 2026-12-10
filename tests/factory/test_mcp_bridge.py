@@ -384,6 +384,33 @@ def test_pending_calls_each_get_a_connection_deadline_and_excess_work_is_refused
     assert sorted(deadlines) == [100.0 + mcp_bridge.CONNECT_SECONDS, 101.0 + mcp_bridge.CONNECT_SECONDS]
 
 
+def test_both_stdio_loops_refuse_an_oversized_line_and_read_the_next_message(tmp_path, monkeypatch):
+    """The session bridge and ``cowork-mcp hooks`` share one framing: a line past MAX_MESSAGE_BYTES is read to its
+    end and refused, and the next line is a message of its own. Each loop keeps its own blank-line answer."""
+    monkeypatch.setattr(mcp_bridge, "MAX_MESSAGE_BYTES", 64)
+
+    def offline(*, factory, deadline):
+        raise TimeoutError()
+
+    monkeypatch.setattr(mcp_bridge, "_connect", offline)
+    oversized = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping", "pad": "x" * 300}).encode()
+    ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+    source = oversized + b"\n\n" + ping + b"\n"
+
+    output = io.BytesIO()
+    mcp_bridge.main(folder=session_folder(home=tmp_path), source=io.BytesIO(source), output=output)
+    replies = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [(reply["id"], reply["error"]["code"]) for reply in replies] == [(None, -32600), (None, -32700), (1, -32000)]
+
+    output = io.BytesIO()
+    mcp_bridge.hooks_main(source=io.BytesIO(source), output=output)
+    replies = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert replies == [
+        {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "MCP message is too large"}},
+        {"jsonrpc": "2.0", "id": 1, "result": {}},
+    ]
+
+
 @pytest.mark.parametrize("size", [103, 104])
 def test_socket_discovery_uses_launch_path_bytes_and_ignores_stale_short_home_pointer(tmp_path, size):
     with tempfile.TemporaryDirectory(dir="/tmp") as short:
@@ -425,7 +452,7 @@ def test_the_bridge_names_the_server_and_the_variable_the_contract_names():
     """The bridge keeps literals so it starts on the standard library alone; they must match the contract."""
     assert mcp_bridge.SERVER_NAME == contract.COWORK_MCP_SERVER
     assert mcp_bridge.SESSION_FOLDER_ENV == contract.SESSION_FOLDER_ENV
-    assert mcp_bridge.USAGE == "usage: cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
+    assert mcp_bridge.USAGE == "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
 
 
 def _no_credential(monkeypatch) -> None:

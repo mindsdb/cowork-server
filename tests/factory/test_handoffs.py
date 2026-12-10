@@ -26,12 +26,14 @@ api = start_box.api
 body = start_box.body
 
 
-def running(caller, project, *, role="start_work", kind="feature"):
+def running(caller, project, *, role="start_work", kind="feature", harness=None):
+    """``harness`` is the agent's, by default the caller's."""
     original, _, client = caller
     item = create_work_item(db_uri=original.db_uri, owner_user_id=original.user_id, project_id=project,
                             item=WorkItemCreate(title="The title remains on the work item", work_kind=kind))
     name = f"{role}-{item.number}"
-    scope = replace(original, project_id=project, work_item_id=item.id, flow_agent=role)
+    scope = replace(original, project_id=project, work_item_id=item.id, flow_agent=role,
+                    harness=harness or original.harness)
     token = mcp.agent_token(scope, name)
     item = start_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id,
                            session_id=name, flow_step=role, launch_id=name, start_line="Read the work item")
@@ -382,14 +384,27 @@ async def test_general_starter_submits_its_retained_draft_and_handoff(caller, fa
     assert question.state == "answered" and gate.ask_id == receipt["gate_ask_id"] and gate.proposal["flow_agent"] == "answer"
     assert await mcp.library_call(client, token, "step_done", agent_step="create_ticket") == "invalid_argument"
 
-@pytest.mark.parametrize("kind", ("general", "docs"))
-async def test_a_start_work_sign_off_is_refused_with_a_pointer_to_ask_user(caller, factory_work_item_project, api, kind):
-    from cowork.factory.handoffs import START_WORK_SIGN_OFF_HINT
+#: The refusal's words beside its pointer to the start-work skill, which only a harness that skill reaches gets.
+SIGN_OFF_REFUSAL = (
+    "invalid_argument: Start work's approval is not a step_done sign-off. Call ask_user with the draft and the choices "
+    "Approve or Revise, and wait for the answer{skill}. step_done(agent_step=\"sign_off\") with no summary still "
+    "reports the step."
+)
 
-    item, scope, _, token, client = running(caller, factory_work_item_project, kind=kind)
+
+@pytest.mark.parametrize(("harness", "skill"), [
+    ("codex_engine", ", as the start-work skill's Your sign-off step says"),
+    ("claude_code", ", as the start-work skill's Your sign-off step says"),
+    # No Factory skill reaches a Codex tab, so its refusal names none.
+    ("codex_tab", ""),
+])
+@pytest.mark.parametrize("kind", ("general", "docs"))
+async def test_a_start_work_sign_off_is_refused_with_a_pointer_to_ask_user(
+    caller, factory_work_item_project, api, kind, harness, skill,
+):
+    item, scope, _, token, client = running(caller, factory_work_item_project, kind=kind, harness=harness)
     refused = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Draft: run npm test once")
-    assert refused == f"invalid_argument: {START_WORK_SIGN_OFF_HINT}"
-    assert "ask_user" in refused and "Approve or Revise" in refused
+    assert refused == SIGN_OFF_REFUSAL.format(skill=skill)
     assert asks(scope) == []
     # The progress report the hint points to still works, and the window's route keeps its bare code.
     assert await mcp.library_call(client, token, "step_done", agent_step="sign_off") == {"agent_step": "sign_off"}
