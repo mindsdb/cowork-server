@@ -217,6 +217,10 @@ class ScheduleResponse(CamelResponse):
     auto_paused_at: datetime | None = None
     paused_at: datetime | None = None
     missed_at: datetime | None = None
+    # Read for `state` only: a row with no owner on a deployment that runs
+    # tasks as their owner can't run.
+    org_id: str | None = Field(default=None, exclude=True)
+    created_by: str | None = Field(default=None, exclude=True)
     # Not a Schedule column — endpoints fill it from ScheduleRunService so the
     # UI can show an in-flight run (manual or cron).
     running: bool = False

@@ -2171,6 +2171,9 @@ def publish_artifact(
         # The link this publish replaces with a new one, when no owner record
         # names its page: that page stays live with the old content.
         replaced_link: str | None = None
+        # Whether MindsHub took the request to email the people this save
+        # added: None when it asked nobody.
+        notified: bool | None = None
         if ownership is not None:
             previous_url = previous.get("url", "") if isinstance(previous, dict) else ""
             claim = ownership.claim(report_id, url=previous_url)
@@ -2494,6 +2497,7 @@ def publish_artifact(
                 if recipients
                 else None
             )
+            notified = None if notice is None else True
             if plan.changes:
                 # Only a restricted publish in MindsHub mode plans changes.
                 assert org_scope is not None and audience is not None
@@ -2515,11 +2519,13 @@ def publish_artifact(
                     )
                     audience = audience.model_copy(update=echoed.model_dump())
                 except Exception:
+                    notified = False
                     logger.warning(
                         "Could not ask MindsHub to notify the people an artifact was shared with",
                         exc_info=True,
                     )
-            if notice is not None and notices is not None:
+            # Only a request MindsHub took: the access route pushes the same people.
+            if notified and notices is not None:
                 notices.append(notice)
             state = _load_state(scope=scope)
             state["publish_history"] = [history_item, *state.get("publish_history", [])][:100]
@@ -2544,6 +2550,7 @@ def publish_artifact(
             artifact_key=response_key or "",
             unapproved_datasources=unapproved,
             replaced_link=replaced_link,
+            notified=notified,
             result={k: v for k, v in result.items() if k != "file_payload"},
             **ArtifactAudienceView.of(audience).model_dump(),
         ).model_dump(by_alias=True, mode="json")
