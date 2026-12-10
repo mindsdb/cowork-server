@@ -105,6 +105,7 @@ from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_bl
 from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
+from cowork.turnqueue.recall_tools import RemoteRecallTool, start_remote_recall_tool
 from cowork.turnqueue.schedule_tools import RemoteScheduleTools, start_remote_schedule_tools
 from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
 from cowork.schemas.responses import (
@@ -3188,6 +3189,7 @@ class ResponsesHandler:
         # The pod's doc tools, run here, when the request's remote_docs gives them.
         doc_tools: RemoteDocTools | None = None
         schedule_tools: RemoteScheduleTools | None = None
+        recall_tool: RemoteRecallTool | None = None
         # Resolved once, up front — not left for stream_remote_replies to mint
         # internally on a None — so every failure branch below (classified or
         # not) can attach the SAME id a support/log lookup would use. Each of
@@ -3553,7 +3555,7 @@ class ResponsesHandler:
                 await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
 
         async def replies_as_stream_events():
-            nonlocal turn_artifacts, doc_tools, schedule_tools
+            nonlocal turn_artifacts, doc_tools, schedule_tools, recall_tool
             from anton.core.llm.provider import StreamTaskProgress, StreamTextDelta
             from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
             from cowork.services.task_objects import (
@@ -3646,9 +3648,14 @@ class ResponsesHandler:
                     conversation_id=str(conv_id),
                     project_id=UUID(seed.workspace.project_id) if seed.workspace is not None else None,
                 )
+            # Only once the conversation has a summary: before that the whole
+            # history is replayed and there is nothing archived to search.
+            if seed.seed_info and seed.seed_info["synthetic_prefix_len"] > 0:
+                recall_tool = start_remote_recall_tool(scope=scope, correlation_id=corr, conversation_id=conv_id)
             host_tools = [
                 *(doc_tools.specs if doc_tools is not None else ()),
                 *(schedule_tools.specs if schedule_tools is not None else ()),
+                *(recall_tool.specs if recall_tool is not None else ()),
             ]
             # A pod left without its doc tools gets what a turn without docs gets:
             # the typed text, without the doc blocks that tell it to call them.
@@ -3704,8 +3711,9 @@ class ResponsesHandler:
                 # viewer (ENG-4227); the producer sends it only with
                 # interactive, whose stdin the answer comes back on.
                 preview_checks=self.interactive and self.schedule_id is None,
-                # The tools this server runs for the pod: docs (cowork/docs/remote.py)
-                # and scheduled tasks (cowork/turnqueue/schedule_tools.py).
+                # The tools this server runs for the pod: docs (cowork/docs/remote.py),
+                # scheduled tasks (cowork/turnqueue/schedule_tools.py) and the
+                # compacted history's search (cowork/turnqueue/recall_tools.py).
                 host_tools=host_tools or None,
                 # This handler serves the cowork UI (scheduled turns show
                 # there too), which renders a tool's message whether or
@@ -3758,6 +3766,8 @@ class ResponsesHandler:
                         # Runs as a task of its own, so this loop goes on reading Stop and liveness.
                         if schedule_tools is not None and data.get("tool") in schedule_tools.names:
                             schedule_tools.runner.start(data)
+                        elif recall_tool is not None and data.get("tool") in recall_tool.names:
+                            recall_tool.runner.start(data)
                         elif doc_tools is not None:
                             # The turn end records nothing for a workspace that is not
                             # persistent, so a write would go unclaimed: refuse it at once
@@ -4069,6 +4079,8 @@ class ResponsesHandler:
             if schedule_tools is not None:
                 # An open confirmation card stops waiting: nothing unconfirmed is saved.
                 schedule_tools.close()
+            if recall_tool is not None:
+                recall_tool.runner.close()
             await _seal_unterminated_buffer(
                 buffer, lifecycle, conv_id, request_id=corr
             )

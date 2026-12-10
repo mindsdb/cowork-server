@@ -1672,6 +1672,30 @@ async def _cowork_recall_history(load_archive, tc_input: dict) -> str:
     return format_turns(turns)
 
 
+_RECALL_HISTORY_DESCRIPTION = (
+    "Search the earlier turns of THIS conversation that were compacted "
+    "into the summary you were given. Use it when you need a specific "
+    "detail the summary dropped (an exact value, path, name, or what "
+    "was decided and why). Returns the matching turns verbatim, best "
+    "match first, truncated to fit. The archive is searched literally, "
+    "by word beginnings — it finds word forms, not synonyms, so query "
+    "with words that would actually appear in the turn. One call is "
+    "normally enough; if nothing matches, rephrase once, then move on. "
+    "Not for searching files or data in the workspace: use the scratchpad."
+)
+
+
+def remote_recall_history_spec(*, timeout_s: int = 30) -> dict:
+    """`recall_history` as a remote turn's ``host_tools`` entry, worded as on the desktop."""
+    return {
+        "name": "recall_history",
+        "description": _RECALL_HISTORY_DESCRIPTION,
+        "input_schema": _RECALL_HISTORY_SCHEMA,
+        "prompt": _RECALL_HISTORY_PROMPT,
+        "timeout_s": timeout_s,
+    }
+
+
 def build_cowork_recall_history_tool(load_archive):
     """`load_archive` is an async callable, awaited per tool call for the
     archived messages."""
@@ -1682,17 +1706,7 @@ def build_cowork_recall_history_tool(load_archive):
 
     return ToolDef(
         name="recall_history",
-        description=(
-            "Search the earlier turns of THIS conversation that were compacted "
-            "into the summary you were given. Use it when you need a specific "
-            "detail the summary dropped (an exact value, path, name, or what "
-            "was decided and why). Returns the matching turns verbatim, best "
-            "match first, truncated to fit. The archive is searched literally, "
-            "by word beginnings — it finds word forms, not synonyms, so query "
-            "with words that would actually appear in the turn. One call is "
-            "normally enough; if nothing matches, rephrase once, then move on. "
-            "Not for searching files or data in the workspace: use the scratchpad."
-        ),
+        description=_RECALL_HISTORY_DESCRIPTION,
         input_schema=_RECALL_HISTORY_SCHEMA,
         handler=handler,
         prompt=_RECALL_HISTORY_PROMPT,
