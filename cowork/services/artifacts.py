@@ -1317,6 +1317,7 @@ def _pin_for_delete(
     api_key: str,
     publish_url: str,
     scope: TenantScope | None,
+    take_down: bool = True,
 ) -> _PinnedDelete:
     """The delete's first file store step: pin the root and the folder, check
     the folder is the artifact asked for, and list the pages to take down.
@@ -1324,6 +1325,10 @@ def _pin_for_delete(
     A protected publisher's pages come down here, in this step, since each
     one's owner check holds the publish record's lock across its take-down
     (`_unpublish_protected_pages`); the delete then lists none.
+
+    Without ``take_down`` no page is listed or taken down: an artifact moved
+    to the person's cloud (cowork.services.artifact_move) keeps its pages,
+    which the cloud now owns, and only its folder goes.
     """
     from cowork.services.artifact_identity import (
         _opened_child_directory,
@@ -1355,9 +1360,11 @@ def _pin_for_delete(
             if found != expected:
                 raise FileNotFoundError("Artifact identity changed before deletion")
 
-        if protects_publisher(publish_url):
-            _unpublish_protected_pages(folder=folder, api_key=api_key, publish_url=publish_url, scope=scope)
+        if not take_down:
             pages: list[_PageToTakeDown] = []
+        elif protects_publisher(publish_url):
+            _unpublish_protected_pages(folder=folder, api_key=api_key, publish_url=publish_url, scope=scope)
+            pages = []
         else:
             pages = _pages_to_take_down(folder=folder, published_map=_load_published_map_pinned(folder))
     except BaseException:

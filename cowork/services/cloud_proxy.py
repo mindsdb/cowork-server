@@ -41,6 +41,7 @@ use the person's cloud through it.
 
 from __future__ import annotations
 
+import logging
 import re
 
 import httpx
@@ -83,6 +84,8 @@ _DROPPED_RESPONSE_HEADERS = (
 
 _LABEL = "cloud pass-through"
 
+logger = logging.getLogger(__name__)
+
 
 def cloud_api_base() -> str | None:
     """``https://cowork…/api/v1`` for the launched MindsHub origin, or None when there's no cloud."""
@@ -116,8 +119,43 @@ def allowed_segments(path: str) -> list[str] | None:
     return None
 
 
-def _refusal(status_code: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse({"detail": {"code": code, "message": message}}, status_code=status_code)
+class CloudRefused(Exception):
+    """Why a call can't reach the person's cloud, as the answer the app reads:
+    a status and a ``detail.code`` (see the module docstring)."""
+
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+
+    def response(self) -> JSONResponse:
+        return JSONResponse(
+            {"detail": {"code": self.code, "message": self.message}}, status_code=self.status_code
+        )
+
+
+def _no_cloud() -> CloudRefused:
+    return CloudRefused(404, "cloud_unavailable", "This desktop has no MindsHub cloud.")
+
+
+def _signed_out(message: str = "Sign in to MindsHub to reach your cloud.") -> CloudRefused:
+    return CloudRefused(409, "cloud_sign_in_required", message)
+
+
+def _cloud_target(path: str) -> tuple[str, str]:
+    """The cloud URL for ``path`` (query not included) and the token to send,
+    or CloudRefused: no cloud, a path off the allowlist, or no session."""
+    base = cloud_api_base()
+    if base is None:
+        raise _no_cloud()
+    segments = allowed_segments(path)
+    if segments is None:
+        raise CloudRefused(404, "cloud_route_not_allowed", "Not available from the desktop.")
+    token = held_session_token()
+    if token is None:
+        raise _signed_out()
+    return f"{base}/{join_segments(segments)}{'/' if path.endswith('/') else ''}", token
 
 
 def _request_headers(request: Request, token: str) -> dict[str, str]:
@@ -143,23 +181,16 @@ def _refuse_cloud_401(upstream: httpx.Response) -> Response | None:
     it becomes the same 409 a missing sign-in gets.
     """
     if upstream.status_code == 401:
-        return _refusal(409, "cloud_sign_in_required", "Sign in to MindsHub again to reach your cloud.")
+        return _signed_out("Sign in to MindsHub again to reach your cloud.").response()
     return None
 
 
 async def forward_to_cloud(request: Request, path: str) -> Response:
     """Forward ``request`` to Cowork Cloud's ``/api/v1/<path>``, or refuse it."""
-    base = cloud_api_base()
-    if base is None:
-        return _refusal(404, "cloud_unavailable", "This desktop has no MindsHub cloud.")
-    segments = allowed_segments(path)
-    if segments is None:
-        return _refusal(404, "cloud_route_not_allowed", "Not available from the desktop.")
-    token = held_session_token()
-    if token is None:
-        return _refusal(409, "cloud_sign_in_required", "Sign in to MindsHub to reach your cloud.")
-
-    url = f"{base}/{join_segments(segments)}{'/' if path.endswith('/') else ''}"
+    try:
+        url, token = _cloud_target(path)
+    except CloudRefused as refused:
+        return refused.response()
     if request.url.query:
         url = f"{url}?{request.url.query}"
     content = None if request.method in ("GET", "HEAD", "DELETE") else request.stream()
@@ -173,3 +204,27 @@ async def forward_to_cloud(request: Request, path: str) -> Response:
         drop_headers=_DROPPED_RESPONSE_HEADERS,
         replace=_refuse_cloud_401,
     )
+
+
+async def call_cloud(method: str, path: str, **kwargs) -> httpx.Response:
+    """One call this server makes to the person's cloud for its own work (the
+    artifact move, cowork.services.artifact_move), under the same rules as the
+    pass-through: the fixed origin, the allowlist and the session token.
+    ``kwargs`` go to ``httpx.AsyncClient.request`` (``json``, ``data``,
+    ``files``, ``params``, ``timeout``); headers can't be passed.
+
+    Raises CloudRefused for no cloud, no session, a cloud that refuses the
+    session (409, as the pass-through answers it) and one that can't be
+    reached (502). Any other answer is returned for the caller to read.
+    """
+    url, token = _cloud_target(path)
+    try:
+        response = await get_proxy_client().request(
+            method, url, headers=bearer_headers(token, content_type=None), **kwargs
+        )
+    except httpx.RequestError as exc:
+        logger.warning("%s call failed: %s", _LABEL, exc)
+        raise CloudRefused(502, "cloud_unreachable", "Can't reach MindsHub cloud right now.") from None
+    if response.status_code == 401:
+        raise _signed_out("Sign in to MindsHub again to reach your cloud.")
+    return response

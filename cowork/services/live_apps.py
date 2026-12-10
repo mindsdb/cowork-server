@@ -57,16 +57,11 @@ from sqlalchemy.exc import IntegrityError
 from cowork.code_sandbox import live_apps_on, refuse_a_linked_folder, refuse_a_linked_project
 from cowork.common.datetime_utils import ensure_utc
 from cowork.common.paths import (
-    O_NOFOLLOW,
     PinnedDir,
-    dir_mkdir,
-    dir_open,
     dir_rmtree,
-    dir_scandir,
     makedirs_below_nofollow,
     open_pinned_child,
     opened_subdir_nofollow,
-    read_bounded,
 )
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession
@@ -80,6 +75,16 @@ from cowork.models.live_app import (
     StopReason,
 )
 from cowork.principal import Principal
+from cowork.services.artifact_bundle import (
+    BundleFile,
+    CopyCaps,
+    CopyRefused,
+    add_capped,
+    check_name,
+    read_regular,
+    read_tree,
+    write_file,
+)
 from cowork.services.artifact_roots import _ARTIFACTS_SUBPATH, project_artifacts_base
 from cowork.services.live_app_admission import live_app_launch_lock, try_live_app_launch_lock
 
@@ -96,9 +101,6 @@ ACCESS_TIMEOUT_SECONDS = 2.0
 
 #: The copy's cap on each of the PRD and the spec, which anton never launches.
 COPY_DOC_MAX_BYTES = 1 << 20
-
-#: The deepest folder under ``static/`` the copy follows.
-COPY_MAX_DEPTH = 32
 
 #: The documents the copy takes beside anton's launch files, for the
 #: recipient's agent to read before the first launch.
@@ -1210,9 +1212,12 @@ async def stopped_page(slot: int, *, cookie: str, owner_id: str | None = None) -
 # ── the app's files ──────────────────────────────────────────────────────────
 
 
-class LiveAppCopyRefused(ValueError):
-    """The owner's folder holds something the copy rule refuses. The message
-    names the path, never content."""
+# The copy's name in a cap refusal ("the app has more than 500 files").
+_COPY_WHAT = "the app"
+
+# Raised by the shared copy rules (cowork.services.artifact_bundle) for a
+# folder the copy refuses; the name every live-app caller catches.
+LiveAppCopyRefused = CopyRefused
 
 
 class NotALiveApp(LiveAppCopyRefused):
@@ -1223,9 +1228,7 @@ class LiveAppGone(LookupError):
     """The owner's app folder, or its metadata, is no longer there."""
 
 
-class AppFile(NamedTuple):
-    path: PurePosixPath
-    content: bytes
+AppFile = BundleFile
 
 
 class AppMetadata(BaseModel):
@@ -1253,74 +1256,6 @@ class SharedApp(NamedTuple):
     files: tuple[AppFile, ...]
 
 
-def _read_regular(folder: PinnedDir, name: str, *, path: PurePosixPath, limit: int) -> bytes | None:
-    """The bytes of regular file ``name`` in ``folder``, or None when there is
-    none. Refuses a link, a hard-linked file, anything but a regular file, and
-    a file over ``limit`` bytes."""
-    try:
-        # Non-blocking, so a FIFO planted at the name can't hold the open.
-        fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise LiveAppCopyRefused(f"{path} is a link") from None
-        raise LiveAppCopyRefused(f"{path} can't be read as a regular file") from None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise LiveAppCopyRefused(f"{path} isn't a regular file")
-        if info.st_nlink > 1:
-            raise LiveAppCopyRefused(f"{path} has a second name (a hard link)")
-        if info.st_size > limit:
-            raise LiveAppCopyRefused(f"{path} is larger than {limit} bytes")
-        return b"".join(read_bounded(fd, info.st_size))
-    finally:
-        os.close(fd)
-
-
-def _check_name(name: str, *, path: PurePosixPath) -> None:
-    if name in {"", ".", ".."} or "/" in name or "\\" in name or "\0" in name:
-        raise LiveAppCopyRefused(f"{path} has a name the copy refuses")
-
-
-class _LaunchCaps(NamedTuple):
-    files: int
-    file_bytes: int
-    total_bytes: int
-
-
-def _add_launched(out: list[AppFile], file: AppFile, *, caps: _LaunchCaps) -> None:
-    """Add ``file`` to the launch files, refusing as soon as they pass a cap,
-    so a huge tree is never read whole."""
-    out.append(file)
-    if len(out) > caps.files:
-        raise LiveAppCopyRefused(f"the app has more than {caps.files} files")
-    if sum(len(launched.content) for launched in out) > caps.total_bytes:
-        raise LiveAppCopyRefused(f"the app's files are larger than {caps.total_bytes} bytes")
-
-
-def _read_tree(folder: PinnedDir, path: PurePosixPath, *, depth: int, caps: _LaunchCaps, out: list[AppFile]) -> None:
-    """Every regular file below ``folder``, at ``path`` in the app, into ``out``."""
-    if depth > COPY_MAX_DEPTH:
-        raise LiveAppCopyRefused(f"{path} is more than {COPY_MAX_DEPTH} folders deep")
-    for entry in sorted(dir_scandir(folder), key=lambda entry: entry.name):
-        child = path / entry.name
-        _check_name(entry.name, path=child)
-        if entry.is_symlink():
-            raise LiveAppCopyRefused(f"{child} is a link")
-        if entry.is_dir(follow_symlinks=False):
-            below = open_pinned_child(folder, entry.name)
-            try:
-                _read_tree(below, child, depth=depth + 1, caps=caps, out=out)
-            finally:
-                below.close()
-            continue
-        content = _read_regular(folder, entry.name, path=child, limit=caps.file_bytes)
-        if content is not None:
-            _add_launched(out, AppFile(child, content), caps=caps)
-
-
 def read_shared_app(project_dir: Path, slug: str) -> SharedApp:
     """The owner's app ``slug`` in ``project_dir``, read for a copy with
     no-follow opens: anton's launch files (LAUNCH_FILES, every file under
@@ -1341,10 +1276,10 @@ def read_shared_app(project_dir: Path, slug: str) -> SharedApp:
     )
 
     root = PurePosixPath()
-    caps = _LaunchCaps(
+    caps = CopyCaps(
         files=MAX_LAUNCH_FILES, file_bytes=MAX_LAUNCH_FILE_BYTES, total_bytes=MAX_LAUNCH_TOTAL_BYTES
     )
-    _check_name(slug, path=PurePosixPath(slug))
+    check_name(slug, path=PurePosixPath(slug))
     try:
         # opened_subdir_nofollow trusts its base, so the owner's project
         # folder itself is checked from the server's roots first.
@@ -1353,9 +1288,9 @@ def read_shared_app(project_dir: Path, slug: str) -> SharedApp:
             metadata = _read_metadata(folder)
             launched: list[AppFile] = []
             for name in LAUNCH_FILES:
-                content = _read_regular(folder, name, path=root / name, limit=caps.file_bytes)
+                content = read_regular(folder, name, path=root / name, limit=caps.file_bytes)
                 if content is not None:
-                    _add_launched(launched, AppFile(root / name, content), caps=caps)
+                    add_capped(launched, AppFile(root / name, content), caps=caps, what=_COPY_WHAT)
             for name in LAUNCH_DIRS:
                 try:
                     below = open_pinned_child(folder, name)
@@ -1366,12 +1301,12 @@ def read_shared_app(project_dir: Path, slug: str) -> SharedApp:
                         raise LiveAppCopyRefused(f"{name} isn't a folder") from None
                     raise
                 try:
-                    _read_tree(below, root / name, depth=1, caps=caps, out=launched)
+                    read_tree(below, root / name, depth=1, caps=caps, out=launched, what=_COPY_WHAT)
                 finally:
                     below.close()
             docs = []
             for name in COPY_DOCS:
-                content = _read_regular(folder, name, path=root / name, limit=COPY_DOC_MAX_BYTES)
+                content = read_regular(folder, name, path=root / name, limit=COPY_DOC_MAX_BYTES)
                 if content is not None:
                     docs.append(AppFile(root / name, content))
     except OSError as error:
@@ -1389,7 +1324,7 @@ def read_shared_app(project_dir: Path, slug: str) -> SharedApp:
 
 
 def _read_metadata(folder: PinnedDir) -> AppMetadata:
-    content = _read_regular(
+    content = read_regular(
         folder, METADATA_FILENAME, path=PurePosixPath(METADATA_FILENAME), limit=COPY_DOC_MAX_BYTES
     )
     if content is None:
@@ -1407,7 +1342,7 @@ def read_app_metadata(project_dir: Path, slug: str) -> AppMetadata:
     """What ``slug``'s metadata.json says of a full-stack app in
     ``project_dir``, read with no-follow opens. Raises LiveAppGone and
     LiveAppCopyRefused as read_shared_app does."""
-    _check_name(slug, path=PurePosixPath(slug))
+    check_name(slug, path=PurePosixPath(slug))
     try:
         refuse_a_linked_folder(project_dir)
         with opened_subdir_nofollow(project_dir, *_ARTIFACTS_SUBPATH, slug) as folder:
@@ -1449,7 +1384,7 @@ def write_app_copy(project_dir: Path, app: SharedApp) -> str:
         store.update(created.slug, datasources=list(app.datasources))
         with opened_subdir_nofollow(project_dir, *_ARTIFACTS_SUBPATH, created.slug) as folder:
             for file in app.files:
-                _write_file(folder, file)
+                write_file(folder, file)
     except BaseException:
         remove_app_copy(project_dir, created.slug)
         raise
@@ -1461,30 +1396,6 @@ def remove_app_copy(project_dir: Path, slug: str) -> None:
     without following links."""
     with opened_subdir_nofollow(project_dir, *_ARTIFACTS_SUBPATH) as artifacts:
         dir_rmtree(artifacts, slug)
-
-
-def _write_file(folder: PinnedDir, file: AppFile) -> None:
-    *parents, name = file.path.parts
-    opened: list[PinnedDir] = []
-    here = folder
-    try:
-        for part in parents:
-            try:
-                dir_mkdir(here, part)
-            except FileExistsError:
-                pass
-            here = open_pinned_child(here, part)
-            opened.append(here)
-        fd = dir_open(here, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o644)
-        try:
-            view = memoryview(file.content)
-            while view:
-                view = view[os.write(fd, view):]
-        finally:
-            os.close(fd)
-    finally:
-        for pinned in reversed(opened):
-            pinned.close()
 
 
 # ── shares and copies ────────────────────────────────────────────────────────
