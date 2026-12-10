@@ -22,6 +22,9 @@ _STATE_TITLES = {
     "Task did not start", "Task settings changed", ANSWER_NEEDED, QUESTION_CANCELLED, YOUR_ANSWERS, "You",
     "Coding agent failed", "Follow-up not delivered",
 }
+#: Where a finished command item keeps its shell text through compaction.
+SHELL_COMMAND_FIELD = "factory_shell_command"
+
 #: The fields of Code's observations that engine_event_map reads. "factory_wrap_up_attempt" marks the "Agent started" of
 #: the turn Code ran on a Stop's wrap-up text, which the map opens with opened_by "wrap_up".
 _ITEM_FIELDS = ("status", "type", "name", "tool", "exitCode", "trigger", "factory_terminal_status",
@@ -130,9 +133,12 @@ def _compact(raw: CodingEvent) -> CodingEvent | None:
           or (raw.type == EventType.user_message and title == "You" and raw.phase == "completed")):
         data = {k: raw.data[k] for k in _ITEM_FIELDS if k in raw.data}
         # Code marks the "Agent started" of a /compact's turn. A command item's
-        # own "command" is its shell text, so only a session event keeps it.
+        # own "command" is its shell text, so only a session event keeps it
+        # there; a finished command keeps its text under its own key.
         if raw.type == EventType.session and raw.data.get("command") == "compact":
             data["command"] = "compact"
+        elif raw.type == EventType.command and isinstance(raw.data.get("command"), str):
+            data[SHELL_COMMAND_FIELD] = raw.data["command"]
     else:
         return None
     return raw.model_copy(update={"data": data, "text": "", "title": title})

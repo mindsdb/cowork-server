@@ -117,6 +117,10 @@ def tool_used_data(
     from_agent: bool,
 ) -> events.ToolUsedData:
     """Project a hosted tab's tool observation before either side of the call enters the journal."""
+    # The background mark reads the arguments as the agent sent them, before any redaction below. The stored output
+    # keeps only its first 8 KiB, so the mark is read from the whole response.
+    background = tool_input.get("run_in_background") is True or (
+        isinstance(response, dict) and bool(response.get("backgroundTaskId")))
     if tool_name in {"AskUserQuestion", "mcp__cowork__ask_user", "request_user_input"}:
         # Selected labels can occur in the options, annotations, and free-form error echoes.
         # Build both views from counts alone. No unrecognized result text enters the event.
@@ -136,7 +140,7 @@ def tool_used_data(
             output = json.dumps(sanitize(response), ensure_ascii=False)
     return events.ToolUsedData(
         tool_name=tool_name, tool_use_id=tool_use_id, success=success, input=tool_input, output=output,
-        from_agent=from_agent,
+        from_agent=from_agent, background=background,
     )
 
 
