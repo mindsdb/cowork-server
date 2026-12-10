@@ -179,6 +179,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/projects/{project_id}/connections", ("PATCH",)): (
         "change which GitHub credentials and Linear team the Project's agents can read"
     ),
+    ("/api/v1/factory/projects/{project_id}/extra-folders", ("PUT",)): (
+        "change which folders outside the Project every agent of the Project can read and write"
+    ),
     ("/api/v1/factory/work-items/{work_item_id}/first-start", ("GET",)): "read the signed-in window’s current first-agent approval and session",
     ("/api/v1/factory/work-items/{work_item_id}/launch-opening", ("GET",)): "read the window's approved launch and exact start line",
     ("/api/v1/search/factory", ("GET",)): "search the signed-in user’s work and agent correspondence across projects",
@@ -958,7 +961,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Cloning a repository writes a new folder wherever the person picked, and
     # stopping a clone ends one the window started.
     # Deleting one agent's records and deleting all of them add two.
-    assert len(proof_routes) <= 211, (
+    # Saving a Project's extra folders widens what every agent of the Project can write.
+    assert len(proof_routes) <= 212, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

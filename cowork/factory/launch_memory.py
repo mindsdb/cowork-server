@@ -1,5 +1,7 @@
 """Read Factory launch memory from the owning Cowork project."""
 
+import json
+from collections.abc import Sequence
 from pathlib import Path
 from uuid import UUID
 
@@ -37,9 +39,29 @@ def memory_project_path(*, session: Session, project_id: str) -> Path | None:
     return Path(project.path)
 
 
-def engine_memory_instructions(*, db_uri: str, project_id: str | None, instructions: str | None) -> str:
-    """Read the tiers once when opening an authenticated Factory engine runtime."""
+def engine_memory_instructions(
+    *, db_uri: str, project_id: str | None, instructions: str | None, extra_folders: Sequence[str] = (),
+) -> str:
+    """Read the tiers once when opening an authenticated Factory engine runtime, and name the Project's extra
+    folders after the memory."""
     with read_transaction(db_uri=db_uri) as session:
         path = memory_project_path(session=session, project_id=project_id) if project_id else None
     memory = FactoryLaunchMemory().compose(project_path=path)
-    return "\n\n".join(filter(None, (instructions, memory, MEMORY_PROPOSAL_INSTRUCTION)))
+    folders = extra_folders_instruction(folders=extra_folders)
+    return "\n\n".join(filter(None, (instructions, memory, folders, MEMORY_PROPOSAL_INSTRUCTION)))
+
+
+#: The line breaks JSON leaves as they are, which a model may still read as new lines.
+_UNESCAPED_BREAKS = str.maketrans({"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"})
+
+
+def extra_folders_instruction(*, folders: Sequence[str]) -> str:
+    """The paragraph that names an engine agent's extra folders, or "" for none. Each path is JSON-quoted, with
+    every line break escaped, so a path can't add a line of its own."""
+    if not folders:
+        return ""
+    listed = "\n".join(f"- {json.dumps(folder, ensure_ascii=False).translate(_UNESCAPED_BREAKS)}" for folder in folders)
+    return (
+        "The Project lists these extra folders outside your working folders. You can read them, and change files "
+        f"in them when your task may write:\n{listed}"
+    )

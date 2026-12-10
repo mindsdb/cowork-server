@@ -349,6 +349,11 @@ def _root() -> Path:
     return cowork_home() / "factory" / "worktrees"
 
 
+def worktrees_folder() -> Path:
+    """The folder that holds every agent's worktrees, present or not. Reading it creates nothing."""
+    return _root()
+
+
 def _private_folders(*names: str) -> None:
     """Create ``<cowork home>/<names...>`` level by level, each mode 0700 and owned by this user."""
     home = cowork_home()

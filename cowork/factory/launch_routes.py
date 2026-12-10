@@ -24,6 +24,7 @@ from cowork import app_secret
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox, require_single_user
 from cowork.api.v1.permissions import LoopbackDesktopOnly, require
 from cowork.factory.contract import (
+    EXTRA_FOLDER_UNAVAILABLE,
     GO_CHECK_BUDGET_SECONDS,
     GO_CHECK_PATH,
     HOSTED_TAB_EXIT_PATH,
@@ -53,6 +54,7 @@ from cowork.factory.stop_commands import (
     NoSuchAgent, StaleObservation, StopBatch, StopObservation, StopRequest, observe_stop, request_stops,
 )
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
+from cowork.factory.project_extra_folders import ExtraFolderUnavailable, refusal_headers
 from cowork.factory.hosted_tabs import HostedTabNotFound, LaunchEnded, record_exit, record_spawned, set_visibility
 from cowork.factory.launches import (
     CheckoutChanged, GoRefused, LaunchNotFound, PermissionChanged, fail_launch, refresh_changed_checkout,
@@ -129,7 +131,10 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
 
 @router.post(factory_route(GO_CHECK_PATH), response_model=GoCheckAnswer, responses={
     404: {"description": "go_not_found: no such ask, or no go recorded on it"},
-    409: {"description": "go_used, go_auto_own_login or go_unsupported"},
+    409: {"description": (
+        "go_used, go_auto_own_login, go_unsupported, or extra_folder_unavailable with the folder in "
+        "X-MindsHub-Error-Folder"
+    )},
     503: {"description": "go_check_late: the check ran past its budget and wrote nothing"},
 })
 def check_go(body: GoCheckRequest, db_uri: RegistrationStore) -> GoCheckAnswer:
@@ -148,6 +153,16 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore) -> GoCheckAnswer:
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
     except GoRefused as refusal:
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
+    except ExtraFolderUnavailable as unavailable:
+        raise _extra_folder_unavailable(unavailable) from None
+
+
+def _extra_folder_unavailable(unavailable: ExtraFolderUnavailable) -> HTTPException:
+    """The go check's and the relaunch's 409 for a listed folder that failed its check, with no write made."""
+    return HTTPException(
+        status_code=409, detail=EXTRA_FOLDER_UNAVAILABLE,
+        headers=refusal_headers(code=EXTRA_FOLDER_UNAVAILABLE, folder=unavailable.folder),
+    )
 
 
 @router.post(factory_route(LAUNCH_FAILED_PATH), status_code=204)
@@ -252,8 +267,8 @@ def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
         "session_not_found: no launcher launch and no agent row for the session in the signed-in account"
     )},
     409: {"description": (
-        "relaunch_unsupported, launch_cancelled, not_restorable, not_resumable, not_reopenable, branch_not_held or "
-        "conversation_unknown; nothing was written"
+        "relaunch_unsupported, launch_cancelled, not_restorable, not_resumable, not_reopenable, branch_not_held, "
+        "conversation_unknown or extra_folder_unavailable; nothing was written"
     )},
     412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},
     503: {"description": (
@@ -272,6 +287,8 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, db_uri
         raise HTTPException(
             status_code=stale.status_code, detail=str(stale), headers={NEWEST_LAUNCH_SEQ_HEADER: str(stale.newest_seq)},
         ) from None
+    except ExtraFolderUnavailable as unavailable:
+        raise _extra_folder_unavailable(unavailable) from None
 
 
 @router.post(factory_route(STOP_NOW_PATH))

@@ -316,6 +316,30 @@ def test_the_repository_without_remote_detail():
     }
 
 
+def test_the_extra_folders_values():
+    """A Project's extra folders, as the window saves them and desktop main reads its launch answers."""
+    assert contract.FACTORY_PROJECT_EXTRA_FOLDERS_PATH == "/api/v1/factory/projects/{project_id}/extra-folders"
+    assert (contract.EXTRA_FOLDERS_MAX, contract.EXTRA_FOLDER_MAX_CHARS) == (16, 1024)
+    assert contract.ERROR_FOLDER_HEADER == "X-MindsHub-Error-Folder"
+    assert contract.EXTRA_FOLDER_UNAVAILABLE == "extra_folder_unavailable"
+    assert [code.value for code in contract.ExtraFolderRefusalCode] == [
+        "folder_not_absolute", "folder_missing", "not_a_folder", "inside_private_storage", "contains_private_storage",
+        "user_config_folder", "overlaps_project_folder",
+    ]
+    assert contract.ExtraFolderRefusalDetail(code="not_a_folder", folder="/f").model_dump(mode="json") == {
+        "code": "not_a_folder", "folder": "/f",
+    }
+    assert list(contract.ExtraFolders.model_fields) == ["project_id", "folders"]
+    assert list(contract.ExtraFoldersWrite.model_fields) == ["folders"]
+    with pytest.raises(ValidationError):
+        contract.ExtraFoldersWrite.model_validate({"folders": ["/f"] * (contract.EXTRA_FOLDERS_MAX + 1)})
+    with pytest.raises(ValidationError):
+        contract.ExtraFoldersWrite.model_validate({"folders": [], "project_id": "p"})
+    # An answer from a sidecar that sends no list reads as none.
+    assert contract.GoCheckAnswer.model_validate(_go_answer()).extra_folders == []
+    assert contract.GoCheckAnswer.model_validate(_go_answer(extra_folders=["/shared"])).extra_folders == ["/shared"]
+
+
 def test_the_launch_routes_and_codes():
     """The Claude Code launch's routes and codes, as desktop main sends and reads them."""
     assert contract.GO_CHECK_PATH == "/api/v1/factory/launches/go"
@@ -326,13 +350,13 @@ def test_the_launch_routes_and_codes():
     assert get_args(contract.GoRefusal) == (
         "go_not_found", "go_used", "go_auto_own_login", "go_unsupported", "go_invalid_origin",
         "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "engine_worktree_not_ready",
-        "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running",
+        "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running", "extra_folder_unavailable",
     )
     assert contract.COORDINATOR_RUNNING in get_args(contract.GoRefusal)
     assert get_args(contract.LaunchFailedReason) == (
         "go_check_unanswered", "start_line_refused", "model_refused", "effort_refused", "permission_mode_refused",
         "agent_writes_code", "branch_missing", "worktree_failed", "port_name_reserved", "tokens_failed", "config_unreadable",
-        "files_failed", "spawn_failed",
+        "files_failed", "spawn_failed", "extra_folder_unavailable",
     )
     assert get_args(contract.PermissionModeFlag) == (
         "default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions",
@@ -363,7 +387,7 @@ def test_the_launch_bodies():
     ]
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "model",
-        "effort", "ultracode", "mode", "permission_mode", "start_line", "memory_md", "plugin_skills",
+        "effort", "ultracode", "mode", "permission_mode", "start_line", "memory_md", "extra_folders", "plugin_skills",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown"]
     assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
@@ -391,6 +415,7 @@ def test_the_relaunch_routes_and_values():
     assert get_args(contract.RelaunchRefusal) == (
         "session_not_found", "relaunch_unsupported", "launch_cancelled", "not_restorable", "not_resumable",
         "not_reopenable", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
+        "extra_folder_unavailable",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
@@ -410,7 +435,7 @@ def test_the_relaunch_bodies():
     assert list(contract.RelaunchAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness_session_id", "cwd", "worktree",
         "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
-        "permission_mode", "conversation_empty", "memory_md", "plugin_skills", "tab_open", "ports",
+        "permission_mode", "conversation_empty", "memory_md", "extra_folders", "plugin_skills", "tab_open", "ports",
     ]
     assert contract.RelaunchAnswer.model_fields["conversation_empty"].annotation is bool
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,

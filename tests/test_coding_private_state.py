@@ -103,6 +103,82 @@ def test_a_mac_read_only_task_gets_no_writable_folder(tmp_path: Path, monkeypatc
     assert filesystem[str(home)] == "read"
 
 
+@pytest.mark.parametrize("mode", [PermissionMode.read_only, PermissionMode.supervised, PermissionMode.workspace])
+def test_an_extra_folders_agent_settings_and_git_store_stay_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode,
+) -> None:
+    extra = tmp_path / "extra"
+    _home, _workspace, launch = _launch(
+        tmp_path, monkeypatch, mode, additional_dirs=(str(extra),), extra_folders=(str(extra),),
+    )
+
+    filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
+    assert filesystem.get(str(extra)) == (None if mode == PermissionMode.read_only else "write")
+    assert (filesystem[str(extra / ".claude")], filesystem[str(extra / ".git")]) == ("read", "read")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+def test_codex_writes_an_extra_folder_but_not_its_agent_settings_or_git_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runs the bundled Codex: a command writes in the extra folder, and its ``.claude`` and ``.git`` refuse, even
+    in a folder that has neither yet, where a sandboxed agent could otherwise plant settings Claude Code loads."""
+    from openai_codex.client import CodexClient, CodexConfig
+    from openai_codex.generated.v2_all import CommandExecResponse
+
+    extra = (tmp_path / "extra").resolve()
+    for folder in (".claude/skills", ".git/hooks"):
+        (extra / folder).mkdir(parents=True)
+    (extra / ".claude" / "settings.json").write_text("{}\n")
+    bare = (tmp_path / "bare").resolve()
+    bare.mkdir()
+    folders = (str(extra), str(bare))
+    _home, workspace, launch = _launch(
+        tmp_path, monkeypatch, PermissionMode.workspace, additional_dirs=folders, extra_folders=folders,
+    )
+    denied = [extra / ".claude" / "settings.json", extra / ".claude" / "skills" / "SKILL.md",
+              extra / ".git" / "hooks" / "pre-commit"]
+    planted = [bare / ".claude", bare / ".git"]
+    script = "\n".join([
+        f"echo note > {quote(str(extra / 'note.txt'))} && echo wrote",
+        *(f"echo x > {quote(str(path))}" for path in denied),
+        *(f"mkdir {quote(str(path))}" for path in planted),
+        f"mkdir {quote(str(bare / 'staged'))} && mv {quote(str(bare / 'staged'))} {quote(str(bare / '.claude'))}",
+        f"ln -s {quote(str(tmp_path))} {quote(str(bare / '.git'))}",
+    ])
+    client = CodexClient(
+        config=CodexConfig(
+            cwd=str(workspace),
+            env={"CODEX_HOME": str(tmp_path / "codex-home"), "MINDSHUB_CODEX_API_KEY": "x"},
+            config_overrides=launch.config_overrides,
+            client_name="test",
+            client_title="test",
+        ),
+        approval_handler=lambda _method, _params: {"decision": "decline"},
+    )
+    (tmp_path / "codex-home").mkdir()
+    client.start()
+    try:
+        client.initialize()
+        client.thread_start(launch.thread_params)
+        result = client.request(
+            "command/exec",
+            {"command": ["/bin/sh", "-c", script], "cwd": str(workspace), "timeoutMs": COMMAND_TIMEOUT_MS},
+            response_model=CommandExecResponse,
+        )
+    finally:
+        client.close()
+
+    assert result.stdout.splitlines() == ["wrote"], result.stderr
+    assert (extra / "note.txt").read_text() == "note\n"
+    for path in denied:
+        assert f"{path}: Operation not permitted" in result.stderr
+    assert (extra / ".claude" / "settings.json").read_text() == "{}\n"
+    assert not (extra / ".git" / "hooks" / "pre-commit").exists()
+    for path in planted:
+        assert not path.exists() and not path.is_symlink(), path
+
+
 def test_full_access_keeps_the_built_in_policy_on_mac(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _home_path, _workspace, launch = _launch(tmp_path, monkeypatch, PermissionMode.full_access)
 

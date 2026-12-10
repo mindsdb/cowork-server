@@ -19,6 +19,7 @@ from cowork.factory.launches import (
 )
 from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactoryWorktree
 from cowork.factory.notifier import notifier_for
+from cowork.factory.project_extra_folders import go_extra_folders
 from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction
 from cowork.factory.starter_skills import starter_skill_names
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
@@ -42,6 +43,10 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         reinstall_mcp_shim_if_missing()
     except OSError:
         raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
+    # The engine's runtime reads the Project's extra folders itself when it
+    # opens. Checking them here refuses a go whose folder is unavailable
+    # before any write, as a Claude Code go's check does.
+    go_extra_folders(db_uri=db_uri, ask_id=request.ask_id)
     try:
         harness_version = version("openai-codex-cli-bin")
     except PackageNotFoundError:
@@ -55,6 +60,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         with write_transaction(db_uri=db_uri) as session:
             issued = use_go_in_transaction(
                 session=session, request=request.model_copy(update={"harness_version": harness_version}), memory_md="",
+                extra_folders=[],
             )
             check_deadline()
         if not isinstance(issued, GoCheckAnswer):

@@ -83,6 +83,17 @@ class FactoryProjectLinearTeam(FactoryModel, table=True):
     team_key: str = Field(max_length=64)
 
 
+class FactoryProjectExtraFolders(FactoryModel, table=True):
+    """The folders outside the Project that its agents may read and write, as Save stored them."""
+
+    __tablename__ = "factory_project_extra_folders"
+
+    project_id: UUID = Field(primary_key=True)
+    #: The resolved paths, in the user's order, with no two naming the same folder.
+    folders: list[str] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    updated_at: datetime = Field(sa_type=sa.DateTime(timezone=True))  # type: ignore[call-overload]
+
+
 class FactoryLineageCommit(FactoryModel, table=True):
     """One row per start that moved either lineage: the checkout's commit and
     the head each lineage reached. A build that finds a factory revision it

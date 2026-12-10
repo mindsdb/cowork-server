@@ -69,6 +69,7 @@ jobs:
           --require-passed 'tests/test_coding_private_state.py::test_codex_refuses_private_reads_and_keeps_the_workspace_working[desktop-workspace-24]'
           --require-passed 'tests/test_coding_private_state.py::test_codex_refuses_private_reads_and_keeps_the_workspace_working[worker-workspace-24]'
           --require-passed tests/test_coding_private_state.py::test_factory_repository_is_read_only_and_other_prepared_folders_stay_private
+          --require-passed tests/test_coding_private_state.py::test_codex_writes_an_extra_folder_but_not_its_agent_settings_or_git_store
 
       - name: Upload macOS unit evidence
         if: always()
