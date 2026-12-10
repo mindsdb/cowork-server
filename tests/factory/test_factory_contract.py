@@ -387,7 +387,7 @@ def test_the_extra_folders_values():
     assert contract.EXTRA_FOLDER_UNAVAILABLE == "extra_folder_unavailable"
     assert [code.value for code in contract.ExtraFolderRefusalCode] == [
         "folder_not_absolute", "folder_missing", "not_a_folder", "inside_private_storage", "contains_private_storage",
-        "user_config_folder", "overlaps_project_folder",
+        "user_config_folder", "overlaps_project_folder", "unsupported_characters",
     ]
     assert contract.ExtraFolderRefusalDetail(code="not_a_folder", folder="/f").model_dump(mode="json") == {
         "code": "not_a_folder", "folder": "/f",

@@ -16,6 +16,7 @@ from cowork.coding.engines import codex_config
 from cowork.coding.engines.base import EngineMcpServer, EngineSessionConfig
 from cowork.coding.project_models import MAX_PROJECT_RESOURCES
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.project_extra_folders import _UNSUPPORTED_CHARACTERS
 
 
 _TASK = "e6bb1ba5-27bb-4960-9e0b-e1416901d2fe"
@@ -177,6 +178,63 @@ def test_codex_writes_an_extra_folder_but_not_its_agent_settings_or_git_store(
     assert not (extra / ".git" / "hooks" / "pre-commit").exists()
     for path in planted:
         assert not path.exists() and not path.is_symlink(), path
+
+
+def _writes_in_extra_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> bool:
+    """Whether the bundled Codex starts with an extra folder named ``name`` and writes in it. False when Codex
+    refuses to load the profile or its sandbox refuses the write."""
+    from openai_codex.client import CodexClient, CodexConfig
+    from openai_codex.errors import TransportClosedError
+    from openai_codex.generated.v2_all import CommandExecResponse
+
+    folder = (tmp_path / "user").resolve() / name
+    folder.mkdir(parents=True)
+    folders = (str(folder),)
+    _home, workspace, launch = _launch(
+        tmp_path, monkeypatch, PermissionMode.workspace, additional_dirs=folders, extra_folders=folders,
+    )
+    (tmp_path / "codex-home").mkdir()
+    client = CodexClient(
+        config=CodexConfig(
+            cwd=str(workspace),
+            env={"CODEX_HOME": str(tmp_path / "codex-home"), "MINDSHUB_CODEX_API_KEY": "x"},
+            config_overrides=launch.config_overrides,
+            client_name="test",
+            client_title="test",
+        ),
+        approval_handler=lambda _method, _params: {"decision": "decline"},
+    )
+    try:
+        client.start()
+        client.initialize()
+        client.thread_start(launch.thread_params)
+        result = client.request(
+            "command/exec",
+            {"command": ["/bin/sh", "-c", f"echo note > {quote(str(folder / 'note.txt'))} && echo wrote"],
+             "cwd": str(workspace), "timeoutMs": COMMAND_TIMEOUT_MS},
+            response_model=CommandExecResponse,
+        )
+    except TransportClosedError as error:
+        assert "only supports `deny` access" in str(error), error
+        return False
+    finally:
+        client.close()
+    return result.stdout.splitlines() == ["wrote"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+@pytest.mark.parametrize("name", [
+    *(f"notes {character} 2026" for character in sorted(_UNSUPPORTED_CHARACTERS)),
+    "notes {draft} (v2) - what's next! ^ & $ # % ~ \\ 2026",
+])
+def test_codex_writes_an_extra_folder_unless_its_name_holds_a_character_save_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    """Runs the bundled Codex: a folder whose path holds one of the characters Save refuses
+    (``project_extra_folders._UNSUPPORTED_CHARACTERS``) stops Codex from loading the profile or from writing the
+    folder, and every other character a name may hold works. Once Codex takes one of them, Save can let it through."""
+    refused = bool(set(name) & _UNSUPPORTED_CHARACTERS)
+    assert _writes_in_extra_folder(tmp_path, monkeypatch, name) is not refused
 
 
 def test_full_access_keeps_the_built_in_policy_on_mac(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

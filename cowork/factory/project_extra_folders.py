@@ -58,11 +58,19 @@ from cowork.services.projects import ProjectService
 #: the disk failing to answer, and raises.
 _UNREADABLE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM, errno.ENAMETOOLONG})
 
-#: The user's agent settings and keys, under the home folder.
-_USER_CONFIG_NAMES = (".claude", ".codex", ".ssh", ".aws", ".gnupg", ".kube", ".config", "Library/Keychains")
+#: The user's agent settings and keys, under the home folder. Codex loads the user's own skills from
+#: ``~/.agents/skills`` in every session.
+_USER_CONFIG_NAMES = (
+    ".claude", ".codex", ".agents", ".ssh", ".aws", ".gnupg", ".kube", ".config", "Library/Keychains",
+)
 
-#: The variables that move Claude Code's and Codex's settings folders.
-_USER_CONFIG_VARIABLES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+#: The variables that move those folders: Claude Code's and Codex's settings, ``~/.config`` and ``~/.gnupg``.
+_USER_CONFIG_VARIABLES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "GNUPGHOME")
+
+#: The characters a Codex · MindsHub engine can't take in a folder's path. Codex reads a permissions profile key
+#: that holds ``*``, ``?``, ``[`` or ``]`` as a pattern, which may only deny, so it refuses to start; and its
+#: sandbox can't write a folder whose path holds ``"``. No escape keeps either one literal.
+_UNSUPPORTED_CHARACTERS = frozenset('*?[]"')
 
 
 class ExtraFolderRefused(ValueError):
@@ -188,10 +196,11 @@ def _library_folder(*, db_uri: str) -> Path:
 
 
 def _in_the_library(*, path: Path, library: Path) -> bool:
-    """Whether ``path`` is the Library folder or a folder inside it, and none of the private stores no grant
-    opens."""
-    _roots, protected = private_workspace_roots()
-    return within(path=path, roots=(library,)) and not within(path=path, roots=protected)
+    """Whether ``path`` is the Library folder or a folder inside it, and inside none of the private stores no grant
+    opens and none of Cowork's private homes that sit in the Library, as ``COWORK_LIBRARY_DIR`` can place them."""
+    roots, protected = private_workspace_roots()
+    nested = [root for root in roots if within(path=root, roots=(library,))]
+    return within(path=path, roots=(library,)) and not within(path=path, roots=(*protected, *nested))
 
 
 def _checked(*, folder: str, overlaps: Sequence[Path], library: Path) -> _Checked:
@@ -205,6 +214,8 @@ def _checked(*, folder: str, overlaps: Sequence[Path], library: Path) -> _Checke
         code = ExtraFolderRefusalCode.user_config_folder
     elif _overlaps(path=checked.path, folders=overlaps):
         code = ExtraFolderRefusalCode.overlaps_project_folder
+    elif _UNSUPPORTED_CHARACTERS & set(str(checked.path)):
+        code = ExtraFolderRefusalCode.unsupported_characters
     else:
         return checked
     raise ExtraFolderRefused(code=code, folder=folder)

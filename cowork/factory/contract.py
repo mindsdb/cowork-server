@@ -737,6 +737,9 @@ class ExtraFolderRefusalCode(StrEnum):
     #: A Project's repository checkout or plain folder, or the Factory worktrees
     #: folder, a folder inside one, or one that holds one.
     overlaps_project_folder = "overlaps_project_folder"
+    #: The folder's resolved path holds ``*``, ``?``, ``[``, ``]`` or ``"``, which a Codex · MindsHub engine
+    #: can't be given.
+    unsupported_characters = "unsupported_characters"
 
 
 class ExtraFolderRefusalDetail(BaseModel):
