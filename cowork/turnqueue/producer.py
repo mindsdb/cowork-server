@@ -1279,6 +1279,18 @@ def step_stream_events(data: dict) -> list:
     return []
 
 
+def _saved_planning_effort(user_settings, model: str) -> str | None:
+    """The effort saved in Settings for the planning model, while that model is the one running.
+
+    The rule a desktop turn applies (providers.build_llm_client): a model the
+    turn runs instead of the saved one, picked in the composer or swapped in
+    by resolution when the balance can't pay, doesn't take an effort chosen
+    for another model.
+    """
+    saved = getattr(user_settings, "planning_reasoning_effort", None)
+    return saved if saved and getattr(user_settings, "planning_model", None) == model else None
+
+
 def _offered_effort(model: str, effort: str | None, *, org_id: str | None,
                     user_id: str | None) -> str | None:
     """``effort`` when ``model`` advertises it, else None so the pod keeps its default.
@@ -1461,7 +1473,8 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     block: the pod recalls only what the block names, and a request without
     one would let it fall back to a mounted org skills tree
     (cowork.handlers.responses.remote_turn_skills).
-    `reasoning_effort` is the composer's pick for this turn; None leaves the
+    `reasoning_effort` is the composer's pick for this turn; None takes the
+    effort saved for the planning model while that model runs, else the
     pod's configured default.
     `memory_off` tells the controller this turn's settings say memory reads
     are off, so it mounts no global memory tier for the pod, on a new pod
@@ -1501,7 +1514,6 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
         from cowork.db.units import run_on_unit_threads
 
         model = (await run_on_unit_threads(partial(get_user_settings, scope))).resolved_planning_model
-    reasoning_effort = _offered_effort(model, reasoning_effort, org_id=org_id, user_id=user_id)
 
     # Independent network round trips (llm's turn-key mint, oauth's active-
     # connections list) — run concurrently rather than paying both latencies
@@ -1515,6 +1527,10 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
         from cowork.db.units import run_on_unit_threads
 
         user_settings = await run_on_unit_threads(partial(get_user_settings, scope))
+        reasoning_effort = _offered_effort(
+            model, reasoning_effort or _saved_planning_effort(user_settings, model),
+            org_id=org_id, user_id=user_id,
+        )
         workspace_id = getattr(user_settings, "hub_workspace_id", "") or None
         oauth_connections_coro = _oauth_block_and_connector_key(
             org_id=org_id, user_id=user_id, disabled=disabled, correlation_id=corr,

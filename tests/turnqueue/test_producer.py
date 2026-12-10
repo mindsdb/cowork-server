@@ -792,6 +792,43 @@ async def test_stream_remote_replies_forwards_reasoning_effort_only_when_selecte
     assert "reasoning_effort" not in without
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("saved_model", "saved_effort", "selected", "queued"), [
+    ("m", "low", None, "low"),
+    ("m", "low", "high", "high"),
+    ("other", "low", None, "absent"),
+    ("m", None, None, "absent"),
+])
+async def test_a_turn_that_names_no_effort_takes_the_one_saved_for_its_model(
+    monkeypatch, org_settings, saved_model, saved_effort, selected, queued,
+):
+    """As on desktop: the saved planning effort applies only while the saved
+    planning model is the one the turn runs, and the composer's pick wins."""
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    scope = TenantScope(org_mode=True, org_id="effort-saved", user_id="u1")
+    snapshot = UserSettings(planning_model=saved_model, planning_reasoning_effort=saved_effort)
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "effort-saved", reasoning_effort=selected)
+    assert params.get("reasoning_effort", "absent") == queued
+
+
+@pytest.mark.asyncio
+async def test_a_saved_effort_the_model_no_longer_offers_is_left_out_of_the_job(
+    monkeypatch, org_settings,
+):
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    await _seed_org_catalog(monkeypatch, [{"id": "m", "reasoning_efforts": ["low", "high"]}])
+    scope = TenantScope(org_mode=True, org_id="o1", user_id="u1")
+    snapshot = UserSettings(planning_model="m", planning_reasoning_effort="max")
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "o1")
+    assert "reasoning_effort" not in params
+
+
 def _seed_org_catalog(monkeypatch, rows):
     """Fill the real org catalog cache for o1/u1 from a faked gateway answer."""
 
