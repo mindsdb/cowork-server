@@ -168,6 +168,7 @@ class ScheduleService:
         timezone: str = "UTC",
         project_id: UUID | None = None,
         enabled: bool = True,
+        deliver_to_teams: bool = False,
         recurrence: dict | None = None,
         disabled_connections: list[dict] | None = None,
     ) -> Schedule:
@@ -186,6 +187,7 @@ class ScheduleService:
             timezone=timezone,
             project_id=target_project_id,
             enabled=enabled,
+            deliver_to_teams=deliver_to_teams,
             disabled_connections=disabled_connections or None,
             # `timezone` is this method's zone-name argument here.
             paused_at=None if enabled else datetime.now(timezone_.utc),
@@ -321,7 +323,7 @@ class ScheduleService:
         runs once more (see _slot_left_due). A one-off whose time has passed
         cannot wait for anything; run it now or give it a new time."""
         now = datetime.now(timezone.utc)
-        if not time_left(schedule, now):
+        if state_of(schedule) != ScheduleState.disabled and not time_left(schedule, now):
             raise ScheduleConflict(PASSED)
         apply(schedule, ScheduleEvent.resume, now=now)
         schedule.consecutive_failures = 0
@@ -701,13 +703,18 @@ class ScheduleRunService:
         outcome: AttemptOutcome | None = None,
         commit: bool = True,
         unavailable_model: str | None = None,
+        teams_delivery: str | None = None,
     ) -> ScheduleRun | None:
         """Record how a run still `running` ended (settle_run); None once it
-        has finished or been reaped."""
+        has finished or been reaped. ``teams_delivery`` records that its result
+        is owed to Teams, in the same write, so a restart right after can't
+        lose it."""
         run = self.lock_running_run(run_id)
         if run is None:
             return None
         settle_run(run, outcome, error=error, release_slot=release_slot, unavailable_model=unavailable_model)
+        if teams_delivery is not None:
+            run.teams_delivery = teams_delivery
         if conversation_id is not None:
             run.conversation_id = self.still_exists(conversation_id)
         self.session.add(run)
@@ -723,7 +730,7 @@ class ScheduleRunService:
             self.session.rollback()
             return self.finish_run(
                 run_id, error=error, release_slot=release_slot, outcome=outcome,
-                unavailable_model=unavailable_model,
+                unavailable_model=unavailable_model, teams_delivery=teams_delivery,
             )
         self.session.refresh(run)
         return run
