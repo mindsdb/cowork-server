@@ -7,20 +7,23 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
 from openai_codex.generated.v2_all import ListMcpServerStatusResponse, SkillsListResponse
 
+from cowork.api.v1.endpoints import coding
 from cowork.coding.contracts import ResolvedSkill, SessionStatus
 from cowork.coding.engines import codex_config
 from cowork.coding.engines.codex import CodexEngine
 from cowork.coding.project_models import RepositoryResource
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE
-from cowork.factory.contract import GO_CHECK_PATH
+from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH
 from cowork.factory.hook_listener import serve_hook_app
 from cowork.factory.hooks import create_hook_app
+from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_START_PREFILL_PATH
 from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS
 from cowork.factory.write_path import write_transaction
 from cowork.models.project import Project
@@ -29,6 +32,7 @@ from tests.factory import test_engine_launch, test_worktrees
 from tests.factory.test_engine_launch import _go, _prepare, _start
 from tests.factory.test_handoff_answers import _branch_start, _gate, _only_card, _start_item
 from tests.factory.test_launch_go import DESKTOP, WINDOW
+from tests.factory.test_start_box import START
 from tests.factory.test_worktrees import make_repository
 from tests.support.coding.service_fakes import CREDS, wait_for_status
 from tests.test_coding_codex_read_only import ScriptedModel, _function_call
@@ -49,6 +53,52 @@ async def private_listener(factory_home, native_windows_factory_listener):
         yield
     finally:
         await listener.stop()
+
+
+@pytest.mark.parametrize("effort", ["max", "ultra"])
+async def test_native_factory_first_request_uses_the_approved_effort(
+    api, body, local_engine, private_listener, factory_home, tmp_path, monkeypatch, effort,
+):
+    service, engine = local_engine
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "operator" / ".codex"))
+    monkeypatch.setattr(engine, "open_session", CodexEngine().open_session)
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    model_id = "gpt-5.5"
+    catalog = SimpleNamespace(ids=[model_id], efforts={model_id: {"efforts": ["high", "max", "ultra"]}})
+    monkeypatch.setattr("cowork.factory.kind_of_work.cached_minds_models", lambda url, *, api_key: catalog)
+    monkeypatch.setattr(coding, "_model_levels", lambda _: catalog)
+    session_id = str(uuid4())
+    requests = []
+    with closing(ScriptedModel([], requests=requests)) as model:
+        monkeypatch.setattr(codex_config, "local_inference_base_url", lambda _port: model.url)
+        async with api as client:
+            saved = await client.put(FACTORY_DEFAULT_PICKS_PATH + "/codex", headers=START,
+                                     json={"model": model_id, "effort": effort})
+            assert saved.status_code == 200, saved.text
+            prefill = await client.get(FACTORY_START_PREFILL_PATH, headers=START, params={
+                "project_id": body["project_id"], "work_kind": "general", "harness": "codex_engine",
+            })
+            assert prefill.status_code == 200, prefill.text
+            opening = prefill.json()
+            assert (opening["prefill_source"], opening["prefill"]["effort"]) == ("user_default", effort)
+            receipt = await _start(client=client, body={**body, "work_kind": "general", "opening": opening},
+                                   model=model_id, effort=effort)
+            approved = await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)
+            assert approved.status_code == 200, approved.text
+            assert (approved.json()["state"], approved.json()["opening"]) == ("approved", opening)
+            await _prepare(client=client, receipt=receipt, session_id=session_id)
+            launch = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+            assert launch.status_code == 200, launch.text
+        task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=90)
+        # Codex records the selected turn effort, but sends Max to the provider for both Max and Ultra.
+        history = codex_config.persistent_home(tmp_path / "coding") / "sessions"
+        [rollout] = history.rglob(f"rollout-*-{task.engine_session_id}.jsonl")
+        with rollout.open(encoding="utf-8") as stream:
+            turn = next(record["payload"] for record in map(json.loads, stream) if record["type"] == "turn_context")
+        assert (turn["model"], turn["effort"]) == (model_id, effort)
+        assert (requests[0]["model"], requests[0]["reasoning"]["effort"]) == (model_id, "max")
 
 
 async def test_native_factory_build_command_sees_the_branch_and_ports_shown_before_start(
