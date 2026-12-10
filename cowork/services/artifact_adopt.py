@@ -97,7 +97,8 @@ class AdoptOutcome:
             if result.status == "refused" and result.reason:
                 line = f"Not saved: {name} — {REFUSAL_TEXT[result.reason]}"
                 if result.kept_as is not None:
-                    line += f". It is kept in {files.KEPT_DIRNAME}/{_printable(result.kept_as)} in this conversation's files."
+                    kept = f"{files.KEPT_DIRNAME}/{_printable(result.kept_as)}"
+                    line += f". It is kept in {kept} in this conversation's files."
                 lines.append(line)
             elif result.status == "exists" and result.dropped_writes:
                 lines.append(f"Not saved: {name} — {_EXISTS_TEXT}")
@@ -226,7 +227,9 @@ async def _adopt_all(run: _Pass) -> list[AdoptResult]:
             continue
         try:
             located_elsewhere = await run_db(
-                partial(_id_located_elsewhere, artifact_id=inspection.artifact_id, project_id=run.project_id, slug=slug),
+                partial(
+                    _id_located_elsewhere, artifact_id=inspection.artifact_id, project_id=run.project_id, slug=slug,
+                ),
                 scope=run.scope,
             )
         except Exception:
