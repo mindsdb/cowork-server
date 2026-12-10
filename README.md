@@ -26,6 +26,8 @@ The desktop reads personal harness preferences from `GET /api/v1/factory/default
 
 In Factory, Cmd+K searches the signed-in desktop account’s work items by number or title, agents by name or work item, Library pages by title, and agent messages by subject. The window reads up to 25 matches per group from `GET /api/v1/search/factory` with its window proof. A numeric query such as `12` or `#12` puts the exact work item first. Closed items remain searchable across projects.
 
+The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_item_id}` with the window's proof. A blank title or a `description` field returns 422. The description is a Library note, and edits to it use the Library version route below.
+
 ## Factory Library
 
 The local Factory sidecar stores Library reminder times in SQLite. It returns due pages unread at startup and while the app runs. The desktop can apply one action to selected pages and undo the changes together. Both operations require the window’s proof. Protected project pages stay in place when a selection moves to Trash. The desktop's editor saves a page's exact text as a new version with `POST /api/v1/factory/library/pages/{page_id}/versions`, which requires the window's proof. [The save route, its refusals and a save sent again](FACTORY.md#factory-library)
