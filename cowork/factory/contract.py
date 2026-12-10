@@ -171,11 +171,14 @@ FACTORY_TRAY_RELEASE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/release"
 FACTORY_TRAY_SEND_NOTES_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/notes"
 
 #: Desktop main's record of a text send, the user's text from Chat or the
-#: coordinator's panel that waits in a hosted tab's queue, and its read at
-#: the first sidecar ready of an app run of every queued tray send and text
-#: send. Mirrored in cowork's src/shared/factory-contract.ts.
+#: coordinator's panel that waits in a hosted tab's queue, its mark that a
+#: box took back the words of a record that closed unsent, and its start
+#: read of every queued tray send and text send and of the closed text
+#: sends whose words no box took yet. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
 FACTORY_SEND_RECORDS_PATH = "/api/v1/factory/send-records"
 FACTORY_SEND_RECORD_PATH = FACTORY_SEND_RECORDS_PATH + "/{record_id}"
+FACTORY_SEND_RECORD_TAKEN_PATH = FACTORY_SEND_RECORD_PATH + "/taken"
 FACTORY_QUEUED_SENDS_PATH = "/api/v1/factory/queued-sends"
 
 #: The longest message desktop main types into a Claude Code tab. A longer set

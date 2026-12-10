@@ -5,12 +5,18 @@ The window adds, lists and removes a page's notes, lists a page's sends, and
 resolves one or takes it back to the tray (Back to tray). Desktop main alone
 makes a send, reports its delivery, releases a queued send and edits a
 queued send's notes, so those take the launch's app secret as well as the
-window's proof. It also writes each text send's record and reads every
-queued send at the first sidecar ready of an app run. Every write also
-takes the signed-in assertion and refuses under a tenant scope, as the
-Library's intake does, since a note's text and a text send's words are
-later typed as the user's own words. The reads check only the signed-in
-owner, as the Library's page reads do.
+window's proof. It also writes each text send's record, marks the words of
+a closed one taken back into a box, and reads every queued send and the
+words owed back at the first sidecar ready of an app run for each store.
+That start read closes each record a prompt already took as typed, so it
+takes the app secret and the guards of a write too. The release, the notes
+edit and the send-record routes rebuild the path's send or record id from
+its number (``tray.send_key``, ``send_records.record_key``), so no read
+takes the request's text, and an id they can't rebuild is ``not_found``.
+Every write also takes the signed-in assertion and refuses under a tenant
+scope, as the Library's intake does, since a note's text and a text send's
+words are later typed as the user's own words. The window's reads check
+only the signed-in owner, as the Library's page reads do.
 
 Every refusal names a ``TrayRefusal`` code, the ``TrayReason`` of a send
 refused before it is made, or a ``SendRecordRefusal`` code, in ``detail``
@@ -33,6 +39,7 @@ from cowork.factory.contract import (
     ERROR_CODE_HEADER,
     FACTORY_QUEUED_SENDS_PATH,
     FACTORY_SEND_RECORD_PATH,
+    FACTORY_SEND_RECORD_TAKEN_PATH,
     FACTORY_TRAY_DELIVERY_PATH,
     FACTORY_TRAY_NOTE_PATH,
     FACTORY_TRAY_NOTES_PATH,
@@ -45,8 +52,20 @@ from cowork.factory.contract import (
 )
 from cowork.factory.launch_routes import FACTORY_PREFIX, require_launch_app_secret
 from cowork.factory.library_routes import library_owner, refuse_without_handoff, signed_in_owner
-from cowork.factory.send_record_contracts import QueuedSends, SendRecordAnswer, SendRecordRefusal, SendRecordWrite
-from cowork.factory.send_records import SendRecordError, queued_sends, write_send_record
+from cowork.factory.send_record_contracts import (
+    QueuedSends,
+    SendRecordAnswer,
+    SendRecordRefusal,
+    SendRecordRow,
+    SendRecordWrite,
+)
+from cowork.factory.send_records import (
+    SendRecordError,
+    queued_sends,
+    record_key,
+    take_send_record,
+    write_send_record,
+)
 from cowork.factory.tray import (
     TrayError,
     TraySendRefusal,
@@ -59,6 +78,7 @@ from cowork.factory.tray import (
     record_delivery,
     release_send,
     resolve_send,
+    send_key,
     send_notes,
     take_back_send,
 )
@@ -121,6 +141,7 @@ _SEND_REFUSALS = frozenset(get_args(TraySendRefusal))
 SEND_RECORD_REFUSAL_STATUS: dict[SendRecordRefusal, int] = {
     "not_found": 404,
     "send_record_closed": 409,
+    "send_record_queued": 409,
     "invalid_argument": 422,
     "harness_not_supported": 422,
 }
@@ -154,6 +175,22 @@ def _send_record_errors() -> Iterator[None]:
             status_code=SEND_RECORD_REFUSAL_STATUS[error.code], detail=error.code,
             headers={ERROR_CODE_HEADER: error.code},
         ) from None
+
+
+def _send_key(*, send_id: str) -> str:
+    """The send id rebuilt from its number (``tray.send_key``); any other text is ``not_found``."""
+    key = send_key(send_id)
+    if key is None:
+        raise TrayError(code="not_found")
+    return key
+
+
+def _record_key(*, record_id: str) -> str:
+    """The record id rebuilt from its number (``send_records.record_key``); any other text is ``not_found``."""
+    key = record_key(record_id)
+    if key is None:
+        raise SendRecordError(code="not_found")
+    return key
 
 
 _WINDOW = [Depends(require(WindowProof))]
@@ -233,7 +270,7 @@ def release_tray_send(
     *, send_id: str, release: TrayRelease, _held: HandoffHeld, _secret: LaunchAppSecret, owner: WriteOwner,
 ) -> TraySendAnswer:
     with _tray_errors():
-        return release_send(db_uri=_db_uri(), owner_user_id=owner, send_id=send_id, release=release)
+        return release_send(db_uri=_db_uri(), owner_user_id=owner, send_id=_send_key(send_id=send_id), release=release)
 
 
 @router.post(_route(path=FACTORY_TRAY_SEND_NOTES_PATH), dependencies=_WINDOW)
@@ -241,7 +278,7 @@ def edit_tray_send_notes(
     *, send_id: str, edit: TrayNotesEdit, _held: HandoffHeld, _secret: LaunchAppSecret, owner: WriteOwner,
 ) -> TraySendRow:
     with _tray_errors():
-        return edit_send_notes(db_uri=_db_uri(), owner_user_id=owner, send_id=send_id, edit=edit)
+        return edit_send_notes(db_uri=_db_uri(), owner_user_id=owner, send_id=_send_key(send_id=send_id), edit=edit)
 
 
 @router.put(_route(path=FACTORY_SEND_RECORD_PATH), dependencies=_WINDOW)
@@ -249,11 +286,25 @@ def write_text_send_record(
     *, record_id: str, write: SendRecordWrite, _held: HandoffHeld, _secret: LaunchAppSecret, owner: WriteOwner,
 ) -> SendRecordAnswer:
     with _send_record_errors():
-        return write_send_record(db_uri=_db_uri(), owner_user_id=owner, record_id=record_id, write=write)
+        return write_send_record(
+            db_uri=_db_uri(), owner_user_id=owner, record_id=_record_key(record_id=record_id), write=write,
+        )
+
+
+@router.post(_route(path=FACTORY_SEND_RECORD_TAKEN_PATH), dependencies=_WINDOW)
+def take_text_send_record(
+    *, record_id: str, _held: HandoffHeld, _secret: LaunchAppSecret, owner: WriteOwner,
+) -> SendRecordRow:
+    """A box took back the words of a text send that closed unsent (``take_send_record``)."""
+    with _send_record_errors():
+        return take_send_record(db_uri=_db_uri(), owner_user_id=owner, record_id=_record_key(record_id=record_id))
 
 
 @router.get(_route(path=FACTORY_QUEUED_SENDS_PATH), dependencies=_WINDOW)
-def read_queued_sends(*, owner: Owner) -> QueuedSends:
-    """Every send that waits in desktop main's queue, which it reads at the
-    first sidecar ready of an app run and returns."""
+def read_queued_sends(*, _held: HandoffHeld, _secret: LaunchAppSecret, owner: WriteOwner) -> QueuedSends:
+    """Every send that waits in desktop main's queue, and the words of each
+    text send that closed unsent and that no box took back yet, which
+    desktop main reads at the first sidecar ready of an app run for each
+    store (``queued_sends``). The read first closes each record a prompt
+    already took as typed, so it takes the guards of desktop main's writes."""
     return queued_sends(db_uri=_db_uri(), owner_user_id=owner)

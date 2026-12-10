@@ -5,30 +5,48 @@ returns it."""
 
 import json
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 from sqlmodel import select
 
+from cowork.factory import events, tray
 from cowork.factory.contract import (
     ERROR_CODE_HEADER,
     FACTORY_TRAY_DELIVERY_PATH,
     FACTORY_TRAY_NOTES_PATH,
+    FACTORY_TRAY_RELEASE_PATH,
     FACTORY_TRAY_RESOLVE_PATH,
     FACTORY_TRAY_SEND_NOTES_PATH,
     FACTORY_TRAY_TAKE_BACK_PATH,
     HostedTabExit,
 )
+from cowork.factory.event_stream import append_event
 from cowork.factory.hosted_tabs import record_exit
+from cowork.factory.library_contracts import Anchor
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactoryEventRow, FactoryHostedTab, LibraryTrayNoteRow, LibraryTraySendRow
+from cowork.factory.models import (
+    FactoryEventRow,
+    FactoryHostedTab,
+    FactorySessionRow,
+    LibraryPageRow,
+    LibraryTrayNoteRow,
+    LibraryTraySendRow,
+)
 from cowork.factory.records import read_interventions
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.tray_message import TrayMessageNote
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.tray_setup import (
     MAIN,
+    OWNER,
+    PROJECT,
     WINDOW,
     WRITER,
     WRITER_NAME,
     add_note,
+    exit_before_any_hook,
+    exit_writer,
     hook,
     hook_capability,
     launch,
@@ -38,6 +56,7 @@ from tests.factory.tray_setup import (
     send,
     sends,
     set_state,
+    spawn,
     tray_events,
     tray_notes,
     write,
@@ -218,7 +237,8 @@ def test_a_release_once_the_writers_terminal_is_gone_returns_the_send_for_good(
     held = _queued(factory_home=factory_home, library_api=library_api, page_id=page)
     send_id = held["send_id"]
     if gone == "exited":
-        record_exit(db_uri=factory_home.db_uri, session_id=WRITER, exited=HostedTabExit(quitting=False, pid=4242))
+        # Exit 0 is the agent's end.
+        exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=0)
     else:
         # The session's newest launch is in another Cowork project, so none is left for the send's.
         launch(db_uri=factory_home.db_uri, project="beta")
@@ -452,7 +472,20 @@ def test_the_notes_edit_rebuilds_a_queued_sends_message_and_the_tray_keeps_the_n
         part for part in held["parts"] if part["kind"] == "pasted"
     ]
     stored = _stored(factory_home=factory_home, send_id=send_id)
-    assert [span["origin"] for span in stored.spans].count("tray_fence") == 2
+    # The spans are the rebuilt message's, so each one still covers its own text.
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        page_row = session.get(LibraryPageRow, page)
+        notes = {row.note_id: row for row in session.exec(select(LibraryTrayNoteRow)).all()}
+    rebuilt = tray._message(send_id=send_id, page=page_row, notes=[
+        TrayMessageNote(anchor=Anchor.model_validate(notes[note["note_id"]].anchor), note=words, line=3)
+        for note, words in ((first, "Only on Mondays after the update?"), (second, None))
+    ])
+    assert stored.spans == [span.model_dump() for span in rebuilt.spans]
+    assert stored.parts == [part.model_dump() for part in rebuilt.parts]
+    message = "".join(part["text"] for part in stored.parts)
+    typed = [message[span["start"]:span["end"]] for span in stored.spans if span["origin"] == "typed"]
+    assert typed == ["Only on Mondays after the update?"]
+    assert [span["origin"] for span in stored.spans] == ["tray_fence", "typed", "tray_fence"]
 
     _report(client=library_api, send_id=send_id, body={"result": "tab_gone"})
     assert _tray_words(client=library_api, page_id=page) == ["Only on Mondays after the update?", None]
@@ -604,7 +637,10 @@ def test_send_now_counts_one_redirect_on_a_writer_whose_last_turn_ended(*, facto
     hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1", received_at=start)
     hook(capability=capability, kind="Stop", last_assistant_message="Done.", prompt_id="p-1",
          received_at=start + timedelta(seconds=5))
-    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page, state="starting")["send_id"]
+    send_id = _queued(
+        factory_home=factory_home, library_api=library_api, page_id=page, state="waiting_outside",
+    )["send_id"]
+    assert _stored(factory_home=factory_home, send_id=send_id).reason == "no_input_state"
     assert release(client=library_api, send_id=send_id, send_now=True).json()["delivered"] == "to_type"
     body = {**written(entered_at=start + timedelta(seconds=10)), "send_now": True}
     assert _report(client=library_api, send_id=send_id, body=body).status_code == 200
@@ -642,3 +678,263 @@ def test_a_send_now_count_that_fails_leaves_the_written_report(*, factory_home, 
     report = _report(client=library_api, send_id=answer["send_id"], body={**written(), "send_now": True})
     assert (report.status_code, report.json()["state"]) == (200, "next_step")
     assert any(getattr(record, "event", None) == "factory_send_now_count_failed" for record in caplog.records)
+
+
+def _release_path(*, send_id: str) -> str:
+    return FACTORY_TRAY_RELEASE_PATH.replace("{send_id}", send_id)
+
+
+@pytest.mark.parametrize("exit_code", [1, None])
+def test_a_release_after_an_exit_resume_can_continue_keeps_the_send_for_the_resume(
+    *, factory_home, library_api, page, writer, exit_code,
+):
+    """The writer's process ends alone with a code other than 0, or none: its
+    tab closes and its launch is no longer open, but it is Failed with Resume
+    offered, so the send waits for the Resume rather than come back."""
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page)["send_id"]
+    exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=exit_code)
+    for send_now in (False, True):
+        answer = release(client=library_api, send_id=send_id, send_now=send_now).json()
+        assert (answer["delivered"], answer["reason"], answer["writer_state"]) == ("queued", "stopped", None)
+    stored = _stored(factory_home=factory_home, send_id=send_id)
+    assert (stored.state, stored.reason) == ("queued", "stopped")
+    assert tray_notes(client=library_api, page_id=page) == []
+    # A new send to the same writer joins the wait.
+    later = send(client=library_api, page_id=page, notes=[
+        add_note(client=library_api, page_id=page, quote="The cause is the NTP poll."),
+    ]).json()
+    assert (later["delivered"], later["reason"]) == ("queued", "stopped")
+
+
+def test_a_release_after_an_exit_before_any_hook_returns_the_send_for_good(*, factory_home, library_api, page):
+    """The writer's row is Failed with Open terminal, not Resume, so the send
+    comes back rather than wait for a Resume nobody offers."""
+    spawn(db_uri=factory_home.db_uri, expected_seq=launch(db_uri=factory_home.db_uri))
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page, state="starting")["send_id"]
+    exit_before_any_hook(db_uri=factory_home.db_uri)
+    answer = release(client=library_api, send_id=send_id).json()
+    assert (answer["delivered"], answer["reason"]) == ("held", "tab_gone")
+    stored = _stored(factory_home=factory_home, send_id=send_id)
+    assert (stored.state, stored.reason) == ("returned", "tab_gone")
+
+
+def test_a_release_after_end_agent_returns_the_send_for_good(*, factory_home, library_api, page, writer):
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page)["send_id"]
+    exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=1)
+    append_event(db_uri=factory_home.db_uri, event=events.SessionEnded(
+        user_id=OWNER, project_id=PROJECT, session_id=WRITER, work_item_id="wi_12", harness="claude_code",
+        source="launcher", data=events.ReasonData(reason=events.END_AGENT_REASON),
+    ))
+    answer = release(client=library_api, send_id=send_id).json()
+    assert (answer["delivered"], answer["reason"]) == ("held", "tab_gone")
+
+
+def _projection(*, factory_home) -> SessionProjection:
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        return SessionProjection.model_validate(session.get(FactorySessionRow, WRITER).projection)
+
+
+@pytest.mark.parametrize(("prompt", "state"), [
+    ("workspace_trust", "waiting_on_trust"), ("server_managed_settings", "waiting_on_approval"),
+])
+def test_a_trust_or_approval_dialog_the_agent_list_found_holds_a_send_now(
+    *, factory_home, library_api, page, prompt, state,
+):
+    """The agent list alone opens the trust and approval states, below full
+    watch, and Cowork never types into their dialog."""
+    seq = launch(db_uri=factory_home.db_uri)
+    spawn(db_uri=factory_home.db_uri, expected_seq=seq)
+    append_event(db_uri=factory_home.db_uri, event=events.SessionTrustPending(
+        user_id=OWNER, project_id=PROJECT, work_item_id="wi_12", session_id=WRITER, harness="claude_code",
+        source="agent_view", data=events.SessionTrustPendingData(prompt=prompt),
+    ))
+    shown = _projection(factory_home=factory_home)
+    assert (shown.state, shown.watch_level) == (state, "agent_list")
+    answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    assert (answer["delivered"], answer["reason"]) == ("queued", "needs_you")
+    again = release(client=library_api, send_id=answer["send_id"], send_now=True).json()
+    assert (again["delivered"], again["reason"]) == ("queued", "needs_you")
+    assert _stored(factory_home=factory_home, send_id=answer["send_id"]).state == "queued"
+
+
+def test_a_permission_dialog_open_across_a_sidecar_restart_holds_a_send_now(*, factory_home, library_api, page):
+    """A restart drops the writer's watch below full and keeps the ask the
+    dialog opened, so even an idle screen read holds the send."""
+    seq = ready_writer(db_uri=factory_home.db_uri)
+    capability = hook_capability(db_uri=factory_home.db_uri, seq=seq)
+    hook(capability=capability, kind="SessionStart", source="startup")
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1")
+    hook(capability=capability, kind="PermissionRequest", prompt_id="p-1", tool_name="Bash",
+         tool_input={"command": "make test"})
+    held = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    assert (held["delivered"], held["reason"]) == ("queued", "needs_you")
+    append_event(db_uri=factory_home.db_uri, event=events.AdapterDegraded(
+        user_id=OWNER, project_id=PROJECT, work_item_id="wi_12", session_id=WRITER, harness="claude_code",
+        source="sidecar", data=events.AdapterDegradedData(reason="sidecar_restarted"),
+    ))
+    shown = _projection(factory_home=factory_home)
+    assert (shown.state, shown.watch_level, shown.watch_cause, bool(shown.blocking_asks)) == (
+        "needs_you", "agent_list", "sidecar_restarted", True,
+    )
+    answer = release(client=library_api, send_id=held["send_id"], send_now=True, screen_turn="idle").json()
+    assert (answer["delivered"], answer["reason"]) == ("queued", "needs_you")
+
+
+def test_a_hold_report_of_no_input_state_keeps_the_hold_desktop_main_found(*, factory_home, library_api, page, writer):
+    """Desktop main's own ``no_input_state``, from the agent list's read,
+    says less than its own holds of the tab, so it leaves them; its report
+    of a dialog or a wait for Resume replaces them."""
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page)["send_id"]
+    held = _report(client=library_api, send_id=send_id, body={"result": "queued", "reason": "unsent_text"})
+    assert held.json()["reason"] == "unsent_text"
+    report = _report(client=library_api, send_id=send_id, body={"result": "queued", "reason": "no_input_state"})
+    assert report.json()["reason"] == "unsent_text"
+    paused = _report(client=library_api, send_id=send_id, body={"result": "queued", "reason": "writer_paused"})
+    assert paused.json()["reason"] == "writer_paused"
+    for reason in ("stopped", "needs_you", "no_input_state"):
+        answered = _report(client=library_api, send_id=send_id, body={"result": "queued", "reason": reason})
+        assert answered.json()["reason"] == reason
+    # A report of desktop main's own hold over a sidecar hold sets it.
+    cleared = _report(client=library_api, send_id=send_id, body={"result": "queued", "reason": "input_not_clear"})
+    assert cleared.json()["reason"] == "input_not_clear"
+
+
+@pytest.mark.parametrize("found", ["unsent_text", "input_not_clear", "writer_paused"])
+def test_a_releases_hold_replaces_the_hold_desktop_main_found(*, factory_home, library_api, page, writer, found):
+    """Desktop main posts a release only once its own checks of the tab
+    pass, so the writer's hold replaces the reason those checks left, and
+    Send now then types through ``no_input_state``."""
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page)["send_id"]
+    held = _report(client=library_api, send_id=send_id, body={"result": "queued", "reason": found})
+    assert held.json()["reason"] == found
+    # The writer's turn ended with a background task still running.
+    set_state(db_uri=factory_home.db_uri, state="waiting_outside")
+    answer = release(client=library_api, send_id=send_id).json()
+    assert (answer["delivered"], answer["reason"]) == ("queued", "no_input_state")
+    assert _stored(factory_home=factory_home, send_id=send_id).reason == "no_input_state"
+    assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "queued", "no_input_state", "window")
+    sent = release(client=library_api, send_id=send_id, send_now=True).json()
+    assert (sent["delivered"], sent["writer_state"], sent["reason"]) == ("to_type", "working", None)
+
+
+def test_a_sending_send_desktop_main_holds_takes_its_hold_whatever_it_is(*, factory_home, library_api, page, writer):
+    """A release cleared the send's reason, so desktop main's hold report sets it."""
+    answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    body = {"result": "queued", "reason": "no_input_state"}
+    report = _report(client=library_api, send_id=answer["send_id"], body=body)
+    assert (report.json()["state"], report.json()["reason"]) == ("queued", "no_input_state")
+
+
+def _attempt(digit: str) -> str:
+    return "ra_" + digit * 32
+
+
+def _release_with(*, client, send_id: str, attempt_id: str | None, send_now: bool = False):
+    body: dict = {"send_now": send_now}
+    if attempt_id is not None:
+        body["attempt_id"] = attempt_id
+    return client.post(_release_path(send_id=send_id), json=body, headers=MAIN)
+
+
+def test_a_release_whose_answer_was_lost_answers_to_type_again_for_the_same_attempt(
+    *, factory_home, library_api, page, writer,
+):
+    held = _queued(factory_home=factory_home, library_api=library_api, page_id=page)
+    send_id = held["send_id"]
+    set_state(db_uri=factory_home.db_uri, state="working")
+    first = _release_with(client=library_api, send_id=send_id, attempt_id=_attempt("a")).json()
+    assert (first["delivered"], first["writer_state"]) == ("to_type", "working")
+    moved = _stored(factory_home=factory_home, send_id=send_id)
+    assert (moved.state, moved.release_attempt_id) == ("sending", _attempt("a"))
+    events_after = tray_events(db_uri=factory_home.db_uri)
+    # A dialog opened meanwhile: the writer takes no text, so the repeat answers the stored state.
+    set_state(db_uri=factory_home.db_uri, state="needs_you")
+    repeat = _release_with(client=library_api, send_id=send_id, attempt_id=_attempt("a"))
+    assert repeat.status_code == 200, repeat.text
+    assert {key: repeat.json()[key] for key in ("delivered", "writer_state", "parts", "reason")} == {
+        "delivered": "to_type", "writer_state": "working", "parts": held["parts"], "reason": None,
+    }
+    # The writer went idle meanwhile: the repeat answers its state now, and starts no new clock.
+    set_state(db_uri=factory_home.db_uri, state="idle")
+    repeat = _release_with(client=library_api, send_id=send_id, attempt_id=_attempt("a"))
+    assert repeat.status_code == 200, repeat.text
+    assert {key: repeat.json()[key] for key in ("delivered", "writer_state", "parts", "reason")} == {
+        "delivered": "to_type", "writer_state": "idle", "parts": held["parts"], "reason": None,
+    }
+    stored = _stored(factory_home=factory_home, send_id=send_id)
+    assert (stored.state, stored.writer_state, stored.updated_at) == ("sending", "idle", moved.updated_at)
+    assert tray_events(db_uri=factory_home.db_uri) == events_after
+    for attempt_id in (_attempt("b"), None):
+        refused = _release_with(client=library_api, send_id=send_id, attempt_id=attempt_id)
+        assert (refused.status_code, refused.json()) == (409, {"detail": "send_not_queued"}), attempt_id
+    # The typed label follows the state the writer had when Cowork typed. Once desktop main
+    # reported the typing, the same attempt is refused too.
+    assert _report(client=library_api, send_id=send_id, body=written()).json()["state"] == "typed"
+    late = _release_with(client=library_api, send_id=send_id, attempt_id=_attempt("a"))
+    assert (late.status_code, late.json()) == (409, {"detail": "send_not_queued"})
+
+
+def test_a_held_attempt_releases_again_as_a_queued_send(*, factory_home, library_api, page, writer):
+    """Desktop main held the released send before its first key, so the
+    attempt's repeat is a release of a queued send like any other."""
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page)["send_id"]
+    set_state(db_uri=factory_home.db_uri, state="idle")
+    assert _release_with(client=library_api, send_id=send_id, attempt_id=_attempt("c")).json()["delivered"] == "to_type"
+    _report(client=library_api, send_id=send_id, body={"result": "queued", "reason": "input_not_clear"})
+    set_state(db_uri=factory_home.db_uri, state="needs_you")
+    answer = _release_with(client=library_api, send_id=send_id, attempt_id=_attempt("c")).json()
+    assert (answer["delivered"], answer["reason"]) == ("queued", "needs_you")
+
+
+@pytest.mark.parametrize("attempt_id", ["ra_1", "ra_" + "A" * 32, "rb_" + "0" * 32, ""])
+def test_a_release_attempt_id_desktop_main_couldnt_make_is_refused(
+    *, factory_home, library_api, page, writer, attempt_id,
+):
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page)["send_id"]
+    refused = _release_with(client=library_api, send_id=send_id, attempt_id=attempt_id)
+    assert (refused.status_code, refused.json()) == (422, {"detail": "invalid_argument"})
+
+
+@pytest.mark.parametrize("send_id", [
+    "snd_" + "0" * 31,
+    "snd_" + "A" * 32,
+    "snd_0x" + "0" * 30,
+    "snd_" + "0" * 31 + " ",
+    "SND_" + "0" * 32,
+    "0" * 32,
+])
+def test_a_send_id_that_isnt_one_the_sidecar_wrote_is_not_found(*, factory_home, library_api, page, writer, send_id):
+    """The release and the notes edit read a send only by the id rebuilt from its number."""
+    for response in (
+        library_api.post(_release_path(send_id=send_id), json={}, headers=MAIN),
+        _edit(client=library_api, send_id=send_id, notes=[]),
+    ):
+        assert (response.status_code, response.json()) == (404, {"detail": "not_found"})
+        assert response.headers[ERROR_CODE_HEADER] == "not_found"
+
+
+def test_a_written_send_id_is_its_own_key():
+    for _ in range(50):
+        send_id = f"snd_{uuid4().hex}"
+        assert tray.send_key(send_id) == send_id
+    assert tray.send_key("snd_1/../snd_2") is None
+
+
+@pytest.mark.parametrize(("answer", "send_now", "outcome"), [
+    ("idle", False, ("to_type", "idle", None)),
+    ("idle", True, ("to_type", "idle", None)),
+    ("working", False, ("to_type", "working", None)),
+    ("working", True, ("to_type", "working", None)),
+    ("no_input_state", False, ("queued", None, "no_input_state")),
+    ("no_input_state", True, ("to_type", "working", None)),
+    ("needs_you", False, ("queued", None, "needs_you")),
+    ("needs_you", True, ("queued", None, "needs_you")),
+    ("stopped", False, ("queued", None, "stopped")),
+    ("stopped", True, ("queued", None, "stopped")),
+    ("tab_gone", False, ("held", None, None)),
+    ("tab_gone", True, ("held", None, None)),
+])
+def test_one_rule_says_what_each_writer_answer_does_to_a_queued_send(*, answer, send_now, outcome):
+    """A tray send and a text send from Chat or the coordinator's panel both follow ``queue_outcome``."""
+    found = tray.queue_outcome(answer=answer, send_now=send_now)
+    assert (found.delivered, found.writer_state, found.reason) == outcome

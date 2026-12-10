@@ -4,8 +4,9 @@ A text send is the user's text from Chat (box ``chat_view``) or the
 coordinator's panel (box ``dock``), which desktop main keeps in a hosted
 tab's queue and types into that tab as the user's own input. Desktop main
 makes each record's id and writes its state; the sidecar answers each write
-with the writer's state, keeps the text only while the record is queued, and
-labels the prompt that carried the written text as typed
+with the writer's state, keeps the text while the record is queued and, once
+it closed unsent, until a box takes the words back, and labels the prompt
+that carried the written text as typed
 (``send_records.typed_record_labels``). cowork's
 ``src/shared/factory-contract.ts`` mirrors every literal and body here under
 the same names, and a test on each side pins them.
@@ -22,8 +23,9 @@ from cowork.factory.tray_contracts import TrayPrompt, TrayScreenRead, TraySendRo
 SendBox = Literal["chat_view", "dock"]
 
 #: Where a text send stands. ``queued`` waits in desktop main's queue and
-#: keeps its text; ``written`` is typed and entered; ``tab_gone`` and
-#: ``removed`` closed unsent. Every state but ``queued`` is final.
+#: keeps its text; ``written`` is typed and entered, and keeps only the
+#: text's digest; ``tab_gone`` and ``removed`` closed unsent, and keep the
+#: text until a box takes it back. Every state but ``queued`` is final.
 SendRecordState = Literal["queued", "written", "tab_gone", "removed"]
 
 #: Why a record holds or closed: the sidecar's answer of the writer's state
@@ -42,13 +44,18 @@ _REMOVED_REASONS: frozenset[SendRecordReason] = frozenset(
     {"removed_by_user", "restarted", "switched_accounts", "not_delivered"},
 )
 
-#: The ``detail`` codes of the send-record route's refusals, which also go
-#: in ``ERROR_CODE_HEADER``. ``not_found`` is 404: a session the owner
-#: doesn't hold, or a write other than ``queued`` on a record that doesn't
-#: exist. ``send_record_closed`` is 409: a write on a record that is no
-#: longer queued and doesn't repeat its final state. ``invalid_argument``
-#: and ``harness_not_supported`` are 422.
-SendRecordRefusal = Literal["not_found", "send_record_closed", "invalid_argument", "harness_not_supported"]
+#: The ``detail`` codes of the send-record routes' refusals, which also go
+#: in ``ERROR_CODE_HEADER``. ``not_found`` is 404: a record id desktop main
+#: couldn't have made, a session the owner doesn't hold, a write other than
+#: ``queued`` on a record that doesn't exist, or a take of a record the owner
+#: doesn't hold. ``send_record_closed`` is 409: a write on a record that is
+#: no longer queued and doesn't repeat its final state.
+#: ``send_record_queued`` is 409: a take of a record that is still
+#: ``queued``, which desktop main may still type. ``invalid_argument`` and
+#: ``harness_not_supported`` are 422.
+SendRecordRefusal = Literal[
+    "not_found", "send_record_closed", "invalid_argument", "harness_not_supported", "send_record_queued",
+]
 
 #: The most characters a text send carries: ``TRAY_TYPED_MAX_CHARS``, the
 #: typing module's cap. Mirrored in cowork's src/shared/factory-contract.ts.
@@ -120,12 +127,15 @@ class SendRecordRow(BaseModel):
     box: SendBox
     state: SendRecordState
     reason: SendRecordReason | None
-    #: The text, only while the record is ``queued``.
+    #: The text: while the record is ``queued``, and on a record that closed
+    #: ``tab_gone`` or ``removed`` until a box takes it back (``taken_at``).
     text: str | None
     created_at: AwareDatetime
     updated_at: AwareDatetime
     #: When desktop main pressed Cowork's Enter on the text.
     written_at: AwareDatetime | None
+    #: When a box took back the words of a record that closed unsent.
+    taken_at: AwareDatetime | None
 
 
 class SendRecordAnswer(BaseModel):
@@ -149,10 +159,14 @@ class SendRecordList(BaseModel):
 
 
 class QueuedSends(BaseModel):
-    """Every one of the owner's sends that waits in desktop main's queue, for
-    its read at the first sidecar ready of an app run: the ``queued`` tray
-    sends, with their notes, and the ``queued`` send records, with their
-    text, each list oldest first."""
+    """The start read of desktop main, at the first sidecar ready of an app
+    run for each store: every one of the owner's sends that waits in its
+    queue and the words it owes a box, each list oldest first."""
 
+    #: The ``queued`` tray sends, with their notes.
     tray: list[TraySendRow]
+    #: The ``queued`` send records that no prompt took as typed, with their text.
     records: list[SendRecordRow]
+    #: The send records that closed ``tab_gone`` or ``removed`` with their
+    #: text, whose words no box took back yet (``taken_at`` None).
+    returned: list[SendRecordRow]

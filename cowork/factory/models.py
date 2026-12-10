@@ -1202,6 +1202,10 @@ class LibraryTraySendRow(FactoryModel, table=True):
     reason: str | None = None
     #: ``idle`` or ``working`` on a send that answered ``to_type``.
     writer_state: str | None = None
+    #: The attempt id of the release that moved the send to ``sending``
+    #: (``TrayRelease.attempt_id``), so a repeat of that release, whose answer
+    #: desktop main never got, answers ``to_type`` again.
+    release_attempt_id: str | None = None
     inline: bool
     #: The notes the send carried when it was made. A note the user removes
     #: from the tray later takes its ``library_tray_send_notes`` row with it,
@@ -1289,9 +1293,12 @@ class FactorySendRecordRow(FactoryModel, table=True):
     box: str
     state: str
     reason: str | None = None
-    #: The text, kept only while the record is ``queued``.
+    #: The text, kept while the record is ``queued`` and, on a record that
+    #: closed ``tab_gone`` or ``removed``, until a box takes the words back
+    #: (``taken_at``).
     text: str | None = None
-    #: The lowercase hex SHA-256 of the text's UTF-8 and its length in code
+    #: The lowercase hex SHA-256 of the UTF-8 of the text's comparison form
+    #: (``send_records._comparison_form``) and that form's length in code
     #: points, kept from the move to ``written`` for the typed mark.
     text_sha256: str | None = None
     text_length: int | None = None
@@ -1303,6 +1310,9 @@ class FactorySendRecordRow(FactoryModel, table=True):
     launch_seq: int
     #: When a turn's prompt took the text as typed; a record marks one turn at most.
     typed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When a box took back the words of a record that closed unsent, which
+    #: drops its text, so no later start read returns them again.
+    taken_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
     updated_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: When desktop main pressed Cowork's Enter on the text.

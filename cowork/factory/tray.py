@@ -63,11 +63,16 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import record_send_now
-from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
+from cowork.factory.session_launches import (
+    agent_names,
+    ended_by_user_in_transaction,
+    last_launch_state_in_transaction,
+)
 from cowork.factory.session_state import SessionProjection, SessionState
 from cowork.factory.tray_contracts import (
     TRAY_OPEN_STATES,
     TRAY_REOPENABLE_REASONS,
+    TrayDelivered,
     TrayDelivery,
     TrayHoldReason,
     TrayNote,
@@ -124,12 +129,11 @@ TraySendRefusal = Literal["stale_passage", "no_writer", "harness_not_supported"]
 #: writer that waits for Resume), or return it, its terminal gone.
 WriterAnswer = Literal["idle", "working", "needs_you", "no_input_state", "stopped", "tab_gone"]
 
-#: The answers that hold a send in desktop main's queue.
-_HOLD_ANSWERS: frozenset[WriterAnswer] = frozenset({"needs_you", "no_input_state", "stopped"})
-#: The answers a Send now types through anyway, as a working writer's. A
-#: writer that waits for Resume (``stopped``) or on the user (``needs_you``)
-#: keeps the send queued.
-_SEND_NOW_ANSWERS: frozenset[WriterAnswer] = frozenset({"no_input_state"})
+#: The answers that hold a send in desktop main's queue: the sidecar's own
+#: holds, beside the ones desktop main's checks of the writer's tab find
+#: (``unsent_text``, ``input_not_clear``, ``writer_paused``).
+SidecarHold = Literal["needs_you", "no_input_state", "stopped"]
+_SIDECAR_HOLDS: frozenset[str] = frozenset(get_args(SidecarHold))
 #: The reasons of a ``queued`` delivery report that hold the send in desktop
 #: main's queue; the report's other reasons return it.
 _HOLD_REASONS: frozenset[str] = frozenset(get_args(TrayHoldReason))
@@ -246,25 +250,79 @@ class _Recipient(NamedTuple):
 def writer_answer(
     *, projection: SessionProjection, terminal_running: bool, screen: TrayScreenTurn | None = None,
 ) -> WriterAnswer:
-    """What the writer's Agents row answers a send. A row whose hooks don't
-    all reach the sidecar can't be trusted to say the writer takes input,
+    """What the writer's Agents row answers a send. A dialog, as a
+    ``needs_you``, ``waiting_on_trust`` or ``waiting_on_approval`` row or an
+    ask the writer waits on, answers ``needs_you``, and an exit Resume can
+    continue answers ``stopped``, whatever the row's watch level: the agent
+    list alone opens the trust and approval states, and a sidecar restart
+    keeps the asks it found open. Otherwise a row whose hooks don't all
+    reach the sidecar can't be trusted to say the writer takes input,
     except when the only unknown is a sidecar restart and the writer's own
     screen, ``screen``, reads idle: the row then waits only for the
-    writer's next hook, and no ask or other hold of its stands. A restart
-    keeps an earlier cause of the row's watch, such as hooks that never
-    reach the sidecar (``session_state``), so its cause names the restart
-    only when the restart alone made the state unknown."""
+    writer's next hook. A restart keeps an earlier cause of the row's
+    watch, such as hooks that never reach the sidecar (``session_state``),
+    so its cause names the restart only when the restart alone made the
+    state unknown."""
+    answer = STATE_ANSWERS[projection.state]
+    if answer == "needs_you" or projection.blocking_asks:
+        return "needs_you"
+    if answer == "stopped":
+        return "stopped"
     if projection.watch_level != "full":
-        restarted = projection.watch_cause == "sidecar_restarted" and not projection.blocking_asks
-        if restarted and screen == "idle" and STATE_ANSWERS[projection.state] in ("idle", "working"):
+        if projection.watch_cause == "sidecar_restarted" and screen == "idle" and answer in ("idle", "working"):
             return "idle"
         return "no_input_state"
-    answer = STATE_ANSWERS[projection.state]
-    if answer == "working" and projection.blocking_asks:
-        return "needs_you"
     if answer == "tab_gone" and terminal_running:
         return "no_input_state"
     return answer
+
+
+class QueueOutcome(BaseModel):
+    """What the writer's answer does to a send that waits in desktop main's
+    queue or would join it (``queue_outcome``)."""
+
+    #: ``to_type`` types it now, ``queued`` holds it with ``reason``, and
+    #: ``held`` returns it, the writer's terminal gone.
+    delivered: TrayDelivered
+    #: With ``to_type``: ``working`` makes the typed text ``next_step``.
+    writer_state: Literal["idle", "working"] | None = None
+    #: With ``queued``: the writer's hold.
+    reason: SidecarHold | None = None
+
+
+def queue_outcome(*, answer: WriterAnswer, send_now: bool) -> QueueOutcome:
+    """What the writer's ``answer`` does to a send, the user's Send now when
+    ``send_now``: a tray send's (``send_notes``, ``release_send``) and a
+    text send's from Chat or the coordinator's panel
+    (``send_records.write_send_record``) alike. ``idle`` and ``working``
+    type it at that writer state, and so does ``no_input_state`` with Send
+    now, as a working writer's. Cowork never types into a dialog
+    (``needs_you``) or into a writer that waits for Resume (``stopped``), so
+    those hold it, Send now or not, as ``no_input_state`` does without it.
+    ``tab_gone`` returns it."""
+    if answer == "idle":
+        return QueueOutcome(delivered="to_type", writer_state="idle")
+    if answer == "working" or (send_now and answer == "no_input_state"):
+        return QueueOutcome(delivered="to_type", writer_state="working")
+    if answer == "tab_gone":
+        return QueueOutcome(delivered="held")
+    return QueueOutcome(delivered="queued", reason=answer)
+
+
+def _held_reason(*, stored: str | None, hold: TrayHoldReason) -> str:
+    """The reason desktop main's own hold report, ``hold``, leaves on a send
+    that waits in its queue under the reason ``stored`` (``record_delivery``).
+    A release's hold replaces the stored reason instead (``release_send``),
+    since desktop main posts a release only once its own checks of the tab
+    pass. ``no_input_state`` says only that the
+    writer's state can't be trusted to take text, so it leaves a hold that
+    desktop main's checks of the tab found (``unsent_text``,
+    ``input_not_clear``, ``writer_paused``), which says what Send now and
+    Send anyway may do. Every other hold replaces the stored reason: a
+    dialog's ``needs_you`` and a wait for Resume, ``stopped``, always win."""
+    if hold == "no_input_state" and stored is not None and stored not in _SIDECAR_HOLDS:
+        return stored
+    return hold
 
 
 def _require_utf8(*, texts: Sequence[str | None]) -> None:
@@ -494,22 +552,38 @@ def _writer_answer(
     *, session: Session, launch: FactoryEventRow, active: bool, screen: TrayScreenTurn | None,
 ) -> WriterAnswer:
     """The answer of the writer's state, read from its Agents row and its
-    hosted tab, which must belong to the writer's open launch, ``launch``,
+    hosted tab, which must belong to the writer's newest launch, ``launch``,
     in that launch's account and Cowork project, and from its screen,
     ``screen``, as ``writer_answer`` reads it. A tab the user closed still
-    has its running terminal, so it takes the send."""
-    if not active:
-        return "tab_gone"
+    has its running terminal, so it takes the send.
+
+    A launch that is no longer open (``active`` False) answers ``tab_gone``,
+    unless it waits for Resume: its tab closed on an exit that wasn't a quit
+    of Cowork's, its row reads ``interrupted`` or ``failed`` and offers
+    Resume (``action_code`` ``resume``), and End agent didn't end it. That
+    one answers ``stopped``, so the send waits in desktop main's queue for
+    the Resume, as at an exit while it waited. A Failed row that offers no
+    Resume, as after an exit before any hook, answers ``tab_gone``."""
     tab = session.get(FactoryHostedTab, launch.session_id)
     row = session.get(FactorySessionRow, launch.session_id)
     owner = (launch.user_id, launch.project_id)
-    if tab is None or tab.launch_seq != launch.seq or (tab.user_id, tab.project_id) != owner:
-        return "no_input_state"
-    if row is None or (row.user_id, row.project_id) != owner:
+    if tab is not None and (tab.launch_seq != launch.seq or (tab.user_id, tab.project_id) != owner):
+        tab = None
+    projection = (
+        SessionProjection.model_validate(row.projection)
+        if row is not None and (row.user_id, row.project_id) == owner else None
+    )
+    if not active:
+        waits_for_resume = (
+            tab is not None and tab.closed_at is not None and projection is not None
+            and STATE_ANSWERS[projection.state] == "stopped" and projection.action_code == "resume"
+            and not ended_by_user_in_transaction(session=session, launch=launch)
+        )
+        return "stopped" if waits_for_resume else "tab_gone"
+    if tab is None or projection is None:
         return "no_input_state"
     return writer_answer(
-        projection=SessionProjection.model_validate(row.projection),
-        terminal_running=tab.pid is not None and tab.closed_at is None, screen=screen,
+        projection=projection, terminal_running=tab.pid is not None and tab.closed_at is None, screen=screen,
     )
 
 
@@ -696,8 +770,9 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
             raise TrayStale(note_ids=stale)
         recipient = _recipient(session=session, page=page, screen=request.screen)
         send_id = f"snd_{uuid4().hex}"
-        to_type = recipient.answer in ("idle", "working")
-        queued = recipient.answer in _HOLD_ANSWERS
+        outcome = queue_outcome(answer=recipient.answer, send_now=False)
+        to_type = outcome.delivered == "to_type"
+        queued = outcome.delivered == "queued"
         message = _message(send_id=send_id, page=page, notes=[
             TrayMessageNote(anchor=Anchor.model_validate(rows[note.note_id].anchor), note=rows[note.note_id].note,
                             line=note.line)
@@ -710,7 +785,7 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
             send_id=send_id, owner_user_id=owner_user_id, project_id=page.project_id, page_id=page.page_id,
             session_id=recipient.session_id, agent_name=recipient.agent_name, harness="claude_code",
             work_item_id=page.work_item_id, state="sending" if to_type else "queued" if queued else "returned",
-            reason=None if to_type else recipient.answer, writer_state=recipient.answer if to_type else None,
+            reason=None if to_type else recipient.answer, writer_state=outcome.writer_state,
             inline=message.inline if message else True, note_count=len(request.notes),
             parts=[part.model_dump() for part in message.parts] if message else [],
             spans=[span.model_dump() for span in message.spans] if message else [],
@@ -730,10 +805,33 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
     notifier_for(db_uri=db_uri).publish()
     return TraySendAnswer(
         send_id=send_id, session_id=recipient.session_id, agent_name=recipient.agent_name,
-        harness="claude_code", delivered="to_type" if to_type else "queued" if queued else "held", reason=send.reason,
+        harness="claude_code", delivered=outcome.delivered, reason=send.reason,
         writer_state=send.writer_state, parts=message.answer_parts() if message else [],
         inline=send.inline, asked_since_prompt=reads.asked_since_prompt, recent_prompts=reads.recent_prompts,
     )
+
+
+def hex_id_key(*, text: str, prefix: str) -> str | None:
+    """The id ``prefix`` and a uuid's 32 lowercase hex digits would make,
+    rebuilt from the number in ``text``, or None for any other text.
+
+    An id of that form comes back unchanged. The rebuilt key holds no
+    request text, which is what Snyk needs before the row it selects feeds
+    the sidecar's reads, as ``worktrees.worktree_key`` does for a worktree."""
+    hex_part = text.removeprefix(prefix)
+    if hex_part == text or len(hex_part) != 32:
+        return None
+    try:
+        key = f"{prefix}{int(hex_part, 16):032x}"
+    except ValueError:
+        return None
+    return key if key == text else None
+
+
+def send_key(send_id: str) -> str | None:
+    """The send id ``send_notes`` would have written, ``snd_`` and a uuid's
+    hex, rebuilt from its number (``hex_id_key``), or None for any other text."""
+    return hex_id_key(text=send_id, prefix="snd_")
 
 
 def _owned_send(*, session: Session, owner_user_id: str, send_id: str) -> LibraryTraySendRow:
@@ -815,10 +913,12 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
 
     A ``queued`` send typed nothing and has no delivery result while it
     waits (``_deliver_queued``): a queued report with a hold reason changes
-    its reason, and ``tab_gone``, ``removed`` or a queued report of another
-    reason returns it and closes it for good. ``written`` waits for a
-    release to move it to ``sending``, and ``removed`` on a send in any
-    state but ``queued`` is refused, both with ``delivery_conflict``.
+    its reason, except that ``no_input_state`` leaves a hold desktop main's
+    own checks found (``_held_reason``), and ``tab_gone``, ``removed`` or a
+    queued report of another reason returns it and closes it for good.
+    ``written`` waits for a release to move it to ``sending``, and
+    ``removed`` on a send in any state but ``queued`` is refused, both with
+    ``delivery_conflict``.
 
     A send whose whole message the writer's prompt hook already found keeps
     its state, and the report is recorded; so does a send the user took back
@@ -894,12 +994,12 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
         held_by_prompt = send.reading_turn_index is not None
         if not held_by_prompt and not taken_back and send.state != "sending":
             raise TrayError(code="delivery_conflict")
-        if (delivery.result == "queued" and reason in _HOLD_REASONS and not delivery.after_keys
+        if (delivery.result == "queued" and delivery.reason in _HOLD_REASONS and not delivery.after_keys
                 and send.state == "sending" and not held_by_prompt):
             # Desktop main's own check held the send before its first key,
             # so the send waits in its queue for the next release.
             send.state = "queued"
-            send.reason = reason
+            send.reason = _held_reason(stored=send.reason, hold=delivery.reason)
             send.writer_state = None
             return True
         send.delivery_result = delivery.result
@@ -941,20 +1041,21 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
 def _deliver_queued(*, send: LibraryTraySendRow, delivery: TrayDelivery, reason: TrayReason | None) -> bool:
     """A report on a send that waits in desktop main's queue, which typed
     nothing and has no delivery result yet. A queued report whose reason is
-    a ``TrayHoldReason`` changes the send's reason, and is a change only when
-    the reason changed. ``tab_gone``, ``removed``, a queued report of any
-    other reason and one with ``after_keys`` return the send with that
-    reason, which closes it for good,
-    and its notes come back to the tray. ``written`` comes only after a
+    a ``TrayHoldReason`` changes the send's reason by ``_held_reason``'s
+    rule, and is a change only when the reason changed. ``tab_gone``,
+    ``removed``, a queued report of any other reason and one with
+    ``after_keys`` return the send with that reason, which closes it for
+    good, and its notes come back to the tray. ``written`` comes only after a
     release moved the send to ``sending``, so it is refused here. Whether the
     send changed."""
     if delivery.result == "written":
         raise TrayError(code="delivery_conflict")
     assert reason is not None
-    if delivery.result == "queued" and reason in _HOLD_REASONS and not delivery.after_keys:
-        if send.reason == reason:
+    if delivery.result == "queued" and delivery.reason in _HOLD_REASONS and not delivery.after_keys:
+        held = _held_reason(stored=send.reason, hold=delivery.reason)
+        if send.reason == held:
             return False
-        send.reason = reason
+        send.reason = held
         return True
     return_send(send=send, reason=reason, at=datetime.now(UTC))
     send.delivery_result = delivery.result
@@ -981,60 +1082,109 @@ def release_send(*, db_uri: str, owner_user_id: str, send_id: str, release: Tray
     """Desktop main's check of a ``queued`` send just before it would type
     it, which answers from a fresh read of the writer's state: the state of
     the send's own session, from that session's newest launch, never the
-    page's current writer (``launch_writer_answer``).
+    page's current writer (``launch_writer_answer``), by ``queue_outcome``'s
+    rules.
 
     ``idle`` or ``working`` moves the send to ``sending`` with that
-    ``writer_state`` and answers ``to_type`` with its stored parts. The
-    sending clock, ``TRAY_SENDING_TIMEOUT``, runs from this move
-    (``_return_lost_sends``). ``needs_you``, ``no_input_state`` or ``stopped``
-    keeps it ``queued`` with that reason, a change only when the reason
-    changed, and answers ``queued`` with its parts. With ``send_now``,
+    ``writer_state``, keeps the release's ``attempt_id``, and answers
+    ``to_type`` with its stored parts. The sending clock,
+    ``TRAY_SENDING_TIMEOUT``, runs from this move (``_return_lost_sends``).
+    ``needs_you``, ``no_input_state`` or ``stopped`` keeps it ``queued``
+    with that reason, a change only when the reason changed, and answers
+    ``queued`` with its parts. The hold replaces any reason desktop main's
+    own checks of the tab left (``unsent_text``, ``input_not_clear``,
+    ``writer_paused``): desktop main posts a release only once those checks
+    pass, so they no longer hold the send. With ``send_now``,
     ``no_input_state`` moves it to ``sending`` as a working writer's, while
     a dialog's ``needs_you`` and a writer that waits for Resume
-    (``stopped``) still hold it. A writer
-    whose terminal is gone, or whose session has no launch left in the
-    send's account and project, returns the send with ``tab_gone``, which
-    closes it for good, and answers ``held``. A send that isn't ``queued``
-    is refused with ``send_not_queued``."""
+    (``stopped``) still hold it. A writer whose terminal is gone, or whose
+    session has no launch left in the send's account and project, returns
+    the send with ``tab_gone``, which closes it for good, and answers
+    ``held``.
+
+    A send that isn't ``queued`` is refused with ``send_not_queued``, but
+    for a repeat of the release that moved it to ``sending``: one that names
+    the same ``attempt_id`` while no typing of the send was reported, no
+    Enter recorded and no prompt read it. Desktop main never got that
+    release's answer, so it answers ``to_type`` again with the stored parts,
+    emits no change and starts no new sending clock. Its ``writer_state`` is
+    the writer's state now when the writer still takes the text by
+    ``queue_outcome``'s rules, which the send keeps for its typed label, and
+    the stored one otherwise."""
     with write_transaction(db_uri=db_uri) as session:
         send = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
-        if send.state != "queued":
-            raise TrayError(code="send_not_queued")
         latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
         launch: FactoryEventRow | None = None
-        answer: WriterAnswer = "tab_gone"
         if latest is not None and (latest[0].user_id, latest[0].project_id) == (send.owner_user_id, send.project_id):
             launch = latest[0]
+        if send.state != "queued":
+            if not _repeats_release(send=send, release=release):
+                raise TrayError(code="send_not_queued")
+            if launch is None:
+                return _released(send=send, reads=NO_TYPING_READS)
+            assert latest is not None
+            repeated = queue_outcome(
+                answer=launch_writer_answer(session=session, launch=launch, active=latest[1], screen=release.screen),
+                send_now=release.send_now,
+            )
+            if repeated.delivered == "to_type" and repeated.writer_state != send.writer_state:
+                # The typed label follows the writer's state when Cowork
+                # types; the sending clock (``updated_at``) stays.
+                send.writer_state = repeated.writer_state
+                session.add(send)
+            return _released(send=send, reads=typing_reads(session=session, launch=launch))
+        answer: WriterAnswer = "tab_gone"
+        if launch is not None:
+            assert latest is not None
             answer = launch_writer_answer(session=session, launch=launch, active=latest[1], screen=release.screen)
+        outcome = queue_outcome(answer=answer, send_now=release.send_now)
         before = (send.state, send.reason)
         reads = NO_TYPING_READS
         now = datetime.now(UTC)
-        if answer in ("idle", "working") or (release.send_now and answer in _SEND_NOW_ANSWERS):
+        if outcome.delivered == "to_type":
             assert launch is not None
             send.state = "sending"
             send.reason = None
-            send.writer_state = "idle" if answer == "idle" else "working"
+            send.writer_state = outcome.writer_state
+            send.release_attempt_id = release.attempt_id
             reads = typing_reads(session=session, launch=launch)
-        elif answer == "tab_gone":
+        elif outcome.delivered == "held":
             return_send(send=send, reason="tab_gone", at=now)
         else:
-            send.reason = answer
+            send.reason = outcome.reason
         changed = (send.state, send.reason) != before
         if changed:
             send.updated_at = now
             session.add(send)
             session.flush()
             append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
-        delivered = "to_type" if send.state == "sending" else "queued" if send.state == "queued" else "held"
-        released = TraySendAnswer(
-            send_id=send.send_id, session_id=send.session_id, agent_name=send.agent_name, harness=send.harness,
-            delivered=delivered, reason=send.reason, writer_state=send.writer_state if delivered == "to_type" else None,
-            parts=_stored_parts(send=send) if delivered != "held" else [], inline=send.inline,
-            asked_since_prompt=reads.asked_since_prompt, recent_prompts=reads.recent_prompts,
-        )
+        released = _released(send=send, reads=reads)
     if changed:
         notifier_for(db_uri=db_uri).publish()
     return released
+
+
+def _repeats_release(*, send: LibraryTraySendRow, release: TrayRelease) -> bool:
+    """Whether ``release`` repeats the release that moved ``send`` to
+    ``sending``, whose answer desktop main never got: it names that
+    release's attempt id, and nothing of the send's typing reached the
+    sidecar since, no delivery report, no Enter and no prompt that read it."""
+    return (
+        release.attempt_id is not None and send.release_attempt_id == release.attempt_id
+        and send.state == "sending" and send.delivery_result is None and send.entered_at is None
+        and send.reading_turn_index is None
+    )
+
+
+def _released(*, send: LibraryTraySendRow, reads: TypingReads) -> TraySendAnswer:
+    """A release's answer for ``send`` as it now stands, with ``reads`` for ``to_type``."""
+    delivered: TrayDelivered = "to_type" if send.state == "sending" else "queued" if send.state == "queued" else "held"
+    return TraySendAnswer(
+        send_id=send.send_id, session_id=send.session_id, agent_name=send.agent_name, harness=send.harness,
+        delivered=delivered, reason=send.reason, writer_state=send.writer_state if delivered == "to_type" else None,
+        parts=_stored_parts(send=send) if delivered != "held" else [], inline=send.inline,
+        asked_since_prompt=reads.asked_since_prompt, recent_prompts=reads.recent_prompts,
+    )
 
 
 def edit_send_notes(*, db_uri: str, owner_user_id: str, send_id: str, edit: TrayNotesEdit) -> TraySendRow:

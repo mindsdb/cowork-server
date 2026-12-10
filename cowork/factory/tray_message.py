@@ -116,7 +116,7 @@ def _removed_at_submit(*, char: str) -> bool:
     return unicodedata.category(char) in _SUBMIT_REMOVED_CATEGORIES or _INVISIBLE.match(char) is not None
 
 
-def _submitted_positions(*, text: str) -> tuple[str, list[int]]:
+def submitted_positions(*, text: str) -> tuple[str, list[int]]:
     """``submitted_text(text=text)``, and the position in ``text`` each of its
     characters comes from. A CR LF comes from its line feed."""
     kept: list[str] = []
@@ -148,7 +148,7 @@ def submitted_text(*, text: str) -> str:
     as long as both sides of a comparison pass through here. cowork's
     ``src/shared/claude-submit-text.ts`` mirrors this as ``submittedText``,
     and both repositories test the same vectors."""
-    return _submitted_positions(text=text)[0]
+    return submitted_positions(text=text)[0]
 
 
 def prompt_digest(*, text: str) -> str:
@@ -335,11 +335,11 @@ def prompt_spans(*, prompt: str, parts: Sequence[TrayMessagePart], spans: Sequen
     (``submitted_text``), and a part that isn't there labels nothing. A label
     runs on the prompt from the first character of its text that the
     comparison keeps to the last."""
-    visible, kept = _submitted_positions(text=prompt)
+    visible, kept = submitted_positions(text=prompt)
     found: list[PromptSpan] = []
     cursor = 0
     for part in parts:
-        text, part_kept = _submitted_positions(text=part.text)
+        text, part_kept = submitted_positions(text=part.text)
         at = visible.find(text, cursor) if text else -1
         if at < 0:
             continue

@@ -178,8 +178,13 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "record the person's text from Chat or the coordinator's panel queued, typed or removed, and count a Send now "
         "as the person's redirect"
     ),
+    ("/api/v1/factory/send-records/{record_id}/taken", ("POST",)): (
+        "mark the person's returned text from Chat or the coordinator's panel taken back into a box, which drops "
+        "the only stored copy of the words"
+    ),
     ("/api/v1/factory/queued-sends", ("GET",)): (
-        "read the person's queued sends, their notes and the text they typed in Chat or the coordinator's panel"
+        "read the person's queued sends, their notes and the text they typed in Chat or the coordinator's panel, "
+        "and close as written each text a prompt already took as typed, which drops its words"
     ),
     ("/api/v1/factory/asks/{ask_id}/answer", ("POST",)): "answer a Factory ask on the person's behalf",
     ("/api/v1/factory/sessions/{session_id}/close-request/keep", ("POST",)): (
@@ -972,8 +977,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Rule cards add the source and Undo routes and both submitted-input methods.
     # Moving a Library page to the Trash, its Restore and Restore file act for the person.
     # The Library tray's six writes act as the person.
-    # The send queue's release, notes edit and send-record write act as the person, and its start read
-    # reads the person's queued words.
+    # The send queue's release, notes edit, send-record write and taken mark act as the person, and its
+    # start read reads the person's queued and returned words and closes the ones a prompt took as typed.
     # The Factory's branch prefix, branch check and branch creation add three.
     # Changing or removing a kind, resetting it, and changing or removing a harness default act for the owner.
     # A Library action and its Undo each change the user's page records.
@@ -985,8 +990,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Deleting one agent's records and deleting all of them add two, and a Library save from the editor,
     # which writes a version as the person, adds one.
     # More time on an Anton agent's question moves the deadline Anton waits until.
-    # The send queue adds four: the release, the notes edit, the send record and the start read.
-    assert len(proof_routes) <= 217, (
+    # The send queue adds five: the release, the notes edit, the send record, the start read, and the mark
+    # that a box took back a closed record's words, which drops them.
+    assert len(proof_routes) <= 218, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

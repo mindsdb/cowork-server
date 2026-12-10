@@ -12,6 +12,7 @@ from cowork.factory.claude_hook_adapter import store_hook_with_permissions
 from cowork.factory.claude_permission_asks import ClaudePermissions
 from cowork.factory.contract import (
     FACTORY_SIGNED_IN_HEADER,
+    HostedTabExit,
     FACTORY_TRAY_NOTES_PATH,
     FACTORY_TRAY_RELEASE_PATH,
     FACTORY_TRAY_SEND_PATH,
@@ -21,7 +22,7 @@ from cowork.factory.contract import (
 from cowork.factory.event_stream import append_event
 from cowork.factory.hook_inputs import HOOK_INPUT
 from cowork.factory.hooks import ReceivedHook
-from cowork.factory.hosted_tabs import record_spawned
+from cowork.factory.hosted_tabs import record_exit, record_spawned
 from cowork.factory.models import FactoryEventRow, FactorySessionRow
 from cowork.factory.records import launch_pick
 from cowork.factory.session_state import BlockingAsk, SessionProjection
@@ -134,6 +135,24 @@ def hook(
         payload=HOOK_INPUT.validate_python({"session_id": "conversation", "hook_event_name": kind, **fields}),
         received_clock=None if answered_after is None else perf_counter() - answered_after,
     ), permissions=_permissions(db_uri=capability.scope.db_uri))
+
+
+def exit_writer(*, db_uri: str, seq: int, exit_code: int | None) -> None:
+    """The writer's Claude Code process, whose start its hooks reported, ends
+    on its own with ``exit_code``, Cowork still running: 0 is the agent's end,
+    and any other code, or none, leaves it Failed with Resume offered."""
+    hook(capability=hook_capability(db_uri=db_uri, seq=seq), kind="SessionStart", source="startup")
+    record_exit(db_uri=db_uri, session_id=WRITER, exited=HostedTabExit(quitting=False, pid=4242, exit_code=exit_code))
+
+
+def exit_before_any_hook(*, db_uri: str) -> None:
+    """The writer's starting Claude Code process, as on its latest launch,
+    exits 0 before any hook, as after a declined trust prompt: the writer is
+    Failed and offers Open terminal, not Resume."""
+    record_exit(db_uri=db_uri, session_id=WRITER, exited=HostedTabExit(quitting=False, pid=4242, exit_code=0))
+    with read_transaction(db_uri=db_uri) as session:
+        projection = SessionProjection.model_validate(session.get(FactorySessionRow, WRITER).projection)
+    assert (projection.state, projection.action_code) == ("failed", "open_terminal")
 
 
 def note_body(*, page_id: str, quote: str = "The clock drifts.", note: str | None = "Why only on Mondays?",

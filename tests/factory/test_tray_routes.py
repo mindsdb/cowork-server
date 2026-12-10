@@ -26,9 +26,8 @@ from cowork.factory.contract import (
     FACTORY_TRAY_SENDS_PATH,
     FACTORY_TRAY_TAKE_BACK_PATH,
     LIBRARY_MAX_BODY_BYTES,
-    HostedTabExit,
 )
-from cowork.factory.hosted_tabs import record_exit, set_visibility
+from cowork.factory.hosted_tabs import set_visibility
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactorySessionRow, LibraryPageRow, LibraryTrayNoteRow, LibraryTraySendRow
 from cowork.factory.session_state import SessionProjection, SessionState
@@ -41,6 +40,8 @@ from tests.factory.tray_setup import (
     WRITER,
     WRITER_NAME,
     add_note,
+    exit_before_any_hook,
+    exit_writer,
     launch,
     note_body,
     ready_writer,
@@ -647,10 +648,39 @@ def test_a_writer_the_users_stop_left_at_its_prompt_takes_the_send_as_an_idle_on
 
 
 def test_a_writer_whose_terminal_exited_holds_the_send_as_tab_gone(*, factory_home, library_api, page, writer):
-    record_exit(db_uri=factory_home.db_uri, session_id=WRITER, exited=HostedTabExit(quitting=False, pid=4242))
+    """Exit 0 is the agent's end."""
+    exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=0)
     note = add_note(client=library_api, page_id=page)
     answer = send(client=library_api, page_id=page, notes=[note]).json()
     assert (answer["delivered"], answer["reason"]) == ("held", "tab_gone")
+
+
+@pytest.mark.parametrize("exit_code", [1, None])
+def test_a_writer_whose_terminal_exited_for_resume_queues_the_send_until_it_resumes(
+    *, factory_home, library_api, page, writer, exit_code,
+):
+    """A Claude Code process that ends alone with a code other than 0, or
+    with none, leaves the writer Failed with Resume offered, though its tab
+    closed and its launch is no longer open."""
+    exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=exit_code)
+    note = add_note(client=library_api, page_id=page)
+    answer = send(client=library_api, page_id=page, notes=[note]).json()
+    assert (answer["delivered"], answer["reason"], answer["writer_state"]) == ("queued", "stopped", None)
+    assert answer["parts"] != []
+    assert tray_notes(client=library_api, page_id=page) == []
+
+
+def test_a_writer_that_exited_before_any_hook_offers_no_resume_so_the_send_comes_back(
+    *, factory_home, library_api, page,
+):
+    """The writer's tab closed and its row is Failed, but the row offers Open
+    terminal, not Resume, so nothing would ever release a queued send."""
+    spawn(db_uri=factory_home.db_uri, expected_seq=launch(db_uri=factory_home.db_uri))
+    exit_before_any_hook(db_uri=factory_home.db_uri)
+    note = add_note(client=library_api, page_id=page)
+    answer = send(client=library_api, page_id=page, notes=[note]).json()
+    assert (answer["delivered"], answer["reason"]) == ("held", "tab_gone")
+    assert tray_notes(client=library_api, page_id=page) == [note["note_id"]]
 
 
 def test_a_writer_with_no_tab_for_its_open_launch_holds_the_send(*, factory_home, library_api, page):
@@ -776,10 +806,12 @@ def test_every_agents_state_has_its_own_answer(*, state):
     # The user's Stop leaves the writer at its prompt; an exit waits for Resume.
     if projection.group == "stopped":
         assert answer == ("idle" if state == "stopped" else "stopped")
-    # A writer whose hooks don't all reach the sidecar never takes typed input.
+    # A writer whose hooks don't all reach the sidecar never takes typed
+    # input, while a dialog and a wait for Resume answer as they do at full watch.
+    degraded = answer if answer in ("needs_you", "stopped") else "no_input_state"
     for level in ("agent_list", "none"):
         assert tray.writer_answer(projection=_projection(state=state, watch_level=level), terminal_running=True) == (
-            "no_input_state"
+            degraded
         )
 
 
@@ -787,6 +819,13 @@ def test_an_open_ask_holds_a_working_writer_and_a_running_terminal_holds_an_ende
     assert tray.writer_answer(projection=_projection(state="working", blocking=True), terminal_running=True) == (
         "needs_you"
     )
+    # An ask the writer waits on holds it at every watch level, even with an idle screen after a restart.
+    for state in ("working", "idle", "waiting_outside"):
+        for level in ("agent_list", "none"):
+            projection = _projection(state=state, watch_level=level, blocking=True).model_copy(
+                update={"watch_cause": "sidecar_restarted"},
+            )
+            assert tray.writer_answer(projection=projection, terminal_running=True, screen="idle") == "needs_you"
     assert tray.writer_answer(projection=_projection(state="done"), terminal_running=True) == "no_input_state"
     assert tray.writer_answer(projection=_projection(state="done"), terminal_running=False) == "tab_gone"
 
@@ -1030,7 +1069,7 @@ def test_a_writer_whose_tab_the_user_closed_takes_the_send_until_its_terminal_ex
     report = library_api.post(_delivery(send_id=answer["send_id"]), json=written(), headers=MAIN)
     assert report.json()["state"] == "typed"
 
-    record_exit(db_uri=factory_home.db_uri, session_id=WRITER, exited=HostedTabExit(quitting=False, pid=4242))
+    exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=0)
     later = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
     assert (later["delivered"], later["reason"]) == ("held", "tab_gone")
 

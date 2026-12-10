@@ -34,9 +34,11 @@ TRAY_OPEN_STATES: frozenset[TraySendState] = frozenset({"sending", "queued", "ty
 
 #: Why a send typed nothing, or waits in desktop main's queue. The window
 #: turns each code into its own words. ``stale_passage``, ``no_writer`` and
-#: ``harness_not_supported`` are 422 refusals of the send; a
-#: ``TrayHoldReason`` holds a ``queued`` send; the others return the notes to
-#: the tray.
+#: ``harness_not_supported`` are 422 refusals of the send. A
+#: ``TrayHoldReason`` holds the send ``queued`` in desktop main's queue with
+#: its notes out of the tray, unless Cowork's typing stopped after its first
+#: key (``TrayDelivery.after_keys``), which returns it. Every other reason
+#: returns the notes to the tray.
 TrayReason = Literal[
     # The writer waits on the user.
     "needs_you",
@@ -198,6 +200,10 @@ TrayRefusal = Literal[
 #: The harnesses a page's writer can run, as its launch names them
 #: (``ask_records.Harness``).
 TrayWriterHarness = Harness
+
+#: A release's attempt id as desktop main makes it (``TrayRelease.attempt_id``).
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+TRAY_RELEASE_ATTEMPT_ID_PATTERN = r"^ra_[0-9a-f]{32}$"
 
 #: What desktop main reports after a send's answer said ``to_type``.
 #: ``taken_back`` follows ``written``, at a key in the tab after the send's
@@ -562,6 +568,13 @@ class TrayRelease(BaseModel):
     #: it waits on the user (``needs_you``), waits for Resume (``stopped``)
     #: or its terminal is gone.
     send_now: bool = False
+    #: Desktop main's id for this try at releasing the send, which it keeps
+    #: and sends again while it doesn't know the try's outcome, as after a
+    #: timeout. A release that names the attempt id that moved the send to
+    #: ``sending``, while no typing of it was reported and no prompt read it,
+    #: answers ``to_type`` again with the stored parts rather than refuse
+    #: with ``send_not_queued``.
+    attempt_id: str | None = Field(default=None, pattern=TRAY_RELEASE_ATTEMPT_ID_PATTERN)
 
 
 class TrayNoteEdit(BaseModel):

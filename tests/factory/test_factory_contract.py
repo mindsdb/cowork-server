@@ -119,6 +119,7 @@ def test_the_mirrored_tray_values():
     assert contract.FACTORY_TRAY_SEND_NOTES_PATH == "/api/v1/factory/library/tray/sends/{send_id}/notes"
     assert contract.FACTORY_SEND_RECORDS_PATH == "/api/v1/factory/send-records"
     assert contract.FACTORY_SEND_RECORD_PATH == "/api/v1/factory/send-records/{record_id}"
+    assert contract.FACTORY_SEND_RECORD_TAKEN_PATH == "/api/v1/factory/send-records/{record_id}/taken"
     assert contract.FACTORY_QUEUED_SENDS_PATH == "/api/v1/factory/queued-sends"
     # The tray's sweep returns a lost send on the mirrored clock.
     assert tray.TRAY_SENDING_TIMEOUT == timedelta(seconds=contract.TRAY_SENDING_TIMEOUT_SECONDS)
@@ -169,7 +170,8 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TrayDelivery.model_fields) == [
         "after_keys", "at", "entered_at", "evidence", "reason", "result", "send_now",
     ]
-    assert sorted(tray_contracts.TrayRelease.model_fields) == ["screen", "send_now"]
+    assert sorted(tray_contracts.TrayRelease.model_fields) == ["attempt_id", "screen", "send_now"]
+    assert tray_contracts.TRAY_RELEASE_ATTEMPT_ID_PATTERN == r"^ra_[0-9a-f]{32}$"
     assert sorted(tray_contracts.TrayNotesEdit.model_fields) == ["notes"]
     assert sorted(tray_contracts.TrayNoteEdit.model_fields) == ["note", "note_id"]
     assert sorted(tray_contracts.TraySendRowNote.model_fields) == ["anchor", "line", "note", "note_id"]
@@ -277,9 +279,19 @@ def test_the_queue_s_tray_bodies():
             tray_contracts.TrayDelivery.model_validate(refused)
     written = {"result": "written", "entered_at": "2026-12-06T09:00:04.900Z", "send_now": True}
     assert tray_contracts.TrayDelivery.model_validate(written).send_now is True
-    assert tray_contracts.TrayRelease.model_validate({}) == tray_contracts.TrayRelease(screen=None, send_now=False)
-    with pytest.raises(ValidationError):
-        tray_contracts.TrayRelease.model_validate({"send_now": True, "reason": "needs_you"})
+    assert tray_contracts.TrayRelease.model_validate({}) == tray_contracts.TrayRelease(
+        screen=None, send_now=False, attempt_id=None,
+    )
+    attempt = "ra_" + "0123456789abcdef" * 2
+    assert tray_contracts.TrayRelease.model_validate({"attempt_id": attempt}).attempt_id == attempt
+    for refused in (
+        {"send_now": True, "reason": "needs_you"},
+        {"attempt_id": "ra_1"},
+        {"attempt_id": "ra_" + "A" * 32},
+        {"attempt_id": "snd_" + "0" * 32},
+    ):
+        with pytest.raises(ValidationError):
+            tray_contracts.TrayRelease.model_validate(refused)
     edit = {"note_id": "tn_1", "note": "x" * contract.TRAY_NOTE_MAX_CHARS}
     assert tray_contracts.TrayNotesEdit.model_validate({"notes": [edit]}).notes[0].note == edit["note"]
     assert tray_contracts.TrayNotesEdit.model_validate({"notes": [{"note_id": "tn_1", "note": None}]})
@@ -303,7 +315,7 @@ def test_the_send_record_literals_and_bodies():
         "removed_by_user", "restarted", "switched_accounts", "not_delivered",
     )
     assert get_args(records.SendRecordRefusal) == (
-        "not_found", "send_record_closed", "invalid_argument", "harness_not_supported",
+        "not_found", "send_record_closed", "invalid_argument", "harness_not_supported", "send_record_queued",
     )
     assert records.SEND_RECORD_TEXT_MAX_CHARS == contract.TRAY_TYPED_MAX_CHARS
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
@@ -311,14 +323,14 @@ def test_the_send_record_literals_and_bodies():
         "box", "entered_at", "reason", "screen", "send_now", "session_id", "state", "text",
     ]
     assert sorted(records.SendRecordRow.model_fields) == [
-        "agent_name", "box", "created_at", "reason", "record_id", "session_id", "state", "text", "updated_at",
-        "written_at",
+        "agent_name", "box", "created_at", "reason", "record_id", "session_id", "state", "taken_at", "text",
+        "updated_at", "written_at",
     ]
     assert sorted(records.SendRecordAnswer.model_fields) == [
         "asked_since_prompt", "delivered", "harness", "recent_prompts", "record", "writer_state",
     ]
     assert sorted(records.SendRecordList.model_fields) == ["records"]
-    assert sorted(records.QueuedSends.model_fields) == ["records", "tray"]
+    assert sorted(records.QueuedSends.model_fields) == ["records", "returned", "tray"]
     base = {"session_id": "s", "box": "chat_view"}
     accepted = [
         {**base, "state": "queued", "text": "x" * records.SEND_RECORD_TEXT_MAX_CHARS},
