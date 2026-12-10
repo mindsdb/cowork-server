@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -35,20 +36,43 @@ def _git_checkout(folder: Path) -> bool:
     return any(os.path.lexists(parent / ".git") for parent in (folder, *folder.parents))
 
 
+def _picked_directory(selected: Path) -> tuple[Path, os.stat_result]:
+    """Open the picked directory and get its canonical name from that same handle."""
+    if not selected.is_absolute() or not hasattr(os, "geteuid"):
+        raise _unwritable()
+    # Search-only handles also work when a parent permits traversal but not listing.
+    flags = os.O_DIRECTORY | getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+    fd = os.open(os.sep, flags)
+    try:
+        for component in selected.parts[1:]:
+            # A picker can traverse links. Each lookup is one child of the already open parent.
+            child = os.open(os.path.basename(component), flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        if sys.platform == "darwin":
+            import fcntl
+
+            name = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+            path = Path(os.fsdecode(name))
+        else:
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        info = os.fstat(fd)
+        if not path.is_absolute() or not os.path.samestat(info, path.stat()):
+            raise _unwritable()
+        return path, info
+    finally:
+        os.close(fd)
+
+
 def _check_pick(folder: str, *, saved: bool) -> Path:
     try:
         selected = Path(folder)
-        if not selected.is_absolute():
-            raise _unwritable()
-        path = selected.resolve(strict=True)
+        path, info = _picked_directory(selected)
         if saved and path != selected:
-            raise _unwritable()
-        info = path.stat()
-        if not stat.S_ISDIR(info.st_mode):
             raise _unwritable()
         if inside_private_storage(path=path) or FACTORY_FOLDER in path.parts:
             raise WorktreeFolderError("worktrees_folder_private", "Choose a folder outside Cowork’s data folders.")
-        if not hasattr(os, "geteuid") or info.st_uid != os.geteuid() or not os.access(path, os.W_OK | os.X_OK):
+        if info.st_uid != os.geteuid() or not os.access(path, os.W_OK | os.X_OK):
             raise _unwritable()
         namespace = path / FACTORY_FOLDER
         if namespace.is_symlink():
