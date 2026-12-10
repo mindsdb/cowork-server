@@ -276,7 +276,9 @@ def _page_file(*, page: LibraryPageRow) -> _PageFile:
     # The check above already holds every part to one bare name, so ``basename``
     # changes nothing. It is here because Snyk counts a returned path leaf as a
     # sanitizer and does not count a check that refuses.
-    return _PageFile(project_id=os.path.basename(page.project_id), kind=page.kind, name=os.path.basename(parts[1]))
+    return _PageFile(
+        project_id=os.path.basename(page.project_id), kind=os.path.basename(page.kind), name=os.path.basename(parts[1]),
+    )
 
 
 def page_watch_targets(*, db_uri: str) -> dict[Path, str]:
