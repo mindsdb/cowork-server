@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Literal
+import re
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from scripts.test_inventory import Revision
+
+
+# The full broad collection is "broad"; shard N of its partition runs as "broad-shard-N".
+BROAD_COHORT = re.compile(r"broad(-shard-(0|[1-9][0-9]*))?")
 
 
 class Leaf(BaseModel):
@@ -29,7 +34,7 @@ class GuardEvidence(BaseModel):
 
     schema_version: Literal[1]
     mode: Literal["collection", "execution"]
-    cohort: Literal["broad", "broad-shard-0", "broad-shard-1", "broad-shard-2", "broad-shard-3"]
+    cohort: Annotated[str, StringConstraints(pattern=f"^{BROAD_COHORT.pattern}$")]
     revision: Revision
     revision_end: Revision
     run_id: str | None

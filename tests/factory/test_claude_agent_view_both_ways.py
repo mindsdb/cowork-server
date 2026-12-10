@@ -14,6 +14,7 @@ from typing import Literal, NamedTuple
 
 import httpx
 import pytest
+from sqlmodel import select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory import agent_view_routes
@@ -27,7 +28,8 @@ from cowork.factory.event_stream import events_after
 from cowork.factory.hook_inputs import HOOK_INPUT
 from cowork.factory.hooks import ReceivedHook
 from cowork.factory.hosted_tabs import record_exit
-from cowork.factory.models import FactoryEventRow
+from cowork.factory.models import FactoryEventRow, MeasurementAskWindow
+from cowork.factory.write_path import read_transaction
 from cowork.server import create_app
 
 from tests.factory import test_claude_agent_view
@@ -280,7 +282,7 @@ CASES = [
          facts=[STARTED, FIRST_TURN, ("turn.ended", "agent_view", 1, "unknown", 13.0)],
          row=("idle", "full", None, 1, CONVERSATION), asks=[]),
     Case("ignored allow", "must_hold", ignored_allow,
-         facts=[STARTED, FIRST_TURN, BASH],
+         facts=[STARTED, FIRST_TURN, BASH, ("ask.sent", "window"), ("ask.returned", "agent_view")],
          row=("needs_you", "full", None, 1, CONVERSATION), asks=[("hook", "permission", "open", ["tab"], "still_asks")]),
     Case("a wait with no ask", "must_hold", wait_with_no_ask,
          facts=[STARTED, FIRST_TURN, ("ask.opened", "agent_view", "permission", "Permission")],
@@ -293,7 +295,7 @@ CASES = [
          facts=[STARTED],
          row=("working", "full", None, None, CONVERSATION), asks=[]),
     Case("a parallel prompt after an allow", "must_stay_free", parallel_prompt,
-         facts=[STARTED, FIRST_TURN, BASH, ("ask.opened", "hook", "permission", "Write")],
+         facts=[STARTED, FIRST_TURN, BASH, ("ask.sent", "window"), ("ask.opened", "hook", "permission", "Write")],
          row=("needs_you", "full", None, 1, CONVERSATION),
          asks=[("hook", "permission", "open", ["inbox", "tab"], None), ("hook", "permission", "open", ["inbox", "tab"], None)]),
     Case("a normal Stop next to an idle poll", "must_stay_free", stop_beside_idle,
@@ -323,8 +325,7 @@ CASES = [
 ]
 
 
-@pytest.mark.parametrize("case", CASES, ids=[f"{case.side}: {case.name}" for case in CASES])
-async def test_both_ways(home, monkeypatch, case: Case):
+async def _run(home, monkeypatch, drive: Callable[[Tab], Awaitable[None]]) -> None:
     # Every ask a hook reports takes the window's answer, as on a verified Claude Code.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://127.0.0.1:8769") as client:
         tab = Tab(home=home, client=client)
@@ -335,7 +336,12 @@ async def test_both_ways(home, monkeypatch, case: Case):
                 return datetime.now(tz) + tab.ahead
 
         monkeypatch.setattr(agent_view_routes, "datetime", RouteClock)
-        await case.drive(tab)
+        await drive(tab)
+
+
+@pytest.mark.parametrize("case", CASES, ids=[f"{case.side}: {case.name}" for case in CASES])
+async def test_both_ways(home, monkeypatch, case: Case):
+    await _run(home, monkeypatch, case.drive)
     facts = [fact(event) for event in events_after(db_uri=home.db_uri, after=0)
              if event.session_id == SESSION and event.kind not in ("session.launching", "session.ended", "interrupted")]
     assert facts == case.facts
@@ -343,3 +349,10 @@ async def test_both_ways(home, monkeypatch, case: Case):
     assert (row.state, row.watch_level, row.watch_cause, row.turn_index, row.harness_session_id) == case.row
     assert [(ask.source, ask.kind, ask.state, ask.answerable_in, ask_from_row(row=ask).terminal_reason)
             for ask in asks(home)] == case.asks
+
+
+async def test_an_allow_claude_code_never_applied_counts_the_wait_again(home, monkeypatch):
+    """The send ended the turn's ask window, and the Terminal's prompt that still shows reopens it."""
+    await _run(home, monkeypatch, ignored_allow)
+    with read_transaction(db_uri=home.db_uri) as db:
+        assert db.exec(select(MeasurementAskWindow.resolved_at)).all() == [None]

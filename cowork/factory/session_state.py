@@ -393,7 +393,17 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         )
         row = row.model_copy(update={"blocking_asks": outstanding})
         return _transition(row, "needs_you", "needs_you", event.at)
-    if event.kind not in {"ask.answered", "ask.withdrawn", "ask.expired"}:
+    if event.kind == "ask.returned":
+        # Claude Code never applied the sent allow, so its Terminal still asks and the agent waits again.
+        opened_seq = data.get("opened_seq")
+        if not isinstance(opened_seq, int) or opened_seq in outstanding:
+            return row
+        outstanding[opened_seq] = BlockingAsk(ask_id=ask_id, from_agent_list=False, tool_name=data.get("tool_name"))
+        row = row.model_copy(update={"blocking_asks": outstanding})
+        return _transition(row, "needs_you", "needs_you", event.at)
+    # A delivered answer ends the wait. The ask's own close, when the harness's record settles it, then finds
+    # nothing left to release.
+    if event.kind not in {"ask.sent", "ask.answered", "ask.withdrawn", "ask.expired"}:
         return row
     opened_seq = data.get("opened_seq")
     if opened_seq is None:

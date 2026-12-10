@@ -142,7 +142,7 @@ wheels = [
 
 [[package]]
 name = "anton-agent"
-version = "2.26.12.7.1"
+version = "2.26.12.9.1rc2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anthropic" },
@@ -165,9 +165,9 @@ dependencies = [
     { name = "truststore" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/55/38/028fb4438d196d25dd73283a095d81dedda97cef40cc5fe00ff425209618/anton_agent-2.26.12.7.1.tar.gz", hash = "sha256:a61862df0e6b5bca234a41657e055367d4519b6729aaf81885157a73af7039f8", size = 8030718, upload-time = "2026-12-07T00:43:25.037Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/9e/e272c55cad11e807ff358d1ad903dbb644391689a4c2a4e4cdaeedfff347/anton_agent-2.26.12.9.1rc2.tar.gz", hash = "sha256:96fd133585bd193908d29d59e12a048868fa5a4d7ba1ad076b4fba02ba87488e", size = 8150520, upload-time = "2026-12-09T10:16:59.289Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/14/a5/c9a66f2fb8558ef79176027661b59706e07283c526d924252f7968453a86/anton_agent-2.26.12.7.1-py3-none-any.whl", hash = "sha256:92de641bc8470b459e1cca19536de15d916e1c2b89c3c44e61b25c989ed79305", size = 4717765, upload-time = "2026-12-07T00:43:23.254Z" },
+    { url = "https://files.pythonhosted.org/packages/82/ef/3da6a3e9a063ca008db597abf4ce9e3fefee3136c1cbcba0f034e7bb355a/anton_agent-2.26.12.9.1rc2-py3-none-any.whl", hash = "sha256:1334449e0f2dcdef79f6dbaf6f15c8c3eef9676cb3b40ac83b3167a53cef52b5", size = 4774549, upload-time = "2026-12-09T10:16:56.619Z" },
 ]
 
 [[package]]
@@ -465,7 +465,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.4" },
     { name = "aiohttp", marker = "extra == 'channels'", specifier = ">=3.9.0" },
     { name = "alembic", specifier = ">=1.17.0" },
-    { name = "anton-agent", specifier = ">=2.26.12.7.1,<3" },
+    { name = "anton-agent", specifier = ">=2.26.12.9.1rc2,<3" },
     { name = "anyio", specifier = ">=4.14.2" },
     { name = "beautifulsoup4", specifier = "==4.15.0" },
     { name = "cryptography", specifier = ">=48.0.0,<51" },

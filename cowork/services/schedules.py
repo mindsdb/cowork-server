@@ -321,7 +321,7 @@ class ScheduleService:
         runs once more (see _slot_left_due). A one-off whose time has passed
         cannot wait for anything; run it now or give it a new time."""
         now = datetime.now(timezone.utc)
-        if not time_left(schedule, now):
+        if state_of(schedule) != ScheduleState.disabled and not time_left(schedule, now):
             raise ScheduleConflict(PASSED)
         apply(schedule, ScheduleEvent.resume, now=now)
         schedule.consecutive_failures = 0

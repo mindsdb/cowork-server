@@ -384,7 +384,7 @@ def test_a_link_in_place_of_the_session_folder_is_refused(store, tmp_path):
     assert not capability_tokens._records
 
 
-def test_ordinary_desktop_store_and_shared_modes(factory_home, monkeypatch):
+def test_ordinary_desktop_store_and_shared_modes(empty_factory_database, factory_home, monkeypatch):
     assert engine_mcp.desktop_engine_store() is None
     with factory_home.connect():
         pass

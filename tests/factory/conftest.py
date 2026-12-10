@@ -4,7 +4,11 @@ Every test here runs with the factory's connection rules on, for the
 engines it creates, although the suite's pytest plugin
 (tests/factory_connection_rules_off.py) turns them off for the tests outside
 tests/factory/. Each test gets its own database file and its own
-COWORK_HOME, never the suite's shared database.
+COWORK_HOME, never the suite's shared database. That file starts as a copy
+of one the factory lineage has already run on, made once per test process,
+so ``run_factory_migrations`` finds nothing pending. A test of the
+migrations themselves, or of a start that runs the app's chain, asks for
+``empty_factory_database`` and starts from a file no migration has touched.
 """
 
 from __future__ import annotations
@@ -91,9 +95,41 @@ class FactoryHome:
             connection.close()
 
 
+@pytest.fixture(scope="session")
+def migrated_factory_database(tmp_path_factory) -> Path:
+    """A database file the factory lineage ran on, once per test process.
+
+    It is built as a test's own ``run_factory_migrations`` call would build it
+    on an empty file, with the factory's connection rules on, and every
+    connection is closed, so the file alone holds the whole database.
+    """
+    database = tmp_path_factory.mktemp("factory-template") / "cowork.db"
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(connection_rules, "rules_enabled", True)
+        lineage.run_factory_migrations(db_uri=f"sqlite:///{database}")
+    leftovers = [path.name for path in database.parent.iterdir() if path != database]
+    assert not leftovers, f"the template database left {leftovers} beside it"
+    return database
+
+
 @pytest.fixture
-def factory_home(tmp_path, monkeypatch) -> FactoryHome:
-    """Point the app's settings at a fresh database under ``tmp_path``.
+def empty_factory_database() -> None:
+    """Ask for this to start ``factory_home``'s database empty, as a first start finds it."""
+
+
+@pytest.fixture
+def factory_database_template(request, migrated_factory_database) -> Path | None:
+    """The file each test's database starts as; None, for a test that asked
+    for ``empty_factory_database``, starts it empty."""
+    if "empty_factory_database" in request.fixturenames:
+        return None
+    return migrated_factory_database
+
+
+@pytest.fixture
+def factory_home(tmp_path, monkeypatch, factory_database_template) -> FactoryHome:
+    """Point the app's settings at a database under ``tmp_path`` that starts as
+    a copy of ``factory_database_template``, or empty when that is None.
 
     The app engine and the factory engines made for it are closed afterwards,
     and the engine cache is put back as it was.
@@ -101,6 +137,8 @@ def factory_home(tmp_path, monkeypatch) -> FactoryHome:
     home = tmp_path / "home"
     home.mkdir()
     database = home / "cowork.db"
+    if factory_database_template is not None:
+        shutil.copyfile(factory_database_template, database)
     db_uri = f"sqlite:///{database}"
     monkeypatch.setenv("COWORK_HOME", str(home))
     monkeypatch.setenv("DATABASE_URI", db_uri)
