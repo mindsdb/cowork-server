@@ -143,7 +143,10 @@ class EngineStartEfforts:
             return False
         default_model, levels = self._catalog
         offered = advertised_levels(canonical_model_id(model or default_model), levels)
-        return offered is None or effort in offered
+        if offered is None:
+            # Keep older picks usable offline. Max and Ultra require an advertised level.
+            return effort not in {"max", "ultra"}
+        return effort in offered
 
 
 def resolve_start_prefill(

@@ -107,8 +107,8 @@ async def test_the_start_box_records_a_codex_tabs_line_with_no_factory_skill(api
     assert row.go_start_line == row.proposal["start_line_heads"]["codex_tab"]
     assert _row(factory_home, ask_id).go_start_line == (
         "Start work on work item 1 (docs). Read it with work_item_get for wi_1. Then save your findings with "
-        "library_write. Before any hand-off, open your Approve or Revise ask for the draft with ask_user. "
-        "After Approve, hand off with step_done."
+        "library_write. Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
+        "Omit next and end your turn. Cowork opens the next prompt when the person signs off."
     )
     assert item_of(factory_home, "wi_1").prompts[-1].text == _row(factory_home, ask_id).go_start_line
 
@@ -127,7 +127,7 @@ async def test_the_start_box_names_the_skills_again_when_the_click_leaves_a_code
     assert "Factory skills" not in row.proposal["start_line"]
     assert row.go_start_line == row.proposal["start_line_heads"]["claude_code"]
     assert "load your Factory skills docs and start-work (in Claude Code," in row.go_start_line
-    assert row.go_start_line.endswith("as start-work says. After Approve, hand off with step_done.")
+    assert row.go_start_line.endswith("as start-work says. Omit next and end your turn. Cowork opens the next prompt when the person signs off.")
 
 
 def test_a_hand_offs_proposal_carries_its_opening_words_on_each_harness_its_card_can_pick(store):
@@ -445,11 +445,8 @@ async def test_a_codex_writer_holding_the_branch_names_its_terminal_until_the_us
         _projection_fields(factory_home, build, watch_level="none")
         _set_state(factory_home, build, "starting")
         assert holder(await preview()) == (build, True, "holder_codex_terminal")
-        # The user's End agent stops Build's Codex, and its exit gives the folder back. End agent also trades the
-        # Review card for Build's ended card, which offers Review again, so the preview asks for that card.
+        # Review was offered by the person's sign-off. Ending Build releases its branch and keeps that prompt.
         assert (await client.post(SESSION_END_PATH.format(session_id=build), headers=DESKTOP)).status_code == 204
         await codex_exits(client, build, seq, exit_code=None)
-        ended = _only_card(factory_home)
-        assert (ended.handoff.kind, ended.proposal.flow_agent) == ("ended", "review")
-        opening.update(ask_id=ended.ask_id, opened_seq=ended.opened_seq)
+        assert _only_card(factory_home).ask_id == review.ask_id
         assert holder(await preview()) == (None, False, None)

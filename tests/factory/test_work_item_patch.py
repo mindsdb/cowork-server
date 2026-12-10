@@ -48,7 +48,7 @@ def test_patch_updates_and_clears_only_requested_fields(work_item_api, add_work_
     add_work_item_project_resources(RepositoryResource(
         id="remote", name="Server", source_url="https://github.com/example/repository", default_branch="staging",
     ))
-    changes = {"title": "New title", "priority": 2, "due": "2026-12-15", "work_kind": "tests"}
+    changes = {"title": "  New title  ", "priority": 2, "due": "2026-12-15", "work_kind": "tests"}
     selection = {"resource_id": "remote", "base_branch": "release"}
     response = client.patch(path, headers=proof, json={**changes, "repositories": [selection]})
     assert response.status_code == 200
@@ -56,7 +56,7 @@ def test_patch_updates_and_clears_only_requested_fields(work_item_api, add_work_
     assert response.json()["repositories"] == [{**selection, "repo": "example/repository", "branch_created_at": None}]
     cleared = client.patch(path, headers=proof, json={"due": None})
     assert cleared.status_code == 200
-    assert (cleared.json()["due"], cleared.json()["title"]) == (None, "New title")
+    assert (cleared.json()["due"], cleared.json()["title"]) == (None, changes["title"])
     rejected = client.patch(path, headers=proof, json={
         "title": "Should not save", "repositories": [{**selection, "base_branch": ""}],
     })
@@ -125,7 +125,8 @@ def test_refused_patches_leave_the_work_item_and_cursor_unchanged(work_item_api,
     fixed = client.patch(path, headers=proof, json={**changes, "work_kind": "docs"})
     assert (fixed.status_code, fixed.json()) == (409, {"error": "work_kind_fixed"})
     for invalid in (
-        {"work_kind": "fiction"}, {"priority": 12}, {"title": None}, {"due": 0}, {"owner_user_id": "someone"},
+        {"work_kind": "fiction"}, {"priority": 12}, {"due": 0}, {"owner_user_id": "someone"},
+        {"title": None}, {"title": ""}, {"title": "   "}, {"title": "\t\n"}, {"description": "x"},
     ):
         assert client.patch(path, headers=proof, json=invalid).status_code == 422
     assert client.patch(path, headers=proof, json={"repositories": [{"resource_id": "absent"}]}).status_code == 422
@@ -138,6 +139,9 @@ def test_refused_patches_leave_the_work_item_and_cursor_unchanged(work_item_api,
     unchanged = client.patch(path, headers=proof, json={})
     assert (unchanged.status_code, unchanged.json()) == (200, started.model_dump(mode="json"))
     assert stream_position(db_uri=factory_home.db_uri) == position
+    assert factory_home.rows(
+        sql="SELECT version FROM page_versions WHERE page_id = ?", parameters=(item.notes_page_id,),
+    ) == [(1,)]
 
 
 @pytest.mark.usefixtures("handoff_held")

@@ -18,7 +18,8 @@ FACTORY_DEFAULT_PICKS_PATH = "/api/v1/factory/default-picks"
 #: advertises. ``codex_tab`` is the user's own Codex's line, which takes
 #: Codex's own model ids and ``CodexEffort``.
 DefaultFamily = Literal["claude_code", "codex", "codex_tab", "anton"]
-CODEX_START_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+#: Engine Start levels mirrored in cowork's src/shared/factory-contract.ts.
+CODEX_START_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
 class DefaultPickWrite(BaseModel):

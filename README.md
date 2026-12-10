@@ -16,6 +16,8 @@ Anton agents that Factory starts show in Agents, and their questions reach the I
 
 Each Factory work item saves a cost line once its outcome is set, and `uv run python -m cowork.factory.queries cost-per-task --db <store>/cowork.db` reports cost per finished work item by kind of work and model, from one store or from several stores' cost line files. [Cost per finished work item](FACTORY.md#cost-per-finished-work-item)
 
+Start work leaves one draft in the Inbox until the person signs off or sends it back. Signing off opens the next agent’s prompt. Sending it back offers a new Start work attempt with the saved draft and the person’s note. [Agent hand-offs](FACTORY.md#agent-hand-offs)
+
 On the `factory-m0` branch, work-item agents load their kind, role and shared skills from the [built-in catalog](cowork/skills_builtin/README.md). Each agent's launch text opens with a [frame](FACTORY.md#launch-frames) that names its stops and its hand-off, outside any skill. The [Factory launch guide](FACTORY.md#launching-claude-code-from-a-go) describes the hosted plugin and engine launches.
 
 Factory agents report progress and hand off in separate `step_done` calls. If an agent combines them, the MCP error explains the two calls. When the step requires Your sign-off, the hint tells the agent how to open the approval before handing off.
@@ -24,9 +26,13 @@ Factory gives the work item’s branch a worktree in every repository it selects
 
 Factory stores each signed-in user’s kind-of-work rows and per-harness preferences locally. The desktop can update, remove, or reset a kind at `/api/v1/factory/kind-of-work/{work_kind}` (reset uses `POST` on the `/reset` suffix). The optional `project_id` selects a project override. Removing an override reveals the user’s all-projects row. Removing that row keeps the kind selectable and leaves it removed across restarts.
 
-The desktop reads personal harness preferences from `GET /api/v1/factory/default-picks` and edits a line with `PUT` or `DELETE` on its harness family. Both Codex paths share one line. Start uses the first usable kind row, then the Code Project default for the MindsHub Codex engine, then the selected harness’s personal preference, and finally the harness default. Each settings write requires the signed-in desktop window’s proof.
+The desktop reads personal harness preferences from `GET /api/v1/factory/default-picks` and edits a line with `PUT` or `DELETE` on its harness family. The MindsHub Codex engine and the user's own Codex tab have separate preferences. Start uses the first usable kind row, then the Code Project default for the MindsHub Codex engine, then the selected harness’s personal preference, and finally the harness default. Each settings write requires the signed-in desktop window’s proof.
+
+When the selected engine model advertises Max or Ultra, you can save that effort in Settings or select it at Start. An approved next-agent proposal carries the selected effort into the first Codex turn. Codex records the turn as Max or Ultra and sends `max` to the model provider for both. [Codex request mapping](https://github.com/openai/codex/blob/rust-v0.147.0/codex-rs/core/src/client.rs#L176-L181)
 
 In Factory, Cmd+K searches the signed-in desktop account’s work items by number or title, agents by name or work item, Library pages by title, and agent messages by subject. The window reads up to 25 matches per group from `GET /api/v1/search/factory` with its window proof. A numeric query such as `12` or `#12` puts the exact work item first. Closed items remain searchable across projects.
+
+The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_item_id}` with the window's proof. A blank title or a `description` field returns 422. The description is a Library note, and edits to it use the Library version route below.
 
 ## Factory Library
 

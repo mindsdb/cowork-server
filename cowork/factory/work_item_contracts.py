@@ -179,7 +179,7 @@ class WorkItemCreate(WorkItemFields):
 
 
 class WorkItemPatch(WorkItemFields):
-    title: NonemptyText | None = None
+    title: Annotated[NonemptyText, Field(pattern=r"\S")] | None = None
     work_kind: WorkKind | None = None
     repositories: list[RepositorySelection] | None = None
     priority: Priority | None = None
