@@ -34,10 +34,10 @@ def _turn(uri: str, scope: dict, index: int, *, opened_by: str = "user", prompt:
     ))
 
 
-def _end(uri: str, scope: dict, index: int, *, background: int = 0) -> None:
+def _end(uri: str, scope: dict, index: int, *, background: int = 0, at: datetime | None = None) -> None:
     tasks = events.BackgroundTasks(count=background) if background else None
     append_event(db_uri=uri, event=events.TurnEnded(
-        **scope, source="hook", harness_session_id="conversation",
+        **scope, source="hook", harness_session_id="conversation", at=at,
         data=events.TurnEndedData(turn_index=index, reason="stop", background_tasks=tasks),
     ))
 
@@ -263,3 +263,14 @@ def test_a_stopping_row_keeps_its_time_and_the_stop_time_is_the_stopped_event(de
     _end(uri, scope, 2)
     stopped_at = datetime.fromisoformat(_row(uri, "build")["state_since"])
     assert stopped_at >= before.replace(microsecond=0)
+
+
+def test_a_turn_end_stamped_before_the_stop_still_readies_the_text(desktop, factory_home):
+    """The turn ended just before the click, and its event reached the sidecar just after it."""
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    before = datetime.now(UTC)
+    _stop(desktop, "build")
+    _end(uri, scope, 1, at=before)
+    command, = _ready(desktop)["commands"]
+    assert command["how"] == "wrap_up"

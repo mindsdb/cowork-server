@@ -154,7 +154,11 @@ def feedback(row: SessionProjection, event: FactoryEventRow, attempt: StopAttemp
 def follow(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow,
            attempt: StopAttempt) -> SessionProjection:
     """Carry the wrap-up through one harness or tool signal, from the row the event made (``reduced``)."""
-    if event.at < attempt.requested_at:
+    # The end of the turn the Stop waited on counts even when its time is earlier than the Stop's: an engine
+    # stamps its own event time, and a turn can end just before the click and reach the sidecar just after it.
+    waited_end = (event.kind == "turn.ended" and attempt.turn_index is not None
+                  and event.data.get("turn_index") == attempt.turn_index)
+    if event.at < attempt.requested_at and not waited_end:
         return reduced
     if reduced.state in {"done", "interrupted", "failed", "stopped"}:
         return reduced.model_copy(update={"stop_attempt": None, "stop_pending": None})
