@@ -49,13 +49,12 @@ A new presentation is a **web presentation** unless the user asks for a file:
   file with `mimeType` `application/vnd.google-apps.presentation`, so Drive
   converts it, and give the user the new file's link. If Drive isn't
   connected or the upload fails, deliver the .pptx and say what happened.
-  PowerPoint breaks lines differently from the browser, so a title that took
-  two lines in the deck can take three in the copy. Make every text box tall
-  enough for its text at a generous width (about 0.6 × the font size per
-  character for titles, 0.55 for other text), start the next shape below
-  that box, and set the box to shrink text on overflow (python-pptx
-  `MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE`), never to resize the shape
-  (`SHAPE_TO_FIT_TEXT`), which grows it over the text below.
+  PowerPoint draws fonts wider than the browser, so a title that took two
+  lines in the deck can take three in the copy, and it doesn't shrink text
+  when it opens a file. Allow about 0.6 × the font size per character: where
+  a text needs more lines than its box holds, lower its font size until it
+  fits. Never set a box to resize to its text (python-pptx
+  `SHAPE_TO_FIT_TEXT`), which grows it over the text below.
 
 ## 2. Classify the request
 
@@ -166,8 +165,8 @@ slide taller than the screen (each slide must fit the window's height, so
 nobody scrolls up or down to read it; split a slide that doesn't fit rather
 than shrink its text), navigation or print that doesn't work, data that is
 wrong or missing, or a placeholder left in. Don't run cosmetic rewrite rounds.
-For a .pptx, check each slide's text boxes the same way: at the widths above,
-no box's text reaches into the shape under it. Then tell the user
+For a .pptx, check each slide's text boxes the same way: at 0.6 × the font
+size per character, every text fits its box at the size written in the file. Then tell the user
 what you assumed, any fact you couldn't confirm, and where you cut detail.
 
 ## Editing an existing deck
