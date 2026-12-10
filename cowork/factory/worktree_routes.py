@@ -41,6 +41,7 @@ from cowork.factory.worktrees import (
     release_worktrees,
     remove_worktree,
     restore_worktrees,
+    worktree_key,
 )
 
 
@@ -181,7 +182,7 @@ _REACQUIRE_REFUSALS = {**_REFUSALS, 409: {"model": Held, "description": (
 
 def _records_deleted(error: EngineRecordsDeleted) -> JSONResponse:
     """The refusal Code's routes answer for the same agent (``cowork.api.v1.endpoints.coding._http_error``)."""
-    return JSONResponse(status_code=409, content={"detail": str(error)}, headers={ERROR_CODE_HEADER: error.code})
+    return JSONResponse(status_code=409, content={"detail": EngineRecordsDeleted.message}, headers={ERROR_CODE_HEADER: EngineRecordsDeleted.code})
 
 
 @router.post("/worktrees/preview", response_model=branch_worktrees.WorktreePreview, responses=_REFUSALS)
@@ -291,9 +292,15 @@ def release(body: ReleaseRequest, db_uri: RegistrationStore, launch_seq: LaunchS
 
 @router.delete("/worktrees/{worktree_id}", response_model=Removed, responses={404: {"model": WorktreeMissing}, 409: {"model": Held}})
 def remove(worktree_id: str, db_uri: RegistrationStore) -> Removed | JSONResponse:
+    # A worktree id is a database key (``wt_`` and a uuid hex), never a path or
+    # an argument to git. The key is rebuilt from its number, so no request
+    # text reaches the row that feeds git; any other text matches no row.
     owner = _owner()
+    key = worktree_key(worktree_id)
+    if key is None:
+        return _missing("worktree_not_found")
     try:
-        return Removed(removed=remove_worktree(db_uri=db_uri, owner_user_id=owner, worktree_id=worktree_id))
+        return Removed(removed=remove_worktree(db_uri=db_uri, owner_user_id=owner, worktree_id=key))
     except branch_worktrees.WorktreeHeld as error:
         return _held(error)
     except WorktreeNotFound:

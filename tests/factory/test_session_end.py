@@ -287,7 +287,7 @@ def plant(store: Store, case: str, session_id: str, launch_seq: int) -> str | No
         # The process exits with code 1 while a permission is open. The exit stores
         # ``failed`` and its own ``session.ended``, which withdraws the ask before End from Failed.
         spawned = HostedTabSpawned(harness_session_id=session_id, pid=42, cwd="/w", worktree=None, extra_dirs=[],
-                                   resume_effort=None, permission_pick=None)
+                                   resume_effort=None, permission_pick=None, cowork_tools="flags")
         record_spawned(db_uri=store.db_uri, session_id=session_id, spawned=spawned)
         exited = open_ask(store, session_id, "permission")
         record_exit(db_uri=store.db_uri, session_id=session_id,
@@ -529,7 +529,7 @@ async def test_end_agent_closes_the_hosted_tab_row_and_keeps_its_pid_for_the_exi
     session_id, _ = launch(store)
     record_spawned(db_uri=store.db_uri, session_id=session_id, spawned=HostedTabSpawned(
         harness_session_id=session_id, pid=42, cwd="/w", worktree=None, extra_dirs=[], resume_effort=None,
-        permission_pick=None,
+        permission_pick=None, cowork_tools="flags",
     ))
     async with _client() as client:
         assert (await client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP)).status_code == 204

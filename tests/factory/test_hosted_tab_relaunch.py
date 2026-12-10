@@ -74,7 +74,7 @@ def seq_headers(*, seq: int) -> dict[str, str]:
 def spawn_body(*, agent: Agent, pid: int = PID) -> dict:
     return {
         "harness_session_id": agent.conversation, "pid": pid, "cwd": "/work/wt", "worktree": "wt-1",
-        "extra_dirs": ["/work/other"], "resume_effort": "xhigh", "permission_pick": "default",
+        "extra_dirs": ["/work/other"], "resume_effort": "xhigh", "permission_pick": "default", "cowork_tools": "flags",
     }
 
 
@@ -190,7 +190,7 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "plugin_skills": [{
                 "name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
             } for name in ("start-work", "findings-format")],
-            "tab_open": True, "ports": {},
+            "tab_open": True, "ports": {}, "sideload_locked": False,
         }
         assert "Never touch the vendored folder." in answer["memory_md"]
         # The new launch keeps the agent's name, role, start and attempt, and names its intent.

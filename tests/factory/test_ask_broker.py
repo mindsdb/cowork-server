@@ -120,8 +120,9 @@ def test_oldest_open_ask_controls_delivery_and_repeated_confirms_are_noops(broke
 
 
 def test_restart_settles_only_hosted_hook_and_engine_holds(broker):
-    held = Hold()
+    held, unsent = Hold(), Hold()
     _open(broker=broker, hold=held)
+    _open(broker=broker, ask=_ask(ask_id="unsent", session_id="other"), hold=unsent)
     _open(broker=broker, ask=_ask(ask_id="engine", session_id="engine", harness="codex_engine"), source="engine")
     ask = _ask(ask_id="page", kind="question", page_id="page", item_key="q1", line=3, session_id="engine", harness="codex_engine",
                questions=[AskQuestion(text="Who reviews?", options=[], multi_select=False)])
@@ -129,16 +130,22 @@ def test_restart_settles_only_hosted_hook_and_engine_holds(broker):
     broker.answer(ask_id="ask", body={"decision": "allow_once"})
     broker.recover()
     broker.recover()
-    restarted = _stored(broker=broker)
+    # Claude Code may have applied the sent answer, so the ask keeps it until its transcript says which answer won.
+    sent = _stored(broker=broker)
+    assert (sent.state, sent.decision, sent.answerable_in) == ("open", "allow_once", ["inbox", "tab"]) and sent.sent_at
+    restarted = _stored(broker=broker, ask_id="unsent")
     assert restarted.state == "open" and restarted.sent_at is None and restarted.answerable_in == ["tab"]
-    assert held.releases == 1
+    assert (held.releases, unsent.releases) == (1, 1)
     assert _stored(broker=broker, ask_id="engine").state == "withdrawn"
     assert _stored(broker=broker, ask_id="page").state == "open"
     assert [event.data["reason"] for event in _events(broker=broker) if event.kind == "ask.withdrawn"] == ["Cowork restarted"]
+    with pytest.raises(AskError) as resent:
+        broker.answer(ask_id="ask", body={"decision": "deny"})
+    assert resent.value.status_code == 409 and resent.value.body["sent_at"]
     with pytest.raises(AskError) as no_hold:
-        broker.answer(ask_id="ask", body={"decision": "allow_once"})
+        broker.answer(ask_id="unsent", body={"decision": "allow_once"})
     assert (no_hold.value.status_code, no_hold.value.body) == (409, {"reason": "hold_lost"})
-    assert broker.answered_in_tab(ask_id="ask").state == "answered_in_tab"
+    assert broker.answered_in_tab(ask_id="unsent").state == "answered_in_tab"
 
 
 def test_end_withdraws_held_ask_and_survives_replayed_late_open_but_page_question_has_own_lifetime(broker):

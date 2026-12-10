@@ -39,6 +39,10 @@ WatchCause = Literal[
     "trust_declined", "sidecar_restarted", "managed_hooks_only", "all_hooks_off", "agent_view_disabled", "no_hooks",
 ]
 MANAGED_HOOK_CAUSES = ("managed_hooks_only", "all_hooks_off")
+#: Why an agent runs without Cowork's skills and MCP server. ``sideload_flags``: its launch, under the user's
+#: ``disableSideloadFlags``, could pass neither ``--plugin-dir`` nor ``--mcp-config`` and had no worktree to
+#: hold them instead. The launcher's ``adapter.degraded`` names it (``hosted_tabs.record_spawned``).
+ToolsCause = Literal["sideload_flags"]
 WatchCode = Literal["asks_in_terminal", "chat_unavailable", "cost_unavailable"]
 ActionCode = Literal["open_terminal", "resume", "stop_now", "force_stop"]
 LineCode = Literal[
@@ -121,6 +125,10 @@ class SessionRow(BaseModel):
     last_signal_at: AwareDatetime
     watch_level: WatchLevel
     watch_cause: WatchCause | None = None
+    #: Hooks still report for such an agent, so this leaves ``watch_level`` and ``watch_cause`` as they set them,
+    #: and no hook clears it. The agent's next launch clears it, and that launch's spawn names it again when it
+    #: too starts without Cowork's tools.
+    tools_cause: ToolsCause | None = None
     line_code: LineCode
     line_args: LineArguments = Field(default_factory=LineArguments)
     action_code: ActionCode | None = None
@@ -385,7 +393,17 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         )
         row = row.model_copy(update={"blocking_asks": outstanding})
         return _transition(row, "needs_you", "needs_you", event.at)
-    if event.kind not in {"ask.answered", "ask.withdrawn", "ask.expired"}:
+    if event.kind == "ask.returned":
+        # Claude Code never applied the sent allow, so its Terminal still asks and the agent waits again.
+        opened_seq = data.get("opened_seq")
+        if not isinstance(opened_seq, int) or opened_seq in outstanding:
+            return row
+        outstanding[opened_seq] = BlockingAsk(ask_id=ask_id, from_agent_list=False, tool_name=data.get("tool_name"))
+        row = row.model_copy(update={"blocking_asks": outstanding})
+        return _transition(row, "needs_you", "needs_you", event.at)
+    # A delivered answer ends the wait. The ask's own close, when the harness's record settles it, then finds
+    # nothing left to release.
+    if event.kind not in {"ask.sent", "ask.answered", "ask.withdrawn", "ask.expired"}:
         return row
     opened_seq = data.get("opened_seq")
     if opened_seq is None:
@@ -405,6 +423,9 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
 def _degraded(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     level = event.data.get("watch_level")
     reason = event.data.get("reason")
+    if reason in get_args(ToolsCause):
+        # Only the launcher knows which tools its launch gave the agent. The watch stays as hooks set it.
+        return row.model_copy(update={"tools_cause": reason}) if event.source == "launcher" else row
     if level is None:
         if reason == "agent_view_disabled":
             level = "none"
