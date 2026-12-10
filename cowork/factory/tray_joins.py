@@ -1138,8 +1138,8 @@ def _library_file(*, session: Session, page: LibraryPageRow) -> Path | None:
 
 def _warn_unplaced(*, join: str, pages: int) -> None:
     """One warning for the ``pages`` whose file ``join`` left out
-    (``_library_file``), with their number in ``count``, a field the JSON
-    log keeps (``EVENT_FIELDS`` in ``cowork.common.structured_logging``)."""
+    (``_library_file``), with their number in ``count``. The JSON log keeps
+    ``join`` and ``count`` (``EVENT_FIELDS`` in ``cowork.common.structured_logging``)."""
     logger.warning(
         "A tray send join left out pages whose stored path no Library folder holds",
         extra={"event": "factory_tray_join_unplaced", "join": join, "count": pages},

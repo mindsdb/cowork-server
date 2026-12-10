@@ -142,6 +142,9 @@ EVENT_FIELDS = frozenset(
         # A Factory ask whose stored deadline More time could not move
         # (cowork.factory.ask_routes.more_time).
         "ask_id",
+        # A tray send join that failed or left out a page's file
+        # (cowork.factory.tray_joins).
+        "join",
     ]
 )
 HEALTH_PATHS = frozenset(
