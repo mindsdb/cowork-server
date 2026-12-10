@@ -734,6 +734,41 @@ def test_a_page_whose_folder_row_is_gone_refuses_a_save_a_file_restore_an_answer
     assert file.read_bytes() == body
 
 
+def test_a_running_watch_goes_on_past_an_edit_of_a_page_whose_folder_row_went(watched_home, own_folder, monkeypatch):
+    """A delete of the project takes its folder row while the running watch
+    still has the project's listed page registered. An edit of that file
+    then reads as unreadable, is never retried, and wakes the watch to read
+    its targets again, which leave the page out. The watch goes on for
+    every other project."""
+    from cowork.factory import library_watcher
+
+    db_uri = watched_home.db_uri
+    file = _put(folder=own_folder.folder, path=LISTED, body=b"listed")
+    page_id = _list_file(db_uri=db_uri, project_id=own_folder.project_id, path=LISTED, body=b"listed")
+
+    def subscription(*_, **__):
+        while True:
+            yield set()
+
+    monkeypatch.setattr(library_watcher, "watch", subscription)
+    watcher = library_watcher.LibraryWatcher(db_uri=db_uri)
+    watcher._configure()
+    assert watcher.pages == {file: page_id}
+    _drop_folder_row(db_uri=db_uri, project_id=own_folder.project_id)
+    file.write_bytes(b"edited after the project went")
+    watcher.refresh.clear()
+
+    watcher._process(changes={(library_watcher.Change.modified, str(file))})
+
+    assert watcher.page_states == {page_id: "unreadable"}
+    assert file not in watcher.retry_files
+    assert watcher.refresh.is_set()
+    watcher._configure()
+    assert watcher.pages == {}
+    assert _versions(factory_home=watched_home, page_id=page_id) == [(1, "user", OWNER)]
+    assert file.read_bytes() == b"edited after the project went"
+
+
 def _past_retention() -> datetime:
     return datetime.now(UTC) + TRASH_RETENTION + timedelta(days=1)
 

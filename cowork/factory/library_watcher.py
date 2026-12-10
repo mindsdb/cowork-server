@@ -25,6 +25,7 @@ from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import LibraryWatcherStopped, LibraryWatcherStoppedData
 from cowork.factory.library import (
+    PageLocationError,
     WatchedFolder,
     _page_folder,
     _sqlite_busy,
@@ -298,10 +299,18 @@ class LibraryWatcher:
                 key, slot = self.slots[path]
                 check_memory_slot(db_uri=self.db_uri, project_key=key, slot=slot)
             state = check_page_file(db_uri=self.db_uri, page_id=page, notify=False) if page is not None else None
-        except (OSError, OperationalError) as error:
-            retry = _sqlite_busy(error=error) if isinstance(error, OperationalError) else (
-                error.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EINVAL, errno.ENAMETOOLONG)
-            )
+        except (OSError, OperationalError, PageLocationError) as error:
+            if isinstance(error, PageLocationError):
+                # No Library folder holds the page's stored path any more, as
+                # when a delete of its project took the project's own folder
+                # row. A retry can't change that, so the watch reads its
+                # targets again, which leave the page out.
+                retry = False
+                self.refresh.set()
+            elif isinstance(error, OperationalError):
+                retry = _sqlite_busy(error=error)
+            else:
+                retry = error.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EINVAL, errno.ENAMETOOLONG)
             if retry:
                 delay = min(self.retry_files.get(path, (0.0, 0.25))[1] * 2, 30.0)
                 self.retry_files[path] = (monotonic() + delay, delay)
