@@ -109,6 +109,8 @@ class Inspection:
     reason: InspectionReason | None = None
     #: The staged files' bytes, metadata.json included: a pass's byte limit counts them.
     total_bytes: int = 0
+    #: The checked id of a "ready" folder.
+    artifact_id: str | None = None
 
 
 def _remove_child(parent: PinnedDir, name: str) -> None:
@@ -401,7 +403,9 @@ def _inspect(project_path: Path, staged: PinnedDir, slug: str) -> Inspection:
         return Inspection("refused", name, reason="too_large")
     except StagingRefused:
         return Inspection("refused", name, reason="invalid_id")
-    return Inspection("ready", name, total_bytes=sum(found.size for found in listing.files.values()))
+    return Inspection(
+        "ready", name, total_bytes=sum(found.size for found in listing.files.values()), artifact_id=meta["id"],
+    )
 
 
 class _OpenDirs:

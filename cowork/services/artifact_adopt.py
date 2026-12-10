@@ -26,6 +26,7 @@ from cowork.db.scoped import TenantScope
 from cowork.db.units import run_db, run_efs
 from cowork.models.project import Project
 from cowork.services import artifact_adopt_files as files
+from cowork.services.artifact_locations import Location, find_location
 from cowork.services.artifact_ownership import claim_artifact_owner, forget_artifact_owner, project_root_source
 from cowork.services.artifact_staging_read import StagingRefused, StagingTooLarge
 from cowork.turnqueue.redis_client import get_redis
@@ -207,6 +208,17 @@ async def _adopt_all(run: _Pass) -> list[AdoptResult]:
         if inspection.status == "refused":
             results.append(await _refuse(run, slug, inspection.name, inspection.reason, forget=False))
             continue
+        try:
+            located_elsewhere = await run_db(
+                partial(_id_located_elsewhere, artifact_id=inspection.artifact_id, project_id=run.project_id, slug=slug),
+                scope=run.scope,
+            )
+        except Exception:
+            results.append(_failed(run, slug, inspection.name, exc_info=True))
+            continue
+        if located_elsewhere:
+            results.append(await _refuse(run, slug, inspection.name, "invalid_id", forget=False))
+            continue
         if moved_slugs >= sc.ADOPT_MAX_SLUGS or moved_bytes + inspection.total_bytes > sc.ADOPT_MAX_BYTES:
             results.append(AdoptResult(slug, "deferred", inspection.name))
             continue
@@ -215,6 +227,15 @@ async def _adopt_all(run: _Pass) -> list[AdoptResult]:
         # The pass's first move also clears what stopped servers left in the shared root.
         results.append(await _move(run, slug, inspection.name, drop_stale=moved_slugs == 1))
     return results
+
+
+def _id_located_elsewhere(session, *, artifact_id: str, project_id: str, slug: str) -> bool:
+    """Whether ``artifact_id``'s location row names a folder other than
+    ``slug`` in the project's shared root. The shared-root check reads only
+    folders named for the id, so an older folder under another name that
+    holds it is found only here."""
+    row = find_location(session, artifact_id)
+    return row is not None and row.location != Location(UUID(project_id), None, slug)
 
 
 async def _move(run: _Pass, slug: str, name: str, *, drop_stale: bool) -> AdoptResult:

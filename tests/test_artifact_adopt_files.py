@@ -160,7 +160,9 @@ def test_a_new_artifact_is_ready_with_its_name_and_size(tmp_path):
     folder = stage(tmp_path, conversation, SLUG, {"index.html": b"new", "data/x.csv": b"1,2"})
     meta_size = (folder / "metadata.json").stat().st_size
 
-    assert _inspect(tmp_path, conversation) == files.Inspection("ready", "Report", total_bytes=3 + 3 + meta_size)
+    assert _inspect(tmp_path, conversation) == files.Inspection(
+        "ready", "Report", total_bytes=3 + 3 + meta_size, artifact_id=metadata(SLUG)["id"],
+    )
 
 
 def test_a_slug_an_artifact_holds_is_taken(tmp_path):

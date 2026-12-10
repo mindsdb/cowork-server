@@ -282,6 +282,56 @@ async def test_an_invalid_id_is_refused_before_any_owner_row(tmp_path, org_id, c
     assert not (staging_root(path, conversation) / SLUG).exists()
 
 
+def _locate(project, org_id, artifact_id, slug):
+    from uuid import UUID
+
+    from cowork.services.artifact_locations import Location, record_checked_folders
+
+    with scoped(org_id) as session:
+        record_checked_folders(session, artifact_id=artifact_id, folders=[Location(UUID(str(project.id)), None, slug)])
+
+
+async def test_an_id_whose_location_row_names_another_folder_is_refused(tmp_path, org_id, creator):
+    """The shared-root check reads only folders named for the id's prefix:
+    an older folder under another name holding the id is found by its row."""
+    project, path, conversation = _setup(tmp_path, org_id)
+    meta = metadata(SLUG)
+    shared_artifact(path, "sales-report", {"index.html": b"old"}, meta={**meta, "slug": "sales-report"})
+    _locate(project, org_id, meta["id"], "sales-report")
+    stage(path, conversation, SLUG, {"index.html": b"new"}, meta=meta)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="invalid_id", kept_as=SLUG),)
+    assert _owner(project, org_id, SLUG).state == "unknown"
+    assert not (shared_root(path) / SLUG).exists()
+
+
+async def test_an_id_whose_location_row_names_its_own_slug_is_adopted(tmp_path, org_id, creator):
+    project, path, conversation = _setup(tmp_path, org_id)
+    _locate(project, org_id, metadata(SLUG)["id"], SLUG)
+    stage(path, conversation, SLUG, {"index.html": b"new"})
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.adopted == {SLUG}
+
+
+async def test_an_unreadable_location_row_leaves_the_slug_staged(tmp_path, org_id, creator, monkeypatch):
+    project, path, conversation = _setup(tmp_path, org_id)
+    staged = stage(path, conversation, SLUG, {"index.html": b"new"})
+
+    def fail(session, artifact_id):
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(artifact_adopt, "find_location", fail)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert [(r.slug, r.status) for r in outcome.results] == [(SLUG, "failed")]
+    assert staged.exists() and _owner(project, org_id, SLUG).state == "unknown"
+
+
 async def test_a_staged_folder_past_the_limits_is_refused_before_any_owner_row(tmp_path, org_id, creator, monkeypatch):
     monkeypatch.setattr(sc, "COMMIT_MAX_FILES", 1)
     project, path, conversation = _setup(tmp_path, org_id)
