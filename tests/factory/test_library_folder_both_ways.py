@@ -538,9 +538,20 @@ def _a_second_folder_for_a_project_that_has_one(scene: Scene) -> Pick:
     return Pick(folder=_handbook_docs(scene))
 
 
-def _the_same_folder_saved_twice(scene: Scene) -> Pick:
+def _the_same_folder_saved_twice(scene: Scene) -> Seen:
+    """The window sends the Save of the notes again, as a second click does,
+    after the person added a note. The second Save answers the setting as GET
+    answers it, with ``listed`` 0, and lists nothing: only the first Save's
+    notes are pages."""
     assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
-    return Pick(folder=scene.notes)
+    _put(folder=scene.notes, path="inbox/New idea.md", body=b"# New idea\n")
+    setting = scene.api.get(_path(project_id=scene.project_id)).json()
+    pick = Pick(folder=scene.notes, listed=tuple(NOTES))
+    response = _save(scene.api, project_id=scene.project_id, folder=pick.folder)
+    if response.status_code != 200:
+        return _answered(scene, response=response, project_id=scene.project_id, before=setting["folder"], pick=pick)
+    got = (response.json(), _listed_keys(scene, project_id=scene.project_id))
+    return Seen("allow", got=got, want=({**setting, "listed": 0}, frozenset(path_key(path=path) for path in NOTES)))
 
 
 def _that_folder_for_a_second_project(scene: Scene) -> Pick:
@@ -975,10 +986,10 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("a-different-file-at-that-path-in-another-case", "library_folder_file_exists",
          _save_row(_a_different_file_at_that_path_in_another_case)), ()),
     (Row("the-same-name-at-another-path", "allow", _save_row(_the_same_name_at_another_path)), ()),
-    # A project that has a folder beside a second project.
+    # A project that has a folder beside the same folder saved again and a second project.
     (Row("a-second-folder-for-a-project-that-has-one", "library_folder_already_set",
          _save_row(_a_second_folder_for_a_project_that_has_one)), ()),
-    (Row("the-same-folder-saved-twice", "library_folder_already_set", _save_row(_the_same_folder_saved_twice)), ()),
+    (Row("the-same-folder-saved-twice", "allow", _the_same_folder_saved_twice), ()),
     (Row("that-folder-for-a-second-project", "allow", _save_row(_that_folder_for_a_second_project)), ()),
     # Another project's Library folder beside its sibling.
     (Row("another-projects-library-folder", "library_folder_in_use",

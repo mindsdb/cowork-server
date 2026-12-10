@@ -200,7 +200,8 @@ LibraryFolderRefusal = Literal[
     # The picked folder already holds a different file at an earlier page's path, which the refusal names
     # as ``path``.
     "library_folder_file_exists",
-    # The project already has a Library folder, which can't be changed or cleared.
+    # The project already has another Library folder, which can't be changed or cleared. A Save of the
+    # folder it has answers that setting instead.
     "library_folder_already_set",
     # The sidecar may not open or read the folder, or a folder on the way to it: its permissions, or macOS's
     # privacy protection of a folder such as ~/Documents until the user grants Cowork access. A Save or a

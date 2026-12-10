@@ -522,15 +522,28 @@ def _picked_folder(*, picked: str) -> Path:
     return Path(os.path.realpath(path.parent)) / path.name
 
 
+def _saved_setting(*, session: Session, project_id: UUID, folder: Path) -> ProjectLibraryFolder | None:
+    """The project's setting when it already has ``folder`` as its Library
+    folder, compared by ``folder_key`` as the overlaps compare folders, so
+    another spelling of the same folder counts. None while the project has
+    no folder of its own. Refuses ``library_folder_already_set`` when it has
+    another folder, which a Save can't change or clear."""
+    row = session.get(FactoryProjectLibraryFolder, project_id)
+    if row is None:
+        return None
+    if folder_key(folder=folder) != folder_key(folder=Path(row.folder)):
+        raise LibraryFolderError(code="library_folder_already_set")
+    return _answer(project_id=project_id, row=row)
+
+
 def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder: Path) -> None:
-    """Refuse, in this order, a project that already has a Library folder; a
-    folder that equals or sits inside a folder Factory keeps worktrees in
-    (``library_folder_worktrees_folder``); one that equals, sits inside or
-    holds Cowork's data folder; one that holds a folder Factory keeps
-    worktrees in (``library_folder_worktrees_folder`` again); and one that
-    equals, sits inside or holds any project's own folder (``Project.path``),
-    this project's included, or another project's Library folder in this
-    store.
+    """Refuse, in this order, a folder that equals or sits inside a folder
+    Factory keeps worktrees in (``library_folder_worktrees_folder``); one
+    that equals, sits inside or holds Cowork's data folder; one that holds a
+    folder Factory keeps worktrees in (``library_folder_worktrees_folder``
+    again); and one that equals, sits inside or holds any project's own
+    folder (``Project.path``), this project's included, or another project's
+    Library folder in this store.
 
     An agent's worktree holds a repository's own Markdown files. This store's
     worktrees folders are ``all_worktree_roots``; any folder named
@@ -538,8 +551,6 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     its own worktrees setting. The original root sits in Cowork's data
     folder, so a folder in it hears of the worktrees, and a folder that holds
     both hears of the data folder."""
-    if session.get(FactoryProjectLibraryFolder, project_id) is not None:
-        raise LibraryFolderError(code="library_folder_already_set")
     key = folder_key(folder=folder)
     worktrees = [folder_key(folder=root) for root in all_worktree_roots(session)]
     if _WORKTREES_FOLDER_KEY in key or any(_within(folder=key, root=root) for root in worktrees):
@@ -603,9 +614,15 @@ def save_library_folder(
     """Save ``picked`` as the project's Library folder, copy the project's
     earlier pages into it, and list it.
 
+    A Save of the folder the project already has, in any spelling
+    ``folder_key`` takes as that folder, answers the setting with ``listed``
+    0 and changes nothing: it copies no page, lists nothing and keeps
+    ``saved_at`` (``_saved_setting``). So does a Save that finds, under the
+    writer lock, the same folder saved while it walked.
+
     The refusals come in this order: ``library_folder_not_found``,
     ``library_folder_link`` and ``library_folder_unreadable`` for the picked
-    folder, ``library_folder_already_set``,
+    folder, ``library_folder_already_set`` for another folder,
     ``library_folder_worktrees_folder`` for a folder in Factory's worktrees,
     ``library_folder_data_folder``, ``library_folder_worktrees_folder``
     again for a folder that holds them, ``library_folder_project_folder``,
@@ -629,12 +646,20 @@ def save_library_folder(
         _project(session=session, project_id=project_id)
     folder = _picked_folder(picked=picked)
     with read_transaction(db_uri=db_uri) as session:
-        _refuse_overlaps(session=session, db_uri=db_uri, project_id=project_id, folder=folder)
-        page_keys = _project_page_keys(session=session, project_id=project_id)
+        saved = _saved_setting(session=session, project_id=project_id, folder=folder)
+        if saved is None:
+            _refuse_overlaps(session=session, db_uri=db_uri, project_id=project_id, folder=folder)
+            page_keys = _project_page_keys(session=session, project_id=project_id)
+    if saved is not None:
+        return ProjectLibraryFolderListing(**saved.model_dump(), listed=0)
     _refuse_too_large(walk=walk_library_folder(folder=folder), page_keys=page_keys)
     at = datetime.now(UTC)
     with write_transaction(db_uri=db_uri) as session:
         _project(session=session, project_id=project_id)
+        saved = _saved_setting(session=session, project_id=project_id, folder=folder)
+        if saved is not None:
+            # A Save of the same folder landed while this one walked it.
+            return ProjectLibraryFolderListing(**saved.model_dump(), listed=0)
         _refuse_overlaps(session=session, db_uri=db_uri, project_id=project_id, folder=folder)
         # The folder, or a folder above it, may have become a link since the
         # check: the write check and the copy then write nothing.

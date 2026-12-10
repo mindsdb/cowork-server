@@ -516,14 +516,115 @@ def test_a_saved_folder_now_a_link_refuses_a_listing_and_lists_nothing_from_its_
 
 
 def test_a_project_with_a_folder_refuses_another(folder_api, factory_home, factory_work_item_project, notes, tmp_path):
+    """Another folder, one inside the saved folder too, is refused: the
+    saved folder is compared for equality, not for overlap."""
     assert _save(folder_api, project_id=factory_work_item_project, folder=notes).status_code == 200
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
+    (notes / "inside").mkdir()
 
-    for folder in (elsewhere, notes):
+    for folder in (elsewhere, notes / "inside"):
         response = _save(folder_api, project_id=factory_work_item_project, folder=folder)
         assert (response.status_code, response.json()) == (409, {"detail": {"error": "library_folder_already_set"}})
     assert folder_api.get(_path(project_id=factory_work_item_project)).json()["folder"] == _real(notes)
+
+
+def _saved_once(
+    *, folder_api, factory_home, project_id: str, notes: Path,
+) -> tuple[dict, dict[str, bytes | None], set[str]]:
+    """Save ``notes`` with an earlier page to copy and a note to list, then
+    add a note only a listing would list. Answers the setting as GET reads
+    it, the folder's tree and the project's page paths after the Save."""
+    _store_page(db_uri=factory_home.db_uri, project_id=project_id, body=b"# Finding\n")
+    _put(folder=notes, path="mine.md", body=b"# Mine\n")
+    first = _save(folder_api, project_id=project_id, folder=notes)
+    assert (first.status_code, first.json()["listed"]) == (200, 1)
+    _put(folder=notes, path="inbox/new idea.md", body=b"# New idea\n")
+    setting = folder_api.get(_path(project_id=project_id)).json()
+    return setting, _tree(folder=notes), set(_pages(db_uri=factory_home.db_uri, project_id=project_id))
+
+
+#: The events a Save that copies or lists logs, which a Save of the saved folder never does.
+_SAVE_WORK_EVENTS = ("factory_library_folder_saved", "factory_library_folder_listed")
+
+
+@pytest.mark.parametrize("spelling", [
+    "as-saved", "with-a-trailing-slash", pytest.param("through-a-linked-parent", marks=POSIX_ONLY),
+])
+def test_a_save_of_the_folder_the_project_has_answers_the_setting_and_does_nothing_else(
+    folder_api, factory_home, factory_work_item_project, notes, tmp_path, caplog, spelling,
+):
+    """The window sends the Save of the project's own folder again, as a
+    second click does. The Save answers 200 with the setting, as GET reads
+    it, and ``listed`` 0: it copies no earlier page, lists no new note,
+    and keeps ``saved_at`` and ``listed_at``."""
+    project = factory_work_item_project
+    setting, tree, pages = _saved_once(folder_api=folder_api, factory_home=factory_home, project_id=project, notes=notes)
+    if spelling == "with-a-trailing-slash":
+        picked: Path | str = f"{notes}/"
+    elif spelling == "through-a-linked-parent":
+        (tmp_path / "linked").symlink_to(tmp_path, target_is_directory=True)
+        picked = tmp_path / "linked" / notes.name
+    else:
+        picked = notes
+
+    with caplog.at_level(logging.INFO, logger=library_folder.__name__):
+        response = _save(folder_api, project_id=project, folder=picked)
+
+    assert (response.status_code, response.json()) == (200, {**setting, "listed": 0})
+    assert folder_api.get(_path(project_id=project)).json() == setting
+    assert _tree(folder=notes) == tree
+    assert set(_pages(db_uri=factory_home.db_uri, project_id=project)) == pages
+    assert [record for record in caplog.records if getattr(record, "event", None) in _SAVE_WORK_EVENTS] == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="APFS opens a name in another case or Unicode normalization")
+def test_a_save_of_the_folder_the_project_has_spelled_another_way_on_apfs_answers_the_setting(
+    folder_api, factory_home, factory_work_item_project, tmp_path,
+):
+    """The Save keeps the picked folder's own name as the user spelled it,
+    so the saved folder and a Save of it in another case, or in NFD, differ
+    as strings. They are one folder by ``folder_key``, as the overlaps
+    compare folders, so the Save answers the setting."""
+    project = factory_work_item_project
+    notes = tmp_path / unicodedata.normalize("NFC", "Équipe notes")
+    notes.mkdir()
+    setting, tree, pages = _saved_once(folder_api=folder_api, factory_home=factory_home, project_id=project, notes=notes)
+
+    for name in ("ÉQUIPE NOTES", unicodedata.normalize("NFD", "Équipe notes")):
+        picked = tmp_path / name
+        assert str(picked) != setting["folder"] and picked.is_dir()
+        response = _save(folder_api, project_id=project, folder=picked)
+        assert (response.status_code, response.json()) == (200, {**setting, "listed": 0})
+    assert folder_api.get(_path(project_id=project)).json() == setting
+    assert _tree(folder=notes) == tree
+    assert set(_pages(db_uri=factory_home.db_uri, project_id=project)) == pages
+
+
+def test_a_save_that_finds_the_same_folder_saved_meanwhile_answers_that_setting(
+    folder_api, factory_home, factory_work_item_project, notes, monkeypatch,
+):
+    """Two Saves of one folder, as a double click sends them: the first
+    one's write lands while the second walks the folder with no lock held.
+    Under the writer lock the second finds the same folder saved and answers
+    that setting, rather than ``library_folder_already_set``."""
+    project = factory_work_item_project
+    _put(folder=notes, path="mine.md", body=b"# Mine\n")
+    walk = library_folder.walk_library_folder
+
+    def first_save_lands(*, folder: Path):
+        found = walk(folder=folder)
+        _set_folder(db_uri=factory_home.db_uri, project_id=project, folder=Path(_real(notes)))
+        return found
+
+    monkeypatch.setattr(library_folder, "walk_library_folder", first_save_lands)
+
+    response = _save(folder_api, project_id=project, folder=notes)
+
+    setting = folder_api.get(_path(project_id=project)).json()
+    assert setting["folder"] == _real(notes)
+    assert (response.status_code, response.json()) == (200, {**setting, "listed": 0})
+    assert _pages(db_uri=factory_home.db_uri, project_id=project) == {}
 
 
 def test_a_folder_that_holds_a_different_file_at_an_earlier_pages_path_is_refused(
