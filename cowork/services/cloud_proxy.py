@@ -49,9 +49,10 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
 from cowork.app_secret import desktop_minds_api_origin
+from cowork.build_info import session_organization_id
 from cowork.common.http_client import get_proxy_client
 from cowork.common.settings import runtime_credential
-from cowork.principal import is_session_jwt
+from cowork.principal import HEADER_EXPECTED_ORG_ID, HEADER_ORG_RELOAD, is_session_jwt
 from cowork.services.upstream_proxy import bearer_headers, clean_segments, forward_stream, join_segments
 
 # The cloud routes a desktop cloud screen calls, as leading path segments.
@@ -82,6 +83,9 @@ _DROPPED_RESPONSE_HEADERS = (
     "access-control-allow-methods",
     "access-control-expose-headers",
     "access-control-max-age",
+    # The cloud's "reload this page" instruction is for its own web page, never
+    # for the desktop window.
+    HEADER_ORG_RELOAD.lower(),
 )
 
 _LABEL = "cloud pass-through"
@@ -97,6 +101,12 @@ def cloud_api_base() -> str | None:
         return None
     separator, rest = match.groups()
     return f"https://cowork{separator}{rest}/api/v1"
+
+
+def cloud_web_origin() -> str | None:
+    """``https://cowork…``: the web app the desktop opens a cloud project in, or None."""
+    base = cloud_api_base()
+    return base.removesuffix("/api/v1") if base else None
 
 
 def held_session_token() -> str | None:
@@ -160,8 +170,25 @@ def _cloud_target(path: str) -> tuple[str, str]:
     return f"{base}/{join_segments(segments)}{'/' if path.endswith('/') else ''}", token
 
 
-def _request_headers(request: Request, token: str) -> dict[str, str]:
+def _session_headers(token: str) -> dict[str, str]:
+    """The bearer, and the organization the token is for.
+
+    The cloud fences a browser session's requests by the organization the
+    caller expects (``cowork.principal``, the reload protocol), and answers 426
+    when none is named. The desktop has no page that pinned one, so it names
+    the token's own active org, as the renderer does on first read. That can
+    never pick a different org than the token's: the cloud still checks the
+    token, and an org mismatch is refused there.
+    """
     headers = bearer_headers(token, content_type=None)
+    org_id = session_organization_id(token)
+    if org_id:
+        headers[HEADER_EXPECTED_ORG_ID] = org_id
+    return headers
+
+
+def _request_headers(request: Request, token: str) -> dict[str, str]:
+    headers = _session_headers(token)
     for name in _FORWARDED_REQUEST_HEADERS:
         value = request.headers.get(name)
         if value:
@@ -222,7 +249,7 @@ async def call_cloud(method: str, path: str, **kwargs) -> httpx.Response:
     url, token = _cloud_target(path)
     try:
         response = await get_proxy_client().request(
-            method, url, headers=bearer_headers(token, content_type=None), **kwargs
+            method, url, headers=_session_headers(token), **kwargs
         )
     except httpx.RequestError as exc:
         logger.warning("%s call failed: %s", _LABEL, exc)

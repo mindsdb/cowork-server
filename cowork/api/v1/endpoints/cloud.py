@@ -16,12 +16,25 @@ get it.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
 from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
-from cowork.services.cloud_proxy import forward_to_cloud
+from cowork.services.cloud_proxy import CloudRefused, cloud_web_origin, forward_to_cloud
 
-router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof))])
+_DESKTOP_WINDOW = [Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof))]
+router = APIRouter(dependencies=_DESKTOP_WINDOW)
+# ``/api/v1/cloud-origin``: where the desktop opens a cloud project in the
+# browser. Its own prefix, so no name here can shadow a cloud route.
+origin_router = APIRouter(dependencies=_DESKTOP_WINDOW)
+
+
+@origin_router.get("/", include_in_schema=False)
+async def cloud_origin() -> Response:
+    """``{"webOrigin": "https://cowork…"}``, or 404 ``cloud_unavailable``."""
+    origin = cloud_web_origin()
+    if origin is None:
+        return CloudRefused(404, "cloud_unavailable", "This desktop has no MindsHub cloud.").response()
+    return JSONResponse({"webOrigin": origin})
 
 
 @router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"], include_in_schema=False)

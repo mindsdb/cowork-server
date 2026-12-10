@@ -22,9 +22,16 @@ STAGING_ORIGIN = "https://api.staging.mindshub.ai"
 STAGING_CLOUD = "https://cowork.staging.mindshub.ai/api/v1"
 
 
-def _jwt() -> str:
-    header = base64.urlsafe_b64encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode()).rstrip(b"=").decode()
-    return f"{header}.eyJzdWIiOiJ1In0.sig"
+ORG_ID = "0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d"
+
+
+def _b64(value: dict) -> str:
+    return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+
+
+def _jwt(claims: dict | None = None) -> str:
+    claims = {"sub": "u", "activate_organization": {"id": ORG_ID}} if claims is None else claims
+    return f"{_b64({'alg': 'RS256', 'typ': 'JWT'})}.{_b64(claims)}.sig"
 
 
 SESSION = _jwt()
@@ -89,6 +96,24 @@ def test_get_forwards_as_the_person_to_the_fixed_cloud(cloud):
     sent = cloud.requests[-1]
     assert str(sent.url) == f"{STAGING_CLOUD}/schedules/?limit=5"
     assert sent.headers["authorization"] == f"Bearer {SESSION}"
+    # The cloud fences a session's requests by the org they expect (426 without one).
+    assert sent.headers["x-cowork-expected-organization-id"] == ORG_ID
+
+
+def test_a_token_naming_no_org_sends_no_expected_org(cloud, monkeypatch):
+    monkeypatch.setattr(runtime_credential, "get_minds_credential", lambda: _jwt({"sub": "u"}))
+
+    client.get("/api/v1/cloud/schedules/")
+
+    assert "x-cowork-expected-organization-id" not in cloud.requests[-1].headers
+
+
+def test_the_cloud_reload_instruction_never_reaches_the_window(cloud):
+    cloud.response = httpx.Response(200, json={}, headers={"X-Cowork-Organization-Reload": "required"})
+
+    r = client.get("/api/v1/cloud/schedules/")
+
+    assert "x-cowork-organization-reload" not in r.headers
 
 
 def test_the_cloud_model_picker_is_reachable(cloud):
@@ -195,6 +220,24 @@ def test_no_cloud_without_a_mindshub_launch(cloud, monkeypatch):
     assert r.status_code == 404
     assert r.json()["detail"]["code"] == "cloud_unavailable"
     assert cloud.requests == []
+
+
+def test_cloud_origin_is_the_web_app_of_the_launched_api(monkeypatch):
+    monkeypatch.setattr(cloud_proxy, "desktop_minds_api_origin", lambda: STAGING_ORIGIN)
+
+    r = client.get("/api/v1/cloud-origin/")
+
+    assert r.status_code == 200
+    assert r.json() == {"webOrigin": "https://cowork.staging.mindshub.ai"}
+
+
+def test_no_cloud_origin_without_a_mindshub_launch(monkeypatch):
+    monkeypatch.setattr(cloud_proxy, "desktop_minds_api_origin", lambda: None)
+
+    r = client.get("/api/v1/cloud-origin/")
+
+    assert r.status_code == 404
+    assert r.json()["detail"]["code"] == "cloud_unavailable"
 
 
 def test_cloud_refusing_the_session_is_not_a_local_401(cloud):

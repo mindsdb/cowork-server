@@ -144,6 +144,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "read or change the person's Cowork Cloud artifacts, tasks, projects and connectors with their "
         "session token, which the agent never holds; reads too, since they return the person's cloud data"
     ),
+    ("/api/v1/cloud-origin/", ("GET",)): (
+        "tell the window where the person's Cowork Cloud opens, for a cloud project's Open in browser"
+    ),
     # Code mode: answer for the person, or widen a task's own sandbox.
     ("/api/v1/coding/sessions/{session_id}/approvals/{approval_id}", ("POST",)): (
         "decide the approval a Code task waits on, so the agent approves its own command or file change"
