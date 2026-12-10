@@ -21,7 +21,7 @@ from cowork.factory.library import LibraryError
 from cowork.factory.library_contracts import TRASH_RETENTION, PageActor, path_key
 from cowork.factory.library_folder import list_library_folder
 from cowork.factory.models import LibraryPageRow
-from cowork.factory.write_path import write_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_library_project_folder import (
     LISTED,
     OWNER,
@@ -476,3 +476,104 @@ def test_restore_file_never_makes_the_projects_folder_again(factory_home, factor
     assert refused.value.code == "page_file_unwritable"
     assert not folder.exists()
     assert (moved / LISTED).read_bytes() == b"# Kept\n"
+
+
+# --- The editor's save and the tray's joins ----------------------------------
+
+#: A listed file below two folders of the project's own Library folder, which
+#: no path in the store's Library folder (``<kind>/<name>``) can name.
+AT_DEPTH = "reports/2026/x.md"
+
+
+def _save(*, db_uri: str, page_id: str, base_version: int, markdown: str):
+    """A save from the window's editor."""
+    return library.save_page_version(
+        db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, base_version=base_version, markdown=markdown,
+        summary=None, save_id=str(uuid4()),
+    )
+
+
+@pytest.mark.parametrize("write", ["save", "restore"])
+def test_a_save_or_a_restore_from_the_window_writes_a_listed_page_at_depth_in_the_projects_own_folder(
+    factory_home, factory_work_item_project, tmp_path, write,
+):
+    """The editor's save and a version's restore check the page's file where
+    every read and publish places it, in the project's own Library folder at
+    the page's path, and the publish writes it there."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+
+    saved = _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown="# Second\n")
+    if write == "restore":
+        saved = library.restore_page_version(
+            db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, version=1, base_version=2, restore_id=str(uuid4()),
+        )
+
+    assert saved.version == (2 if write == "save" else 3)
+    assert file.read_bytes() == (b"# Second\n" if write == "save" else b"# First\n")
+    assert _row(db_uri=db_uri, page_id=page_id).pending_version is None
+    assert not (library.store_library_folder(db_uri=db_uri) / project).exists()
+
+
+@POSIX_ONLY
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes a read-only folder")
+def test_a_save_from_the_window_refuses_a_read_only_folder_at_depth_in_the_projects_own_folder(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    """The editor's save checks the folder that holds the page's file in the
+    project's own Library folder, so a folder the publish can't rename in
+    refuses before any version is added."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+    file.parent.chmod(0o555)
+    try:
+        with pytest.raises(LibraryError) as refused:
+            _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown="# Second\n")
+    finally:
+        file.parent.chmod(0o755)
+
+    assert refused.value.code == "page_file_read_only"
+    assert _versions(home=factory_home, page_id=page_id) == [(1, "user")]
+    assert file.read_bytes() == b"# First\n"
+
+
+def test_the_tray_edit_step_join_finds_a_listed_page_at_depth_in_the_projects_own_folder(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    """The join at a recipient's Edit step names the page's file, and reads
+    its digest, where the Library publishes it: in the project's own Library
+    folder at the page's path."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+
+    with read_transaction(db_uri=db_uri) as session:
+        page = session.get(LibraryPageRow, page_id)
+        assert library.page_file_path(session=session, page=page) == file
+        assert library.page_file_sha256(session=session, page=page) == hashlib.sha256(b"# First\n").hexdigest()
+
+
+def test_an_outside_edit_of_a_listed_page_at_depth_joins_the_tray_by_its_file_in_the_projects_own_folder(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """The kept edit's tray join matches the recipient's Edit steps by the
+    file the edit landed in, in the project's own Library folder at the
+    page's path."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+    joined: list[Path] = []
+    monkeypatch.setattr(
+        library, "answer_sends_with_outside_edit", lambda **arguments: joined.append(arguments["file"]),
+    )
+
+    _edit(file=file, body=b"# First\n\nThe writer's line.\n")
+
+    assert library.check_page_file(db_uri=db_uri, page_id=page_id) == "kept"
+    assert joined == [file]

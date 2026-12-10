@@ -728,18 +728,20 @@ def _capture_outside_edit(*, session: Session, location: PageLocation, page: Lib
 
 
 def page_file_path(*, session: Session, page: LibraryPageRow) -> Path:
-    """Where the Library publishes ``page``'s file, for the store ``session`` writes."""
-    store = _library_directory(db_uri=str(session.get_bind().url)).expanduser().absolute()
-    return _store_page_location(store=store, page=page).path()
+    """Where the Library publishes ``page``'s file, for the store ``session``
+    writes: its project's own Library folder at the page's path when it has
+    one (``LibraryRoots.location``). A stored path no Library folder holds
+    raises ``PageLocationError``."""
+    return _location(session=session, db_uri=str(session.get_bind().url), page=page).path()
 
 
 def page_file_sha256(*, session: Session, page: LibraryPageRow) -> str | None:
     """The SHA-256 of what ``page``'s file holds now, read as the outside
     change check reads it; None when there is no file it would keep, or the
     file can't be read."""
-    store = _library_directory(db_uri=str(session.get_bind().url)).expanduser().absolute()
+    location = _location(session=session, db_uri=str(session.get_bind().url), page=page)
     try:
-        read = _read_page_file(location=_store_page_location(store=store, page=page))
+        read = _read_page_file(location=location)
     except OSError:
         return None
     return hashlib.sha256(read).hexdigest() if isinstance(read, bytes) else None
@@ -1657,10 +1659,13 @@ def _unreplaceable(*, info: os.stat_result) -> bool:
     return bool(flags or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY)
 
 
-def _refuse_a_file_the_save_cannot_write(*, db_uri: str, page: LibraryPageRow, size: int) -> None:
+def _refuse_a_file_the_save_cannot_write(
+    *, session: Session, db_uri: str, page: LibraryPageRow, size: int,
+) -> None:
     """Refuse a save or a restore from the window before it adds a version
-    when its publish couldn't write the page's file. The caller holds the
-    writer lock.
+    when its publish couldn't write the page's file, which it places as the
+    publish does (``LibraryRoots.location``), in the project's own Library
+    folder at any depth when it has one. The caller holds the writer lock.
 
     The page's folders are opened as a read opens them, following no link,
     so a link at the page's path or on the way to it refuses with
@@ -1686,7 +1691,7 @@ def _refuse_a_file_the_save_cannot_write(*, db_uri: str, page: LibraryPageRow, s
     as ``publish_pending_page`` says.
     """
     try:
-        location = _store_page_location(store=_library_directory(db_uri=db_uri).expanduser().absolute(), page=page)
+        location = _location(session=session, db_uri=db_uri, page=page)
     except PageLocationError as error:
         # No Library folder holds the page's stored path, so no file there is
         # one the publish could write, as ``_keep_outside_edit_before_save`` refuses.
@@ -1807,7 +1812,7 @@ def save_page_version(
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         result = _earlier_save(session=session, page=page, save_id=save_id, body=body)
         if result is None:
-            _refuse_a_file_the_save_cannot_write(db_uri=db_uri, page=page, size=len(body))
+            _refuse_a_file_the_save_cannot_write(session=session, db_uri=db_uri, page=page, size=len(body))
             result = _save_as_user(
                 session=session, db_uri=db_uri, owner_user_id=owner_user_id, page=page, body=body,
                 base_version=base_version, summary=summary, save_id=save_id,
@@ -1850,7 +1855,7 @@ def restore_page_version(
             raise LibraryError("not_found")
         result = _earlier_save(session=session, page=page, save_id=restore_id, body=body)
         if result is None:
-            _refuse_a_file_the_save_cannot_write(db_uri=db_uri, page=page, size=len(body))
+            _refuse_a_file_the_save_cannot_write(session=session, db_uri=db_uri, page=page, size=len(body))
             result = _save_as_user(
                 session=session, db_uri=db_uri, owner_user_id=owner_user_id, page=page, body=body,
                 base_version=base_version, restored_from=version, save_id=restore_id,
