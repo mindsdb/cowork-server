@@ -356,7 +356,7 @@ def test_killed_writer_leaves_pending_head_for_the_next_start(factory_home, stor
 import json, os, signal, sys
 from cowork.factory import library
 
-def die_before_rename(*, location, body):
+def die_before_rename(*, location, body, **_options):
     os.kill(os.getpid(), signal.SIGKILL)
 
 library._publish_file = die_before_rename

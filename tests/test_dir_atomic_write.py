@@ -7,6 +7,7 @@ metadata and the source's folder sync all go through it or its `dir_fsync`.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -144,6 +145,123 @@ def test_a_name_with_more_than_one_part_is_refused_before_any_open(tmp_path, mon
     monkeypatch.setattr(paths, "dir_open", unexpected)
     with pinned_dir(tmp_path) as folder, pytest.raises(ValueError):
         dir_atomic_write(folder, name, content=b"{}")
+
+
+def _unsupported(code: int):
+    """Fail a hard link or an exclusive rename as a volume that can't make one fails it."""
+
+    def refuse(*_args, **_kwargs):
+        raise OSError(code, os.strerror(code))
+
+    return refuse
+
+
+@POSIX
+def test_a_hard_link_refused_with_enotsup_falls_back_to_the_exclusive_rename(tmp_path, monkeypatch):
+    """macOS exFAT refuses link() with ENOTSUP (45), which on macOS is not
+    EOPNOTSUPP (102), so the exclusive rename must take ENOTSUP too."""
+    monkeypatch.setattr(paths, "dir_link", _unsupported(errno.ENOTSUP))
+    renamed: list[str] = []
+    rename = paths._rename_exclusively
+
+    def spy(**arguments):
+        renamed.append(arguments["name"])
+        rename(**arguments)
+
+    monkeypatch.setattr(paths, "_rename_exclusively", spy)
+    (tmp_path / "taken.md").write_bytes(b"theirs")
+
+    with pinned_dir(tmp_path) as folder:
+        dir_atomic_write(folder, "new.md", content=b"ours", create_only=True)
+        with pytest.raises(FileExistsError):
+            dir_atomic_write(folder, "taken.md", content=b"ours", create_only=True)
+
+    assert renamed == ["new.md", "taken.md"]
+    assert (tmp_path / "new.md").read_bytes() == b"ours"
+    assert (tmp_path / "taken.md").read_bytes() == b"theirs"
+    assert _leftovers(tmp_path) == []
+
+
+@POSIX
+@pytest.mark.parametrize("code", [errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS])
+@pytest.mark.parametrize("planted", ["file", "symlink", "dangling-symlink"])
+def test_a_volume_with_neither_a_hard_link_nor_an_exclusive_rename_creates_the_name_and_replaces_nothing(
+    tmp_path, monkeypatch, code, planted,
+):
+    """exFAT on macOS answers both link() and renameatx_np(RENAME_EXCL) with
+    ENOTSUP. A create-only write then opens the name itself with O_EXCL |
+    O_NOFOLLOW: a free name gets the bytes and the mode, and anything at the
+    name stays as it is and is never written through."""
+    monkeypatch.setattr(paths, "dir_link", _unsupported(errno.ENOTSUP))
+    monkeypatch.setattr(paths, "_rename_exclusively", _unsupported(code))
+    victim = tmp_path / "victim.md"
+    if planted == "file":
+        (tmp_path / "taken.md").write_bytes(b"theirs")
+    else:
+        if planted == "symlink":
+            victim.write_bytes(b"victim bytes")
+        (tmp_path / "taken.md").symlink_to(victim)
+
+    with pinned_dir(tmp_path) as folder:
+        dir_atomic_write(folder, "new.md", content=b"ours", mode=0o640, create_only=True)
+        with pytest.raises(FileExistsError):
+            dir_atomic_write(folder, "taken.md", content=b"ours", create_only=True)
+
+    assert (tmp_path / "new.md").read_bytes() == b"ours"
+    assert stat.S_IMODE((tmp_path / "new.md").stat().st_mode) == 0o640
+    if planted == "file":
+        assert (tmp_path / "taken.md").read_bytes() == b"theirs"
+    else:
+        assert (tmp_path / "taken.md").is_symlink()
+    if planted == "symlink":
+        assert victim.read_bytes() == b"victim bytes"
+    if planted == "dangling-symlink":
+        assert not victim.exists()
+    assert _leftovers(tmp_path) == []
+
+
+@POSIX
+def test_a_failed_exclusive_create_removes_the_file_it_made(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "dir_link", _unsupported(errno.ENOTSUP))
+    monkeypatch.setattr(paths, "_rename_exclusively", _unsupported(errno.ENOTSUP))
+    synced: list[int] = []
+    real_fsync = os.fsync
+
+    def full_disk_on_the_second_file(fd):
+        # The temporary copy syncs first, then the name the fallback writes.
+        synced.append(fd)
+        if len(synced) == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_fsync(fd)
+
+    monkeypatch.setattr(paths.os, "fsync", full_disk_on_the_second_file)
+    with pinned_dir(tmp_path) as folder, pytest.raises(OSError, match="No space left"):
+        dir_atomic_write(folder, "new.md", content=b"ours", create_only=True)
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == []
+
+
+def test_before_replace_runs_after_the_copy_is_synced_and_its_refusal_keeps_the_name(tmp_path, monkeypatch):
+    (tmp_path / "record.json").write_bytes(b"old")
+    order: list[str] = []
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        order.append("sync")
+        real_fsync(fd)
+
+    def changed() -> None:
+        order.append("check")
+        (tmp_path / "record.json").write_bytes(b"theirs")
+        raise FileExistsError(errno.EEXIST, "the name changed")
+
+    monkeypatch.setattr(paths.os, "fsync", fsync)
+    with pinned_dir(tmp_path) as folder, pytest.raises(FileExistsError):
+        dir_atomic_write(folder, "record.json", content=b"new", before_replace=changed)
+
+    assert order == ["sync", "check"]
+    assert (tmp_path / "record.json").read_bytes() == b"theirs"
+    assert _leftovers(tmp_path) == []
 
 
 # ── its callers ──────────────────────────────────────────────────────────────

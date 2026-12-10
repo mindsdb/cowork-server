@@ -494,9 +494,19 @@ def _published_mode(*, folder: PinnedDir, location: PageLocation) -> int | None:
     return info.st_mode & 0o777 if stat.S_ISREG(info.st_mode) else _NEW_FOLDER_FILE_MODE
 
 
-def _publish_file(*, location: PageLocation, body: bytes) -> None:
+def _publish_file(
+    *, location: PageLocation, body: bytes, create_only: bool = False,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
+    """Write ``body`` to the page's file through a temporary copy's rename.
+    With ``create_only``, a name that is there by the rename raises
+    ``FileExistsError`` and stays as it is. ``before_replace`` runs right
+    before the rename (``dir_atomic_write``)."""
     with _page_folder(folder=location.folder, create=True) as folder:
-        dir_atomic_write(folder, location.name, content=body, mode=_published_mode(folder=folder, location=location))
+        dir_atomic_write(
+            folder, location.name, content=body, mode=_published_mode(folder=folder, location=location),
+            create_only=create_only, before_replace=before_replace,
+        )
 
 
 _ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR})
@@ -600,6 +610,19 @@ def _written_by_cowork(*, session: Session, page: LibraryPageRow, body: bytes) -
     return session.exec(stored.limit(1)).first() is not None
 
 
+def _still_written_by_cowork(*, session: Session, location: PageLocation, page: LibraryPageRow) -> Callable[[], None]:
+    """A ``before_replace`` for a publish over a file the check found
+    holding a body Cowork wrote: read the file again right before the rename,
+    and raise ``FileExistsError`` unless it still holds one, so an editor's
+    save that lands after the check stays where it is."""
+    def check() -> None:
+        read = _read_page_file(location=location)
+        if not isinstance(read, bytes) or not _written_by_cowork(session=session, page=page, body=read):
+            raise FileExistsError(errno.EEXIST, "The Library page's file changed before its publish")
+
+    return check
+
+
 OutsideCheck = Literal["unchanged", "kept", "missing", "link", "too_large", "not_text", "pending"]
 
 
@@ -693,14 +716,20 @@ def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: da
     this lock: an older rename could overwrite a newer file after its marker was cleared.
 
     The file is read under the same lock first, and the rename replaces only a
-    missing file or one that holds a stored version's body. An edit there is
-    kept as an ``external`` version on top of the pending head, and the file
-    keeps it. A file over the size limit, one that isn't valid UTF-8, or one
-    that can't be read (which raises ``OSError``), holds what Cowork can't
-    keep, so it stays with the marker, and the page's next save refuses.
-    Restore file replaces it on the user's word. A page in the Trash keeps its
-    marker and its file untouched until ``restore_trashed_page`` publishes it.
-    The page's Library folder is read under the same lock.
+    missing file or one that holds a stored version's body. A missing file is
+    written only where no name is by the rename (``create_only``), and a file
+    that held a stored version is read again right before the rename
+    (``_still_written_by_cowork``). A file that lands or changes after the
+    check so stays as it is: the publish raises ``FileExistsError``, the
+    marker stays, and the next check keeps the file as an ``external``
+    version. An edit there is kept as an ``external`` version on top of the
+    pending head, and the file keeps it. A file over the size limit, one that
+    isn't valid UTF-8, or one that can't be read (which raises ``OSError``),
+    holds what Cowork can't keep, so it stays with the marker, and the page's
+    next save refuses. Restore file replaces it on the user's word. A page in
+    the Trash keeps its marker and its file untouched until
+    ``restore_trashed_page`` publishes it. The page's Library folder is read
+    under the same lock.
     """
     page = session.get(LibraryPageRow, page_id)
     if page is None or page.pending_version is None or page.trashed_at is not None:
@@ -710,7 +739,12 @@ def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: da
     location = _location(session=session, db_uri=db_uri, page=page)
     outside = _capture_outside_edit(session=session, location=location, page=page, at=at)
     if outside in ("missing", "unchanged"):
-        _publish_file(location=location, body=_head_body(session=session, page=page))
+        _publish_file(
+            location=location, body=_head_body(session=session, page=page), create_only=outside == "missing",
+            before_replace=(
+                None if outside == "missing" else _still_written_by_cowork(session=session, location=location, page=page)
+            ),
+        )
         page.pending_version = None
     elif outside == "too_large":
         logger.warning(
@@ -1847,9 +1881,14 @@ def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirme
     The file is read again under the writer lock first. A file that now holds
     text Cowork didn't write is kept as an ``external`` version and stays as it
     is, and the call refuses with ``file_changed``, so Restore file never
-    replaces words Cowork can keep. A missing file is written. A file that
+    replaces words Cowork can keep. A missing file is written only where no
+    name is by the rename (``create_only``), so a file that lands meanwhile
+    stays, and the call refuses with ``page_file_unwritable``. A file that
     holds the head version is left as it is, unless a pending write waits:
-    then a file that holds any stored version gets the head. A file over the
+    then a file that holds any stored version gets the head, once a read
+    right before the rename finds it still holding one
+    (``_still_written_by_cowork``); otherwise it stays, and the call refuses
+    with ``page_file_unwritable``. A file over the
     size limit, one that isn't valid UTF-8 and one that can't be read hold
     what Cowork can't keep as a version, so only ``confirmed``, the user's
     answer to the window's ask, replaces them. Without it the call refuses
@@ -1880,7 +1919,13 @@ def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirme
             raise LibraryError("file_state_changed")
         elif outside != "unchanged" or page.pending_version is not None:
             try:
-                _publish_file(location=location, body=_head_body(session=session, page=page))
+                _publish_file(
+                    location=location, body=_head_body(session=session, page=page), create_only=outside == "missing",
+                    before_replace=(
+                        _still_written_by_cowork(session=session, location=location, page=page)
+                        if outside == "unchanged" else None
+                    ),
+                )
             except OSError as error:
                 raise LibraryError("page_file_unwritable") from error
             page.pending_version = None

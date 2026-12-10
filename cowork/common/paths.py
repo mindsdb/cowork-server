@@ -351,8 +351,19 @@ def dir_link(d: PinnedDir, source_name: str, destination_name: str) -> None:
         os.link(d.path / source_name, d.path / destination_name)
 
 
+#: What a volume answers a hard link or an exclusive rename it can't make:
+#: ENOTSUP on a macOS exFAT volume, EOPNOTSUPP (the same number on Linux, 102
+#: on macOS), EINVAL for a rename flag the filesystem doesn't take, and ENOSYS.
+NO_EXCLUSIVE_PUBLISH_ERRNOS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS})
+
+
 def dir_publish_exclusively(*, root: PinnedDir, stage: str, name: str) -> None:
-    """Publish a complete staged file only while the destination is absent."""
+    """Publish a complete staged file only while the destination is absent.
+
+    A hard link comes first. A volume with no hard links (EPERM on Linux
+    vfat, ``NO_EXCLUSIVE_PUBLISH_ERRNOS`` elsewhere) gets its exclusive
+    rename instead. A volume that has neither raises one of
+    ``NO_EXCLUSIVE_PUBLISH_ERRNOS``."""
     if os.name == "nt":
         # Windows rename refuses an existing destination even on FAT.
         dir_rename(root, stage, root, name)
@@ -361,10 +372,16 @@ def dir_publish_exclusively(*, root: PinnedDir, stage: str, name: str) -> None:
         dir_link(root, stage, name)
         return
     except OSError as error:
-        if error.errno not in {errno.EOPNOTSUPP, errno.EPERM, errno.EINVAL, errno.ENOSYS}:
+        if error.errno not in NO_EXCLUSIVE_PUBLISH_ERRNOS | {errno.EPERM}:
             raise
         if sys.platform not in {"darwin", "linux"} or root.fd is None:
             raise
+    _rename_exclusively(root=root, stage=stage, name=name)
+
+
+def _rename_exclusively(*, root: PinnedDir, stage: str, name: str) -> None:
+    """Rename ``stage`` to ``name`` in ``root`` only while ``name`` is absent,
+    with the platform's exclusive rename."""
     # Desktop users can select a volume without hard links. Use its atomic
     # exclusive rename where supported. A plain POSIX rename would overwrite.
     import ctypes
@@ -396,8 +413,50 @@ def dir_fsync(d: PinnedDir) -> None:
         os.fsync(d.fd)
 
 
+def _write_synced(*, d: PinnedDir, fd: int, content: bytes, mode: int | None) -> None:
+    """Write *content* to the new file *fd*, which this closes, give it *mode*
+    where the volume keeps modes, and sync it."""
+    with os.fdopen(fd, "wb") as stream:
+        # Windows keeps no permission bits beyond read-only.
+        if mode is not None and d.fd is not None:
+            try:
+                os.fchmod(stream.fileno(), mode)
+            except OSError:
+                # A volume that keeps no modes, such as vfat, refuses the
+                # change; the file is written all the same.
+                pass
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def dir_create_exclusively(d: PinnedDir, name: str, *, content: bytes, mode: int | None = None) -> None:
+    """Write *content* to a new child *name* of *d*, opened with ``O_CREAT |
+    O_EXCL | O_NOFOLLOW``, so any entry already there, a link included,
+    raises FileExistsError and is never written through.
+
+    For a volume that can't publish a staged file exclusively
+    (``dir_publish_exclusively``), such as exFAT on macOS. A reader can see
+    the file part-written until the write ends. A failed write removes the
+    file it made, unless another entry has taken the name since."""
+    if not is_child_name(name):
+        raise ValueError("Write path must be a direct-child name")
+    fd = dir_open(d, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    made = os.fstat(fd)
+    try:
+        _write_synced(d=d, fd=fd, content=content, mode=mode)
+    except BaseException:
+        try:
+            if os.path.samestat(dir_lstat(d, name), made):
+                dir_unlink(d, name)
+        except OSError:
+            pass
+        raise
+
+
 def dir_atomic_write(
     d: PinnedDir, name: str, *, content: bytes, mode: int | None = None, create_only: bool = False,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     """Replace the child *name* of *d* with *content* in one durable step.
 
@@ -406,27 +465,27 @@ def dir_atomic_write(
     and renamed over *name*. The rename acts on the name itself, so a link or a
     second name already there is replaced, never written through. The new file
     takes *mode* as its permission bits, and is private (0o600) without it.
-    When *create_only* is set, an existing name raises FileExistsError.
+    When *create_only* is set, an existing name raises FileExistsError; on a
+    volume that can't publish the copy exclusively, the bytes are written
+    straight to *name* instead (``dir_create_exclusively``). *before_replace*
+    runs once the copy is synced, right before the rename, and an exception
+    it raises leaves *name* as it is.
     """
     if not is_child_name(name):
         raise ValueError("Write path must be a direct-child name")
     tmp = f".{name}.{uuid.uuid4().hex}.tmp"
     try:
         fd = dir_open(d, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            # Windows keeps no permission bits beyond read-only.
-            if mode is not None and d.fd is not None:
-                try:
-                    os.fchmod(stream.fileno(), mode)
-                except OSError:
-                    # A volume that keeps no modes, such as vfat, refuses the
-                    # change; the file is written all the same.
-                    pass
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
+        _write_synced(d=d, fd=fd, content=content, mode=mode)
+        if before_replace is not None:
+            before_replace()
         if create_only:
-            dir_publish_exclusively(root=d, stage=tmp, name=name)
+            try:
+                dir_publish_exclusively(root=d, stage=tmp, name=name)
+            except OSError as error:
+                if error.errno not in NO_EXCLUSIVE_PUBLISH_ERRNOS:
+                    raise
+                dir_create_exclusively(d, name, content=content, mode=mode)
         else:
             dir_replace(d, tmp, name)
         try:
