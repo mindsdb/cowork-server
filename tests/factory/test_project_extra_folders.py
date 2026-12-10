@@ -596,4 +596,3 @@ async def test_a_build_writes_an_extra_folder_after_its_plan_go(
         assert factory_home.home.resolve() in shared.parents
         assert filesystem[str(factory_home.home.resolve())] == "read"
         assert "none" in {filesystem[path] for path in filesystem if path.startswith(f"{shared.parent}/")}
-
