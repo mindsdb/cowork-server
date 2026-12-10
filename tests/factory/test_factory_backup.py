@@ -19,6 +19,9 @@ from cowork.factory import backup as backup_module
 from cowork.factory.backup import backup_path, keep_pre_orphan_repair_copy, pre_orphan_repair_path, take_backup
 from cowork.factory.contract import FACTORY_BACKUP_SUFFIX, FACTORY_BACKUP_TEMP_SUFFIX
 
+# These tests run the lineages from a first start.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
+
 
 def _rows(*, path) -> list[tuple]:
     connection = sqlite3.connect(path)

@@ -20,6 +20,9 @@ from cowork.factory.backup import backup_path
 from cowork.factory.lineage import FactoryMigrationFailed
 from cowork.factory.models import FACTORY_METADATA, FactoryModel
 
+# These tests run the lineages from a first start.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
+
 #: The factory lineage's head. Each new factory revision moves it.
 FACTORY_HEAD = "e3005ebe55c5"
 NEW_APP_REVISION = "9e8d7c6b5a40"

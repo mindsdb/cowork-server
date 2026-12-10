@@ -443,7 +443,7 @@ def test_a_permission_mode_change_refuses_a_mode_the_agents_row_would_ignore(mod
         })
 
 
-def test_a_fresh_database_seeds_the_epoch_from_the_clock(factory_home):
+def test_a_fresh_database_seeds_the_epoch_from_the_clock(empty_factory_database, factory_home):
     before = time.time_ns() // 1_000_000
     run_factory_migrations(db_uri=factory_home.db_uri)
 

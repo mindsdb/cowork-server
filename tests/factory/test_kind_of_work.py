@@ -39,7 +39,7 @@ def test_every_harness_maps_to_a_personal_default_family():
     assert set(_DEFAULT_FAMILY.values()) == set(get_args(DefaultFamily))
 
 
-def test_boot_seeds_each_owner_once_and_preserves_edits_and_deletions(factory_home, monkeypatch):
+def test_boot_seeds_each_owner_once_and_preserves_edits_and_deletions(factory_home, empty_factory_database, monkeypatch):
     query = "SELECT * FROM factory_kind_of_work_picks WHERE owner_user_id = ? ORDER BY work_kind"
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "alex")
     run_dev_setup()
@@ -325,7 +325,9 @@ def test_kind_edits_are_scoped_and_reset_reads_the_shipped_values(picks, factory
     assert picks.put(REFACTOR, params={"project_id": str(uuid4())}, headers=WINDOW, json=override).status_code == 404
 
 
-def test_project_deletion_removes_only_its_kind_overrides(owner_client, factory_home, handoff_held, monkeypatch):
+def test_project_deletion_removes_only_its_kind_overrides(
+    owner_client, factory_home, empty_factory_database, handoff_held, monkeypatch,
+):
     monkeypatch.setattr(db_session.settings.database, "uri", factory_home.db_uri)
     run_dev_setup()
     with write_transaction(db_uri=factory_home.db_uri) as db:
@@ -348,7 +350,7 @@ def test_project_deletion_removes_only_its_kind_overrides(owner_client, factory_
 
 
 def test_personal_default_survives_restarts_and_applies_to_every_project(
-    owner_client, factory_home, handoff_held,
+    owner_client, factory_home, empty_factory_database, handoff_held,
 ):
     # Start with a fresh public and Factory database so this also exercises the real startup migrations.
     run_dev_setup()

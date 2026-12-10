@@ -23,6 +23,7 @@ from cowork.factory.library import (
     get_page_version,
     list_page_versions,
     list_pages,
+    page_key,
     restore_page_file,
     restore_page_version,
     restore_trashed_page,
@@ -170,7 +171,7 @@ def read_library_page_version(page_id: str, version: int) -> PageVersionDetail:
 def read_library_page_versions(page_id: str) -> PageVersionList:
     with _page_or_404():
         return PageVersionList(versions=list_page_versions(
-            db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id,
+            db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_key(page_id),
         ))
 
 
@@ -183,7 +184,7 @@ def restore_library_page_version(request: Request, page_id: str, version: int, r
     try:
         with _page_or_404():
             return restore_page_version(
-                db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id,
+                db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_key(page_id),
                 version=version, base_version=restore.base_version,
             )
     except LibraryError as error:
@@ -316,7 +317,7 @@ def read_library_page_file(page_id: str, path: str) -> Response:
     try:
         with _page_or_404():
             image = read_page_image(
-                db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id, path=path,
+                db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_key(page_id), path=path,
             )
     except LibraryError as error:
         if error.code == "too_large":

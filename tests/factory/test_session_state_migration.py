@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 import sqlalchemy as sa
 from alembic import command
 
@@ -12,6 +13,10 @@ from cowork.factory.lineage import factory_alembic_config, run_factory_migration
 from cowork.factory.session_rows import read_session_rows, read_session_state
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.write_path import read_transaction
+
+
+# These tests upgrade a store from an older revision.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 
 def _event(seq: int, kind: str, source: str, data: dict, **scope) -> dict:

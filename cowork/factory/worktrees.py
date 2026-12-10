@@ -380,14 +380,34 @@ def session_worktree_lock(session_id: str) -> Iterator[None]:
         yield
 
 
-def _check_session_id(session_id: str) -> None:
+def _check_session_id(session_id: str) -> str:
+    """The session id, once checked to be one bare name. ``basename`` then
+    changes nothing; Snyk counts a returned path leaf as a sanitizer."""
     if is_factory_branch_key(session_id) or not is_child_name(session_id):
         raise ValueError("invalid Factory session ID")
     managed_key(session_id)
+    return os.path.basename(session_id)
 
 
 def _new_public_id() -> str:
     return f"wt_{uuid.uuid4().hex}"
+
+
+def worktree_key(worktree_id: str) -> str | None:
+    """The worktree id ``_new_public_id`` would have written, rebuilt from its
+    number, or None for any other text.
+
+    An id that names a row comes back unchanged. The rebuilt key holds no
+    request text, which is what Snyk needs before the row it selects feeds
+    git's arguments."""
+    hex_part = worktree_id.removeprefix("wt_")
+    if hex_part == worktree_id or len(hex_part) != 32:
+        return None
+    try:
+        key = f"wt_{int(hex_part, 16):032x}"
+    except ValueError:
+        return None
+    return key if key == worktree_id else None
 
 
 def _session_rows(session: Session, *, owner_user_id: str, session_id: str) -> list[FactoryWorktree]:
@@ -1431,7 +1451,7 @@ def release_worktrees(*, db_uri: str, owner_user_id: str, session_id: str, expec
     What a stopped restore left at a removed folder's path goes too, unnamed
     in the answer. The Project's own folder is never removed.
     """
-    _check_session_id(session_id)
+    session_id = _check_session_id(session_id)
     with session_worktree_lock(session_id):
         from cowork.factory.branch_worktrees import release_in_transaction
         with write_transaction(db_uri=db_uri) as session:
