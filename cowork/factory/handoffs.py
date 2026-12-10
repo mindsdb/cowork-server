@@ -99,13 +99,15 @@ def following_agent(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> Flo
     return flow[index] if index < len(flow) else None
 
 
-_STEPS = {
-    "start_work": {"picks", "draft", "ticket_draft", "sign_off", "create_ticket"},
-    "build": {"picks", "plan", "code", "sign_off"},
-    "review": {"picks", "fix_plan", "push_fixes", "sign_off", "ask_for_reviews"},
-    "debug": {"picks", "reproduce", "find_cause", "plan_fix", "fix", "sign_off"},
-    "pr_review": {"picks", "read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"},
-    "answer": {"picks", "answer"},
+#: Each work-item agent's step ids. Review's ``verify`` and Start work's ``create_ticket`` depend on the kind of
+#: work, so callers check a step with ``step_allowed``.
+AGENT_STEPS: dict[FlowAgent, frozenset[str]] = {
+    "start_work": frozenset({"picks", "draft", "ticket_draft", "sign_off", "create_ticket"}),
+    "build": frozenset({"picks", "plan", "code", "sign_off"}),
+    "review": frozenset({"picks", "fix_plan", "push_fixes", "sign_off", "ask_for_reviews"}),
+    "debug": frozenset({"picks", "reproduce", "find_cause", "plan_fix", "fix", "sign_off"}),
+    "pr_review": frozenset({"picks", "read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"}),
+    "answer": frozenset({"picks", "answer"}),
 }
 
 
@@ -127,14 +129,19 @@ WRITER_PLANS: dict[FlowAgent, WriterPlan] = {
 PLAN_STEPS: dict[FlowAgent, str] = {writer: plan.plan_step for writer, plan in WRITER_PLANS.items()}
 
 
+def step_allowed(*, work_kind: WorkKind | None, flow_agent: FlowAgent, step: str) -> bool:
+    """Whether the sidecar takes this step id from this agent on this kind of work."""
+    if flow_agent == "review" and step == "verify":
+        return work_kind == "debug"
+    if flow_agent == "start_work" and work_kind == "general" and step == "create_ticket":
+        return False
+    return step in AGENT_STEPS.get(flow_agent, frozenset())
+
+
 def _valid_step(*, item: WorkItem, step: str) -> bool:
     if item.flow_step not in flow_agents(item.work_kind):
         return False
-    if item.flow_step == "review" and step == "verify":
-        return item.work_kind == "debug"
-    if item.flow_step == "start_work" and item.work_kind == "general" and step == "create_ticket":
-        return False
-    return step in _STEPS[item.flow_step]
+    return step_allowed(work_kind=item.work_kind, flow_agent=item.flow_step, step=step)
 
 
 def current_flow_session(*, session: Session, item: WorkItem) -> str | None:
@@ -314,13 +321,16 @@ def open_next_in_transaction(
     )
 
 
+_SIGN_OFF_AGENTS = {"build", "debug", "review", "pr_review"}
+
+
 def _check_sign_off(item: WorkItem, *, harness: Harness | None = None) -> None:
     """``harness`` is the calling agent's, whose refusal says what to do instead. The window's route passes none,
     since it shows only the bare code."""
     # Start work's approval is its ask_user Approve or Revise ask, and creating a ticket has its own.
     if item.flow_step == "start_work":
         raise HandoffError("invalid_argument", hint=start_work_sign_off_hint(harness) if harness else None)
-    if item.flow_step not in {"build", "debug", "review", "pr_review"}:
+    if item.flow_step not in _SIGN_OFF_AGENTS:
         raise HandoffError("invalid_argument")
 
 
@@ -464,7 +474,19 @@ def _submit(
             return {"gate_ask_id": plan.ask_id}, "event" if changed else None
     if "next" in args.model_fields_set:
         target = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
-        if args.next != target or args.agent_step is not None:
+        if args.agent_step is not None:
+            if args.agent_step == "sign_off" and item.flow_step in _SIGN_OFF_AGENTS:
+                first_call = (
+                    'Open Your sign-off with step_done(agent_step="sign_off", summary=...), '
+                    'omitting next. After approval,'
+                )
+            else:
+                first_call = "Report the step with step_done(agent_step=...) alone. Then"
+            raise HandoffError(
+                "invalid_argument",
+                hint=f"{first_call} hand off with step_done(summary=..., next=...), omitting agent_step.",
+            )
+        if args.next != target:
             raise HandoffError("invalid_argument")
         kind = "next" if target else "final"
     elif args.agent_step == "sign_off":

@@ -4,7 +4,7 @@ from typing import Annotated, Literal, get_args
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy import Integer, String, and_, case, cast, func, literal, or_, select, tuple_
+from sqlalchemy import CTE, Integer, String, and_, case, cast, func, literal, or_, select, tuple_
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session
 
@@ -98,6 +98,8 @@ _item_id = literal("wi_") + cast(_items.id, String)
 _sessions = FactorySessionRow.__table__
 _members = FactoryWorkItemMember.__table__
 _RUNNING_STATES = tuple(state for state in get_args(SessionState) if state_group(state=state) in {"working", "needs_you"})
+# An agent in these states waits on the user: on a trust or approval prompt in its terminal, or on a blocking ask.
+_WAITING_STATES = tuple(state for state in get_args(SessionState) if state_group(state=state) == "needs_you")
 
 
 def _item_link(*, owner: str, project: ColumnElement, item_id: ColumnElement, include_membership: bool = False):
@@ -128,21 +130,28 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
     blocking = tuple_(item.project_id, _item_id).in_(waits)
     # Build account-scoped lists of projected and joined items, then match each work
     # item by project and ID without scanning its agents again.
+    agent_state = agent.projection["state"].as_string()
     active = select(
         agent.project_id, agent.projection["work_item_id"].as_string().label("projected_id"),
-        _members.c.work_item_id.label("joined_id"),
+        _members.c.work_item_id.label("joined_id"), agent_state.label("state"),
     ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id)).where(
-        agent.user_id == owner, agent.projection["state"].as_string().in_(_RUNNING_STATES),
+        agent.user_id == owner, agent_state.in_(_RUNNING_STATES),
     ).cte("active_agents")
-    running = or_(
-        tuple_(item.project_id, _item_id).in_(select(active.c.project_id, active.c.projected_id).where(active.c.projected_id.is_not(None))),
-        tuple_(item.project_id, item.id).in_(select(active.c.project_id, active.c.joined_id).where(active.c.joined_id.is_not(None))),
-    )
+    waiting = select(active).where(active.c.state.in_(_WAITING_STATES)).cte("waiting_agents")
+
+    def has_agent(*, agents: CTE) -> ColumnElement[bool]:
+        return or_(
+            tuple_(item.project_id, _item_id).in_(select(agents.c.project_id, agents.c.projected_id).where(agents.c.projected_id.is_not(None))),
+            tuple_(item.project_id, item.id).in_(select(agents.c.project_id, agents.c.joined_id).where(agents.c.joined_id.is_not(None))),
+        )
+
+    # An open item needs the user while it holds a blocking ask or an agent that waits on the user.
+    needs_you = item.state.in_(("draft", "in_progress")) & (blocking | has_agent(agents=waiting))
     exact_number = cast(item.number, String) == needle.removeprefix("#")
     query = select(
         _item_id.label("id"), item.project_id, item.title, item.number, item.item_type, item.state, item.work_kind,
         item.flow_step, item.agent_step, item.created_at, item.updated_at, item.snoozed_until,
-        (item.state.in_(("draft", "in_progress")) & blocking).label("needs_you"), running.label("running"),
+        needs_you.label("needs_you"), has_agent(agents=active).label("running"),
     ).where(item.owner_user_id == owner, or_(
         _contains(field=item.title, needle=needle), exact_number,
     )).order_by(exact_number.desc(), item.updated_at.desc(), item.id.desc()).limit(_GROUP_LIMIT)

@@ -30,7 +30,7 @@ from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.memory_versions import save_standard
 from cowork.factory.memory_watch import capture_outside_slots, check_memory_slot
-from cowork.factory.models import AskRow, MemorySlotVersion, PageBlobRow
+from cowork.factory.models import AskRow, FactoryWorkItemRow, MemorySlotVersion, PageBlobRow
 from cowork.factory.standards import (
     STANDARD_AGENTS,
     STANDARDS_HEADING,
@@ -318,12 +318,21 @@ def _memory(monkeypatch, *, enabled: bool) -> None:
         monkeypatch.setattr(launch_memory, "get_user_settings", lambda _scope: MEMORY_OFF)
 
 
+def _fit_kind(store, flow_agent: FlowAgent) -> None:
+    """Gives the store's work item a kind whose flow holds ``flow_agent``, as the agent's frame requires."""
+    kind = {"debug": "debug", "answer": "general", "pr_review": "pr_review"}.get(flow_agent)
+    if kind is not None:
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.get_one(FactoryWorkItemRow, int(store.work_item_id.removeprefix("wi_"))).work_kind = kind
+
+
 @pytest.mark.parametrize("enabled", [True, False], ids=["memory-on", "memory-off"])
 @pytest.mark.parametrize("flow_agent", FLOW_AGENTS)
 async def test_the_go_adds_the_standards_its_agent_takes(store, monkeypatch, flow_agent, enabled):
     plant_memory(store)
     _memory(monkeypatch, enabled=enabled)
     _save_all(store.db_uri)
+    _fit_kind(store, flow_agent)
     store_go_directly(store, pick=PICK.model_copy(update={"flow_agent": flow_agent}), go_by="click",
                       on_work_item=flow_agent != "coordinator")
     async with _client() as client:
@@ -332,9 +341,9 @@ async def test_the_go_adds_the_standards_its_agent_takes(store, monkeypatch, flo
     memory_md = response.json()["memory_md"]
     assert _headings(memory_md) == _expected(flow_agent)
     assert ("Always run the tests before a commit." in memory_md) == enabled
-    assert memory_md.index("Always run the tests") < memory_md.index(STANDARDS_HEADING) if enabled else (
-        memory_md.startswith(STANDARDS_HEADING)
-    )
+    # The standards come last: after the agent's frame, and after the memory when Memory mode is on.
+    assert memory_md.index(STANDARDS_HEADING) > memory_md.find("Always run the tests")
+    assert ("Your job skill is" in memory_md) == (flow_agent != "coordinator")
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["memory-on", "memory-off"])
@@ -350,8 +359,10 @@ async def test_the_go_with_no_standard_answers_the_memory_alone(store, monkeypat
         response = await check(client, session_id=_session())
     with read_transaction(db_uri=store.db_uri) as db:
         project_path = memory_project_path(session=db, project_id=store.project_id)
-    assert response.json()["memory_md"] == FactoryLaunchMemory().compose(project_path=project_path)
-    assert (response.json()["memory_md"] == "") != enabled
+    memory = FactoryLaunchMemory().compose(project_path=project_path)
+    # Build's frame, then the memory alone.
+    assert response.json()["memory_md"].endswith(memory) and _headings(response.json()["memory_md"]) == set()
+    assert (memory == "") != enabled
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["memory-on", "memory-off"])
@@ -387,6 +398,7 @@ def test_a_codex_engine_session_gets_the_standards_its_agent_takes(store, monkey
 
     # A session no Factory launch started takes no standard.
     assert _headings(instructions()) == set()
+    _fit_kind(store, flow_agent)
     append_event(db_uri=store.db_uri, event=SessionLaunching(
         user_id=OWNER, project_id=store.project_id, session_id=session_id, work_item_id=store.work_item_id,
         harness="codex_engine", source="launcher", data=SessionLaunchingData(
@@ -396,7 +408,9 @@ def test_a_codex_engine_session_gets_the_standards_its_agent_takes(store, monkey
     ))
     text = instructions()
     assert _headings(text) == _expected(flow_agent)
-    assert text.startswith("Developer.\n\n") and text.endswith(MEMORY_PROPOSAL_INSTRUCTION)
+    # The frame, then the session's own instructions, the memory, the standards and the proposal instruction.
+    assert text.index("Your job skill is") < text.index("Developer.\n\n") < text.index(STANDARDS_HEADING)
+    assert text.endswith(MEMORY_PROPOSAL_INSTRUCTION)
     assert ("Sam, staff engineer" in text) == enabled
 
 
