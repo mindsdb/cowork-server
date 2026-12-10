@@ -393,6 +393,23 @@ def _new_public_id() -> str:
     return f"wt_{uuid.uuid4().hex}"
 
 
+def worktree_key(worktree_id: str) -> str | None:
+    """The worktree id ``_new_public_id`` would have written, rebuilt from its
+    number, or None for any other text.
+
+    An id that names a row comes back unchanged. The rebuilt key holds no
+    request text, which is what Snyk needs before the row it selects feeds
+    git's arguments."""
+    hex_part = worktree_id.removeprefix("wt_")
+    if hex_part == worktree_id or len(hex_part) != 32:
+        return None
+    try:
+        key = f"wt_{int(hex_part, 16):032x}"
+    except ValueError:
+        return None
+    return key if key == worktree_id else None
+
+
 def _session_rows(session: Session, *, owner_user_id: str, session_id: str) -> list[FactoryWorktree]:
     return list(session.exec(
         select(FactoryWorktree).where(
