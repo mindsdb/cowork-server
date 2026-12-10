@@ -5,9 +5,9 @@ import base64
 import json
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import cache, partial
 from pathlib import Path
@@ -800,6 +800,35 @@ class _RemoteTurnArtifacts:
     # pod in this project); None otherwise. With the controller's read-only
     # root the pod can change only these and what is adopted.
     writable: frozenset[str] | None = None
+    # Staging folders the adoptions moved, by project path: the saved answer's
+    # image events name where each one is now (_with_moved_images).
+    moved_folders: dict[str, str] = field(default_factory=dict)
+
+
+def _with_moved_images(events: Sequence[dict], moved: dict[str, str]) -> list[dict]:
+    """``events`` with each generated image under a moved staging folder
+    named at its new place, so a reload fetches a file that exists. Events
+    that change are copied; the streamed ones are left as they were."""
+    if not moved:
+        return list(events)
+
+    def moved_path(path: object) -> object:
+        if isinstance(path, str):
+            for folder, target in moved.items():
+                if path.startswith(f"{folder}/"):
+                    return target + path[len(folder):]
+        return path
+
+    result: list[dict] = []
+    for event in events:
+        images = event.get("generated_images")
+        if isinstance(images, list) and images:
+            event = {**event, "generated_images": [
+                {**image, "path": moved_path(image.get("path"))} if isinstance(image, dict) else image
+                for image in images
+            ]}
+        result.append(event)
+    return result
 
 
 def _save_remote_question(
@@ -3230,6 +3259,7 @@ class ResponsesHandler:
                     else:
                         adopted |= outcome.adopted
                         not_saved.extend(outcome.lines())
+                        turn_artifacts.moved_folders.update(outcome.moved_folders(conv_id))
                 if not turn_artifacts.writes_allowed:
                     tracked: set[str] | None = adopted
                 elif touched is None:
@@ -3414,7 +3444,9 @@ class ResponsesHandler:
                 conversation_id=conv_id,
                 question_id=question_id,
                 text="".join(collected_text),
-                events=tuple(collected_events),
+                events=tuple(_with_moved_images(
+                    collected_events, turn_artifacts.moved_folders if turn_artifacts is not None else {},
+                )),
                 tool_rows=tuple(turn_rows) if clean else (),
                 harness=harness_id,
             )
@@ -3615,6 +3647,7 @@ class ResponsesHandler:
                         else:
                             retrying.adopted_before = retried.adopted
                             not_saved.extend(retried.lines())
+                            retrying.moved_folders.update(retried.moved_folders(conv_id))
 
                     # After the snapshot: what it moves counts as this turn's new
                     # artifacts. A cancel waits for the pass, so the turn's end

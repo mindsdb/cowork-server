@@ -28,7 +28,8 @@ from cowork.models.project import Project
 from cowork.services import artifact_adopt_files as files
 from cowork.services.artifact_locations import Location, find_location
 from cowork.services.artifact_ownership import claim_artifact_owner, forget_artifact_owner, project_root_source
-from cowork.services.artifact_staging_read import StagingRefused, StagingTooLarge
+from cowork.services.artifact_roots import _ARTIFACTS_SUBPATH
+from cowork.services.artifact_staging_read import StagingRefused, StagingTooLarge, staging_names
 from cowork.turnqueue.redis_client import get_redis
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,21 @@ class AdoptOutcome:
     @property
     def adopted(self) -> frozenset[str]:
         return frozenset(result.slug for result in self.results if result.status == "adopted")
+
+    def moved_folders(self, conversation_id: UUID) -> dict[str, str]:
+        """Each staged folder this pass moved, as project paths: its staging
+        path to the folder it is in now, the shared root's for an adopted
+        one (and for an "exists", whose staged copy was dropped), the
+        conversation's not-saved-artifacts folder for a kept one."""
+        conversation_folder = "/".join(staging_names(conversation_id)[:2])
+        staging = "/".join(staging_names(conversation_id))
+        moved: dict[str, str] = {}
+        for result in self.results:
+            if result.status in ("adopted", "exists"):
+                moved[f"{staging}/{result.slug}"] = "/".join((*_ARTIFACTS_SUBPATH, result.slug))
+            elif result.kept_as is not None:
+                moved[f"{staging}/{result.slug}"] = f"{conversation_folder}/{files.KEPT_DIRNAME}/{result.kept_as}"
+        return moved
 
     def lines(self) -> list[str]:
         """The lines the turn's answer carries: the model never saw these outcomes."""

@@ -964,7 +964,9 @@ def _staged_image_result():
     return _anton_result(".anton/artifacts/cat/cat.png", f"/workspace/{sc.STAGING_RELPATH}/cat/cat.png")
 
 
-def test_a_staged_image_names_its_adopted_path_before_the_adoption(tmp_path):
+def test_a_staged_image_names_its_staged_copy_before_the_adoption(tmp_path):
+    """The shared copy exists only after the turn end's adoption, so the
+    live card fetches the staged one."""
     from anton.core.artifacts import staging_contract as sc
 
     from cowork.harnesses.anton_harness.stream_formatter import generated_images
@@ -973,7 +975,9 @@ def test_a_staged_image_names_its_adopted_path_before_the_adoption(tmp_path):
     _image(tmp_path / "conversations" / str(conversation_id), f"{sc.STAGING_RELPATH}/cat/cat.png")
 
     result = _staged_image_result()
-    assert generated_images(result, _pod(tmp_path, conversation_id)) == [{"path": ".anton/artifacts/cat/cat.png"}]
+    assert generated_images(result, _pod(tmp_path, conversation_id)) == [
+        {"path": f"conversations/{conversation_id}/{sc.STAGING_RELPATH}/cat/cat.png"},
+    ]
 
 
 def test_a_staged_image_names_its_adopted_path_after_the_adoption(tmp_path):
@@ -987,7 +991,7 @@ def test_a_staged_image_names_its_adopted_path_after_the_adoption(tmp_path):
     assert generated_images(result, _pod(tmp_path, conversation_id)) == [{"path": ".anton/artifacts/cat/cat.png"}]
 
 
-def test_a_staged_image_named_by_its_workspace_path_names_its_adopted_path(tmp_path):
+def test_a_staged_image_named_by_its_workspace_path_names_its_staged_copy(tmp_path):
     from anton.core.artifacts import staging_contract as sc
 
     from cowork.harnesses.anton_harness.stream_formatter import generated_images
@@ -997,7 +1001,9 @@ def test_a_staged_image_named_by_its_workspace_path_names_its_adopted_path(tmp_p
     _image(tmp_path / "conversations" / str(conversation_id), relative)
 
     result = _anton_result(relative, f"/workspace/{relative}")
-    assert generated_images(result, _pod(tmp_path, conversation_id)) == [{"path": ".anton/artifacts/cat/cat.png"}]
+    assert generated_images(result, _pod(tmp_path, conversation_id)) == [
+        {"path": f"conversations/{conversation_id}/{relative}"},
+    ]
 
 
 def test_a_staging_path_is_never_named(tmp_path):

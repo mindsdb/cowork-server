@@ -5136,6 +5136,63 @@ async def test_a_stop_still_adopts_and_saves_the_lines_before_the_stop(monkeypat
     assert types[-2:] == ["response.output_text.delta", "response.cancelled"]
 
 
+@pytest.mark.asyncio
+async def test_the_saved_answer_names_staged_images_where_the_adoptions_moved_them(monkeypatch, tmp_path):
+    from cowork.services.artifact_adopt import AdoptOutcome, AdoptResult
+
+    before = AdoptOutcome(results=(_adopted("left-1a2b3c4d", "Left"),))
+    at_end = AdoptOutcome(results=(
+        _adopted("fresh-1a2b3c4d", "Fresh"),
+        AdoptResult("big-2b3c4d5e", "refused", "Big", reason="too_large", kept_as="big-2b3c4d5e"),
+        AdoptResult("later-3c4d5e6f", "deferred", "Later"),
+        AdoptResult("old-4d5e6f70", "exists", "Old"),
+    ))
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, before=before, at_end=at_end)
+    real = responses_mod._with_moved_images
+    seen = []
+
+    def with_moved_images(events, moved):
+        seen.append(dict(moved))
+        return real(events, moved)
+
+    monkeypatch.setattr(responses_mod, "_with_moved_images", with_moved_images)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_delta", {"text": "Done."}), ("turn_completed", {"artifacts_touched": []}),
+    ]))
+    conv_id = uuid4()
+
+    await _run_staging_turn(handler, conv_id)
+
+    staging = f"conversations/{conv_id}/.anton/artifact-staging"
+    assert seen == [{
+        f"{staging}/left-1a2b3c4d": ".anton/artifacts/left-1a2b3c4d",
+        f"{staging}/fresh-1a2b3c4d": ".anton/artifacts/fresh-1a2b3c4d",
+        f"{staging}/big-2b3c4d5e": f"conversations/{conv_id}/not-saved-artifacts/big-2b3c4d5e",
+        f"{staging}/old-4d5e6f70": ".anton/artifacts/old-4d5e6f70",
+    }]
+
+
+def test_image_events_under_a_moved_folder_name_its_new_place():
+    staging = "conversations/c/.anton/artifact-staging"
+    moved = {f"{staging}/cat-1a2b3c4d": ".anton/artifacts/cat-1a2b3c4d"}
+    image_event = {"type": "response.in_progress", "generated_images": [
+        {"path": f"{staging}/cat-1a2b3c4d/img/cat.png"},
+        {"path": f"{staging}/cat-1a2b3c4d-2/cat.png"},
+        {"path": f"{staging}/dog-2b3c4d5e/dog.png"},
+    ]}
+    other = {"type": "response.output_text.delta", "delta": "hi"}
+
+    events = responses_mod._with_moved_images([image_event, other], moved)
+
+    assert events[0]["generated_images"] == [
+        {"path": ".anton/artifacts/cat-1a2b3c4d/img/cat.png"},
+        {"path": f"{staging}/cat-1a2b3c4d-2/cat.png"},
+        {"path": f"{staging}/dog-2b3c4d5e/dog.png"},
+    ]
+    assert events[1] is other
+    assert image_event["generated_images"][0]["path"] == f"{staging}/cat-1a2b3c4d/img/cat.png"
+
+
 class _OrgScope(_FakeScope):
     org_mode = True
 

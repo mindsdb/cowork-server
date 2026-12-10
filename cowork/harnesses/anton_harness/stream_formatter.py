@@ -781,19 +781,22 @@ def _named_files(value: Any, *, depth: int = 0) -> list[tuple[str, ...]]:
 
 def _image_project_path(literal: str, files: AgentFiles) -> str | None:
     """The project path the UI fetches an image by. An image a turn wrote
-    into the conversation's staging folder is named by its path in the
-    project's artifacts folder, where the turn end's adoption puts it; it is
-    shown while either copy exists."""
+    into the conversation's staging folder is named by its staged copy while
+    that exists, since the shared copy exists only once the turn end adopts
+    it; the saved event then names where the adoption moved it
+    (artifact_adopt.AdoptOutcome.moved_folders). Without the staged copy it
+    is named by its path in the project's artifacts folder."""
     project_path = files.adopted_path(literal)
     if project_path is None:
         named = files.reported_file(literal)
         if named is None or named.path is None or files.in_staging(named.path):
             return None
         return named.path
-    for copy in (files.named_file(literal), files.reported_file(project_path)):
-        if copy is not None and copy.path is not None:
-            return project_path
-    return None
+    staged = files.named_file(literal)
+    if staged is not None and staged.path is not None:
+        return staged.path
+    shared = files.reported_file(project_path)
+    return project_path if shared is not None and shared.path is not None else None
 
 
 def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
