@@ -61,6 +61,17 @@ class KindOfWorkRow(FactoryModel, table=True):
     mode: str
 
 
+class MemoryFolderRow(FactoryModel, table=True):
+    """Claude Code's memory folder for an owner: the default every project uses, or one project's own."""
+
+    __tablename__ = "factory_memory_folders"
+
+    owner_user_id: str = Field(primary_key=True)
+    #: "" for the default, else the project id whose own folder this is.
+    project_key: str = Field(primary_key=True)
+    path: str
+
+
 class UserDefaultPickRow(FactoryModel, table=True):
     """One default per ``DefaultFamily`` across all projects. The Codex engine and the user's own Codex keep
     separate rows, since they share neither model ids nor efforts."""
@@ -1284,6 +1295,9 @@ class MemorySlotVersion(FactoryModel, table=True):
     # The disk hash to replace once the DB commit succeeds. An empty string
     # denotes a missing file, and NULL means publication is complete.
     publish_from: str | None = None
+    #: A standard's save from Cowork: the imported file's name, or ``STANDARD_EDITED`` for text typed in Cowork.
+    #: None for every other version.
+    source_name: str | None = None
 
 
 class MemoryRuleQuote(FactoryModel, table=True):

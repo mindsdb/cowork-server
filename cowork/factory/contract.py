@@ -139,6 +139,12 @@ class NotifierCursor(BaseModel):
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LIBRARY_MAX_BODY_BYTES = 2 * 1024 * 1024
 
+#: The most UTF-8 bytes of one guidance document an agent gets: each of the
+#: user's standards (``cowork.factory.standards``), whose save over it is
+#: refused, and each team guidance document a Code session reads
+#: (``cowork.coding.skill_runtime``). Mirrored in cowork's src/shared/factory-contract.ts.
+GUIDANCE_MAX_BYTES = 48_000
+
 #: Maximum direct entries across a project's page folders before its page watches stop.
 #: Mirrored in the desktop Library contract.
 LIBRARY_WATCH_ENTRY_LIMIT = 10_000
@@ -850,8 +856,12 @@ class GoCheckAnswer(BaseModel):
     #: main then passes the agent's Codex recommendation flags.
     ask_first: bool = False
     start_line: str
-    #: ``memory.md``'s text, composed by the sidecar.
+    #: ``memory.md``'s text, composed by the sidecar: the user's memory, then the user's standards the agent
+    #: takes. A Codex engine session gets both in its instructions instead, so its answer's holds no standards.
     memory_md: str
+    #: The memory folder Claude Code takes for the launch's project: the project's own, else the user's
+    #: default, else None (``cowork.factory.standards.effective_memory_folder``).
+    auto_memory_directory: str | None
     #: The skills the session's ``plugin/`` holds, from the Factory built-ins.
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     #: True when the last managed settings the user received whole turn on
@@ -1096,6 +1106,8 @@ class _RelaunchAnswerFields(BaseModel):
     #: ``/branch`` is never empty.
     conversation_empty: bool
     memory_md: str
+    #: As ``GoCheckAnswer.auto_memory_directory``, read when the relaunch writes.
+    auto_memory_directory: str | None
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     tab_open: bool
     #: The ports the session reserved with its branch folders, by variable

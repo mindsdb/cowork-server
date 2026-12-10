@@ -24,7 +24,9 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "9983229dba77"
+FACTORY_HEAD = "3c7a9e1d5b20"
+#: The tables the revisions after the tray's note count create, which a downgrade below it drops.
+LATER_TABLES = {"factory_memory_folders"}
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -721,7 +723,7 @@ def test_legacy_restore_migration_preserves_existing_hook_and_exit_receipts(fact
 def test_factory_tables_stay_out_of_the_apps_metadata():
     assert set(FACTORY_METADATA.tables) == {
         "factory_prompt_submissions", "factory_rule_turns", "factory_dropped_rules",
-        "factory_memory_slot_versions", "factory_memory_rule_quotes",
+        "factory_memory_slot_versions", "factory_memory_rule_quotes", "factory_memory_folders",
         "factory_kind_of_work_picks", "factory_kind_of_work_seeds", "factory_user_default_picks",
         "factory_lineage_commits", "factory_stream", "factory_events", "factory_notifier_cursor", "factory_code_project_aliases",
         "factory_code_project_import_files", "factory_code_project_import_state",
@@ -1185,7 +1187,9 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             command.downgrade(config, "3f6c2a9d8e14@-1")
 
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
-            assert set(inspect(connection).get_table_names()) == head_tables - {"factory_mindshub_reads"} - tray_tables
+            assert set(inspect(connection).get_table_names()) == (
+                head_tables - {"factory_mindshub_reads"} - tray_tables - LATER_TABLES
+            )
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
@@ -1227,7 +1231,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
 
             assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
             assert "cost_line" not in rollup_columns(connection)
-            assert set(inspect(connection).get_table_names()) == head_tables - tray_tables
+            assert set(inspect(connection).get_table_names()) == head_tables - tray_tables - LATER_TABLES
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
@@ -1242,7 +1246,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
 
 def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(factory_home):
     """A send stored at the published tray head gets the number of notes it carries, and the
-    downgrade drops the column alone."""
+    downgrade drops the column and the later revisions' tables (``LATER_TABLES``) alone."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -1292,7 +1296,42 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             assert "note_count" not in {column["name"] for column in inspect(connection).get_columns(
                 "library_tray_sends",
             )}
-            assert set(inspect(connection).get_table_names()) == tables
+            assert set(inspect(connection).get_table_names()) == tables - LATER_TABLES
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
+    finally:
+        engine.dispose()
+
+
+def test_the_standards_revision_adds_the_source_and_the_memory_folders_and_its_downgrade_drops_them(factory_home):
+    """A slot version stored before the revision has no source, and the downgrade drops the column and the table."""
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, "9983229dba77")
+            connection.exec_driver_sql("INSERT INTO page_blobs (sha256, body) VALUES ('digest', x'')")
+            connection.exec_driver_sql(
+                "INSERT INTO factory_memory_slot_versions (project_key, slot, version, sha256, actor, created_at) "
+                "VALUES ('', 'rules', 1, 'digest', '{\"kind\": \"external\"}', '2026-12-01')"
+            )
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        assert factory_home.rows(sql="SELECT slot, source_name FROM factory_memory_slot_versions") == [("rules", None)]
+        assert factory_home.rows(sql="SELECT * FROM factory_memory_folders") == []
+
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "9983229dba77")
+            assert "factory_memory_folders" not in inspect(connection).get_table_names()
+            assert "source_name" not in {
+                column["name"] for column in inspect(connection).get_columns("factory_memory_slot_versions")
+            }
+            assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_memory_slot_versions").scalar() == 1
     finally:
         engine.dispose()

@@ -15,6 +15,15 @@ class MemorySlot(StrEnum):
     LESSONS = "lessons"
 
 
+class StandardSlot(StrEnum):
+    """The user's standards. Factory keeps their versions beside the memory slots' (``StandardsStore``), but
+    they are no memory slot: neither the Memories listing nor ``memory.md``'s slot section names them."""
+
+    CODING = "coding"
+    WRITING = "writing"
+    REVIEW = "review"
+
+
 @dataclass(frozen=True)
 class SlotMeta:
     filename: str
@@ -26,3 +35,13 @@ SLOT_REGISTRY: dict[MemorySlot, SlotMeta] = {
     MemorySlot.RULES: SlotMeta("rules.md", "Behavioral gates"),
     MemorySlot.LESSONS: SlotMeta("lessons.md", "Agent-learned knowledge"),
 }
+
+
+STANDARD_REGISTRY: dict[StandardSlot, SlotMeta] = {
+    StandardSlot.CODING: SlotMeta("coding.md", "Coding standards"),
+    StandardSlot.WRITING: SlotMeta("writing.md", "Writing standards"),
+    StandardSlot.REVIEW: SlotMeta("review.md", "Review standards"),
+}
+
+#: A slot whose versions Factory's writer keeps (``cowork.factory.memory_versions``).
+VersionedSlot = MemorySlot | StandardSlot

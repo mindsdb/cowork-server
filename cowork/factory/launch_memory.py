@@ -6,7 +6,10 @@ from uuid import UUID
 from sqlmodel import Session
 
 from cowork.common.settings.user_settings import get_user_settings
+from cowork.factory.events import SessionLaunchingData
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.standards import launch_standards, with_standards
 from cowork.factory.write_path import read_transaction
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.harnesses.memory.adapter import BaseMemoryAdapter
@@ -37,9 +40,17 @@ def memory_project_path(*, session: Session, project_id: str) -> Path | None:
     return Path(project.path)
 
 
-def engine_memory_instructions(*, db_uri: str, project_id: str | None, instructions: str | None) -> str:
-    """Read the tiers once when opening an authenticated Factory engine runtime."""
+def engine_memory_instructions(
+    *, db_uri: str, session_id: str, project_id: str | None, instructions: str | None,
+) -> str:
+    """Read the tiers once when opening an authenticated Factory engine runtime, and then the standards the
+    session's flow agent takes. A session no Factory launch started takes none."""
     with read_transaction(db_uri=db_uri) as session:
         path = memory_project_path(session=session, project_id=project_id) if project_id else None
+        launch = last_launch_state_in_transaction(session=session, session_id=session_id)
+        standards = launch_standards(session=session)
     memory = FactoryLaunchMemory().compose(project_path=path)
+    if launch is not None:
+        flow_agent = SessionLaunchingData.model_validate(launch[0].data).flow_agent
+        memory = with_standards(memory_md=memory, standards=standards, flow_agent=flow_agent)
     return "\n\n".join(filter(None, (instructions, memory, MEMORY_PROPOSAL_INSTRUCTION)))

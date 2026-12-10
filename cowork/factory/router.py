@@ -47,6 +47,7 @@ from cowork.factory.redirects import router as redirect_router
 from cowork.factory.schemas import FactoryState, FactoryVersion, StreamRefusal
 from cowork.factory.session_end_routes import router as session_end_router
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.standards_routes import router as standards_router
 from cowork.factory.start_routes import router as start_router, start_owner
 from cowork.factory.token_routes import router as token_router
 from cowork.factory.tray_routes import router as tray_router
@@ -60,6 +61,7 @@ router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
 router.include_router(ask_router)
 router.include_router(start_router)
 router.include_router(kind_of_work_router)
+router.include_router(standards_router)
 router.include_router(library_router)
 router.include_router(library_preferences_router)
 router.include_router(agents_preferences_router)

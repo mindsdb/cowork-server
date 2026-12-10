@@ -16,9 +16,8 @@ from cowork.factory.memory_versions import (
     _conflict, _disk_hash, _head, _publish, _slot_differs, _slot_disk, _slot_text, _store, _version, unversionable,
 )
 from cowork.factory.models import AskRow, MemorySlotVersion, PageBlobRow
-from cowork.factory.watched_files import MANAGED_PROJECT_KEY
+from cowork.factory.watched_files import MANAGED_PROJECT_KEY, STANDARDS_KEY
 from cowork.factory.write_path import startup_sessions, write_transaction
-from cowork.harnesses.memory.registry import MemorySlot
 from cowork.models.project import Project
 
 # History may be captured during desktop startup before a window or active Project is available.
@@ -42,7 +41,9 @@ def memory_change_base(*, session: Session, external: MemorySlotVersion) -> Memo
         MemorySlotVersion.project_key == key, MemorySlotVersion.slot == slot,
         MemorySlotVersion.version < external.version,
         MemorySlotVersion.actor["kind"].as_string() == "user",
-        col(MemorySlotVersion.ask_id).is_not(None), col(MemorySlotVersion.publish_from).is_(None), ~superseded,
+        # A card's decision, or a standard's save, which no card carries and which records its source.
+        col(MemorySlotVersion.ask_id).is_not(None) | col(MemorySlotVersion.source_name).is_not(None),
+        col(MemorySlotVersion.publish_from).is_(None), ~superseded,
     ).order_by(col(MemorySlotVersion.version).desc()).limit(1)).first()
     return latest_save or session.get_one(MemorySlotVersion, (key, slot, 1))
 
@@ -117,6 +118,8 @@ def _slot_key(row: AskRow) -> str:
     scope = row.memory_change["scope"]
     if scope == "managed":
         return MANAGED_PROJECT_KEY
+    if scope == "standards":
+        return STANDARDS_KEY
     return row.project_id if scope == "project" else ""
 
 
@@ -196,7 +199,7 @@ def finish_pending_revert(*, session: Session, row: AskRow) -> bool:
     # A removed file reads as no bytes. Its restore creates the file again.
     reviewed = _disk_hash(None) if slot_removed(head) else head.sha256
     store = _store(session=session, key=key)
-    with store.version_writer(slot=MemorySlot(slot)):
+    with store.version_writer(slot=store.slot_id(slot)):
         try:
             body = _slot_disk(session=session, key=key, slot=slot)
             if _disk_hash(body) not in (reviewed, base.sha256):
@@ -218,7 +221,7 @@ def finish_pending_revert(*, session: Session, row: AskRow) -> bool:
                 restored = _version(session=session, key=key, slot=slot, prior=head, body=restore, at=at,
                                     ask=row, restored_from=base.version, publish_from=reviewed)
                 if replace:
-                    store.publish_version_bytes(slot=MemorySlot(slot), body=restore)
+                    store.publish_version_bytes(slot=store.slot_id(slot), body=restore)
                 _publish(session=session, head=restored, store=store)
         except AskError as error:
             if error.body.get("detail") != "memory_slot_changed":

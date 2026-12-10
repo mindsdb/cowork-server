@@ -74,6 +74,7 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction,
     taken_launch_names,
 )
+from cowork.factory.standards import effective_memory_folder, launch_standards, with_standards
 from cowork.factory.start_box import (
     NotStarted,
     coordinator_proposal_starts,
@@ -111,10 +112,11 @@ class LaunchNotFound(LookupError):
 
 
 def launch_memory(*, db_uri: str, ask_id: str) -> str:
-    """``memory.md``'s text for a launch from ``ask_id``: the user's global
+    """``memory.md``'s memory for a launch from ``ask_id``: the user's global
     ``profile.md`` and ``rules.md``, then the Cowork project's ``rules.md`` and
     ``lessons.md``. Empty when none holds text or the ask is unknown, and
-    global only when the ask's project has no row here."""
+    global only when the ask's project has no row here. The go check adds
+    the user's standards once it knows the agent (``use_go_in_transaction``)."""
     with read_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if row is None:
@@ -464,7 +466,13 @@ def use_go_in_transaction(
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
         model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=row.go_start_line,
-        memory_md=memory_md,
+        # A hosted tab's memory.md takes the standards here, where the pick names the agent. A Codex engine
+        # session gets its memory and standards in its instructions (``engine_memory_instructions``).
+        memory_md=(
+            with_standards(memory_md=memory_md, standards=launch_standards(session=session), flow_agent=pick.flow_agent)
+            if pick.harness in HOSTED_HARNESSES else memory_md
+        ),
+        auto_memory_directory=effective_memory_folder(session=session, owner=row.user_id, project_id=row.project_id),
         # Only Claude Code loads the session's plugin, so a Codex tab gets no skills here.
         plugin_skills=(
             plugin_skills(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent)

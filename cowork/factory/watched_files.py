@@ -18,6 +18,13 @@ FileRead = bytes | Literal["missing", "link", "too_large", "not_regular"]
 
 # Project ids are UUIDs. This key identifies the operator tier in the slot-version table.
 MANAGED_PROJECT_KEY = "managed"
+# The user's standards in Cowork's home (``StandardsStore``), in the same table.
+STANDARDS_KEY = "standards"
+
+
+def is_project_key(key: str) -> bool:
+    """Whether a slot-version key names a Cowork project, rather than the global tier, the operator's or the standards."""
+    return key not in ("", MANAGED_PROJECT_KEY, STANDARDS_KEY)
 
 
 def is_link(*, info: os.stat_result) -> bool:
@@ -42,7 +49,7 @@ def _check_parts(*, parts: tuple[str, ...], host_root: bool) -> None:
 
 
 def memory_tier_folder(*, directory: Path, project_key: str) -> AbstractContextManager[PinnedDir]:
-    root = directory.parent.parent if project_key else directory
+    root = directory.parent.parent if is_project_key(project_key) else directory
     if project_key == MANAGED_PROJECT_KEY:
         root = directory.parent
     return named_folder(base=root.parent, parts=directory.relative_to(root.parent).parts, host_root=True)

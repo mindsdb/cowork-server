@@ -198,6 +198,7 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "work_item_id": store.work_item_id, "harness": "claude_code", "launch_mode": "own_login",
             "model": "claude-opus-5-5", "effort": "xhigh", "ultracode": True, "mode": "manual",
             "permission_mode": None, "ask_first": False, "start_line": START_LINE, "memory_md": answer["memory_md"],
+            "auto_memory_directory": None,
             "plugin_skills": [{
                 "name": name,
                 "markdown": (launches.BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
