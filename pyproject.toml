@@ -275,6 +275,12 @@ dev = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# A test that hangs fails on its own name after this many seconds (setup, call
+# and teardown together) instead of holding a CI shard until the job's limit.
+# The slowest test recorded in CI takes about 65 seconds, so a runner up to
+# twice as slow still finishes it. A test that needs longer sets its own
+# @pytest.mark.timeout.
+timeout = 180
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "integration: needs a real Redis; skips itself when none is reachable",
