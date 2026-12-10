@@ -586,10 +586,8 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     committed preamble would abandon the request.
 
     Raises ``TimeoutError`` when the first event misses
-    ``_GATE_FIRST_EVENT_SECONDS`` (or the ``gate_first_event_seconds`` app
-    setting, which moves the total by as much as it raises the decision budget),
-    a later one misses ``_GATE_IDLE_SECONDS``, or the call as a whole misses
-    ``_GATE_TOTAL_SECONDS``.
+    ``_GATE_FIRST_EVENT_SECONDS``, a later one misses ``_GATE_IDLE_SECONDS``,
+    or the call as a whole misses ``_GATE_TOTAL_SECONDS``.
     """
     from anton.core.llm.provider import StreamComplete, StreamTextDelta, StreamToolUseStart
 
@@ -601,9 +599,8 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
         max_tokens=_DIRECT_MAX_TOKENS,
     )
     loop = asyncio.get_running_loop()
-    per_event = get_app_settings().gate_first_event_seconds or _GATE_FIRST_EVENT_SECONDS
-    # A raised decision budget moves the total by as much, so the answer keeps its time.
-    deadline = loop.time() + _GATE_TOTAL_SECONDS + max(0.0, per_event - _GATE_FIRST_EVENT_SECONDS)
+    deadline = loop.time() + _GATE_TOTAL_SECONDS
+    per_event = _GATE_FIRST_EVENT_SECONDS
     text = ""
     drain = False
     try:
