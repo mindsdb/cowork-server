@@ -78,7 +78,9 @@ _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _SETTINGS_KEYS = frozenset({META_ENABLED, META_PROJECTS, META_UPDATED_AT, META_CREATED_AT, META_CREATED_BY})
 
 #: The first line of a thin version's body. Factory's launch puts the shipped
-#: text beside the person's version as ``replaced/built-in.md``.
+#: text beside the person's version as ``replaced/built-in.md``. mindsdb/cowork
+#: mirrors it as ADAPT_THIN_HEADER in src/renderer/cowork/lib/skillAdaptContract.ts,
+#: and each side's test pins the same line.
 THIN_HEADER = "Follow `replaced/built-in.md`, with these changes:"
 
 ADAPT_UNAVAILABLE = "Adapting a built-in skill isn't available here."

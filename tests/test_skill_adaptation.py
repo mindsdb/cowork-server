@@ -167,6 +167,11 @@ def test_a_change_to_one_built_in_flags_only_the_versions_made_from_it(package, 
     assert states[(AdaptedForm.COPY, "debug")] == states[(AdaptedForm.THIN, "debug")] == AdaptationState.UP_TO_DATE
 
 
+def test_the_thin_header_is_the_line_the_desktop_mirrors():
+    """mindsdb/cowork's skillAdaptContract.ts pins the same line as ADAPT_THIN_HEADER."""
+    assert THIN_HEADER == "Follow `replaced/built-in.md`, with these changes:"
+
+
 SETTINGS_ONLY = [{"enabled": False}, {"projects": ["auth"]}, {"enabled": False, "projects": ["auth"]}]
 
 
