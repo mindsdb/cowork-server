@@ -56,6 +56,7 @@ from cowork.factory.engine_event_map import settings_event
 from cowork.factory.engine_events import EngineEventAdapter
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import HarnessPick, ReasonData, SessionEnded, SessionLaunching, SessionLaunchingData
+from cowork.factory.handoff_answers import answer_gate
 from cowork.factory.handoffs import StepDoneInput, step_done
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_bridge import MAX_MESSAGE_BYTES
@@ -492,13 +493,18 @@ class Replay:
             harness="codex_engine", source="launcher", data=ReasonData(reason="end_agent"),
         ))
 
-    def hand_off(self, session_id: str) -> str:
-        """The agent's step_done call, which opens its hand-off card to Build on its work item."""
+    def hand_off(self, session_id: str) -> None:
+        """The agent submits its draft and the person signs off, opening the hand-off card to Build."""
         scope = SessionScope(db_uri=self.db_uri, user_id=USER, project_id=self.project,
                              work_item_id=self.work_items[session_id], harness="codex_engine", flow_agent="start_work",
                              launch_mode=None, launch_seq=self.launches[session_id])
-        return step_done(session_id=session_id, scope=scope,
-                         args=StepDoneInput(summary="The plan is ready", next="build"))["gate_ask_id"]
+        draft = step_done(session_id=session_id, scope=scope,
+                          args=StepDoneInput(agent_step="sign_off", summary="The plan is ready"))
+        ask_id = draft["gate_ask_id"]
+        with read_transaction(db_uri=self.db_uri) as session:
+            opened_seq = session.get(AskRow, ask_id).opened_seq
+        answer_gate(db_uri=self.db_uri, owner=USER, ask_id=ask_id,
+                    body={"decision": "sign_off", "opened_seq": opened_seq})
 
     def claude_agent(self, name: str, *, work_item_id: str) -> str:
         """A Claude Code agent launched on a work item, beside an engine agent."""

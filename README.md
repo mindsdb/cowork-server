@@ -16,6 +16,8 @@ Anton agents that Factory starts show in Agents, and their questions reach the I
 
 Each Factory work item saves a cost line once its outcome is set, and `uv run python -m cowork.factory.queries cost-per-task --db <store>/cowork.db` reports cost per finished work item by kind of work and model, from one store or from several stores' cost line files. [Cost per finished work item](FACTORY.md#cost-per-finished-work-item)
 
+Start work leaves one draft in the Inbox until the person signs off or sends it back. Signing off opens the next agent’s prompt. Sending it back offers a new Start work attempt with the saved draft and the person’s note. [Agent hand-offs](FACTORY.md#agent-hand-offs)
+
 On the `factory-m0` branch, work-item agents load their kind, role and shared skills from the [built-in catalog](cowork/skills_builtin/README.md). Each agent's launch text opens with a [frame](FACTORY.md#launch-frames) that names its stops and its hand-off, outside any skill. The [Factory launch guide](FACTORY.md#launching-claude-code-from-a-go) describes the hosted plugin and engine launches.
 
 Factory agents report progress and hand off in separate `step_done` calls. If an agent combines them, the MCP error explains the two calls. When the step requires Your sign-off, the hint tells the agent how to open the approval before handing off.

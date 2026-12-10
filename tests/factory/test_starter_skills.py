@@ -122,41 +122,23 @@ def test_each_agent_reports_all_its_steps(name, steps):
     assert "step_done" in body and "agent_step" in body
 
 
-def test_start_work_retains_an_uncreated_draft():
+def test_start_work_saves_the_draft_before_requesting_one_durable_sign_off():
     body = prose("start-work")
-    in_order(body, "open questions", "goal", "out of scope", "linear_issue_create", "edit the draft", "create the ticket")
-    in_order(body, "on a denial", "leave the draft on the work item", "no ticket was created", "approve or revise ask")
-    assert "manual and auto" in body
-    general = prose("general")
-    in_order(general, "skip ticket creation", "ask_user", "approve and revise", "wait for approve", "after approval",
-             "hand off to answer")
-    in_order(body, "sources", "provider linear", "pasted ticket link", "reuse its ref and url", "never request a second ticket")
-    # Approve or Revise comes first on every kind, and a new ticket only after Approve, as the launch frame says.
-    in_order(body, "manual and auto", "before any ticket is created", "skips ticket creation",
-             "already has a linear source", "linear_issue_create is absent from your tools", "the ticket waits",
-             "hold the hand-off", "after approve", "without calling linear_issue_create", "existing issue", "fresh item",
-             "while linear_issue_create is in your tools", "submit the approved draft through it after approve")
+    in_order(body, "prepare a draft", "sources", "provider linear", "pasted ticket link",
+             "reuse its ref and url", "never request a second ticket", "existing linear issue",
+             "saved draft", "person's note", "resume_card_write", "manual and auto",
+             'step_done(agent_step="sign_off", summary=<draft>)', "omit next", "end your turn",
+             "when they sign off", "send back", "separate create the ticket decision")
+    assert "ask_user" not in body
 
 
-START_WORK_KINDS = tuple(kind for kind, roles in KINDS.items() if "start-work" in roles)
-
-
-def test_start_works_approval_is_an_ask_user_ask_on_every_kind_and_is_asked_again():
-    sign_off = prose("start-work")
-    sign_off = sign_off[sign_off.index("4. your sign-off."):sign_off.index("5. create the ticket.")]
-    assert "never a step_done sign-off" in sign_off
-    in_order(sign_off, 'step_done(agent_step="sign_off") and no summary', "before any hand-off",
-             "call ask_user with the draft", "choices approve and revise", "on every kind")
-    in_order(sign_off, "on revise", "ask_user with no choices", "ask approve or revise again")
-    in_order(sign_off, "ends with no answer", "call ask_user again", "stays in the inbox", "hand off only after approve")
-
-
-@pytest.mark.parametrize("kind", START_WORK_KINDS)
-def test_every_kind_with_start_work_names_its_ask_user_approval(kind):
-    # The launch line sends Start work to the kind's skill too, so each kind names the approval tool itself.
+@pytest.mark.parametrize("kind", [kind for kind, roles in KINDS.items() if "start-work" in roles])
+def test_each_start_work_kind_opens_sign_off_and_stops(kind):
     body = prose(kind)
-    in_order(body, "ask_user", "approve and revise")
-    assert "step_done" not in body or "never use step_done for this approval" in body
+    in_order(body, "saves the draft", 'step_done(agent_step="sign_off", summary=...)', "ends its turn")
+    assert "ask_user" not in body
+    if kind == "general":
+        in_order(body, "skip ticket creation", "sign-off", "cowork offers answer", "user closes")
 
 
 def test_pr_reviews_only_agent_keeps_its_own_sign_off():
@@ -178,10 +160,10 @@ def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(ki
             f"load your Factory skills {' and '.join(names)} "
             f"(in Claude Code, {' and '.join('cowork-factory:' + name for name in names)}) and follow them"
         )
-        # Start work's line names both tools it needs past its findings: the approval's, then the hand-off's.
+        # The launch text also tells agents without the role skill when to stop.
         assert approval_instruction(agent, harness=harness) == (
-            " Before any hand-off, open your Approve or Revise ask for the draft with ask_user, as start-work says. "
-            "After Approve, hand off with step_done." if agent == "start_work" else "")
+            " Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
+            "Omit next and end your turn. Cowork opens the next prompt when the person signs off." if agent == "start_work" else "")
     for name in names:
         # Claude Code's plugin and Codex's snapshot both carry the named skill.
         assert name in starter_skill_names(work_kind, agent)
@@ -189,8 +171,8 @@ def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(ki
     # names none, not even in the approval's sentence.
     assert skills_instruction(work_kind, agent, harness="codex_tab") == ""
     assert approval_instruction(agent, harness="codex_tab") == (
-        " Before any hand-off, open your Approve or Revise ask for the draft with ask_user. "
-        "After Approve, hand off with step_done." if agent == "start_work" else "")
+        " Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
+        "Omit next and end your turn. Cowork opens the next prompt when the person signs off." if agent == "start_work" else "")
 
 
 def test_the_plugin_name_matches_the_desktops_inline_plugin():
@@ -261,13 +243,18 @@ def test_sign_off_uses_the_recorded_harness_and_external_actions_keep_their_own_
     body = prose(name)
     sign_off = body[body.index("sign-off operation"):]
     assert 'step_done(agent_step="sign_off", summary=...)' in sign_off and "omitting next" in sign_off
-    assert "read sign_off in work_item_get" in sign_off
+    if name in ("kickoff-ticket", "find-and-fix"):
+        in_order(body, "resume_card_write", "sign-off operation", "end your turn", "cowork opens start review")
+    else:
+        assert "read sign_off in work_item_get" in sign_off
     in_order(sign_off, "open", "ask", "pending sign-off")
     if name == "pr-review":
         assert "send back" not in body
         assert "drafts until sign off" in sign_off
-    else:
+    elif name == "review-own-pr":
         assert "sign off or send back" in sign_off
+    else:
+        assert "redo on send back" in sign_off
     in_order(sign_off, "manual and personal sign-ins", "auto on claude",
              "codex · mindshub", "anton", "records the sign-off", "reaches other people")
 

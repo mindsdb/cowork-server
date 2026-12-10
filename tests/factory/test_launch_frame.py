@@ -161,13 +161,13 @@ def test_codex_engine_plan_go_reports_the_plan_step_and_ends_the_turn(flow_agent
 
 @pytest.mark.parametrize("harness", HARNESSES)
 @pytest.mark.parametrize("kind", ["feature", "general", None])
-def test_start_work_sign_off_asks_approve_or_revise(kind, harness):
+def test_start_work_submits_one_draft_and_stops(kind, harness):
     line = stop_line(agent_frame(item=work_item(kind=kind), flow_agent="start_work", harness=harness), "sign_off")
 
-    assert "`ask_user`" in line
-    assert "the choices Approve and Revise" in line
-    assert "Hand off only after Approve." in line
-    assert "end your turn" not in line
+    assert '`step_done` with agent_step "sign_off", the full draft as summary and no next' in line
+    assert "then end your turn" in line
+    assert "Send back" in line and "new Start work attempt" in line
+    assert "ask_user" not in line
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
@@ -178,30 +178,37 @@ def test_other_sign_offs_end_the_turn_and_read_the_decision(flow_agent, kind, ha
     line = stop_line(agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness), "sign_off")
 
     assert "then end your turn" in line
-    assert "On your next turn, read sign_off with `work_item_get`." in line
+    if flow_agent in ("build", "debug"):
+        assert "On Send back, Cowork offers another attempt" in line
+    else:
+        assert "On your next turn, read sign_off with `work_item_get`." in line
     assert "ask_user" not in line
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
 @pytest.mark.parametrize(("flow_agent", "kind", "following"), [
-    ("start_work", "feature", "\"build\""),
-    ("start_work", "small_fix", "\"build\""),
-    ("start_work", "debug", "\"debug\""),
-    ("start_work", "general", "\"answer\""),
-    ("start_work", None, "\"build\""),
-    ("build", "feature", "\"review\""),
-    ("debug", "debug", "\"review\""),
-    ("review", "feature", "null"),
-    ("review", "debug", "null"),
-    ("pr_review", "pr_review", "null"),
-    ("answer", "general", "null"),
+    ("start_work", "feature", "build"),
+    ("start_work", "small_fix", "build"),
+    ("start_work", "debug", "debug"),
+    ("start_work", "general", "answer"),
+    ("start_work", None, "build"),
+    ("build", "feature", "review"),
+    ("debug", "debug", "review"),
+    ("review", "feature", None),
+    ("review", "debug", None),
+    ("pr_review", "pr_review", None),
+    ("answer", "general", None),
 ])
 def test_hand_off_names_the_following_agent(flow_agent, kind, following, harness):
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
 
     line = line_starting(frame, "To hand off:")
     # A hand-off carries no agent_step, since the sidecar refuses a step and a hand-off in one call.
-    assert f"call `step_done` with a summary and next set to {following}, and no agent_step." in line
+    if following is not None:
+        assert f"On Sign off, Cowork offers Start {following.capitalize()}." in line
+        assert "next set to" not in line
+    else:
+        assert "call `step_done` with a summary and next set to null, and no agent_step." in line
     assert line.endswith("Never start the next agent yourself.")
 
 
