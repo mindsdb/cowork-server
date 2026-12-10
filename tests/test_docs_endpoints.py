@@ -1307,3 +1307,158 @@ def test_a_queued_nudge_past_the_poll_deadline_keeps_its_client_id(monkeypatch, 
     (_n1, f1), (n2, f2) = asyncio.run(scenario())
     assert f1.get("clientId") == "tab-1"
     assert n2 == "doc.updated" and f2["rev"] == 3 and f2.get("clientId") == "tab-2"
+
+
+def test_clipboard_writes_the_blocks_as_sent_in_markdown_and_clean_html(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    table = tab["blocks"][1]
+    sent = [
+        # An edge block cut to the selected words keeps its type.
+        {"id": "b_h", "type": "heading", "level": 2, "text": "plan"},
+        {"id": "b_1", "type": "bullet", "text": "One **bold**"},
+        {"id": "b_2", "type": "task", "text": "Two", "done": True},
+        table,
+    ]
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": sent})
+    assert res.status_code == 200, res.text
+    got = res.json()
+    assert got["markdown"] == ("## plan\n\n- One **bold**\n- [x] Two\n\n"
+                               "| Role | Status |\n| --- | --- |\n| Backend | Open |\n| Design | Hired |")
+    assert got["html"].startswith("<h2>plan</h2>\n<ul><li>One <strong>bold</strong></li><li>☑ Two</li></ul>")
+    assert "<table><thead>" in got["html"]
+    # No editor classes and no page ids for the comment layer.
+    assert "doc-" not in got["html"] and "id=" not in got["html"]
+
+
+def test_clipboard_reads_text_the_editor_has_not_saved_yet(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    lead = {**tab["blocks"][0], "text": "We hire 6 engineers"}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [lead]})
+    assert res.json() == {"markdown": "We hire 6 engineers", "html": "<p>We hire 6 engineers</p>"}
+
+
+def test_clipboard_draws_a_chart_from_a_source_table_left_out_of_the_copy(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    table = tab["blocks"][1]
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": table["id"], "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart]})
+    assert res.status_code == 200, res.text
+    got = res.json()
+    assert "<th>Backend</th>" in got["html"] and "<th>Design</th>" in got["html"]
+    # The Markdown holds the data too, not a table id that means nothing outside the doc.
+    assert '"x": ["Backend", "Design"]' in got["markdown"] and "source" not in got["markdown"]
+
+
+def test_clipboard_drops_the_source_of_a_chart_whose_table_is_gone(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": "b_gone", "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart]})
+    assert res.status_code == 200, res.text
+    assert "b_gone" not in res.json()["markdown"] and "Roles" in res.json()["html"]
+
+
+def _no_doc():
+    raise AssertionError("the doc was read")
+
+
+def test_clipboard_reads_the_doc_only_for_a_chart_drawn_from_a_table():
+    from cowork.docs.export import clipboard
+
+    assert clipboard("t_1", [{"id": "b_1", "type": "paragraph", "text": "Hi"}], _no_doc) == ("Hi", "<p>Hi</p>")
+
+
+def test_clipboard_starts_a_list_cut_mid_way_at_its_first_level():
+    from cowork.docs.export import clipboard
+
+    sent = [{"id": "b_1", "type": "bullet", "indent": 2, "text": "deep"},
+            {"id": "b_2", "type": "bullet", "indent": 3, "text": "deeper"},
+            {"id": "b_3", "type": "bullet", "indent": 0, "text": "top"}]
+    markdown, html = clipboard("t_1", sent, _no_doc)
+    assert markdown == "- deep\n  - deeper\n- top"
+    assert html.count("<ul>") == html.count("</ul>") == 2 and html.count("<li>") == html.count("</li>") == 3
+
+
+def test_clipboard_keeps_web_images_and_gives_the_words_of_one_beside_the_doc():
+    from cowork.docs.export import clipboard
+
+    sent = [{"id": "b_1", "type": "image", "src": "https://example.org/a.png", "alt": "web"},
+            {"id": "b_2", "type": "image", "src": "images/b.png", "alt": "local"}]
+    _markdown, html = clipboard("t_1", sent, _no_doc)
+    assert "<img src='https://example.org/a.png'" in html
+    assert "images/b.png" not in html and "<em>local</em>" in html
+
+
+def test_clipboard_leaves_out_an_agent_placeholder():
+    from cowork.docs.export import clipboard
+
+    sent = [{"id": "b_1", "type": "paragraph", "text": "Hi"}, {"id": "b_2", "type": "pending", "intent": "a table"}]
+    assert clipboard("t_1", sent, _no_doc) == ("Hi", "<p>Hi</p>")
+
+
+def test_clipboard_reads_a_chart_table_from_the_version_shown(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": tab["blocks"][1]["id"], "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart], "rev": 999})
+    assert res.status_code in (404, 422) and "version" in res.text
+
+
+def test_clipboard_draws_a_chart_from_the_version_named(client, doc, monkeypatch):
+    from cowork.api.v1.endpoints import docs
+
+    tab = doc["doc"]["tabs"][0]
+    table = tab["blocks"][1]
+    old = {**doc["doc"], "tabs": [{**tab, "blocks": [{**table, "rows": table["rows"][:1]}]}]}
+    asked = []
+    monkeypatch.setattr(docs, "read_version", lambda _folder, rev: asked.append(rev) or old)
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": table["id"], "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart], "rev": 1})
+    assert res.status_code == 200, res.text
+    assert asked == [1]
+    assert "<th>Backend</th>" in res.json()["html"] and "Design" not in res.json()["html"]
+
+
+def test_a_reviewer_copies_the_doc_but_not_an_earlier_version(monkeypatch, tmp_path, inline_units):
+    """A version can hold what was later taken out, so only the owner names one."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints import docs
+    from cowork.docs.service import create_doc
+
+    made = create_doc(tmp_path, title="Plan", markdown="Hi.")
+    tab = made.doc["tabs"][0]
+
+    async def reviewed(*_a):
+        return SimpleNamespace(), made.folder, {}, False
+
+    monkeypatch.setattr(docs, "review_artifact_for_request", reviewed)
+    monkeypatch.setattr(docs, "read_version", lambda *_a: pytest.fail("a version was read"))
+    scope = SimpleNamespace(org_mode=False)
+    body = docs._ClipboardBody(tab=tab["id"], blocks=tab["blocks"])
+    got = asyncio.run(docs.doc_clipboard("local", "0" * 32, body, scope))
+    assert got == {"markdown": "Hi.", "html": "<p>Hi.</p>"}
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(docs.doc_clipboard("local", "0" * 32, body.model_copy(update={"rev": 1}), scope))
+    assert err.value.status_code == 403
+
+
+@pytest.mark.parametrize("blocks", [
+    [{"type": "explode"}],
+    [{"type": "table", "columns": 5}],
+    ["text"],
+])
+def test_clipboard_refuses_a_malformed_block_with_a_422(client, doc, blocks):
+    tab = doc["doc"]["tabs"][0]
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": blocks})
+    assert res.status_code == 422, res.text
+
+
+def test_clipboard_needs_a_block(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    assert client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": []}).status_code == 422
