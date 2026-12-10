@@ -20,6 +20,9 @@ from cowork.factory.price_catalog import CATALOG_NAME, SNAPSHOT_DATE
 from cowork.factory.price_store import current_prices
 from cowork.factory.write_path import read_transaction
 
+# These tests run the whole start, the app's chain first.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
+
 
 def _config(cents):
     point = {"placeholder_unit_price_cents": cents}
