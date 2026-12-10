@@ -2300,9 +2300,11 @@ def test_a_notifying_save_asks_mindshub_to_email_with_title_and_url(
     )
 
     person, other, stranger = str(uuid4()), str(uuid4()), str(uuid4())
-    run({"mode": "restricted", "emails": ["out@else.com"], "org_allowed": False,
-         "allowed_user_ids": [person, other]},
-        notify=ShareNotify(user_ids=(person, stranger), emails=("out@else.com", "nope@else.com")))
+    result = run({"mode": "restricted", "emails": ["out@else.com"], "org_allowed": False,
+                  "allowed_user_ids": [person, other]},
+                 notify=ShareNotify(user_ids=(person, stranger), emails=("out@else.com", "nope@else.com")))
+    # The write that asked MindsHub to email them is the save's own.
+    assert result["notified"] is True
     body = _upserts(issuer)[-1]
     assert (body["notify_recipients"], body["artifact_title"], body["artifact_url"]) == (
         True, "Q3 Revenue", "https://view.dev.mindshub.ai/1",
@@ -2346,12 +2348,14 @@ def test_a_notifying_save_of_outside_emails_alone_still_writes_to_mindshub(
     )
 
     access = {"mode": "restricted", "emails": ["out@else.com"], "org_allowed": False}
-    run(access)
+    # Asked to email nobody: the answer does not say anyone was.
+    assert run(access)["notified"] is None
     assert _upserts(issuer) == []
     # An empty list (the app's boolean without lists) writes nothing extra.
     run(access, notify=ShareNotify())
     assert _upserts(issuer) == []
-    run({**access, "emails": ["out@else.com", "new@else.com"]}, notify=ShareNotify(emails=("new@else.com",)))
+    result = run({**access, "emails": ["out@else.com", "new@else.com"]}, notify=ShareNotify(emails=("new@else.com",)))
+    assert result["notified"] is True
     [body] = _upserts(issuer)
     # The lambda wrote the emails; this write only asks MindsHub to
     # email them.
@@ -2363,6 +2367,37 @@ def test_a_notifying_save_of_outside_emails_alone_still_writes_to_mindshub(
     # A public share names nobody to notify: no write.
     run({"mode": "public"}, notify=ShareNotify(emails=("new@else.com",)), owner_save=True)
     assert len(_upserts(issuer)) == 1
+
+
+def test_a_save_whose_email_request_fails_still_shares_and_says_nobody_was_emailed(
+    issuer, scope, local_id, owned_artifact, monkeypatch
+):
+    """Outside emails alone: the lambda wrote the rule, and the request for
+    MindsHub to email the added address is best effort. When MindsHub refuses
+    it, the share still stands, and the answer says the email was not asked
+    for, so the app never claims it was sent."""
+    from cowork.services.artifact_audience import ShareNotify
+
+    _session, project, _conversation, folder = owned_artifact
+    notices: list = []
+    run, _uploads = _org_publisher(
+        issuer, folder, scope, project, monkeypatch, view_url="https://view.dev.mindshub.ai/1",
+    )
+    access = {"mode": "restricted", "emails": ["out@else.com"], "org_allowed": False}
+    run(access)
+
+    def refuse(**_kwargs):
+        raise RuntimeError("MindsHub refused the write")
+
+    monkeypatch.setattr("cowork.services.publish.sync_team_audience", refuse)
+    result = run({**access, "emails": ["out@else.com", "new@else.com"]},
+                 notify=ShareNotify(emails=("new@else.com",)), notices=notices)
+
+    assert result["notified"] is False
+    assert result["url"] == "https://view.dev.mindshub.ai/1"
+    assert result["accessEmails"] == ["out@else.com", "new@else.com"]
+    # Nothing to push: MindsHub took no request.
+    assert notices == []
 
 
 @pytest.mark.asyncio

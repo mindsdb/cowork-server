@@ -1,13 +1,13 @@
 """Contract tests for the `macos-unit-tests` check in tests-macos.yml.
 
-The job runs the full unit suite on macOS for every pull request to staging.
-Its inventory check requires each case that skips everywhere but macOS to
-pass, so a green check shows that the macOS-only cases ran.
+The job runs the macOS-relevant unit tests on each pull request to staging,
+and nightly-macos-unit.yml runs the whole suite against staging. Its inventory
+check requires each case that skips everywhere but macOS to pass, so a green
+check shows that the macOS-only cases ran.
 """
 
 import ast
 import os
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -15,10 +15,13 @@ from types import SimpleNamespace
 
 import yaml
 
+from scripts.macos_tests import required_cases
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
 WORKFLOW = ROOT / ".github/workflows/tests-macos.yml"
+NIGHTLY = ROOT / ".github/workflows/nightly-macos-unit.yml"
 JOB = "macos-unit-tests"
 CHECK_STEP = "Check the inventory and require the native cases to pass"
 PLATFORMS = ("darwin", "linux", "win32")
@@ -30,21 +33,24 @@ CASE_INSENSITIVE_VOLUME_CASES = frozenset({
     "tests/test_artifact_workspace_identity_gate.py::test_the_recorded_primary_is_accepted_on_a_case_insensitive_volume",
 })
 # A macOS-only case the job doesn't require, mapped to the reason.
-NOT_REQUIRED: dict[str, str] = {}
+NOT_REQUIRED: dict[str, str] = {
+    "tests/test_desktop_sandbox.py::test_a_real_cell_under_the_servers_sandbox_is_refused_the_data_home": (
+        "It also needs anton.core.backends.seatbelt, which no anton release ships yet, so it "
+        "skips on macOS too. Require it once the lock names an anton with the Seatbelt sandbox."
+    ),
+}
 
 
-def _workflow() -> dict:
-    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+def _workflow(path: Path = WORKFLOW) -> dict:
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
 def _job() -> dict:
     return _workflow()["jobs"][JOB]
 
 
-def _required_cases() -> list[str]:
-    step = next(step for step in _job()["steps"] if step.get("name") == CHECK_STEP)
-    words = shlex.split(step["run"])
-    return [words[index + 1] for index, word in enumerate(words) if word == "--require-passed"]
+def _step(name: str) -> dict:
+    return next(step for step in _job()["steps"] if step.get("name") == name)
 
 
 def _skip_conditions(*, node: ast.Call) -> list[ast.expr]:
@@ -133,26 +139,73 @@ def _collect(*, modules: set[str]) -> set[str]:
 
 
 def test_the_check_runs_on_every_pull_request_to_staging_but_not_on_an_edit():
-    # `edited` would restart the full suite on every title or body edit. A
-    # retarget then runs nothing until the next push or a reopen, so the
-    # required check stays expected and holds the merge.
+    # `edited` would restart the suite on every title or body edit. A retarget
+    # then runs nothing until the next push or a reopen, so the required check
+    # stays expected and holds the merge. `ready_for_review` runs a draft once
+    # it can merge.
     workflow = _workflow()
 
     assert workflow[True] == {
-        "pull_request": {"branches": ["staging"], "types": ["opened", "reopened", "synchronize"]}
+        "pull_request": {
+            "branches": ["staging"],
+            "types": ["opened", "reopened", "synchronize", "ready_for_review"],
+        },
+        "workflow_call": {
+            "inputs": {
+                "ref": {
+                    "description": "The branch whose whole unit suite runs on macOS",
+                    "type": "string",
+                    "required": True,
+                }
+            }
+        },
     }
 
 
-def test_the_job_always_runs_so_its_check_is_never_skipped():
+def test_the_job_skips_only_a_draft_so_its_check_never_passes_unrun():
     # GitHub reports a skipped job as a passing check, so an `if:` that is
-    # false or a `needs:` that fails would turn the required check green. The
-    # job id is the check's name.
+    # false or a `needs:` that fails would turn the required check green. A
+    # draft can't merge, and `ready_for_review` runs the job before it can.
+    # The job id is the check's name.
     job = _job()
 
-    assert "if" not in job
+    assert job["if"] == "${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}"
     assert "needs" not in job
     assert "name" not in job
     assert "continue-on-error" not in job
+
+
+def test_a_pull_request_runs_the_chosen_files_and_the_nightly_runs_the_whole_suite():
+    choose = _step("Choose the tests")["run"]
+
+    assert 'if [ "$GITHUB_EVENT_NAME" = pull_request ]; then' in choose
+    assert 'python -m scripts.macos_tests > "$report_dir/selection.txt"' in choose
+    assert 'echo tests/ > "$report_dir/selection.txt"' in choose
+    assert 'pytest "${selection[@]}" --ignore=tests/integration -n 4' in _step("Run the unit tests on macOS")["run"]
+
+
+def test_the_check_requires_each_case_in_the_committed_list():
+    check = _step(CHECK_STEP)
+
+    assert check["if"] == "always()"
+    assert "done < scripts/macos_required_cases.txt" in check["run"]
+    assert '"${required[@]}"' in check["run"]
+    # A case named in the step instead of the list would escape the scan below.
+    assert "::" not in check["run"]
+
+
+def test_the_nightly_runs_the_whole_suite_against_staging_and_posts_a_failure():
+    nightly = _workflow(NIGHTLY)
+
+    assert set(nightly[True]) == {"schedule", "workflow_dispatch"}
+    assert len(nightly[True]["schedule"]) == 1
+    assert nightly["jobs"]["macos-unit"]["uses"] == "./.github/workflows/tests-macos.yml"
+    assert nightly["jobs"]["macos-unit"]["with"] == {"ref": "staging"}
+    notify = nightly["jobs"]["notify"]
+    assert notify["needs"] == ["macos-unit"]
+    assert notify["uses"] == "mindsdb/github-actions/.github/workflows/notify-main-failure.yml@main"
+    assert notify["with"]["status"] == "${{ contains(needs.*.result, 'failure') && 'failed' || 'recovered' }}"
+    assert notify["permissions"] == {"contents": "read", "actions": "read"}
 
 
 def test_the_check_requires_every_macos_only_case_to_pass():
@@ -176,4 +229,4 @@ def test_the_check_requires_every_macos_only_case_to_pass():
 
     assert CASE_INSENSITIVE_VOLUME_CASES <= collected
     assert set(NOT_REQUIRED) <= macos_only
-    assert set(_required_cases()) == macos_only - set(NOT_REQUIRED)
+    assert set(required_cases(ROOT)) == macos_only - set(NOT_REQUIRED)

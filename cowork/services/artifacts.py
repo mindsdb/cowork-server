@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from urllib.parse import quote
 
+from cowork.desktop_sandbox import build_seatbelt_sandbox
 from cowork.code_sandbox import backends_off_message, build_cell_sandbox, code_sandbox_on
 from cowork.docs.store import DOC_HTML, is_doc_primary
 from cowork.common.paths import (
@@ -2608,9 +2609,11 @@ async def _launch_backend_locked(
     slug = artifact_dir.name
     # anton refuses a backend whose pool carries a policy, so a launch that
     # got past the refusal in _ensure_backend_running still runs nothing.
+    cell_sandbox = build_cell_sandbox(scope=scope, project_dir=project_root)
     pool = WorkspaceScopedPool(
         str(project_root),
-        cell_sandbox=build_cell_sandbox(scope=scope, project_dir=project_root),
+        cell_sandbox=cell_sandbox,
+        seatbelt_sandbox=None if cell_sandbox is not None else build_seatbelt_sandbox(project_dir=project_root),
     )
 
     # Inject the secrets of datasources the artifact declared in metadata.json

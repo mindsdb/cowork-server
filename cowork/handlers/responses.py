@@ -123,6 +123,7 @@ from cowork.handlers._turn_history import (
 )
 from cowork.handlers.turn_errors import (
     AUTH_ERROR_CODE,
+    BALANCE_USE_CODES,
     BUDGET_EXCEEDED_CODE,
     CONTENT_REPAIR_CODES,
     GENERIC_TURN_ERROR_CODE,
@@ -145,6 +146,7 @@ from cowork.handlers.turn_errors import (
     friendly_turn_error,
     gate_budget_model,
     gate_budget_period,
+    gate_balance_use,
     gate_budget_scope,
     gate_required_tier,
     gate_reset_at,
@@ -181,6 +183,8 @@ from cowork.services import product_permissions
 from cowork.services.product_permissions import (
     ProductPermissionDenied, ProductPermissionUnavailable, require_product_permission,
 )
+from cowork.services import mindshub_zdr
+from cowork.services.mindshub_teams import ZdrState
 from cowork.services.memory import TurnMemoryWrite, apply_turn_memory, build_turn_memory, turn_memory_write
 from cowork.services.memory_compaction import start_compaction
 from cowork.services.projects import ProjectNotFoundError, ProjectService, is_comparison_sandbox
@@ -830,14 +834,14 @@ def _failed_frame_for(exc: Exception, *, request_id: str | None = None) -> str:
     return response_failed_sse(GENERIC_TURN_ERROR_MESSAGE, GENERIC_TURN_ERROR_CODE, request_id=request_id)
 
 
-def _allowed_web_tools(provider_kind: Provider) -> frozenset[str]:
+def _allowed_web_tools(provider_kind: Provider, *, zdr_on: bool = False) -> frozenset[str]:
     """The native web tools a direct answer may use: the same switches the
     agent's turns honor (`web_tool_switches`: the server's ANTON_WEB_* env,
-    and openai_compatible on the Responses flavor, where hosted search would
-    bypass the egress gateway)."""
+    openai_compatible on the Responses flavor, where hosted search would
+    bypass the egress gateway, and MindsHub under ZDR, which drops them)."""
     from cowork.services.providers import web_tool_switches
 
-    switches = web_tool_switches(provider_kind)
+    switches = web_tool_switches(provider_kind, zdr_on=zdr_on)
     if switches.get("internet_research_enabled") is False:
         return frozenset()
     return frozenset(
@@ -997,6 +1001,8 @@ class ResponsesHandler:
         self.first_take: FirstTake | None = None
         # The gate's scrubbed history, set by _route_request for a direct answer.
         self.routing_history: list[dict] | None = None
+        # The org's ZDR state read once the turn is routed, recorded on its lifecycle for the push.
+        self.turn_zdr: ZdrState | None = None
 
     def _get_harness(self):
         if self.harness is None:
@@ -1143,6 +1149,7 @@ class ResponsesHandler:
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
                     doc_open=_turn_has_doc(request, remote_docs=remote_docs),
                 )
+                self.turn_zdr = await self._zdr_state_quietly(turn_llm)
             except BaseException:
                 # A refused or cancelled request must not leave the take's model call running.
                 if getattr(self, "first_take", None) is not None:
@@ -1204,6 +1211,8 @@ class ResponsesHandler:
                 answer_binding = self._answer_binding(
                     model=request.model, reasoning_effort=request.reasoning_effort, turn_llm=turn_llm,
                     web=not has_files,
+                    # Under ZDR MindsHub drops native web tools; only a known answer turns them off.
+                    zdr_on=not has_files and await self._direct_answer_zdr() is ZdrState.ON,
                 )
                 answer_history = self.routing_history or _routing_history(
                     start.gate_rows or [], start.harness_input,
@@ -1269,6 +1278,7 @@ class ResponsesHandler:
                         remote=TurnQueueSettings().is_remote,
                     ),
                     interactive=self.interactive,
+                    zdr=self.turn_zdr,
                 )
 
                 def delegated(buffer: StreamBuffer, metadata: dict[str, str]):
@@ -1382,6 +1392,7 @@ class ResponsesHandler:
                     ui_locale=self.ui_locale,
                     schedule_id=self.schedule_id,
                     docs=_client_shows_docs(request),
+                    zdr=self.turn_zdr,
                 )
                 return await self._collect(stream, start.conversation_id, request.model, original_content)
 
@@ -1748,7 +1759,7 @@ class ResponsesHandler:
                         return binding if binding is not None else _settings_binding()
 
                     correlation_id = (turn_llm or {}).get("correlation_id")
-                    if first_take:
+                    if first_take and await self._first_take_allowed(turn_llm):
                         self.first_take = _start_first_take(
                             binding,
                             binding_factory=binding_for_turn,
@@ -1775,12 +1786,18 @@ class ResponsesHandler:
                         },
                     ))
                     gate_started = time.monotonic()
-                    jev = self._jev_gate(turn_llm)
+                    jev, jev_may_fall_back = await self._turn_gate(turn_llm)
                     if jev == "off":
                         # The organization opted out of Jev: no fast path on
                         # MindsHub, and no LLM gate in its place, so every
                         # turn runs the agent.
                         decision = RouteDecision(route=DELEGATED_AGENTIC, reason="jev_disabled")
+                    elif jev == "zdr_on" or (
+                        # A doc-open turn skips Jev for the LLM gate, whose MindsHub model ZDR refuses.
+                        doc_open and callable(jev) and jev_may_fall_back is not None and not await jev_may_fall_back()
+                    ):
+                        # ZDR: MindsHub refuses Jev and the LLM gate's model, so the agent decides.
+                        decision = RouteDecision(route=DELEGATED_AGENTIC, reason="zdr_on")
                     else:
                         decision = await decide_route(
                             history=history,
@@ -1793,6 +1810,7 @@ class ResponsesHandler:
                             binding_factory=binding_for_turn,
                             # Jev cannot be told a doc is open; the LLM gate is.
                             jev=None if doc_open else jev,
+                            jev_may_fall_back=jev_may_fall_back,
                             ui_locale=self.ui_locale,
                         )
                     gate_ms = round((time.monotonic() - gate_started) * 1000)
@@ -1850,7 +1868,92 @@ class ResponsesHandler:
             self.first_take = None
         await _drop_gate_key(turn_llm)
 
-    def _jev_gate(self, turn_llm: dict | None):
+    async def _turn_gate(self, turn_llm: dict | None):
+        """`_jev_gate` with the organization's ZDR applied, plus whether a failed
+        decision may fall back to the LLM gate (None: it may). Jev, or the LLM gate on
+        MindsHub, under ZDR is "zdr_on"; the org's own model keeps deciding."""
+        settings = await run_on_unit_threads(partial(get_user_settings, self.scope))
+        jev = self._jev_gate(turn_llm, settings)
+        mode = jev_route.gate_mode(settings)
+        if not callable(jev):
+            # The LLM gate on MindsHub: ZDR refuses its model, as in "own" mode's fallback.
+            if (
+                mode == "llm" and settings.resolved_router_provider is Provider.MINDS_CLOUD
+                and await self.zdr_on(turn_llm, settings)
+            ):
+                return "zdr_on", None
+            return jev, None
+        if mode == "jev":
+            return ("zdr_on" if await self.zdr_on(turn_llm, settings) else jev), None
+        if mode == "own" and settings.resolved_router_provider is Provider.MINDS_CLOUD:
+
+            async def may_fall_back() -> bool:
+                return not await self.zdr_on(turn_llm, settings)
+
+            return jev, may_fall_back
+        return jev, None
+
+    async def _first_take_allowed(self, turn_llm: dict | None) -> bool:
+        """The take runs on the gate's model, so under ZDR it is skipped when that model is on MindsHub."""
+        settings = await run_on_unit_threads(partial(get_user_settings, self.scope))
+        if settings.resolved_router_provider is not Provider.MINDS_CLOUD:
+            return True
+        return not await self.zdr_on(turn_llm, settings)
+
+    async def _zdr_state_quietly(self, turn_llm: dict | None) -> ZdrState | None:
+        """``zdr_state`` for a path that must not fail the turn: None when it can't be asked
+        without a settings read, which the producer then makes from the turn's snapshot."""
+        try:
+            has_credential = (
+                (self.scope.org_mode and getattr(self, "mindshub_bearer", None))
+                or ((turn_llm or {}).get("llm") or {}).get("api_key")
+            )
+            if not has_credential:
+                return None
+            return await self.zdr_state(turn_llm)
+        except PoolTimeoutError:
+            raise
+        except Exception:
+            logger.warning("Could not read ZDR for the turn", exc_info=True)
+            return None
+
+    async def _direct_answer_zdr(self) -> ZdrState | None:
+        """ZDR for a direct answer's web tools: the turn's read, else, on the desktop, one on the
+        stored MindsHub key when the answer runs there. None when it can't be read."""
+        if self.turn_zdr is not None:
+            return self.turn_zdr
+        settings = await run_on_unit_threads(partial(get_user_settings, self.scope))
+        if settings.resolved_planning_provider is not Provider.MINDS_CLOUD:
+            return None
+        try:
+            self.turn_zdr = await self.zdr_state(None, settings)
+        except PoolTimeoutError:
+            raise
+        except Exception:
+            logger.warning("Could not read ZDR for the direct answer", exc_info=True)
+        return self.turn_zdr
+
+    async def zdr_on(self, turn_llm: dict | None = None, settings: UserSettings | None = None) -> bool:
+        """Whether ZDR is on for this turn's organization (unknown counts as on)."""
+        return await self.zdr_state(turn_llm, settings) is not ZdrState.OFF
+
+    async def zdr_state(self, turn_llm: dict | None = None, settings: UserSettings | None = None) -> ZdrState:
+        """ZDR for this turn's organization.
+        Asks as the caller on the web, else on the MindsHub key the turn uses."""
+        if self.scope.org_mode and self.mindshub_bearer:
+            bearer = self.mindshub_bearer
+        else:
+            # A remote turn's minted key, else the stored key (on the desktop, the held credential).
+            bearer = ((turn_llm or {}).get("llm") or {}).get("api_key")
+            if not bearer:
+                if settings is None:
+                    settings = await run_on_unit_threads(partial(get_user_settings, self.scope))
+                bearer = inference_api_key_str(settings, Provider.MINDS_CLOUD)
+        return await mindshub_zdr.zdr_state(
+            bearer_token=bearer or "", org_id=self.scope.org_id or "", user_id=self.scope.user_id or "",
+        )
+
+    def _jev_gate(self, turn_llm: dict | None, settings: UserSettings | None = None):
         """How this turn is gated: a decision callable, "off" when the turn
         answers on MindsHub and the organization opted out of Jev there, or
         None for the LLM gate. A decision MindsHub refuses falls back to the
@@ -1862,7 +1965,7 @@ class ResponsesHandler:
         on MindsHub, on the turn's minted key when the gate minted one, else
         on the stored MindsHub key. Turns on other providers, or on MindsHub
         with no key to ask Jev with, keep the LLM gate."""
-        settings = get_user_settings(self.scope)
+        settings = settings or get_user_settings(self.scope)
         queue_settings = TurnQueueSettings()
         mode = jev_route.gate_mode(settings)
         if mode == "llm":
@@ -1897,7 +2000,7 @@ class ResponsesHandler:
 
     def _answer_binding(
         self, *, model: str | None, reasoning_effort: str | None = None, turn_llm: dict | None,
-        web: bool = True,
+        web: bool = True, zdr_on: bool = False,
     ) -> RouterBinding | None:
         """The model that writes a direct answer the gate routed: the
         composer's pick, else the planning model, on the planning provider,
@@ -1928,7 +2031,7 @@ class ResponsesHandler:
             return None
         return RouterBinding(
             provider=provider, model=answer_model, label=provider_kind.value,
-            reasoning_effort=reasoning_effort, web_tools=_allowed_web_tools(provider_kind) if web else frozenset(),
+            reasoning_effort=reasoning_effort, web_tools=_allowed_web_tools(provider_kind, zdr_on=zdr_on) if web else frozenset(),
         )
 
     async def _router_binding(self) -> tuple[RouterBinding | None, dict | None]:
@@ -1942,7 +2045,7 @@ class ResponsesHandler:
                 or provider_api_key(settings, Provider.MINDS_CLOUD) is not None):
             return None, None
         from anton.core.llm.openai import OpenAIProvider
-        from cowork.turnqueue.producer import mint_turn_llm
+        from cowork.turnqueue.producer import mint_turn_llm, turn_coding_model
 
         corr = str(uuid4())
         gate = await mint_turn_llm(
@@ -1951,6 +2054,7 @@ class ResponsesHandler:
             correlation_id=corr,
             settings=TurnQueueSettings(),
             workspace_id=getattr(settings, "hub_workspace_id", "") or None,
+            coding_model=turn_coding_model(settings, self.scope.org_id),
         )
         provider = OpenAIProvider(
             api_key=gate.block["api_key"],
@@ -2043,7 +2147,9 @@ class ResponsesHandler:
             )
 
         # turn_id comes from handle(): same numbering as the delegated path.
-        lifecycle = TurnLifecycle(identity=RunIdentity(correlation_id=corr), interactive=self.interactive)
+        lifecycle = TurnLifecycle(
+            identity=RunIdentity(correlation_id=corr), interactive=self.interactive, zdr=self.turn_zdr,
+        )
         handle = await registry.start(
             conversation_id=str(conversation_id),
             turn_id=turn_id,
@@ -3559,6 +3665,9 @@ class ResponsesHandler:
                 conversation_id=str(conv_id),
                 org_id=self.scope.org_id,
                 user_id=self.scope.user_id,
+                # Read at the turn's start; None reads it there, recording it for the push.
+                zdr=lifecycle.zdr if lifecycle.zdr is not None else await self._zdr_state_quietly(turn_llm),
+                note_zdr=lifecycle.note_zdr,
                 input_text=pod_input,
                 model=model,
                 reasoning_effort=reasoning_effort,
@@ -3841,11 +3950,13 @@ class ResponsesHandler:
             # Kept by the producer for their own ENG-4186 codes only, already validated.
             window = failure.get("window")
             required_tier = failure.get("required_tier")
+            balance_use = failure.get("balance_use")
             # The pod never got to retire a question it was blocked on.
             collected_events.extend(cancelled_ask_user_retirements(collected_events))
             collected_events.append(response_failed_payload(
                 message, code, reset_at=reset_at, budget_scope=budget_scope, budget_period=budget_period,
-                budget_model=budget_model, window=window, required_tier=required_tier, request_id=corr))
+                budget_model=budget_model, window=window, required_tier=required_tier, balance_use=balance_use,
+                request_id=corr))
 
             async def fail() -> None:
                 if code in CONTENT_REPAIR_CODES:
@@ -3878,8 +3989,8 @@ class ResponsesHandler:
                         )
                 await end_turn("error", lambda message_id: response_failed_sse(
                     message, code, reset_at=reset_at, budget_scope=budget_scope, budget_period=budget_period,
-                    budget_model=budget_model, window=window, required_tier=required_tier, request_id=corr,
-                    assistant_message_id=message_id,
+                    budget_model=budget_model, window=window, required_tier=required_tier, balance_use=balance_use,
+                    request_id=corr, assistant_message_id=message_id,
                 ))
 
             await run_to_completion(fail())
@@ -4145,6 +4256,8 @@ class ResponsesHandler:
                 ui_locale=self.ui_locale,
                 schedule_id=self.schedule_id,
                 docs=docs,
+                # Read at the turn's start with the caller's bearer, as the remote producer gets it.
+                zdr=lifecycle.zdr if lifecycle is not None else None,
             )
             event_count = 0
             completed_frame: str | None = None
@@ -4299,12 +4412,17 @@ class ResponsesHandler:
                     _window = gate_window(exc)
                     if _window is not None:
                         extra["window"] = _window
+                    if (_balance_use := gate_balance_use(exc)) is not None:
+                        extra["balance_use"] = _balance_use
             elif code == MODEL_NOT_IN_TIER_CODE:
                 # The tier that covers the model, so the card can offer that
                 # upgrade beside adding credits.
                 _tier = gate_required_tier(exc)
                 if _tier is not None:
                     extra["required_tier"] = _tier
+                # Balance use beyond the plan is off, so the card points at that setting.
+                if (_balance_use := gate_balance_use(exc)) is not None:
+                    extra["balance_use"] = _balance_use
             elif code == BUDGET_EXCEEDED_CODE:
                 # Whose budget is spent and its period, so the card can name them.
                 _budget = {
@@ -4600,6 +4718,7 @@ class ResponsesHandler:
                         reset_at=gate_reset_at(exc) if code in RESET_AT_CODES else None,
                         window=gate_window(exc) if code == WINDOW_ALLOWANCE_EXHAUSTED_CODE else None,
                         required_tier=gate_required_tier(exc) if code == MODEL_NOT_IN_TIER_CODE else None,
+                        balance_use=gate_balance_use(exc) if code in BALANCE_USE_CODES else None,
                         budget_scope=gate_budget_scope(exc) if code == BUDGET_EXCEEDED_CODE else None,
                         budget_period=gate_budget_period(exc) if code == BUDGET_EXCEEDED_CODE else None,
                         budget_model=gate_budget_model(exc) if code == BUDGET_EXCEEDED_CODE else None,

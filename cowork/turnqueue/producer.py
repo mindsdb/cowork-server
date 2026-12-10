@@ -15,7 +15,7 @@ import time
 import uuid
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple
+from typing import Any, TYPE_CHECKING, NamedTuple
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -23,10 +23,13 @@ from redis.exceptions import RedisError
 
 from cowork.build_info import KEY_ANTON_VERSION, account_ids, build_trace_metadata, surface
 from cowork.handlers.turn_errors import (
+    BALANCE_USE_CODES,
     BUDGET_EXCEEDED_CODE,
     MODEL_NOT_IN_TIER_CODE,
     RESET_AT_CODES,
     WINDOW_ALLOWANCE_EXHAUSTED_CODE,
+    balance_off_message,
+    clean_balance_use,
     clean_budget_model,
     clean_budget_period,
     clean_budget_scope,
@@ -38,6 +41,7 @@ from cowork.handlers.turn_errors import (
 )
 from cowork.coding.reasoning import advertised_levels
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills, turn_skills_wire
+from cowork.services.user_progress import user_progress
 from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url
 from cowork.db.scoped import TenantScope, scope_for_identity
 from cowork.db.units import run_db
@@ -45,6 +49,7 @@ from cowork.services import decisions_proxy, product_permissions
 from cowork.services.connectors.custom_connectors import MemberTurnTemplate, member_turn_templates
 from cowork.services.connectors.notion_pages import describe_project_pages
 from cowork.services.connectors.specs._registry import registry
+from cowork.services.mindshub_teams import ZdrState
 from cowork.services.product_permissions import require_product_permission
 from cowork.turnqueue.auth_keys import (
     CUSTOM_GRANTS_ROUTE,
@@ -95,6 +100,8 @@ from cowork.turnqueue.redis_client import (
 from cowork.common.settings.app_settings import TurnQueueSettings, default_turn_minds_api_host
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from cowork.common.settings.user_settings import UserSettings
 
 logger = logging.getLogger(__name__)
@@ -264,9 +271,32 @@ def _new_correlation_id() -> str:
     return str(uuid.uuid4())
 
 
+def turn_coding_model(user_settings, org_id: str | None = None) -> str | None:
+    """None (the free model) unless ZDR blocks it; then the caller's resolved coding model when it
+    runs on MindsHub, else the first model ZDR allows. The org's last ZDR answer covers a saved list
+    that predates ZDR being turned on."""
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.common.settings.user_settings import Provider, UserSettings, _first_available_model
+    from cowork.services.mindshub_teams import recent_org_zdr_state
+    from cowork.services.mindshub_zdr import LAST_ZDR_ANSWER_MAX_AGE_S
+
+    if not isinstance(user_settings, UserSettings):
+        return None
+    blocked = user_settings._minds_zdr_blocked_ids()
+    zdr_on = bool(org_id) and recent_org_zdr_state(org_id, max_age_s=LAST_ZDR_ANSWER_MAX_AGE_S) is ZdrState.ON
+    if MINDS_FREE_MODEL not in blocked and not zdr_on:
+        return None
+    if getattr(user_settings, "resolved_coding_provider", None) is Provider.MINDS_CLOUD:
+        return user_settings.resolved_coding_model
+    skip = blocked | {MINDS_FREE_MODEL}
+    enabled = {m: en for m, en in user_settings._minds_enabled_map().items() if m not in skip}
+    return _first_available_model(enabled, skip)
+
+
 async def mint_llm_block(*, org_id: str | None, user_id: str | None,
                          correlation_id: str, settings: TurnQueueSettings,
-                         workspace_id: str | None = None, ttl_seconds: int | None = None) -> dict:
+                         workspace_id: str | None = None, ttl_seconds: int | None = None,
+                         coding_model: str | None = None) -> dict:
     """Mint a short-TTL MindsHub turn key and build the job's `llm` block.
 
     The mint call is authenticated with the internal shared secret
@@ -285,16 +315,16 @@ async def mint_llm_block(*, org_id: str | None, user_id: str | None,
         ttl_seconds=ttl_seconds or settings.turn_key_lifetime_seconds, settings=settings,
         workspace_id=workspace_id,
     )
-    return _build_llm_block(api_key, settings)
+    return _build_llm_block(api_key, settings, coding_model)
 
 
-def _build_llm_block(api_key: str, settings: TurnQueueSettings) -> dict:
+def _build_llm_block(api_key: str, settings: TurnQueueSettings, user_coding_model: str | None = None) -> dict:
     base_url = settings.minds_base_url or minds_chat_base_url(default_turn_minds_api_host())
     block = {"provider": "minds-cloud", "api_key": api_key, "base_url": base_url}
-    # Must be a MINDS alias (the pod runs on minds-cloud). Default to the
-    # free-bucket model: a fresh org has no wallet balance, so premium 402s.
+    # Must be a MINDS alias (the pod runs on minds-cloud). The deployment override wins, then the
+    # caller's resolved coding model, then the free-bucket model. Anton also summarizes on it.
     from cowork.common.settings.app_settings import MINDS_FREE_MODEL
-    coding_model = settings.minds_coding_model or MINDS_FREE_MODEL
+    coding_model = settings.minds_coding_model or user_coding_model or MINDS_FREE_MODEL
     if coding_model:
         block["coding_model"] = coding_model
     return block
@@ -314,7 +344,7 @@ class TurnLlm(NamedTuple):
 
 async def mint_turn_llm(
     *, org_id: str | None, user_id: str | None, correlation_id: str, settings: TurnQueueSettings,
-    workspace_id: str | None = None,
+    workspace_id: str | None = None, coding_model: str | None = None,
 ) -> TurnLlm:
     """Mint a turn's key for its lifetime and build the job's `llm` block.
 
@@ -330,7 +360,7 @@ async def mint_turn_llm(
         workspace_id=workspace_id,
     )
     return TurnLlm(
-        block=_build_llm_block(minted.key, settings),
+        block=_build_llm_block(minted.key, settings, coding_model),
         turn_key_id=minted.prefix if settings.needs_turn_key_id else None,
         ttl_seconds=minted.ttl_seconds,
     )
@@ -466,6 +496,12 @@ async def _oauth_block_and_connector_key(*, org_id: str | None, user_id: str | N
         others = [c for c in connections if c.get("engine") not in mcp_engines]
         return ({**oauth_connections, "connections": others} if others else None), None
     return oauth_connections, connector_key
+
+
+def _connection_count(block: Any) -> int:
+    """How many connections a turn block lists (``{"connections": [...]}``), 0 for none."""
+    connections = block.get("connections") if isinstance(block, dict) else None
+    return len(connections) if isinstance(connections, list) else 0
 
 
 def _connectors_block(oauth_connections: dict | None, project_name: str | None = None) -> dict | None:
@@ -1298,9 +1334,12 @@ _SLOW_SCOPE_MS = 1000
 
 
 async def _scoped_browser_block(
-    *, scope, conversation_id: str, turn_key: str, project_id: str | None,
+    *, scope, conversation_id: str, turn_key: str, project_id: str | None, zdr_on: bool | None = None,
 ) -> dict | None:
     """The job's browser block, or None when the turn gets no browser.
+
+    *zdr_on*: the handler's ZDR answer; None reads it with the turn key when the
+    browser would ask Jev on MindsHub, which ZDR rules out.
 
     Wherever the web has a router, every turn's key is scoped with it before
     the job is queued, since the router turns a key it hasn't scoped away and
@@ -1321,9 +1360,14 @@ async def _scoped_browser_block(
     router = browser.router_url()
     if not router or not turn_key:
         return None
+    from cowork.services.mindshub_zdr import browser_zdr_on
+
+    user_settings = await run_on_unit_threads(partial(get_user_settings, scope))
+    if zdr_on is None:
+        zdr_on = await browser_zdr_on(scope=scope, settings=user_settings, turn_key=turn_key)
     config = browser.turn_block(
-        await run_on_unit_threads(partial(get_user_settings, scope)),
-        user_id=scope.user_id, conversation_id=conversation_id, project_id=project_id,
+        user_settings,
+        user_id=scope.user_id, conversation_id=conversation_id, project_id=project_id, zdr_on=zdr_on,
     )
     started = time.monotonic()
     try:
@@ -1420,7 +1464,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                                 host_tools: list[dict] | None = None,
                                 ui_locale: str | None = None,
                                 reasoning_effort: str | None = None,
-                                memory_off: bool = False):
+                                memory_off: bool = False,
+                                zdr: ZdrState | None = None,
+                                note_zdr: Callable[[ZdrState], None] | None = None):
     """Mint, enqueue, then yield this turn's replies as (kind, data) tuples.
 
     Yields turn_delta / turn_step / turn_memory in arrival order and ends with
@@ -1466,7 +1512,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     this field drops it and keeps mounting the person's global tier, which
     anton reads straight off disk unaffected by whether `memory` above
     carries project slots: the controller change has to ship first, or a
-    memory-off turn still gets the old global mount."""
+    memory-off turn still gets the old global mount.
+    `zdr` is the caller's ZDR state when the handler already has it; None reads it here.
+    `note_zdr` is handed the state the turn ran with, for its push."""
     settings = TurnQueueSettings()
     scope = scope_for_identity(org_id=org_id, user_id=user_id)
     try:
@@ -1525,7 +1573,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
             # turn-key mint is known here and revoked rather than left live.
             llm_result, oauth_result = await asyncio.gather(
                 mint_turn_llm(org_id=org_id, user_id=user_id, correlation_id=corr, settings=settings,
-                              workspace_id=workspace_id),
+                              workspace_id=workspace_id, coding_model=turn_coding_model(user_settings, org_id)),
                 oauth_connections_coro,
                 return_exceptions=True,
             )
@@ -1608,6 +1656,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     browser_block = await _scoped_browser_block(
         scope=scope, conversation_id=conversation_id, turn_key=llm_block.get("api_key", ""),
         project_id=workspace.project_id if workspace is not None else None,
+        zdr_on=None if zdr is None else zdr is not ZdrState.OFF,
     )
     browser_block = await _admit_decisions_proxy(
         r, browser_block, turn_key=llm_block.get("api_key", ""), turn_key_ttl_seconds=key_ttl_seconds,
@@ -1640,9 +1689,35 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     turn_settings = await run_on_unit_threads(partial(get_user_settings, scope))
     jev_decisions = getattr(turn_settings, "jev_decisions_enabled", True) is not False
     jev_classify = getattr(turn_settings, "jev_classify_enabled", True) is not False
+    # Under ZDR MindsHub refuses Jev and drops native web search, so the pod neither checks
+    # completion nor classifies with Jev, and its scratchpad has no web_search(). Read even with Jev off.
+    if zdr is None:
+        from cowork.services.mindshub_zdr import zdr_state_for
+
+        try:
+            zdr = await zdr_state_for(scope=scope, settings=turn_settings, turn_key=llm_block.get("api_key", ""))
+        except Exception:
+            logger.warning("Could not read ZDR for the remote turn", exc_info=True)
+            zdr = ZdrState.UNKNOWN
+    if note_zdr is not None:
+        note_zdr(zdr)
+    # Unknown counts as on: it only skips Jev and the browser's MindsHub steps.
+    zdr_on = zdr is not ZdrState.OFF
+    jev_decisions = jev_decisions and not zdr_on
+    jev_classify = jev_classify and not zdr_on
     # Chart blocks, inline artifacts and widgets (ENG-4684): the cowork UI
     # draws them, so on unless the agent setting turned them off (ENG-4904).
     inline_visuals = getattr(turn_settings, "inline_visuals", True) is not False
+    # "Suggest next steps" (ENG-5349): on unless the agent setting turned it off.
+    proactive_mode = getattr(turn_settings, "proactive_mode", True) is not False
+    # With it on, what the person has done so far: one DB unit, plus the
+    # connections this turn already listed. The plan needs the person's own
+    # MindsHub token, which a queued turn does not hold, so it is left out.
+    progress = await user_progress(
+        scope, conversation_id,
+        connectors_total=sum(_connection_count(block) for block in (
+            oauth_connections, datasource_block, custom_api_connections, custom_mcp_block)),
+    ) if proactive_mode else {}
     # A key shorter than the time-limited window comes from an auth that
     # refused that window (auth_keys._request_turn_key), so the turn runs
     # untimed: no "Keep going" ask the key couldn't outlive.
@@ -1659,6 +1734,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               "interactive": interactive,
               # The runner owns this reporting tool. Only an actual scheduled
               # turn gets excluded labels. Its connector blocks stay filtered.
+              **({"scheduled": True} if scheduled and not interactive else {}),
               **({"scheduled_excluded_connectors": [
                   {"engine": connection["engine"], "name": connection["name"]} for connection in disabled
               ]} if scheduled and disabled and not interactive else {}),
@@ -1668,6 +1744,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # The pod teaches inline charts and widgets only with a JSON true;
               # an older pod ignores the key.
               "inline_visuals": inline_visuals,
+              # An older pod ignores the key.
+              "proactive_mode": proactive_mode,
+              **({"user_progress": progress} if progress else {}),
               **({"connector_drafts": True} if offer_connector_drafts else {}),
               # The pod asks the app's preview to check its edits only when
               # this is a real true, and only an interactive turn keeps the
@@ -1684,6 +1763,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # Jev: the pod's scratchpad then has no classify(). A controller
               # that predates the field drops it, and the pod keeps it on.
               "jev_classify": jev_classify,
+              # False when ZDR is known on: the pod's scratchpad then has no web_search().
+              # A controller that doesn't relay it yet, or an older pod, keeps the helper.
+              "web_search": zdr is not ZdrState.ON,
               # The app's language (ENG-4149), read by anton's TurnRequestV1.
               # Absent without one. scratchpad-controller relays it to the pod
               # (mindsdb/scratchpad-controller#124, which merges first).
@@ -1914,6 +1996,8 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                         # own code only, like the budget fields.
                         window = clean_plan_window(data.pop("window", None))
                         required_tier = clean_required_tier(data.pop("required_tier", None))
+                        # "off" when balance use beyond the plan is off; inert until the worker sends it.
+                        balance_use = clean_balance_use(data.pop("balance_use", None))
                         code, message = remote_turn_error(data.get("error"), budget_scope, budget_period, budget_model)
                         data = {**data, "code": code, "message": message}
                         reset_at = _remote_reset_at(code=code, value=data.pop("reset_at", None))
@@ -1929,6 +2013,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                             data["window"] = window
                         if code == MODEL_NOT_IN_TIER_CODE and required_tier is not None:
                             data["required_tier"] = required_tier
+                        if code in BALANCE_USE_CODES and balance_use is not None:
+                            data["balance_use"] = balance_use
+                            data["message"] = balance_off_message(code, window, reset_at)
                         logger.warning(
                             "Remote turn failed conversation=%s correlation_id=%s error_type=%s error_code=%s",
                             conversation_id, corr, remote_error_label(error=data.get("error")), code,
