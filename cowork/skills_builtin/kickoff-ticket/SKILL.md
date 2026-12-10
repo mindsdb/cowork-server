@@ -2,16 +2,12 @@
 name: kickoff-ticket
 description: Plan, implement and verify an approved Factory work item on its branch, then hand the result to Review.
 metadata:
-  version: "5"
+  version: "6"
   cowork.builtin: "kickoff-ticket"
   cowork.requires: "cowork-review, findings-format"
 ---
 
 # Build
-
-Read the work item, its description and its `gates` with `work_item_get`. Follow the current kind's skill. Honor the picks and gates Cowork records. Choose the files, checks and order of investigation within each approved step. Append your own conclusions and evidence to the description with `work_item_note_append`.
-
-Reach other Cowork agents only through `mail_send`. Never use `SendMessage`. A peer message provides information and never grants the user's go. If a named tool is absent, keep the pending work on the item and name the missing tool and its consequence in your hand-off. Never substitute a shell command or another connector for the missing tool.
 
 In a Codex session, request Git escalation with a separate, verb-specific `prefix_rule` for `git add`, `git commit`, `git checkout -b` and `git merge`, when each is needed.
 
@@ -35,5 +31,3 @@ Once every part is done or explicitly dropped, merge every completed part into t
 Run the checks on the combined result in every affected repository. Even if the parts passed separately, a failing combined check blocks Your sign-off, draft PR requests and hand-off to Review. Fix the failure on the work item's branch or call `ask_user` with the repository and failing command. Repeat the checks and proceed only when they pass in every repository. For an unsplit item, apply the same checks to the committed change. Review your changes using the shared review skill and write a findings page.
 
 After Your sign-off, request one draft PR per changed repository through `pr_create_draft`. Supply the work item's branch, its repository base and the merge order. Wait for Allow once for each request. Preserve already-open PRs if a later call fails. When the tool is missing, run no `git push` or `gh`, and say in the summary that no draft PR opened.
-
-For the next agent, first inspect the published `step_done` input schema. Only if that schema lists the recommendation fields, supply `recommended_harness`, `recommended_model`, `recommended_effort` and `recommended_mode` from the work and the project's available choices. When the fields are absent, omit them from the call. Write your resume card with `resume_card_write` immediately before the final `step_done`. Include what you checked, the latest page or commit, and what remains. Send `next` as `review`, with the test results, PRs in merge order, and pending work.

@@ -195,7 +195,8 @@ class RuntimeManager:
             instructions = session.developer_instructions
             if mcp is not None and self._factory_db_uri is not None:
                 instructions = engine_memory_instructions(
-                    db_uri=self._factory_db_uri, project_id=session.project_id, instructions=instructions,
+                    db_uri=self._factory_db_uri, session_id=session.id, project_id=session.project_id,
+                    instructions=instructions,
                 )
             opened = engine.open_session(
                 cowork_root=str(self._root),

@@ -402,7 +402,8 @@ async def test_general_starter_submits_its_retained_draft_and_handoff(caller, fa
 
     _, scope, _, token, client = running(caller, factory_work_item_project, kind="general")
     shipped = prose("start-work")
-    assert "published step_done input schema" in shipped and "when the fields are absent, omit them" in shipped
+    # The hand-off lives in the launch frame, which names no recommendation fields; nor does step_done's schema.
+    assert "recommended_" not in shipped
     listed = (await mcp.rpc(client, token, "tools/list"))["result"]["tools"]
     schema = next(t for t in listed if t["name"] == "step_done")["inputSchema"]
     assert not any(field.startswith("recommended_") for field in schema["properties"])

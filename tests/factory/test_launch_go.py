@@ -44,6 +44,7 @@ from cowork.factory.go_records import GoPick, record_go
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.kind_of_work import seed_kind_of_work
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
+from cowork.factory.launch_frame import agent_frame
 from cowork.factory.library import write_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import AskRow, FactoryClaudeHookState, FactoryHostedExit, FactoryHostedTab, FactoryWorkItemRow
@@ -205,8 +206,10 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "sideload_locked": False,
         }
         memory = answer["memory_md"]
+        # The agent's frame opens memory.md, before every memory slot.
+        assert memory.startswith(start_work_frame(store) + "\n\n")
         order = [
-            "Sam, staff engineer", "Always run the tests before a commit.", "# Project Memory",
+            "You are Start work on work item", "Sam, staff engineer", "Always run the tests before a commit.", "# Project Memory",
             "Never touch the vendored folder.", "The sync job retries three times.",
         ]
         assert [memory.index(line) for line in order] == sorted(memory.index(line) for line in order)
@@ -355,11 +358,28 @@ async def test_a_check_without_a_readable_version_field_is_refused_and_marks_not
     assert_nothing_used(store)
 
 
-async def test_memory_md_is_empty_without_memory_files(store):
+def start_work_frame(store: Store) -> str:
+    item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
+    return agent_frame(item=item, flow_agent="start_work", harness="claude_code")
+
+
+async def test_memory_md_holds_the_frame_alone_without_memory_files(store):
     recorded_go(store)
     async with _client() as client:
         response = await check(client, session_id=_session())
-    assert response.status_code == 200 and response.json()["memory_md"] == ""
+    assert response.status_code == 200
+    assert response.json()["memory_md"] == start_work_frame(store)
+    assert "cowork-factory:start-work" in start_work_frame(store)
+
+
+async def test_memory_md_holds_the_frame_alone_with_memory_off(store, stored_memory_enabled):
+    plant_memory(store)
+    stored_memory_enabled("false")
+    recorded_go(store)
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+    assert response.status_code == 200
+    assert response.json()["memory_md"] == start_work_frame(store)
 
 
 @pytest.mark.parametrize("case", ["no_ask", "no_go", "not_next_agent", "not_now"])
@@ -413,6 +433,8 @@ async def test_only_the_coordinators_go_launches_on_no_work_item(store, flow_age
         assert (response.json()["flow_agent"], response.json()["work_item_id"]) == (
             flow_agent, store.work_item_id if on_work_item else None,
         )
+        # The coordinator has no stops, so its memory.md carries no frame.
+        assert ("You are " in response.json()["memory_md"]) == (flow_agent != "coordinator")
     else:
         assert (response.status_code, response.json()) == (409, {"detail": "go_unsupported"})
         assert_nothing_used(store)
