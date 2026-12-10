@@ -1,6 +1,7 @@
 """Factory stores a worktree location on this computer and keeps each Project's choice separate."""
 
 import json
+import os
 from uuid import uuid4
 
 import pytest
@@ -74,10 +75,23 @@ def test_refused_pick_and_missing_root(client, factory_home, factory_work_item_p
     folder = tmp_path / "chosen"
     folder.mkdir()
     assert write(client, url, folder).status_code == 200
-    refused = write(client, url, factory_home.home)
-    assert refused.status_code == 422
-    assert refused.json()["detail"]["code"] == "worktrees_folder_private"
-    assert client.get(url).json()["folder"] == str(folder)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".git").mkdir()
+    refused_picks = [
+        (factory_home.home, "worktrees_folder_private"),
+        (checkout, "worktrees_folder_git"),
+        (tmp_path / "missing", "worktrees_folder_unwritable"),
+    ]
+    readonly = tmp_path / "read-only"
+    readonly.mkdir(mode=0o555)
+    if not os.access(readonly, os.W_OK):
+        refused_picks.append((readonly, "worktrees_folder_unwritable"))
+    for picked, reason in refused_picks:
+        refused = write(client, url, picked)
+        assert refused.status_code == 422
+        assert refused.json()["detail"]["code"] == reason
+        assert client.get(url).json()["folder"] == str(folder)
     folder.rmdir()
     with pytest.raises(WorktreeRefused) as failure:
         effective_root(db_uri=factory_home.db_uri, owner="one", project_id=project)

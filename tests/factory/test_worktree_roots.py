@@ -116,3 +116,16 @@ def test_inspection_of_an_existing_namespace_preserves_its_permissions_and_conte
     (root / "workspaces").touch()
     with pytest.raises(WorktreeFolderError):
         validate_pick(str(tmp_path))
+
+
+def test_pick_requires_ownership_even_when_the_directory_is_writable(tmp_path: Path, monkeypatch):
+    pick = tmp_path / "shared"
+    pick.mkdir(mode=0o777)
+    assert os.access(pick, os.W_OK)
+    # Model a different effective user without changing ownership on the host running the tests.
+    other = pick.stat().st_uid + 1
+    monkeypatch.setattr(os, "geteuid", lambda: other)
+    with pytest.raises(WorktreeFolderError) as refusal:
+        validate_pick(str(pick))
+    assert refusal.value.code == "worktrees_folder_unwritable"
+    assert not (pick / FACTORY_FOLDER).exists()
