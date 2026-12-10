@@ -1,5 +1,6 @@
 """Each open question on a findings page is one Inbox ask, and the user's Inbox answer goes back under it."""
 
+import uuid
 from datetime import UTC, datetime
 
 import pytest
@@ -215,6 +216,23 @@ def test_a_save_that_crossed_the_inbox_answer_gets_the_answer_written_back(
     assert list(open_by_key(factory_home, written.page_id)) == ["q2"]
 
 
+def test_an_editor_save_that_crossed_the_inbox_answer_gets_the_answer_written_back(
+    factory_home, write_report, library_api, handoff_held,
+):
+    written = write_report(markdown=page(*questions(2)))
+    q1 = open_by_key(factory_home, written.page_id)["q1"]
+    assert answer(library_api, q1.ask_id, "Both together.").status_code == 200
+    # The user's editor opened version 1, before the answer, and saves on top of it.
+    saved = library_api.post(f"{PAGES}/{written.page_id}/versions", headers=WINDOW, json={
+        "base_version": 1, "body_markdown": page(*questions(2), above=1), "save_id": str(uuid.uuid4()),
+    })
+    assert saved.status_code == 201
+    assert (saved.json()["version"], saved.json()["concurrent_with"]) == (3, 2)
+    assert version_actors(factory_home, written.page_id) == [(1, "session", None), (2, "user", 1), (3, "user", 1), (4, "user", 3)]
+    assert "- [q1] Question 1?\n  **Answer (user):** Both together.\n- [q2]" in head_markdown(factory_home, written.page_id)
+    assert list(open_by_key(factory_home, written.page_id)) == ["q2"]
+
+
 def test_a_later_version_that_drops_an_answer_line_opens_a_new_ask(factory_home, write_report, library_api, handoff_held):
     written = write_report(markdown=page(*questions(2)))
     q1 = open_by_key(factory_home, written.page_id)["q1"]
@@ -337,7 +355,7 @@ def test_a_restore_based_before_the_answer_gets_no_write_back(factory_home, writ
     q1 = open_by_key(factory_home, written.page_id)["q1"]
     assert answer(library_api, q1.ask_id, "Both together.").status_code == 200
     # The window showed version 1, and the user restores it on top of it: the restore is the user's own choice.
-    library.restore_page_version(db_uri=factory_home.db_uri, owner_user_id="owner", page_id=written.page_id, version=1, base_version=1)
+    library.restore_page_version(db_uri=factory_home.db_uri, owner_user_id="owner", page_id=written.page_id, version=1, base_version=1, restore_id=str(uuid.uuid4()))
     assert stored_page(factory_home, written.page_id).head_version == 3
     assert "Answer (user)" not in head_markdown(factory_home, written.page_id)
     reopened = open_by_key(factory_home, written.page_id)["q1"]
@@ -348,7 +366,7 @@ def test_a_restore_that_drops_a_key_withdraws_its_ask(factory_home, write_report
     written = write_report(markdown=page("- [q1] Question 1?"))
     write_report(markdown=page(*questions(2)), page_id=written.page_id, base_version=1)
     q2 = open_by_key(factory_home, written.page_id)["q2"]
-    library.restore_page_version(db_uri=factory_home.db_uri, owner_user_id="owner", page_id=written.page_id, version=1, base_version=2)
+    library.restore_page_version(db_uri=factory_home.db_uri, owner_user_id="owner", page_id=written.page_id, version=1, base_version=2, restore_id=str(uuid.uuid4()))
     row, = [row for row in asks(factory_home, written.page_id) if row.ask_id == q2.ask_id]
     assert row.state == "withdrawn"
     assert list(open_by_key(factory_home, written.page_id)) == ["q1"]

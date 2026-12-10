@@ -46,6 +46,16 @@ def test_the_mirrored_values():
     assert dict(contract.RECORDS_DELETE_REFUSAL_STATUS) == {"agent_running": 409, "unknown_agent": 404}
     assert contract.RECORDS_DELETE_CLEANUP_FAILED == "records_delete_cleanup_failed"
     assert contract.ERROR_CODE_HEADER == "X-MindsHub-Error-Code"
+    assert get_args(contract.SaveRefusal) == (
+        "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
+        "too_large", "store_busy", "disk_full",
+    )
+
+
+def test_every_save_refusal_has_its_status():
+    from cowork.factory.library_routes import _SAVE_REFUSALS
+
+    assert set(_SAVE_REFUSALS) == set(get_args(contract.SaveRefusal))
 
 
 def test_the_account_roots_own_code_root_is_the_mirrored_coding_folder(tmp_path, monkeypatch):
@@ -207,6 +217,18 @@ def test_the_tray_literals_and_bodies():
         tray_contracts.TrayDelivery.model_validate({"result": "written", "entered_at": "2026-12-06T09:00:04"})
 
 
+def test_the_agent_rows_tools_cause_keeps_its_name_and_type():
+    """cowork's Agents list reads ``tools_cause`` beside ``watch_cause`` off each row. A renamed or dropped
+    field would read as null, so an agent that started without Cowork's tools would show none of the warning."""
+    from cowork.factory.session_state import SessionRow, ToolsCause
+
+    field = SessionRow.model_fields["tools_cause"]
+    assert (field.annotation, field.default) == (ToolsCause | None, None)
+    assert get_args(ToolsCause) == ("sideload_flags",)
+    assert field.alias is None and field.serialization_alias is None
+    assert list(SessionRow.model_fields).index("tools_cause") == list(SessionRow.model_fields).index("watch_cause") + 1
+
+
 def test_end_agents_window_routes_serve_the_mirrored_paths():
     """The close check and the keep route answer at the contract's paths, under the factory's mount."""
     from fastapi.routing import APIRoute
@@ -220,6 +242,30 @@ def test_end_agents_window_routes_serve_the_mirrored_paths():
     }
     assert (contract.SESSION_CLOSE_CHECK_PATH, "GET") in served
     assert (contract.SESSION_CLOSE_KEEP_PATH, "POST") in served
+
+
+def test_the_anton_ask_wire_values():
+    """cowork's Inbox answer, More time and Stop of an Anton agent send
+    each of these, as its paired contract test reads them from here."""
+    from fastapi.routing import APIRoute
+
+    from cowork.api.v1.endpoints.responses import CancelRequest
+    from cowork.factory.anton_asks import MORE_TIME_SECONDS
+    from cowork.server import create_app
+    from cowork.streaming.turn_observers import ANSWER_SOURCE_HEADER, ANSWER_SOURCE_INBOX, ASK_USER_EXTENDED_EVENT
+
+    assert (ANSWER_SOURCE_HEADER, ANSWER_SOURCE_INBOX) == ("X-Cowork-Answer-Source", "inbox")
+    assert ASK_USER_EXTENDED_EVENT == "response.ask_user_extended"
+    assert MORE_TIME_SECONDS == 300
+    assert contract.ASK_MORE_TIME_PATH == "/api/v1/factory/asks/{ask_id}/more-time"
+    # A renamed field would be dropped from cowork's body, and Stop would cancel whatever turn runs.
+    assert "expected_run_id" in CancelRequest.model_fields
+    served = {
+        (route.path, method)
+        for route in create_app().routes if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert (contract.ASK_MORE_TIME_PATH, "POST") in served
 
 
 def test_the_redirect_bodies():
@@ -332,7 +378,7 @@ def test_the_launch_routes_and_codes():
     assert get_args(contract.LaunchFailedReason) == (
         "go_check_unanswered", "start_line_refused", "model_refused", "effort_refused", "permission_mode_refused",
         "agent_writes_code", "branch_missing", "worktree_failed", "port_name_reserved", "tokens_failed", "config_unreadable",
-        "files_failed", "spawn_failed",
+        "files_failed", "spawn_failed", "sideload_unconfirmed",
     )
     assert get_args(contract.PermissionModeFlag) == (
         "default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions",
@@ -345,6 +391,9 @@ def test_the_launch_routes_and_codes():
     assert contract.PLUGIN_SKILLS_MAX == 32
     assert (contract.SESSION_TOKENS_FILE, contract.MCP_TOKEN_KEY) == ("tokens.json", "mcp")
     assert contract.COWORK_MCP_SERVER == "cowork"
+    assert contract.SESSION_FOLDER_ENV == "COWORK_SESSION_FOLDER"
+    assert contract.SIDELOAD_PATH == "/api/v1/factory/sideload"
+    assert get_args(contract.CoworkTools) == ("flags", "local_entry", "none")
     assert contract.COWORK_WRITE_TOOLS == ("pr_create_draft", "linear_issue_create")
     assert contract.OTLP_PATH == "/api/v1/factory/otlp"
     assert get_args(contract.TelemetryChoice) == ("cowork", "user_exporter")
@@ -364,12 +413,16 @@ def test_the_launch_bodies():
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "model",
         "effort", "ultracode", "mode", "permission_mode", "start_line", "memory_md", "plugin_skills",
+        "sideload_locked",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown"]
     assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
     assert list(contract.HostedTabSpawned.model_fields) == [
         "harness_session_id", "pid", "cwd", "worktree", "extra_dirs", "resume_effort", "permission_pick",
+        "cowork_tools",
     ]
+    assert contract.HostedTabSpawned.model_fields["cowork_tools"].is_required()
+    assert list(contract.SideloadAnswer.model_fields) == ["sideload_locked", "project_folder"]
     assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid"]
     assert list(contract.HostedTabVisibility.model_fields) == ["tab_open"]
     assert list(contract.SessionEndRequest.model_fields) == ["ask_ids"]
@@ -410,7 +463,7 @@ def test_the_relaunch_bodies():
     assert list(contract.RelaunchAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness_session_id", "cwd", "worktree",
         "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
-        "permission_mode", "conversation_empty", "memory_md", "plugin_skills", "tab_open", "ports",
+        "permission_mode", "conversation_empty", "memory_md", "plugin_skills", "tab_open", "ports", "sideload_locked",
     ]
     assert contract.RelaunchAnswer.model_fields["conversation_empty"].annotation is bool
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,
@@ -420,7 +473,7 @@ def test_the_relaunch_bodies():
         "harness_session_id": "3b2f6a9e-1c44-4d5e-9e8a-6f0b2a1c7d55", "cwd": "/work", "worktree": None,
         "extra_dirs": [], "model": None, "effort": None, "ultracode": False, "resume_effort": "xhigh",
         "resume_model": None, "permission_pick": None, "permission_mode": None, "conversation_empty": False, "memory_md": "",
-        "plugin_skills": [], "tab_open": True,
+        "plugin_skills": [], "tab_open": True, "sideload_locked": False,
     }
     assert contract.RelaunchAnswer.model_validate(answer).resume_effort == "xhigh"
     for field, value in (("harness_session_id", "not-a-session-id"), ("resume_effort", "ultrathink")):
@@ -447,6 +500,7 @@ def test_the_relaunch_routes_are_served_at_the_mirrored_paths():
     }
     assert (contract.HOSTED_TABS_RESTORABLE_PATH, "GET") in served
     assert (contract.HOSTED_TAB_RELAUNCH_PATH, "POST") in served
+    assert (contract.SIDELOAD_PATH, "GET") in served
 
 
 def test_the_coordinator_values():
@@ -492,8 +546,10 @@ def test_every_relayed_hook_carries_its_relays_start():
     the PostToolBatch body it cuts to these fields included. A value that
     isn't an aware ISO 8601 time reads as unknown and costs nothing."""
     assert "started_at" in hook_inputs.HookInput.model_fields
+    # ``transcript_path`` comes with every hook input's fields. The relay's cut leaves it out, so it reads None.
     assert sorted(hook_inputs.PostToolBatch.model_fields) == [
         "agent_id", "agent_type", "cwd", "hook_event_name", "permission_mode", "prompt_id", "session_id", "started_at",
+        "transcript_path",
     ]
     body = {"session_id": "conversation", "hook_event_name": "Stop", "last_assistant_message": ""}
     relayed = hook_inputs.HOOK_INPUT.validate_python({**body, "started_at": "2026-12-06T09:00:04.900Z"})
@@ -557,7 +613,7 @@ def _go_answer(**fields):
         "session_id": "9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20", "launch_seq": 1, "name": "coord-auth",
         "flow_agent": "coordinator", "work_item_id": None, "harness": "claude_code", "launch_mode": "own_login",
         "model": None, "effort": None, "ultracode": False, "mode": "manual", "permission_mode": "default",
-        "start_line": "Coordinate.", "memory_md": "", "plugin_skills": [], **fields,
+        "start_line": "Coordinate.", "memory_md": "", "plugin_skills": [], "sideload_locked": False, **fields,
     }
 
 
@@ -678,6 +734,7 @@ def _answer_fields() -> dict:
         "session_id": "9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20", "launch_seq": 1, "name": "start", "flow_agent": "start_work",
         "work_item_id": "wi_1", "harness": "claude_code", "launch_mode": "own_login", "model": None, "effort": None,
         "ultracode": False, "mode": "manual", "permission_mode": None, "start_line": "Start", "memory_md": "",
+        "sideload_locked": False,
     }
 
 

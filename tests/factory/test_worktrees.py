@@ -2283,3 +2283,27 @@ def test_a_reader_uses_the_work_items_branch_only_where_the_branch_step_made_it(
             SimpleNamespace(resource_id="web", base_branch="staging", kind="worktree")]
     assert worktrees_module._same_selection(rows, item)
     assert not worktrees_module._same_selection([*rows[:1], SimpleNamespace(resource_id="web", base_branch="feat/x", kind="worktree")], item)
+
+
+@pytest.mark.parametrize("worktree_id", [
+    "wt_1/../wt_2",
+    "wt_" + "0" * 31,
+    "wt_" + "A" * 32,
+    "wt_0x" + "0" * 30,
+    "wt_" + "0" * 31 + " ",
+    "WT_" + "0" * 32,
+    "0" * 32,
+])
+def test_a_worktree_id_that_isnt_a_written_key_is_missing(worktree_id, monkeypatch):
+    """The route refuses any id ``_new_public_id`` couldn't have written before it reads a row."""
+    monkeypatch.setattr(worktree_routes, "_owner", lambda: "owner")
+    answer = worktree_routes.remove(worktree_id, db_uri="sqlite:///unused.db")
+    assert answer.status_code == 404
+    assert b"worktree_not_found" in answer.body
+
+
+def test_a_written_worktree_id_is_its_own_key():
+    for _ in range(50):
+        worktree_id = worktrees_module._new_public_id()
+        assert worktrees_module.worktree_key(worktree_id) == worktree_id
+    assert worktrees_module.worktree_key("wt_" + "0" * 32) == "wt_" + "0" * 32

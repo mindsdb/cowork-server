@@ -56,7 +56,7 @@ async def _spawn(client, session_id, folders, *, seq=None):
     return await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=headers, json={
         "harness_session_id": CONVERSATION, "pid": 1234, "cwd": folders[0]["path"],
         "worktree": folders[0]["worktree_id"], "extra_dirs": [entry["path"] for entry in folders[1:]],
-        "resume_effort": None, "permission_pick": None,
+        "resume_effort": None, "permission_pick": None, "cowork_tools": "flags",
     })
 
 

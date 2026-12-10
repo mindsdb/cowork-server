@@ -1134,7 +1134,12 @@ class PageBlobRow(FactoryModel, table=True):
 
 class PageVersionRow(FactoryModel, table=True):
     __tablename__ = "page_versions"
-    __table_args__ = (sa.CheckConstraint("version >= 1", name="ck_page_version_positive"),)
+    __table_args__ = (
+        sa.CheckConstraint("version >= 1", name="ck_page_version_positive"),
+        sa.Index(
+            "ux_page_versions_save_id", "page_id", "save_id", unique=True, sqlite_where=sa.text("save_id IS NOT NULL"),
+        ),
+    )
 
     page_id: str = Field(foreign_key="library_pages.page_id", primary_key=True)
     version: int = Field(primary_key=True)
@@ -1144,6 +1149,11 @@ class PageVersionRow(FactoryModel, table=True):
     summary: str | None = None
     restored_from: int | None = None
     created_at: datetime = Field(sa_type=UTCDateTime)
+    #: The id the window gave a save from its editor or a restore, so the
+    #: same save or restore sent again answers with this version
+    #: (``save_page_version``, ``restore_page_version``). None for every other
+    #: version.
+    save_id: str | None = None
 
 
 class LibraryTrayNoteRow(FactoryModel, table=True):
