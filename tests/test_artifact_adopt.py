@@ -404,8 +404,13 @@ async def test_undecodable_names_reach_the_answer_escaped(tmp_path, org_id, crea
     project, path, conversation = _setup(tmp_path, org_id)
     folder = stage(path, conversation, "alpha-1a2b3c4d", {"index.html": b"a"},
                    meta=metadata("alpha-1a2b3c4d", name="Alpha"))
-    with open(os.fsencode(folder) + b"/bad\xff.txt", "wb") as handle:
-        handle.write(b"x")
+    try:
+        with open(os.fsencode(folder) + b"/bad\xff.txt", "wb") as handle:
+            handle.write(b"x")
+    except OSError as exc:
+        if exc.errno != errno.EILSEQ:
+            raise
+        pytest.skip("this file system refuses file names that are not UTF-8")
     stage(path, conversation, "beta-2b3c4d5e", {"index.html": b"b"},
           meta=metadata("beta-2b3c4d5e", name="Beta\udc80"))
 
