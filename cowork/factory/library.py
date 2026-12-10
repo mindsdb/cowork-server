@@ -293,6 +293,11 @@ class LibraryFolder(NamedTuple):
         """Whether this folder is in a project's own Library folder, which the user picked."""
         return self.fixed > 0
 
+    def picked_folder(self) -> Path | None:
+        """The project's own Library folder this folder is in, the deepest of
+        the folders Cowork never makes, or None in the store's Library folder."""
+        return self.base.joinpath(*self.names[:self.fixed]) if self.picked else None
+
     def below(self, *names: str) -> "LibraryFolder":
         return self._replace(names=(*self.names, *names))
 
@@ -1680,15 +1685,21 @@ def _refuse_a_file_the_save_cannot_write(
     file whose mode alone is read-only doesn't refuse: the publish replaces it
     as it replaces any file, for an agent's save too. A folder that doesn't
     exist yet is checked at the nearest folder above it, where the publish
-    creates it.
+    creates it, up to the project's own Library folder, which Cowork never
+    makes. When that folder is away, as on a drive the user unplugged, the
+    publish can't write yet, so nothing above it is checked: the save keeps
+    its version as a pending write, as an agent's save does, and the file
+    catches up once the folder is back.
 
     A save writes its body twice: the commit writes it into the store, and
     the publish writes it to a temporary file in that folder. When the store
     and the folder share a disk, less free space there than twice ``size``
     plus ``_SAVE_DISK_MARGIN_BYTES`` refuses with ``disk_full``. On two disks,
-    either one with less than ``size`` plus the margin refuses. A failure
-    that comes after these checks keeps the version, and the file catches up
-    as ``publish_pending_page`` says.
+    either one with less than ``size`` plus the margin refuses. While the
+    project's own Library folder is away, only the store's disk is checked,
+    for ``size`` plus the margin. A failure that comes after these checks
+    keeps the version, and the file catches up as ``publish_pending_page``
+    says.
     """
     try:
         location = _location(session=session, db_uri=db_uri, page=page)
@@ -1712,16 +1723,21 @@ def _refuse_a_file_the_save_cannot_write(
         raise LibraryError("page_file_link")
     if info is not None and not stat.S_ISREG(info.st_mode):
         raise LibraryError("page_file_unreadable")
+    store = _database_file(db_uri=db_uri).parent
+    picked = location.folder.picked_folder()
     folder = path.parent
-    while folder != folder.parent and not os.path.isdir(folder):
+    while folder != picked and folder != folder.parent and not os.path.isdir(folder):
         folder = folder.parent
+    if folder == picked and not os.path.isdir(folder):
+        # The project's own Library folder is away, and the publish waits for it.
+        _refuse_without_room(folder=store, needed=size)
+        return
     file_locked = info is not None and _unreplaceable(info=info)
     # An append-only folder takes a new file, so a folder the publish creates
     # below it is fine, but no rename inside it succeeds.
     folder_locked = folder == path.parent and bool(getattr(os.stat(folder), "st_flags", 0) & _UNREPLACEABLE_FLAGS)
     if file_locked or folder_locked or not os.access(folder, os.W_OK):
         raise LibraryError("page_file_read_only")
-    store = _database_file(db_uri=db_uri).parent
     if _on_one_disk(first=folder, second=store):
         _refuse_without_room(folder=folder, needed=2 * size)
     else:

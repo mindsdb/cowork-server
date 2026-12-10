@@ -604,6 +604,65 @@ async def test_a_save_while_the_projects_own_folder_is_unplugged_waits_and_publi
     assert _versions(home=watched_home, page_id=page_id) == [(1, "user"), (2, "user")]
 
 
+@POSIX_ONLY
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes a read-only folder")
+@pytest.mark.parametrize("write", ["save", "restore"])
+@pytest.mark.parametrize("disk", ["read_only_mount_folder", "room_for_one_copy"])
+def test_a_save_while_the_projects_own_folder_is_unplugged_checks_no_folder_above_it(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch, write, disk,
+):
+    """The project's own Library folder sits on a drive the user unplugged,
+    and the system removed the drive's mount point, so the nearest folder
+    that exists is the one that held the mount, as ``/Volumes``. The publish
+    never writes there, since Cowork never makes the project's own folder,
+    so the window's save and restore keep their version as a pending write,
+    as an agent's save does. They do so when that folder is read-only, as
+    ``/Volumes`` is to the user, and when its disk, the store's, holds room
+    for the store's copy of the body but not for a second one."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    mounts = tmp_path / "Volumes"
+    drive = mounts / "Work SSD"
+    folder = drive / "Team notes"
+    folder.mkdir(parents=True)
+    _set_folder(db_uri=db_uri, project_id=project, folder=folder)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+    if write == "restore":
+        _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown="# Second\n")
+    body = b"# Second\n" if write == "save" else b"# First\n"
+    real_usage = library.shutil.disk_usage
+
+    def one_copy_free(path):
+        return real_usage(path)._replace(free=len(body) + library._SAVE_DISK_MARGIN_BYTES + len(body) // 2)
+
+    unplugged = drive.rename(tmp_path / "Work SSD, unplugged")
+    if disk == "read_only_mount_folder":
+        mounts.chmod(0o555)
+    try:
+        with monkeypatch.context() as patch:
+            if disk == "room_for_one_copy":
+                patch.setattr(library.shutil, "disk_usage", one_copy_free)
+            if write == "save":
+                saved = _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown="# Second\n")
+            else:
+                saved = library.restore_page_version(
+                    db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, version=1, base_version=2,
+                    restore_id=str(uuid4()),
+                )
+    finally:
+        mounts.chmod(0o755)
+
+    assert saved.version == (2 if write == "save" else 3)
+    assert _row(db_uri=db_uri, page_id=page_id).pending_version == saved.version
+    assert not drive.exists()
+
+    unplugged.rename(drive)
+    library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+
+    assert file.read_bytes() == body
+    assert _row(db_uri=db_uri, page_id=page_id).pending_version is None
+
+
 def test_the_tray_edit_step_join_finds_a_listed_page_at_depth_in_the_projects_own_folder(
     factory_home, factory_work_item_project, tmp_path,
 ):
