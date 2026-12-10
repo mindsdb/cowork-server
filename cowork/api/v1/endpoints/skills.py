@@ -17,7 +17,6 @@ from cowork.db.scoped import (
     get_tenant_scope,
 )
 from cowork.db.units import run_efs_unit
-from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS
 from cowork.models.skill import Skill, is_factory_skill
 from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.principal import Principal, caller_bearer, get_principal
@@ -48,6 +47,7 @@ from cowork.services.skill_adaptation import (
     adapt,
     adaptation_of,
     builtin_update,
+    is_builtin_as_shipped,
     keep_mine,
     reset,
 )
@@ -252,10 +252,10 @@ def _skill_response(
         # read-only, as a skill someone shares is where skills are personal.
         shared = shared or theirs
     adaptation = None
-    can_adapt = False
+    adaptable = False
     if visible.origin is SkillOrigin.OWN and not _builtins_immutable(access.session.scope):
         adaptation = _adaptation_view(service, skill)
-        can_adapt = can_change and visible.packaged and skill.name in FACTORY_SKILL_SLUGS
+        adaptable = can_change and _can_adapt(service, skill)
     audience = _org_access_fields(visible, viewer=viewer, rule=rule)
     return SkillResponse(
         id=visible.catalog_id,
@@ -305,7 +305,7 @@ def _skill_response(
         section=audience.section,
         owner=audience.owner,
         adaptation=adaptation,
-        can_adapt=can_adapt,
+        can_adapt=adaptable,
     )
 
 
@@ -320,6 +320,18 @@ def _adaptation_view(service: SkillService, skill: Skill) -> SkillAdaptationView
         logger.warning("Could not read a Factory skill's adaptation", extra={"error_type": type(exc).__name__})
         return None
     return None if adaptation is None else SkillAdaptationView.model_validate(adaptation, from_attributes=True)
+
+
+def _can_adapt(service: SkillService, skill: Skill) -> bool:
+    """Whether the caller can adapt ``skill``: the Factory built-in as shipped, apart from
+    the caller's own settings (skill_adaptation.is_builtin_as_shipped).
+    A package or store that can't be read offers no Adapt and is logged; Adapt itself re-reads
+    it strictly."""
+    try:
+        return is_builtin_as_shipped(service, skill)
+    except OSError as exc:
+        logger.warning("Could not read whether a Factory skill can be adapted", extra={"error_type": type(exc).__name__})
+        return False
 
 
 def _visible_to_others(

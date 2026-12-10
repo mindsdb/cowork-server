@@ -39,6 +39,7 @@ from cowork.services.skill_adaptation import (
     adapt,
     adaptation_of,
     already_replaces,
+    is_builtin_as_shipped,
     builtin_update,
     keep_mine,
     reset,
@@ -164,6 +165,55 @@ def test_a_change_to_one_built_in_flags_only_the_versions_made_from_it(package, 
     up_to_date = [cell for cell, state in others.items() if state == AdaptationState.UP_TO_DATE]
     assert len(up_to_date) == 40
     assert states[(AdaptedForm.COPY, "debug")] == states[(AdaptedForm.THIN, "debug")] == AdaptationState.UP_TO_DATE
+
+
+SETTINGS_ONLY = [{"enabled": False}, {"projects": ["auth"]}, {"enabled": False, "projects": ["auth"]}]
+
+
+@pytest.mark.parametrize("settings", SETTINGS_ONLY, ids=["turned-off", "linked", "both"])
+def test_a_built_in_changed_only_in_its_settings_is_still_the_built_in(package, desktop, settings):
+    """Turning a built-in off or linking it into a project rewrites its SKILL.md, so it is
+    no longer the packaged copy byte for byte, but it is no adaptation: no copy to flag, and
+    no Reset. It can still be adapted, and the settings carry over."""
+    service = seeded()
+    changed = service.update_skill(SLUG, **settings)
+    assert not service.is_packaged_skill(changed)
+
+    assert adaptation_of(service, changed) is None
+    assert is_builtin_as_shipped(service, changed)
+    with pytest.raises(AdaptationConflict, match=NOT_ADAPTED):
+        reset(service=service, slug=SLUG)
+    with pytest.raises(AdaptationConflict, match=NOT_ADAPTED):
+        keep_mine(service=service, slug=SLUG)
+
+    adapted = adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body=body_for(SLUG, AdaptedForm.COPY))
+    assert (adapted.enabled, adapted.projects) == (changed.enabled, changed.projects)
+    assert adaptation_of(service, adapted).state == AdaptationState.UP_TO_DATE
+    assert not is_builtin_as_shipped(service, adapted)
+
+
+def test_turning_every_built_in_off_flags_none_and_an_edit_still_flags(package, desktop):
+    """Both ways over all 21 names: each built-in turned off reads as no adaptation and can
+    be adapted; the same built-in with one word of its text changed reads as a copy."""
+    service = seeded()
+    for slug in sorted(FACTORY_SKILL_SLUGS):
+        service.update_skill(slug, enabled=False)
+    flagged = [slug for slug in FACTORY_SKILL_SLUGS if adaptation_of(service, service.get_skill(slug)) is not None]
+    assert flagged == []
+    assert all(is_builtin_as_shipped(service, service.get_skill(slug)) for slug in FACTORY_SKILL_SLUGS)
+
+    edited = service.update_skill(SLUG, description="My own description.")
+    assert adaptation_of(service, edited).state == AdaptationState.UPDATE_AVAILABLE
+    assert not is_builtin_as_shipped(service, edited)
+
+
+def test_a_built_in_with_an_extra_file_is_no_longer_the_built_in(package, desktop):
+    service = seeded()
+    service.update_skill(SLUG, enabled=False)
+    (service.root / SLUG / "notes.md").write_text("Mine.\n", encoding="utf-8")
+    skill = service.get_skill(SLUG)
+    assert adaptation_of(service, skill).state == AdaptationState.UPDATE_AVAILABLE
+    assert not is_builtin_as_shipped(service, skill)
 
 
 @pytest.mark.parametrize("form", list(AdaptedForm), ids=lambda form: form.value)
@@ -681,8 +731,15 @@ def test_deleting_an_adapted_skill_puts_the_built_in_back(api, package):
     assert not starting_texts(service).exists()
 
 
-def test_deleting_a_packaged_built_in_still_removes_it(api, package):
+@pytest.mark.parametrize("settings", [None, *SETTINGS_ONLY], ids=["packaged", "turned-off", "linked", "both"])
+def test_deleting_a_built_in_still_removes_it(api, package, settings):
+    """Today's delete for the built-in as shipped, its settings changed or not: the folder
+    goes, and no Reset puts it back."""
     service = seeded()
+    if settings is not None:
+        service.update_skill(SLUG, **settings)
+        listed = _listed(api)[SLUG]
+        assert listed["canAdapt"] is True and "adaptation" not in listed
     deleted = api.delete(f"{SKILLS}/{SLUG}", headers=WINDOW)
     assert deleted.status_code == 204, deleted.text
     assert not (service.root / SLUG).exists()
