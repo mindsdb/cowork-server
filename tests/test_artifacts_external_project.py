@@ -453,13 +453,15 @@ async def test_preview_mount_uses_the_adopted_project_for_its_backend(engine, tm
         assert scope == session.scope
         return fn(session)
 
-    def answers(*, project_root, slug, port, scope):
+    async def launch(root, *, project_root, scope, snapshot):
         assert project_root == folder.resolve()
-        assert (slug, port, scope) == ("summary", 12345, session.scope)
-        return True
+        assert root == snapshot.root
+        assert root.name == "summary"
+        assert scope == session.scope
+        return artifacts.BackendStatus(True, "launched", 23456)
 
     monkeypatch.setattr(routes, "run_db", query)
-    monkeypatch.setattr(artifacts, "_backend_answers", answers)
+    monkeypatch.setattr(artifacts, "_launch_backend_locked", launch)
     request = Request({"type": "http", "scheme": "http", "server": ("localhost", 8000),
                        "path": "/", "headers": [], "query_string": b""})
     result = await routes.preview_mount_endpoint(routes._PathBody(path=str(primary)), request, session.scope)
@@ -483,3 +485,138 @@ def test_adopted_preview_requires_a_registered_real_file(engine, tmp_path):
     plan = plan_scope_roots(session)
     assert _adopted_preview_file(str(outside), plan) is None
     assert _adopted_preview_file(str(base / "linked.html"), plan) is None
+
+
+async def test_adopted_preview_refuses_replaced_directory(engine, tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from cowork.api.v1.endpoints import artifacts as routes
+    from cowork.services import artifacts
+
+    project = tmp_path / "Sales QA"
+    project.mkdir()
+    session = _scoped(engine)
+    ProjectService(session).create_project("Sales report", path=project)
+    artifact = _artifacts_dir(project) / "report"
+    artifact.mkdir()
+    primary = artifact / "index.html"
+    primary.write_text("original")
+
+    async def query(fn, *, scope):
+        return fn(session)
+
+    monkeypatch.setattr(routes, "run_db", query)
+    request = Request({"type": "http", "path": "/", "headers": [], "query_string": b""})
+    mount = await routes.preview_mount_endpoint(routes._PathBody(path=str(primary)), request, session.scope)
+    token = mount["token"]
+    assert artifacts.preview_mount_for(token, scope=session.scope) is not None
+
+    artifact.rename(artifact.with_name("archived"))
+    artifact.mkdir()
+    primary.write_text("replacement")
+
+    with pytest.raises(HTTPException) as refused:
+        await routes.preview_asset(token, primary.name, request, session.scope)
+    assert refused.value.status_code == 404
+
+
+def test_adopted_preview_refuses_replacement_between_lookup_and_mount(engine, tmp_path):
+    from cowork.api.v1.endpoints.artifacts import _adopted_preview_file
+    from cowork.services.adopted_preview import PreviewSnapshot
+    from cowork.services.artifact_roots import plan_scope_roots
+
+    project = tmp_path / "Sales QA"
+    project.mkdir()
+    session = _scoped(engine)
+    ProjectService(session).create_project("Sales report", path=project)
+    artifact = _artifacts_dir(project) / "report"
+    artifact.mkdir()
+    primary = artifact / "index.html"
+    primary.write_text("original")
+    selection = _adopted_preview_file(str(primary), plan_scope_roots(session))
+    assert selection is not None
+
+    artifact.rename(artifact.with_name("archived"))
+    artifact.mkdir()
+    primary.write_text("replacement")
+    with pytest.raises(FileNotFoundError):
+        PreviewSnapshot.create(selection)
+
+
+async def test_adopted_preview_cold_starts_and_serves_over_proxy(engine, tmp_path, monkeypatch):
+    import asyncio
+    import socket
+    import sys
+
+    import httpx
+    from starlette.requests import Request
+    from anton.core.artifacts import backend_launcher
+    from cowork.api.v1.endpoints import artifacts as routes
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.services import artifacts, preview_proxy
+    from cowork.services import scratchpad_runtime
+    from cowork.desktop_sandbox import desktop_sandbox_on
+
+
+    project = tmp_path / "Existing Sales"
+    project.mkdir()
+    session = _scoped(engine)
+    ProjectService(session).create_project("Existing Sales", path=project)
+    folder = _artifacts_dir(project) / "report"
+    folder.mkdir()
+    entry = folder / "index.html"
+    entry.write_text("<html><body>Cold-start sales total 42</body></html>")
+    (folder / "requirements.txt").write_text("# Standard library only\n")
+    (folder / "backend.py").write_text(
+        "import argparse\n"
+        "from http.server import HTTPServer, SimpleHTTPRequestHandler\n"
+        "parser = argparse.ArgumentParser()\n"
+        "parser.add_argument('--port', type=int, required=True)\n"
+        "HTTPServer(('127.0.0.1', parser.parse_args().port), SimpleHTTPRequestHandler).serve_forever()\n"
+    )
+
+    async def query(fn, *, scope):
+        return fn(session)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    request = Request({"type": "http", "scheme": "http", "method": "GET", "path": "/",
+                       "server": ("localhost", 8000), "headers": [], "query_string": b""}, receive)
+    monkeypatch.setattr(routes, "run_db", query)
+    monkeypatch.setattr(scratchpad_runtime, "_pads", {})
+    monkeypatch.setattr(scratchpad_runtime, "_resolve_pad_settings",
+                        lambda: scratchpad_runtime._PadSettings(("", "", "", ""), ""))
+    monkeypatch.setenv("COWORK_DESKTOP_SANDBOX", "on")
+    get_app_settings.cache_clear()
+    if sys.platform in ("darwin", "win32"):
+        assert desktop_sandbox_on()
+    async with httpx.AsyncClient(trust_env=False) as client:
+        monkeypatch.setattr(preview_proxy, "get_proxy_client", lambda: client)
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            stale_port = reserved.getsockname()[1]
+            (folder / "metadata.json").write_text(f'{{"port": {stale_port}}}')
+            try:
+                result = await routes.preview_mount_endpoint(routes._PathBody(path=str(entry)), request, session.scope)
+                if not hasattr(backend_launcher, "BackendPreviewDirectory"):
+                    assert not result["backendRunning"]
+                    assert "Update Anton" in result["launchError"]
+                    return
+                assert result["backendRunning"], result["launchError"]
+                assert result["port"] != stale_port
+                response = await preview_proxy.proxy_artifact_request(result["token"], "", request, scope=session.scope)
+                assert response.status_code == 200
+                assert b"Cold-start sales total 42" in response.body
+                again = await routes.preview_mount_endpoint(routes._PathBody(path=str(entry)), request, session.scope)
+                assert again["port"] == result["port"]
+                folder.rename(folder.with_name("archived"))
+                folder.mkdir()
+                response = await preview_proxy.proxy_artifact_request(result["token"], "", request, scope=session.scope)
+                assert response.status_code == 404
+            finally:
+                process = artifacts._LAUNCHED_BACKENDS.get(str(project), {}).get("report", {}).get("proc")
+                artifacts.stop_project_backends(project)
+                if process is not None:
+                    await asyncio.wait_for(process.wait(), timeout=10)
+                get_app_settings.cache_clear()
