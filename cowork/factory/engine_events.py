@@ -44,9 +44,16 @@ def _launches():
     ).distinct()
 
 
+def serves_desktop_store(*, db_uri: str) -> bool:
+    """Whether this process may run the desktop's Code service for ``db_uri``: the store is the app's own database,
+    and the deployment neither runs org tenancy nor trusts identity headers
+    (``cowork.db.scoped.tenant_scope_required``)."""
+    return not tenant_scope_required() and db_uri == get_app_settings().database.uri
+
+
 def recover_on_start(*, db_uri: str) -> None:
     """Start Code's startup recovery even if no window has opened a Code view yet."""
-    if tenant_scope_required() or db_uri != get_app_settings().database.uri:
+    if not serves_desktop_store(db_uri=db_uri):
         return
     with read_transaction(db_uri=db_uri) as db:
         needed = db.exec(_launches().limit(1)).first() is not None

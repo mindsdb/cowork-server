@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from tests.support.coding.service_fakes import (
@@ -1715,7 +1715,7 @@ def test_factory_cancel_only_interrupts_its_original_engine_turn(tmp_path: Path,
 
     monkeypatch.setattr(coding, "_service", lambda: service)
     with pytest.raises(HTTPException) as refused:
-        coding.cancel(created.id, CancelTurnRequest(expected_turn_id="turn-1"))
+        coding.cancel(created.id, BackgroundTasks(), CancelTurnRequest(expected_turn_id="turn-1"))
     assert refused.value.status_code == 409
     assert engine.cancels == []
     assert not service._running[created.id].cancel_requested
@@ -1728,11 +1728,12 @@ def test_factory_cancel_only_interrupts_its_original_engine_turn(tmp_path: Path,
             raise RuntimeError("engine reply lost")
 
         monkeypatch.setattr(FakeSession, "cancel", interrupt_then_lose_reply)
-        with pytest.raises(HTTPException) as uncertain:
-            coding.cancel(created.id, request)
-        assert uncertain.value.status_code == 502
+        # The route answers its 502 as a response, so a background task it adds still runs.
+        uncertain = coding.cancel(created.id, BackgroundTasks(), request)
+        assert (uncertain.status_code, uncertain.body) == (
+            502, b'{"detail":"The engine cancellation could not be confirmed"}')
     else:
-        coding.cancel(created.id, request)
+        coding.cancel(created.id, BackgroundTasks(), request)
     wait_for_status(service, created.id, SessionStatus.cancelled)
     assert engine.cancels == ["turn-2"]
     assert created.id not in service._maintenance

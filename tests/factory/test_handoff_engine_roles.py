@@ -12,7 +12,7 @@ import pytest
 from sqlmodel import Session, col, create_engine, delete, select
 
 from cowork.coding.contracts import (
-    ModeTurnRequest, PermissionMode, SessionCreateRequest, SessionStatus, TaskWorkspace, WorkspaceKind, WorkspaceMode,
+    PermissionMode, SessionCreateRequest, SessionStatus, TaskWorkspace, WorkspaceKind, WorkspaceMode,
 )
 from cowork.coding.engines.codex_config import prepare_launch, task_private_rules
 from cowork.coding.project_models import ProjectCommand, RepositoryResource
@@ -35,6 +35,7 @@ from cowork.factory.worktrees import AgentFolders
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
 from tests.factory import test_engine_launch
+from tests.factory.engine_plan_steps import approve_plan, open_plan, wait_for_build
 from tests.factory.test_handoff_answers import _answer, _branch_start, _gate, _only_card, _release, _start_item
 from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, WINDOW
 from tests.factory.test_start_box import START
@@ -603,27 +604,27 @@ async def test_build_runs_in_the_project_mode_its_ask_showed(
         session_id, prepared, go = await _go(client, card)
         assert go.status_code == 200, go.text
         task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
-    workspace = Path(task.workspace_path)
-    assert [Path(entry["path"]) for entry in prepared["worktrees"]] == [workspace]
-    assert (task.task_mode, task.permission_mode.value) == ("plan", runs)
-    planned = engine.configs[-1]
-    assert (planned.task_mode, planned.permission_mode.value) == ("plan", runs)
-    assert planned.network_access is False
-    # Its branch's folder is in Cowork's own storage, which the macOS sandbox keeps the task out of unless it
-    # holds the branch. Holding it, the task writes there in every mode that writes, and reads it in Read only.
-    _, writable = task_private_rules(planned, workspace)
-    assert (workspace in map(Path, writable)) is (runs != "read_only")
-    prepare_launch(planned, workspace, "http://127.0.0.1:9", platform="darwin")
-    if runs == "full_access":
-        # After the plan go, Full access runs with no sandbox, so the build still reaches the network.
-        await asyncio.to_thread(service.submit_mode_turn, session_id, ModeTurnRequest(
-            prompt="Build the plan", task_mode="build", expected_event_count=task.event_count,
-        ), CREDS)
-        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
-        built = engine.configs[-1]
-        assert (built.task_mode, built.permission_mode) == ("build", PermissionMode.full_access)
-        launch = prepare_launch(built, Path(task.workspace_path), "http://127.0.0.1:9")
-        assert launch.sandbox_policy == {"type": "dangerFullAccess"}
+        workspace = Path(task.workspace_path)
+        assert [Path(entry["path"]) for entry in prepared["worktrees"]] == [workspace]
+        assert (task.task_mode, task.permission_mode.value) == ("plan", runs)
+        planned = engine.configs[-1]
+        assert (planned.task_mode, planned.permission_mode.value) == ("plan", runs)
+        assert planned.network_access is False
+        # Its branch's folder is in Cowork's own storage, which the macOS sandbox keeps the task out of unless it
+        # holds the branch. Holding it, the task writes there in every mode that writes, and reads it in Read only.
+        _, writable = task_private_rules(planned, workspace)
+        assert (workspace in map(Path, writable)) is (runs != "read_only")
+        prepare_launch(planned, workspace, "http://127.0.0.1:9", platform="darwin")
+        if runs == "full_access":
+            # After the plan go, Full access runs with no sandbox, so the build still reaches the network.
+            plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service,
+                                           session_id=session_id, flow_agent="build")
+            assert (await approve_plan(client, plan)).status_code == 200
+            await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
+            built = engine.configs[-1]
+            assert (built.task_mode, built.permission_mode) == ("build", PermissionMode.full_access)
+            launch = prepare_launch(built, Path(task.workspace_path), "http://127.0.0.1:9")
+            assert launch.sandbox_policy == {"type": "dangerFullAccess"}
 
 
 async def test_a_project_mode_changed_before_the_click_refuses_the_go(

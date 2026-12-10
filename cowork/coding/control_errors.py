@@ -25,7 +25,16 @@ class CardNoLongerPending(KeyError):
 
 
 class UnconfirmedCancellation(RuntimeError):
-    """The local turn accepted its cancellation but delivery could not be confirmed."""
+    """The local turn accepted its cancellation but delivery could not be confirmed.
+
+    ``turn_ended_under_stop`` is the flag a confirmed Stop reports
+    (``cowork.coding.service_turns.StoppedTurn``), so the cancel route still
+    reconciles a Factory writer after its 502 (``cowork.api.v1.endpoints.coding.cancel``).
+    """
+
+    def __init__(self, message: str, *, turn_ended_under_stop: bool) -> None:
+        super().__init__(message)
+        self.turn_ended_under_stop = turn_ended_under_stop
 
 
 class ModelDiscoveryAuthenticationError(RuntimeError):

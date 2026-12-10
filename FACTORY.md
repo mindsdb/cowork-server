@@ -491,7 +491,7 @@ Four files outside `cowork/factory/` carry this work:
 
 ## Agent hand-offs
 
-The current agent calls the Factory MCP tool `step_done`. A call with only `agent_step` updates the work item's progress. A summary and an explicit `next` open a hand-off. Pass `next: null` after the final agent. For sign-off, pass `agent_step: "sign_off"` with a summary and omit `next`. The result names the ask in `gate_ask_id`. The agent reads its sign-off decision through `work_item_get`.
+The current agent calls the Factory MCP tool `step_done`. A call with only `agent_step` updates the work item's progress. A summary and an explicit `next` open a hand-off. Pass `next: null` after the final agent. For sign-off, pass `agent_step: "sign_off"` with a summary and omit `next`. A Codex writer's `step_done` on its plan step with a summary and no `next` opens its Plan ask, the go on that ask sends its build turn, and Code refuses a mode turn to build until the go. The result names the ask in `gate_ask_id`. The agent reads its sign-off decision through `work_item_get`.
 
 The window can open a hand-off with `POST /api/v1/factory/work-items/{id}/gate`. An agent that subsequently reports its summary updates that opening. A window answer includes the displayed `opened_seq`. Start records the picks and start line for that opening. For Build or Debug, a successful branch creation precedes the recorded approval. The launcher retrieves the approval from `GET /api/v1/factory/work-items/{id}/launch-opening`. A hosted launch reserves it during setup and advances the work item when the desktop registers the process. A failed setup can reopen the same proposal. Closing a tab keeps its agent running. Ending the agent before its hand-off opens a recovery card.
 
