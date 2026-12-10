@@ -1,6 +1,5 @@
 """Read Factory launch memory from the owning Cowork project."""
 
-import logging
 from pathlib import Path
 from uuid import UUID
 
@@ -17,8 +16,6 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.harnesses.memory.adapter import BaseMemoryAdapter
 from cowork.harnesses.memory.registry import MemorySlot
 from cowork.services.projects import ProjectNotFoundError, ProjectService
-
-logger = logging.getLogger(__name__)
 
 
 class FactoryLaunchMemory(BaseMemoryAdapter):
@@ -68,7 +65,5 @@ def engine_memory_instructions(
     with read_transaction(db_uri=db_uri) as session:
         frame = _engine_frame(session=session, session_id=session_id)
         path = memory_project_path(session=session, project_id=project_id) if project_id else None
-    # The frame alone: the rest holds the user's own rules, which stay out of the log.
-    logger.debug("Factory engine session %s opens with this frame:\n%s", session_id, frame)
     memory = FactoryLaunchMemory().compose(project_path=path)
     return with_frame(frame, instructions, memory, MEMORY_PROPOSAL_INSTRUCTION)
