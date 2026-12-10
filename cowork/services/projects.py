@@ -996,6 +996,33 @@ class ProjectService:
         rows = self.session.exec(self.session.select(FactoryProjectLibraryFolder)).all()
         return overlaps_a_folder(folder=path, folders=(Path(row.folder) for row in rows))
 
+    def _republish_library_pages_in_the_store(self, project_id: UUID) -> None:
+        """Mark each Factory Library page Cowork made in the project's own
+        Library folder as waiting for its publish, before the delete's
+        cascade takes the folder's row. Each such page then has its file in
+        the store's Library folder again, where a page copied at the folder's
+        Save still has its file from before the Save. The mark makes the next
+        open, list or start write the head there
+        (`cowork.factory.library.publish_pending_page`), where the
+        outside-change check would keep that older file as an `external`
+        version on top of the head. A page listed from the folder fits no
+        place in the store, so the Library leaves it out instead."""
+        from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow
+
+        if (
+            not self.session.has_table(FactoryProjectLibraryFolder)
+            or self.session.get(FactoryProjectLibraryFolder, project_id) is None
+        ):
+            return
+        pages = self.session.select(LibraryPageRow).where(
+            LibraryPageRow.project_id == str(project_id),
+            LibraryPageRow.file_origin == "cowork",
+            LibraryPageRow.head_version > 0,
+        )
+        for page in self.session.exec(pages).all():
+            page.pending_version = page.head_version
+            self.session.add(page)
+
     def _adopt_project_dir(self, base: str, path: Path) -> tuple[str, Path]:
         """Take a folder the user already has, creating nothing.
 
@@ -1534,6 +1561,7 @@ class ProjectService:
                     self.session.add(general)
             if before_commit is not None:
                 before_commit()
+            self._republish_library_pages_in_the_store(project_id)
             self.session.delete(project)
             from cowork.factory.models import KindOfWorkRow, MemoryFolderRow
 

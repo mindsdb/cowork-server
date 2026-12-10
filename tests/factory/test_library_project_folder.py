@@ -769,6 +769,71 @@ def test_a_running_watch_goes_on_past_an_edit_of_a_page_whose_folder_row_went(wa
     assert file.read_bytes() == b"edited after the project went"
 
 
+def _delete_project(*, db_uri: str, project_id: str) -> None:
+    """Delete the project as the window's delete does. The cascade of its
+    row takes the project's Library folder row."""
+    from sqlmodel import Session, SQLModel
+
+    from cowork.db import session as db_session
+    from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+    from cowork.services.projects import ProjectService
+
+    engine = db_session.get_engine(db_uri)
+    # The tables of the app's rows a delete of a project reads, such as its conversations.
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        assert ProjectService(ScopedSession(session, LOCAL_SCOPE)).delete_project(UUID(project_id))
+
+
+@pytest.mark.parametrize("check", ["open", "list", "start", "save"])
+def test_a_page_cowork_copied_into_the_projects_own_folder_keeps_its_head_after_a_delete_of_the_project(
+    factory_home, factory_work_item_project, tmp_path, check,
+):
+    """A delete of the project takes its folder row, so each page Cowork
+    made has its file in the store's Library folder again, where a page
+    copied at the folder's Save still has its file from before the Save. The
+    next open, list, start or save writes the page's head there, and keeps
+    no version of that older file as an edit made outside Cowork."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project, body=b"# v1\n")
+    path = _row(db_uri=db_uri, page_id=page_id).path
+    in_store = library.store_library_folder(db_uri=db_uri) / project / path
+    folder = tmp_path / "Team notes"
+    folder.mkdir()
+    _set_folder(db_uri=db_uri, project_id=project, folder=folder)
+    assert _copy(factory_home=factory_home, project_id=project, folder=folder) == 1
+    library.save_page_version(
+        db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, base_version=1, markdown="# v2\n", summary=None,
+        save_id=str(uuid4()),
+    )
+    assert ((folder / path).read_bytes(), in_store.read_bytes()) == (b"# v2\n", b"# v1\n")
+
+    _delete_project(db_uri=db_uri, project_id=project)
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM factory_project_library_folders") == [(0,)]
+    if check == "open":
+        library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+    elif check == "list":
+        library.list_pages(db_uri=db_uri, owner_user_id=OWNER, project_id=project)
+    elif check == "start":
+        library.recover_pending_pages(db_uri=db_uri)
+        library.capture_outside_edits(db_uri=db_uri)
+    else:
+        library.save_page_version(
+            db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, base_version=2, markdown="# v3\n", summary=None,
+            save_id=str(uuid4()),
+        )
+
+    head = b"# v3\n" if check == "save" else b"# v2\n"
+    assert in_store.read_bytes() == head
+    assert [version[:2] for version in _versions(factory_home=factory_home, page_id=page_id)] == (
+        [(1, "user"), (2, "user"), (3, "user")] if check == "save" else [(1, "user"), (2, "user")]
+    )
+    assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id).body_markdown == head.decode()
+    assert _row(db_uri=db_uri, page_id=page_id).pending_version is None
+    assert (folder / path).read_bytes() == b"# v2\n"
+
+
 def _past_retention() -> datetime:
     return datetime.now(UTC) + TRASH_RETENTION + timedelta(days=1)
 
