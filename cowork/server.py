@@ -806,6 +806,14 @@ async def lifespan(app: FastAPI):
             post_reaped_run_notices(recovery_session, [run.id for run in executed])
         finally:
             recovery_session.close()
+        from cowork.services.connectors.teams.delivery import forget_interrupted_deliveries, resume_owed_deliveries
+
+        if interrupted := forget_interrupted_deliveries():
+            logger.warning("Teams deliveries a stop interrupted are unknown",
+                           extra={"event": "teams_deliveries_unknown", "count": interrupted})
+        if owed := resume_owed_deliveries():
+            logger.info("Posting Teams deliveries a stop left unstarted",
+                        extra={"event": "teams_deliveries_resumed", "count": owed})
     except Exception:
         logger.exception("scheduled-run boot recovery failed (non-fatal)")
     clock.begin("model_map_warm")
@@ -1026,6 +1034,9 @@ async def lifespan(app: FastAPI):
             # As before the gather: a failed wait for the closes ends the teardown.
             raise closes
         await app.state.channel_adapters.shutdown()
+        teams_bot = getattr(app.state, "teams_bot", None)
+        if teams_bot is not None:
+            await teams_bot.aclose()
         close_cached_coding_service()
         shutdown_launched_backends()
         await close_scratchpads()
@@ -1627,6 +1638,12 @@ def create_app() -> FastAPI:
         app.include_router(router, prefix=V1_PREFIX + prefix, tags=tags, dependencies=V1_DEPENDENCIES)
 
     _install_channels(app, channel_webhook_paths)
+
+    # The Teams connector's internal routes, called only by the recording proxy and signed by it, so
+    # they join the paths the bearer and identity layers skip.
+    from cowork.api.v1.endpoints.connectors.teams import install_teams_routes
+
+    install_teams_routes(app, channel_webhook_paths)
 
     # ENG-2094: every route must declare a Permission (require(...)) so a
     # walker can tell "open on purpose" from "someone forgot the line" — see
