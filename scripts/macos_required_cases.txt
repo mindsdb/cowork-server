@@ -16,3 +16,9 @@ tests/test_coding_private_state.py::test_codex_writes_an_extra_folder_unless_its
 tests/test_coding_private_state.py::test_codex_writes_an_extra_folder_unless_its_name_holds_a_character_save_refuses[notes ] 2026]
 tests/test_coding_private_state.py::test_codex_writes_an_extra_folder_unless_its_name_holds_a_character_save_refuses[notes {draft} (v2) - what's next! ^ & $ # % ~ \\ 2026]
 tests/factory/test_library_folder.py::test_a_project_never_adopts_a_folder_inside_a_library_folder_spelled_in_another_case
+tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[the-notes-by-macos-var-spelling]
+tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[the-data-folder-in-another-case]
+tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[another-projects-folder-in-another-case]
+tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[a-different-file-at-that-path-in-another-case]
+tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[a-folder-named-with-an-accent-picked-in-nfd]
+tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[look-after-a-case-only-rename-of-the-folder]

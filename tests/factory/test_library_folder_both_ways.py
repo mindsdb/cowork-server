@@ -1,0 +1,1090 @@
+"""Both ways for a project's own Library folder (ENG-5308).
+
+The refusals and the walk's filters decide for the person, so this table
+builds realistic folders in ``tmp_path`` and runs each one through the real
+routes: PATCH library-folder and POST its listing with the window's proof,
+POST and DELETE on the Library's pages, and the Trash's purge. Each row that
+must be refused sits beside a row that must be taken, and each entry the walk
+must skip sits beside one it must list. One run counts the wrong refusals and
+the missed ones together, and the bar is zero of each.
+
+Each row records what the head did as the ``outcome`` property, which
+``--junitxml`` keeps, so the PR's table reads its head column from a run.
+factory-m0 has no library-folder route and answers 404 there, so only the
+purge rows compare with it: its purge deletes a page's file, and the head
+keeps the file of a page listed from the person's folder byte for byte.
+
+A row named "scaled" monkeypatches its limit small. It keeps the same
+boundary, limit + 1 beside exactly the limit, at a size a unit test builds.
+"""
+
+import errno
+import hashlib
+import os
+import shutil
+import sys
+import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Literal, NamedTuple, get_args
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from httpx import Response
+from sqlmodel import Session
+
+from cowork.db import session as db_session
+from cowork.factory import library_folder, library_purge
+from cowork.factory.contract import (
+    FACTORY_LIBRARY_PAGES_PATH,
+    LIBRARY_FOLDER_FILE_LIMIT,
+    LIBRARY_MAX_BODY_BYTES,
+    LIBRARY_WATCH_ENTRY_LIMIT,
+    LibraryFolderRefusal,
+)
+from cowork.factory.library_contracts import TRASH_RETENTION, path_key
+from cowork.factory.library_folder import LibraryFolderRefused
+from cowork.models.project import Project
+from cowork.services.artifact_files import MAX_PATH_PARTS
+from tests.factory.conftest import FactoryHome
+from tests.factory.test_library_folder import (
+    NFD_NAME,
+    PERMISSION_BITS,
+    POSIX_ONLY,
+    _add_project,
+    _cowork_named,
+    _look,
+    _pages,
+    _path,
+    _real,
+    _save,
+    _store_file,
+    folder_api,  # noqa: F401  (a fixture)
+)
+from tests.factory.test_library_project_folder import _put, _row
+from tests.factory.test_library_watcher import _configured
+
+#: What a row may end in: a refusal's code, or what the head did instead.
+Outcome = LibraryFolderRefusal | Literal[
+    # A Save or a listing that took the folder.
+    "allow",
+    # A listing that found the folder over a limit and listed nothing.
+    "over_limit",
+    # An entry the walk listed as a page, skipped, or left as the project's own page.
+    "list", "skip", "own",
+    # A purge that kept the page's file, or removed it.
+    "keep", "remove",
+    # A watcher that watches every page folder, or stopped exactly the one past its limit.
+    "watched", "stop_one_folder", "stop_more",
+    # A worktrees folder pick refused for a project's Library folder.
+    "worktrees_folder_library",
+]
+
+DROPBOX = Path("Library", "CloudStorage", "Dropbox")
+ICLOUD_DRIVE = Path("Library", "Mobile Documents", "com~apple~CloudDocs")
+#: A repository of notes a person keeps in ~/Projects, which no project uses.
+NOTES = {
+    "README.md": b"# Pat's notes\n",
+    "areas/eng/2026/Q4 review/Login flake.md": b"# Login flake\n\nRetry the token refresh.\n",
+    "people/Sam.md": b"# Sam\n\n1:1 notes.\n",
+}
+#: The note a team committed, in the same bytes as the base fixture's purge row.
+COMMITTED = b"# Q4 planning\n\nWhat the team committed to.\n"
+#: The entry limit the "scaled" rows run.
+SCALED_ENTRY_LIMIT = 50
+#: A writable folder on a volume other than the one that holds ``tmp_path``,
+#: such as a mounted disk image, for the row that saves a folder there.
+OTHER_VOLUME_VAR = "COWORK_TEST_OTHER_VOLUME"
+#: Where the person picks the folder for new worktrees, in Settings › Factory › Work.
+WORKTREES_FOLDER_PATH = "/api/v1/factory/worktrees-folder"
+
+
+@dataclass(frozen=True)
+class Scene:
+    """One row's world. ``user`` is the person's home folder, which holds
+    Cowork's data folder (``store.home``) as ~ holds ~/.cowork. In
+    ~/Projects are alpha's own folder ``app`` and the project ``work``'s,
+    each a repository with a remote, and ``notes``, a repository of notes no
+    project uses. The project ``team`` keeps its Library in a Dropbox folder."""
+
+    api: TestClient
+    store: FactoryHome
+    project_id: str
+    user: Path
+    monkeypatch: pytest.MonkeyPatch
+    request: pytest.FixtureRequest
+
+    @property
+    def projects(self) -> Path:
+        return self.user / "Projects"
+
+    @property
+    def notes(self) -> Path:
+        return self.projects / "notes"
+
+    @property
+    def team_notes(self) -> Path:
+        return self.user / DROPBOX / "Team Notes"
+
+
+class Seen(NamedTuple):
+    """What a row's run saw: the outcome, and beside it what it found with what it must find."""
+
+    outcome: Outcome
+    got: object = None
+    want: object = None
+
+
+@dataclass(frozen=True)
+class Row:
+    """One case: its id, what it must end in, and how it runs."""
+
+    case: str
+    must: Outcome
+    run: Callable[[Scene], Seen]
+
+
+@dataclass(frozen=True)
+class Pick:
+    """One Save: the folder the person picked and the project it is for, with
+    the fields a refusal must carry beside its code and the files a taken
+    folder's listing must add."""
+
+    folder: Path | str
+    project_id: str | None = None
+    project_name: str | None = None
+    limit: int | None = None
+    path: str | None = None
+    listed: tuple[str, ...] = ()
+
+
+# --- Building a person's folders ---------------------------------------------
+
+
+def _repository(folder: Path, *, remote: str, files: dict[str, bytes]) -> Path:
+    """A git repository as a person keeps one: ``.git`` with a remote, and ``files``."""
+    _put(folder=folder, path=".git/HEAD", body=b"ref: refs/heads/main\n")
+    _put(folder=folder, path=".git/config", body=(
+        f'[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = git@example.test:{remote}.git\n'
+    ).encode())
+    for path, body in files.items():
+        _put(folder=folder, path=path, body=body)
+    return folder
+
+
+def _move_project(*, db_uri: str, project_id: str, path: Path) -> None:
+    with Session(db_session.get_engine(db_uri)) as session:
+        project = session.get(Project, UUID(project_id))
+        project.path = str(path)
+        session.add(project)
+        session.commit()
+
+
+def _lock(scene: Scene, folder: Path, mode: int) -> None:
+    """Set ``folder``'s permission bits until the row ends."""
+    folder.chmod(mode)
+    scene.request.addfinalizer(lambda: folder.chmod(0o755))
+
+
+def _case_insensitive(scene: Scene) -> None:
+    probe = scene.user / "Case Probe"
+    probe.mkdir()
+    try:
+        if not (scene.user / "case probe").exists():
+            pytest.skip("needs a case-insensitive volume, as APFS is by default")
+    finally:
+        probe.rmdir()
+
+
+def _normalization_insensitive(scene: Scene) -> None:
+    probe = scene.user / unicodedata.normalize("NFC", "Probe é")
+    probe.mkdir()
+    try:
+        if not (scene.user / unicodedata.normalize("NFD", "Probe é")).exists():
+            pytest.skip("needs a volume that opens a name in NFC and in NFD as one, as APFS does")
+    finally:
+        probe.rmdir()
+
+
+@pytest.fixture
+def scene(folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch, request) -> Scene:  # noqa: F811
+    db_uri = factory_home.db_uri
+    projects = tmp_path / "Projects"
+    app = _repository(projects / "app", remote="team/app", files={
+        "README.md": b"# App\n", "docs/architecture.md": b"# Architecture\n", "src/main.py": b"print('app')\n",
+    })
+    _move_project(db_uri=db_uri, project_id=factory_work_item_project, path=app)
+    work = _repository(projects / "work", remote="team/work", files={"docs/onboarding.md": b"# Onboarding\n"})
+    _add_project(db_uri=db_uri, name="work", path=work)
+    _repository(projects / "notes", remote="pat/notes", files=NOTES)
+    team_notes = tmp_path / DROPBOX / "Team Notes"
+    _put(folder=team_notes, path="standups/2026-12-08.md", body=b"# Standup\n")
+    team = _add_project(db_uri=db_uri, name="team", path=factory_home.home / "projects" / "team")
+    assert _save(folder_api, project_id=team, folder=team_notes).status_code == 200
+    return Scene(
+        api=folder_api, store=factory_home, project_id=factory_work_item_project, user=tmp_path,
+        monkeypatch=monkeypatch, request=request,
+    )
+
+
+# --- Running a Save or a listing ---------------------------------------------
+
+
+def _setting(scene: Scene, *, project_id: str) -> str | None:
+    return scene.api.get(_path(project_id=project_id)).json()["folder"]
+
+
+def _listed_keys(scene: Scene, *, project_id: str) -> frozenset[str]:
+    """The ``path_key`` of each page a listing added for the project."""
+    pages = _pages(db_uri=scene.store.db_uri, project_id=project_id)
+    return frozenset(path_key(path=path) for path, page in pages.items() if page.file_origin == "folder")
+
+
+def _answered(scene: Scene, *, response: Response, project_id: str, before: str | None, pick: Pick) -> Seen:
+    if response.status_code == 409:
+        refused = LibraryFolderRefused.model_validate(response.json()["detail"])
+        # Every refusal leaves the setting as it was.
+        assert _setting(scene, project_id=project_id) == before
+        want = LibraryFolderRefused(
+            error=refused.error, project_name=pick.project_name, limit=pick.limit, path=pick.path,
+        )
+        return Seen(refused.error, got=refused, want=want)
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    if answer["over_limit"] is not None:
+        return Seen("over_limit", got=(answer["over_limit"], answer["listed"]), want=("markdown_files", 0))
+    got = (answer["folder"], _listed_keys(scene, project_id=project_id))
+    return Seen("allow", got=got, want=(_real(Path(pick.folder)), frozenset(path_key(path=p) for p in pick.listed)))
+
+
+def _saved(scene: Scene, pick: Pick) -> Seen:
+    project_id = pick.project_id or scene.project_id
+    before = _setting(scene, project_id=project_id)
+    response = _save(scene.api, project_id=project_id, folder=pick.folder)
+    return _answered(scene, response=response, project_id=project_id, before=before, pick=pick)
+
+
+def _save_row(build: Callable[[Scene], Pick]) -> Callable[[Scene], Seen]:
+    return lambda scene: _saved(scene, build(scene))
+
+
+def _looked(change: Callable[[Scene], Pick]) -> Callable[[Scene], Seen]:
+    """Save the notes repository, let the person ``change`` it, then "Look for new files"."""
+    def run(scene: Scene) -> Seen:
+        assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
+        pick = change(scene)
+        before = _setting(scene, project_id=scene.project_id)
+        response = _look(scene.api, project_id=scene.project_id)
+        return _answered(scene, response=response, project_id=scene.project_id, before=before, pick=pick)
+    return run
+
+
+def _source_page(scene: Scene, *, project_id: str, title: str, markdown: str) -> tuple[str, str]:
+    """Add a source page through the Library's route, as the window does, and answer its id and path."""
+    response = scene.api.post(FACTORY_LIBRARY_PAGES_PATH, json={
+        "project_id": project_id, "title": title, "source": {"type": "text", "markdown": markdown},
+    })
+    assert response.status_code == 201, response.text
+    page_id = response.json()["page_id"]
+    return page_id, _row(db_uri=scene.store.db_uri, page_id=page_id).path
+
+
+# --- The Save's refusals, each beside the folder next to it -------------------
+
+
+def _a_link_to_the_notes(scene: Scene) -> Pick:
+    link = scene.user / "Desktop" / "Notes"
+    link.parent.mkdir()
+    link.symlink_to(scene.notes)
+    return Pick(folder=link)
+
+
+def _a_folder_under_a_linked_parent(scene: Scene) -> Pick:
+    # As /tmp is a link to /private/tmp on macOS.
+    real = scene.user / "private" / "tmp"
+    _put(folder=real / "meeting notes", path="standup.md", body=b"# Standup\n")
+    (scene.user / "tmp").symlink_to(real)
+    return Pick(folder=scene.user / "tmp" / "meeting notes", listed=("standup.md",))
+
+
+def _the_notes_by_macos_var_spelling(scene: Scene) -> Pick:
+    real = str(scene.notes)
+    if sys.platform != "darwin" or not real.startswith("/private/var/"):
+        pytest.skip("macOS's /var, a link to /private/var")
+    return Pick(folder=real.removeprefix("/private"), listed=tuple(NOTES))
+
+
+def _the_stores_library_folder(scene: Scene) -> Pick:
+    # Where the store keeps the pages of a project with no folder of its own.
+    library = scene.store.home / "library"
+    library.mkdir(exist_ok=True)
+    return Pick(folder=library)
+
+
+def _an_agents_worktree(scene: Scene) -> Pick:
+    # A worktree in the original root, in Cowork's data folder.
+    worktree = scene.store.home / "factory" / "worktrees" / "s1"
+    worktree.mkdir(parents=True)
+    return Pick(folder=worktree)
+
+
+def _the_worktrees_folder(scene: Scene) -> Path:
+    """~/Developer, which the person picked for new worktrees, with an agent's worktree of the app in its
+    ``_cowork-factory`` folder and a repository of their own beside it."""
+    developer = scene.user / "Developer"
+    _put(folder=developer / "_cowork-factory" / "workspaces" / "s1" / "app", path="docs/architecture.md",
+         body=b"# Architecture\n")
+    response = scene.api.put(WORKTREES_FOLDER_PATH, json={"folder": str(developer)})
+    assert response.status_code == 200, response.text
+    _repository(developer / "handbook", remote="team/handbook", files={
+        "docs/index.md": b"# Handbook\n", "docs/how we work.md": b"# How we work\n",
+    })
+    return developer
+
+
+def _docs_in_an_agents_worktree(scene: Scene) -> Pick:
+    return Pick(folder=_the_worktrees_folder(scene) / "_cowork-factory" / "workspaces" / "s1" / "app" / "docs")
+
+
+def _a_sibling_of_the_worktrees_folder(scene: Scene) -> Pick:
+    notes = _the_worktrees_folder(scene) / "notes"
+    _put(folder=notes, path="ideas.md", body=b"# Ideas\n")
+    return Pick(folder=notes, listed=("ideas.md",))
+
+
+def _docs_of_a_repository_next_to_the_worktrees_folder(scene: Scene) -> Pick:
+    return Pick(folder=_the_worktrees_folder(scene) / "handbook" / "docs", listed=("index.md", "how we work.md"))
+
+
+def _docs_in_another_stores_worktree(scene: Scene) -> Pick:
+    # Another organization's store, signed in on this Mac, keeps its worktrees in ~/Work.
+    docs = scene.user / "Work" / "_cowork-factory" / "workspaces" / "s2" / "api" / "docs"
+    _put(folder=docs, path="api.md", body=b"# API\n")
+    return Pick(folder=docs)
+
+
+def _a_folder_named_cowork_factory_notes(scene: Scene) -> Pick:
+    notes = scene.user / "_cowork-factory-notes"
+    _put(folder=notes, path="plan.md", body=b"# Plan\n")
+    return Pick(folder=notes, listed=("plan.md",))
+
+
+def _the_data_folder_through_a_linked_parent(scene: Scene) -> Pick:
+    (scene.user / "Links").mkdir()
+    (scene.user / "Links" / "me").symlink_to(scene.user)
+    return Pick(folder=scene.user / "Links" / "me" / scene.store.home.name)
+
+
+def _a_folder_named_like_the_data_folder(scene: Scene) -> Pick:
+    beside = scene.user / f"{scene.store.home.name} notes"
+    _put(folder=beside, path="a.md", body=b"# A\n")
+    return Pick(folder=beside, listed=("a.md",))
+
+
+def _the_data_folder_in_another_case(scene: Scene) -> Pick:
+    _case_insensitive(scene)
+    return Pick(folder=scene.user / scene.store.home.name.upper())
+
+
+def _a_sibling_of_another_projects_folder(scene: Scene) -> Pick:
+    sibling = scene.projects / "work notes"
+    _put(folder=sibling, path="retro.md", body=b"# Retro\n")
+    return Pick(folder=sibling, listed=("retro.md",))
+
+
+def _another_projects_folder_in_another_case(scene: Scene) -> Pick:
+    _case_insensitive(scene)
+    return Pick(folder=scene.projects / "WORK", project_name="work")
+
+
+def _docs_of_a_repository_with_a_remote(scene: Scene) -> Pick:
+    handbook = _repository(scene.projects / "handbook", remote="team/handbook", files={
+        "docs/index.md": b"# Handbook\n", "docs/how we work.md": b"# How we work\n", "src/build.py": b"",
+    })
+    return Pick(folder=handbook / "docs", listed=("index.md", "how we work.md"))
+
+
+def _journal(scene: Scene, *, entries: int) -> tuple[Path, tuple[str, ...]]:
+    """A journal of ``entries`` notes, one folder a month."""
+    journal = scene.projects / "journal"
+    paths = tuple(f"{index % 12 + 1:02}/{index:05} entry.md" for index in range(entries))
+    for month in {path.split("/")[0] for path in paths}:
+        (journal / month).mkdir(parents=True)
+    for index, path in enumerate(paths):
+        (journal / path).write_bytes(b"# Entry %d\n" % index)
+    return journal, paths
+
+
+def _exactly_the_file_limit(scene: Scene) -> Pick:
+    journal, paths = _journal(scene, entries=LIBRARY_FOLDER_FILE_LIMIT)
+    return Pick(folder=journal, listed=paths)
+
+
+def _one_file_past_the_limit(scene: Scene) -> Pick:
+    journal, _ = _journal(scene, entries=LIBRARY_FOLDER_FILE_LIMIT + 1)
+    return Pick(folder=journal, limit=LIBRARY_FOLDER_FILE_LIMIT)
+
+
+def _site(scene: Scene, *, vendor_files: int) -> Path:
+    """A docs site's repository: ``.git``, ``README.md`` and ``vendor/`` count
+    three entries, and ``vendor/`` holds the rest, at the scaled limit."""
+    scene.monkeypatch.setattr(library_folder, "LIBRARY_FOLDER_WALK_ENTRY_LIMIT", SCALED_ENTRY_LIMIT)
+    site = _repository(scene.projects / "site", remote="team/site", files={"README.md": b"# Site\n"})
+    for index in range(vendor_files):
+        _put(folder=site, path=f"vendor/{index}.js", body=b"")
+    return site
+
+
+def _exactly_the_entry_limit(scene: Scene) -> Pick:
+    return Pick(folder=_site(scene, vendor_files=SCALED_ENTRY_LIMIT - 3), listed=("README.md",))
+
+
+def _one_entry_past_the_limit(scene: Scene) -> Pick:
+    return Pick(folder=_site(scene, vendor_files=SCALED_ENTRY_LIMIT - 2), limit=SCALED_ENTRY_LIMIT)
+
+
+def _a_repository_heavy_in_skipped_folders(scene: Scene) -> Pick:
+    site = _site(scene, vendor_files=0)
+    for index in range(4 * SCALED_ENTRY_LIMIT):
+        _put(folder=site, path=f"node_modules/pkg{index}/index.js", body=b"")
+        _put(folder=site, path=f".venv/lib/m{index}.py", body=b"")
+    return Pick(folder=site, listed=("README.md",))
+
+
+def _a_folder_no_one_may_read(scene: Scene) -> Pick:
+    locked = scene.projects / "locked notes"
+    _put(folder=locked, path="a.md", body=b"# A\n")
+    _lock(scene, locked, 0o000)
+    return Pick(folder=locked)
+
+
+def _a_readable_folder_beside_an_unreadable_one(scene: Scene) -> Pick:
+    _a_folder_no_one_may_read(scene)
+    beside = scene.projects / "open notes"
+    _put(folder=beside, path="a.md", body=b"# A\n")
+    return Pick(folder=beside, listed=("a.md",))
+
+
+def _a_folder_whose_parent_may_not_be_searched(scene: Scene) -> Pick:
+    shared = scene.user / "Shared"
+    _put(folder=shared / "notes", path="a.md", body=b"# A\n")
+    _lock(scene, shared, 0o600)
+    return Pick(folder=shared / "notes")
+
+
+def _a_folder_with_an_unreadable_subfolder(scene: Scene) -> Pick:
+    mixed = scene.projects / "mixed notes"
+    _put(folder=mixed, path="a.md", body=b"# A\n")
+    _put(folder=mixed, path="private/b.md", body=b"# B\n")
+    _lock(scene, mixed / "private", 0o000)
+    return Pick(folder=mixed, listed=("a.md",))
+
+
+def _a_read_only_folder(scene: Scene) -> Pick:
+    archive = scene.projects / "archive"
+    _put(folder=archive, path="2019.md", body=b"# 2019\n")
+    _lock(scene, archive, 0o555)
+    return Pick(folder=archive)
+
+
+def _a_writable_folder_of_read_only_notes(scene: Scene) -> Pick:
+    kept = scene.projects / "kept notes"
+    for name in ("a.md", "b.md"):
+        _put(folder=kept, path=name, body=b"# kept\n").chmod(0o444)
+    return Pick(folder=kept, listed=("a.md", "b.md"))
+
+
+def _an_earlier_pages_file_saved_as_latin_1(scene: Scene) -> Pick:
+    page_id, path = _source_page(scene, project_id=scene.project_id, title="Vendor call", markdown="# Vendor call\n")
+    store_file = _store_file(factory_home=scene.store, project_id=scene.project_id, page_id=page_id)
+    # An editor that saves in Latin-1 writes the file's é as one byte.
+    store_file.write_bytes(b"# Vendor call\n\nCaf\xe9 at 10.\n")
+    return Pick(folder=scene.notes, path=path)
+
+
+def _an_earlier_pages_file_that_is_fine(scene: Scene) -> Pick:
+    _source_page(scene, project_id=scene.project_id, title="Vendor call", markdown="# Vendor call\n")
+    return Pick(folder=scene.notes, listed=tuple(NOTES))
+
+
+def _a_different_file_at_an_earlier_pages_path(scene: Scene) -> Pick:
+    _, path = _source_page(scene, project_id=scene.project_id, title="Vendor call", markdown="# Vendor call\n")
+    _put(folder=scene.notes, path=path, body=b"# Vendor call\n\nMy own rewrite.\n")
+    return Pick(folder=scene.notes, path=path)
+
+
+def _the_same_name_at_another_path(scene: Scene) -> Pick:
+    _, path = _source_page(scene, project_id=scene.project_id, title="Vendor call", markdown="# Vendor call\n")
+    _put(folder=scene.notes, path=f"archive/{path}", body=b"# Vendor call, an old export\n")
+    return Pick(folder=scene.notes, listed=(*NOTES, f"archive/{path}"))
+
+
+def _a_different_file_at_that_path_in_another_case(scene: Scene) -> Pick:
+    _case_insensitive(scene)
+    _, path = _source_page(scene, project_id=scene.project_id, title="Vendor call", markdown="# Vendor call\n")
+    _put(folder=scene.notes, path=path.replace("source/", "Source/", 1), body=b"# Vendor call\n\nMine.\n")
+    return Pick(folder=scene.notes, path=path)
+
+
+def _handbook_docs(scene: Scene) -> Path:
+    return _docs_of_a_repository_with_a_remote(scene).folder
+
+
+def _a_second_folder_for_a_project_that_has_one(scene: Scene) -> Pick:
+    assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
+    return Pick(folder=_handbook_docs(scene))
+
+
+def _the_same_folder_saved_twice(scene: Scene) -> Pick:
+    assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
+    return Pick(folder=scene.notes)
+
+
+def _that_folder_for_a_second_project(scene: Scene) -> Pick:
+    assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
+    beta = _add_project(db_uri=scene.store.db_uri, name="beta", path=scene.store.home / "projects" / "beta")
+    return Pick(folder=_handbook_docs(scene), project_id=beta, listed=("index.md", "how we work.md"))
+
+
+def _a_sibling_of_another_projects_library_folder(scene: Scene) -> Pick:
+    sibling = scene.user / DROPBOX / "Team Notes archive"
+    _put(folder=sibling, path="2025.md", body=b"# 2025\n")
+    return Pick(folder=sibling, listed=("2025.md",))
+
+
+def _a_relative_path(scene: Scene) -> Pick:
+    # The folder exists from the sidecar's working folder, so only the check that the path is absolute refuses it.
+    scene.monkeypatch.chdir(scene.user)
+    return Pick(folder="Projects/notes")
+
+
+def _an_icloud_drive_folder(scene: Scene) -> Pick:
+    notes = scene.user / ICLOUD_DRIVE / "Notes"
+    _put(folder=notes, path="Ideas.md", body=b"# Ideas\n")
+    # A note iCloud evicted from this Mac: a hidden placeholder until it is downloaded.
+    _put(folder=notes, path=".Plan.md.icloud", body=b"bplist00")
+    return Pick(folder=notes, listed=("Ideas.md",))
+
+
+def _a_dropbox_folder_named_with_an_apostrophe(scene: Scene) -> Pick:
+    notes = scene.user / DROPBOX / "Pat's Notes"
+    _put(folder=notes, path="Reading list.md", body=b"# Reading list\n")
+    return Pick(folder=notes, listed=("Reading list.md",))
+
+
+def _a_volumes_shaped_path(scene: Scene) -> Pick:
+    notes = scene.user / "Volumes" / "Work SSD" / "Notes"
+    _put(folder=notes, path="Field trip.md", body=b"# Field trip\n")
+    return Pick(folder=notes, listed=("Field trip.md",))
+
+
+def _a_folder_on_another_volume(scene: Scene) -> Seen:
+    """Notes on an external drive while the store stays on the start-up
+    disk. A Save copies nothing across, and an edit in Cowork's editor then
+    checks the room on both disks before it writes the note."""
+    volume = os.environ.get(OTHER_VOLUME_VAR)
+    if not volume:
+        pytest.skip(f"set {OTHER_VOLUME_VAR} to a writable folder on another volume")
+    notes = Path(os.path.realpath(volume)) / f"Notes {uuid4().hex}"
+    scene.request.addfinalizer(lambda: shutil.rmtree(notes, ignore_errors=True))
+    _put(folder=notes, path="trips/Field trip.md", body=b"# Field trip\n")
+    assert os.stat(notes).st_dev != os.stat(scene.store.home).st_dev
+    seen = _saved(scene, Pick(folder=notes, listed=("trips/Field trip.md",)))
+    if seen.outcome != "allow":
+        return seen
+    page = _pages(db_uri=scene.store.db_uri, project_id=scene.project_id)["trips/Field trip.md"]
+    edited = scene.api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page.page_id}/versions", json={
+        "base_version": 1, "body_markdown": "# Field trip\n\nBring boots.\n", "save_id": str(uuid4()),
+    })
+    body = (notes / "trips" / "Field trip.md").read_bytes()
+    want = (seen.want, 201, b"# Field trip\n\nBring boots.\n")
+    return Seen("allow", got=(seen.got, edited.status_code, body), want=want)
+
+
+def _an_empty_new_folder(scene: Scene) -> Pick:
+    empty = scene.projects / "New notes"
+    empty.mkdir()
+    return Pick(folder=empty)
+
+
+def _a_folder_with_no_markdown(scene: Scene) -> Pick:
+    docs = scene.projects / "sphinx docs"
+    _put(folder=docs, path="index.rst", body=b"Docs\n====\n")
+    _put(folder=docs, path="conf.py", body=b"project = 'docs'\n")
+    return Pick(folder=docs)
+
+
+def _documents(scene: Scene, *, granted: bool) -> Pick:
+    """Notes in ~/Documents, which macOS keeps from the sidecar until the
+    person grants Cowork access: every read of the folder answers EPERM."""
+    documents = scene.user / "Documents" / "Notes"
+    _put(folder=documents, path="Plan.md", body=b"# Plan\n")
+    if not granted:
+        scandir = library_folder.dir_scandir
+
+        def protected(pinned):
+            if Path(pinned.path).is_relative_to(scene.user / "Documents"):
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return scandir(pinned)
+
+        scene.monkeypatch.setattr(library_folder, "dir_scandir", protected)
+    return Pick(folder=documents, listed=("Plan.md",))
+
+
+def _a_git_worktree_of_the_notes(scene: Scene) -> Pick:
+    # A worktree's .git is a file that names the repository's own .git folder.
+    worktree = scene.projects / "notes-drafts"
+    _put(folder=worktree, path=".git", body=f"gitdir: {scene.notes}/.git/worktrees/notes-drafts\n".encode())
+    _put(folder=worktree, path="drafts/launch.md", body=b"# Launch\n")
+    return Pick(folder=worktree, listed=("drafts/launch.md",))
+
+
+def _a_hidden_folder_in_home(scene: Scene) -> Pick:
+    hidden = scene.user / ".notes"
+    _put(folder=hidden, path="today.md", body=b"# Today\n")
+    return Pick(folder=hidden, listed=("today.md",))
+
+
+def _a_folder_named_with_an_accent_picked_in_nfd(scene: Scene) -> Pick:
+    _normalization_insensitive(scene)
+    folder = scene.projects / unicodedata.normalize("NFC", "Résumé notes")
+    _put(folder=folder, path="cv.md", body=b"# CV\n")
+    return Pick(folder=scene.projects / unicodedata.normalize("NFD", "Résumé notes"), listed=("cv.md",))
+
+
+def _earlier_pages(scene: Scene, *, count: int) -> Pick:
+    """The notes repository, at a file limit of its own files plus one,
+    picked for a project that already has ``count`` pages the Save copies in."""
+    scene.monkeypatch.setattr(library_folder, "LIBRARY_FOLDER_FILE_LIMIT", len(NOTES) + 1)
+    for index in range(count):
+        _source_page(scene, project_id=scene.project_id, title=f"Call {index}", markdown=f"# Call {index}\n")
+    return Pick(folder=scene.notes, limit=len(NOTES) + 1, listed=tuple(NOTES))
+
+
+# --- A worktrees folder pick beside another project's Library folder ---------
+
+
+def _worktrees_pick(folder: Callable[[Scene], Path], *, own_project: bool = False) -> Callable[[Scene], Seen]:
+    """Pick ``folder`` for new worktrees in Settings › Factory › Work, or with ``own_project`` in this
+    project's Project settings, and answer what the pick ended in."""
+    def run(scene: Scene) -> Seen:
+        path = f"/api/v1/factory/projects/{scene.project_id}/worktrees-folder" if own_project else WORKTREES_FOLDER_PATH
+        picked = folder(scene)
+        before = scene.api.get(path).json()
+        response = scene.api.put(path, json={"folder": str(picked)})
+        if response.status_code == 422:
+            # Every refusal leaves the setting as it was.
+            return Seen(response.json()["detail"]["code"], got=scene.api.get(path).json(), want=before)
+        assert response.status_code == 200, response.text
+        return Seen("allow", got=response.json()["folder"], want=os.path.realpath(picked))
+    return run
+
+
+# --- "Look for new files" after the person changed the saved folder ----------
+
+
+def _a_new_note(scene: Scene) -> Pick:
+    _put(folder=scene.notes, path="inbox/new idea.md", body=b"# New idea\n")
+    return Pick(folder=scene.notes, listed=(*NOTES, "inbox/new idea.md"))
+
+
+def _the_folder_moved_to_the_trash(scene: Scene) -> Pick:
+    trash = scene.user / ".Trash"
+    trash.mkdir()
+    scene.notes.rename(trash / "notes")
+    return Pick(folder=scene.notes)
+
+
+def _the_folder_swapped_for_a_link(scene: Scene) -> Pick:
+    elsewhere = scene.user / "elsewhere"
+    _put(folder=elsewhere, path="planted.md", body=b"# Planted\n")
+    scene.notes.rename(scene.projects / "notes moved")
+    scene.notes.symlink_to(elsewhere)
+    return Pick(folder=scene.notes)
+
+
+def _the_folder_no_longer_readable(scene: Scene) -> Pick:
+    _lock(scene, scene.notes, 0o000)
+    return Pick(folder=scene.notes)
+
+
+def _a_case_only_rename_of_the_folder(scene: Scene) -> Pick:
+    _case_insensitive(scene)
+    scene.notes.rename(scene.projects / "Notes")
+    _put(folder=scene.projects / "Notes", path="after rename.md", body=b"# After\n")
+    return Pick(folder=scene.notes, listed=(*NOTES, "after rename.md"))
+
+
+def _a_case_only_rename_of_a_note(scene: Scene) -> Pick:
+    (scene.notes / "people" / "Sam.md").rename(scene.notes / "people" / "sam.md")
+    # The page keeps its path's key, so no second page lists.
+    return Pick(folder=scene.notes, listed=tuple(NOTES))
+
+
+def _grown_past_the_file_limit(scene: Scene) -> Pick:
+    scene.monkeypatch.setattr(library_folder, "LIBRARY_FOLDER_FILE_LIMIT", len(NOTES) + 1)
+    _put(folder=scene.notes, path="inbox/one.md", body=b"# One\n")
+    _put(folder=scene.notes, path="inbox/two.md", body=b"# Two\n")
+    return Pick(folder=scene.notes)
+
+
+def _grown_to_exactly_the_file_limit(scene: Scene) -> Pick:
+    scene.monkeypatch.setattr(library_folder, "LIBRARY_FOLDER_FILE_LIMIT", len(NOTES) + 1)
+    _put(folder=scene.notes, path="inbox/one.md", body=b"# One\n")
+    return Pick(folder=scene.notes, listed=(*NOTES, "inbox/one.md"))
+
+
+# --- The walk: what it lists and what it skips -------------------------------
+
+
+def _walked(place: Callable[[Scene, Path], str]) -> Callable[[Scene], Seen]:
+    """Save a folder of field notes that holds ``control.md`` and the entry
+    ``place`` puts there, and answer whether the entry became a page."""
+    def run(scene: Scene) -> Seen:
+        folder = scene.projects / "field notes"
+        _put(folder=folder, path="control.md", body=b"# Control\n")
+        path = place(scene, folder)
+        response = _save(scene.api, project_id=scene.project_id, folder=folder)
+        assert response.status_code == 200, response.text
+        pages = _pages(db_uri=scene.store.db_uri, project_id=scene.project_id)
+        origins = {path_key(path=page_path): page.file_origin for page_path, page in pages.items()}
+        outcome = {"folder": "list", "cowork": "own", None: "skip"}[origins.get(path_key(path=path))]
+        return Seen(outcome, got=origins.get("control.md"), want="folder")
+    return run
+
+
+def _file(path: str, body: bytes = b"# A note\n") -> Callable[[Scene], Seen]:
+    def place(scene: Scene, folder: Path) -> str:
+        _put(folder=folder, path=path, body=body)
+        return path
+    return _walked(place)
+
+
+def _a_linked_file(scene: Scene, folder: Path) -> str:
+    diary = _put(folder=scene.user / "Private", path="diary.md", body=b"# Diary\n")
+    (folder / "diary.md").symlink_to(diary)
+    return "diary.md"
+
+
+def _a_note_in_a_linked_folder(scene: Scene, folder: Path) -> str:
+    _put(folder=scene.user / "Private", path="diary.md", body=b"# Diary\n")
+    (folder / "shared").symlink_to(scene.user / "Private")
+    return "shared/diary.md"
+
+
+def _another_stores_cowork_named_file(scene: Scene, folder: Path) -> str:
+    path = _cowork_named(title="Login flake")
+    _put(folder=folder, path=path, body=b"# Another store's finding\n")
+    return path
+
+
+def _this_projects_page_file_already_there(scene: Scene, folder: Path) -> str:
+    # An earlier page's file, which the person copied in before the Save, as the Save would copy it.
+    _, path = _source_page(scene, project_id=scene.project_id, title="Vendor call", markdown="# Vendor call\n")
+    _put(folder=folder, path=path, body=b"# Vendor call\n")
+    return path
+
+
+def _another_projects_page_file_copied_in(scene: Scene, folder: Path) -> str:
+    beta = _add_project(db_uri=scene.store.db_uri, name="beta", path=scene.store.home / "projects" / "beta")
+    page_id, path = _source_page(scene, project_id=beta, title="Pricing", markdown="# Pricing\n")
+    store_file = _store_file(factory_home=scene.store, project_id=beta, page_id=page_id)
+    _put(folder=folder, path=path, body=store_file.read_bytes())
+    return path
+
+
+def _deep(parts: int) -> str:
+    return "/".join([*(f"d{index}" for index in range(parts - 1)), "deep.md"])
+
+
+# --- The purge ---------------------------------------------------------------
+
+
+def _fingerprint(file: Path) -> tuple[str, int, int] | None:
+    """What a purge that removed, rewrote or replaced the file changes: its bytes' sha256, its inode and its mtime."""
+    if not file.exists():
+        return None
+    info = os.lstat(file)
+    return hashlib.sha256(file.read_bytes()).hexdigest(), info.st_ino, info.st_mtime_ns
+
+
+def _trash_and_purge(scene: Scene, *, page_id: str) -> None:
+    """Delete the page to the Trash through the route, then run the purge past ``TRASH_RETENTION``."""
+    assert scene.api.delete(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}").status_code == 204
+    later = datetime.now(UTC) + TRASH_RETENTION + timedelta(days=1)
+    assert library_purge.purge_trash(db_uri=scene.store.db_uri, now=later) == 1
+
+
+def _purged(file: Path, before: tuple[str, int, int] | None, *, look: Callable[[], int] | None = None) -> Seen:
+    after = _fingerprint(file)
+    if after is None:
+        return Seen("remove", got=before is not None, want=True)
+    relisted = look() if look is not None else 0
+    return Seen("keep", got=(after, relisted), want=(before, 0))
+
+
+def _purge_a_listed_committed_note(scene: Scene) -> Seen:
+    file = _put(folder=scene.notes, path="planning/Q4 planning.md", body=COMMITTED)
+    assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
+    page = _pages(db_uri=scene.store.db_uri, project_id=scene.project_id)["planning/Q4 planning.md"]
+    before = _fingerprint(file)
+    _trash_and_purge(scene, page_id=page.page_id)
+    return _purged(file, before, look=lambda: _look(scene.api, project_id=scene.project_id).json()["listed"])
+
+
+def _purge_a_listed_note_edited_in_cowork(scene: Scene) -> Seen:
+    assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
+    page = _pages(db_uri=scene.store.db_uri, project_id=scene.project_id)["people/Sam.md"]
+    saved = scene.api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page.page_id}/versions", json={
+        "base_version": 1, "body_markdown": "# Sam\n\n1:1 notes.\n\nEdited in Cowork.\n",
+        "save_id": "6b2c41a4-0d1e-4c55-9d43-0f9f1c2b7a10",
+    })
+    assert saved.status_code == 201, saved.text
+    file = scene.notes / "people" / "Sam.md"
+    assert file.read_bytes() == b"# Sam\n\n1:1 notes.\n\nEdited in Cowork.\n"
+    before = _fingerprint(file)
+    _trash_and_purge(scene, page_id=page.page_id)
+    return _purged(file, before)
+
+
+def _purge_a_cowork_page_in_the_store(scene: Scene) -> Seen:
+    beta = _add_project(db_uri=scene.store.db_uri, name="beta", path=scene.store.home / "projects" / "beta")
+    page_id, _ = _source_page(scene, project_id=beta, title="Vendor call", markdown="# Vendor call\n")
+    file = _store_file(factory_home=scene.store, project_id=beta, page_id=page_id)
+    before = _fingerprint(file)
+    _trash_and_purge(scene, page_id=page_id)
+    return _purged(file, before)
+
+
+def _purge_a_cowork_page_in_the_persons_folder(scene: Scene) -> Seen:
+    assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
+    page_id, path = _source_page(scene, project_id=scene.project_id, title="Vendor call", markdown="# Vendor call\n")
+    file = scene.notes / path
+    before = _fingerprint(file)
+    _trash_and_purge(scene, page_id=page_id)
+    return _purged(file, before)
+
+
+# --- The watcher's per-folder limit ------------------------------------------
+
+
+def _watched(*, entries: int) -> Callable[[Scene], Seen]:
+    """Save the notes with a scans folder four levels down that holds
+    ``entries`` direct entries, then start a watcher on the store."""
+    def run(scene: Scene) -> Seen:
+        scans = scene.notes / "archive" / "2019" / "scans"
+        _put(folder=scans, path="index.md", body=b"# Scans\n")
+        for index in range(entries - 1):
+            (scans / f"scan {index:05}.jpg").write_bytes(b"")
+        assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
+        watcher = _configured(home=scene.request.getfixturevalue("watched_home"), monkeypatch=scene.monkeypatch)
+        stopped = sorted(stop.status.largest_folder for stop in watcher.stops.values())
+        outcome = "watched" if not stopped else "stop_one_folder" if stopped == ["archive/2019/scans"] else "stop_more"
+        # The project's other page folders stay watched.
+        return Seen(outcome, got={scene.notes, scene.notes / "people"} <= watcher.roots, want=True)
+    return run
+
+
+# --- The table ---------------------------------------------------------------
+
+ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
+    # A link beside a folder whose parent is a link.
+    (Row("a-link-to-the-notes", "library_folder_link", _save_row(_a_link_to_the_notes)), (POSIX_ONLY,)),
+    (Row("a-folder-under-a-linked-parent", "allow", _save_row(_a_folder_under_a_linked_parent)), (POSIX_ONLY,)),
+    (Row("the-notes-by-macos-var-spelling", "allow", _save_row(_the_notes_by_macos_var_spelling)), ()),
+    # Cowork's data folder beside a notes repository in ~/Projects.
+    (Row("coworks-data-folder", "library_folder_data_folder",
+         _save_row(lambda scene: Pick(folder=scene.store.home))), ()),
+    (Row("the-stores-library-folder", "library_folder_data_folder", _save_row(_the_stores_library_folder)), ()),
+    (Row("the-home-folder-that-holds-it", "library_folder_data_folder",
+         _save_row(lambda scene: Pick(folder=scene.user))), ()),
+    (Row("the-data-folder-through-a-linked-parent", "library_folder_data_folder",
+         _save_row(_the_data_folder_through_a_linked_parent)), (POSIX_ONLY,)),
+    (Row("the-data-folder-in-another-case", "library_folder_data_folder",
+         _save_row(_the_data_folder_in_another_case)), ()),
+    (Row("a-notes-repository-in-projects", "allow",
+         _save_row(lambda scene: Pick(folder=scene.notes, listed=tuple(NOTES)))), ()),
+    (Row("a-folder-named-like-the-data-folder", "allow", _save_row(_a_folder_named_like_the_data_folder)), ()),
+    # Folders Factory keeps worktrees in beside the person's folders next to them.
+    (Row("an-agents-worktree", "library_folder_worktrees_folder", _save_row(_an_agents_worktree)), ()),
+    (Row("docs-in-an-agents-worktree", "library_folder_worktrees_folder", _save_row(_docs_in_an_agents_worktree)),
+     ()),
+    (Row("the-worktrees-folder-that-holds-them", "library_folder_worktrees_folder",
+         _save_row(lambda scene: Pick(folder=_the_worktrees_folder(scene)))), ()),
+    (Row("docs-in-another-stores-worktree", "library_folder_worktrees_folder",
+         _save_row(_docs_in_another_stores_worktree)), ()),
+    (Row("a-sibling-of-the-worktrees-folder", "allow", _save_row(_a_sibling_of_the_worktrees_folder)), ()),
+    (Row("docs-of-a-repository-next-to-the-worktrees-folder", "allow",
+         _save_row(_docs_of_a_repository_next_to_the_worktrees_folder)), ()),
+    (Row("a-folder-named-cowork-factory-notes", "allow", _save_row(_a_folder_named_cowork_factory_notes)), ()),
+    # Another project's folder beside its sibling folder.
+    (Row("another-projects-folder", "library_folder_project_folder",
+         _save_row(lambda scene: Pick(folder=scene.projects / "work", project_name="work"))), ()),
+    (Row("a-folder-inside-another-projects-folder", "library_folder_project_folder",
+         _save_row(lambda scene: Pick(folder=scene.projects / "work" / "docs", project_name="work"))), ()),
+    (Row("the-projects-folder-that-holds-them", "library_folder_project_folder",
+         _save_row(lambda scene: Pick(folder=scene.projects, project_name="alpha"))), ()),
+    (Row("another-projects-folder-in-another-case", "library_folder_project_folder",
+         _save_row(_another_projects_folder_in_another_case)), ()),
+    (Row("a-sibling-of-another-projects-folder", "allow", _save_row(_a_sibling_of_another_projects_folder)), ()),
+    # A repository's docs/ with a remote beside the project's own folder.
+    (Row("this-projects-own-folder", "library_folder_project_folder",
+         _save_row(lambda scene: Pick(folder=scene.projects / "app", project_name="alpha"))), ()),
+    (Row("docs-in-this-projects-own-repository", "library_folder_project_folder",
+         _save_row(lambda scene: Pick(folder=scene.projects / "app" / "docs", project_name="alpha"))), ()),
+    (Row("docs-of-a-repository-with-a-remote", "allow", _save_row(_docs_of_a_repository_with_a_remote)), ()),
+    # 10,001 Markdown files beside exactly 10,000.
+    (Row("one-file-past-the-limit", "library_folder_too_large", _save_row(_one_file_past_the_limit)), ()),
+    (Row("exactly-the-file-limit", "allow", _save_row(_exactly_the_file_limit)), ()),
+    (Row("two-earlier-pages-past-the-file-limit-scaled", "library_folder_too_large",
+         _save_row(lambda scene: _earlier_pages(scene, count=2))), ()),
+    (Row("one-earlier-page-at-the-file-limit-scaled", "allow", _save_row(lambda scene: _earlier_pages(scene, count=1))),
+     ()),
+    # 200,001 entries beside exactly 200,000, scaled.
+    (Row("one-entry-past-the-limit-scaled", "library_folder_too_many_entries",
+         _save_row(_one_entry_past_the_limit)), ()),
+    (Row("exactly-the-entry-limit-scaled", "allow", _save_row(_exactly_the_entry_limit)), ()),
+    (Row("a-repository-heavy-in-skipped-folders-scaled", "allow",
+         _save_row(_a_repository_heavy_in_skipped_folders)), ()),
+    # A folder the sidecar may not read beside one it may.
+    (Row("a-folder-no-one-may-read", "library_folder_unreadable", _save_row(_a_folder_no_one_may_read)),
+     (PERMISSION_BITS,)),
+    (Row("a-folder-whose-parent-may-not-be-searched", "library_folder_unreadable",
+         _save_row(_a_folder_whose_parent_may_not_be_searched)), (PERMISSION_BITS,)),
+    (Row("a-readable-folder-beside-an-unreadable-one", "allow",
+         _save_row(_a_readable_folder_beside_an_unreadable_one)), (PERMISSION_BITS,)),
+    (Row("a-folder-with-an-unreadable-subfolder", "allow", _save_row(_a_folder_with_an_unreadable_subfolder)),
+     (PERMISSION_BITS,)),
+    (Row("documents-before-cowork-has-access", "library_folder_unreadable",
+         _save_row(lambda scene: _documents(scene, granted=False))), ()),
+    (Row("documents-after-cowork-has-access", "allow", _save_row(lambda scene: _documents(scene, granted=True))), ()),
+    # A folder Cowork may not write beside a writable one of read-only notes.
+    (Row("a-read-only-folder", "library_folder_unwritable", _save_row(_a_read_only_folder)), (PERMISSION_BITS,)),
+    (Row("a-writable-folder-of-read-only-notes", "allow", _save_row(_a_writable_folder_of_read_only_notes)),
+     (PERMISSION_BITS,)),
+    # An earlier page whose file Cowork can't keep beside one whose file is fine.
+    (Row("an-earlier-pages-file-saved-as-latin-1", "library_folder_page_file_unkept",
+         _save_row(_an_earlier_pages_file_saved_as_latin_1)), ()),
+    (Row("an-earlier-pages-file-that-is-fine", "allow", _save_row(_an_earlier_pages_file_that_is_fine)), ()),
+    # A different file at an earlier page's path beside the same name at another path.
+    (Row("a-different-file-at-an-earlier-pages-path", "library_folder_file_exists",
+         _save_row(_a_different_file_at_an_earlier_pages_path)), ()),
+    (Row("a-different-file-at-that-path-in-another-case", "library_folder_file_exists",
+         _save_row(_a_different_file_at_that_path_in_another_case)), ()),
+    (Row("the-same-name-at-another-path", "allow", _save_row(_the_same_name_at_another_path)), ()),
+    # A project that has a folder beside a second project.
+    (Row("a-second-folder-for-a-project-that-has-one", "library_folder_already_set",
+         _save_row(_a_second_folder_for_a_project_that_has_one)), ()),
+    (Row("the-same-folder-saved-twice", "library_folder_already_set", _save_row(_the_same_folder_saved_twice)), ()),
+    (Row("that-folder-for-a-second-project", "allow", _save_row(_that_folder_for_a_second_project)), ()),
+    # Another project's Library folder beside its sibling.
+    (Row("another-projects-library-folder", "library_folder_in_use",
+         _save_row(lambda scene: Pick(folder=scene.team_notes, project_name="team"))), ()),
+    (Row("a-folder-inside-another-projects-library-folder", "library_folder_in_use",
+         _save_row(lambda scene: Pick(folder=scene.team_notes / "standups", project_name="team"))), ()),
+    (Row("the-dropbox-folder-that-holds-it", "library_folder_in_use",
+         _save_row(lambda scene: Pick(folder=scene.user / DROPBOX, project_name="team"))), ()),
+    (Row("a-sibling-of-another-projects-library-folder", "allow",
+         _save_row(_a_sibling_of_another_projects_library_folder)), ()),
+    # A worktrees folder whose worktrees would sit in another project's Library folder beside one whose
+    # worktrees sit next to it.
+    (Row("worktrees-in-another-projects-library-folder", "worktrees_folder_library",
+         _worktrees_pick(lambda scene: scene.team_notes)), ()),
+    (Row("worktrees-in-a-folder-inside-it-for-this-project", "worktrees_folder_library",
+         _worktrees_pick(lambda scene: scene.team_notes / "standups", own_project=True)), ()),
+    (Row("worktrees-in-the-dropbox-folder-that-holds-it", "allow",
+         _worktrees_pick(lambda scene: scene.user / DROPBOX)), ()),
+    (Row("worktrees-in-the-dropbox-folder-for-this-project", "allow",
+         _worktrees_pick(lambda scene: scene.user / DROPBOX, own_project=True)), ()),
+    # A folder that isn't there beside the one that is.
+    (Row("a-folder-name-with-a-typo", "library_folder_not_found",
+         _save_row(lambda scene: Pick(folder=scene.projects / "notse"))), ()),
+    (Row("a-markdown-file-instead-of-its-folder", "library_folder_not_found",
+         _save_row(lambda scene: Pick(folder=scene.notes / "README.md"))), ()),
+    (Row("a-relative-path", "library_folder_not_found", _save_row(_a_relative_path)), ()),
+    (Row("the-notes-with-a-trailing-slash", "allow",
+         _save_row(lambda scene: Pick(folder=f"{scene.notes}/", listed=tuple(NOTES)))), ()),
+    # Where people keep notes.
+    (Row("an-icloud-drive-folder", "allow", _save_row(_an_icloud_drive_folder)), ()),
+    (Row("a-dropbox-folder-named-with-an-apostrophe", "allow", _save_row(_a_dropbox_folder_named_with_an_apostrophe)),
+     ()),
+    (Row("a-volumes-shaped-path", "allow", _save_row(_a_volumes_shaped_path)), ()),
+    (Row("a-folder-on-another-volume", "allow", _a_folder_on_another_volume), ()),
+    (Row("an-empty-new-folder", "allow", _save_row(_an_empty_new_folder)), ()),
+    (Row("a-folder-with-no-markdown", "allow", _save_row(_a_folder_with_no_markdown)), ()),
+    (Row("a-git-worktree-of-the-notes", "allow", _save_row(_a_git_worktree_of_the_notes)), ()),
+    (Row("a-hidden-folder-in-home", "allow", _save_row(_a_hidden_folder_in_home)), ()),
+    (Row("a-folder-named-with-an-accent-picked-in-nfd", "allow",
+         _save_row(_a_folder_named_with_an_accent_picked_in_nfd)), ()),
+    # "Look for new files" after a change.
+    (Row("look-after-a-new-note", "allow", _looked(_a_new_note)), ()),
+    (Row("look-at-the-folder-moved-to-the-trash", "library_folder_not_found", _looked(_the_folder_moved_to_the_trash)),
+     ()),
+    (Row("look-at-the-folder-swapped-for-a-link", "library_folder_link", _looked(_the_folder_swapped_for_a_link)),
+     (POSIX_ONLY,)),
+    (Row("look-at-the-folder-no-longer-readable", "library_folder_unreadable",
+         _looked(_the_folder_no_longer_readable)), (PERMISSION_BITS,)),
+    (Row("look-after-a-case-only-rename-of-the-folder", "allow", _looked(_a_case_only_rename_of_the_folder)), ()),
+    (Row("look-after-a-case-only-rename-of-a-note", "allow", _looked(_a_case_only_rename_of_a_note)), ()),
+    (Row("look-grown-past-the-file-limit-scaled", "over_limit", _looked(_grown_past_the_file_limit)), ()),
+    (Row("look-grown-to-exactly-the-file-limit-scaled", "allow", _looked(_grown_to_exactly_the_file_limit)), ()),
+    # The walk: each entry it must skip beside one it must list.
+    (Row("walk-a-note-inside-dot-git", "skip", _file(".git/HEAD.md")), ()),
+    (Row("walk-an-obsidian-plugin-readme", "skip", _file(".obsidian/plugins/dataview/README.md")), ()),
+    (Row("walk-a-github-template", "skip", _file(".github/PULL_REQUEST_TEMPLATE.md")), ()),
+    (Row("walk-a-readme-in-node-modules", "skip", _file("node_modules/markdown-it/README.md")), ()),
+    (Row("walk-a-readme-in-another-stores-worktree", "skip",
+         _file("code/_cowork-factory/workspaces/s1/app/README.md")), ()),
+    (Row("walk-a-linked-file", "skip", _walked(_a_linked_file)), (POSIX_ONLY,)),
+    (Row("walk-a-note-in-a-linked-folder", "skip", _walked(_a_note_in_a_linked_folder)), (POSIX_ONLY,)),
+    (Row("walk-a-txt-file", "skip", _file("todo.txt")), ()),
+    (Row("walk-a-markdown-extension-file", "skip", _file("page.markdown")), ()),
+    (Row("walk-a-hidden-draft", "skip", _file(".draft.md")), ()),
+    (Row("walk-an-icloud-placeholder", "skip", _file(".Plan.md.icloud", b"bplist00")), ()),
+    (Row("walk-another-stores-cowork-named-file", "skip", _walked(_another_stores_cowork_named_file)), ()),
+    (Row("walk-a-note-that-isnt-utf-8", "skip", _file("latin1.md", b"Caf\xe9 au lait\n")), ()),
+    (Row("walk-a-note-one-byte-past-2-mib", "skip", _file("export.md", b"a" * (LIBRARY_MAX_BODY_BYTES + 1))), ()),
+    (Row("walk-a-note-past-the-path-depth", "skip", _file(_deep(MAX_PATH_PARTS + 1))), ()),
+    (Row("walk-a-nested-note", "list", _file("areas/eng/2026/Q4 review/Login flake.md")), ()),
+    (Row("walk-a-name-with-a-space", "list", _file("meeting notes.md")), ()),
+    (Row("walk-an-nfd-name", "list", _file(NFD_NAME)), ()),
+    (Row("walk-a-note-in-node-modules-old", "list", _file("node_modules_old/old.md")), ()),
+    (Row("walk-a-note-in-cowork-factory-notes", "list", _file("_cowork-factory-notes/plan.md")), ()),
+    (Row("walk-an-uppercase-extension", "list", _file("Shout.MD")), ()),
+    (Row("walk-an-empty-note", "list", _file("empty.md", b"")), ()),
+    (Row("walk-a-note-of-exactly-2-mib", "list", _file("export.md", b"a" * LIBRARY_MAX_BODY_BYTES)), ()),
+    (Row("walk-a-note-at-the-path-depth", "list", _file(_deep(MAX_PATH_PARTS))), ()),
+    (Row("walk-a-note-with-a-byte-order-mark", "list", _file("windows.md", b"\xef\xbb\xbf# From Notepad\r\n")), ()),
+    (Row("walk-an-emoji-name", "list", _file("\U0001f680 Launch plan.md")), ()),
+    (Row("walk-a-name-with-a-colon", "list", _file("10:30 standup.md")), (POSIX_ONLY,)),
+    (Row("walk-the-persons-own-findings-folder", "list", _file("Findings/my notes.md")), ()),
+    (Row("walk-another-projects-page-file-copied-in", "list", _walked(_another_projects_page_file_copied_in)), ()),
+    (Row("walk-this-projects-page-file-already-there", "own", _walked(_this_projects_page_file_already_there)), ()),
+    # The purge: the person's file beside a file Cowork wrote.
+    (Row("purge-a-listed-committed-note", "keep", _purge_a_listed_committed_note), ()),
+    (Row("purge-a-listed-note-edited-in-cowork", "keep", _purge_a_listed_note_edited_in_cowork), ()),
+    (Row("purge-a-cowork-page-in-the-store", "remove", _purge_a_cowork_page_in_the_store), ()),
+    (Row("purge-a-cowork-page-in-the-persons-folder", "remove", _purge_a_cowork_page_in_the_persons_folder), ()),
+    # The watcher's per-folder limit, four levels down.
+    (Row("watch-a-deep-folder-at-the-entry-limit", "watched", _watched(entries=LIBRARY_WATCH_ENTRY_LIMIT)), ()),
+    (Row("watch-a-deep-folder-past-the-entry-limit", "stop_one_folder",
+         _watched(entries=LIBRARY_WATCH_ENTRY_LIMIT + 1)), ()),
+]
+
+
+@pytest.mark.parametrize("row", [pytest.param(row, id=row.case, marks=marks) for row, marks in ROWS])
+def test_each_row_gets_what_it_must(scene, row, record_property):
+    seen = row.run(scene)
+    record_property("outcome", seen.outcome)
+
+    assert seen.outcome == row.must
+    assert seen.got == seen.want
+
+
+def test_every_refusal_has_a_row_and_a_row_that_must_be_taken():
+    musts = {row.must for row, _ in ROWS}
+    assert {*get_args(LibraryFolderRefusal), "worktrees_folder_library"} <= musts
+    assert {"allow", "list", "skip", "keep", "remove"} <= musts
