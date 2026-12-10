@@ -269,7 +269,7 @@ def test_legacy_restore_accepts_the_first_real_start_for_the_new_pid(process, ho
     original = str(uuid4())
     replacement = original if resume else str(uuid4())
     tab = HostedTabSpawned(harness_session_id=original, pid=42, cwd="/repo", worktree=None, extra_dirs=[],
-                           resume_effort=None, permission_pick=None)
+                           resume_effort=None, permission_pick=None, cowork_tools="flags")
     record_spawned(db_uri=uri, session_id=session_id, spawned=tab)
     send(process, "SessionStart", conversation=original, source="startup")
     if resume:
@@ -309,7 +309,7 @@ def test_mismatched_staged_start_cannot_revive_a_quit_process(process):
     uri, session_id = process.scope.db_uri, process.session_id
     old, replacement = str(uuid4()), str(uuid4())
     tab = HostedTabSpawned(harness_session_id=old, pid=42, cwd="/repo", worktree=None, extra_dirs=[],
-                           resume_effort=None, permission_pick=None)
+                           resume_effort=None, permission_pick=None, cowork_tools="flags")
     record_spawned(db_uri=uri, session_id=session_id, spawned=tab)
     send(process, "SessionStart", conversation=old, source="startup")
     record_exit(db_uri=uri, session_id=session_id, exited=HostedTabExit(quitting=True, pid=42, exit_code=0))
@@ -359,6 +359,7 @@ def test_late_hooks_from_a_cleared_conversation_leave_the_current_turn_open(proc
     uri, session_id = process.scope.db_uri, process.session_id
     record_spawned(db_uri=uri, session_id=session_id, expected_seq=process.scope.launch_seq, spawned=HostedTabSpawned(
         harness_session_id=first, pid=42, cwd="/repo", worktree=None, extra_dirs=[], resume_effort=None, permission_pick=None,
+        cowork_tools="flags",
     ))
     send(process, "SessionStart", conversation=first, source="startup")
     for index in range(prior_turns):

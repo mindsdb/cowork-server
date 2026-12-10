@@ -235,7 +235,7 @@ async def test_hidden_tab_process_exit_and_app_quit_in_either_arrival_order(side
         await register(server=server, session_id=session_id)
         spawn = await server.api.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=headers, json={
             "harness_session_id": CONVERSATION, "pid": 42, "cwd": "/test/project", "worktree": None,
-            "extra_dirs": [], "resume_effort": None, "permission_pick": None,
+            "extra_dirs": [], "resume_effort": None, "permission_pick": None, "cowork_tools": "flags",
         })
         assert spawn.status_code == 204, spawn.text
         await post(server=server, hook=payload("SessionStart", source="startup"))
@@ -280,7 +280,7 @@ async def test_an_app_quit_withdraws_the_open_permission_ask_and_interrupts_its_
         await register(server=server, session_id=session_id)
         spawn = await server.api.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=headers, json={
             "harness_session_id": CONVERSATION, "pid": 42, "cwd": "/test/project", "worktree": None,
-            "extra_dirs": [], "resume_effort": None, "permission_pick": None,
+            "extra_dirs": [], "resume_effort": None, "permission_pick": None, "cowork_tools": "flags",
         })
         assert spawn.status_code == 204, spawn.text
         await post(server=server, hook=payload("SessionStart", source="startup"))
@@ -347,7 +347,7 @@ async def test_native_stop_holds_claude_stop_until_idle_and_distinguishes_quit_f
         async def spawn():
             response = await server.api.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=headers, json={
                 "harness_session_id": CONVERSATION, "pid": 42, "cwd": "/test/project", "worktree": None,
-                "extra_dirs": [], "resume_effort": None, "permission_pick": None,
+                "extra_dirs": [], "resume_effort": None, "permission_pick": None, "cowork_tools": "flags",
             })
             assert response.status_code == 204, response.text
 
@@ -534,7 +534,7 @@ async def test_only_the_observed_terminal_submission_marks_one_turn(sidecar, fac
         spawn = await server.api.put(HOSTED_TAB_PATH.format(session_id=session_id),
                                      headers={**DESKTOP, LAUNCH_SEQ_HEADER: str(launch_seq)}, json={
             "harness_session_id": CONVERSATION, "pid": 42, "cwd": "/test/project", "worktree": None,
-            "extra_dirs": [], "resume_effort": None, "permission_pick": None,
+            "extra_dirs": [], "resume_effort": None, "permission_pick": None, "cowork_tools": "flags",
         })
         assert spawn.status_code == 204, spawn.text
         await post(server=server, hook=payload("SessionStart", source="startup"))
