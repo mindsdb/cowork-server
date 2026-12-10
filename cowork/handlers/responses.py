@@ -3586,6 +3586,10 @@ class ResponsesHandler:
 
                     async def adopt_left_staged() -> None:
                         try:
+                            # Adopting creates artifacts, which only artifact.manage
+                            # may do; an unavailable answer (it raises) skips too.
+                            if not await product_permissions.has_product_permission(scope, "artifact.manage"):
+                                return
                             retried = await adopt_before_turn(
                                 scope=scope, project_path=artifacts.project_path,
                                 project_id=artifacts.project_id, conversation_id=conv_id,

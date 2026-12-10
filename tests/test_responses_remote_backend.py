@@ -5016,6 +5016,31 @@ async def test_a_failed_adoption_before_the_turn_does_not_stop_it(monkeypatch, t
     assert saved["assistant"] == "done"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [False, RuntimeError("auth unavailable")])
+async def test_the_adoption_before_the_turn_needs_artifact_manage(monkeypatch, tmp_path, answer):
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=["mine-1"])
+    asked = []
+
+    async def has_product_permission(scope, permission):
+        asked.append(permission)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(responses_mod.product_permissions, "has_product_permission", has_product_permission)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_delta", {"text": "done"}), ("turn_completed", {}),
+    ]))
+
+    await _run_staging_turn(handler)
+
+    assert asked == ["artifact.manage"]
+    assert "before_turn" not in calls["order"]
+    assert calls["job"]["writable_artifacts"] == ["mine-1"]
+    assert saved["assistant"] == "done"
+
+
 def _adopted(slug, name):
     from cowork.services.artifact_adopt import AdoptResult
 
