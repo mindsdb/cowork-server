@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
-from cowork.factory.events import Stopped, StoppedData
+from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
 from cowork.factory.models import FactoryEventRow
 
 if TYPE_CHECKING:
@@ -133,8 +133,8 @@ def _feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAt
         if attempt.phase in {"force_claimed", "force_authorized"} and attempt.confirmation_seq is None:
             return row.model_copy(update={"stop_attempt": attempt.model_copy(update={"confirmation_seq": event.seq})})
         return row
-    if outcome == "awaiting_confirmation" and row.harness in {"codex_tab", "codex_engine"}:
-        if attempt.phase == "dispatched" or (attempt.phase == "authorized" and row.harness == "codex_engine"):
+    if outcome == "awaiting_confirmation" and row.harness in {"codex_tab", "codex_engine", "anton"}:
+        if attempt.phase == "dispatched" or (attempt.phase == "authorized" and row.harness in STREAM_SOURCES):
             return _phase(row=row, attempt=attempt, phase="awaiting_confirmation", event=event)
         return row
     if attempt.phase_at is not None:
@@ -190,7 +190,8 @@ def _terminal_signal(row: SessionProjection, event: FactoryEventRow) -> bool:
     reason = event.data.get("reason")
     if row.harness == "claude_code":
         return event.source == "agent_view" and reason in {"unknown", "interrupt"}
-    return reason == "interrupt" and event.source == ("engine" if row.harness == "codex_engine" else "hook")
+    # The source whose interrupted turn end confirms a stop, for a harness that reports its own turns.
+    return reason == "interrupt" and event.source == STREAM_SOURCES.get(row.harness, "hook")
 
 
 def _queued_prompt(row: SessionProjection, attempt: StopAttempt, event: FactoryEventRow) -> bool:
@@ -212,7 +213,8 @@ def confirmation(*, current: SessionProjection, reduced: SessionProjection, even
     same_turn = turn is not None and (attempt.turn_index is None or attempt.turn_index == turn)
     queued = _queued_prompt(current, attempt, event)
     completed_tool = (attempt.allowed_tool or (attempt.deferred and attempt.phase in {"ready", "claimed", "pending_tool"}))
-    tool_end = (completed_tool and same_turn and event.kind == "turn.ended" and event.source in {"hook", "engine", "agent_view"}
+    tool_end = (completed_tool and same_turn and event.kind == "turn.ended"
+                and event.source in {"hook", "engine", "anton_stream", "agent_view"}
                 and reduced.state in {"idle", "waiting_outside"})
     if not tool_end and not (attempt.phase in _DELIVERED and attempt.phase != "force_authorized"
                               and (queued or ((same_turn or watched_idle) and _terminal_signal(current, event)))):
@@ -267,14 +269,22 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
             # The user's own prompt may start work, but only limit.resumed releases the pending key.
             return _phase(row=reduced, attempt=attempt.model_copy(update={"turn_index": reduced.turn_index}),
                           phase="pending_limit", event=event)
-        if attempt.phase in {"authorized", "force_authorized"} or (current.harness == "codex_engine" and attempt.phase in _DELIVERED):
+        if attempt.phase in {"authorized", "force_authorized"} or (
+            current.harness in STREAM_SOURCES and attempt.phase in _DELIVERED
+        ):
             if attempt.confirmation_seq is None and _queued_prompt(current, attempt, event):
                 attempt = attempt.model_copy(update={"confirmation_seq": event.seq})
             return forget_stop(reduced, attempt).model_copy(update={"past_stops": {**reduced.past_stops, attempt.id: attempt}})
         if attempt.phase in _DELIVERED and _queued_prompt(current, attempt, event):
             return reduced
         return forget_stop(reduced, attempt)
-    allowed = (event.kind == "ask.answered" and event.data.get("decision") in {"allow", "allow_once", "allow_rule"}
+    if event.kind == "ask.returned" and attempt.allowed_tool:
+        # Claude Code never applied the sent allow, so no allowed tool runs.
+        attempt = attempt.model_copy(update={"allowed_tool": False, "tool_name": None, "tool_use_id": None})
+        reduced = reduced.model_copy(update={"stop_attempt": attempt})
+    # An Anton approval card names its option as the decision, so its answer says whether it approved.
+    allowed = (event.kind in {"ask.sent", "ask.answered"}
+               and (event.data.get("decision") in {"allow", "allow_once", "allow_rule"} or event.data.get("approved") is True)
                and current.blocking_asks.keys() != reduced.blocking_asks.keys())
     if attempt.phase in _DELIVERED or attempt.phase == "authorized":
         if allowed:
@@ -303,7 +313,7 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
             attempt = attempt.model_copy(update={"allowed_tool": allowed, "tool_name": ask.tool_name if ask else None,
                                                  "tool_use_id": ask.tool_use_id if ask else None})
             return _phase(row=reduced, attempt=attempt, phase="pending_tool" if allowed else "ready", event=event)
-        if (attempt.phase == "pending_tool" and event.kind == "tool.used" and event.source in {"hook", "engine"}
+        if (attempt.phase == "pending_tool" and event.kind == "tool.used" and event.source in {"hook", "engine", "anton_stream"}
                 and event.at >= (attempt.phase_at or attempt.requested_at)
                 and (not attempt.tool_use_id or event.data.get("tool_use_id") == attempt.tool_use_id)
                 and (not attempt.tool_name or event.data.get("tool_name") == attempt.tool_name)):

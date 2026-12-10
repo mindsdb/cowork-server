@@ -17,9 +17,11 @@ from pydantic import (
 
 from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState
 from cowork.factory.events import (
+    CHAT_DELETED_REASON,
     END_AGENT_REASON,
     ENGINE_INTERRUPTION_REASONS,
     PERMISSION_MODE_PATTERN,
+    STREAM_SOURCES,
     HarnessPick,
     SessionLaunchingData,
 )
@@ -33,12 +35,16 @@ _PERMISSION_MODE = re.compile(r"[A-Za-z][A-Za-z_-]{0,39}")
 StateGroup = Literal["needs_you", "working", "idle", "stopped", "ended"]
 #: The harnesses a launch makes an agent row for: ``_launch`` refuses the rest,
 #: so the Agents list's harness filter covers every row.
-AgentHarness = Literal["claude_code", "codex_engine", "codex_tab"]
+AgentHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
 WatchLevel = Literal["full", "agent_list", "none"]
 WatchCause = Literal[
     "trust_declined", "sidecar_restarted", "managed_hooks_only", "all_hooks_off", "agent_view_disabled", "no_hooks",
 ]
 MANAGED_HOOK_CAUSES = ("managed_hooks_only", "all_hooks_off")
+#: Why an agent runs without Cowork's skills and MCP server. ``sideload_flags``: its launch, under the user's
+#: ``disableSideloadFlags``, could pass neither ``--plugin-dir`` nor ``--mcp-config`` and had no worktree to
+#: hold them instead. The launcher's ``adapter.degraded`` names it (``hosted_tabs.record_spawned``).
+ToolsCause = Literal["sideload_flags"]
 WatchCode = Literal["asks_in_terminal", "chat_unavailable", "cost_unavailable"]
 ActionCode = Literal["open_terminal", "resume", "stop_now", "force_stop"]
 LineCode = Literal[
@@ -47,6 +53,7 @@ LineCode = Literal[
     "stop_pending_ask", "stop_pending_limit", "stopped_then_sent", "stop_codex_unconfirmed",
     "background_tasks", "recurring_crons", "wait_ended", "limit_reached", "idle", "stopped", "interrupted",
     "failed", "failed_exit", "trust_not_accepted", "managed_settings_rejected", "done", "task_deleted", "archived",
+    "chat_deleted", "turn_cut",
 ]
 
 _GROUPS: dict[SessionState, StateGroup] = {
@@ -98,7 +105,7 @@ class SessionRow(BaseModel):
     project_id: str
     work_item_id: str | None
     name: str
-    harness: Literal["claude_code", "codex_engine", "codex_tab"]
+    harness: Literal["claude_code", "codex_engine", "codex_tab", "anton"]
     flow_agent: FlowAgent
     pick: HarnessPick
     harness_session_id: str | None = None
@@ -131,6 +138,10 @@ class SessionRow(BaseModel):
     last_signal_at: AwareDatetime
     watch_level: WatchLevel
     watch_cause: WatchCause | None = None
+    #: Hooks still report for such an agent, so this leaves ``watch_level`` and ``watch_cause`` as they set them,
+    #: and no hook clears it. The agent's next launch clears it, and that launch's spawn names it again when it
+    #: too starts without Cowork's tools.
+    tools_cause: ToolsCause | None = None
     line_code: LineCode
     line_args: LineArguments = Field(default_factory=LineArguments)
     action_code: ActionCode | None = None
@@ -262,7 +273,8 @@ class SessionProjection(SessionRow):
 
     @property
     def awaiting_engine_cancel(self) -> bool:
-        return self.harness == "codex_engine" and self.stop_attempt is not None and self.stop_attempt.phase == "awaiting_confirmation"
+        return (self.harness in STREAM_SOURCES and self.stop_attempt is not None
+                and self.stop_attempt.phase == "awaiting_confirmation")
 
     @property
     def stop_turn_index(self) -> int | None:
@@ -401,7 +413,17 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         )
         row = row.model_copy(update={"blocking_asks": outstanding})
         return _transition(row, "needs_you", "needs_you", event.at)
-    if event.kind not in {"ask.answered", "ask.withdrawn", "ask.expired"}:
+    if event.kind == "ask.returned":
+        # Claude Code never applied the sent allow, so its Terminal still asks and the agent waits again.
+        opened_seq = data.get("opened_seq")
+        if not isinstance(opened_seq, int) or opened_seq in outstanding:
+            return row
+        outstanding[opened_seq] = BlockingAsk(ask_id=ask_id, from_agent_list=False, tool_name=data.get("tool_name"))
+        row = row.model_copy(update={"blocking_asks": outstanding})
+        return _transition(row, "needs_you", "needs_you", event.at)
+    # A delivered answer ends the wait. The ask's own close, when the harness's record settles it, then finds
+    # nothing left to release.
+    if event.kind not in {"ask.sent", "ask.answered", "ask.withdrawn", "ask.expired"}:
         return row
     opened_seq = data.get("opened_seq")
     if opened_seq is None:
@@ -421,6 +443,9 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
 def _degraded(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     level = event.data.get("watch_level")
     reason = event.data.get("reason")
+    if reason in get_args(ToolsCause):
+        # Only the launcher knows which tools its launch gave the agent. The watch stays as hooks set it.
+        return row.model_copy(update={"tools_cause": reason}) if event.source == "launcher" else row
     if level is None:
         if reason == "agent_view_disabled":
             level = "none"
@@ -520,7 +545,7 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         if row.state == "stopped" and row.turn_index is not None and index <= row.turn_index:
             return row
         engine_id = None
-        if row.harness == "codex_engine":
+        if row.harness in STREAM_SOURCES:
             engine_id = (row.engine_turn_id if row.turn_index == index else None) or data.get("engine_turn_id")
         if not row.awaiting_relaunch_start:
             row = _conversation(row, event, first=True)
@@ -537,11 +562,11 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         if row.state in {"failed", "stopped", "interrupted", "limit_reached"} and data.get("opened_by") not in {"user", "resume"}:
             return row
         return _transition(row, "working", "working", event.at)
-    if row.harness == "codex_engine" and row.blocking_asks and row.turn_index is not None and index != row.turn_index:
+    if row.harness in STREAM_SOURCES and row.blocking_asks and row.turn_index is not None and index != row.turn_index:
         # A terminal for another turn cannot settle the current approval.
         return row
     row = row.model_copy(update={"turn_index": index, "conversation_had_turn": True})
-    if row.harness == "codex_engine":
+    if row.harness in STREAM_SOURCES:
         reason = data.get("reason")
         if row.state in {"interrupted", "failed"}:
             return row
@@ -549,8 +574,10 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
             return _failed(row, event)
         if reason in ENGINE_INTERRUPTION_REASONS:
             state = "stopped" if reason == "interrupt" else "interrupted"
+            # A turn the watchdog or a stalled view cut while Cowork stayed open reads apart from a quit's.
+            line: LineCode = "turn_cut" if state == "interrupted" and data.get("cut") is True else state
             row = row.model_copy(update={"blocking_asks": {}})
-            return _transition(row, state, state, event.at, action="resume")
+            return _transition(row, state, line, event.at, action="resume")
     elif data.get("reason") in {"failed", "interrupted"}:
         return row
     background = None
@@ -605,7 +632,7 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
     if row.relaunched and event.at < row.launched_at:
         return row
     claude = row.harness == "claude_code"
-    harness_source = "engine" if row.harness == "codex_engine" else "hook"
+    harness_source = STREAM_SOURCES.get(row.harness, "hook")
     fallback = claude and source == "agent_view"
     if source in {"engine", "hook", "agent_view", "anton_stream"} and source != harness_source and not fallback:
         return row
@@ -630,6 +657,11 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
 def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bool,
                    harness_source: str, fallback: bool) -> SessionProjection:
     kind, source, data = event.kind, event.source, event.data
+    if row.harness == "anton" and source == "anton_stream" and kind == "session.ended" and data.get("reason") == CHAT_DELETED_REASON:
+        if row.line_code == "chat_deleted":
+            return row
+        # Deleting the agent's chat ends the agent, whatever state its last turn left.
+        return _transition(row.model_copy(update={"blocking_asks": {}}), "done", "chat_deleted", event.at)
     if not claude and source == "engine" and kind == "session.ended":
         line = _ENGINE_TASK_END_LINES.get(data.get("reason"))
         if line is not None:
@@ -668,7 +700,7 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         if changed is not row and fallback and not row.seen_hook:
             return changed.model_copy(update={"watch_level": "agent_list"})
         return changed
-    if kind == "interrupted" and source == ("launcher" if claude else "engine") and row.state != "failed":
+    if kind == "interrupted" and source == ("launcher" if claude else harness_source) and row.state != "failed":
         row = row.model_copy(update={"blocking_asks": {}})
         return _transition(row, "interrupted", "interrupted", event.at, action="resume")
     if kind == "failed" and source == "hook" and data.get("reason") == "rate_limit" and row.pick.launch_mode == "own_login":
@@ -705,7 +737,8 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     if kind in {"model.changed", "effort.changed"} and source in {harness_source, "window"}:
         field = "model" if kind == "model.changed" else "effort"
         value = data.get("to_" + field)
-        if isinstance(value, str) or (field == "effort" and "to_effort" in data and value is None):
+        # None restores the harness's own pick: the default effort, or Anton's Model Router.
+        if isinstance(value, str) or ("to_" + field in data and value is None):
             try:
                 pick = HarnessPick.model_validate({**row.pick.model_dump(), field: value})
             except ValidationError:
@@ -737,7 +770,7 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         confirms_escape = kind == "turn.ended" and data.get("reason") in {"unknown", "interrupt"}
         if not (confirms_answer or confirms_escape):
             return row
-    if source == "engine" and kind in {"tool.used", "subagent.started", "compacted"}:
+    if source in {"engine", "anton_stream"} and kind in {"tool.used", "subagent.started", "compacted"}:
         row = _activity(row, event)
     if fallback and not row.seen_hook and kind in {"turn.started", "turn.ended"}:
         row = row.model_copy(update={"watch_level": "agent_list"})

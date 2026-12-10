@@ -78,8 +78,9 @@ queued prompt whose own UserPromptSubmit hook of the user's still runs,
 Claude Code 2.1.337 fires that prompt's hooks again at the drain, under the
 drained turn's new ``prompt_id``, 17 to 43 ms after the Interrupt's hook in
 the live recordings. A prompt with a new id that holds the text of a prompt
-the running drained turn ran, and that comes within ``REFIRE_WINDOW`` of the
-user's own stop that drained it, is that drained turn's own (``_refires``):
+the running drained turn ran, and whose hook's relay started within
+``REFIRE_WINDOW`` of the relay start of the user's own stop that drained it,
+is that drained turn's own (``_refires``):
 it runs beside the drained turn rather than queued under it, so the drained
 turn's Stop, which carries its id, ends them both. The user's own identical
 prompt queued under a drained turn carries the same id and text, so only the
@@ -182,7 +183,8 @@ _STEP_KIND = "tool.used"
 #: How many launches' replays the process keeps (``_REPLAYS``).
 _REPLAYS_KEPT = 64
 #: How soon after the user's own stop that drained a queued prompt Claude
-#: Code's second UserPromptSubmit for that prompt comes (``_refires``).
+#: Code's second UserPromptSubmit for that prompt comes, between the two
+#: hooks' relay starts (``_refires``).
 REFIRE_WINDOW = timedelta(milliseconds=500)
 
 
@@ -215,6 +217,9 @@ class PendingPrompt(NamedTuple):
     prompt_id: str | None
     #: ``stored_prompt_digest`` of the prompt as the stream stores it.
     digest: str | None = None
+    #: ``TurnStartedData.hook_started_at`` as the stream stores it, which
+    #: places a refired prompt as its stored row does (``_refires``).
+    started_at: datetime | None = None
 
 
 class PendingEnd(NamedTuple):
@@ -260,6 +265,8 @@ class _Start(NamedTuple):
     #: A pending prompt's ``stored_prompt_digest``; a stored one's is read
     #: from its row when needed (``_refires``).
     digest: str | None = None
+    #: ``TurnStartedData.hook_started_at``.
+    started_at: datetime | None = None
 
 
 class _End(NamedTuple):
@@ -270,6 +277,8 @@ class _End(NamedTuple):
     prompt_id: str | None
     #: The user's own Esc or Ctrl+C stopped the running turn (``user_stop``).
     user_stop: bool
+    #: An Interrupt's ``TurnEndedData.hook_started_at``.
+    started_at: datetime | None = None
 
 
 class _TakeBack(NamedTuple):
@@ -314,6 +323,9 @@ class _Turn:
     #: The end that drained it was the user's own Esc or Ctrl+C, which can
     #: fire its UserPromptSubmit again (``_refires``).
     drained_by_user_stop: bool = False
+    #: When that end's relay started, or its time when the relay sent no
+    #: start (``_refires``).
+    drain_began: datetime | None = None
     #: Queued by its prompt id alone while no turn of the writer's ran in
     #: view: Claude Code queued it while the Stop hooks of the turn that
     #: carried its id still ran, and drains it once they return, or under a
@@ -378,6 +390,11 @@ class _Row(NamedTuple):
     user_stop: bool | None
     phantom: bool | None
     restored: bool | None
+    #: ``hook_started_at`` as stored, an ISO 8601 time.
+    hook_started_at: str | None
+
+    def started_at(self) -> datetime | None:
+        return None if self.hook_started_at is None else datetime.fromisoformat(self.hook_started_at)
 
 
 def _items(*, rows: list[_Row]) -> list[_Start | _End | _TakeBack | _ListEnd]:
@@ -391,13 +408,16 @@ def _items(*, rows: list[_Row]) -> list[_Start | _End | _TakeBack | _ListEnd]:
                 items.append(_ListEnd(place=place, turn_index=row.turn_index))
         elif row.kind == "turn.started":
             assert row.turn_index is not None
-            items.append(_Start(place=place, turn_index=row.turn_index, prompt_id=row.prompt_id))
+            items.append(_Start(
+                place=place, turn_index=row.turn_index, prompt_id=row.prompt_id, started_at=row.started_at(),
+            ))
         elif row.kind == "turn.ended" and row.source == "sidecar":
             kind = "restored" if row.restored is True else "phantom"
             items.append(_End(place=place, kind=kind, turn_index=row.turn_index, prompt_id=None, user_stop=False))
         elif row.kind != "stopped":
             items.append(_End(
                 place=place, kind="hook", turn_index=row.turn_index, prompt_id=row.prompt_id, user_stop=row.user_stop is True,
+                started_at=row.started_at(),
             ))
         elif row.turn_index is not None:
             # A stop that names no turn found none running, so it ends none.
@@ -473,6 +493,7 @@ class LaunchTurns:
         if prompt is not None:
             pending.append(_Start(
                 place=prompt.place, turn_index=prompt.turn_index, prompt_id=prompt.prompt_id, digest=prompt.digest,
+                started_at=prompt.started_at,
             ))
         if end is not None:
             pending.append(_End(
@@ -556,7 +577,7 @@ class LaunchTurns:
         query = select(
             FactoryEventRow.kind, FactoryEventRow.source, FactoryEventRow.at, FactoryEventRow.seq,
             FactoryEventRow.prompt_id, data["turn_index"].as_integer(), data["user_stop"].as_boolean(),
-            data["phantom"].as_boolean(), data["restored"].as_boolean(),
+            data["phantom"].as_boolean(), data["restored"].as_boolean(), data["hook_started_at"].as_string(),
         ).where(
             *launch_events(launch=self._launch), or_(
                 and_(col(FactoryEventRow.kind).in_((*_HOOK_TURN_KINDS, *_FAILURE_KINDS)), FactoryEventRow.source == "hook"),
@@ -626,11 +647,15 @@ class LaunchTurns:
         ``REFIRE_WINDOW`` of the user's own stop that drained it: Claude Code
         fired that prompt's UserPromptSubmit again at the drain, under the
         drained turn's id, since the user's Esc drained it while the user's
-        own hook for it still ran. Read only while a drained turn runs."""
+        own hook for it still ran. Read only while a drained turn runs. The
+        window runs between the two hooks' relay starts, since Claude Code
+        fires both at the drain and a relay can deliver either late, and
+        from a hook's receipt when its relay sent no start."""
+        began = start.started_at or start.place.at
         drained = [
             turn.start.seq for turn in self._running.values()
-            if turn.drained_turn and turn.drained is not None and turn.drained_by_user_stop
-            and start.place.at - turn.drained.at <= REFIRE_WINDOW
+            if turn.drained_turn and turn.drain_began is not None and turn.drained_by_user_stop
+            and began - turn.drain_began <= REFIRE_WINDOW
         ]
         if not drained:
             return False
@@ -675,6 +700,7 @@ class LaunchTurns:
         turn.drained_turn = turn.shared
         # Cowork's Stop presses the same Esc as the user's own stop.
         turn.drained_by_user_stop = end.user_stop or end.kind == "stopped"
+        turn.drain_began = end.started_at or end.place.at
 
     def _end(self, end: _End) -> None:
         self._end_turns(end)
@@ -879,6 +905,25 @@ class LaunchTurns:
         return PromptQueue(
             queued=True, drained_at=drained.at if drained else None, ended_at=turn.stop.at if turn.stop else None,
         )
+
+    def drain(self, *, turn_index: int) -> Place | None:
+        """The turn end that drained the prompt of ``turn_index`` into a
+        drained turn, which starts there. None for a prompt that ran on its
+        own or that a tool step folded into the running turn, while no end
+        drained it, and when the end that drained it also ended its drained
+        turn: that turn ran at some time before the end, which no hook
+        shows."""
+        turn = self._turns.get(turn_index)
+        if turn is None or not turn.drained_turn or turn.drained is None or turn.drained == turn.stop:
+            return None
+        return turn.drained
+
+    def own_end(self, *, turn_index: int) -> Place | None:
+        """The turn end that ended ``turn_index`` as its own end, so its
+        reply is the turn's (``replied_at``); None while the turn runs and
+        when another turn's end ended it."""
+        turn = self._turns.get(turn_index)
+        return None if turn is None or turn.stop is None or turn.foreign_end else turn.stop
 
     def ended_at(self, *, place: Place) -> frozenset[int]:
         """The turns the turn end at ``place`` ended."""

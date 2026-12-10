@@ -1,7 +1,7 @@
 """Persist the Factory agent state in the event writer's transaction."""
 
 from datetime import datetime
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from pydantic import BaseModel
 from sqlalchemy import ColumnElement, ScalarSelect
@@ -33,15 +33,16 @@ class SessionSummary(BaseModel):
 
 def agents_row_name(
     *, session_id: ColumnElement[str | None], user_id: str | ColumnElement[str], project_id: str | ColumnElement[str],
+    field: Literal["name", "flow_agent"] = "name",
 ) -> ScalarSelect[str | None]:
-    """The agent's name from its Agents row, as a subquery correlated to the caller's columns
-    (``user_id`` and ``project_id`` may be values).
+    """The agent's name, or with ``field`` its flow agent, from its Agents row, as a subquery
+    correlated to the caller's columns (``user_id`` and ``project_id`` may be values).
 
     A records delete removes a stopped or ended agent's launch events and keeps
     its row (``cowork.factory.records_delete``), so a reader that names an
     agent from its launch falls back to this.
     """
-    return select(col(FactorySessionRow.projection)["name"].as_string()).where(
+    return select(col(FactorySessionRow.projection)[field].as_string()).where(
         FactorySessionRow.session_id == session_id, FactorySessionRow.user_id == user_id,
         FactorySessionRow.project_id == project_id,
     ).scalar_subquery()
@@ -131,7 +132,7 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
     # projection ignores it. Historical receipts have no decision field.
     if row.kind in {"failed", "interrupted", "session.ended", "turn.ended", "limit.reached"}:
         row.data = {**row.data, "session_state_transition": None}
-    if row.session_id is None or row.harness not in ("claude_code", "codex_engine", "codex_tab"):
+    if row.session_id is None or row.harness not in ("claude_code", "codex_engine", "codex_tab", "anton"):
         return _ignored(row=row)
     launch = row.kind == "session.launching" and row.source == "launcher"
     stored = session.get(FactorySessionRow, row.session_id)

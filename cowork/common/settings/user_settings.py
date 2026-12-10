@@ -1456,7 +1456,14 @@ class UserSettings(Settings):
         the agent's LLM client (``build_llm_client``) agree on what "configured"
         means — adding any key takes effect even if the stored
         ``planning_provider`` still points at a keyless provider. Returns
-        ``preferred`` unchanged when nothing is configured."""
+        ``preferred`` unchanged when nothing is configured.
+
+        Org mode runs every turn on MindsHub, so it resolves to MindsHub
+        whatever is stored: a provider row written before the settings API
+        refused one there must not turn off what only MindsHub offers (the
+        browser, Jev decisions, minted quick-edit keys)."""
+        if get_app_settings().tenancy_mode == "org":
+            return Provider.MINDS_CLOUD
         if self._has_key(preferred):
             return preferred
         # Probe ALL providers (incl. gemini / openai-compatible, which have

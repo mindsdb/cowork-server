@@ -1,7 +1,8 @@
 """The lifespan's background work: the self-hosted router probe runs after
 bootstrap without delaying readiness, the loop watchdog runs while the
 server serves, the shared root is resolved before the server serves, and a
-start with a factory store reads the checkout once."""
+start with a factory store reads the checkout once and follows Anton agents
+until the turns drain."""
 
 import asyncio
 import functools
@@ -19,6 +20,8 @@ from pydantic import SecretStr
 from cowork import server
 from cowork.services import router_probe
 from cowork.streaming import registry
+
+from _turn_hooks import isolated_hooks
 
 
 async def test_factory_desktop_read_is_ready_while_turns_wait_for_shared_imports(boot, monkeypatch, factory_store):
@@ -140,6 +143,44 @@ async def test_a_start_with_a_factory_store_reads_the_checkout_once(boot, monkey
         checkout.read_checkout_revision.cache_clear()
 
 
+async def test_a_start_with_a_factory_store_follows_anton_agents_until_the_turns_drain(
+    boot, monkeypatch, factory_store,
+):
+    """The start registers the Anton adapter before any turn runs. The
+    shutdown closes it only after the turn drain, whose endings queue each
+    Anton agent's turn end for the adapter to write."""
+    from cowork.factory import anton_events, ask_broker
+    from cowork.streaming import turn_observers
+
+    app, _order, _probe = boot()
+    monkeypatch.setattr(server, "run_dev_setup", lambda: factory_store)
+    monkeypatch.setattr(ask_broker, "get_ask_broker", lambda *, db_uri: SimpleNamespace(recover=lambda: None))
+    monkeypatch.setattr(anton_events, "_registered", None)
+    order: list[str] = []
+    drain = registry.shutdown
+
+    async def shutdown(**kwargs):
+        order.append("turns drained")
+        return await drain(**kwargs)
+
+    close = anton_events.AntonEvents.close
+
+    def closing(self, *, timeout):
+        order.append("adapter closed")
+        close(self, timeout=timeout)
+
+    monkeypatch.setattr(registry, "shutdown", shutdown)
+    monkeypatch.setattr(anton_events.AntonEvents, "close", closing)
+    with isolated_hooks():
+        async with server.lifespan(app):
+            adapter = anton_events._registered
+            assert adapter is not None and adapter.db_uri == factory_store
+            assert adapter.observe in turn_observers._factories
+        assert order == ["turns drained", "adapter closed"]
+        assert adapter.observe not in turn_observers._factories
+        assert anton_events._registered is None
+
+
 @pytest.mark.parametrize("signed_in", [True, False])
 async def test_factory_pr_worker_runs_on_start_and_drains_on_shutdown(boot, monkeypatch, signed_in, factory_store):
     from cowork.factory import ask_broker, environment, pr_worker
@@ -202,6 +243,11 @@ def boot(monkeypatch):
     monkeypatch.setattr(server, "_start_channels", AsyncMock())
     monkeypatch.setattr(server, "_run_artifact_owner_backfill", AsyncMock())
     monkeypatch.setattr("cowork.channels.ingress.start_reconciler", lambda *args: None)
+    # The sweep walks every project left in the shared test DB by earlier tests;
+    # on a slow runner that alone outran the probe test's 2 s budget.
+    monkeypatch.setattr(
+        "cowork.services.scratchpad_sessions.sweep_orphan_sessions", lambda session: 0
+    )
 
     monkeypatch.setattr(router_probe, "run_router_startup_probe", AsyncMock())
 

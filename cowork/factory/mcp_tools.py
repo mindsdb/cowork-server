@@ -12,10 +12,11 @@ from io import StringIO
 from itertools import islice
 from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.integrations import DeveloperIntegrationService
+from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.common.reference_data import UNTRUSTED_REFERENCE
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
@@ -25,7 +26,7 @@ from cowork.factory.event_stream import append_event
 from cowork.factory.events import FlowAgent, SecurityDenied, SecurityDeniedData, SessionLaunchingData
 from cowork.factory.handoffs import HandoffError, StepDoneInput, flow_agents, read_gate_decisions, step_done
 from cowork.factory.library import LibraryError, get_agent_page, get_page, write_page
-from cowork.factory.library_contracts import ANALYSIS_KINDS, PAGE_KINDS, PAGE_SUMMARY_MAX_CHARS, one_line_summary
+from cowork.factory.library_contracts import ANALYSIS_KINDS, PAGE_KINDS, PageSummary
 from cowork.factory.mail import (
     MAX_WAIT_SECONDS,
     UNREAD_LIMIT,
@@ -123,16 +124,10 @@ class LibraryWriteInput(ToolInput):
     page_id: str | None = Field(default=None, min_length=1)
     base_version: int | None = Field(default=None, ge=1, description="The version you read before editing.")
     asked: str | None = Field(default=None, description="The user's request this page answers. Omit on later saves to keep it.")
-    summary: str | None = Field(
-        default=None, max_length=PAGE_SUMMARY_MAX_CHARS,
+    summary: PageSummary = Field(
+        default=None,
         description="One line on what this version changes, shown in the page's Versions panel. Line breaks become spaces.",
     )
-
-    @field_validator("summary", mode="before")
-    @classmethod
-    def _fold_summary(cls, value: object) -> object:
-        # Fold before the length check, so the limit counts the line the panel shows.
-        return one_line_summary(text=value) if isinstance(value, str) else value
 
 
 class GitHubItemInput(ToolInput):
@@ -592,7 +587,11 @@ STEP_DONE = Tool(
         "Report progress with agent_step alone. For Your sign-off, send agent_step='sign_off' and summary, "
         "without next. Read your sign_off state and decision with work_item_get before continuing. "
         "To hand off, send summary and next, using explicit null after the last agent. "
-        "Only the user's Start can launch the proposed agent."
+        "Only the user's Start can launch the proposed agent. "
+        "A Codex writer opens its Plan ask with agent_step set to its plan step and summary, and omits next. Keep that "
+        f"summary under {MAX_SANITIZED_STRING_CHARS:,} characters and leave credential-shaped name: value or "
+        "name=value text out of it: Cowork opens only a plan it can show in full. The go starts your build turn, and "
+        "Code refuses a move to build until then."
     ),
     allowed_agents=frozenset(get_args(FlowAgent)) - {"coordinator"},
     annotations={"destructiveHint": False, "openWorldHint": False}, handler=_step_done,

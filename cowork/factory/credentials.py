@@ -23,8 +23,8 @@ from cowork.coding.inference_proxy import INFERENCE_PATHS
 from cowork.factory.ask_ids import decode_ask_id
 from cowork.factory.ask_refusals import record_window_refusal
 from cowork.factory.contract import (
-    GO_CHECK_PATH, HOSTED_TAB_PATH, OTLP_PATH, SESSION_END_PATH, STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH,
-    STOP_READY_PATH,
+    GO_CHECK_PATH, HOSTED_TAB_PATH, OTLP_PATH, SESSION_END_PATH, SIDELOAD_PATH, STOP_ALL_NOW_PATH, STOP_NOW_PATH,
+    STOP_OBSERVATION_PATH, STOP_READY_PATH,
 )
 from cowork.factory.engine_inference import observe_engine_response
 from cowork.factory.event_stream import append_event
@@ -198,7 +198,7 @@ class FactoryBearerTokenMiddleware(BearerTokenMiddleware):
             or path.startswith(_LAUNCH_PREFIXES) or _SESSION_END.fullmatch(path)
             or path in (FACTORY_KIND_OF_WORK_PATH, FACTORY_DEFAULT_PICKS_PATH)
             or path.startswith((FACTORY_KIND_OF_WORK_PATH + "/", FACTORY_DEFAULT_PICKS_PATH + "/"))
-            or path in {STOP_NOW_PATH, STOP_ALL_NOW_PATH, STOP_READY_PATH, STOP_OBSERVATION_PATH}
+            or path in {STOP_NOW_PATH, STOP_ALL_NOW_PATH, STOP_READY_PATH, STOP_OBSERVATION_PATH, SIDELOAD_PATH}
         ):
             token = _bearer(request.headers)
             if not self._token or token is None or not hmac.compare_digest(token.encode(), self._token.encode()):

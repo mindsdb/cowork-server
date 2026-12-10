@@ -66,7 +66,7 @@ def _end(*, store: Store, session_id: str, source: str = "launcher", reason: str
 def _spawn(*, store: Store, session_id: str, pid: int = PID, launch_seq: int | None = None) -> None:
     record_spawned(db_uri=store.db_uri, session_id=session_id, spawned=HostedTabSpawned(
         harness_session_id=session_id, pid=pid, cwd="/repo", worktree=None, extra_dirs=[],
-        resume_effort=None, permission_pick=None,
+        resume_effort=None, permission_pick=None, cowork_tools="flags",
     ), expected_seq=launch_seq)
 
 

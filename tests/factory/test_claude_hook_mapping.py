@@ -51,20 +51,31 @@ def test_stop_carries_the_reply_and_only_the_documented_background_and_cron_summ
     }
 
 
-@pytest.mark.parametrize(("reason", "source", "via", "user_stop"), [
-    ("stop", "user", "terminal", True), ("permission_denied", "user", "terminal", False),
-    ("stop", "client", "terminal", False), ("stop", None, "terminal", False), ("stop", "user", "client", False),
+@pytest.mark.parametrize(("reason", "source", "via", "user_stop", "by_user"), [
+    ("stop", "user", "terminal", True, True), ("permission_denied", "user", "terminal", False, True),
+    ("stop", "client", "terminal", False, False), ("stop", None, "terminal", False, False),
+    ("stop", "user", "client", False, True), ("other", "system", None, False, False),
+    ("stop", "session", None, False, False),
 ])
-def test_an_interrupt_ends_the_turn_it_names(reason, source, via, user_stop):
-    """Claude Code fires Interrupt, and no Stop, when the user's Esc or
-    Ctrl+C stops the running turn. Only the user's own key in the terminal
-    on a running turn, not on a dialog, is a user stop, as desktop main's
-    claimStopKey reads it."""
+def test_an_interrupt_ends_the_turn_it_names(reason, source, via, user_stop, by_user):
+    """Claude Code fires Interrupt, and no Stop, when an aborted turn ends.
+    Only the user's own key in the terminal on a running turn, not on a
+    dialog, is a user stop, as desktop main's claimStopKey reads it. Every
+    abort Claude Code pins on the user is the user's, a client's stop
+    included, and one it pins on the system or the session is not."""
     hook = observation("Interrupt", reason=reason, source=source, via=via)
     event = map_observation(hook, turn_index=4)
     assert (event.kind, event.prompt_id, event.at, event.source) == ("turn.ended", "prompt", hook.received_at, "hook")
-    expected = {"turn_index": 4, "reason": "interrupt"} | ({"user_stop": True} if user_stop else {})
+    expected = {"turn_index": 4, "reason": "interrupt", "by_user": by_user} | ({"user_stop": True} if user_stop else {})
     assert event.data.model_dump(exclude_none=True) == expected
+
+
+def test_an_interrupt_keeps_its_relay_start_and_never_one_after_its_receipt():
+    """The tray measures a refired prompt's window from the Interrupt's own relay start."""
+    hook = observation("Interrupt", reason="stop", source="user", via="terminal", started_at="2025-12-31T23:59:59+00:00")
+    assert map_observation(hook, turn_index=4).data.hook_started_at == datetime(2025, 12, 31, 23, 59, 59, tzinfo=UTC)
+    late = observation("Interrupt", reason="stop", source="user", via="terminal", started_at="2026-01-01T00:00:01+00:00")
+    assert map_observation(late, turn_index=4).data.hook_started_at == late.received_at
 
 
 @pytest.mark.parametrize(("kind", "fields", "event_kind", "data"), [
@@ -138,19 +149,6 @@ def test_a_subagents_or_teammates_tool_is_marked_as_an_agents():
         tool_response="", agent_id="aworker2-abf942eec50562f7", agent_type="worker2",
     )
     assert map_observation(hook, turn_index=1).data.model_dump()["from_agent"] is True
-
-
-@pytest.mark.parametrize(("fields", "data"), [
-    ({}, {}),
-    ({"agent_id": "aworker2-abf942eec50562f7", "agent_type": "worker2"}, {"from_agent": True}),
-])
-def test_a_tool_batch_keeps_only_its_arrival_and_whether_an_agent_ran_it(fields, data):
-    """The writer's batch folds a queued prompt into its turn, and a subagent's or a teammate's folds none."""
-    hook = observation("PostToolBatch", **fields, tool_calls=[{"tool_name": "Bash", "tool_input": {"command": "ls"}}])
-    event = map_observation(hook, turn_index=2)
-    assert (event.kind, event.prompt_id, event.at, event.source) == ("tool.batch", "prompt", hook.received_at, "hook")
-    assert event.data.model_dump() == data
-    assert "ls" not in event.model_dump_json()
 
 
 @pytest.mark.parametrize("kind", ["PostToolUse", "PostToolUseFailure"])

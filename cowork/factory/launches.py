@@ -44,6 +44,7 @@ from cowork.factory.contract import (
     GoRefusal,
     LaunchFailedReason,
     PluginSkill,
+    SideloadAnswer,
     StartHarness,
     start_launch_mode,
 )
@@ -66,6 +67,7 @@ from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation
 from cowork.factory.notifier import notifier_for
+from cowork.factory.otlp_store import sideload_locked
 from cowork.factory.records import launch_pick
 from cowork.factory.session_launches import (
     active_agent_launch_in_transaction,
@@ -468,7 +470,21 @@ def use_go_in_transaction(
             plugin_skills(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent)
             if pick.harness == "claude_code" else []
         ),
+        sideload_locked=sideload_locked(session=session, user_id=row.user_id),
     )
+
+
+def read_sideload(*, db_uri: str, user_id: str, project_id: str | None) -> SideloadAnswer:
+    """Desktop main's checks before a hosted launch: the user's sideload lock, and whether an agent started for
+    the Project ``project_id`` names works in the Project's own folder. Raises ``WorkItemNotFound`` when
+    ``project_id`` names no Project."""
+    from cowork.factory.worktrees import runs_in_project_folder
+
+    with read_transaction(db_uri=db_uri) as db:
+        return SideloadAnswer(
+            sideload_locked=sideload_locked(session=db, user_id=user_id),
+            project_folder=project_id is not None and runs_in_project_folder(session=db, project_id=project_id),
+        )
 
 
 def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:

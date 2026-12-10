@@ -26,7 +26,7 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
-from cowork.factory.ask_broker import deadline_action, get_ask_broker, queues_inbox_answers
+from cowork.factory.ask_broker import COWORK_RESTARTED, deadline_action, get_ask_broker, queues_inbox_answers
 from cowork.factory.ask_records import (
     NONBLOCKING_ASK_KINDS, Handoff, OpenAsk, Proposal, proposal_of, terminal_reason,
 )
@@ -60,42 +60,100 @@ def _asks_with_agent_name():
             FactoryEventRow.source == "launcher",
             FactoryEventRow.kind == "session.launching",
         )
-        .order_by(col(FactoryEventRow.seq).desc()).limit(1).scalar_subquery()
+        # Ordered on an expression, which no index serves, so SQLite finds the
+        # session's few launches through ix_factory_event_turn_boundary
+        # (session_id, kind) and sorts those. Ordered on the column, it walks
+        # the session's events backwards through ix_factory_events_session_seq
+        # until it meets a launch, once for every ask it names.
+        .order_by((col(FactoryEventRow.seq) + 0).desc()).limit(1).scalar_subquery()
     )
     # An agent whose records were deleted has no launch left, and its Agents row still names it.
     row_name = agents_row_name(session_id=AskRow.session_id, user_id=AskRow.user_id, project_id=AskRow.project_id)
     return select(AskRow, func.coalesce(name, row_name))
 
 
+def _closed_at(*, kind: str):
+    """The time of the ask's latest closing event of ``kind``."""
+    close = select(FactoryEventRow.at).where(
+        FactoryEventRow.session_id == AskRow.session_id, FactoryEventRow.user_id == AskRow.user_id,
+        FactoryEventRow.kind == kind, col(FactoryEventRow.data)["ask_id"].as_string() == AskRow.ask_id,
+    )
+    return close.order_by(col(FactoryEventRow.seq).desc()).limit(1).scalar_subquery()
+
+
 def _recent_expired_asks(*, session: Session, owner: str | None) -> list[OpenAsk]:
-    """The latest expired asks whose card closes to one row: MCP questions, and a Codex engine's approvals and questions.
+    """The latest expired asks whose card closes to one row: MCP questions, a Codex engine's approvals and
+    questions, and an Anton agent's questions and approval cards.
 
     Each carries the time its ``ask.expired`` event names as ``closed_at``. A
-    Codex engine counts its own deadline, which a sleep delays past ``expires_at``.
+    Codex engine counts its own deadline, which a sleep delays past ``expires_at``,
+    and More time moves an Anton question's ``expires_at`` along with Anton's wait.
     """
     if owner is None:
         return []
-    closed_at = (
-        select(FactoryEventRow.at)
-        .where(
-            FactoryEventRow.session_id == AskRow.session_id, FactoryEventRow.user_id == AskRow.user_id,
-            FactoryEventRow.kind == "ask.expired",
-            col(FactoryEventRow.data)["ask_id"].as_string() == AskRow.ask_id,
-        )
-        .order_by(col(FactoryEventRow.seq).desc()).limit(1).scalar_subquery()
-    )
+    closed_at = _closed_at(kind="ask.expired")
     rows = session.exec(
         _asks_with_agent_name().add_columns(closed_at).where(
             AskRow.user_id == owner, AskRow.state == "expired",
             or_(
                 and_(AskRow.source == "mcp", AskRow.kind == "question", AskRow.expiry_effect == "no_answer"),
                 and_(AskRow.source == "engine", AskRow.harness == "codex_engine"),
+                and_(AskRow.source == "anton_stream", AskRow.harness == "anton"),
             ),
         ).order_by(col(AskRow.expires_at).desc(), col(AskRow.opened_seq).desc(), AskRow.ask_id).limit(50)
     )
     return [
         OpenAsk(**row.model_dump(), terminal_reason=terminal_reason(row=row), agent_name=name, queue_blocked=False,
                 repeatedly_asking=False, repeatedly_asking_until=None, closed_at=at)
+        for row, name, at in rows
+    ]
+
+
+def _newest_restart_withdrawals(*, owner: str):
+    """The owner's 50 newest ``ask.withdrawn`` events that close an Anton or a
+    Codex engine ask as "Cowork restarted", each as its ask's id, the event's
+    time and the ask's opening seq, newest close first."""
+    return select(
+        AskRow.ask_id, FactoryEventRow.at.label("closed_at"), AskRow.opened_seq,
+    ).join(FactoryEventRow, and_(
+        col(FactoryEventRow.data)["ask_id"].as_string() == AskRow.ask_id,
+        FactoryEventRow.session_id == AskRow.session_id, FactoryEventRow.user_id == AskRow.user_id,
+    )).where(
+        FactoryEventRow.user_id == owner, FactoryEventRow.kind == "ask.withdrawn",
+        col(FactoryEventRow.data)["reason"].as_string() == COWORK_RESTARTED,
+        AskRow.user_id == owner, AskRow.state == "withdrawn",
+        or_(
+            and_(AskRow.source == "engine", AskRow.harness == "codex_engine"),
+            and_(AskRow.source == "anton_stream", AskRow.harness == "anton"),
+        ),
+    ).order_by(col(FactoryEventRow.at).desc(), col(AskRow.opened_seq).desc(), AskRow.ask_id).limit(50)
+
+
+def _recent_restarted_asks(*, session: Session, owner: str | None) -> list[OpenAsk]:
+    """The latest Anton and Codex engine asks a quit or restart withdrew as "Cowork restarted", newest close first.
+
+    Anton's closes give that reason at the quit's turn end (``turn_end_plan``'s
+    ``shutdown``) and, for an ask the quit left open, at the next start's
+    ``AskBroker.recover``. A Codex engine's ask closes with it when its engine's
+    turn did not survive the restart. Each ask carries the time its ``ask.withdrawn``
+    event names as ``closed_at``, and the reason as ``withdrawal_reason``.
+
+    The read picks the 50 newest withdrawals first (``_newest_restart_withdrawals``)
+    and names the agent of those 50 asks only, each from its session's
+    launches (``_asks_with_agent_name``). So the naming costs the same however
+    many asks a restart withdrew, and however many events their sessions hold.
+    """
+    if owner is None:
+        return []
+    newest = _newest_restart_withdrawals(owner=owner).subquery()
+    rows = session.exec(
+        _asks_with_agent_name().add_columns(newest.c.closed_at).join(newest, newest.c.ask_id == AskRow.ask_id)
+        .order_by(newest.c.closed_at.desc(), newest.c.opened_seq.desc(), AskRow.ask_id)
+    )
+    return [
+        OpenAsk(**row.model_dump(), terminal_reason=terminal_reason(row=row), agent_name=name, queue_blocked=False,
+                repeatedly_asking=False, repeatedly_asking_until=None, closed_at=at,
+                withdrawal_reason=COWORK_RESTARTED)
         for row, name, at in rows
     ]
 
@@ -325,6 +383,7 @@ def _read_snapshot(
             open_asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting),
             recent_rule_saves=_recent_rule_saves(session=session, owner=owner_user_id, now=now),
             recent_expired_asks=_recent_expired_asks(session=session, owner=owner_user_id),
+            recent_restarted_asks=_recent_restarted_asks(session=session, owner=owner_user_id),
             sessions=[SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed) for row in rows],
             work_items=_work_items(session=session, owner_user_id=owner_user_id),
             session_costs=read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id),

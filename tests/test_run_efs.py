@@ -47,10 +47,11 @@ async def holding(count: int, scope: TenantScope):
         started.release()
         release.wait(timeout=30)
 
-    calls = [asyncio.create_task(run_efs(blocked, scope=scope)) for _ in range(count)]
-    for _ in range(count):
-        await asyncio.to_thread(started.acquire)
+    # The held calls wait for their slots: the one-second pool timeout is for the call a test expects refused.
+    calls = [asyncio.create_task(run_efs(blocked, scope=scope, deadline=False)) for _ in range(count)]
     try:
+        for _ in range(count):
+            assert await asyncio.to_thread(started.acquire, True, 5), "a held call never started"
         yield
     finally:
         release.set()
@@ -191,7 +192,7 @@ async def test_an_organizations_work_with_no_person_holds_one_share_and_leaves_s
     ]
     try:
         for _ in range(db_session.settings.storage.efs_share):
-            await asyncio.to_thread(started.acquire)
+            assert await asyncio.to_thread(started.acquire, True, 5), "a channel turn never started"
         await asyncio.sleep(0.2)
         assert len(running) == db_session.settings.storage.efs_share
         assert await asyncio.wait_for(run_efs(lambda: "bob", scope=BOB), timeout=0.5) == "bob"

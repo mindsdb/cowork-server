@@ -1,6 +1,6 @@
-"""Desktop main's routes for a hosted launch, Claude Code's or a Codex tab's: the go check, a
-failed launch, the tab's row, an agent's end, and the restorable list and
-relaunch that bring an agent's process back.
+"""Desktop main's routes for a hosted launch, Claude Code's or a Codex tab's: the
+checks before it, the go check, a failed launch, the tab's row, an agent's end,
+and the restorable list and relaunch that bring an agent's process back.
 
 Only desktop main calls these, from its own fetches. Each takes the loopback
 desktop guard, the single-user guard, the bearer token, which
@@ -35,6 +35,7 @@ from cowork.factory.contract import (
     REPAIR_MCP_SHIM_PATH,
     LAUNCH_FAILED_PATH,
     SESSION_END_PATH,
+    SIDELOAD_PATH,
     GoCheckAnswer,
     GoCheckRequest,
     HostedTabExit,
@@ -46,6 +47,7 @@ from cowork.factory.contract import (
     RestorableTabs,
     SessionEndRequest,
     SessionIdText,
+    SideloadAnswer,
 )
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH
 from cowork.factory.environment import factory_owner_user_id
@@ -57,13 +59,14 @@ from cowork.factory.hosted_tabs import (
     HostedTabNotFound, LaunchEnded, SessionIdMissing, record_exit, record_spawned, set_visibility,
 )
 from cowork.factory.launches import (
-    CheckoutChanged, GoRefused, LaunchNotFound, PermissionChanged, fail_launch, refresh_changed_checkout,
+    CheckoutChanged, GoRefused, LaunchNotFound, PermissionChanged, fail_launch, read_sideload, refresh_changed_checkout,
     reinstall_mcp_shim_if_missing, reopen_changed_permission, use_go,
 )
 from cowork.factory.relaunch import RelaunchRefused, StaleRelaunch, relaunch, restorable_tabs
 from cowork.factory.session_end import CloseCheckChanged, SessionNotFound, end_session
 from cowork.factory.session_launches import LaunchSequenceError
 from cowork.factory.token_routes import LaunchSequence, RegistrationStore
+from cowork.factory.work_items import WorkItemNotFound
 
 #: Where ``cowork.api.v1.router`` mounts the factory's router.
 FACTORY_PREFIX = "/api/v1/factory"
@@ -244,6 +247,19 @@ def _owner() -> str:
     if owner is None:
         raise HTTPException(status_code=401, detail="signed_in_account_required")
     return owner
+
+
+@router.get(factory_route(SIDELOAD_PATH), response_model=SideloadAnswer, responses={
+    401: {"description": "signed_in_account_required: no account is signed in"},
+    404: {"description": "project_not_found: project_id names no Project in this store"},
+})
+def sideload(db_uri: RegistrationStore, project_id: str | None = None) -> SideloadAnswer:
+    """What desktop main checks before a hosted launch: the signed-in user's ``disableSideloadFlags``, and whether
+    an agent started for the Project works in the Project's own folder."""
+    try:
+        return read_sideload(db_uri=db_uri, user_id=_owner(), project_id=project_id)
+    except WorkItemNotFound:
+        raise HTTPException(status_code=404, detail="project_not_found") from None
 
 
 @router.get(factory_route(HOSTED_TABS_RESTORABLE_PATH), response_model=RestorableTabs)

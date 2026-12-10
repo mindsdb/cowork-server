@@ -129,6 +129,7 @@ def _create_conversation(scoped: ScopedSession, *, body: ConversationCreateReque
             project_id=project_id,
             harness=body.harness,
             model=body.model,
+            reasoning_effort=body.reasoning_effort,
         )
     except ValueError as e:
         # e.g. a project_id that isn't visible in this scope

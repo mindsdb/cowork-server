@@ -24,8 +24,8 @@ api = test_engine_launch.api
 body = test_engine_launch.body
 local_engine = test_engine_launch.local_engine
 
-# The base runs, captured by both_ways_engine.run_agents once per mode on a factory-m0 build from before this
-# change. The fixture records that build's commit.
+# The base runs, captured once per mode at factory-m0's commit before this change by an earlier revision of
+# both_ways_engine.py. The current module imports helpers that commit lacks, so it can't run there.
 BASE = EngineRuns.model_validate_json(
     (Path(__file__).parent / "fixtures" / "permission_both_ways_ad00701ffe97.json").read_text(encoding="utf-8"),
 )

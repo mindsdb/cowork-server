@@ -4,6 +4,7 @@ import errno
 import logging
 import os
 import shutil
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -336,7 +337,9 @@ def test_a_version_restore_refuses_a_file_that_is_not_utf8_and_leaves_it(factory
     write_report(markdown="# Clock test\n\nThe clock stops.\n", page_id=page, base_version=1)
     path = _file(factory_home=factory_home, library_api=library_api, page_id=page)
     path.write_bytes(b"caf\xe9\n")
-    refused = library_api.post(f"{PAGES}/{page}/versions/1/restore", json={"base_version": 2}, headers=WINDOW)
+    refused = library_api.post(
+        f"{PAGES}/{page}/versions/1/restore", json={"base_version": 2, "restore_id": str(uuid.uuid4())}, headers=WINDOW
+    )
     assert refused.status_code == 409
     assert refused.json()["detail"] == {"error": "page_file_not_text"}
     assert path.read_bytes() == b"caf\xe9\n"

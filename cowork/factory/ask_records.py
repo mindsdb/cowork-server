@@ -6,7 +6,7 @@ from typing import Literal, Self, get_args
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from cowork.coding.contracts import ReasoningEffort
-from cowork.factory.contract import ClaudeStartEffort, CodexEffort, ModelId, StartHarness
+from cowork.factory.contract import ClaudeStartEffort, CodexEffort, EngineWithdrawal, ModelId, StartHarness
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission
@@ -70,6 +70,9 @@ class AskOption(BaseModel):
 
     label: str
     description: str | None = None
+    #: What the answer sends the agent for this choice, when it differs from the
+    #: label: an Anton option's ``value``, which its chat's answer route takes.
+    value: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class AskQuestion(BaseModel):
@@ -318,8 +321,12 @@ class OpenAsk(Ask):
     repeatedly_asking: bool
     repeatedly_asking_until: AwareDatetime | None
     queue_blocked: bool
-    #: When an ask in ``recent_expired_asks`` expired; an open ask sends none.
+    #: When an ask in ``recent_expired_asks`` expired, or one in ``recent_restarted_asks`` was withdrawn; an open
+    #: ask sends none.
     closed_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Why an ask in ``recent_restarted_asks`` was withdrawn, the reason its ``ask.withdrawn`` event gives; every
+    #: other ask sends none.
+    withdrawal_reason: EngineWithdrawal | None = Field(default=None, exclude_if=lambda value: value is None)
     # A next-agent ask with a work item carries both of these, whatever its proposal's harness, since its card
     # lets the user switch harness; ``cowork.factory.snapshot`` says when either is None.
     #: The agent's setting on the Codex engine, from its Code Project's mode as the snapshot reads it. Its

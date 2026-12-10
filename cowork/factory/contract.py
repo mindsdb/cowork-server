@@ -33,6 +33,17 @@ ASK_USER_TIMEOUT_SECONDS = 600
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 AnswerRefusal = Literal["moved_on", "hold_lost"]
 
+#: The code of each refusal that a save from the window's editor, or a
+#: restore, answers with a status of its own: a page file it won't replace
+#: (409), a body over ``LIBRARY_MAX_BODY_BYTES`` (413), a store another
+#: process holds (503), and a disk without room (507).
+#: Mirrored in cowork's src/renderer/cowork/factory/library/usePageSave.ts
+#: among ``SIDECAR_REASONS``.
+SaveRefusal = Literal[
+    "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
+    "too_large", "store_busy", "disk_full",
+]
+
 #: Every reason the sidecar writes when it withdraws a Codex engine's ask
 #: that no one answered: the engine's own closes, a Stop, a quit, a lost
 #: hold, and the session events that end the agent's wait. The desktop
@@ -195,6 +206,14 @@ DIALOG_PROMPT_GRACE_SECONDS = 2
 #: src/shared/factory-contract.ts.
 TRAY_DRAIN_MARGIN_SECONDS = 2
 
+#: How long a tray send may stay in ``sending``, and a ``typed`` send that no
+#: prompt holds may go without a ``written`` report, before the sidecar takes
+#: it for lost and returns it with ``not_delivered``. Desktop main repeats
+#: ``written`` well inside it while a dialog that fires no hook holds the
+#: message, and the window reloads the tray once it passes. Mirrored in
+#: cowork's src/shared/factory-contract.ts.
+TRAY_SENDING_TIMEOUT_SECONDS = 120
+
 #: Where desktop main posts an Enter on a typed line in an agent's Terminal.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 FACTORY_REDIRECTS_PATH = "/api/v1/factory/sessions/{session_id}/redirects"
@@ -308,6 +327,14 @@ SESSION_CLOSE_CHECK_PATH = "/api/v1/factory/sessions/{session_id}/close-check"
 #: The user's Cancel on an agent's own request to end: the agent keeps running.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_CLOSE_KEEP_PATH = "/api/v1/factory/sessions/{session_id}/close-request/keep"
+
+#: More time on an Anton question's card: Anton waits five more minutes, and
+#: the ask's ``expires_at`` moves with it. Answers the new deadline, or 409
+#: ``moved_on`` once Anton no longer waits on the question, 404 for an ask
+#: that isn't one of the signed-in account's, and 422 ``anton_only`` for any
+#: other ask.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+ASK_MORE_TIME_PATH = "/api/v1/factory/asks/{ask_id}/more-time"
 
 #: Delete one agent's records, from its row in Agents. Answers 204, or 409
 #: ``agent_running`` while the agent runs, or 404 ``unknown_agent`` for a
@@ -569,6 +596,20 @@ HOSTED_TAB_EXIT_PATH = "/api/v1/factory/hosted-tabs/{session_id}/exit"
 HOSTED_TAB_VISIBILITY_PATH = "/api/v1/factory/hosted-tabs/{session_id}/visibility"
 REPAIR_MCP_SHIM_PATH = "/api/v1/factory/launches/repair-mcp-shim"
 
+#: Desktop main's checks before a hosted Claude Code launch: GET answers
+#: ``SideloadAnswer`` for the signed-in user, and for the Project its optional
+#: ``project_id`` query parameter names. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+SIDELOAD_PATH = "/api/v1/factory/sideload"
+
+#: The variable that names a hosted session's folder in its tab's
+#: environment. Claude Code passes its environment to the stdio MCP servers
+#: it starts, so the shared local-scope ``cowork`` entry runs ``cowork-mcp``
+#: with no argument and the bridge reads the folder here. ``mcp_bridge`` keeps
+#: its own literal, and a test pins it to this one. Mirrored in cowork's
+#: src/main/factory/worktree-sideload.ts (``COWORK_SESSION_FOLDER_ENV``).
+SESSION_FOLDER_ENV = "COWORK_SESSION_FOLDER"
+
 #: End an agent for good, after the user's yes on End agent's confirm.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_END_PATH = "/api/v1/factory/sessions/{session_id}/end"
@@ -669,6 +710,10 @@ LaunchFailedReason = Literal[
     "config_unreadable",
     "files_failed",
     "spawn_failed",
+    # Under the user's ``disableSideloadFlags``, the prepared folders leave
+    # the agent without Cowork's tools, and the user never confirmed the
+    # warning that says so.
+    "sideload_unconfirmed",
 ]
 
 #: Claude Code's ``--permission-mode`` values a go can pick for one agent.
@@ -809,6 +854,11 @@ class GoCheckAnswer(BaseModel):
     memory_md: str
     #: The skills the session's ``plugin/`` holds, from the Factory built-ins.
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
+    #: True when the last managed settings the user received whole turn on
+    #: Claude Code's ``disableSideloadFlags``, which makes it exit on
+    #: ``--plugin-dir`` and ``--mcp-config``
+    #: (``cowork.factory.otlp_store.sideload_locked``).
+    sideload_locked: bool
 
     @model_validator(mode="after")
     def _only_the_coordinator_has_no_work_item(self) -> Self:
@@ -844,6 +894,30 @@ class SessionEndRequest(BaseModel):
     ask_ids: list[AskIdText] | None = None
 
 
+class SideloadAnswer(BaseModel):
+    """The answer at ``SIDELOAD_PATH``. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: As ``GoCheckAnswer.sideload_locked``, for the signed-in user.
+    sideload_locked: bool
+    #: True when the Project ``project_id`` names has no repository with a
+    #: remote, so every agent started for it works in the Project's own folder
+    #: and gets no worktree (``cowork.factory.worktrees.runs_in_project_folder``).
+    #: False without ``project_id``.
+    project_folder: bool
+
+
+#: How a launch gave the agent Cowork's skills and MCP server: ``flags``
+#: passes ``--plugin-dir`` and ``--mcp-config``. Under the user's
+#: ``disableSideloadFlags``, ``local_entry`` copies the skills into the agent's
+#: worktree and starts the MCP server from the repository's shared
+#: local-scope ``cowork`` entry, and ``none`` gives the agent neither, as for
+#: an agent that works in the Project's own folder. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+CoworkTools = Literal["flags", "local_entry", "none"]
+
+
 class HostedTabSpawned(BaseModel):
     """The row's launch fields, sent once the pty host reports the pid.
     Mirrored in cowork's src/shared/factory-contract.ts."""
@@ -864,6 +938,9 @@ class HostedTabSpawned(BaseModel):
     extra_dirs: list[str]
     resume_effort: str | None
     permission_pick: PermissionModeFlag | None
+    #: The tab row keeps none of it. ``none`` names the agent's missing tools
+    #: on its Agents row (``hosted_tabs.record_spawned``).
+    cowork_tools: CoworkTools
 
 
 class HostedTabExit(BaseModel):
@@ -1024,6 +1101,8 @@ class _RelaunchAnswerFields(BaseModel):
     #: The ports the session reserved with its branch folders, by variable
     #: name, which the new process gets in its environment as the go's did.
     ports: dict[str, int] = Field(default_factory=dict)
+    #: As ``GoCheckAnswer.sideload_locked``, read when the relaunch writes.
+    sideload_locked: bool
 
 
 class ClaudeRelaunchAnswer(_RelaunchAnswerFields):

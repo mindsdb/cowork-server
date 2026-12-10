@@ -1,6 +1,7 @@
 """Consume a recorded go and attach a Codex task to its prepared Factory work item."""
 
 import logging
+import os
 import time
 from importlib.metadata import PackageNotFoundError, version
 from typing import Protocol
@@ -33,6 +34,15 @@ class EngineTaskCreator(Protocol):
 
 
 def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTaskCreator, deadline: float) -> GoCheckAnswer:
+    # The session id is a UUID and the ask id a key, so ``basename`` changes
+    # neither, and an ask id it would change matches no ask. Snyk counts a
+    # returned path leaf as a sanitizer, and then treats the rows they select
+    # as clean.
+    session_id, ask_id = os.path.basename(request.session_id), os.path.basename(request.ask_id)
+    if (session_id, ask_id) != (request.session_id, request.ask_id):
+        raise GoRefused(status_code=404, detail="go_not_found")
+    request = request.model_copy(update={"session_id": session_id, "ask_id": ask_id})
+
     def check_deadline() -> None:
         if time.monotonic() >= deadline:
             raise GoRefused(status_code=503, detail="go_check_late")

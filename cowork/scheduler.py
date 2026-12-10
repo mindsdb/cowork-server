@@ -28,7 +28,7 @@ from cowork.db.scoped import (
 from cowork.db.units import FilesystemBusy, run_db
 from cowork.handlers.turn_errors import MODEL_UNAVAILABLE_CODES
 from cowork.models.schedule import Schedule, ScheduleRun
-from cowork.schedule_lifecycle import ScheduleEvent, apply
+from cowork.schedule_lifecycle import ACCOUNT_MISSING, ScheduleConflict, ScheduleEvent, account_missing, apply
 from cowork.schedule_timing import missed_slots, next_future_occurrence
 from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus, RunTrigger, resolve_schedule_model
 from cowork.services.schedules import (
@@ -597,21 +597,18 @@ async def _renew_lease(run_id: UUID, *, schedule_id: UUID, lost: asyncio.Event |
 
 def _read_schedule(session: ScopedSession, *, schedule_id: UUID) -> _ScheduledTurn:
     schedule = ScheduleService(session).get_schedule(schedule_id)
-    # A scheduled run has no request, so it derives its tenant identity from
-    # the schedule row (see _principal_for_schedule). None in local mode.
-    try:
-        principal = _principal_for_schedule(schedule)
-    except MissingTenantScopeError:
-        # A corrupt row (NULL org in org mode) can never resolve an
-        # identity, so it can never run. Disable it, else the unadvanced
-        # next_run_at keeps the slot due and every poll re-fires the same
-        # failure. The re-raise records the run as failed.
+    if account_missing(schedule):
+        # It can never run. Switch it off, else the unadvanced next_run_at
+        # keeps the slot due and every poll re-fires the same failure. The
+        # raise records the run as failed, with the reason.
         schedule.enabled = False
         session.add(schedule)
         session.commit()
-        raise
+        raise ScheduleConflict(ACCOUNT_MISSING)
     return _ScheduledTurn(
-        principal=principal,
+        # A scheduled run has no request, so it derives its tenant identity
+        # from the schedule row. None in local mode.
+        principal=_principal_for_schedule(schedule),
         title=schedule.title,
         prompt=schedule.prompt,
         model=schedule.model,
@@ -1180,6 +1177,8 @@ async def _execute_schedule(
         }.get(outcome, _UNCERTAIN_ERROR)
         if end is not None and end.error:
             error = end.error
+        elif isinstance(exc, ScheduleConflict):
+            error = str(exc)
         # A run that raised consumes its cron slot like one that failed inside
         # its turn. Left due, the next poll starts it again, and a failure that
         # repeats (a timeout, a revoked permission) re-fires every poll. A busy

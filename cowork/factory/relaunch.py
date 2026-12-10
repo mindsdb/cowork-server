@@ -82,6 +82,7 @@ from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
 )
 from cowork.factory.notifier import notifier_for
+from cowork.factory.otlp_store import sideload_locked
 from cowork.factory.records import (
     latest_conversation_empty_in_transaction, latest_conversation_reseeded_in_transaction,
 )
@@ -468,6 +469,7 @@ def _relaunch_in_transaction(
         model=_known(adapter=_MODEL_ID, value=pick.model),
         conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
         memory_md=memory_md, tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
+        sideload_locked=sideload_locked(session=session, user_id=launch.user_id),
     )
     if codex:
         conversation = None if start_line is not None else tab.harness_session_id

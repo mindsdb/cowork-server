@@ -46,7 +46,7 @@ def ask(agent, ask_kind="permission", source="hook", ask_id="a", **data):
     return agent.apply("ask.opened", source, kind=ask_kind, ask_id=ask_id, **data)
 
 
-@pytest.mark.parametrize("harness", ["claude_code", "codex_engine", "codex_tab"])
+@pytest.mark.parametrize("harness", ["claude_code", "codex_engine", "codex_tab", "anton"])
 def test_only_the_launch_source_can_introduce_a_session(harness):
     agent = Agent(harness)
     agent.row = None
@@ -55,11 +55,6 @@ def test_only_the_launch_source_can_introduce_a_session(harness):
     assert agent.apply("session.launching", "launcher", name="Build", flow_agent="[truncated]", mode="manual") is None
     row = agent.apply("session.launching", "launcher", name="Coordinator", flow_agent="coordinator", mode="manual")
     assert (row.state, row.group, row.line_code) == ("starting", "working", "starting")
-
-
-@pytest.mark.parametrize("harness", ["anton"])
-def test_other_harnesses_are_ignored(harness):
-    assert Agent(harness).row is None
 
 
 @pytest.mark.parametrize(("event", "state", "line"), [
@@ -758,21 +753,55 @@ def test_stop_now_respects_every_agent_state(state, phase):
         assert agent.apply("stopped", "window", attempt_id="one", how="now").state == "stopped"
 
 
+# A delivered Claude Code answer ends the wait before its ask settles, and the stop reads it the same way.
+@pytest.mark.parametrize(("closing", "source"), [("ask.answered", "hook"), ("ask.sent", "window")])
 @pytest.mark.parametrize("decision", ["allow_once", "allow_rule", "deny"])
-def test_ask_stop_fires_at_the_end_of_an_allowed_tool_or_the_deny(decision):
+def test_ask_stop_fires_at_the_end_of_an_allowed_tool_or_the_deny(decision, closing, source):
     agent = Agent()
     agent.working()
     ask(agent)
     row = agent.apply("stop.requested", "window", attempt_id="one", how="now")
     assert (row.line_code, row.action_code, bool(row.blocking_asks)) == ("stop_pending_ask", "stop_now", True)
     assert agent.apply("stop.requested", "window", attempt_id="two", how="now") is row
-    row = agent.apply("ask.answered", "hook", ask_id="a", decision=decision)
+    row = agent.apply(closing, source, ask_id="a", decision=decision)
     if decision == "deny":
         assert (row.state, row.stop_attempt.phase) == ("working", "ready")
     else:
         assert (row.state, row.stop_attempt.phase) == ("working", "pending_tool")
         row = agent.apply("tool.used", "hook", tool_name="Bash", success=False)
         assert (row.stop_attempt.phase, row.stop_pending) == ("ready", None)
+
+
+def test_an_allow_claude_code_never_applied_waits_again_with_no_allowed_tool():
+    """The agent list still shows the Terminal's prompt after the sent allow (cowork.factory.claude_agent_view)."""
+    agent = Agent()
+    agent.working()
+    ask(agent, tool_name="Bash")
+    opened = agent.seq
+    agent.apply("stop.requested", "window", attempt_id="one", how="now")
+    row = agent.apply("ask.sent", "window", ask_id="a", opened_seq=opened, decision="allow_once")
+    assert (row.state, row.stop_attempt.phase, row.stop_attempt.allowed_tool) == ("working", "pending_tool", True)
+    row = agent.apply("ask.returned", "agent_view", ask_id="a", opened_seq=opened, tool_name="Bash")
+    assert (row.state, list(row.blocking_asks), row.blocking_asks[opened].tool_name) == ("needs_you", [opened], "Bash")
+    assert (row.stop_attempt.phase, row.stop_attempt.allowed_tool, row.stop_attempt.tool_name) == ("pending_ask", False, None)
+    assert agent.apply("ask.returned", "agent_view", ask_id="a", opened_seq=opened) is row
+    # The Terminal's answer then releases the stop at once, as for any ask answered there.
+    row = agent.apply("ask.answered", "agent_view", ask_id="a", opened_seq=opened, decision=None)
+    assert (row.state, row.stop_attempt.phase) == ("working", "ready")
+
+
+def test_a_delivered_stop_forgets_an_allow_claude_code_never_applied():
+    agent = Agent()
+    agent.working()
+    agent.apply("stop.requested", "window", attempt_id="one", how="now")
+    agent.apply("stop.updated", "window", attempt_id="one", outcome="claimed")
+    agent.apply("stop.updated", "window", attempt_id="one", outcome="authorized")
+    assert agent.apply("stop.updated", "window", attempt_id="one", outcome="dispatched").stop_attempt.phase == "dispatched"
+    ask(agent, tool_name="Bash")
+    opened = agent.seq
+    assert agent.apply("ask.sent", "window", ask_id="a", opened_seq=opened, decision="allow_once").stop_attempt.allowed_tool
+    row = agent.apply("ask.returned", "agent_view", ask_id="a", opened_seq=opened, tool_name="Bash")
+    assert (row.state, row.stop_attempt.phase, row.stop_attempt.allowed_tool) == ("needs_you", "dispatched", False)
 
 
 def test_limit_defers_and_stale_feedback_cannot_claim_or_force_the_next_turn():

@@ -359,7 +359,7 @@ async def test_a_claude_mindshub_tabs_exit_command_ends_it_with_its_hook_reason_
         await hooks.register(server=running, session_id=session_id)
         spawn = await running.api.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=headers, json={
             "harness_session_id": hooks.CONVERSATION, "pid": PID, "cwd": "/test/project", "worktree": None,
-            "extra_dirs": [], "resume_effort": None, "permission_pick": None,
+            "extra_dirs": [], "resume_effort": None, "permission_pick": None, "cowork_tools": "flags",
         })
         assert spawn.status_code == 204, spawn.text
         await hooks.post(server=running, hook=hooks.payload("SessionStart", source="startup"))
@@ -784,14 +784,14 @@ UNSERVED = {
 }
 #: Every trigger, in the order the table fires them. A process exit, with a zero or a
 #: nonzero code, reaches only a hosted tab. A failure or an interruption that cuts an
-#: open turn, and an end after a hand-off while a turn is open, are Anton's own reports:
-#: no session row projects Anton's events, so they enter no state.
+#: open turn, and an end after a hand-off while a turn is open, are Anton's own reports
+#: from its chat's stream.
 TRIGGERS = ("turn_end", "stop", "end", "process_exit", "process_failed", "handoff", "pr_merge", "work_item_close",
             "start_sweep", "failed_mid_turn", "interrupted_mid_turn", "ended_after_handoff")
 ANTON_TRIGGERS = {"failed_mid_turn", "interrupted_mid_turn", "ended_after_handoff"}
 #: The harnesses Factory keeps no agent state for (``session_state.AgentHarness``), so
 #: Stop and End agent refuse them, and only their own events report a stop or an end.
-UNPROJECTED = {"anton"}
+UNPROJECTED: set[str] = set()
 
 
 def _triggers(kind: str) -> tuple[str, ...]:
@@ -913,10 +913,9 @@ def test_the_unserved_agents_triggers_would_mark_them_if_a_source_served_them(pr
                                                                               monkeypatch):
     """The other side of the table above: with a source that serves each of those
     harnesses, every trigger marks the agent, so only the shipped sources keep them
-    unmarked. A Codex tab's or an Anton agent's own report of a stopped turn moves no
-    state, and its turn end marks it. Anton's failure, interruption and end move no
-    state either, and each marks the agent through its event kind, including an end
-    after a hand-off, where no ask opens to mark it."""
+    unmarked. A Codex tab's own report of a stopped turn moves no state, and its turn
+    end marks it. Anton's failure, interruption and end each mark the agent through
+    their event kind, including an end after a hand-off, where no ask opens to mark it."""
     for harness, _ in UNSERVED.values():
         _serve_with_session_id(monkeypatch, harness)
     number = 0

@@ -317,16 +317,25 @@ def _store_in_transaction(
     tool = isinstance(payload, (hook_inputs.PostToolUse, hook_inputs.PostToolUseFailure))
     if not current and not tool:
         return False, False
+    # A subagent's or a teammate's prompt and turn end name its agent and
+    # carry the lead's prompt ID. They start and end no turn of the writer's,
+    # as desktop main's trackTurn reads them, so they store no event. The
+    # agent's own dialogs still close at its turn's end (``permissions``).
+    agents_turn = payload.agent_id is not None and isinstance(payload, (
+        hook_inputs.UserPromptSubmit, hook_inputs.Stop, hook_inputs.StopFailure, hook_inputs.Interrupt,
+    ))
     turn_index = state.turn_index
     stale_turn = False
     failed_before = False
-    if current and isinstance(payload, hook_inputs.StopFailure) and payload.prompt_id is not None:
+    if current and not agents_turn and isinstance(payload, hook_inputs.StopFailure) and payload.prompt_id is not None:
         # A StopFailure is stored even when it names no known turn, since it
         # may be the only sign of the failure. One that ends a turn before the
         # running one leaves the writer working on its drained queue.
         failed_turn, failed_before = _ended_turn(db=db, hook=hook, state=state, launch=latest[0], at=observed_at)
         failed_before = failed_turn is not None and failed_before
-    if current and (tool or (isinstance(payload, (hook_inputs.Stop, hook_inputs.Interrupt)) and payload.prompt_id is not None)):
+    if current and (tool or (
+        not agents_turn and isinstance(payload, (hook_inputs.Stop, hook_inputs.Interrupt)) and payload.prompt_id is not None
+    )):
         matched = state.turn_index
         if payload.prompt_id is not None and not tool:
             matched, stale_turn = _ended_turn(db=db, hook=hook, state=state, launch=latest[0], at=observed_at)
@@ -359,6 +368,8 @@ def _store_in_transaction(
         if pending is not None:
             db.delete(pending)
         observations = _lifecycle(hook, state, tab)
+    elif agents_turn:
+        observations = []
     else:
         opened_by = "user"
         if isinstance(payload, hook_inputs.UserPromptSubmit):

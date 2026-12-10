@@ -10,7 +10,8 @@ from sqlmodel import Session, col, select
 from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
-    StopObservationOutcome, StopRequested, StopRequestedData, Stopped, StoppedData, StopUpdated, StopUpdatedData,
+    STREAM_SOURCES, StopObservationOutcome, StopRequested, StopRequestedData, Stopped, StoppedData, StopUpdated,
+    StopUpdatedData,
 )
 from cowork.factory.models import FactorySessionRow
 from cowork.factory.notifier import notifier_for
@@ -19,7 +20,7 @@ from cowork.factory.write_path import read_transaction, write_transaction
 
 SessionId = Annotated[str, Field(min_length=1, max_length=STOP_SESSION_ID_MAX_CHARS)]
 AttemptId = Annotated[str, Field(min_length=1, max_length=128)]
-StopHarness = Literal["claude_code", "codex_engine", "codex_tab"]
+StopHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
 
 
 class StopRequest(BaseModel):
@@ -166,7 +167,8 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
             deferred=attempt.deferred, at=at)
     return StopCommand(session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, force=force,
                        turn_index=attempt.turn_index, harness_session_id=attempt.harness_session_id,
-                       engine_turn_id=row.engine_turn_id if row.harness == "codex_engine" else None), True
+                       # An Anton turn's id is its run_id, which its cancel names.
+                       engine_turn_id=row.engine_turn_id if row.harness in STREAM_SOURCES else None), True
 
 
 def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None, ready_only: bool = False) -> StopBatch:

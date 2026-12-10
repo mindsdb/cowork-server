@@ -69,7 +69,7 @@ async def codex_check(client: httpx.AsyncClient, *, session_id: str, harness: st
 
 def codex_spawn(*, pid: int = PID) -> dict:
     return {"harness_session_id": None, "pid": pid, "cwd": "/work/wt", "worktree": "wt-1", "extra_dirs": [],
-            "resume_effort": None, "permission_pick": None}
+            "resume_effort": None, "permission_pick": None, "cowork_tools": "flags"}
 
 
 async def codex_launched(client: httpx.AsyncClient, store: Store, *, pick: GoPick = CODEX_PICK, ask_id: str = ASK,
@@ -680,6 +680,8 @@ def test_the_installed_shim_serves_hooks_with_no_session_folder_or_token(tmp_pat
     served = subprocess.run([tmp_path / "bin" / "cowork-mcp", "hooks"], input=request, capture_output=True,
                             check=True, timeout=10, env={"PATH": os.environ.get("PATH", "")}, cwd=tmp_path)
     assert json.loads(served.stdout)["result"]["tools"][0]["name"] == "permission_request"
-    usage = subprocess.run([tmp_path / "bin" / "cowork-mcp"], capture_output=True, timeout=10, cwd=tmp_path)
+    # With no argument the shim serves a user's own ``claude`` (mcp_bridge.run), so the usage shows on too many.
+    usage = subprocess.run([tmp_path / "bin" / "cowork-mcp", "a", "b", "c"], capture_output=True, timeout=10,
+                           cwd=tmp_path)
     assert usage.returncode != 0
-    assert b"usage: cowork-mcp hooks | cowork-mcp SESSION_FOLDER [ENGINE_TOKEN_SHA256]" in usage.stderr
+    assert b"usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]" in usage.stderr

@@ -19,6 +19,9 @@ from cowork.factory import foreign_keys, start
 from cowork.factory.backup import backup_path, pre_orphan_repair_path
 from cowork.factory.foreign_keys import ForeignKeyCheckFailed, OrphanRepairStuck, RepairAction, repair_orphans
 
+# The repair runs only where the factory lineage has never run.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
+
 SECRET_TOPIC = "orphan topic 7f3a"
 
 

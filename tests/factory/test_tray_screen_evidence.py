@@ -1,8 +1,7 @@
 """Desktop main's screen reads and the sidecar's answer times: a writer's idle screen after a sidecar
 restart takes a send, a take-back with the screen's evidence returns its send and ends a turn the key
 put back, a prompt whose hook started before a take-back key never reads the send that key returned,
-and a prompt's relay, a tool batch's fold and a turn end's drain fall when the sidecar answers the
-hook."""
+and a prompt's relay and a turn end's drain fall when the sidecar answers the hook."""
 
 import json
 from datetime import UTC, datetime, timedelta
@@ -311,12 +310,13 @@ def _turn_index(*, factory_home, prompt_id: str) -> int:
 def test_a_prompt_whose_hook_started_before_the_key_never_reads_the_send_the_key_returned(
     *, factory_home, library_api, writer, evidence, ends,
 ):
-    """Live escfresh: the user's Esc came 50 ms after Cowork's Enter, while
-    the prompt's hooks still ran, and the relay's post reached the sidecar
-    after desktop main's report of the key. Claude Code put the message back
-    in the input and runs nothing. The prompt's hook started before the key,
-    so it reads nothing; with the screen's word that the key put it back, its
-    turn ends as it lands, and the writer's next prompt runs at once."""
+    """Live on Claude Code 2.1.337: the user's Esc came 50 ms after Cowork's
+    Enter, while the prompt's hooks still ran, and the relay's post reached
+    the sidecar after desktop main's report of the key. Claude Code put the
+    message back in the input and runs nothing. The prompt's hook started
+    before the key, so it reads nothing; with the screen's word that the key
+    put it back, its turn ends as it lands, and the writer's next prompt runs
+    at once."""
     page_id, capability = writer
     entered = datetime.now(UTC)
     answer = _sent_and_entered(factory_home=factory_home, library_api=library_api, page_id=page_id, entered=entered)
@@ -447,9 +447,10 @@ def test_restored_evidence_ends_a_reading_turn_that_doesnt_run_alone(
 
 
 def test_restored_evidence_ends_a_drained_turn_the_queue_never_ran(*, factory_home, library_api, writer):
-    """Live qup: the user's slow Stop hook still ran when the Up took Cowork's
-    queued message back, after the sidecar had already read the send at the
-    Stop's answer. The box held the message, so the drained turn never ran."""
+    """Live on Claude Code 2.1.337: the user's slow Stop hook still ran when
+    the Up took Cowork's queued message back, after the sidecar had already
+    read the send at the Stop's answer. The box held the message, so the
+    drained turn never ran."""
     page_id, capability = writer
     start = datetime.now(UTC)
     answer, drained = _drained_read(factory_home=factory_home, library_api=library_api, page_id=page_id,
