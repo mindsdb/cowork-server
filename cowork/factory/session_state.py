@@ -15,7 +15,7 @@ from pydantic import (
     AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError, computed_field, model_validator,
 )
 
-from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState
+from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState, StopHow
 from cowork.factory.events import (
     CHAT_DELETED_REASON,
     END_AGENT_REASON,
@@ -54,7 +54,13 @@ LineCode = Literal[
     "background_tasks", "recurring_crons", "wait_ended", "limit_reached", "idle", "stopped", "interrupted",
     "failed", "failed_exit", "trust_not_accepted", "managed_settings_rejected", "done", "task_deleted", "archived",
     "chat_deleted", "turn_cut",
+    # A Stop's wrap-up: the agent writes its resume card, then stops (cowork.factory.session_wrap_up).
+    "stopping_wrap_up", "stop_wrap_up_waits_ask", "stop_wrap_up_waits_limit", "stop_wrap_up_unfinished",
+    "stopped_wrote_note", "stopped_no_note",
 ]
+#: Why a wrap-up stalled before the agent wrote its note: its Stop hook listed background tasks or recurring
+#: session crons, or it set a wait with ``waiting_set``.
+WrapUpCause = Literal["background_tasks", "recurring_crons", "waiting_set"]
 
 _GROUPS: dict[SessionState, StateGroup] = {
     "starting": "working", "working": "working", "stopping": "working", "limit_reached": "working",
@@ -96,6 +102,8 @@ class LineArguments(BaseModel):
     recurring_crons: int = 0
     reason: str | None = None
     until: AwareDatetime | None = None
+    #: Only with ``stop_wrap_up_unfinished``.
+    cause: WrapUpCause | None = None
 
 
 class SessionRow(BaseModel):
@@ -145,7 +153,7 @@ class SessionRow(BaseModel):
     line_code: LineCode
     line_args: LineArguments = Field(default_factory=LineArguments)
     action_code: ActionCode | None = None
-    stop_pending: Literal["now"] | None = None
+    stop_pending: StopHow | None = None
     #: The user deleted this agent's records (``cowork.factory.records_delete``).
     #: Its next launch, or a turn the user opens, clears it.
     records_deleted: bool = False

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
+from cowork.factory.contract import StopHow
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
 from cowork.factory.models import FactoryEventRow
 
@@ -16,6 +17,11 @@ if TYPE_CHECKING:
 StopPhase = Literal[
     "pending_ask", "pending_tool", "pending_limit", "ready", "claimed", "authorized", "dispatched",
     "force_offered", "force_claimed", "force_authorized", "forced", "awaiting_confirmation",
+    # A Stop's wrap-up (cowork.factory.session_wrap_up). ``pending_outside``: the agent waits outside its turn on
+    # background tasks, crons or a set wait. ``awaiting_turn_end``: its running turn hasn't ended, so nothing is
+    # typed yet. ``ready`` to ``dispatched`` then grant and record the one typing of WRAP_UP_TEXT, as for a key.
+    # ``wrap_up_running``: the turn that text opened runs.
+    "pending_outside", "awaiting_turn_end", "wrap_up_running",
 ]
 
 
@@ -23,6 +29,8 @@ class StopAttempt(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
+    #: ``now`` is Stop now; ``wrap_up`` is Stop, which waits for the turn's end and types WRAP_UP_TEXT.
+    how: StopHow = "now"
     phase: StopPhase
     requested_at: AwareDatetime
     phase_at: AwareDatetime | None = None
@@ -37,6 +45,8 @@ class StopAttempt(BaseModel):
     # Keep journal offsets rather than copying potentially sensitive adapter payloads.
     held_end_seq: int | None = None
     confirmation_seq: int | None = None
+    #: The wrap-up turn called ``resume_card_write`` (a ``resume_card.written`` event).
+    wrote_note: bool = False
 
 
 _PENDING = {"pending_ask", "pending_tool", "pending_limit"}

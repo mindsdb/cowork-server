@@ -1,13 +1,13 @@
 """Reserve desktop interrupts in the same transaction that records the user's request."""
 
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlmodel import Session, col, select
 
-from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS
+from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, StopHow
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     STREAM_SOURCES, StopObservationOutcome, StopRequested, StopRequestedData, Stopped, StoppedData, StopUpdated,
@@ -26,8 +26,22 @@ StopHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
 class StopRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     session_id: SessionId
+    #: ``wrap_up`` is Stop: the agent writes its note, then stops. It takes neither ``force`` nor ``interrupt_pending``.
+    how: StopHow = "now"
     force: bool = False
     interrupt_pending: bool = False
+
+    @model_validator(mode="after")
+    def _wrap_up_alone(self) -> Self:
+        if self.how == "wrap_up" and (self.force or self.interrupt_pending):
+            raise ValueError("a wrap-up takes neither force nor interrupt_pending")
+        return self
+
+
+class StopAllRequest(BaseModel):
+    """Stop all's body. An empty body is Stop now's stop-everyone-now call."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    how: StopHow = "now"
 
 
 class StopObservation(BaseModel):
@@ -43,6 +57,8 @@ class StopCommand(BaseModel):
     session_id: SessionId
     attempt_id: AttemptId
     harness: StopHarness
+    #: ``wrap_up``: type WRAP_UP_TEXT once instead of a key. Desktop main never gets one for ``codex_engine``.
+    how: StopHow = "now"
     force: bool
     turn_index: int | None
     harness_session_id: str | None
