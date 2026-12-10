@@ -1,4 +1,4 @@
-"""Both ways for a project's own Library folder (ENG-5308).
+"""Both ways for a project's own Library folder.
 
 The refusals and the walk's filters decide for the person, so this table
 builds realistic folders in ``tmp_path`` and runs each one through the real
@@ -8,10 +8,10 @@ must be refused sits beside a row that must be taken, and each entry the walk
 must skip sits beside one it must list. One run counts the wrong refusals and
 the missed ones together, and the bar is zero of each.
 
-Each row records what the head did as the ``outcome`` property, which
-``--junitxml`` keeps, so the PR's table reads its head column from a run.
-factory-m0 has no library-folder route and answers 404 there, so only the
-purge rows compare with it: its purge deletes a page's file, and the head
+Each row records what the code did as the ``outcome`` property, which
+``--junitxml`` keeps, so a table of the rows reads its outcomes from a run.
+A build without the library-folder routes answers 404 to them, so only the
+purge rows compare with one: its purge deletes a page's file, and this code
 keeps the file of a page listed from the person's folder byte for byte.
 
 A row named "scaled" monkeypatches its limit small. It keeps the same
