@@ -33,6 +33,17 @@ ASK_USER_TIMEOUT_SECONDS = 600
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 AnswerRefusal = Literal["moved_on", "hold_lost"]
 
+#: The code of each refusal that a save from the window's editor, or a
+#: restore, answers with a status of its own: a page file it won't replace
+#: (409), a body over ``LIBRARY_MAX_BODY_BYTES`` (413), a store another
+#: process holds (503), and a disk without room (507).
+#: Mirrored in cowork's src/renderer/cowork/factory/library/usePageSave.ts
+#: among ``SIDECAR_REASONS``.
+SaveRefusal = Literal[
+    "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
+    "too_large", "store_busy", "disk_full",
+]
+
 #: Every reason the sidecar writes when it withdraws a Codex engine's ask
 #: that no one answered: the engine's own closes, a Stop, a quit, a lost
 #: hold, and the session events that end the agent's wait. The desktop

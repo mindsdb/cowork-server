@@ -147,6 +147,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/library/pages/{page_id}/read", ("POST",)): "mark a Library page read on the person's behalf",
     ("/api/v1/factory/library/pages/{page_id}/unread", ("POST",)): "mark a Library page unread on the person's behalf",
+    ("/api/v1/factory/library/pages/{page_id}/versions", ("POST",)): (
+        "save the agent's own words as a Library page version by the person, on any of the person's pages, a source"
+        " page that every agent in the Cowork project reads included, so the page's history says the person wrote them"
+    ),
     ("/api/v1/factory/library/pages/{page_id}/versions/{version}/restore", ("POST",)): (
         "save a Library page version as the person, so the agent rolls a page back and its history says the person did"
     ),
@@ -960,8 +964,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # The window reads the exact memory diff for its displayed outside revision.
     # Cloning a repository writes a new folder wherever the person picked, and
     # stopping a clone ends one the window started.
-    # Deleting one agent's records and deleting all of them add two.
-    assert len(proof_routes) <= 211, (
+    # Deleting one agent's records and deleting all of them add two, and a Library save from the editor,
+    # which writes a version as the person, adds one.
+    assert len(proof_routes) <= 212, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

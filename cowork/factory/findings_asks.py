@@ -77,7 +77,7 @@ def _open_ask(*, session: Session, page: LibraryPageRow, item: NeedsYourWordItem
 
 
 def _crossed(*, latest: AskRow | None, crossing_base: int | None) -> bool:
-    """Whether the writer's save that dropped this item's answer line was based on a version before the version
+    """Whether the save that dropped this item's answer line was based on a version before the version
     that last wrote the Inbox answer."""
     return (latest is not None and latest.state == "answered" and latest.answer_version is not None
             and latest.answer_text is not None and crossing_base is not None and crossing_base < latest.answer_version)
@@ -88,12 +88,12 @@ def sync_page_asks_in_transaction(
 ) -> PageAskSync:
     """Bring a findings page's asks in line with ``markdown``, its new head, in the caller's write.
 
-    ``crossing_base`` is the base version of a writer's ``library_write``, and
-    None for every other version: the user's own save, a restored version, an
-    outside edit, an answer's version or a Restore from the Trash. The result
-    lists the Inbox answers a writer's save dropped although it was based on a
-    version before them; the caller writes those back as a version by the
-    user, and no ask opens for them.
+    ``crossing_base`` is the base version of a writer's ``library_write`` or
+    of the user's save from the editor, and None for every other version: a
+    restored version, an outside edit, an answer's version or a Restore from
+    the Trash. The result lists the Inbox answers such a save dropped although
+    it was based on a version before them; the caller writes those back as a
+    version by the user, and no ask opens for them.
     """
     if page.kind != FINDINGS_KIND or page.trashed_at is not None:
         return PageAskSync(crossed=[], moved=False)

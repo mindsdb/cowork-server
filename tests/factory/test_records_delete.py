@@ -958,19 +958,21 @@ def test_a_deleted_agents_open_ask_and_library_page_still_name_it(store, factory
             rules=[RuleItem(slot="rules", text="Run the tests first", scope="project").model_dump(mode="json")],
         ))
 
-    def names() -> tuple[list[str | None], list[str | None], list[str | None]]:
+    def names() -> tuple[list[str | None], list[str | None], list[tuple[str | None, str | None]]]:
         with read_transaction(db_uri=store.db_uri) as session:
             asks = [name for _, name in session.exec(snapshot._asks_with_agent_name().where(AskRow.ask_id == "rule-open"))]
         pages = list_pages(db_uri=store.db_uri, owner_user_id=OWNER, project_id=item.project_id)
         versions = list_page_versions(db_uri=store.db_uri, owner_user_id=OWNER, page_id=pages[0].page_id)
-        return asks, [page.writer_name for page in pages], [version.actor_name for version in versions]
+        return asks, [page.writer_name for page in pages], [
+            (version.actor_name, version.actor_flow_agent) for version in versions
+        ]
 
-    assert names() == (["build"], ["build"], ["build"])
+    assert names() == (["build"], ["build"], [("build", "build")])
 
     delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id="build")
 
     assert "session.launching" not in _event_kinds(store=store, session_id="build")
-    assert names() == (["build"], ["build"], ["build"])
+    assert names() == (["build"], ["build"], [("build", "build")])
 
 
 async def test_a_deleted_agents_rule_cards_answer_list_and_undo_through_the_routes(
