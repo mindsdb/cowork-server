@@ -178,7 +178,8 @@ def agent_frame(
             "Read the work item, its description and its gates with `work_item_get` first. Follow your kind's "
             f"skill and your job skill, and honor the picks and gates Cowork records. Choose the files, checks and order "
             f"of investigation within each approved step.{note} Report each step you "
-            "reach with `step_done` and its agent_step id; a progress report opens no ask.",
+            "reach with `step_done` and only its agent_step id, unless a stop below says more; a progress report "
+            "opens no ask.",
         ]
         stops = frame_stops(item=item, flow_agent=flow_agent)
         if stops:
