@@ -132,6 +132,11 @@ ROUTE_OUTSIDE_MESSAGES = (
 #: (path, methods) -> what an agent holding the bearer token could do with
 #: the route if it did not ask for the window proof.
 WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
+    # The desktop's pass-through to the person's Cowork Cloud (ENG-4938).
+    ("/api/v1/cloud/{path:path}", ("DELETE", "GET", "PATCH", "POST", "PUT")): (
+        "read or change the person's Cowork Cloud artifacts, tasks, projects and connectors with their "
+        "session token, which the agent never holds; reads too, since they return the person's cloud data"
+    ),
     # Code mode: answer for the person, or widen a task's own sandbox.
     ("/api/v1/coding/sessions/{session_id}/approvals/{approval_id}", ("POST",)): (
         "decide the approval a Code task waits on, so the agent approves its own command or file change"

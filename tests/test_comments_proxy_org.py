@@ -60,7 +60,7 @@ def test_org_resolves_to_the_operator_base_and_the_callers_bearer(monkeypatch):
         _request({"Authorization": f"Bearer {JWT}"})
     )
     assert base == ORG_BASE
-    # Bare token, no scheme: _forward_headers adds "Bearer " itself.
+    # Bare token, no scheme: upstream_proxy.bearer_headers adds "Bearer " itself.
     assert credential == JWT
 
 

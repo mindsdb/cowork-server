@@ -1,0 +1,175 @@
+"""The desktop's pass-through to the person's Cowork Cloud (ENG-4938).
+
+Cowork Desktop and Cowork Cloud are the same app on the same API, so a cloud
+screen on the desktop is the existing screen pointed at
+``/api/v1/cloud/<path>``. This module turns that request into one to Cowork
+Cloud, as the signed-in person.
+
+**Where it goes.** One fixed origin: the Cowork Cloud sibling of the MindsHub
+API origin the desktop app launched this server with
+(``app_secret.desktop_minds_api_origin``), with the leading ``api`` token
+swapped for ``cowork``, the way ``default_minds_auth_host`` swaps it for
+``auth``: ``api.staging.mindshub.ai`` -> ``cowork.staging.mindshub.ai``,
+``api-pr-42.dev.mindshub.ai`` -> ``cowork-pr-42.dev.mindshub.ai``. Nothing in
+the request, the settings or a project ``.env`` can change it. A launch with no
+MindsHub origin, or one that isn't a MindsHub ``api`` host (a self-hosted or
+private deployment), has no cloud, and the pass-through answers 404.
+
+**What may go.** Only the cloud routes a desktop cloud screen uses
+(``ALLOWED_PREFIXES``). Every path segment is checked by
+``upstream_proxy.join_segments``, so no ``..``, empty, encoded-slash or
+absolute-URL path reaches the cloud.
+
+**As whom.** The session token the desktop app hands this server
+(``runtime_credential.get_minds_credential``), and only when it is a Keycloak
+session JWT: Cowork Cloud's ingress validates it exactly as it validates the
+browser's. A key the person typed in (``mdb_``) is never forwarded, so the
+cloud is for signed-in people only. The agent's code never holds this token: a
+desktop turn runs on a turn key pinned to its organization
+(cowork.services.inference_key).
+
+**What doesn't go.** Only the request headers in ``_FORWARDED_REQUEST_HEADERS``
+reach the cloud. This server's own bearer, the window proof, cookies and
+``X-MindsHub-Authorization`` never do. The cloud's cookies and CORS headers
+never come back.
+
+**Who can call it.** The route (cowork.api.v1.endpoints.cloud) is loopback and
+desktop only, and needs the window proof on every method, reads included, so
+neither agent code holding this server's bearer nor an artifact preview can
+use the person's cloud through it.
+"""
+
+from __future__ import annotations
+
+import re
+
+import httpx
+from fastapi import Request
+from fastapi.responses import JSONResponse, Response
+
+from cowork.app_secret import desktop_minds_api_origin
+from cowork.common.http_client import get_proxy_client
+from cowork.common.settings import runtime_credential
+from cowork.principal import is_session_jwt
+from cowork.services.upstream_proxy import bearer_headers, clean_segments, forward_stream, join_segments
+
+# The cloud routes a desktop cloud screen calls, as leading path segments.
+# Everything else on Cowork Cloud stays out of reach from the desktop.
+ALLOWED_PREFIXES: tuple[tuple[str, ...], ...] = (
+    ("artifacts",),
+    ("projects",),
+    ("conversations",),
+    ("responses",),
+    ("schedules",),
+    ("capabilities",),
+    ("connectors", "datasources"),
+    ("connectors", "specs"),
+)
+
+_API_ORIGIN = re.compile(r"https://api([.-])((?:[a-z0-9-]+\.)*mindshub\.ai)")
+
+_FORWARDED_REQUEST_HEADERS = ("content-type", "accept", "accept-language", "last-event-id", "if-none-match")
+
+# The cloud's cookies and CORS answer are for its own browser origin, not ours.
+_DROPPED_RESPONSE_HEADERS = (
+    "set-cookie",
+    "access-control-allow-origin",
+    "access-control-allow-credentials",
+    "access-control-allow-headers",
+    "access-control-allow-methods",
+    "access-control-expose-headers",
+    "access-control-max-age",
+)
+
+_LABEL = "cloud pass-through"
+
+
+def cloud_api_base() -> str | None:
+    """``https://cowork…/api/v1`` for the launched MindsHub origin, or None when there's no cloud."""
+    origin = desktop_minds_api_origin()
+    match = _API_ORIGIN.fullmatch(origin or "")
+    if match is None:
+        return None
+    separator, rest = match.groups()
+    return f"https://cowork{separator}{rest}/api/v1"
+
+
+def held_session_token() -> str | None:
+    """The handed-over credential when it is a session JWT, else None."""
+    credential = runtime_credential.get_minds_credential()
+    return credential if credential and is_session_jwt(credential) else None
+
+
+def allowed_segments(path: str) -> list[str] | None:
+    """``path``'s segments when they are safe and under an allowed prefix, else None.
+
+    One trailing slash is allowed (the cloud's collection routes end in one) and
+    is not a segment; the caller puts it back.
+    """
+    try:
+        segments = clean_segments(path.removesuffix("/").split("/"))
+    except ValueError:
+        return None
+    for prefix in ALLOWED_PREFIXES:
+        if tuple(segments[: len(prefix)]) == prefix:
+            return segments
+    return None
+
+
+def _refusal(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse({"detail": {"code": code, "message": message}}, status_code=status_code)
+
+
+def _request_headers(request: Request, token: str) -> dict[str, str]:
+    headers = bearer_headers(token, content_type=None)
+    for name in _FORWARDED_REQUEST_HEADERS:
+        value = request.headers.get(name)
+        if value:
+            headers[name] = value
+    accept = headers.get("accept", "")
+    if "text/event-stream" in accept and "*/*" not in accept:
+        # The cloud ingress checks the token with an nginx auth_request to auth,
+        # forwarding this Accept, and auth (DRF) answers a bare event-stream
+        # Accept with 406, which nginx turns into a 500. The same fix as
+        # comments_proxy.forward_comments_stream.
+        headers["accept"] = f"{accept}, */*"
+    return headers
+
+
+def _refuse_cloud_401(upstream: httpx.Response) -> Response | None:
+    """The cloud refusing the session token is not this server refusing the app.
+
+    Passing a 401 through would read as the desktop's own session expiring, so
+    it becomes the same 409 a missing sign-in gets.
+    """
+    if upstream.status_code == 401:
+        return _refusal(409, "cloud_sign_in_required", "Sign in to MindsHub again to reach your cloud.")
+    return None
+
+
+async def forward_to_cloud(request: Request, path: str) -> Response:
+    """Forward ``request`` to Cowork Cloud's ``/api/v1/<path>``, or refuse it."""
+    base = cloud_api_base()
+    if base is None:
+        return _refusal(404, "cloud_unavailable", "This desktop has no MindsHub cloud.")
+    segments = allowed_segments(path)
+    if segments is None:
+        return _refusal(404, "cloud_route_not_allowed", "Not available from the desktop.")
+    token = held_session_token()
+    if token is None:
+        return _refusal(409, "cloud_sign_in_required", "Sign in to MindsHub to reach your cloud.")
+
+    url = f"{base}/{join_segments(segments)}{'/' if path.endswith('/') else ''}"
+    if request.url.query:
+        url = f"{url}?{request.url.query}"
+    content = None if request.method in ("GET", "HEAD", "DELETE") else request.stream()
+    return await forward_stream(
+        get_proxy_client(),
+        request.method,
+        url,
+        headers=_request_headers(request, token),
+        label=_LABEL,
+        content=content,
+        drop_headers=_DROPPED_RESPONSE_HEADERS,
+        replace=_refuse_cloud_401,
+    )

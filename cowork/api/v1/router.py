@@ -17,6 +17,7 @@ from cowork.api.v1.endpoints import (
     docs,
     capabilities,
     channels,
+    cloud,
     comments,
     comparisons,
     coding,
@@ -146,6 +147,7 @@ api_router.include_router(security.router, prefix="/security", tags=["security"]
 api_router.include_router(coding.router, prefix="/coding", tags=["coding"])
 api_router.include_router(coding_personal_skills.router, prefix="/coding/skills/personal", tags=["coding"])
 api_router.include_router(coding_runtime.router, prefix="/coding/runtime", tags=["coding-runtime"])
+api_router.include_router(cloud.router, prefix="/cloud", tags=["cloud"])
 api_router.include_router(mindshub_workspaces.router, prefix="/hub/workspaces", tags=["mindshub-workspaces"])
 api_router.include_router(mindshub_usage.router, prefix="/hub/usage", tags=["mindshub-usage"])
 api_router.include_router(mindshub_teams.router, prefix="/hub/teams", tags=["mindshub-teams"])
