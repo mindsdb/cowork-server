@@ -133,6 +133,16 @@ async def test_closed_items_and_final_summary(caller, factory_work_item_project,
     item, scope, _, token, client = running(caller, factory_work_item_project, kind="general", role="answer")
     assert await mcp.library_call(client, token, "step_done", summary="Answered") == "invalid_argument"
     assert await mcp.library_call(client, token, "step_done", summary="Answered", next="review") == "invalid_argument"
+    combined = {"agent_step": "answer", "summary": "Answered", "next": None}
+    refused = await mcp.library_call(client, token, "step_done", **combined)
+    assert refused == (
+        "invalid_argument: Report the step with step_done(agent_step=...) alone. Then hand off with "
+        "step_done(summary=..., next=...), omitting agent_step."
+    )
+    assert asks(scope) == []
+    assert get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id).agent_step is None
+    assert await mcp.library_call(client, token, "step_done", agent_step="answer") == {"agent_step": "answer"}
+    assert asks(scope) == []
     receipt = await mcp.library_call(client, token, "step_done", summary="Answered", next=None)
     final, = asks(scope)
     assert final.ask_id == receipt["gate_ask_id"] and final.handoff["kind"] == "final" and final.proposal is None
@@ -145,6 +155,34 @@ async def test_closed_items_and_final_summary(caller, factory_work_item_project,
             response = await web.post(f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START)
             assert (response.status_code, response.json()["detail"]) == (409, "not_open")
     assert len(asks(scope)) == 1
+
+
+@pytest.mark.parametrize(("role", "kind", "next_agent"), [
+    ("build", "docs", "review"),
+    ("debug", "debug", "review"),
+    ("review", "docs", None),
+    ("pr_review", "pr_review", None),
+])
+async def test_combined_sign_off_and_handoff_explains_the_sign_off(
+    caller, factory_work_item_project, api, role, kind, next_agent,
+):
+    item, scope, _, token, client = running(caller, factory_work_item_project, role=role, kind=kind)
+    combined = {"agent_step": "sign_off", "summary": "Checks pass", "next": next_agent}
+    refused = await mcp.library_call(client, token, "step_done", **combined)
+    assert refused == (
+        'invalid_argument: Open Your sign-off with step_done(agent_step="sign_off", summary=...), '
+        "omitting next. After approval, hand off with step_done(summary=..., next=...), omitting agent_step."
+    )
+    async with api as web:
+        response = await web.post(
+            f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START, json=combined,
+        )
+    assert response.status_code == 422
+    assert {tuple(error["loc"]) for error in response.json()["detail"]} == {
+        ("body", field) for field in combined
+    }
+    assert asks(scope) == []
+    assert get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id).agent_step is None
 
 
 async def test_only_the_current_agents_confirmed_end_creates_a_recovery_ask(caller, factory_work_item_project):

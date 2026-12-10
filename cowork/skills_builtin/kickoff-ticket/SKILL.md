@@ -2,7 +2,7 @@
 name: kickoff-ticket
 description: Plan, implement and verify an approved Factory work item on its branch, then hand the result to Review.
 metadata:
-  version: "5"
+  version: "6"
   cowork.builtin: "kickoff-ticket"
   cowork.requires: "cowork-review, findings-format"
 ---
@@ -11,7 +11,7 @@ metadata:
 
 In a Codex session, request Git escalation with a separate, verb-specific `prefix_rule` for `git add`, `git commit`, `git checkout -b` and `git merge`, when each is needed.
 
-Check your assignment before reporting progress. If it includes a part label, follow the child instructions below. Only the parent Build follows these four work-item steps. Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item.
+Check your assignment before reporting progress. If it includes a part label, follow the child instructions below. Only the parent Build follows these four work-item steps. Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item. When you hand off with `step_done(summary, next)`, omit `agent_step`.
 
 1. **Picks.** `picks`. Read the description, linked ticket, worktree, repository bases and selected kind. Fetch the work item's configured base first. Compare its fetched tip with the work item's branch. If that branch has no commits of its own, fast-forward it to the fetched tip. If it has its own commits, preserve their identities and leave the branch in place. Incorporate subsequent base updates through a merge on the PR branch. Never rebase pushed commits or merge the work item into its base.
 2. **Plan.** `plan`. Inspect the affected code and write a plan page with `library_write`. State the scope, checks, dependencies and suggested parts. Call `estimate_set` with the low and high hours, basis and text. For each proposed entry in `parts`, include only fields its published schema lists. When supported, include `recommended_harness`, `recommended_model`, `recommended_effort` and `recommended_mode`. For a split, call `step_done` with the plan summary and proposed `parts` to open the plan ask before changing code. Read `plan_review` with `work_item_get` and wait for your opening to report an approved decision. If the user edits the parts, use the final approved list. If they choose Keep it as one, build the approved work as one item. For an unsplit plan, submit the plan for approval through your harness. Wait for the recorded plan go. In a Codex session, the plan ask is `step_done` with `agent_step` `plan`, the plan summary and any `parts`. Omit `next`. Keep the summary under 8,192 characters, and leave credential-shaped `name: value` or `name=value` text, such as `token: …` or `password=…`, out of it, since Cowork opens only a plan ask it can show in full. After that call, end your turn: Cowork starts your next turn when the plan has its go. If a turn of yours is stopped, fails or ends because Cowork closes before the plan has its go, Cowork withdraws the plan ask, so report the plan again with the same `step_done` call in your next turn. Manual and personal sign-ins require the user's answer, including when any proposed part would use a personal sign-in.

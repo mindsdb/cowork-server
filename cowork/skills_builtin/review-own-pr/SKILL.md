@@ -2,14 +2,14 @@
 name: review-own-pr
 description: Verify the Factory work item's changes, obtain the fix-plan decision and update its existing PRs.
 metadata:
-  version: "5"
+  version: "6"
   cowork.builtin: "review-own-pr"
   cowork.requires: "cowork-review, findings-format"
 ---
 
 # Review
 
-Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item.
+Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item. When you hand off with `step_done(summary, next)`, omit `agent_step`.
 
 1. **Picks.** `picks`. Take over the preceding agent's worktree on the work item's branch: Debug's for a Debug work item, Build's otherwise. Read the description, ticket, plan, findings and PR diff. In a Codex session, request Git escalation with a separate, verb-specific `prefix_rule` for `git add`, `git commit`, `git checkout -b` and `git merge`, when each is needed.
 2. **Verify** on a Debug work item. `verify`. Repeat the original reproduction against the repaired version, record the outcome, and include these findings in the counts.

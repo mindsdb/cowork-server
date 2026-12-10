@@ -2,7 +2,7 @@
 name: pr-review
 description: Review a supplied pull request as a single Factory agent, reconcile findings and obtain approval for posting.
 metadata:
-  version: "4"
+  version: "5"
   cowork.builtin: "pr-review"
   cowork.agents: "pr-review: pr-review"
   cowork.requires: "findings-format"
@@ -10,7 +10,7 @@ metadata:
 
 # PR review
 
-Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item.
+Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item. When you hand off with `step_done(summary, next)`, omit `agent_step`.
 
 This skill serves both the PR review kind and its only agent.
 

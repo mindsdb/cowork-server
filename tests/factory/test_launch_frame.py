@@ -6,7 +6,7 @@ from typing import get_args
 
 import pytest
 
-from cowork.factory.handoffs import flow_agents, following_agent
+from cowork.factory.handoffs import flow_agents
 from cowork.factory.launch_frame import (
     AGENT_FRAMES,
     FRAME_MAX_CHARS,
@@ -200,7 +200,8 @@ def test_hand_off_names_the_following_agent(flow_agent, kind, following, harness
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
 
     line = line_starting(frame, "To hand off:")
-    assert f"call `step_done` with a summary and next set to {following}." in line
+    # A hand-off carries no agent_step, since the sidecar refuses a step and a hand-off in one call.
+    assert f"call `step_done` with a summary and next set to {following}, and no agent_step." in line
     assert line.endswith("Never start the next agent yourself.")
 
 
@@ -246,9 +247,6 @@ def test_the_frame_keeps_messages_and_missing_tools_in_bounds(flow_agent, kind, 
 def test_the_hand_off_says_what_its_summary_carries(flow_agent, kind, harness):
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
 
-    following = following_agent(work_kind=kind, flow_agent=flow_agent)
-    target = f"next set to \"{following}\"" if following else "next set to null"
-    assert f"call `step_done` with a summary and {target}." in frame
     assert f"The summary carries {HAND_OFF_CARRIES[flow_agent]}." in frame
     # The frame names the resume card only where the sidecar serves its tool, and then says what it holds.
     served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id="wi_12")

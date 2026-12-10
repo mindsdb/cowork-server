@@ -2,14 +2,14 @@
 name: start-work
 description: Draft and scope a Factory work item, obtain the ticket decision and hand it to its next agent.
 metadata:
-  version: "5"
+  version: "6"
   cowork.builtin: "start-work"
   cowork.requires: "findings-format"
 ---
 
 # Start work
 
-Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item.
+Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item. When you hand off with `step_done(summary, next)`, omit `agent_step`.
 
 1. **Picks.** `picks`. Read the start line, kind and selected sources. Follow the scope of this work item.
 2. **Draft.** `draft`. Read the project's relevant context pages and source material. Save a findings page with what you read and checked. Append your account of the request, sources and open questions to the description.

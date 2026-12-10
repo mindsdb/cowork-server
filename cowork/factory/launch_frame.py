@@ -143,7 +143,7 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, served: frozenset[s
     target = f"next set to \"{following}\"" if following else "next set to null"
     card = ("write your resume card with `resume_card_write`, naming what you checked, the latest page or commit and "
             "what remains, then " if "resume_card_write" in served else "")
-    return (f"To hand off: {card}call `step_done` with a summary and {target}. The summary carries "
+    return (f"To hand off: {card}call `step_done` with a summary and {target}, and no agent_step. The summary carries "
             f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
 
 
