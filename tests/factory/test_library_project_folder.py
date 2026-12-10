@@ -214,9 +214,18 @@ def test_a_list_names_a_missing_listed_file_and_watches_each_file_at_its_own_pat
     listed = library.list_pages(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=own_folder.project_id)
 
     assert {item.page_id: item.file_missing for item in listed} == {kept_id: False, gone_id: True}
-    assert library.page_watch_targets(db_uri=factory_home.db_uri) == {
-        kept: library.WatchedPage(kept_id, own_folder.project_id),
-        gone: library.WatchedPage(gone_id, own_folder.project_id),
+
+    def watched(*, page_id: str, below: tuple[str, ...]) -> library.WatchedPage:
+        folder = library.LibraryFolder(
+            base=own_folder.folder.parent, names=(own_folder.folder.name, *below), fixed=1, host_root=True,
+        )
+        return library.WatchedPage(page_id, own_folder.project_id, library.WatchedFolder(
+            project_id=own_folder.project_id, folder=folder, relative="/".join(below),
+        ))
+
+    assert library.page_watch_targets(db_uri=factory_home.db_uri).pages == {
+        kept: watched(page_id=kept_id, below=("reports", "Q4 review")),
+        gone: watched(page_id=gone_id, below=("archive",)),
     }
 
 
@@ -668,7 +677,7 @@ def test_a_page_whose_folder_row_is_gone_never_stops_a_list_a_start_or_the_watch
         library.recover_pending_pages(db_uri=factory_home.db_uri)
         library.capture_outside_edits(db_uri=factory_home.db_uri)
         detail = library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
-        targets = library.page_watch_targets(db_uri=factory_home.db_uri)
+        targets = library.page_watch_targets(db_uri=factory_home.db_uri).pages
 
     assert [(item.page_id, item.file_missing) for item in listed] == [(page_id, False)]
     assert targets == {}

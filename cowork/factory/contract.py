@@ -148,14 +148,15 @@ LIBRARY_MAX_BODY_BYTES = 2 * 1024 * 1024
 #: src/shared/factory-contract.ts as ``STANDARD_MAX_BYTES``.
 GUIDANCE_MAX_BYTES = 48_000
 
-#: Maximum direct entries across a project's page folders before its page watches stop.
+#: Maximum direct entries in one watched page folder before that folder's watch
+#: stops for the rest of the run. Every other folder stays watched.
 #: Mirrored in the desktop Library contract.
 LIBRARY_WATCH_ENTRY_LIMIT = 10_000
 
 #: Maximum Markdown files, at any depth, in a project's own Library folder. A
 #: folder that holds more is refused at Save, and a listing that finds more
 #: lists no new file. ``LIBRARY_WATCH_ENTRY_LIMIT`` counts something else: the
-#: direct entries of the folders the watcher watches.
+#: direct entries of each folder the watcher watches.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LIBRARY_FOLDER_FILE_LIMIT = 10_000
 

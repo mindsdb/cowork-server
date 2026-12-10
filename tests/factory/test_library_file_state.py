@@ -225,11 +225,13 @@ def test_watcher_registration_uses_only_listed_page_records(factory_home, page, 
         pytest.fail("The watcher index read a file")
 
     monkeypatch.setattr(library, "_read_page_file", no_content)
-    assert library.page_watch_targets(db_uri=factory_home.db_uri) == {first: library.WatchedPage(page, "alpha")}
+    def registered() -> dict:
+        targets = library.page_watch_targets(db_uri=factory_home.db_uri).pages
+        return {path: (target.page_id, target.project_id) for path, target in targets.items()}
+
+    assert registered() == {first: (page, "alpha")}
     library.restore_trashed_page(db_uri=factory_home.db_uri, owner_user_id="owner", page_id=second)
-    assert library.page_watch_targets(db_uri=factory_home.db_uri) == {
-        first: library.WatchedPage(page, "alpha"), other: library.WatchedPage(second, "alpha"),
-    }
+    assert registered() == {first: (page, "alpha"), other: (second, "alpha")}
 
 
 def test_restore_file_that_cannot_write_refuses_and_leaves_the_file_missing(factory_home, page, library_api, monkeypatch):

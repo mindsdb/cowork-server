@@ -17,6 +17,7 @@ from cowork.factory.library import (
     _page_folder,
     _sqlite_busy,
     _warn_and_go_on,
+    record_unlisted_file_in_transaction,
 )
 from cowork.factory.library_contracts import TRASH_RETENTION
 from cowork.factory.models import LibraryPageRow, MemorySlotVersion, PageBlobRow, PageVersionRow
@@ -65,27 +66,39 @@ def _sync_folder(*, folder: PinnedDir, page_id: str) -> None:
         )
 
 
-def _remove_page_file(*, location: PageLocation, page_id: str) -> None:
-    """Unlink the page's file, and any temporary copy a crashed publish left
-    beside it, through the pinned folder and following no link. Then sync the
-    folder, so the unlinks are durable before the rows go.
+def _remove_page_file(*, location: PageLocation, page_id: str, keep_file: bool) -> None:
+    """Unlink the page's file, unless ``keep_file``, and any temporary copy a
+    crashed publish left beside it, through the pinned folder and following
+    no link. Then sync the folder, so the unlinks are durable before the rows
+    go.
 
     Only ENOENT reads as already gone, for a name or for a folder on the way.
     Any other error raises, so the page stays in the Trash for the next
-    purge: a link on the way to the file is refused, not read as gone.
+    purge: a link on the way to the file is refused, not read as gone. With
+    ``keep_file``, nothing of the user's is removed, so a folder the purge
+    can't open or read, such as one now behind a link or one it may not
+    read, holds no temporary copy it can reach: it is logged, and the purge
+    goes on.
     """
     copy = _leftover_copy(name=location.name)
     try:
         with _page_folder(folder=location.folder, create=False) as folder:
             with dir_scandir(folder) as entries:
                 copies = [entry.name for entry in entries if copy.fullmatch(entry.name)]
-            for name in (location.name, *copies):
+            for name in copies if keep_file else [location.name, *copies]:
                 _unlink_unless_gone(folder=folder, name=name)
             # A file already gone may be an earlier purge's unlink that wasn't durable yet.
             _sync_folder(folder=folder, page_id=page_id)
     except FileNotFoundError:
         # A folder on the way isn't there, so nothing of the page is left in it.
         pass
+    except OSError as error:
+        if not keep_file:
+            raise
+        logger.warning(
+            "Purging a listed Library page whose folder can't be read, so a temporary copy beside its file may stay",
+            extra={"event": "factory_library_purge_copies_unreachable", "page_id": page_id, "error_class": type(error).__name__},
+        )
 
 
 def _purge_page(*, session: Session, db_uri: str, page_id: str, now: datetime) -> bool:
@@ -96,10 +109,15 @@ def _purge_page(*, session: Session, db_uri: str, page_id: str, now: datetime) -
 
     The page's file is placed by the Library folders read under the same lock,
     so a project's own folder saved since the purge listed its pages counts.
-    A page whose stored path no Library folder holds, such as a page listed
-    from the own folder of a project since deleted, goes with its file left
-    where it is: Cowork can't reach that file, and it never deletes a file it
-    can't place."""
+    A page listed from a project's own Library folder (``file_origin``
+    ``folder``) keeps its file byte for byte: only the temporary copies a
+    crashed publish left beside it go, when the purge can reach its folder
+    (``_remove_page_file``), and the same write records its path
+    (``record_unlisted_file_in_transaction``), so no listing lists the file
+    again. A page whose stored path no Library folder holds, such as a page
+    listed from the own folder of a project since deleted, goes with its file
+    left where it is: Cowork can't reach that file, and it never deletes a
+    file it can't place."""
     page = session.get(LibraryPageRow, page_id)
     if page is None or page.trashed_at is None or page.trashed_at >= now - TRASH_RETENTION:
         return False
@@ -112,7 +130,9 @@ def _purge_page(*, session: Session, db_uri: str, page_id: str, now: datetime) -
             extra={"event": "factory_library_purge_unplaced", "page_id": page_id},
         )
     else:
-        _remove_page_file(location=location, page_id=page_id)
+        _remove_page_file(location=location, page_id=page_id, keep_file=page.file_origin == "folder")
+    if page.file_origin == "folder":
+        record_unlisted_file_in_transaction(session=session, page=page, at=now)
     session.exec(delete(PageVersionRow).where(col(PageVersionRow.page_id) == page_id))
     session.delete(page)
     # Delete the versions before the blobs they name, so the blob check below sees them gone.

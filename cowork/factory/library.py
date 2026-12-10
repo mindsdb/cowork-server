@@ -397,13 +397,22 @@ class LibraryRoots(NamedTuple):
             return _store_page_location(store=self.store, page=page)
         return folder_page_location(folder=own, path=page.path)
 
+    def kind_folders(self, *, project_id: str) -> list["WatchedFolder"]:
+        """Each kind folder of a project that keeps its pages in the store's
+        Library folder, which the watcher watches whenever it exists. No
+        folder for a project with its own Library folder, whose watch covers
+        only the folders that hold its pages, or for an id that names no folder."""
+        if self._own(project_id=project_id) is not None or not is_child_name(project_id):
+            return []
+        project = _store_folder(store=self.store, project_id=project_id)
+        return [WatchedFolder(project_id=project_id, folder=project.below(kind), relative=kind) for kind in PAGE_KINDS]
+
 
 def library_roots(*, session: Session, db_uri: str) -> LibraryRoots:
     """Every Library folder of the store, read in the caller's transaction."""
     rows = session.exec(select(FactoryProjectLibraryFolder.project_id, FactoryProjectLibraryFolder.folder)).all()
     return LibraryRoots(
-        store=_library_directory(db_uri=db_uri).expanduser().absolute(),
-        folders={project_id: Path(folder) for project_id, folder in rows},
+        store=store_library_folder(db_uri=db_uri), folders={project_id: Path(folder) for project_id, folder in rows},
     )
 
 
@@ -434,22 +443,51 @@ def _placed_pages(
     return placed
 
 
+class WatchedFolder(NamedTuple):
+    """A folder of a project's Library that the watcher watches, without recursion."""
+
+    project_id: str
+    #: How to open it, following no link below its base.
+    folder: LibraryFolder
+    #: Its path in the project's Library folder, ``/``-separated, or ``.``
+    #: for that folder itself: what a stop of its watch names.
+    relative: str
+
+
 class WatchedPage(NamedTuple):
-    """The page a registered file belongs to, and that page's project."""
+    """The page a registered file belongs to, that page's project, read from
+    the page record, and the folder that holds the file."""
 
     page_id: str
     project_id: str
+    folder: WatchedFolder
 
 
-def page_watch_targets(*, db_uri: str) -> dict[Path, WatchedPage]:
+class WatchTargets(NamedTuple):
+    """What the watcher watches, read in one transaction."""
+
+    #: Each registered page file, by its path in its stored spelling.
+    pages: dict[Path, WatchedPage]
+    #: The Library folders the pages were placed by.
+    roots: LibraryRoots
+
+
+def page_watch_targets(*, db_uri: str) -> WatchTargets:
     """The registered page files, including pending writes, without reading the filesystem."""
     with read_transaction(db_uri=db_uri) as session:
         roots = library_roots(session=session, db_uri=db_uri)
         pages = session.exec(select(LibraryPageRow).where(listed())).all()
-        return {
-            location.path(): WatchedPage(page_id=page.page_id, project_id=page.project_id)
+        return WatchTargets(roots=roots, pages={
+            location.path(): WatchedPage(
+                page_id=page.page_id, project_id=page.project_id,
+                # A stored path is relative to its project's Library folder.
+                folder=WatchedFolder(
+                    project_id=page.project_id, folder=location.folder,
+                    relative=PurePosixPath(page.path).parent.as_posix(),
+                ),
+            )
             for page, location in _placed_pages(roots=roots, pages=pages, event="factory_library_watch_unplaced")
-        }
+        })
 
 
 @contextmanager
