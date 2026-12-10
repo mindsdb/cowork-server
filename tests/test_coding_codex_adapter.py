@@ -6,6 +6,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -26,6 +27,37 @@ from cowork.coding.redaction import sanitize
 def test_mindshub_responses_base_url_is_normalized_once() -> None:
     assert codex_config.responses_base_url("https://api.mindshub.ai") == "https://api.mindshub.ai/v1"
     assert codex_config.responses_base_url("https://api.mindshub.ai/v1/") == "https://api.mindshub.ai/v1"
+
+
+def test_child_connection_forks_source_and_discards_only_its_new_thread(tmp_path, monkeypatch):
+    from openai_codex.client import CodexClient
+
+    client = Mock(spec=CodexClient)
+    client._proc = None
+    client.thread_fork.return_value.thread.id = "new-child"
+    client.next_notification.side_effect = OSError("end of test stream")
+    monkeypatch.setattr("openai_codex.client.CodexClient", lambda **_: client)
+    monkeypatch.setattr(codex_module, "model_catalog", lambda *_: contextlib.nullcontext(None))
+    child = codex_module.CodexEngineSession(
+        cowork_root=tmp_path, workspace=tmp_path,
+        config=EngineSessionConfig(
+            model="test-model", permission_mode=PermissionMode.supervised, fork_from_thread_id="live-parent",
+            session_id="child-task", skill_roots=(), inference_api_key="child-capability",
+            inference_base_url="http://127.0.0.1:1",
+        ),
+        credentials=EngineCredentials(minds_url="", minds_api_key="test-key"),
+        existing_session_id=None, approval_handler=lambda *_: {"decision": "decline"},
+    )
+    try:
+        source, params = client.thread_fork.call_args.args
+        assert source == "live-parent" and child.session_id == "new-child"
+        assert params["cwd"] == str(tmp_path) and params["deferGoalContinuation"] is True
+        client.thread_start.assert_not_called()
+        client.thread_resume.assert_not_called()
+        child.discard_unpublished_fork(child.session_id)
+        assert client.request.call_args.args == ("thread/delete", {"threadId": "new-child"})
+    finally:
+        child.close()
 
 
 def test_permission_mode_maps_to_codex_approval_policy() -> None:

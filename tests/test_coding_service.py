@@ -330,7 +330,7 @@ def test_invalid_run_transition_during_emit_is_logged_with_both_statuses(tmp_pat
     assert service.control.store.get_run(service.get_session(session.id).run_id).status == RunStatus.completed
 
 
-def test_emit_swallows_only_missing_runs_and_state_conflicts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_emit_logs_projection_conflicts_and_propagates_unexpected_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     session = stored_local_session(tmp_path, SessionStatus.ready)
     service = service_with(tmp_path, FakeEngine())
     failures = iter([StateConflict("Coding session has not been linked to a Task Run"), ValueError("unexpected")])

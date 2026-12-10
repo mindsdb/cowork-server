@@ -79,6 +79,37 @@ def test_concurrent_request_cannot_replace_pending_question():
     assert result == [{"answers": {}}]
 
 
+def test_peer_withdrawal_marks_question_unanswerable_before_cleanup():
+    opened, responses = [], []
+    withdrawn = threading.Event()
+    broker = QuestionBroker(lambda _, item: opened.append(item), lambda _, _item, response: responses.append(response))
+    handle = broker.begin_request("task", PARAMS, withdrawn=withdrawn)
+    withdrawn.set()
+    with pytest.raises(KeyError, match="no longer waiting"):
+        broker.resolve("task", opened[0].id, QuestionResponse(answers={"layout": ["Compact"]}))
+    handle.withdraw()
+    assert handle.future.result(timeout=1) == {"answers": {}}
+    assert responses == [None]
+
+
+def test_only_the_originating_question_can_be_abandoned():
+    opened, closed = [], []
+    broker = QuestionBroker(lambda _, question: opened.append(question), lambda *args: closed.append(args))
+    first = broker.begin_request("task", PARAMS)
+    assert not first.future.done()
+    first.withdraw()
+    assert first.future.result(timeout=1) == {"answers": {}}
+    second = broker.begin_request("task", PARAMS)
+    first.abandon()
+    first.withdraw()
+    assert not second.future.done()
+    with pytest.raises(KeyError):
+        broker.resolve("task", opened[0].id, QuestionResponse(answers={"layout": ["Compact"]}))
+    broker.resolve("task", opened[1].id, QuestionResponse(answers={"layout": ["Compact"]}))
+    assert second.future.result(timeout=1) == {"answers": {"layout": {"answers": ["Compact"]}}}
+    assert [entry[1] for entry in closed] == opened
+
+
 def test_secret_question_accepts_private_text_instead_of_an_offered_label():
     pending = PendingQuestion(questions=[{**PARAMS["questions"][0], "isOther": False, "isSecret": True}])
     QuestionResponse(answers={"layout": ["private response"]}).validate_for(pending)
