@@ -152,6 +152,9 @@ STORE_RESOURCE: dict[str, PersonalResource | None] = {
     "files": PersonalResource.FILES,
     "skills": PersonalResource.SKILLS,
     "code-skills": PersonalResource.SKILLS,
+    # The shipped text each adapted Factory skill started from
+    # (cowork.services.skill_adaptation), kept beside the skills store.
+    "skill-bases": PersonalResource.SKILLS,
     "data-vault": PersonalResource.CONNECTIONS,
     "memory": PersonalResource.MEMORY,
     # The HOME and TMPDIR each person's agent code runs with, and the

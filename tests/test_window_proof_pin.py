@@ -169,6 +169,17 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "return a Library tray send's notes to the tray and close the send for good on the person's behalf"
     ),
     ("/api/v1/factory/asks/{ask_id}/answer", ("POST",)): "answer a Factory ask on the person's behalf",
+    ("/api/v1/skills/{skill_id}/adapt", ("POST",)): (
+        "replace a Factory built-in skill with text the agent wrote, so the agent writes the instructions "
+        "Factory's agents load"
+    ),
+    ("/api/v1/skills/{skill_id}/keep-mine", ("POST",)): (
+        "mark the person's version of a Factory skill as checked against the built-in's change, so the "
+        "person never sees that change"
+    ),
+    ("/api/v1/skills/{skill_id}/reset", ("POST",)): (
+        "discard the person's version of a Factory skill and put the built-in back"
+    ),
     ("/api/v1/factory/sessions/{session_id}/close-request/keep", ("POST",)): (
         "refuse, on the person's behalf, an agent's request that the person end it"
     ),
@@ -970,7 +981,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Deleting one agent's records and deleting all of them add two, and a Library save from the editor,
     # which writes a version as the person, adds one.
     # More time on an Anton agent's question moves the deadline Anton waits until.
-    assert len(proof_routes) <= 213, (
+    # Adapting a Factory skill, keeping the person's version and resetting it add three.
+    assert len(proof_routes) <= 216, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

@@ -1,0 +1,824 @@
+"""Adapting a Factory built-in skill: the person's own version under the built-in's name.
+
+The service half (cowork.services.skill_adaptation) runs on a desktop store
+seeded from a copy of the packaged starter folders, so a test can ship a
+change to one built-in. The routes half drives the skills routes through the
+whole HTTP stack, on the desktop and where builtins are immutable.
+"""
+
+from __future__ import annotations
+
+import errno
+import logging
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+import yaml
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+import cowork.services.skills as skills_mod
+from cowork import app_secret
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
+from cowork.db.session import get_open_session
+from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
+from cowork.services.skill_adaptation import (
+    ADAPT_UNAVAILABLE,
+    ADAPTED_FORM,
+    ADAPTED_FROM,
+    NOT_ADAPTED,
+    THIN_HEADER,
+    THIN_HEADER_MISSING,
+    AdaptationConflict,
+    AdaptationState,
+    AdaptedForm,
+    ThinHeaderMissing,
+    adapt,
+    adaptation_of,
+    already_replaces,
+    builtin_update,
+    keep_mine,
+    reset,
+)
+from cowork.services.skills import (
+    BUILTIN_SKILLS_VERSION,
+    SHARED_SKILL_REFUSAL,
+    SkillImmutableError,
+    SkillNotFoundError,
+    SkillService,
+    builtin_fingerprint,
+)
+from tests._launch_handoff import PROOF, TOKEN
+
+SLUG = "kickoff-ticket"
+SKILLS = "/api/v1/skills"
+WINDOW = {app_secret.WINDOW_PROOF_HEADER: PROOF}
+
+
+# ── fixtures and helpers ─────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def package(tmp_path, monkeypatch) -> Path:
+    """A copy of the packaged starter folders, which the store reads in their place, so a
+    test can ship a change to one built-in (ship_a_change)."""
+    root = tmp_path / "package"
+    shutil.copytree(skills_mod.BUILTIN_SKILLS_DIR, root)
+    monkeypatch.setattr(skills_mod, "BUILTIN_SKILLS_DIR", root)
+    skills_mod._packaged_factory_skill.cache_clear()
+    yield root
+    skills_mod._packaged_factory_skill.cache_clear()
+
+
+@pytest.fixture
+def stores(tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("COWORK_SKILLS_DIR", str(tmp_path / "home" / "skills"))
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "home" / "projects"))
+    monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.delenv("COWORK_MANAGED_DIR", raising=False)
+    get_app_settings.cache_clear()
+    yield
+    get_app_settings.cache_clear()
+
+
+@pytest.fixture
+def desktop(stores, monkeypatch):
+    """The desktop sidecar: local tenancy, no trusted identity."""
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.delenv("COWORK_TRUST_IDENTITY_HEADERS", raising=False)
+    get_app_settings.cache_clear()
+
+
+def seeded(skills_dir: Path | None = None, *, monkeypatch=None) -> SkillService:
+    """The desktop store, seeded with every packaged built-in, as boot seeds it. A
+    ``skills_dir`` makes a second store there."""
+    if skills_dir is not None:
+        monkeypatch.setenv("COWORK_SKILLS_DIR", str(skills_dir))
+        get_app_settings.cache_clear()
+    service = SkillService(LOCAL_SCOPE)
+    service._copy_builtin_skills()
+    return service
+
+
+def body_for(slug: str, form: AdaptedForm) -> str:
+    if form == AdaptedForm.THIN:
+        return f"\n{THIN_HEADER}\n\n- Keep {slug} to one page.\n"
+    return f"\n# My {slug}\n\nMy own steps, in my words.\n"
+
+
+def ship_a_change(package: Path, slug: str) -> None:
+    """The next release changes ``slug``'s shipped text."""
+    skill_md = package / slug / "SKILL.md"
+    skill_md.write_text(skill_md.read_text(encoding="utf-8") + "\nA step the next release adds.\n", encoding="utf-8")
+    skills_mod._packaged_factory_skill.cache_clear()
+
+
+def source_of(package: Path, slug: str = SLUG) -> str:
+    return "built-in@" + builtin_fingerprint(package / slug)
+
+
+def skill_md(service: SkillService, slug: str = SLUG) -> Path:
+    return service.root / slug / "SKILL.md"
+
+
+def frontmatter_and_body(path: Path) -> tuple[dict, str]:
+    """The SKILL.md's frontmatter as YAML reads it, and its body as written."""
+    _, frontmatter, body = path.read_text(encoding="utf-8").split("---\n", 2)
+    return yaml.safe_load(frontmatter), body
+
+
+def starting_texts(service: SkillService, slug: str = SLUG) -> Path:
+    return service.root.parent / "skill-bases" / slug
+
+
+# ── the per-skill comparison ─────────────────────────────────────────────────
+
+
+def test_a_change_to_one_built_in_flags_only_the_versions_made_from_it(package, desktop, monkeypatch, tmp_path):
+    """Both ways: all 21 Factory names adapted in both forms, 42 cells, then the next
+    release changes kickoff-ticket alone."""
+    assert len(FACTORY_SKILL_SLUGS) == 21 and "debug" in FACTORY_SKILL_SLUGS
+    forms = {form: seeded(tmp_path / form.value / "skills", monkeypatch=monkeypatch) for form in AdaptedForm}
+    for form, service in forms.items():
+        for slug in sorted(FACTORY_SKILL_SLUGS):
+            adapt(service=service, slug=slug, form=form, body=body_for(slug, form))
+
+    ship_a_change(package, SLUG)
+
+    states = {
+        (form, slug): adaptation_of(service, service.get_skill(slug)).state
+        for form, service in forms.items()
+        for slug in FACTORY_SKILL_SLUGS
+    }
+    assert len(states) == 42
+    assert states[(AdaptedForm.COPY, SLUG)] == AdaptationState.UPDATE_AVAILABLE
+    assert states[(AdaptedForm.THIN, SLUG)] == AdaptationState.SOURCE_CHANGED
+    others = {cell: state for cell, state in states.items() if cell != (AdaptedForm.COPY, SLUG)}
+    assert len(others) == 41
+    false_flags = [cell for cell, state in others.items() if state == AdaptationState.UPDATE_AVAILABLE]
+    assert len(false_flags) == 0, false_flags
+    up_to_date = [cell for cell, state in others.items() if state == AdaptationState.UP_TO_DATE]
+    assert len(up_to_date) == 40
+    assert states[(AdaptedForm.COPY, "debug")] == states[(AdaptedForm.THIN, "debug")] == AdaptationState.UP_TO_DATE
+
+
+@pytest.mark.parametrize("form", list(AdaptedForm), ids=lambda form: form.value)
+def test_the_state_reads_the_recorded_form_and_source(package, desktop, form):
+    service = seeded()
+    adapted = adapt(service=service, slug=SLUG, form=form, body=body_for(SLUG, form))
+    assert adaptation_of(service, adapted).state == AdaptationState.UP_TO_DATE
+    ship_a_change(package, SLUG)
+    changed = adaptation_of(service, service.get_skill(SLUG))
+    assert changed.form == form
+    assert changed.adapted_from != changed.current == source_of(package)
+    expected = AdaptationState.SOURCE_CHANGED if form == AdaptedForm.THIN else AdaptationState.UPDATE_AVAILABLE
+    assert changed.state == expected
+
+
+def test_only_an_adapted_factory_skill_has_an_adaptation(package, desktop):
+    service = seeded()
+    # The packaged copy itself.
+    assert adaptation_of(service, service.get_skill(SLUG)) is None
+    # A name outside the Factory set, carrying a Factory origin all the same.
+    service.create_skill("my-notes", "Notes.")
+    notes = service.get_skill("my-notes")
+    notes.metadata[FACTORY_BUILTIN_ORIGIN] = "my-notes"
+    assert adaptation_of(service, notes) is None
+    # A Factory name whose skill names another built-in as its origin, or none.
+    debug = service.update_skill("debug", instructions="Mine.")
+    debug.metadata[FACTORY_BUILTIN_ORIGIN] = SLUG
+    assert adaptation_of(service, debug) is None
+    debug.metadata.pop(FACTORY_BUILTIN_ORIGIN)
+    assert adaptation_of(service, debug) is None
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [{}, {ADAPTED_FORM: "copy"}, {ADAPTED_FORM: "thin"}, {ADAPTED_FORM: "sideways", ADAPTED_FROM: "built-in@x"}],
+    ids=["no-keys", "no-source", "thin-no-source", "unknown-form"],
+)
+def test_a_copy_edited_before_adapt_reads_as_a_copy_with_an_update(package, desktop, metadata):
+    service = seeded()
+    edited = service.update_skill(SLUG, instructions="\nMy edits from before Adapt.\n")
+    edited.metadata.update(metadata)
+    adaptation = adaptation_of(service, edited)
+    assert (adaptation.form, adaptation.adapted_from, adaptation.state) == (
+        AdaptedForm.COPY, None, AdaptationState.UPDATE_AVAILABLE,
+    )
+
+
+def test_a_store_read_error_is_never_read_as_not_adapted(package, desktop, monkeypatch):
+    """A failed read of the store's copy raises from every change and from DELETE's
+    choice between Reset and removal, and leaves the folder as it was."""
+    service = seeded()
+    skill = service.get_skill(SLUG)
+    before = skill_md(service).read_bytes()
+
+    def unreadable(self, slug, expected):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(SkillService, "_matches_factory_files", unreadable)
+    # The listing's reader keeps its answer.
+    assert service.is_packaged_skill(skill) is False
+    with pytest.raises(OSError):
+        service.is_packaged_skill(skill, strict=True)
+    with pytest.raises(OSError):
+        adaptation_of(service, skill)
+    for change in (
+        lambda: adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine."),
+        lambda: reset(service=service, slug=SLUG),
+    ):
+        with pytest.raises(OSError):
+            change()
+    assert skill_md(service).read_bytes() == before
+    assert not starting_texts(service).exists()
+
+
+# ── Adapt ────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("seeded_copy", [True, False], ids=["over-the-seeded-copy", "folder-absent"])
+@pytest.mark.parametrize("form", list(AdaptedForm), ids=lambda form: form.value)
+def test_adapt_writes_the_package_frontmatter_the_body_and_the_two_keys(package, desktop, form, seeded_copy):
+    service = seeded()
+    if seeded_copy:
+        (service.root / SLUG / "stats.json").write_text('{"total_recalls": 3}')
+    else:
+        shutil.rmtree(service.root / SLUG)
+    before = {path.name for path in service.root.iterdir()}
+    body = body_for(SLUG, form)
+
+    adapt(service=service, slug=SLUG, form=form, body=body)
+
+    frontmatter, written_body = frontmatter_and_body(skill_md(service))
+    shipped, _ = frontmatter_and_body(package / SLUG / "SKILL.md")
+    assert written_body == body
+    if form == AdaptedForm.THIN:
+        assert written_body.lstrip().splitlines()[0] == THIN_HEADER
+    assert (frontmatter["name"], frontmatter["description"]) == (shipped["name"], shipped["description"])
+    metadata = frontmatter["metadata"]
+    assert metadata[FACTORY_BUILTIN_ORIGIN] == SLUG
+    assert metadata[ADAPTED_FROM] == source_of(package)
+    assert metadata[ADAPTED_FORM] == form.value
+    assert {key: metadata[key] for key in shipped["metadata"]} == shipped["metadata"]
+    assert all(isinstance(value, str) for value in metadata.values()), metadata
+    # One folder for the name and nothing else new in the store.
+    assert {path.name for path in service.root.iterdir()} == before | {SLUG}
+    expected_files = ["SKILL.md", "stats.json"] if seeded_copy else ["SKILL.md"]
+    assert sorted(path.name for path in (service.root / SLUG).iterdir()) == expected_files
+    # The shipped text it started from, beside the store.
+    kept = starting_texts(service)
+    assert [path.name for path in kept.iterdir()] == [source_of(package).removeprefix("built-in@") + ".md"]
+    assert next(kept.iterdir()).read_bytes() == (package / SLUG / "SKILL.md").read_bytes()
+
+
+def test_a_thin_body_without_its_first_line_is_refused_and_writes_nothing(package, desktop):
+    service = seeded()
+    before = skill_md(service).read_bytes()
+    for body in ("Keep it short.", f"Intro.\n{THIN_HEADER}\n", f"{THIN_HEADER} and more\n", ""):
+        with pytest.raises(ThinHeaderMissing, match="starts with the line"):
+            adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=body)
+    assert skill_md(service).read_bytes() == before
+    assert not starting_texts(service).exists()
+    # Leading whitespace and a Windows line ending still begin with the line.
+    adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=f"\n  {THIN_HEADER}\r\n- Short.\r\n")
+
+
+def test_adapt_refuses_a_name_already_replaced_and_a_name_outside_the_factory_set(package, desktop):
+    service = seeded()
+    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    adapted = skill_md(service).read_bytes()
+    for form in AdaptedForm:
+        with pytest.raises(AdaptationConflict, match=f"^{already_replaces(SLUG)}$"):
+            adapt(service=service, slug=SLUG, form=form, body=body_for(SLUG, form))
+    assert skill_md(service).read_bytes() == adapted
+
+    for slug in ("pdf", "my-notes"):
+        with pytest.raises(SkillNotFoundError):
+            adapt(service=service, slug=slug, form=AdaptedForm.COPY, body="Mine.")
+    assert not (service.root / "my-notes").exists()
+
+
+def test_adapt_refuses_a_folder_it_cant_read_as_the_packaged_copy(package, desktop):
+    """A SKILL.md the store can't parse, and a folder that is another name's through a link."""
+    service = seeded()
+    skill_md(service).write_text("not a skill", encoding="utf-8")
+    with pytest.raises(AdaptationConflict, match=already_replaces(SLUG)):
+        adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    assert skill_md(service).read_text(encoding="utf-8") == "not a skill"
+
+    shutil.rmtree(service.root / SLUG)
+    (service.root / SLUG).symlink_to(service.root / "debug")
+    debug = skill_md(service, "debug").read_bytes()
+    with pytest.raises(AdaptationConflict, match=already_replaces(SLUG)):
+        adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    assert skill_md(service, "debug").read_bytes() == debug
+
+
+def test_adapt_into_a_folder_made_since_it_looked_is_refused(package, desktop, monkeypatch):
+    """A folder another request creates between the check and the write."""
+    import cowork.services.skill_adaptation as adaptation_mod
+
+    service = seeded()
+    before = skill_md(service).read_bytes()
+    monkeypatch.setattr(adaptation_mod.os.path, "lexists", lambda path: False)
+    with pytest.raises(AdaptationConflict, match=already_replaces(SLUG)):
+        adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    assert skill_md(service).read_bytes() == before
+
+
+def test_every_change_refuses_a_name_the_managed_folder_holds(package, desktop, managed_dir):
+    service = seeded()
+    shutil.copytree(package / SLUG, managed_dir.skills_dir / SLUG)
+    before = skill_md(service).read_bytes()
+    for change in (
+        lambda: adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine."),
+        lambda: keep_mine(service=service, slug=SLUG),
+        lambda: reset(service=service, slug=SLUG),
+    ):
+        with pytest.raises(SkillImmutableError, match=SHARED_SKILL_REFUSAL):
+            change()
+    assert skill_md(service).read_bytes() == before
+
+
+# ── Keep mine ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("form", list(AdaptedForm), ids=lambda form: form.value)
+def test_keep_mine_moves_the_source_and_leaves_the_body_byte_for_byte(package, desktop, form):
+    service = seeded()
+    adapt(service=service, slug=SLUG, form=form, body=body_for(SLUG, form))
+    ship_a_change(package, SLUG)
+    _, body = frontmatter_and_body(skill_md(service))
+    assert adaptation_of(service, service.get_skill(SLUG)).state != AdaptationState.UP_TO_DATE
+
+    kept = keep_mine(service=service, slug=SLUG)
+
+    adaptation = adaptation_of(service, kept)
+    assert (adaptation.form, adaptation.adapted_from, adaptation.state) == (
+        form, source_of(package), AdaptationState.UP_TO_DATE,
+    )
+    assert frontmatter_and_body(skill_md(service))[1] == body
+    assert [path.name for path in starting_texts(service).iterdir()] == [
+        source_of(package).removeprefix("built-in@") + ".md"
+    ]
+
+
+def test_keep_mine_records_a_copy_edited_before_adapt(package, desktop):
+    service = seeded()
+    service.update_skill(SLUG, instructions="\nMy edits from before Adapt.\n")
+    _, body = frontmatter_and_body(skill_md(service))
+    legacy = adaptation_of(service, service.get_skill(SLUG))
+    assert (legacy.adapted_from, legacy.state) == (None, AdaptationState.UPDATE_AVAILABLE)
+
+    kept = keep_mine(service=service, slug=SLUG)
+
+    assert (kept.metadata[ADAPTED_FROM], kept.metadata[ADAPTED_FORM]) == (source_of(package), "copy")
+    assert adaptation_of(service, kept).state == AdaptationState.UP_TO_DATE
+    assert frontmatter_and_body(skill_md(service))[1] == body
+
+
+def test_keep_mine_and_the_update_view_refuse_a_skill_that_replaces_no_built_in(package, desktop):
+    service = seeded()
+    before = skill_md(service).read_bytes()
+    for change in (lambda: keep_mine(service=service, slug=SLUG), lambda: builtin_update(service=service, slug=SLUG)):
+        with pytest.raises(AdaptationConflict, match=f"^{NOT_ADAPTED}$"):
+            change()
+    assert skill_md(service).read_bytes() == before
+    # A folder with no skill the store can read, and one that is another name's through a link.
+    shutil.rmtree(service.root / SLUG)
+    with pytest.raises(AdaptationConflict, match=NOT_ADAPTED):
+        keep_mine(service=service, slug=SLUG)
+    adapt(service=service, slug="debug", form=AdaptedForm.COPY, body="Mine.")
+    (service.root / SLUG).symlink_to(service.root / "debug")
+    with pytest.raises(AdaptationConflict, match=NOT_ADAPTED):
+        keep_mine(service=service, slug=SLUG)
+    with pytest.raises(SkillNotFoundError):
+        keep_mine(service=service, slug="pdf")
+
+
+# ── the update view ──────────────────────────────────────────────────────────
+
+
+def test_the_update_view_diffs_the_starting_text_against_the_built_in_shipped_now(package, desktop):
+    import difflib
+
+    service = seeded()
+    old = (package / SLUG / "SKILL.md").read_text(encoding="utf-8")
+    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    assert builtin_update(service=service, slug=SLUG).diff == ""
+    ship_a_change(package, SLUG)
+    new = (package / SLUG / "SKILL.md").read_text(encoding="utf-8")
+
+    update = builtin_update(service=service, slug=SLUG)
+
+    assert update.current == new
+    assert update.diff == "".join(
+        difflib.unified_diff(
+            old.splitlines(keepends=True), new.splitlines(keepends=True), fromfile="a/SKILL.md", tofile="b/SKILL.md",
+        )
+    )
+    assert update.diff.startswith("--- a/SKILL.md\n+++ b/SKILL.md\n")
+    assert "+A step the next release adds.\n" in update.diff
+
+    shutil.rmtree(starting_texts(service))
+    assert builtin_update(service=service, slug=SLUG).model_dump() == {"diff": None, "current": new}
+
+
+def test_the_update_view_has_no_diff_without_a_recorded_source(package, desktop):
+    service = seeded()
+    service.update_skill(SLUG, instructions="\nMy edits from before Adapt.\n")
+    update = builtin_update(service=service, slug=SLUG)
+    assert update.diff is None and update.current == (package / SLUG / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_the_update_view_reads_no_file_a_recorded_source_points_outside_its_folder(package, desktop):
+    service = seeded()
+    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    (starting_texts(service).parent / "outside.md").write_text("planted\n", encoding="utf-8")
+    adapted = service.get_skill(SLUG)
+    adapted.metadata[ADAPTED_FROM] = "built-in@../outside"
+    service._write(adapted)
+    assert builtin_update(service=service, slug=SLUG).diff is None
+
+
+def test_the_update_view_raises_a_starting_text_it_cant_read(package, desktop):
+    service = seeded()
+    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    kept = next(starting_texts(service).iterdir())
+    kept.unlink()
+    kept.mkdir()  # an entry that exists and can't be read as a file
+    with pytest.raises(IsADirectoryError):
+        builtin_update(service=service, slug=SLUG)
+
+
+# ── Reset ────────────────────────────────────────────────────────────────────
+
+
+def test_reset_puts_the_package_back_exactly(package, desktop):
+    service = seeded()
+    adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=body_for(SLUG, AdaptedForm.THIN))
+    folder = service.root / SLUG
+    (folder / "stats.json").write_text('{"total_recalls": 3}')
+    (folder / "notes.md").write_text("mine")
+    (folder / "scripts").mkdir()
+    (folder / "scripts" / "run.sh").write_text("echo")
+    assert starting_texts(service).exists()
+
+    restored = reset(service=service, slug=SLUG)
+
+    assert skill_md(service).read_bytes() == (package / SLUG / "SKILL.md").read_bytes()
+    assert sorted(path.name for path in folder.iterdir()) == ["SKILL.md", "stats.json"]
+    assert (folder / "stats.json").read_text() == '{"total_recalls": 3}'
+    assert service.is_packaged_skill(restored, strict=True)
+    assert adaptation_of(service, restored) is None
+    assert not starting_texts(service).exists()
+
+
+def test_reset_replaces_a_skill_written_under_the_name_before_it_was_a_built_in(package, desktop):
+    service = seeded()
+    skill_md(service).write_text("---\nname: kickoff-ticket\ndescription: Mine.\n---\nMine.\n", encoding="utf-8")
+    assert adaptation_of(service, service.get_skill(SLUG)) is None
+    assert service.is_packaged_skill(reset(service=service, slug=SLUG), strict=True)
+    # A folder whose SKILL.md the store can't parse is replaced too.
+    skill_md(service).write_text("not a skill", encoding="utf-8")
+    reset(service=service, slug=SLUG)
+    assert skill_md(service).read_bytes() == (package / SLUG / "SKILL.md").read_bytes()
+
+
+def test_reset_takes_the_name_out_of_every_project_it_was_linked_into(package, desktop, monkeypatch, tmp_path):
+    """A skill written under the name before it was a built-in links into every project;
+    the built-in Reset puts back links into none, since ordinary chats never load it."""
+    from cowork.services import skill_links
+
+    monkeypatch.setattr(skill_links, "_external_project_dirs", lambda: {})
+    service = seeded()
+    skill_md(service).write_text("---\nname: kickoff-ticket\ndescription: Mine.\n---\nMine.\n", encoding="utf-8")
+    project = tmp_path / "home" / "projects" / "auth"
+    project.mkdir(parents=True)
+    skill_links.reconcile_skill_links(service.get_skill(SLUG))
+    link = project / "skills" / SLUG
+    assert link.is_symlink()
+
+    reset(service=service, slug=SLUG)
+
+    assert not os.path.lexists(link)
+
+
+def test_reset_refuses_the_packaged_copy_an_absent_folder_and_a_name_outside_the_set(package, desktop):
+    service = seeded()
+    before = skill_md(service).read_bytes()
+    with pytest.raises(AdaptationConflict, match=f"^{NOT_ADAPTED}$"):
+        reset(service=service, slug=SLUG)
+    assert skill_md(service).read_bytes() == before
+    shutil.rmtree(service.root / SLUG)
+    with pytest.raises(AdaptationConflict, match=f"^{NOT_ADAPTED}$"):
+        reset(service=service, slug=SLUG)
+    assert not (service.root / SLUG).exists()
+    with pytest.raises(SkillNotFoundError):
+        reset(service=service, slug="pdf")
+
+
+def test_reset_with_no_starting_text_kept_still_puts_the_package_back(package, desktop):
+    service = seeded()
+    service.update_skill(SLUG, instructions="\nMy edits from before Adapt.\n")
+    assert not (service.root.parent / "skill-bases").exists()
+    reset(service=service, slug=SLUG)
+    assert skill_md(service).read_bytes() == (package / SLUG / "SKILL.md").read_bytes()
+
+
+# ── seeding ──────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("form", list(AdaptedForm), ids=lambda form: form.value)
+def test_seeding_a_new_version_leaves_an_adapted_skill_as_it_is(package, desktop, monkeypatch, form):
+    """The same seeding run updates a packaged copy of the release before, so it did run."""
+    service = seeded()
+    adapt(service=service, slug=SLUG, form=form, body=body_for(SLUG, form))
+    adapted = skill_md(service).read_bytes()
+    earlier = {slug: builtin_fingerprint(package / slug) for slug in (SLUG, "debug")}
+    ship_a_change(package, SLUG)
+    ship_a_change(package, "debug")
+    real = skills_mod.shipped_builtin_fingerprints
+    monkeypatch.setattr(
+        skills_mod, "shipped_builtin_fingerprints",
+        lambda slug: real(slug) | {earlier[slug]} if slug in earlier else real(slug),
+    )
+
+    service._copy_builtin_skills(seeded_version=BUILTIN_SKILLS_VERSION)
+
+    assert skill_md(service, "debug").read_bytes() == (package / "debug" / "SKILL.md").read_bytes()
+    assert skill_md(service).read_bytes() == adapted
+
+
+# ── routes ───────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def api(desktop, monkeypatch, handoff_held):
+    """The desktop sidecar's routes, from the window: the hand-off's bearer token on every
+    request, and WINDOW on each change."""
+    from cowork.server import create_app
+
+    monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
+    monkeypatch.setenv("COWORK_AUTH_TOKEN", TOKEN)
+    get_app_settings.cache_clear()
+    # No `with`: skipping the lifespan skips boot migrations and background workers.
+    client = TestClient(create_app(), base_url="http://127.0.0.1", client=("127.0.0.1", 12345))
+    client.headers["Authorization"] = f"Bearer {TOKEN}"
+    try:
+        yield client
+    finally:
+        client.close()
+
+
+def _listed(api: TestClient) -> dict[str, dict]:
+    answer = api.get(f"{SKILLS}/")
+    assert answer.status_code == 200, answer.text
+    return {skill["id"]: skill for skill in answer.json()["skills"]}
+
+
+def test_the_routes_adapt_compare_keep_and_reset(api, package):
+    seeded()
+    listed = _listed(api)
+    assert listed[SLUG]["canAdapt"] is True and "adaptation" not in listed[SLUG]
+    assert "canAdapt" not in listed["pdf"] and "adaptation" not in listed["pdf"]
+    thin = body_for(SLUG, AdaptedForm.THIN)
+
+    adapted = api.post(f"{SKILLS}/cowork-factory:{SLUG}/adapt", json={"form": "thin", "declarative": thin}, headers=WINDOW)
+
+    assert adapted.status_code == 200, adapted.text
+    answer = adapted.json()
+    current = source_of(package)
+    assert answer["adaptation"] == {"form": "thin", "state": "up_to_date", "adaptedFrom": current, "current": current}
+    assert (answer["id"], answer["declarative"], answer["isBuiltin"]) == (SLUG, thin, False)
+    assert "canAdapt" not in answer
+    listed = _listed(api)
+    assert listed[SLUG]["adaptation"]["state"] == "up_to_date" and "canAdapt" not in listed[SLUG]
+    catalog = listed[f"cowork-factory:{SLUG}"]
+    assert "adaptation" not in catalog and "canAdapt" not in catalog
+
+    ship_a_change(package, SLUG)
+    assert api.get(f"{SKILLS}/{SLUG}").json()["adaptation"]["state"] == "source_changed"
+    update = api.get(f"{SKILLS}/{SLUG}/update")
+    assert update.status_code == 200, update.text
+    assert set(update.json()) == {"diff", "current"}
+    assert update.json()["diff"].startswith("--- a/SKILL.md\n+++ b/SKILL.md\n")
+    assert update.json()["current"] == (package / SLUG / "SKILL.md").read_text(encoding="utf-8")
+
+    kept = api.post(f"{SKILLS}/{SLUG}/keep-mine", headers=WINDOW)
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["adaptation"]["adaptedFrom"] == source_of(package)
+    assert kept.json()["adaptation"]["state"] == "up_to_date" and kept.json()["declarative"] == thin
+
+    restored = api.post(f"{SKILLS}/cowork-factory:{SLUG}/reset", headers=WINDOW)
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["canAdapt"] is True and restored.json()["isBuiltin"] is True
+    assert "adaptation" not in restored.json()
+
+
+def test_each_refusal_answers_its_status(api, package):
+    seeded()
+    thin_without_header = {"form": "thin", "declarative": "Keep it short."}
+    for call, status, detail in (
+        (lambda: api.post(f"{SKILLS}/my-notes/adapt", json={"form": "copy", "declarative": "x"}, headers=WINDOW), 404, None),
+        (lambda: api.post(f"{SKILLS}/pdf/adapt", json={"form": "copy", "declarative": "x"}, headers=WINDOW), 404, None),
+        (lambda: api.post(f"{SKILLS}/{SLUG}/adapt", json=thin_without_header, headers=WINDOW), 422, THIN_HEADER_MISSING),
+        (lambda: api.post(f"{SKILLS}/{SLUG}/keep-mine", headers=WINDOW), 409, NOT_ADAPTED),
+        (lambda: api.get(f"{SKILLS}/{SLUG}/update"), 409, NOT_ADAPTED),
+        (lambda: api.post(f"{SKILLS}/{SLUG}/reset", headers=WINDOW), 409, NOT_ADAPTED),
+    ):
+        answer = call()
+        assert answer.status_code == status, answer.text
+        if detail is not None:
+            assert answer.json()["detail"] == detail
+    assert api.post(f"{SKILLS}/{SLUG}/adapt", json={"form": "copy", "declarative": "x"}, headers=WINDOW).status_code == 200
+    again = api.post(f"{SKILLS}/{SLUG}/adapt", json={"form": "copy", "declarative": "y"}, headers=WINDOW)
+    assert (again.status_code, again.json()["detail"]) == (409, already_replaces(SLUG))
+
+
+def test_an_unreadable_package_answers_503(api, package, monkeypatch):
+    seeded()
+    (package / SLUG / "SKILL.md").unlink()
+    skills_mod._packaged_factory_skill.cache_clear()
+    answer = api.post(f"{SKILLS}/{SLUG}/reset", headers=WINDOW)
+    assert (answer.status_code, answer.json()["detail"]) == (503, "Packaged skill is unavailable.")
+
+
+def test_the_listing_leaves_out_an_adaptation_it_cant_read(api, package, monkeypatch, caplog):
+    seeded()
+
+    def unreadable(self, slug, expected):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(SkillService, "_matches_factory_files", unreadable)
+    with caplog.at_level(logging.WARNING):
+        listed = _listed(api)
+    assert "adaptation" not in listed[SLUG]
+    records = [
+        record for record in caplog.records
+        if record.name == "cowork.api.v1.endpoints.skills" and record.levelno == logging.WARNING
+    ]
+    assert records and records[0].getMessage() == "Could not read a Factory skill's adaptation"
+
+
+def test_deleting_an_adapted_skill_puts_the_built_in_back(api, package):
+    service = seeded()
+    adapted = api.post(f"{SKILLS}/{SLUG}/adapt", json={"form": "copy", "declarative": "Mine."}, headers=WINDOW)
+    assert adapted.status_code == 200, adapted.text
+    (service.root / SLUG / "stats.json").write_text('{"total_recalls": 3}')
+
+    deleted = api.delete(f"{SKILLS}/{SLUG}", headers=WINDOW)
+
+    assert deleted.status_code == 204, deleted.text
+    assert skill_md(service).read_bytes() == (package / SLUG / "SKILL.md").read_bytes()
+    assert (service.root / SLUG / "stats.json").read_text() == '{"total_recalls": 3}'
+    assert service.is_packaged_skill(service.get_skill(SLUG), strict=True)
+    assert not starting_texts(service).exists()
+
+
+def test_deleting_a_packaged_built_in_still_removes_it(api, package):
+    service = seeded()
+    deleted = api.delete(f"{SKILLS}/{SLUG}", headers=WINDOW)
+    assert deleted.status_code == 204, deleted.text
+    assert not (service.root / SLUG).exists()
+
+
+def test_delete_never_picks_removal_on_a_read_it_couldnt_make(api, package, monkeypatch):
+    service = seeded()
+    before = skill_md(service).read_bytes()
+
+    def unreadable(self, slug, expected):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(SkillService, "_matches_factory_files", unreadable)
+    with pytest.raises(OSError):
+        api.delete(f"{SKILLS}/{SLUG}", headers=WINDOW)
+    assert skill_md(service).read_bytes() == before
+
+
+def _adapted_first(service: SkillService) -> None:
+    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+
+
+WINDOW_PROOF_CASES = {
+    "adapt": (None, lambda api, headers: api.post(
+        f"{SKILLS}/{SLUG}/adapt", json={"form": "copy", "declarative": "Mine."}, headers=headers,
+    ), 200),
+    "edit": (_adapted_first, lambda api, headers: api.put(
+        f"{SKILLS}/{SLUG}", json={"declarative": "Edited."}, headers=headers,
+    ), 200),
+    "keep-mine": (_adapted_first, lambda api, headers: api.post(f"{SKILLS}/{SLUG}/keep-mine", headers=headers), 200),
+    "reset": (_adapted_first, lambda api, headers: api.post(f"{SKILLS}/{SLUG}/reset", headers=headers), 200),
+    "delete": (_adapted_first, lambda api, headers: api.delete(f"{SKILLS}/{SLUG}", headers=headers), 204),
+}
+
+
+@pytest.mark.parametrize("action", list(WINDOW_PROOF_CASES))
+def test_each_change_asks_for_the_window_proof(api, package, action):
+    setup, call, done = WINDOW_PROOF_CASES[action]
+    service = seeded()
+    if setup is not None:
+        setup(service)
+    before = skill_md(service).read_bytes()
+    for headers in ({}, {app_secret.WINDOW_PROOF_HEADER: "12" * 32}):
+        refused = call(api, headers)
+        assert (refused.status_code, refused.json()["detail"]) == (403, "window_proof_required")
+        assert skill_md(service).read_bytes() == before
+    answer = call(api, WINDOW)
+    assert answer.status_code == done, answer.text
+    assert skill_md(service).read_bytes() != before
+
+
+def _every_adaptation_route(client: TestClient, headers: dict) -> list:
+    answers = []
+    for skill_id in (SLUG, f"cowork-factory:{SLUG}"):
+        answers += [
+            client.post(f"{SKILLS}/{skill_id}/adapt", json={"form": "copy", "declarative": "Mine."}, headers=headers),
+            client.post(f"{SKILLS}/{skill_id}/keep-mine", headers=headers),
+            client.post(f"{SKILLS}/{skill_id}/reset", headers=headers),
+            client.get(f"{SKILLS}/{skill_id}/update", headers=headers),
+        ]
+    return answers
+
+
+def _assert_refused_where_builtins_are_immutable(client: TestClient, headers: dict, tmp_path: Path) -> None:
+    """Every route answers 403 and writes nothing, and no listed skill offers Adapt or reads as
+    adapted, an edited copy of a built-in in the store included."""
+    assert client.get(f"{SKILLS}/", headers=headers).status_code == 200  # seeds the store
+    [seeded_copy] = list((tmp_path / "shared").rglob(f"skills/{SLUG}/SKILL.md"))
+    seeded_copy.write_text(seeded_copy.read_text(encoding="utf-8") + "\nMy own extra step.\n", encoding="utf-8")
+    listed = client.get(f"{SKILLS}/", headers=headers)
+    assert listed.status_code == 200, listed.text
+    assert not any("canAdapt" in skill or "adaptation" in skill for skill in listed.json()["skills"])
+    before = seeded_copy.read_bytes()
+    for answer in _every_adaptation_route(client, headers):
+        assert (answer.status_code, answer.json()["detail"]) == (403, ADAPT_UNAVAILABLE), answer.text
+    assert seeded_copy.read_bytes() == before
+    assert list(tmp_path.rglob("skill-bases")) == []
+
+
+def test_a_persons_partition_refuses_every_adaptation_route(stores, personal_deployment, package, monkeypatch, tmp_path):
+    from cowork.server import create_app
+
+    monkeypatch.setenv("COWORK_AUTH_TOKEN", "adaptation-test-token")
+    monkeypatch.setenv("COWORK_IDENTITY_ENFORCE", "enforce")
+    get_app_settings.cache_clear()
+    headers = {
+        "Authorization": "Bearer adaptation-test-token",
+        "X-User-Id": "a1b2c3d4-0000-4000-8000-00000000a001",
+        "X-Organization-Id": "7c1d5e9a-2b4f-4a6e-8d3c-9f0e1a2b3c4d",
+    }
+    _assert_refused_where_builtins_are_immutable(TestClient(create_app()), headers, tmp_path)
+
+
+def test_an_org_refuses_every_adaptation_route(stores, package, monkeypatch, tmp_path):
+    from tests.test_skill_routes_wire import MINDSHUB_HEADERS, _mindshub_client
+
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
+    monkeypatch.setenv("COWORK_IDENTITY_ENFORCE", "enforce")
+    get_app_settings.cache_clear()
+    _assert_refused_where_builtins_are_immutable(_mindshub_client(), MINDSHUB_HEADERS, tmp_path)
+
+
+def test_where_skills_are_left_shared_a_person_cant_adapt_the_operators_copy(
+    stores, personal_deployment, package, tmp_path,
+):
+    """The base store's built-in copy has no creator, so only the operator view changes it
+    (SkillService.may_change), and the listing offers Adapt to the operator view alone."""
+    from cowork.api.v1.endpoints import skills as skills_ep
+
+    person = TenantScope(
+        personal=True, org_id="44e92829-e701-599b-88f9-69f5bf1165eb",
+        user_id="9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", personal_resources=frozenset(),
+    )
+    service = seeded()
+    raw = get_open_session()
+
+    def refused(change) -> None:
+        with pytest.raises(HTTPException) as refusal:
+            skills_ep._change_adaptation(
+                ScopedSession(raw, person), skill_id=SLUG, principal=None, viewer=None, change=change,
+            )
+        assert (refusal.value.status_code, refusal.value.detail) == (403, SHARED_SKILL_REFUSAL)
+
+    try:
+        for scope, may in ((person, False), (LOCAL_SCOPE, True)):
+            listed = skills_ep._list_skills(ScopedSession(raw, scope), principal=None, viewer=None)["skills"]
+            assert {skill["id"]: skill.get("canAdapt", False) for skill in listed}[SLUG] is may
+        packaged = skill_md(service).read_bytes()
+        refused(lambda service, slug: adapt(service=service, slug=slug, form=AdaptedForm.COPY, body="Mine."))
+        assert skill_md(service).read_bytes() == packaged
+        assert not os.path.exists(service.root.parent / "skill-bases")
+        # The operator view adapts it; the person still changes nothing.
+        adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="The operator's.")
+        adapted = skill_md(service).read_bytes()
+        refused(keep_mine)
+        refused(reset)
+        assert skill_md(service).read_bytes() == adapted
+    finally:
+        raw.close()
