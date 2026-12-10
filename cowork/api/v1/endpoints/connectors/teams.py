@@ -3,6 +3,9 @@
 - ``POST /api/v1/connectors/teams/deliver`` posts a reply in a Teams thread, optionally @mentioning one member.
 - ``POST /api/v1/connectors/teams/status`` shows a status line under a message while its answer runs.
 - ``GET /api/v1/connectors/teams/member`` looks up a person in a conversation.
+- ``PUT`` and ``DELETE /api/v1/connectors/teams/contacts`` keep where to reach a person the proxy
+  paired, for a scheduled run's result posted to their Teams chat. The person goes in the body or
+  query, since the bearer and identity layers skip these routes by exact path.
 
 Each call is signed by the proxy (cowork/services/connectors/teams/bot.py, ``TeamsProxySignature``),
 and the routes skip the bearer and identity layers. With any Teams setting missing, or without the
@@ -11,6 +14,7 @@ Teams packages, they aren't mounted and Cowork starts as usual.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Annotated
 
@@ -18,7 +22,7 @@ import httpx
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from cowork.api.v1.permissions import require
 from cowork.services.connectors.teams.bot import (
@@ -26,8 +30,10 @@ from cowork.services.connectors.teams.bot import (
     TeamsBot,
     TeamsProxySignature,
     TeamsSettings,
+    set_running_bot,
 )
 from cowork.services.connectors.teams.client import TeamsAuthError, teams_available
+from cowork.services.connectors.teams.delivery import forget_contact, save_contact
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +67,15 @@ class DeliverRequest(BaseModel):
     stream_id: str | None = Field(default=None, min_length=1)
 
 
+class ContactRequest(BaseModel):
+    user_id: str = Field(min_length=1, max_length=36)
+    tenant_id: str = Field(min_length=1, max_length=64)
+    aad_object_id: str = Field(min_length=1, max_length=64)
+    service_url: str = Field(min_length=1, max_length=512)
+    # When the proxy paired them: a contact from a pairing older than their last Disconnect is ignored.
+    paired_at: AwareDatetime
+
+
 class StatusRequest(BaseModel):
     service_url: str
     conversation_id: str = Field(min_length=1, pattern=TEAMS_ID)
@@ -87,6 +102,8 @@ class MemberResponse(BaseModel):
     user_principal_name: str | None
     aad_object_id: str | None
     tenant_id: str | None
+    # "user" for a member of the tenant; Microsoft marks a guest or an anonymous person otherwise.
+    user_role: str | None = None
 
 
 class _CappedBody(APIRoute):
@@ -207,7 +224,21 @@ async def member(
         user_principal_name=account.user_principal_name,
         aad_object_id=account.aad_object_id,
         tenant_id=account.tenant_id,
+        user_role=account.user_role,
     )
+
+
+@router.put("/contacts", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(TeamsProxySignature))])
+async def put_contact(body: ContactRequest, bot: Annotated[TeamsBot, Depends(_bot)]) -> None:
+    bot.check_service_url(body.service_url)
+    await asyncio.to_thread(save_contact, **body.model_dump())
+
+
+@router.delete("/contacts", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(TeamsProxySignature))])
+async def delete_contact(
+    user_id: Annotated[str, Query(min_length=1, max_length=36)], owed_since: Annotated[AwareDatetime, Query()]
+) -> None:
+    await asyncio.to_thread(forget_contact, user_id, owed_since)
 
 
 def install_teams_routes(app: FastAPI, exempt_paths: set[str], settings: TeamsSettings | None = None) -> bool:
@@ -238,6 +269,7 @@ def install_teams_routes(app: FastAPI, exempt_paths: set[str], settings: TeamsSe
             extra={"event": "teams_weak_key"},
         )
     app.state.teams_bot = TeamsBot(settings)
+    set_running_bot(app.state.teams_bot)
     app.include_router(router, prefix=ROUTE_PREFIX, tags=["connectors"])
     exempt_paths.update(f"{ROUTE_PREFIX}{route.path}" for route in router.routes)
     logger.info("Teams bot routes on", extra={"event": "teams_routes_on"})
