@@ -666,10 +666,9 @@ async def test_a_scheduled_run_starts_its_turn_as_no_person_s_and_reaches_no_fac
         return RouteDecision(route=DELEGATED_AGENTIC, reason="test")
 
     monkeypatch.setattr(responses_mod, "decide_route", decide)
-    monkeypatch.setattr(
-        "cowork.api.v1.endpoints.responses.ResponsesHandler",
-        partial(ResponsesHandler, interactive=False, schedule_id="schedule-1"),
-    )
+    # The route imports ResponsesHandler from cowork.handlers.responses when it runs, so the handler is
+    # replaced there.
+    monkeypatch.setattr(responses_mod, "ResponsesHandler", partial(ResponsesHandler, interactive=False, schedule_id="schedule-1"))
     contexts: list[TurnContext] = []
     real_observe_turn = _REGISTRY_MODULE.observe_turn
 
