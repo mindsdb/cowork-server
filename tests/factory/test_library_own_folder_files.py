@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import unicodedata
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -539,6 +540,68 @@ def test_a_save_from_the_window_refuses_a_read_only_folder_at_depth_in_the_proje
     assert refused.value.code == "page_file_read_only"
     assert _versions(home=factory_home, page_id=page_id) == [(1, "user")]
     assert file.read_bytes() == b"# First\n"
+
+
+async def _publish_when_the_folder_returns(*, home, page_id: str, project: str, by: str) -> None:
+    """Let ``by`` publish a page's pending write after its project's own
+    Library folder came back: the running watch, an open, a list or the
+    next start."""
+    if by == "open":
+        library.get_page(db_uri=home.db_uri, owner_user_id=OWNER, page_id=page_id)
+    elif by == "list":
+        library.list_pages(db_uri=home.db_uri, owner_user_id=OWNER, project_id=project)
+    elif by == "start":
+        library.recover_pending_pages(db_uri=home.db_uri)
+    else:
+        await _until(lambda: _row(db_uri=home.db_uri, page_id=page_id).pending_version is None, timeout=30)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by", ["watch", "open", "list", "start"])
+async def test_a_save_while_the_projects_own_folder_is_unplugged_waits_and_publishes_once_it_is_back(
+    watched_home, factory_work_item_project, tmp_path, by,
+):
+    """The project's own Library folder sits on a drive the user unplugged,
+    so the folder and the drive's folder above it are gone. A save from the
+    window keeps its version, which waits behind its pending marker, and
+    neither the save nor an open while the drive is away makes a folder where
+    the drive was. Once the drive is back, the running watch publishes the
+    version, and so do an open, a list and the next start, over the file
+    that still holds the version before it."""
+    db_uri = watched_home.db_uri
+    project = factory_work_item_project
+    drive = tmp_path / "Work SSD"
+    folder = drive / "Team notes"
+    folder.mkdir(parents=True)
+    _set_folder(db_uri=db_uri, project_id=project, folder=folder)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+    unplugged = drive.rename(tmp_path / "Work SSD, unplugged")
+    watch = asyncio.create_task(library_watcher.watch_library(db_uri=db_uri)) if by == "watch" else None
+    try:
+        if watch is not None:
+            await _until(lambda: db_uri in library_watcher._active, timeout=30)
+            watcher = library_watcher._active[db_uri]
+            await _until(lambda: file.parent in watcher.missing_page_folders, timeout=30)
+
+        saved = _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown="# Second\n")
+        away = library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+
+        assert (saved.version, away.version, away.body_markdown) == (2, 2, "# Second\n")
+        assert _row(db_uri=db_uri, page_id=page_id).pending_version == 2
+        assert not drive.exists()
+        assert (unplugged / "Team notes" / AT_DEPTH).read_bytes() == b"# First\n"
+
+        unplugged.rename(drive)
+        await _publish_when_the_folder_returns(home=watched_home, page_id=page_id, project=project, by=by)
+    finally:
+        if watch is not None:
+            watch.cancel()
+            with suppress(asyncio.CancelledError):
+                await watch
+
+    assert file.read_bytes() == b"# Second\n"
+    assert _row(db_uri=db_uri, page_id=page_id).pending_version is None
+    assert _versions(home=watched_home, page_id=page_id) == [(1, "user"), (2, "user")]
 
 
 def test_the_tray_edit_step_join_finds_a_listed_page_at_depth_in_the_projects_own_folder(
