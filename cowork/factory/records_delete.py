@@ -298,7 +298,8 @@ KEPT_TABLES: Mapping[str, str] = MappingProxyType({
     "library_pages": "Library pages stay, with the agent that wrote them",
     "library_tray_sends": (
         "the person's sends of Library tray notes to the agent stay, so a note a send carried never comes back to "
-        "the tray, and the page's Sent tab still says what became of it; the delete closes each open one for good"
+        "the tray, and the page's Sent tab still says what became of it; the delete closes each open one for good, "
+        "and an answered send keeps the writer's redacted reply"
     ),
     "factory_work_items": "the work item stays, with the agent that started it",
     "factory_work_item_members": "the work item stays, with the agents that worked on it",

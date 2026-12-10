@@ -206,6 +206,14 @@ DIALOG_PROMPT_GRACE_SECONDS = 2
 #: src/shared/factory-contract.ts.
 TRAY_DRAIN_MARGIN_SECONDS = 2
 
+#: How long a tray send may stay in ``sending``, and a ``typed`` send that no
+#: prompt holds may go without a ``written`` report, before the sidecar takes
+#: it for lost and returns it with ``not_delivered``. Desktop main repeats
+#: ``written`` well inside it while a dialog that fires no hook holds the
+#: message, and the window reloads the tray once it passes. Mirrored in
+#: cowork's src/shared/factory-contract.ts.
+TRAY_SENDING_TIMEOUT_SECONDS = 120
+
 #: Where desktop main posts an Enter on a typed line in an agent's Terminal.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 FACTORY_REDIRECTS_PATH = "/api/v1/factory/sessions/{session_id}/redirects"

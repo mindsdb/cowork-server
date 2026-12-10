@@ -23,7 +23,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
-from cowork import app_secret
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.contract import (
@@ -36,7 +35,7 @@ from cowork.factory.contract import (
     FACTORY_TRAY_TAKE_BACK_PATH,
 )
 from cowork.factory.launch_routes import FACTORY_PREFIX, require_launch_app_secret
-from cowork.factory.library_routes import library_owner, signed_in_owner
+from cowork.factory.library_routes import library_owner, refuse_without_handoff, signed_in_owner
 from cowork.factory.tray import (
     TrayError,
     TraySendRefusal,
@@ -109,12 +108,6 @@ def _db_uri() -> str:
     return get_app_settings().database.uri
 
 
-def _handoff_held(*, request: Request) -> None:
-    # Outside a desktop launch WindowProof has no handoff to validate.
-    if app_secret.held_handoff() is None:
-        raise WindowProof.refusal(request=request)
-
-
 @contextmanager
 def _tray_errors() -> Iterator[None]:
     try:
@@ -128,12 +121,15 @@ _WINDOW = [Depends(require(WindowProof))]
 Owner = Annotated[str, Depends(library_owner)]
 #: The owner of a write: a held hand-off, the signed-in assertion and no tenant scope.
 WriteOwner = Annotated[str, Depends(signed_in_owner)]
-HandoffHeld = Annotated[None, Depends(_handoff_held)]
+#: A held hand-off, which the send and the delivery check ahead of the app
+#: secret, so a server outside a desktop launch refuses them as it refuses
+#: every other tray write.
+HandoffHeld = Annotated[None, Depends(refuse_without_handoff)]
 LaunchAppSecret = Annotated[None, Depends(require_launch_app_secret)]
 
 
 @router.post(_route(path=FACTORY_TRAY_NOTES_PATH), status_code=201, dependencies=_WINDOW)
-def add_tray_note(*, create: TrayNoteCreate, _held: HandoffHeld, owner: WriteOwner) -> TrayNote:
+def add_tray_note(*, create: TrayNoteCreate, owner: WriteOwner) -> TrayNote:
     with _tray_errors():
         return create_note(db_uri=_db_uri(), owner_user_id=owner, create=create)
 
@@ -145,7 +141,7 @@ def read_tray_notes(*, page_id: str, owner: Owner) -> TrayNoteList:
 
 
 @router.delete(_route(path=FACTORY_TRAY_NOTE_PATH), status_code=204, dependencies=_WINDOW)
-def remove_tray_note(*, note_id: str, _held: HandoffHeld, owner: WriteOwner) -> Response:
+def remove_tray_note(*, note_id: str, owner: WriteOwner) -> Response:
     with _tray_errors():
         delete_note(db_uri=_db_uri(), owner_user_id=owner, note_id=note_id)
     return Response(status_code=204)
@@ -182,12 +178,12 @@ def read_tray_sends(*, page_id: str, owner: Owner, open: bool = True) -> TraySen
 
 
 @router.post(_route(path=FACTORY_TRAY_RESOLVE_PATH), dependencies=_WINDOW)
-def resolve_tray_send(*, send_id: str, _held: HandoffHeld, owner: WriteOwner) -> TraySendRow:
+def resolve_tray_send(*, send_id: str, owner: WriteOwner) -> TraySendRow:
     with _tray_errors():
         return resolve_send(db_uri=_db_uri(), owner_user_id=owner, send_id=send_id)
 
 
 @router.post(_route(path=FACTORY_TRAY_TAKE_BACK_PATH), dependencies=_WINDOW)
-def take_back_tray_send(*, send_id: str, _held: HandoffHeld, owner: WriteOwner) -> TraySendRow:
+def take_back_tray_send(*, send_id: str, owner: WriteOwner) -> TraySendRow:
     with _tray_errors():
         return take_back_send(db_uri=_db_uri(), owner_user_id=owner, send_id=send_id)

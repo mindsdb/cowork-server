@@ -29,7 +29,7 @@ from cowork.factory.claude_permission_grants import hook_decision, permission_gr
 from cowork.factory.claude_transcript import TranscriptCalls, TranscriptUnreadable, read_transcript_calls, transcript_conversation
 from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
 from cowork.factory.hook_inputs import (
-    ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolBatch, PostToolUse, PostToolUseFailure,
+    ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolUse, PostToolUseFailure,
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit,
 )
 from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow
@@ -92,11 +92,6 @@ class ClaudePermissions:
                     scope.user_id, scope.project_id, scope.harness, scope.work_item_id)):
             return
         if not _changes_asks(hook.payload):
-            # A hook that changes no ask comes in only to read a sent answer's transcript. Desktop main's relay
-            # cuts PostToolBatch's body, so its hook names no transcript and must not read as a conversation
-            # without one.
-            if isinstance(hook.payload, PostToolBatch):
-                return
             with self._lock:
                 if (launch.seq, hook.payload.session_id) not in self._sent:
                     return
@@ -432,6 +427,10 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
     elif isinstance(payload, Notification) and payload.notification_type == "elicitation_response":
         matched = _response_target(rows, payload)
 
+    # The grace counts from when the hook's shim started, which Claude Code
+    # runs as it fires the hook, a prompt's at its Enter, so a hook the relay
+    # delivered late still reads as fired before a dialog it raced.
+    began = hook.relay_started_at() or hook.received_at
     calls = Counter((mark.prompt, mark.input) for mark in marks.values())
     ends_turn = isinstance(payload, (Stop, StopFailure, Interrupt, SubagentStop))
     hook_prompt = _digest(payload.prompt_id)
@@ -480,19 +479,24 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
             verdict = _verdict(row, mark, transcript, twins=twins) if sent[row.ask_id] else "terminal"
         elif sent[row.ask_id] and later_prompt:
             verdict = _verdict(row, mark, transcript, twins=twins)
-        elif (isinstance(payload, UserPromptSubmit) and _writers_own(row) and not _question(row)
-              and row.opened_at <= hook.received_at - _PROMPT_GRACE):
+        elif (isinstance(payload, UserPromptSubmit) and payload.agent_id is None and _writers_own(row)
+              and not _question(row) and row.opened_at <= began - _PROMPT_GRACE):
             # The user can't submit a prompt while a dialog has focus, so a
             # dialog of the writer's own opened well before the prompt is
             # closed. A prompt the user queued while the dialog's own hook was
             # in flight says nothing about the dialog, and a question's or a
-            # plan's dialog draws after its hook (``_question``). Claude Code's
-            # payload doesn't tell the user's prompt from a task notification's,
-            # which can start the writer's turn while a teammate's dialog is on
-            # screen, so a teammate's dialog stays open. A prompt typed while
-            # the turn runs carries the turn's prompt ID, and the tool a sent
-            # allow let run may still be running, so its result settles the
-            # card at a later hook.
+            # plan's dialog draws after its hook (``_question``). Claude Code
+            # 2.1.337 fires a task notification's UserPromptSubmit, whose prompt
+            # starts with ``<task-notification>``, only when its queue drains
+            # after the writer's dialog closed, so that prompt comes after the
+            # dialog too. A teammate's own dialog can still be on screen when
+            # the writer's turn starts, so a teammate's dialog stays open. A
+            # prompt that names an agent starts that agent's turn, which a
+            # teammate's message can start while the writer's dialog is on
+            # screen, so it closes none, as desktop main's closesDialog reads
+            # it. A prompt typed while the turn runs carries the turn's prompt
+            # ID, and the tool a sent allow let run may still be running, so
+            # its result settles the card at a later hook.
             if not sent[row.ask_id]:
                 verdict = "terminal"
             else:
@@ -500,7 +504,7 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
                 if verdict == "pending":
                     continue
         elif (isinstance(payload, Notification) and payload.notification_type == _IDLE_NOTICE
-              and row.hook_match["origin"] == _WORKER_NOTICE and row.opened_at <= hook.received_at - _PROMPT_GRACE):
+              and row.hook_match["origin"] == _WORKER_NOTICE and row.opened_at <= began - _PROMPT_GRACE):
             # Claude Code sends its idle reminder only while no dialog is on
             # screen. A teammate in its own pane asks through its
             # notification and sends no hook of its own that closes the

@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "9a05bc126d3a"
+FACTORY_HEAD = "9983229dba77"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -125,6 +125,7 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("a8a2d513503f", {"2e27ac377fca"}),
     ("e3005ebe55c5", set()),
     ("9a05bc126d3a", set()),
+    ("9983229dba77", set()),
 ]
 
 
@@ -1193,5 +1194,105 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_mindshub_reads").scalar() == 0
             for table in sorted(tray_tables):
                 assert connection.exec_driver_sql(f"SELECT COUNT(*) FROM {table}").scalar() == 0
+    finally:
+        engine.dispose()
+
+
+def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables(factory_home):
+    """FACTORY.md's rollback of the cost lines: downgrading the lineage to ``91ce472d89ce``, the
+    revision below them, leaves it as the one head and drops ``factory_work_item_rollups.cost_line``.
+    The Library tray's revisions sit above the cost lines, so the same downgrade drops the tray's three
+    tables. The next upgrade adds the column and creates each table again with no row."""
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    tray_tables = {"library_tray_notes", "library_tray_sends", "library_tray_send_notes"}
+    engine = migration_engine(db_uri=factory_home.db_uri)
+
+    def rollup_columns(connection) -> set[str]:
+        return {column["name"] for column in inspect(connection).get_columns("factory_work_item_rollups")}
+
+    try:
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            head_tables = set(inspect(connection).get_table_names())
+            assert tray_tables <= head_tables
+            assert "cost_line" in rollup_columns(connection)
+
+            command.downgrade(config, "91ce472d89ce")
+
+            assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
+            assert "cost_line" not in rollup_columns(connection)
+            assert set(inspect(connection).get_table_names()) == head_tables - tray_tables
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert set(inspect(connection).get_table_names()) == head_tables
+            assert "cost_line" in rollup_columns(connection)
+            for table in sorted(tray_tables):
+                assert connection.exec_driver_sql(f"SELECT COUNT(*) FROM {table}").scalar() == 0
+    finally:
+        engine.dispose()
+
+
+def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(factory_home):
+    """A send stored at the published tray head gets the number of notes it carries, and the
+    downgrade drops the column alone."""
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, "e3005ebe55c5")
+            connection.exec_driver_sql(
+                "INSERT INTO library_pages (page_id, owner_user_id, project_id, kind, title, path, head_version, "
+                "open_asks, created_at, updated_at) VALUES ('pg_1', 'owner', 'project', 'findings', 'Findings', "
+                "'findings.md', 1, 0, '2026-12-01', '2026-12-01')"
+            )
+            for note_id in ("tn_1", "tn_2", "tn_3"):
+                connection.exec_driver_sql(
+                    "INSERT INTO library_tray_notes (note_id, owner_user_id, project_id, page_id, request_id, anchor, "
+                    f"created_at) VALUES ('{note_id}', 'owner', 'project', 'pg_1', '{note_id}', '{{}}', '2026-12-01')"
+                )
+            for send_id in ("snd_two", "snd_one", "snd_held"):
+                connection.exec_driver_sql(
+                    "INSERT INTO library_tray_sends (send_id, owner_user_id, project_id, page_id, session_id, "
+                    "agent_name, harness, state, inline, parts, spans, created_at, updated_at) VALUES "
+                    f"('{send_id}', 'owner', 'project', 'pg_1', 'writer', 'writer', 'claude_code', 'typed', 1, "
+                    "'[]', '[]', '2026-12-01', '2026-12-01')"
+                )
+            for position, (send_id, note_id) in enumerate(
+                [("snd_two", "tn_1"), ("snd_two", "tn_2"), ("snd_one", "tn_3")],
+            ):
+                connection.exec_driver_sql(
+                    "INSERT INTO library_tray_send_notes (send_id, note_id, position, resolved_version, line) "
+                    f"VALUES ('{send_id}', '{note_id}', {position}, 1, 3)"
+                )
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        assert sorted(factory_home.rows(sql="SELECT send_id, note_count FROM library_tray_sends")) == [
+            ("snd_held", 0), ("snd_one", 1), ("snd_two", 2),
+        ]
+
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            tables = set(inspect(connection).get_table_names())
+            command.downgrade(config, "e3005ebe55c5")
+            assert lineage.factory_heads(connection=connection) == ("e3005ebe55c5",)
+            assert "note_count" not in {column["name"] for column in inspect(connection).get_columns(
+                "library_tray_sends",
+            )}
+            assert set(inspect(connection).get_table_names()) == tables
+            assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:
         engine.dispose()

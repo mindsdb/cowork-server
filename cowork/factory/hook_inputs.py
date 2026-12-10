@@ -83,15 +83,6 @@ class PostToolUse(ToolHook):
     tool_response: JsonValue = None
 
 
-class PostToolBatch(HookInput):
-    """Claude Code 2.1.337 fires it once a turn's batch of tool calls has
-    its results, a call a PreToolUse hook denied or a blocked call's
-    included, and absorbs a queued prompt only after its hooks return. Only
-    the batch's arrival crosses into the adapter."""
-
-    hook_event_name: Literal["PostToolBatch"]
-
-
 class PostToolUseFailure(ToolHook):
     hook_event_name: Literal["PostToolUseFailure"]
     tool_use_id: str
@@ -146,16 +137,18 @@ class StopFailure(HookInput):
 
 
 class Interrupt(HookInput):
-    """Claude Code's report that the user's Esc or Ctrl+C stopped the running
-    turn, which fires no Stop. ``prompt_id`` is the stopped turn's.
-    ``reason`` is ``stop`` for a running turn and ``permission_denied`` for
-    an Esc that rejected a dialog's tool."""
+    """Claude Code's report that an aborted turn ended, which fires no Stop.
+    ``prompt_id`` is the stopped turn's. ``reason`` is ``stop`` for a
+    running turn, ``permission_denied`` for an Esc that rejected a dialog's
+    tool, ``rewind`` or ``other``."""
 
     hook_event_name: Literal["Interrupt"]
     reason: str | None = None
-    #: ``user`` in 2.1.337.
+    #: Who Claude Code 2.1.337 pins the abort on: ``user`` for the user's Esc
+    #: or Ctrl+C, a dialog's Esc, a rewind and a client's stop, and
+    #: ``session`` or ``system`` for an abort it pins on neither.
     source: str | None = None
-    #: ``terminal`` in 2.1.337.
+    #: ``terminal`` or ``client`` in 2.1.337, or missing.
     via: str | None = None
 
 
@@ -207,7 +200,7 @@ class PostModelSwitch(HookInput):
 
 
 ClaudeHook = Annotated[
-    SessionStart | UserPromptSubmit | PermissionRequest | PostToolUse | PostToolUseFailure | PostToolBatch
+    SessionStart | UserPromptSubmit | PermissionRequest | PostToolUse | PostToolUseFailure
     | Notification | Stop | StopFailure | Interrupt | SubagentStart | SubagentStop | PreCompact
     | PostCompact | SessionEnd | Elicitation | PostModelSwitch,
     Field(discriminator="hook_event_name"),

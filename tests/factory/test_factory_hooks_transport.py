@@ -129,43 +129,6 @@ async def test_registration_authentication_denials_and_delete_grace(sidecar, fac
     assert json.loads(data) == {"route": HOOKS_PATH, "reason": "wrong_purpose"}
 
 
-async def test_a_tool_batch_reaches_the_store_as_its_arrival_only(sidecar, factory_home):
-    """The body Claude Code 2.1.337 sends once a parallel batch of two calls
-    has its results. The tray folds a queued prompt at the batch, and none
-    of the calls' input or output is stored."""
-    batch = {
-        **STOP, "hook_event_name": "PostToolBatch", "transcript_path": "/tmp/transcript.jsonl", "cwd": "/tmp",
-        "prompt_id": "prompt-1", "permission_mode": "default", "effort": {"level": "medium"},
-        "tool_calls": [
-            {"tool_name": "Bash", "tool_input": {"command": "sleep 1", "description": "Sleep for one second"},
-             "tool_use_id": "toolu_1", "tool_response": "(Bash completed with no output)"},
-            {"tool_name": "Bash", "tool_input": {"command": "echo PARA", "description": "Print PARA"},
-             "tool_use_id": "toolu_2", "tool_response": "PARA"},
-        ],
-    }
-    async with sidecar() as server:
-        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
-        answer = await server.hooks.post(HOOKS_PATH, json=batch)
-        assert (answer.status_code, answer.json()) == (200, {})
-    [(prompt_id, data)] = factory_home.rows(sql="SELECT prompt_id, data FROM factory_events WHERE kind = 'tool.batch'")
-    assert prompt_id == "prompt-1"
-    assert "PARA" not in data and "sleep" not in data
-    assert not json.loads(data).get("from_agent")
-
-
-@pytest.mark.parametrize("agent", [{}, {"agent_id": "aworker2-abf942eec50562f7", "agent_type": "worker2"}])
-async def test_a_tool_batch_with_only_the_fields_the_sidecar_reads_is_stored(sidecar, factory_home, agent):
-    """Desktop main's relay strips a batch to these fields, so a batch of
-    large tool results never meets the body limit."""
-    batch = {"session_id": STOP["session_id"], "hook_event_name": "PostToolBatch", "prompt_id": "prompt-1", **agent}
-    async with sidecar() as server:
-        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
-        answer = await server.hooks.post(HOOKS_PATH, json=batch)
-        assert (answer.status_code, answer.json()) == (200, {})
-    [(prompt_id, data)] = factory_home.rows(sql="SELECT prompt_id, data FROM factory_events WHERE kind = 'tool.batch'")
-    assert (prompt_id, json.loads(data).get("from_agent", False)) == ("prompt-1", bool(agent))
-
-
 async def test_retries_body_limit_and_independent_permission_responses(sidecar, factory_home):
     tool = {**STOP, "hook_event_name": "PostToolUse", "tool_name": "Read", "tool_input": {}, "tool_use_id": "call"}
     permission = {**STOP, "hook_event_name": "PermissionRequest", "tool_name": "Read", "tool_input": {}}
@@ -399,9 +362,6 @@ async def test_permission_hook_through_window_and_native_dialog(
                 # Claude Code writes the tool's result only after this hook returns, so the card waits.
                 path.write_text("")
                 assert (await server.hooks.post(HOOKS_PATH, json=completion)).json() == {}
-                # Desktop main's relay cuts the batch's hook to fields that name no transcript, so it can't settle the card.
-                batch = {**STOP, "hook_event_name": "PostToolBatch", "prompt_id": "prompt"}
-                assert (await server.hooks.post(HOOKS_PATH, json=batch)).json() == {}
                 waiting, = await _open_asks(server, 1)
                 assert waiting["sent_at"]
                 completion = {**STOP, **located, "prompt_id": "prompt"}
@@ -1104,13 +1064,26 @@ async def test_normal_observational_hook_commits_without_ask_queries(sidecar, fa
         assert factory_home.rows(sql="SELECT count(*) FROM factory_events WHERE kind='compacted'") == [(1,)]
 
 
-@pytest.mark.parametrize(("teammate", "on_screen", "closes"), [
-    (False, DIALOG_PROMPT_GRACE_SECONDS, True),
-    (False, 0, False),
-    (True, DIALOG_PROMPT_GRACE_SECONDS, False),
-], ids=["own", "own-within-grace", "teammate"])
+TEAMMATE = {"agent_id": "aworker-1", "agent_type": "worker"}
+
+
+def _relayed(body: dict, *, lead: float | None) -> dict:
+    """``body`` as desktop main's relay posts it, its shim started ``lead``
+    seconds before the sidecar receives it; with no ``lead``, no start."""
+    if lead is None:
+        return body
+    return {**body, "started_at": (datetime.now(UTC) - timedelta(seconds=lead)).isoformat()}
+
+
+@pytest.mark.parametrize(("dialog_agent", "prompt_agent", "on_screen", "relay_lead", "closes"), [
+    (False, False, DIALOG_PROMPT_GRACE_SECONDS, None, True),
+    (False, False, 0, None, False),
+    (True, False, DIALOG_PROMPT_GRACE_SECONDS, None, False),
+    (False, True, DIALOG_PROMPT_GRACE_SECONDS, None, False),
+    (False, False, DIALOG_PROMPT_GRACE_SECONDS + 1, DIALOG_PROMPT_GRACE_SECONDS + 2, False),
+], ids=["own", "own-within-grace", "teammate", "agents-prompt", "relayed-late"])
 async def test_a_later_prompt_closes_a_permission_dialog_of_the_writers_own_no_hook_closed(
-    sidecar, factory_home, teammate, on_screen, closes,
+    sidecar, factory_home, dialog_agent, prompt_agent, on_screen, relay_lead, closes,
 ):
     """No prompt can be submitted while the writer's own dialog has focus,
     so its next prompt closes the dialog's ask as answered in the tab. A
@@ -1118,15 +1091,47 @@ async def test_a_later_prompt_closes_a_permission_dialog_of_the_writers_own_no_h
     open. So does any prompt for a teammate's dialog, whose
     PermissionRequest names its agent: a task notification's prompt, which
     UserPromptSubmit can't tell from the user's, can start the writer's turn
-    while that dialog has focus."""
-    agent = {"agent_id": "aworker-1", "agent_type": "worker"} if teammate else {}
+    while that dialog has focus. A prompt that names an agent starts that
+    agent's turn, not the writer's, so it leaves the writer's dialog open.
+    The grace counts from the prompt's relay start, which Claude Code runs
+    at the Enter, so a prompt entered before the dialog opened leaves it
+    open even when its hook arrives well after the dialog's."""
+    agent = TEAMMATE if dialog_agent else {}
     async with sidecar() as server:
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         assert (await server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **agent))).json() == {}
         await _open_asks(server, 1)
         _opened_earlier(factory_home=factory_home, seconds=on_screen)
-        prompt = {**STOP, "hook_event_name": "UserPromptSubmit", "prompt": "Never mind.", "prompt_id": "next"}
-        assert (await server.hooks.post(HOOKS_PATH, json=prompt)).json() == {}
+        prompt = {**STOP, "hook_event_name": "UserPromptSubmit", "prompt": "Never mind.", "prompt_id": "next",
+                  **(TEAMMATE if prompt_agent else {})}
+        assert (await server.hooks.post(HOOKS_PATH, json=_relayed(prompt, lead=relay_lead))).json() == {}
+        await _open_asks(server, 0 if closes else 1)
+    assert factory_home.rows(sql="SELECT state, answered_in FROM asks") == [
+        ("answered_in_tab", "tab") if closes else ("open", None),
+    ]
+
+
+@pytest.mark.parametrize(("relay_lead", "closes"), [
+    (None, True), (DIALOG_PROMPT_GRACE_SECONDS + 2, False),
+], ids=["on-time", "relayed-late"])
+async def test_the_idle_reminder_closes_a_pane_teammates_dialog_opened_the_grace_before_its_relay_started(
+    sidecar, factory_home, relay_lead, closes,
+):
+    """Claude Code sends its idle reminder only while no dialog is on
+    screen, so a reminder whose relay started the grace after a pane
+    teammate's dialog opened closes it. One whose relay started before the
+    dialog opened says nothing about it, though its hook arrives well after
+    the dialog's."""
+    worker = {**STOP, "hook_event_name": "Notification", "notification_type": "worker_permission_prompt",
+              "message": "tester needs permission for Bash", "prompt_id": "prompt"}
+    idle = {**STOP, "hook_event_name": "Notification", "notification_type": "idle_prompt",
+            "message": "Claude is waiting for your input"}
+    async with sidecar() as server:
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        assert (await server.hooks.post(HOOKS_PATH, json=worker)).json() == {}
+        await _open_asks(server, 1)
+        _opened_earlier(factory_home=factory_home, seconds=DIALOG_PROMPT_GRACE_SECONDS + 1)
+        assert (await server.hooks.post(HOOKS_PATH, json=_relayed(idle, lead=relay_lead))).json() == {}
         await _open_asks(server, 0 if closes else 1)
     assert factory_home.rows(sql="SELECT state, answered_in FROM asks") == [
         ("answered_in_tab", "tab") if closes else ("open", None),

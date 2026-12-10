@@ -65,7 +65,7 @@ from cowork.factory.models import (
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import record_page_answer_in_transaction
 from cowork.factory.session_rows import agents_row_name
-from cowork.factory.tray_joins import answer_sends_with_version
+from cowork.factory.tray_joins import answer_sends_with_outside_edit, answer_sends_with_version
 from cowork.factory.watched_files import is_link, named_folder, read_named_file
 from cowork.factory.work_item_contracts import FlowAgent, public_work_item_id, work_item_row_id
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
@@ -276,7 +276,9 @@ def _page_file(*, page: LibraryPageRow) -> _PageFile:
     # The check above already holds every part to one bare name, so ``basename``
     # changes nothing. It is here because Snyk counts a returned path leaf as a
     # sanitizer and does not count a check that refuses.
-    return _PageFile(project_id=os.path.basename(page.project_id), kind=page.kind, name=os.path.basename(parts[1]))
+    return _PageFile(
+        project_id=os.path.basename(page.project_id), kind=os.path.basename(page.kind), name=os.path.basename(parts[1]),
+    )
 
 
 def page_watch_targets(*, db_uri: str) -> dict[Path, str]:
@@ -452,8 +454,10 @@ def _log_not_text(*, page_id: str) -> None:
 def _capture_outside_edit(*, session: Session, directory: Path, page: LibraryPageRow, at: datetime) -> OutsideCheck:
     """Keep the page's file as an ``external`` version when it holds a body
     Cowork didn't write there. The project's one working session, when one
-    works, is the suspected writer, and its edit at ``at`` answers its read
-    sends on the page whose reading turn ran then, as its save would.
+    works, is the suspected writer the version names. The edit kept at
+    ``at`` answers a read send on the page only when the send's reading turn
+    ran then and holds its recipient's own Edit, Write or MultiEdit step on
+    the file that made it (``tray_joins.answer_sends_with_outside_edit``).
 
     The caller holds the writer lock. The kept version goes on top of the
     head, pending or not, and clears the pending marker, since the file
@@ -461,7 +465,8 @@ def _capture_outside_edit(*, session: Session, directory: Path, page: LibraryPag
     edit. A file that isn't valid UTF-8 is never kept, and answers
     ``not_text``. A file that can't be read raises ``OSError``.
     """
-    read = _read_page_file(directory=directory, file=_page_file(page=page))
+    file = _page_file(page=page)
+    read = _read_page_file(directory=directory, file=file)
     if not isinstance(read, bytes):
         return read
     if _written_by_cowork(session=session, page=page, body=read):
@@ -473,18 +478,36 @@ def _capture_outside_edit(*, session: Session, directory: Path, page: LibraryPag
     _save_version(session=session, page=page, body=read, actor=actor, base_version=page.head_version, at=at)
     # The file already holds this body, so nothing waits to be published.
     page.pending_version = None
-    if actor.id is not None:
-        # A writer that answers its notes with its Edit tool saves no version
-        # of its own, so an edit inside its reading turn answers them as a
-        # save would.
-        answer_sends_with_version(
-            session=session, page=page, session_id=actor.id, version=page.head_version, edited_at=at,
-        )
+    # A writer that answers its notes with its Edit tool saves no version of
+    # its own, so its edit inside its reading turn answers them as a save
+    # would.
+    answer_sends_with_outside_edit(
+        session=session, page=page, file=file.path(directory=directory.expanduser().absolute()),
+        version=page.head_version, edited_at=at,
+    )
     logger.info(
         "Kept an outside edit of a Library page as a version",
         extra={"event": "factory_library_outside_edit", "page_id": page.page_id, "version": page.head_version},
     )
     return "kept"
+
+
+def page_file_path(*, session: Session, page: LibraryPageRow) -> Path:
+    """Where the Library publishes ``page``'s file, for the store ``session`` writes."""
+    directory = _library_directory(db_uri=str(session.get_bind().url))
+    return _page_file(page=page).path(directory=directory.expanduser().absolute())
+
+
+def page_file_sha256(*, session: Session, page: LibraryPageRow) -> str | None:
+    """The SHA-256 of what ``page``'s file holds now, read as the outside
+    change check reads it; None when there is no file it would keep, or the
+    file can't be read."""
+    directory = _library_directory(db_uri=str(session.get_bind().url))
+    try:
+        read = _read_page_file(directory=directory, file=_page_file(page=page))
+    except OSError:
+        return None
+    return hashlib.sha256(read).hexdigest() if isinstance(read, bytes) else None
 
 
 def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: datetime) -> OutsideCheck | None:

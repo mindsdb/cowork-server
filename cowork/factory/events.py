@@ -268,6 +268,20 @@ class TurnEndedData(EventData):
     #: terminal on a running turn (source ``user``, ``via`` not ``client``,
     #: reason ``stop``), not on a dialog.
     user_stop: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Whether a Claude Code Interrupt names the user as its source: the
+    #: user's Esc or Ctrl+C, the Esc that rejects a dialog, a rewind and a
+    #: client's stop. False for an Interrupt whose source isn't ``user``, a
+    #: missing source included, as an abort Claude Code pins on the system
+    #: or the session, which books no intervention of the user's
+    #: (``records``). None for an end that isn't a Claude Code Interrupt: a
+    #: Stop's, and the engine's and the agent list's interrupts, which book
+    #: the user's intervention.
+    by_user: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: When the shim of a Claude Code Interrupt's hook started, as a
+    #: prompt's ``TurnStartedData.hook_started_at``. The tray measures a
+    #: refired prompt's ``REFIRE_WINDOW`` from it (``tray_turns``). Omitted
+    #: when the relay sent no start.
+    hook_started_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The sidecar's end of a drained turn or orphan that no hook of the
     #: writer's confirmed, at a send whose screen read idle (``tray_phantoms``).
     phantom: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -289,12 +303,6 @@ class TurnEndedData(EventData):
     #: stayed open, as opposed to one a quit or restart interrupted. Both
     #: carry reason ``interrupted``.
     cut: bool = Field(default=False, exclude_if=lambda value: not value)
-
-
-class ToolBatchData(EventData):
-    #: A subagent's or a teammate's batch, whose hook names its agent. It
-    #: folds no queued prompt into the writer's turn (``tray_turns``).
-    from_agent: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ToolUsedData(EventData):
@@ -707,14 +715,6 @@ class ToolUsed(_Envelope):
     data: ToolUsedData
 
 
-class ToolBatch(_Envelope):
-    """Claude Code's PostToolBatch: a turn's batch of tool calls has its
-    results, and a queued prompt folds into the turn after it."""
-
-    kind: Literal["tool.batch"] = "tool.batch"
-    data: ToolBatchData
-
-
 class AskOpened(_Envelope):
     kind: Literal["ask.opened"] = "ask.opened"
     data: AskOpenedData
@@ -915,7 +915,6 @@ FactoryEvent = Annotated[
     | TurnStarted
     | TurnEnded
     | ToolUsed
-    | ToolBatch
     | AskOpened
     | AskSent
     | AskReturned

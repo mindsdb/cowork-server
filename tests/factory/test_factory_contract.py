@@ -9,7 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
-from cowork.factory import contract, hook_inputs, tray_contracts
+from cowork.factory import ask_records, contract, hook_inputs, tray, tray_contracts
 from cowork.factory.events import TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
 
@@ -102,6 +102,9 @@ def test_the_mirrored_tray_values():
     assert contract.TRAY_RECENT_PROMPTS == 20
     assert contract.DIALOG_PROMPT_GRACE_SECONDS == 2
     assert contract.TRAY_DRAIN_MARGIN_SECONDS == 2
+    assert contract.TRAY_SENDING_TIMEOUT_SECONDS == 120
+    # The tray's sweep returns a lost send on the mirrored clock.
+    assert tray.TRAY_SENDING_TIMEOUT == timedelta(seconds=contract.TRAY_SENDING_TIMEOUT_SECONDS)
 
 
 def test_the_tray_literals_and_bodies():
@@ -128,6 +131,8 @@ def test_the_tray_literals_and_bodies():
         "delivery_pending", "page_check_failed", "invalid_argument",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
+    # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
+    assert get_args(tray_contracts.TrayWriterHarness) == get_args(ask_records.Harness)
     assert get_args(tray_contracts.TrayDeliveryResult) == (
         "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done",
     )
@@ -542,15 +547,10 @@ def test_the_coordinator_values():
 
 
 def test_every_relayed_hook_carries_its_relays_start():
-    """Desktop main's relay adds ``started_at`` to every hook body it posts,
-    the PostToolBatch body it cuts to these fields included. A value that
-    isn't an aware ISO 8601 time reads as unknown and costs nothing."""
+    """Desktop main's relay adds ``started_at`` to every hook body it posts.
+    A value that isn't an aware ISO 8601 time reads as unknown and costs
+    nothing."""
     assert "started_at" in hook_inputs.HookInput.model_fields
-    # ``transcript_path`` comes with every hook input's fields. The relay's cut leaves it out, so it reads None.
-    assert sorted(hook_inputs.PostToolBatch.model_fields) == [
-        "agent_id", "agent_type", "cwd", "hook_event_name", "permission_mode", "prompt_id", "session_id", "started_at",
-        "transcript_path",
-    ]
     body = {"session_id": "conversation", "hook_event_name": "Stop", "last_assistant_message": ""}
     relayed = hook_inputs.HOOK_INPUT.validate_python({**body, "started_at": "2026-12-06T09:00:04.900Z"})
     assert relayed.started_at is not None and relayed.started_at.tzinfo is not None
