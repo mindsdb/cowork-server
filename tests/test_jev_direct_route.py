@@ -705,6 +705,68 @@ def test_answer_binding_uses_the_composer_pick_on_the_minted_key(monkeypatch):
     assert binding.provider.native_web_tools() == {"web_search", "web_fetch"}
 
 
+@pytest.mark.parametrize(("pick", "answering", "saved_model", "expected"), [
+    (None, None, "sonnet-5-5", "low"),
+    ("sonnet-5-5", "sonnet-5-5", "sonnet-5-5", "low"),
+    (None, "opus-5-5", "sonnet-5-5", None),
+])
+def test_answer_binding_on_the_minted_key_takes_the_saved_planning_effort(
+    monkeypatch, pick, answering, saved_model, expected,
+):
+    """As a web turn does: the saved effort applies only while the saved
+    planning model is the one answering."""
+    settings = _settings(model=answering or saved_model)
+    settings.planning_model = saved_model
+    settings.planning_reasoning_effort = "low"
+    handler = _gate(monkeypatch, settings)
+    binding = handler._answer_binding(
+        model=pick, turn_llm=_gate_minted("https://minds.example/v1"),
+    )
+
+    assert binding.reasoning_effort == expected
+
+
+def test_answer_binding_keeps_the_composer_pick_over_the_saved_effort(monkeypatch):
+    settings = _settings(model="sonnet-5-5")
+    settings.planning_model = "sonnet-5-5"
+    settings.planning_reasoning_effort = "low"
+    handler = _gate(monkeypatch, settings)
+    binding = handler._answer_binding(
+        model=None, reasoning_effort="high", turn_llm=_gate_minted("https://minds.example/v1"),
+    )
+
+    assert binding.reasoning_effort == "high"
+
+
+@pytest.mark.parametrize(("pick", "saved", "expected"), [
+    ("max", "low", "low"),
+    ("max", None, None),
+    ("high", "low", "high"),
+])
+def test_answer_binding_on_the_minted_key_checks_the_pick_before_the_saved_effort(
+    monkeypatch, pick, saved, expected,
+):
+    """The order a web turn uses: a pick the model offers, else the saved
+    effort it offers, else its default. A stale Max doesn't skip past Low."""
+    import cowork.turnqueue.producer as prod
+    from cowork.db.scoped import TenantScope
+
+    monkeypatch.setattr(
+        prod, "advertised_levels", lambda model, _catalog: ["low", "high"] if model == "sonnet-5-5" else None,
+    )
+    monkeypatch.setattr(prod, "cached_org_model_catalog", lambda **_kw: object())
+    settings = _settings(model="sonnet-5-5")
+    settings.planning_model = "sonnet-5-5"
+    settings.planning_reasoning_effort = saved
+    handler = _gate(monkeypatch, settings)
+    handler.scope = TenantScope(org_mode=True, org_id="o1", user_id="u1")
+    binding = handler._answer_binding(
+        model=None, reasoning_effort=pick, turn_llm=_gate_minted("https://minds.example/v1"),
+    )
+
+    assert binding.reasoning_effort == expected
+
+
 def test_answer_binding_falls_back_to_the_planning_model_on_stored_settings(monkeypatch):
     import cowork.handlers.responses as responses
 
