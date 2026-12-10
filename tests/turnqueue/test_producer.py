@@ -815,6 +815,24 @@ async def test_a_turn_that_names_no_effort_takes_the_one_saved_for_its_model(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("saved", "queued"), [("low", "low"), (None, "absent")])
+async def test_a_stale_pick_the_model_no_longer_offers_falls_to_the_saved_effort(
+    monkeypatch, org_settings, saved, queued,
+):
+    """A task can still carry Max after its model dropped it. The pill then
+    names the saved effort, so the turn runs at it, not at the model's default."""
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    await _seed_org_catalog(monkeypatch, [{"id": "m", "reasoning_efforts": ["low", "high"]}])
+    scope = TenantScope(org_mode=True, org_id="o1", user_id="u1")
+    snapshot = UserSettings(planning_model="m", planning_reasoning_effort=saved)
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "o1", reasoning_effort="max")
+    assert params.get("reasoning_effort", "absent") == queued
+
+
+@pytest.mark.asyncio
 async def test_a_model_swapped_in_for_the_saved_one_does_not_take_its_effort(monkeypatch, org_settings):
     """When the balance can't pay for the saved planning model, resolution
     answers with another one; the effort chosen for the saved model stays behind."""

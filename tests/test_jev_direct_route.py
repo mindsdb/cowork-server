@@ -533,6 +533,35 @@ def test_answer_binding_keeps_the_composer_pick_over_the_saved_effort(monkeypatc
     assert binding.reasoning_effort == "high"
 
 
+@pytest.mark.parametrize(("pick", "saved", "expected"), [
+    ("max", "low", "low"),
+    ("max", None, None),
+    ("high", "low", "high"),
+])
+def test_answer_binding_on_the_minted_key_checks_the_pick_before_the_saved_effort(
+    monkeypatch, pick, saved, expected,
+):
+    """The order a web turn uses: a pick the model offers, else the saved
+    effort it offers, else its default. A stale Max doesn't skip past Low."""
+    import cowork.turnqueue.producer as prod
+    from cowork.db.scoped import TenantScope
+
+    monkeypatch.setattr(
+        prod, "advertised_levels", lambda model, _catalog: ["low", "high"] if model == "sonnet-5-5" else None,
+    )
+    monkeypatch.setattr(prod, "cached_org_model_catalog", lambda **_kw: object())
+    settings = _settings(model="sonnet-5-5")
+    settings.planning_model = "sonnet-5-5"
+    settings.planning_reasoning_effort = saved
+    handler = _gate(monkeypatch, settings)
+    handler.scope = TenantScope(org_mode=True, org_id="o1", user_id="u1")
+    binding = handler._answer_binding(
+        model=None, reasoning_effort=pick, turn_llm=_gate_minted("https://minds.example/v1"),
+    )
+
+    assert binding.reasoning_effort == expected
+
+
 def test_answer_binding_falls_back_to_the_planning_model_on_stored_settings(monkeypatch):
     import cowork.handlers.responses as responses
 

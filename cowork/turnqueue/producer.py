@@ -1291,6 +1291,19 @@ def _saved_planning_effort(user_settings, model: str) -> str | None:
     return saved if saved and getattr(user_settings, "planning_model", None) == model else None
 
 
+def _turn_effort(model: str, picked: str | None, user_settings, *, org_id: str | None,
+                 user_id: str | None) -> str | None:
+    """The effort a web turn sends: the pick when the model offers it, else the
+    saved planning effort (``_saved_planning_effort``) when the model offers
+    that, else None for the model's default. The order the composer's pill
+    names (resolveEffort), so a stale pick left on a task falls to the saved
+    effort, not past it."""
+    return (
+        _offered_effort(model, picked, org_id=org_id, user_id=user_id)
+        or _offered_effort(model, _saved_planning_effort(user_settings, model), org_id=org_id, user_id=user_id)
+    )
+
+
 def _offered_effort(model: str, effort: str | None, *, org_id: str | None,
                     user_id: str | None) -> str | None:
     """``effort`` when ``model`` advertises it, else None so the pod keeps its default.
@@ -1527,10 +1540,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
         from cowork.db.units import run_on_unit_threads
 
         user_settings = await run_on_unit_threads(partial(get_user_settings, scope))
-        reasoning_effort = _offered_effort(
-            model, reasoning_effort or _saved_planning_effort(user_settings, model),
-            org_id=org_id, user_id=user_id,
-        )
+        reasoning_effort = _turn_effort(model, reasoning_effort, user_settings, org_id=org_id, user_id=user_id)
         workspace_id = getattr(user_settings, "hub_workspace_id", "") or None
         oauth_connections_coro = _oauth_block_and_connector_key(
             org_id=org_id, user_id=user_id, disabled=disabled, correlation_id=corr,
