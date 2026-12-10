@@ -1,6 +1,6 @@
-"""Desktop main's routes for a hosted Claude Code launch: the go check, a
-failed launch, the tab's row, an agent's end, and the restorable list and
-relaunch that bring an agent's process back.
+"""Desktop main's routes for a hosted launch, Claude Code's or a Codex tab's: the
+checks before it, the go check, a failed launch, the tab's row, an agent's end,
+and the restorable list and relaunch that bring an agent's process back.
 
 Only desktop main calls these, from its own fetches. Each takes the loopback
 desktop guard, the single-user guard, the bearer token, which
@@ -36,6 +36,7 @@ from cowork.factory.contract import (
     REPAIR_MCP_SHIM_PATH,
     LAUNCH_FAILED_PATH,
     SESSION_END_PATH,
+    SIDELOAD_PATH,
     GoCheckAnswer,
     GoCheckRequest,
     HostedTabExit,
@@ -47,6 +48,7 @@ from cowork.factory.contract import (
     RestorableTabs,
     SessionEndRequest,
     SessionIdText,
+    SideloadAnswer,
 )
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH
 from cowork.factory.environment import factory_owner_user_id
@@ -54,16 +56,20 @@ from cowork.factory.stop_commands import (
     NoSuchAgent, StaleObservation, StopBatch, StopObservation, StopRequest, observe_stop, request_stops,
 )
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
+from cowork.factory.hosted_tabs import (
+    HostedTabNotFound, LaunchEnded, SessionIdMissing, record_exit, record_spawned, set_visibility,
+)
 from cowork.factory.project_extra_folders import ExtraFolderUnavailable, refusal_headers
 from cowork.factory.hosted_tabs import HostedTabNotFound, LaunchEnded, record_exit, record_spawned, set_visibility
 from cowork.factory.launches import (
-    CheckoutChanged, GoRefused, LaunchNotFound, PermissionChanged, fail_launch, refresh_changed_checkout,
+    CheckoutChanged, GoRefused, LaunchNotFound, PermissionChanged, fail_launch, read_sideload, refresh_changed_checkout,
     reinstall_mcp_shim_if_missing, reopen_changed_permission, use_go,
 )
 from cowork.factory.relaunch import RelaunchRefused, StaleRelaunch, relaunch, restorable_tabs
 from cowork.factory.session_end import CloseCheckChanged, SessionNotFound, end_session
 from cowork.factory.session_launches import LaunchSequenceError
 from cowork.factory.token_routes import LaunchSequence, RegistrationStore
+from cowork.factory.work_items import WorkItemNotFound
 
 #: Where ``cowork.api.v1.router`` mounts the factory's router.
 FACTORY_PREFIX = "/api/v1/factory"
@@ -181,6 +187,7 @@ def launch_failed(session_id: SessionIdText, body: LaunchFailedRequest, db_uri: 
         "launch_ended: the user ended this launch with End agent; "
         "launch_not_found: the session has no hosted launch to record the tab against"
     )},
+    422: {"description": "harness_session_id_required: a Claude Code spawn named no v4 session id"},
 })
 def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: RegistrationStore,
                    launch_seq: LaunchSequence = None) -> Response:
@@ -192,6 +199,8 @@ def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: Re
         raise HTTPException(status_code=404, detail="launch_ended") from None
     except HostedTabNotFound:
         raise HTTPException(status_code=404, detail="launch_not_found") from None
+    except SessionIdMissing:
+        raise HTTPException(status_code=422, detail="harness_session_id_required") from None
     return Response(status_code=204)
 
 
@@ -256,9 +265,22 @@ def _owner() -> str:
     return owner
 
 
+@router.get(factory_route(SIDELOAD_PATH), response_model=SideloadAnswer, responses={
+    401: {"description": "signed_in_account_required: no account is signed in"},
+    404: {"description": "project_not_found: project_id names no Project in this store"},
+})
+def sideload(db_uri: RegistrationStore, project_id: str | None = None) -> SideloadAnswer:
+    """What desktop main checks before a hosted launch: the signed-in user's ``disableSideloadFlags``, and whether
+    an agent started for the Project works in the Project's own folder."""
+    try:
+        return read_sideload(db_uri=db_uri, user_id=_owner(), project_id=project_id)
+    except WorkItemNotFound:
+        raise HTTPException(status_code=404, detail="project_not_found") from None
+
+
 @router.get(factory_route(HOSTED_TABS_RESTORABLE_PATH), response_model=RestorableTabs)
 def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
-    """The signed-in account's hosted Claude Code agents that desktop main's start relaunches."""
+    """The signed-in account's hosted agents, on Claude Code or Codex, that desktop main's start relaunches."""
     return restorable_tabs(db_uri=db_uri, owner=_owner())
 
 
@@ -267,8 +289,8 @@ def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
         "session_not_found: no launcher launch and no agent row for the session in the signed-in account"
     )},
     409: {"description": (
-        "relaunch_unsupported, launch_cancelled, not_restorable, not_resumable, not_reopenable, branch_not_held, "
-        "conversation_unknown or extra_folder_unavailable; nothing was written"
+        "relaunch_unsupported, launch_cancelled, not_restorable, not_resumable, not_reopenable, not_startable_again, "
+        "branch_not_held, conversation_unknown or extra_folder_unavailable; nothing was written"
     )},
     412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},
     503: {"description": (
@@ -278,7 +300,8 @@ def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
 })
 def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, db_uri: RegistrationStore,
                         launch_seq: LaunchSequence = None) -> RelaunchAnswer:
-    """Record a new launch of the agent on its recorded conversation, and answer how to start its process."""
+    """Record a new launch of the agent on its recorded conversation, or with its go's start line after a Codex
+    tab's trust step, and answer how to start its process."""
     try:
         return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq)
     except RelaunchRefused as refusal:

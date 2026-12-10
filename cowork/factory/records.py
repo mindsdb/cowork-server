@@ -502,8 +502,11 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
             # of that end, as when End agent cancels an engine turn, so one End
             # counts once. An Esc before the end still counts when its report
             # arrives after the end. A turn Stop already recorded counts once too.
+            # An abort Claude Code pins on the system or the session is no
+            # intervention of the user's (``TurnEndedData.by_user``).
             if (
-                event.data.reason == "interrupt" and (record.ended_at is None or at < record.ended_at)
+                event.data.reason == "interrupt" and event.data.by_user is not False
+                and (record.ended_at is None or at < record.ended_at)
                 and not _already_stopped(session=session, session_id=session_id, turn_index=event.data.turn_index)
             ):
                 _add_intervention(
@@ -533,7 +536,11 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
                 _add_intervention(
                     session=session, record=record, kind=kind, at=at, source=event.source,
                     actor="auto" if event.data.answered_in == "auto" else "user",
-                    turn_index=_open_turn(session=session, session_id=session_id, before_seq=row.seq),
+                    # A Claude Code hook ask settles at a later hook, which can store the turn's end or the next
+                    # turn's start first. The answer belongs to the turn open when the window sent it.
+                    turn_index=(_turn_at(session=session, session_id=session_id, at=ask.sent_at)
+                                if ask.hook_match is not None and ask.sent_at is not None
+                                else _open_turn(session=session, session_id=session_id, before_seq=row.seq)),
                     waited_seconds=event.data.waited_seconds, ask_id=event.data.ask_id,
                 )
         case "memory.proposed":
@@ -788,12 +795,17 @@ def _open_turn(*, session: Session, session_id: str, before_seq: int) -> int | N
                              order=(col(FactoryEventRow.seq).desc(),))
 
 
+def _turn_at(*, session: Session, session_id: str, at: datetime, engine_turn_id: str | None = None) -> int | None:
+    """The turn open at ``at`` by event time, including late openers and closers."""
+    return _latest_open_turn(session=session, session_id=session_id, through=FactoryEventRow.at <= at,
+                             order=(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()), engine_turn_id=engine_turn_id)
+
+
 def _redirect_turn(*, session: Session, session_id: str, at: datetime, engine_turn_id: str | None = None) -> int | None:
     """Attribute a line by event time, including late openers and closers."""
     if session.get(FactorySessionRecordRow, session_id) is None:
         return None
-    turn = _latest_open_turn(session=session, session_id=session_id, through=FactoryEventRow.at <= at,
-                             order=(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()), engine_turn_id=engine_turn_id)
+    turn = _turn_at(session=session, session_id=session_id, at=at, engine_turn_id=engine_turn_id)
     return None if turn is None or _waits_on_an_ask(session=session, session_id=session_id, at=at) else turn
 
 
@@ -801,12 +813,14 @@ def _waits_on_an_ask(*, session: Session, session_id: str, at: datetime) -> bool
     """Whether the session waited on an ask at ``at``. An ask it waits on
     moves it from Working to Needs you. An Enter then answers the
     ask's menu, and the answer counts on its own. An ask the agent doesn't
-    wait on, such as a rule proposal or a question on its Library page, leaves it Working."""
+    wait on, such as a rule proposal or a question on its Library page, leaves it Working,
+    and so does an ask whose answer the window delivered."""
     query = select(AskRow.ask_id).where(
         AskRow.session_id == session_id,
         col(AskRow.kind).not_in(NONBLOCKING_ASK_KINDS), col(AskRow.page_id).is_(None),
         AskRow.opened_at <= at,
         or_(AskRow.state == "open", col(AskRow.answered_at) > at),
+        or_(col(AskRow.sent_at).is_(None), col(AskRow.sent_at) > at),
     )
     return session.exec(query.limit(1)).first() is not None
 

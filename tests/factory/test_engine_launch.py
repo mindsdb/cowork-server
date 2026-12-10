@@ -19,7 +19,7 @@ from cowork.coding.engines.base import SteerOutcome
 from cowork.coding.project_models import LocalFolderResource, RepositoryResource
 from cowork.coding import service_turns, skill_runtime
 from cowork.coding.workspace import WorkspaceManager
-from cowork.common.settings import user_settings
+from cowork.common.settings import runtime_credential, user_settings
 from cowork.db import session as db_session
 from cowork.factory import engine_launch
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH
@@ -49,8 +49,9 @@ api = test_start_box.api
 body = test_start_box.body
 
 
-@pytest.fixture
-def local_engine(api, factory_home, tmp_path, monkeypatch, native_windows_factory_listener):
+def _serve_local_engine(*, factory_home, tmp_path, monkeypatch, test_key: bool):
+    """Code's desktop service on a fake Codex engine. With ``test_key``, every turn runs with CREDS. Without it, a
+    turn's key comes from the stored settings and the credential the desktop pushes, as on the desktop."""
     monkeypatch.setattr(db_session.settings.database, "uri", factory_home.db_uri)
     engine = FakeEngine()
     engine.id = "codex"
@@ -58,12 +59,29 @@ def local_engine(api, factory_home, tmp_path, monkeypatch, native_windows_factor
     settings = SimpleNamespace(coding_agent_engine="codex", coding_agent_model="gpt")
     monkeypatch.setattr(coding, "_service", lambda: service)
     monkeypatch.setattr(coding, "_settings", lambda *_: settings)
-    monkeypatch.setattr(coding, "_credentials", lambda _: CREDS)
     monkeypatch.setattr(coding, "_model_levels", lambda _: None)
     monkeypatch.setattr(coding_service, "get_coding_service", lambda: service)
-    monkeypatch.setattr(user_settings, "get_user_settings", lambda *_: settings)
+    if test_key:
+        monkeypatch.setattr(coding, "_credentials", lambda _: CREDS)
+        monkeypatch.setattr(user_settings, "get_user_settings", lambda *_: settings)
     yield service, engine
     service.close_all()
+
+
+@pytest.fixture
+def local_engine(api, factory_home, tmp_path, monkeypatch, native_windows_factory_listener):
+    yield from _serve_local_engine(factory_home=factory_home, tmp_path=tmp_path, monkeypatch=monkeypatch, test_key=True)
+
+
+@pytest.fixture
+def local_engine_with_desktop_key(api, factory_home, tmp_path, monkeypatch, native_windows_factory_listener):
+    """local_engine, where a turn's MindsHub key is the one the desktop pushed, and none until it pushes one."""
+    runtime_credential.clear_minds_credential()
+    try:
+        yield from _serve_local_engine(factory_home=factory_home, tmp_path=tmp_path, monkeypatch=monkeypatch,
+                                       test_key=False)
+    finally:
+        runtime_credential.clear_minds_credential()
 
 
 async def _start(*, client, body, effort="ultra", model="gpt"):

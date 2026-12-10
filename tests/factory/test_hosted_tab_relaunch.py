@@ -74,7 +74,7 @@ def seq_headers(*, seq: int) -> dict[str, str]:
 def spawn_body(*, agent: Agent, pid: int = PID) -> dict:
     return {
         "harness_session_id": agent.conversation, "pid": pid, "cwd": "/work/wt", "worktree": "wt-1",
-        "extra_dirs": ["/work/other"], "resume_effort": "xhigh", "permission_pick": "default",
+        "extra_dirs": ["/work/other"], "resume_effort": "xhigh", "permission_pick": "default", "cowork_tools": "flags",
     }
 
 
@@ -183,7 +183,8 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
         first, second = launches_of(store)
         assert answer == {
             "session_id": agent.session_id, "launch_seq": second.seq, "name": "start-work-1",
-            "flow_agent": "start_work", "work_item_id": store.work_item_id, "harness_session_id": agent.conversation,
+            "flow_agent": "start_work", "work_item_id": store.work_item_id, "harness": "claude_code",
+            "harness_session_id": agent.conversation,
             "cwd": "/work/wt", "worktree": "wt-1", "extra_dirs": ["/work/other"], "model": "claude-opus-5-5",
             "effort": "xhigh", "ultracode": True, "resume_effort": "xhigh", "resume_model": None,
             "permission_pick": "default", "permission_mode": None, "conversation_empty": False, "memory_md": answer["memory_md"],
@@ -191,7 +192,8 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "plugin_skills": [{
                 "name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
             } for name in ("start-work", "findings-format")],
-            "tab_open": True, "ports": {},
+            "tab_open": True, "ports": {}, "sideload_locked": False, "start_line": None, "trust_step": False, "ask_first": False,
+            "pick_hint": None,
         }
         assert "Never touch the vendored folder." in answer["memory_md"]
         # The new launch keeps the agent's name, role, start and attempt, and names its intent.
@@ -400,14 +402,14 @@ async def test_a_stopped_agent_left_by_a_crash_is_resumed_and_stays_stopped(stor
     assert state_of(store=store, session_id=agent.session_id) == "stopped"
 
 
-async def test_a_codex_tab_is_never_relaunched(store):
+async def test_a_codex_engine_session_is_never_relaunched(store):
+    """Only a hosted tab's process starts again here; a Codex engine session runs in Cowork's own engine."""
     agent = Agent(session_id=str(uuid4()), launch_seq=0, conversation=str(uuid4()))
     seq = append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
-        user_id=OWNER, project_id=store.project_id, session_id=agent.session_id, harness="codex_tab",
+        user_id=OWNER, project_id=store.project_id, session_id=agent.session_id, harness="codex_engine",
         source="launcher", data=ev.SessionLaunchingData(name="build-1", flow_agent="build", mode="manual"),
     )).row.seq
     async with _client() as client:
-        await spawned(client=client, agent=agent, seq=seq)
         assert await restorable(client=client) == []
         refused = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=seq)
     assert (refused.status_code, refused.json()) == (409, {"detail": "relaunch_unsupported"})

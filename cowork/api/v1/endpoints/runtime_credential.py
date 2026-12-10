@@ -9,10 +9,11 @@ credential acts in, never the credential.
 """
 
 import asyncio
+import logging
 import re
 from typing import Annotated, Self
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
 from sqlmodel import Session
 
@@ -45,6 +46,7 @@ from cowork.services.settings import SettingService
 # remote peer choose which credential the agent spends; desktop-only because an
 # org pod is handed a per-turn credential and has no use for a stored one.
 router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
+logger = logging.getLogger(__name__)
 
 
 class MindsCredentialBody(CamelRequest):
@@ -66,8 +68,26 @@ class MindsCredentialBody(CamelRequest):
     revoke_token: str | None = None
 
 
+def _send_due_build_turns() -> None:
+    """Send each Codex writer's build turn whose go waited for a MindsHub key,
+    and hold a plan an app shutdown left unheld
+    (``cowork.factory.engine_plan_go.send_due_build_turns``). It runs after the
+    push's response, and a failure here leaves the push as it was."""
+    from cowork.dev_setup import local_factory_store
+    from cowork.factory.engine_plan_go import send_due_build_turns
+
+    db_uri = local_factory_store()
+    if db_uri is None:
+        return
+    try:
+        send_due_build_turns(db_uri=db_uri)
+    except Exception as error:  # noqa: BLE001 - the next push runs the sweep again.
+        logger.warning("Could not send the build turns due at a MindsHub credential push",
+                       extra={"error_type": type(error).__name__})
+
+
 @router.put("/minds", dependencies=[Depends(require(WindowProof))])
-async def put_minds_credential(body: MindsCredentialBody) -> dict[str, bool]:
+async def put_minds_credential(body: MindsCredentialBody, background: BackgroundTasks) -> dict[str, bool]:
     previous = get_minds_credential()
     previous_manual_key = bool(previous and previous.startswith("mdb_"))
     manual_key = body.value.startswith("mdb_")
@@ -105,6 +125,13 @@ async def put_minds_credential(body: MindsCredentialBody) -> dict[str, bool]:
         await asyncio.to_thread(revoke_all_inference_keys, revoke_token)
     elif organization_id:
         await asyncio.to_thread(refresh_inference_key, body.value, organization_id)
+    if body.value:
+        # Code turns open only with the key this push carries, so a writer's
+        # plan go that came before it starts its build now, after the response,
+        # since the desktop gives this push 10 seconds. Every push that sets a
+        # credential runs it, a key that replaces a sign-in included: one whose
+        # turn key could not be minted leaves the go due for the next.
+        background.add_task(_send_due_build_turns)
     return {"ok": True}
 
 

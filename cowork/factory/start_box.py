@@ -22,11 +22,13 @@ from cowork.factory.ask_records import Ask, Harness, Proposal, ask_from_row, har
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
     FIRST_AGENTS,
+    HOSTED_HARNESSES,
     LIBRARY_MAX_BODY_BYTES,
     ClaudeStartEffort,
     CodexEffort,
     ModelId,
     StartHarness,
+    start_launch_mode,
 )
 from cowork.factory.coordinator import coordinator_project, coordinator_start_line
 from cowork.factory.events import MemoryLevel
@@ -107,8 +109,8 @@ class FactoryStartRequest(BaseModel):
     def _launchable_opening(cls, value: StartPrefill | None) -> StartPrefill | None:
         if value is not None:
             pick = value.prefill
-            expected_path = "own_login" if pick.harness == "claude_code" else None
-            if pick.harness not in get_args(StartHarness) or pick.launch_mode != expected_path or pick.mode != "manual":
+            if (pick.harness not in get_args(StartHarness) or pick.mode != "manual"
+                    or pick.launch_mode != start_launch_mode(harness=pick.harness)):
                 raise ValueError("the opening must be a supported first Start pick")
             displayed_pick(pick.model_dump())
         return value
@@ -141,9 +143,9 @@ class FactoryCoordinatorStartRequest(BaseModel):
     memory_level: MemoryLevel | None
 
     @model_validator(mode="after")
-    def _the_coordinator_runs_on_claude_code(self) -> Self:
-        if self.pick.harness != "claude_code":
-            raise ValueError("the coordinator runs on Claude Code")
+    def _the_coordinator_runs_in_a_hosted_tab(self) -> Self:
+        if self.pick.harness not in HOSTED_HARNESSES:
+            raise ValueError("the coordinator runs on Claude Code or Codex in a hosted tab")
         return self
 
 
@@ -365,23 +367,34 @@ def _record_click(
     # ``session_propose`` wrote, which its card shows before Start. Only the
     # model controls and Ask in the Inbox are editable in this window. Without
     # Ask in the Inbox, its personal login inherits permissions.
-    # The Start box's first agent runs on Claude Code or as a Codex engine
-    # session. The coordinator and a coordinator's proposals run on Claude Code.
-    # None of these agents writes code, so no Code Project mode binds the go.
-    claude_only = proposal.flow_agent == "coordinator" or proposal.proposed_by_session_id is not None
-    if (proposal.flow_agent not in _STARTABLE_AGENTS or proposal.harness not in ("claude_code", "codex_engine")
-            or proposal.launch_mode != ("own_login" if proposal.harness == "claude_code" else None)
-            or (claude_only and (proposal.harness, pick.harness) != ("claude_code", "claude_code"))
+    # The Start box's first agent runs on Claude Code or Codex in a hosted tab,
+    # or as a Codex engine session. The coordinator runs in a hosted tab on the
+    # harness its start card picked, and a coordinator's proposals run on
+    # Claude Code. None of these agents writes code, so no Code Project mode
+    # binds the go.
+    coordinator = proposal.flow_agent == "coordinator"
+    by_coordinator = proposal.proposed_by_session_id is not None
+    if (proposal.flow_agent not in _STARTABLE_AGENTS or proposal.harness not in get_args(StartHarness)
+            or proposal.launch_mode != start_launch_mode(harness=proposal.harness)
+            or (coordinator and (proposal.harness not in HOSTED_HARNESSES or pick.harness != proposal.harness))
+            or (by_coordinator and (proposal.harness, pick.harness) != ("claude_code", "claude_code"))
             or _coordinator_proposal_refused(session=session, row=row, proposal=proposal)):
         raise AskError(status_code=422, body={"detail": "unsupported_start_proposal"})
     if proposal.flow_agent == "coordinator" and active_agent_launch_in_transaction(
         session=session, user_id=row.user_id, project_id=row.project_id, flow_agent="coordinator",
     ) is not None:
         raise AskError(status_code=409, body={"reason": COORDINATOR_RUNNING})
+    start_line = proposal.start_line
+    if not coordinator and not by_coordinator and pick.harness != proposal.harness:
+        # The Start box's line names its first agent's skills for the harness the box showed, and the box never
+        # lets the user edit it, so a click on another harness records the line for that harness.
+        item = _proposal_item(session=session, row=row)
+        if item is not None and item.work_kind is not None:
+            start_line = first_proposal(item=item, pick=pick, update_page_id=row.update_page_id).start_line
     try:
         return record_go_in_transaction(
             db=session, ask_id=row.ask_id, pick=pick.go_pick(flow_agent=proposal.flow_agent),
-            start_line=proposal.start_line, memory_level=memory_level, go_by="click",
+            start_line=start_line, memory_level=memory_level, go_by="click",
         )
     except GoAskClosed:
         raise AskError(status_code=409, body={"reason": "ask_closed"}) from None
@@ -548,8 +561,7 @@ def start_coordinator(
             check_coordinator_repositories(session=session, project_id=project.project_id)
             proposal = Proposal(
                 flow_agent="coordinator", start_line=coordinator_start_line(label=project.label),
-                harness="claude_code", launch_mode="own_login", working_folder="",
-                **request.pick.model_dump(exclude={"harness"}),
+                launch_mode=request.pick.launch_mode, working_folder="", **request.pick.model_dump(),
             )
             row = _open_proposal(
                 session=session, ask_id=ask_id, owner=owner, project_id=project.project_id, proposal=proposal,

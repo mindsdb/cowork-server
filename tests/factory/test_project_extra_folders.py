@@ -17,7 +17,7 @@ from sqlmodel import Session
 from cowork import app_secret
 from cowork.coding import runtime
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.coding.contracts import EventType, ModeTurnRequest, SessionStatus
+from cowork.coding.contracts import EventType, SessionStatus
 from cowork.coding.engines.codex_config import prepare_launch
 from cowork.coding.project_models import LocalFolderResource, RepositoryResource
 from cowork.db.session import get_engine
@@ -33,6 +33,7 @@ from cowork.factory.project_extra_folders import launch_extra_folders, save_extr
 from cowork.factory.write_path import read_transaction
 from cowork.models.project import Project
 from tests.factory import test_engine_launch, test_start_box
+from tests.factory.engine_plan_steps import approve_plan, open_plan, wait_for_build
 from tests.factory.test_coordinator import _start as coordinator_start
 from tests.factory.test_handoff_answers import _branch_start, _gate, _only_card, _spawn, _start_item
 from tests.factory.test_handoff_engine_roles import ENGINE, _parser_repository, _project_mode, opening
@@ -42,7 +43,7 @@ from tests.factory.test_launch_go import (  # noqa: F401
     BEARER, DESKTOP, OWNER, WINDOW, _client, assert_nothing_used, check, launches_of, recorded_go, store, stored_ask,
 )
 from tests.factory.test_start_box import PICK, START
-from tests.support.coding.service_fakes import CREDS, wait_for_status
+from tests.support.coding.service_fakes import wait_for_status
 
 api = test_start_box.api
 body = test_start_box.body
@@ -556,8 +557,8 @@ async def test_an_engine_go_whose_folder_is_unavailable_is_refused_and_a_runtime
 async def test_a_build_writes_an_extra_folder_after_its_plan_go(
     api, body, local_engine, factory_home, tmp_path, user, add_work_item_project_resources,
 ):
-    """Build reads the folder while it plans, and writes in it once the plan is approved, with the folder's
-    ``.claude`` and ``.git`` still read only."""
+    """Build reads the folder while it plans, and writes in it once the plan has its go from the Inbox, with the
+    folder's ``.claude`` and ``.git`` still read only."""
     service, engine = local_engine
     shared = _folder(user / "shared")
     _save(factory_home.db_uri, body["project_id"], shared)
@@ -572,14 +573,16 @@ async def test_a_build_writes_an_extra_folder_after_its_plan_go(
         session_id, _, go = await start_writer_engine(client, card)
         assert go.status_code == 200, go.text
         task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
-    workspace = Path(task.workspace_path)
-    planned = engine.configs[-1]
-    assert planned.task_mode == "plan" and planned.extra_folders == (str(shared),)
-    assert _filesystem(planned, workspace).get(str(shared)) != "write"
-    await asyncio.to_thread(service.submit_mode_turn, session_id, ModeTurnRequest(
-        prompt="Build the plan", task_mode="build", expected_event_count=task.event_count,
-    ), CREDS)
-    await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+        workspace = Path(task.workspace_path)
+        planned = engine.configs[-1]
+        assert planned.task_mode == "plan" and planned.extra_folders == (str(shared),)
+        assert _filesystem(planned, workspace).get(str(shared)) != "write"
+        plan = await asyncio.to_thread(
+            open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id, flow_agent="build",
+        )
+        approved = await approve_plan(client, plan)
+        assert approved.status_code == 200, approved.text
+        await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
     built = engine.configs[-1]
     assert (built.task_mode, built.permission_mode.value, built.extra_folders) == ("build", "supervised", (str(shared),))
     filesystem = _filesystem(built, workspace)

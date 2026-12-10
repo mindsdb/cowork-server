@@ -378,10 +378,10 @@ def later_clock(by: timedelta) -> type[datetime]:
 class _ClaudeObserver:
     """The two calls PermissionWait makes on the Claude hook's observer."""
 
-    def sent_deny(self, key: tuple[int, str], ask_id: str) -> None:
+    def sent_answer(self, key: tuple[int, str], ask_id: str) -> None:
         return None
 
-    def clear_deny(self, key: tuple[int, str], ask_id: str) -> None:
+    def clear_sent(self, key: tuple[int, str], ask_id: str) -> None:
         return None
 
 

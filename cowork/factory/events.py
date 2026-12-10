@@ -28,6 +28,8 @@ The request record supplies the data for its own event kind.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -144,7 +146,7 @@ class SessionLaunchingData(EventData):
     redo_of: str | None = None
     #: The session this one continues from its resume card.
     continues: str | None = None
-    #: Claude Code only: whether the launcher wrote Cowork's telemetry block
+    #: Hosted tabs only: whether the launcher wrote Cowork's telemetry block
     #: (``cowork``) or left it out because the user already exports telemetry
     #: (``user_exporter``). The choice only, never a variable's value or an
     #: endpoint. ``None`` from a launcher that records no choice.
@@ -152,8 +154,14 @@ class SessionLaunchingData(EventData):
     #: Set on a launch that starts an agent's process again on its recorded
     #: conversation (``cowork.factory.relaunch``), which opens with no start
     #: line, so its first ``session.started`` leaves the agent idle, or at a
-    #: usage limit that has not reset yet.
+    #: usage limit that has not reset yet. ``start_again`` is the exception:
+    #: it starts a Codex tab's agent after its trust step with its go's start
+    #: line.
     relaunch: RelaunchIntent | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Codex tab only: the launch opened Codex's trust step, with Cowork's
+    #: hook definitions and no start line. Left out of the stored data when
+    #: False, so every other launch stores the keys it always did.
+    trust_step: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _only_a_library_update_names_its_page(self) -> SessionLaunchingData:
@@ -194,6 +202,10 @@ class ReasonData(EventData):
 #: any reason, so every reader that counts this reason as the user's click also
 #: requires ``source == "launcher"``.
 END_AGENT_REASON = "end_agent"
+#: The ``session.ended`` reason the Anton adapter stores, with source
+#: ``anton_stream``, when an Anton agent's chat was deleted
+#: (``cowork.factory.anton_event_map.chat_deleted``).
+CHAT_DELETED_REASON = "deleted"
 
 
 class PromptSpan(EventData):
@@ -246,6 +258,10 @@ class SessionCrons(EventData):
 # a user cancellation; "interrupted" records a shutdown or crash.
 ENGINE_INTERRUPTION_REASONS = ("interrupt", "interrupted")
 
+#: The harnesses whose own stream reports their turns, by that stream's event
+#: source. Their turn ends name a Stop, a failure and an interruption apart.
+STREAM_SOURCES: Mapping[str, EventSource] = MappingProxyType({"codex_engine": "engine", "anton": "anton_stream"})
+
 
 class TurnEndedData(EventData):
     turn_index: int = Field(ge=0)
@@ -258,6 +274,20 @@ class TurnEndedData(EventData):
     #: terminal on a running turn (source ``user``, ``via`` not ``client``,
     #: reason ``stop``), not on a dialog.
     user_stop: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Whether a Claude Code Interrupt names the user as its source: the
+    #: user's Esc or Ctrl+C, the Esc that rejects a dialog, a rewind and a
+    #: client's stop. False for an Interrupt whose source isn't ``user``, a
+    #: missing source included, as an abort Claude Code pins on the system
+    #: or the session, which books no intervention of the user's
+    #: (``records``). None for an end that isn't a Claude Code Interrupt: a
+    #: Stop's, and the engine's and the agent list's interrupts, which book
+    #: the user's intervention.
+    by_user: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: When the shim of a Claude Code Interrupt's hook started, as a
+    #: prompt's ``TurnStartedData.hook_started_at``. The tray measures a
+    #: refired prompt's ``REFIRE_WINDOW`` from it (``tray_turns``). Omitted
+    #: when the relay sent no start.
+    hook_started_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The sidecar's end of a drained turn or orphan that no hook of the
     #: writer's confirmed, at a send whose screen read idle (``tray_phantoms``).
     phantom: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -275,12 +305,10 @@ class TurnEndedData(EventData):
     #: The effort level a main-thread Claude Code Stop reported
     #: (``cowork.factory.resume_effort.stop_effort_level``).
     effort: Effort | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
-class ToolBatchData(EventData):
-    #: A subagent's or a teammate's batch, whose hook names its agent. It
-    #: folds no queued prompt into the writer's turn (``tray_turns``).
-    from_agent: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: An Anton turn that the idle watchdog or a stalled view cut while Cowork
+    #: stayed open, as opposed to one a quit or restart interrupted. Both
+    #: carry reason ``interrupted``.
+    cut: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ToolUsedData(EventData):
@@ -303,6 +331,9 @@ class ToolUsedData(EventData):
     input: Any = None
     #: The tool's output; the append keeps its first 8 KiB.
     output: str | None = None
+    #: An Anton ``ask_user`` call the person answered by typing: the typed
+    #: answer's length in characters. The answer's text is never stored.
+    answer_chars: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
 
 
 class AskUpdatedData(EventData):
@@ -333,6 +364,9 @@ class AskAnsweredData(AskClosedData):
     work_kind: WorkKind | None = Field(default=None, exclude_if=lambda value: value is None)
     prefill: HarnessPick | None = Field(default=None, exclude_if=lambda value: value is None)
     prefill_source: PrefillSource | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: An Anton approval card only: whether the answer approved its change
+    #: (``cowork.factory.anton_asks.close_anton_ask``). None for every other ask.
+    approved: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class AskWithdrawnData(AskClosedData):
@@ -341,6 +375,23 @@ class AskWithdrawnData(AskClosedData):
 
 class AskExpiredData(AskClosedData):
     pass
+
+
+class AskSentData(EventData):
+    """An Inbox answer that reached the harness. The ask stays open until the harness's own record shows which
+    answer won, but the agent no longer waits on it."""
+
+    ask_id: str
+    opened_seq: int | None = Field(default=None, gt=0)
+    decision: str | None
+
+
+class AskReturnedData(EventData):
+    """A sent allow that Claude Code never applied: its Terminal still shows the prompt, so the agent waits again."""
+
+    ask_id: str
+    opened_seq: int | None = Field(default=None, gt=0)
+    tool_name: str | None = None
 
 
 class LimitReachedData(EventData):
@@ -394,7 +445,8 @@ class SubagentStartedData(EventData):
 
 class ModelChangedData(EventData):
     from_model: str | None = None
-    to_model: str
+    #: None when the user went back to the harness's own pick, such as Anton's Model Router.
+    to_model: str | None
     by: Literal["window", "tab"]
 
 
@@ -669,17 +721,19 @@ class ToolUsed(_Envelope):
     data: ToolUsedData
 
 
-class ToolBatch(_Envelope):
-    """Claude Code's PostToolBatch: a turn's batch of tool calls has its
-    results, and a queued prompt folds into the turn after it."""
-
-    kind: Literal["tool.batch"] = "tool.batch"
-    data: ToolBatchData
-
-
 class AskOpened(_Envelope):
     kind: Literal["ask.opened"] = "ask.opened"
     data: AskOpenedData
+
+
+class AskSent(_Envelope):
+    kind: Literal["ask.sent"] = "ask.sent"
+    data: AskSentData
+
+
+class AskReturned(_Envelope):
+    kind: Literal["ask.returned"] = "ask.returned"
+    data: AskReturnedData
 
 
 class AskUpdated(_Envelope):
@@ -867,8 +921,9 @@ FactoryEvent = Annotated[
     | TurnStarted
     | TurnEnded
     | ToolUsed
-    | ToolBatch
     | AskOpened
+    | AskSent
+    | AskReturned
     | AskUpdated
     | AskAnswered
     | AskWithdrawn

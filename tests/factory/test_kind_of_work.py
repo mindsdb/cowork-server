@@ -285,6 +285,25 @@ def test_engine_prefill_checks_the_selected_models_cached_efforts(
         assert resolve("general").prefill.effort is None
 
 
+def test_a_codex_tab_kind_row_opens_the_start_only_with_a_codex_effort(picks, factory_home, factory_work_item_project):
+    project = factory_work_item_project
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        row = KindOfWorkRow(id="codex-tab-override", owner_user_id="alex", project_id=project, work_kind="tests",
+                            harness="codex_tab", model="gpt-5.5", effort="minimal", mode="manual", ultracode=False)
+        session.add(row)
+
+        def resolve():
+            return resolve_start_prefill(session=session, owner="alex", project_id=project, work_kind="tests",
+                                         harness="codex_tab")
+
+        assert resolve().prefill_source == "harness_default"
+        row.effort = "ultra"
+        opening = resolve()
+        assert (opening.prefill_source, opening.prefill.model, opening.prefill.effort) == (
+            "kind_of_work_table", "gpt-5.5", "ultra",
+        )
+
+
 def _opening(client, kind, project=None, harness=None):
     params = {"work_kind": kind}
     if project is not None:
@@ -387,23 +406,55 @@ def test_personal_default_survives_restarts_and_applies_to_every_project(
     assert factory_home.rows(sql="SELECT count(*) FROM factory_events") == [(0,)]
 
 
-def test_personal_codex_line_serves_either_path_after_the_engine_project_default(
+def test_each_codex_path_reads_only_its_own_personal_line(
     picks, factory_home, factory_work_item_project, handoff_held,
 ):
-    line = {"model": "codex-model", "effort": "high", "ultracode": False}
-    assert picks.put(FACTORY_DEFAULT_PICKS_PATH + "/codex", headers=WINDOW, json=line).status_code == 200
+    # ``gpt`` is a MindsHub id, and the user's own Codex has no model by that name.
+    engine_line = {"model": "gpt", "effort": "high", "ultracode": False}
+    assert picks.put(FACTORY_DEFAULT_PICKS_PATH + "/codex", headers=WINDOW, json=engine_line).status_code == 200
     assert _opening(picks, "general")["prefill_source"] == "harness_default"
     project = factory_work_item_project
     assert _opening(picks, "general", project, "codex_engine")["prefill_source"] == "user_default"
+    own = _opening(picks, "general", project, "codex_tab")
+    assert (own["prefill_source"], own["prefill"]["model"], own["prefill"]["effort"]) == ("harness_default", None, None)
+    # ``ultra`` is a Codex effort that the engine's Start doesn't take.
+    tab_line = {"model": "gpt-5.5", "effort": "ultra", "ultracode": False}
+    saved = picks.put(FACTORY_DEFAULT_PICKS_PATH + "/codex_tab", headers=WINDOW, json=tab_line)
+    assert (saved.status_code, saved.json()) == (200, {**tab_line, "harness": "codex_tab"})
+    assert picks.get(FACTORY_DEFAULT_PICKS_PATH, headers=BEARER).json() == [
+        {**engine_line, "harness": "codex"}, {**tab_line, "harness": "codex_tab"},
+    ]
     with write_transaction(db_uri=factory_home.db_uri) as db:
         db.get(Project, UUID(project)).code_default_model = "project-model"
     engine = _opening(picks, "general", project, "codex_engine")
     assert (engine["prefill_source"], engine["prefill"]["model"]) == ("project_default", "project-model")
+    own_pick = {**tab_line, "harness": "codex_tab", "launch_mode": None, "mode": "manual"}
+    assert _opening(picks, "general", project, "codex_tab") == {"prefill_source": "user_default", "prefill": own_pick}
     with read_transaction(db_uri=factory_home.db_uri) as db:
-        personal = resolve_start_prefill(session=db, owner="alex", project_id=project, work_kind="general",
-                                        harness="codex_tab", supported_harnesses=("codex_tab", "codex_engine"))
-    assert personal.prefill_source == "user_default"
-    assert (personal.prefill.harness, personal.prefill.model, personal.prefill.effort) == ("codex_tab", "codex-model", "high")
+        def resolve(**selection):
+            return resolve_start_prefill(session=db, owner="alex", project_id=None, work_kind="general", **selection)
+
+        # A hand-off that kept the user's own Codex reads that line, and the engine's line stays the engine's.
+        handoff = resolve(fallback_harness="codex_tab")
+        assert (handoff.prefill_source, handoff.prefill.model_dump()) == ("user_default", own_pick)
+        handoff = resolve(fallback_harness="codex_engine")
+        assert (handoff.prefill.harness, handoff.prefill.model) == ("codex_engine", "gpt")
+        # Without a hand-off harness, the engine's line comes first, as in Settings.
+        first = resolve(supported_harnesses=("codex_tab", "codex_engine"))
+        assert (first.prefill.harness, first.prefill.model) == ("codex_engine", "gpt")
+
+
+def test_own_codex_lines_take_codex_efforts_and_no_ultracode(picks, handoff_held):
+    tab = FACTORY_DEFAULT_PICKS_PATH + "/codex_tab"
+    kind = {"harness": "codex_tab", "model": "gpt-5.5", "mode": "manual"}
+    for path, body in [(tab, {"effort": "minimal"}), (tab, {"effort": "none"}), (tab, {"ultracode": True}),
+                       (REFACTOR, {**kind, "effort": "minimal"})]:
+        refused = picks.put(path, headers=WINDOW, json=body)
+        assert refused.status_code == 422, refused.text
+    assert picks.get(FACTORY_DEFAULT_PICKS_PATH, headers=BEARER).json() == []
+    for effort in ("low", "max", "ultra", None):
+        assert picks.put(tab, headers=WINDOW, json={"effort": effort}).status_code == 200
+        assert picks.put(REFACTOR, headers=WINDOW, json={**kind, "effort": effort}).status_code == 200
 
 
 @pytest.mark.parametrize("model", [None, "limited"])

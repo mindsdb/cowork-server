@@ -9,17 +9,15 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.responses import JSONResponse
 
-from cowork.factory.contract import COWORK_MCP_SERVER
 from cowork.factory.credentials import MCP_PATH
 from cowork.factory.mcp_bridge import (
     MAX_MESSAGE_BYTES, QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER, QUESTION_RECEIPTS_SUPPORTED,
+    initialize_result,
 )
 from cowork.factory.mcp_questions import QuestionRequest, question_calls
 from cowork.factory.mcp_tools import ASK_USER, MEMORY_PROPOSE, TOOLS
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 
-# The March 2025 revision requires batch requests. This server handles individual messages.
-PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2024-11-05")
 router = APIRouter()
 
 
@@ -99,12 +97,7 @@ async def receive_mcp(request: Request) -> Response:
     supports_receipts = request.headers.get(QUESTION_RECEIPTS_SUPPORTED) == "1"
     match message.method:
         case "initialize":
-            version = message.params.get("protocolVersion")
-            result = {
-                "protocolVersion": version if version in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": COWORK_MCP_SERVER, "version": "1"},
-            }
+            result = initialize_result(requested=message.params.get("protocolVersion"))
             if MEMORY_PROPOSE.allows(capability.scope):
                 result["instructions"] = MEMORY_PROPOSAL_INSTRUCTION
         case "ping":

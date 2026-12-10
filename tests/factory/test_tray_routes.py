@@ -30,7 +30,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.hosted_tabs import record_exit, set_visibility
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactorySessionRow, LibraryPageRow, LibraryTraySendRow
+from cowork.factory.models import FactorySessionRow, LibraryPageRow, LibraryTrayNoteRow, LibraryTraySendRow
 from cowork.factory.session_state import SessionProjection, SessionState
 from cowork.factory.tray_contracts import TrayReason, TrayRefusal, TrayWriterHarness
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -122,10 +122,10 @@ REQUEST = "00000000-0000-4000-8000-000000000002"
 def test_a_repeated_request_makes_a_new_note_once_its_note_left_the_tray_in_a_send(
     *, factory_home, library_api, page, writer,
 ):
-    """The window keeps a passage's request id while the page stays open, so
-    a later highlight on a passage whose note went out in a send repeats it.
-    That repeat makes a new note, whatever it carries, and a repeat of it
-    answers the new note."""
+    """The window repeats a request id only for a save that failed, so a
+    retry of a save that reached the sidecar may come after a send took the
+    note. That repeat makes a new note, whatever it carries, and a repeat of
+    it answers the new note."""
     first = add_note(client=library_api, page_id=page, request_id=REQUEST, note=None)
     sent = send(client=library_api, page_id=page, notes=[first]).json()
     assert sent["delivered"] == "to_type"
@@ -191,6 +191,48 @@ def test_a_repeated_request_answers_its_newest_note_when_a_send_brings_an_older_
     assert tray_notes(client=library_api, page_id=page) == [first["note_id"], again["note_id"]]
     assert add_note(client=library_api, page_id=page, request_id=REQUEST, note="Second words") == again
     assert tray_notes(client=library_api, page_id=page) == [first["note_id"], again["note_id"]]
+
+
+def test_a_repeated_request_answers_a_note_stored_without_an_anchor_field_that_has_a_default(
+    *, factory_home, library_api, page,
+):
+    """The repeat compares the stored anchor as an ``Anchor``, so a note
+    stored before a field with a default joined the anchor still answers
+    its request rather than a conflict."""
+    body = note_body(page_id=page, request_id=REQUEST)
+    first = library_api.post(FACTORY_TRAY_NOTES_PATH, json=body, headers=WINDOW).json()
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        row = session.get(LibraryTrayNoteRow, first["note_id"])
+        row.anchor = {key: value for key, value in row.anchor.items() if key not in ("end_quote", "block_id")}
+        session.add(row)
+    again = library_api.post(FACTORY_TRAY_NOTES_PATH, json=body, headers=WINDOW)
+    assert (again.status_code, again.json()) == (201, first)
+    other = library_api.post(FACTORY_TRAY_NOTES_PATH, headers=WINDOW, json=note_body(
+        page_id=page, request_id=REQUEST, quote="The cause is the NTP poll.",
+    ))
+    assert (other.status_code, other.json()["detail"]) == (409, "request_conflict")
+
+
+@pytest.mark.parametrize(("quote", "end_quote", "status"), [
+    ("q" * 500, None, 201),
+    ("q" * 250, "e" * 250, 201),
+    # A selection over the quote's limit keeps only its first and last 250 code points.
+    ("q" * 251, "e" * 250, 422),
+    ("q" * 500, "e" * 250, 422),
+    ("", None, 422),
+    # Only characters the tray drops from the page's text, so the writer would get an empty passage.
+    ("​⁠​", None, 422),
+], ids=["whole", "start-and-end", "start-past-its-part", "whole-with-end", "empty", "hidden-only"])
+def test_a_note_s_passage_keeps_its_start_and_end_parts_and_some_text(
+    *, factory_home, library_api, page, quote, end_quote, status,
+):
+    response = library_api.post(
+        FACTORY_TRAY_NOTES_PATH, json=note_body(page_id=page, quote=quote, end_quote=end_quote), headers=WINDOW,
+    )
+    assert response.status_code == status, response.text
+    if status == 422:
+        assert response.json() == {"detail": "invalid_argument"}
+        assert tray_notes(client=library_api, page_id=page) == []
 
 
 def test_a_repeated_request_after_the_user_removed_its_note_makes_a_new_note(*, factory_home, library_api, page):
@@ -350,9 +392,15 @@ def test_a_queued_or_gone_delivery_returns_the_notes_to_the_tray(
     {"result": "written", "entered_at": "2026-12-06T10:00:00"},
     {"result": "queued", "reason": "unsent_text", "entered_at": "2026-12-06T10:00:00+00:00"},
     {"result": "tab_gone", "entered_at": "2026-12-06T10:00:00+00:00"},
+    # A reason comes with a queued report, and only with it.
+    {"result": "written", "entered_at": "2026-12-06T10:00:00+00:00", "reason": "needs_you"},
+    {"result": "tab_gone", "reason": "needs_you"},
+    {"result": "taken_back", "at": "2026-12-06T10:00:00+00:00", "reason": "unsent_text"},
+    {"result": "hooks_running", "at": "2026-12-06T10:00:00+00:00", "reason": "unsent_text"},
 ], ids=[
     "no-reason", "null-reason", "tab-gone", "no-writer", "unknown", "extra", "written-without-enter",
-    "written-null-enter", "written-naive-enter", "queued-with-enter", "tab-gone-with-enter",
+    "written-null-enter", "written-naive-enter", "queued-with-enter", "tab-gone-with-enter", "written-with-reason",
+    "tab-gone-with-reason", "taken-back-with-reason", "hooks-running-with-reason",
 ])
 def test_a_delivery_with_a_reason_desktop_main_never_reports_is_refused(
     *, factory_home, library_api, page, writer, body,
@@ -420,9 +468,11 @@ def test_a_take_back_returns_a_send_typed_at_the_writers_next_step_with_its_note
     taken = library_api.post(_delivery(send_id=send_id), json=_taken_back(), headers=MAIN)
     assert (taken.status_code, taken.json()["state"], taken.json()["reason"]) == (200, "returned", "taken_back")
     assert tray_notes(client=library_api, page_id=page) == [note["note_id"]]
-    # The Sent tab doesn't list it, but desktop main's watch still does: the
-    # user can submit the message again.
-    assert sends(client=library_api, page_id=page, open=False) == []
+    # The Sent tab lists it with its reason while its note is in the tray, and
+    # desktop main's watch still does: the user can submit the message again.
+    assert [(row["send_id"], row["reason"]) for row in sends(client=library_api, page_id=page, open=False)] == [
+        (send_id, "taken_back"),
+    ]
     assert [(row["send_id"], row["closed"]) for row in sends(client=library_api, page_id=page)] == [(send_id, False)]
     assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "returned", "taken_back", "window")
     stored = _stored(factory_home=factory_home, send_id=send_id)

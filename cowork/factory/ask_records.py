@@ -6,7 +6,7 @@ from typing import Literal, Self, get_args
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from cowork.coding.contracts import ReasoningEffort
-from cowork.factory.contract import ClaudeStartEffort, CodexEffort, ModelId
+from cowork.factory.contract import ClaudeStartEffort, CodexEffort, EngineWithdrawal, ModelId, StartHarness
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission
@@ -19,8 +19,8 @@ Harness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
 #: fits it here, and the engine task's creation checks the level against that
 #: listing (``cowork.coding.reasoning.resolve_reasoning_effort``). Anton has
 #: no effort set in this build, so it takes none. Mirrored in cowork's
-#: parseAskProposal (src/renderer/cowork/factory/asks/types.ts), which refuses
-#: the same pairs.
+#: harnessOffers (src/shared/factory-contract.ts), which parseAskProposal
+#: uses to refuse the same pairs.
 _HARNESS_EFFORTS: dict[Harness, frozenset[str] | None] = {
     "claude_code": frozenset(get_args(ClaudeStartEffort)),
     "codex_tab": frozenset(get_args(CodexEffort)),
@@ -70,6 +70,9 @@ class AskOption(BaseModel):
 
     label: str
     description: str | None = None
+    #: What the answer sends the agent for this choice, when it differs from the
+    #: label: an Anton option's ``value``, which its chat's answer route takes.
+    value: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class AskQuestion(BaseModel):
@@ -123,6 +126,14 @@ class Proposal(BaseModel):
     #: other proposal. The ask never waits on that session.
     proposed_by_session_id: str | None = None
     proposed_by_name: str | None = None
+    #: The sidecar's own opening words of ``start_line`` on each harness the
+    #: card can pick, which name the agent's skills only where they reach. A
+    #: first agent's line is all the sidecar's words. When the user picks
+    #: another harness, the card puts that harness's words in place of the
+    #: shown harness's, so Start sends the line the agent gets. None for a
+    #: proposal whose line no pick changes, such as a coordinator's. Mirrored
+    #: in cowork's parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
+    start_line_heads: dict[StartHarness, str] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _effort_fits_the_harness(self) -> Self:
@@ -310,8 +321,12 @@ class OpenAsk(Ask):
     repeatedly_asking: bool
     repeatedly_asking_until: AwareDatetime | None
     queue_blocked: bool
-    #: When an ask in ``recent_expired_asks`` expired; an open ask sends none.
+    #: When an ask in ``recent_expired_asks`` expired, or one in ``recent_restarted_asks`` was withdrawn; an open
+    #: ask sends none.
     closed_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Why an ask in ``recent_restarted_asks`` was withdrawn, the reason its ``ask.withdrawn`` event gives; every
+    #: other ask sends none.
+    withdrawal_reason: EngineWithdrawal | None = Field(default=None, exclude_if=lambda value: value is None)
     # A next-agent ask with a work item carries both of these, whatever its proposal's harness, since its card
     # lets the user switch harness; ``cowork.factory.snapshot`` says when either is None.
     #: The agent's setting on the Codex engine, from its Code Project's mode as the snapshot reads it. Its

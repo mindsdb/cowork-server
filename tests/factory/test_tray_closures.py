@@ -1,5 +1,5 @@
-"""When a returned send closes for good (C19), and what desktop main's reports on a closed send's
-prompt still do (C21): a returned send that may still read closes once a newer send to the same
+"""When a returned send closes for good, and what desktop main's reports on a closed send's prompt
+still do: a returned send that may still read closes once a newer send to the same
 writer carries any of its notes, or once the writer holds more than ``TRAY_REOPENABLE_KEPT`` of
 them, oldest first. Desktop main's reports on the prompt of a send closed for good only end that
 prompt's turn, and a returned send that reads again drops the reply it had."""

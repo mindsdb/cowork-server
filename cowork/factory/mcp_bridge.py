@@ -1,4 +1,12 @@
-"""Factory's standalone stdio MCP bridge. The shim runs this file with isolated Python."""
+"""Factory's standalone stdio MCP bridge. The shim runs this file with isolated Python.
+
+``cowork-mcp SESSION_FOLDER [ENGINE_TOKEN_SHA256]`` relays to the sidecar
+with the token in the session folder. With no argument, the bridge reads the
+folder from ``COWORK_SESSION_FOLDER``, which a hosted tab's environment sets
+and Claude Code passes to the MCP servers it starts. Without that variable,
+as in a ``claude`` that Cowork didn't start loading the repository's shared
+``cowork`` entry, it serves no tools and never reaches the sidecar.
+"""
 
 from __future__ import annotations
 
@@ -15,6 +23,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from pathlib import Path
@@ -23,6 +32,12 @@ from typing import BinaryIO
 # A 2 MiB Library body can use six JSON bytes per control character on input,
 # and seven in a tool's JSON text nested in the JSON-RPC reply.
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+# The March 2025 revision requires batch requests. Cowork's MCP servers handle individual messages.
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2024-11-05")
+# The contract's COWORK_MCP_SERVER and SESSION_FOLDER_ENV; a test pins these literals to them.
+SERVER_NAME = "cowork"
+SESSION_FOLDER_ENV = "COWORK_SESSION_FOLDER"
+USAGE = "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
 CONNECT_SECONDS = 30.0
 MAX_IN_FLIGHT = 8
 QUESTION_RECEIPTS_SUPPORTED = "X-Cowork-MCP-Question-Receipts"
@@ -192,6 +207,82 @@ def _error(*, request_id: int | str | None, code: int, message: str) -> bytes:
     return json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}).encode()
 
 
+#: The reply to a stdio line longer than MAX_MESSAGE_BYTES.
+_TOO_LARGE_REPLY = _error(request_id=None, code=-32600, message="MCP message is too large")
+
+
+def _stdio_bodies(source: BinaryIO) -> Iterator[bytes | None]:
+    """Each stdio message without its line ending, until EOF. A line longer than MAX_MESSAGE_BYTES yields None,
+    after the rest of it is read, so the next message starts on its own line."""
+    while line := source.readline(MAX_MESSAGE_BYTES + 2):
+        body = line.removesuffix(b"\n").removesuffix(b"\r")
+        if len(body) > MAX_MESSAGE_BYTES:
+            while line and not line.endswith(b"\n"):
+                line = source.readline(MAX_MESSAGE_BYTES + 2)
+            yield None
+        else:
+            yield body
+
+
+def _stdio_messages[Parsed](
+    *, source: BinaryIO, write: Callable[[bytes], None], parse: Callable[[bytes], Parsed],
+) -> Iterator[Parsed]:
+    """Each stdio message from ``_stdio_bodies``, as ``parse`` reads it, until stdin closes. A message over
+    ``MAX_MESSAGE_BYTES`` is answered ``MCP message is too large``, and one ``parse`` refuses is answered
+    ``Invalid JSON``; neither is yielded."""
+    for body in _stdio_bodies(source):
+        if body is None:
+            write(_TOO_LARGE_REPLY)
+            continue
+        try:
+            message = parse(body)
+        except (ValueError, RecursionError):
+            write(_error(request_id=None, code=-32700, message="Invalid JSON"))
+            continue
+        yield message
+
+
+def initialize_result(*, requested: object) -> dict:
+    """The ``initialize`` answer of Cowork's MCP servers: the client's protocol version when it is one of
+    ``PROTOCOL_VERSIONS``, else the newest."""
+    return {
+        "protocolVersion": requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
+        "capabilities": {"tools": {"listChanged": False}},
+        "serverInfo": {"name": SERVER_NAME, "version": "1"},
+    }
+
+
+def serve_without_session(*, source: BinaryIO, output: BinaryIO) -> None:
+    """Serve a ``claude`` that Cowork didn't start: ``initialize`` and an empty ``tools/list`` until stdin closes.
+    It reads no token and never reaches the sidecar."""
+
+    def write(result: bytes) -> None:
+        output.write(result + b"\n")
+        output.flush()
+
+    for data in _stdio_messages(source=source, write=write, parse=json.loads):
+        fields = data if isinstance(data, dict) else {}
+        # A notification gets no reply, and neither does a response: this server sends no requests.
+        if "id" not in fields or "result" in fields or "error" in fields:
+            continue
+        request_id = fields["id"] if type(fields["id"]) in (int, str) else None
+        params = fields.get("params")
+        method = fields.get("method")
+        if method == "initialize":
+            requested = params.get("protocolVersion") if isinstance(params, dict) else None
+            result: dict = initialize_result(requested=requested)
+        elif method == "tools/list":
+            result = {"tools": []}
+        elif method == "ping":
+            # MCP requires every server to answer a ping with an empty result.
+            result = {}
+        else:
+            write(_error(request_id=request_id, code=-32601,
+                         message="Cowork's tools are available only to an agent Cowork starts"))
+            continue
+        write(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}).encode())
+
+
 class Message:
     """A stdio message and the fields needed to route its reply."""
 
@@ -327,19 +418,8 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
 
     # Cancellations must reach the sidecar even when every ordinary slot holds a question.
     with ThreadPoolExecutor(max_workers=MAX_IN_FLIGHT) as workers, ThreadPoolExecutor(max_workers=1) as control:
-        while line := source.readline(MAX_MESSAGE_BYTES + 2):
+        for message in _stdio_messages(source=source, write=write, parse=lambda body: Message(body=body)):
             deadline = time.monotonic() + CONNECT_SECONDS
-            body = line.removesuffix(b"\n").removesuffix(b"\r")
-            if len(body) > MAX_MESSAGE_BYTES:
-                while line and not line.endswith(b"\n"):
-                    line = source.readline(MAX_MESSAGE_BYTES + 2)
-                write(_error(request_id=None, code=-32600, message="MCP message is too large"))
-                continue
-            try:
-                message = Message(body=body)
-            except (ValueError, RecursionError):
-                write(_error(request_id=None, code=-32700, message="Invalid JSON"))
-                continue
             if message.cancel_id is not None:
                 with pending_lock:
                     target = pending.get(message.cancel_id)
@@ -375,10 +455,86 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
                     control.submit(notify, QUESTION_DISCONNECTED, request_id)
 
 
+#: The one tool of ``cowork-mcp hooks``, which Codex's PermissionRequest hook calls in a Codex tab.
+HOOKS_PERMISSION_TOOL = {
+    "name": "permission_request",
+    "description": "Cowork's ask broker for a Codex tab's permission requests.",
+    "inputSchema": {"type": "object", "additionalProperties": True},
+}
+#: The protocol version ``cowork-mcp hooks`` answers when the client names none.
+HOOKS_PROTOCOL_VERSION = "2025-06-18"
+
+
+def _hooks_reply(*, request: object) -> bytes:
+    """The reply of ``cowork-mcp hooks`` to one message, empty for a notification."""
+    if not isinstance(request, dict) or not isinstance(request.get("method"), str):
+        return _error(request_id=None, code=-32600, message="Invalid request")
+    if "id" not in request:
+        return b""
+    request_id, method = request["id"], request["method"]
+    params = request.get("params")
+    params = params if isinstance(params, dict) else {}
+    if method == "initialize":
+        version = params.get("protocolVersion")
+        result: dict = {
+            "protocolVersion": version if isinstance(version, str) else HOOKS_PROTOCOL_VERSION,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "cowork-hooks", "version": "1"},
+        }
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": [HOOKS_PERMISSION_TOOL]}
+    elif method == "tools/call":
+        if params.get("name") != HOOKS_PERMISSION_TOOL["name"]:
+            return _error(request_id=request_id, code=-32602, message="Unknown tool")
+        # An empty result decides nothing, so Codex asks in its own tab.
+        result = {"content": [{"type": "text", "text": ""}], "isError": False}
+    else:
+        return _error(request_id=request_id, code=-32601, message="Method not found")
+    return json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}).encode()
+
+
+def hooks_main(*, source: BinaryIO, output: BinaryIO) -> None:
+    """Serve ``cowork-mcp hooks``, the MCP server a Codex tab's hook definitions name.
+
+    It reads no session folder or token and reaches no sidecar, so Codex can
+    load and trust the hooks before Cowork starts its agent."""
+    for body in _stdio_bodies(source):
+        if body is None:
+            reply = _TOO_LARGE_REPLY
+        elif not body.strip():
+            continue
+        else:
+            try:
+                reply = _hooks_reply(request=json.loads(body))
+            except (ValueError, RecursionError):
+                reply = _error(request_id=None, code=-32700, message="Invalid JSON")
+        if reply:
+            output.write(reply + b"\n")
+            output.flush()
+
+
+def run(*, argv: list[str], named: str | None, source: BinaryIO, output: BinaryIO) -> None:
+    """The command line: a folder argument relays as before. With none, ``named``, the value of
+    ``SESSION_FOLDER_ENV``, relays the same way once it is an absolute, normalized path, and an unset or empty
+    variable serves no tools."""
+    if len(argv) > 3:
+        sys.exit(USAGE)
+    if len(argv) > 1:
+        main(folder=Path(argv[1]), expected_digest=argv[2] if len(argv) == 3 else None, source=source, output=output)
+        return
+    if not named:
+        serve_without_session(source=source, output=output)
+        return
+    # The value never reaches stderr: it names a folder on the user's computer.
+    if not os.path.isabs(named) or os.path.normpath(named) != named:
+        sys.exit(f"cowork-mcp: {SESSION_FOLDER_ENV} must be an absolute, normalized path")
+    main(folder=Path(named), source=source, output=output)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3):
-        sys.exit("usage: cowork-mcp SESSION_FOLDER [ENGINE_TOKEN_SHA256]")
-    main(
-        folder=Path(sys.argv[1]), expected_digest=sys.argv[2] if len(sys.argv) >= 3 else None,
-        source=sys.stdin.buffer, output=sys.stdout.buffer,
-    )
+    if sys.argv[1:] == ["hooks"]:
+        hooks_main(source=sys.stdin.buffer, output=sys.stdout.buffer)
+    else:
+        run(argv=sys.argv, named=os.environ.get(SESSION_FOLDER_ENV), source=sys.stdin.buffer, output=sys.stdout.buffer)

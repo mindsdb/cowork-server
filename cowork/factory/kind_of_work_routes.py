@@ -12,6 +12,7 @@ from sqlmodel import Session, select
 from cowork.api.v1.endpoints.guards import require_single_user
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.ask_records import harness_offers
 from cowork.factory.contract import StartHarness
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.kind_of_work import (
@@ -68,8 +69,11 @@ def _edit_kinds() -> Iterator[Session]:
 
 
 def _check_effort(session: Session, harness: str, body: DefaultPickWrite) -> None:
+    """``harness`` is a kind's harness or a default's family. The user's own Codex takes ``CodexEffort``."""
     if harness in {"codex_engine", "codex"} and not EngineStartEfforts(session).offers(body.model, body.effort):
         raise HTTPException(status_code=422, detail="The Codex engine model does not offer this effort")
+    if harness == "codex_tab" and not harness_offers(harness="codex_tab", effort=body.effort):
+        raise HTTPException(status_code=422, detail="Codex does not offer this effort")
 
 
 @router.put(_KIND, dependencies=_WINDOW)

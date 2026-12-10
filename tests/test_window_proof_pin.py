@@ -147,6 +147,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/library/pages/{page_id}/read", ("POST",)): "mark a Library page read on the person's behalf",
     ("/api/v1/factory/library/pages/{page_id}/unread", ("POST",)): "mark a Library page unread on the person's behalf",
+    ("/api/v1/factory/library/pages/{page_id}/versions", ("POST",)): (
+        "save the agent's own words as a Library page version by the person, on any of the person's pages, a source"
+        " page that every agent in the Cowork project reads included, so the page's history says the person wrote them"
+    ),
     ("/api/v1/factory/library/pages/{page_id}/versions/{version}/restore", ("POST",)): (
         "save a Library page version as the person, so the agent rolls a page back and its history says the person did"
     ),
@@ -173,6 +177,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/records", ("DELETE",)): "deletes the person's records, which only the person decides",
     ("/api/v1/factory/asks/{ask_id}/undo", ("POST",)): "restore the saved memory from a Factory rule card",
+    ("/api/v1/factory/asks/{ask_id}/more-time", ("POST",)): (
+        "keep an Anton agent waiting on the person's question longer, so the agent holds its turn open"
+    ),
     ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
     ("/api/v1/factory/asks/{ask_id}/memory-change/diff", ("GET",)): "read the owner's complete memory difference",
     ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
@@ -772,6 +779,9 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # the proof, puts it there.
     ("/api/v1/docs/", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/docs/{project_ref}/{artifact_id}/images", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
+    # Writes the sent blocks as Markdown and HTML for the person's clipboard;
+    # nothing is stored. A POST only because the blocks ride in the body.
+    ("/api/v1/docs/{project_ref}/{artifact_id}/clipboard", ("POST",)): CHANGES_NOTHING,
     # Projects and their files. Upload writes only top-level names that don't
     # start with a dot, so it can't reach .anton/.
     ("/api/v1/projects/{project_id}", ("PATCH",)): CHANGES_THE_PERSONS_OWN_WORK,
@@ -960,9 +970,11 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # The window reads the exact memory diff for its displayed outside revision.
     # Cloning a repository writes a new folder wherever the person picked, and
     # stopping a clone ends one the window started.
-    # Deleting one agent's records and deleting all of them add two.
+    # Deleting one agent's records and deleting all of them add two, and a Library save from the editor,
+    # which writes a version as the person, adds one.
+    # More time on an Anton agent's question moves the deadline Anton waits until.
     # Saving a Project's extra folders widens what every agent of the Project can write.
-    assert len(proof_routes) <= 212, (
+    assert len(proof_routes) <= 214, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

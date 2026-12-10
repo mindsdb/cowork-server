@@ -1,4 +1,4 @@
-"""Back to tray (C14): the window returns an open send's notes to the tray and
+"""Back to tray: the window returns an open send's notes to the tray and
 closes the send for good, so nothing that lands later changes it."""
 
 from datetime import UTC, datetime, timedelta

@@ -51,6 +51,9 @@ UNCOMMITTED_LIMIT = 20
 
 #: Why a branch's folder is unavailable. Only ``worktree_held`` names the agents that hold it.
 HeldCode = Literal["worktree_held", "holder_changed", "opening_changed", "worktree_not_acquired", "worktree_not_available"]
+#: Why a busy holder never turns idle on its own. ``holder_codex_terminal``: the one holder is a Codex tab whose
+#: turns Cowork can't see, so it reads busy until the user ends it. Mirrored in cowork's src/shared/factory-worktree.ts.
+HolderReason = Literal["holder_codex_terminal"]
 
 
 class Holder(BaseModel):
@@ -58,6 +61,8 @@ class Holder(BaseModel):
     held_by: str | None = None
     holder_session_id: str | None = None
     holder_busy: bool = False
+    #: Set only beside ``holder_busy``, when Start waits on the user's End agent rather than on the holder.
+    holder_reason: HolderReason | None = None
     #: The holder is idle but runs background tasks, which Start freezes with it.
     holder_background: bool = False
     #: When the only holder entered its current state.
@@ -171,15 +176,21 @@ def _holder(*, session: Session, db_uri: str | None, trees: Sequence[FactoryBran
         col(FactoryBranchLease.confirmed).is_(False),
         col(FactoryBranchLease.worktree_id).in_([tree.worktree_id for tree in trees]),
     ).limit(1)).first()
+    busy = preparing is not None or len(ids) > 1 or len(known) < len(ids) or any(
+        projection.state not in _TRANSFERABLE
+        or (db_uri is not None and projection.harness == "codex_engine"
+            and engine_branch_busy(db_uri=db_uri, session_id=projection.session_id))
+        for projection in known
+    )
+    # A Codex tab with no hooks reaching Cowork never reads idle, so only its End agent frees the folder.
+    codex_terminal = busy and preparing is None and len(ids) == len(known) == 1 and (
+        known[0].harness == "codex_tab" and known[0].watch_level != "full" and known[0].state != "done"
+    )
     return Holder(
         held_by=", ".join(projection.name for projection in known) or None,
         holder_session_id=ids[0] if len(ids) == 1 else None,
-        holder_busy=preparing is not None or len(ids) > 1 or len(known) < len(ids) or any(
-            projection.state not in _TRANSFERABLE
-            or (db_uri is not None and projection.harness == "codex_engine"
-                and engine_branch_busy(db_uri=db_uri, session_id=projection.session_id))
-            for projection in known
-        ),
+        holder_busy=busy,
+        holder_reason="holder_codex_terminal" if codex_terminal else None,
         holder_background=any(projection.background_tasks > 0 for projection in known),
         holder_state_since=known[0].state_since if len(ids) == 1 and known else None,
     )
