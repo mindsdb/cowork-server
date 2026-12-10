@@ -145,8 +145,8 @@ async def test_only_a_codex_writers_plan_report_opens_an_unsplit_plan_ask(caller
     assert await mcp.library_call(client, claude_token, "step_done", agent_step="plan", summary=PLAN) == "invalid_argument"
     _, codex, _, codex_token, _ = _agent(caller, factory_work_item_project, role="build", harness="codex_engine")
     assert await mcp.library_call(client, codex_token, "step_done", agent_step="code", summary=PLAN) == "invalid_argument"
-    assert await mcp.library_call(client, codex_token, "step_done", agent_step="plan", summary=PLAN,
-                                  next="review") == "invalid_argument"
+    refusal = await mcp.library_call(client, codex_token, "step_done", agent_step="plan", summary=PLAN, next="review")
+    assert refusal.partition(": ")[0] == "invalid_argument"
     _, start, _, start_token, _ = _agent(caller, factory_work_item_project, role="start_work", harness="codex_engine")
     assert await mcp.library_call(client, start_token, "step_done", agent_step="draft", summary=PLAN) == "invalid_argument"
     assert asks(claude) == asks(codex) == asks(start) == []
