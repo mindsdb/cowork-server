@@ -465,10 +465,13 @@ class Tool[Args: BaseModel]:
     ensure_ascii: bool = True
 
     def allows(self, scope: SessionScope) -> bool:
+        return self.offered_to(flow_agent=scope.flow_agent, harness=scope.harness, work_item_id=scope.work_item_id)
+
+    def offered_to(self, *, flow_agent: FlowAgent, harness: str | None, work_item_id: str | None) -> bool:
         return (
-            scope.flow_agent in self.allowed_agents
-            and (self.allowed_harnesses is None or scope.harness in self.allowed_harnesses)
-            and (not self.needs_factory_context or bool(scope.work_item_id) or scope.flow_agent == "coordinator")
+            flow_agent in self.allowed_agents
+            and (self.allowed_harnesses is None or harness in self.allowed_harnesses)
+            and (not self.needs_factory_context or bool(work_item_id) or flow_agent == "coordinator")
         )
 
     def definition(self) -> dict:
@@ -585,7 +588,9 @@ STEP_DONE = Tool(
     name="step_done", input_model=StepDoneInput,
     description=(
         "Report progress with agent_step alone. For Your sign-off, send agent_step='sign_off' and summary, "
-        "without next. Read your sign_off state and decision with work_item_get before continuing. "
+        "without next. Start work submits the full draft this way and ends its turn. Cowork saves it on the item "
+        "and opens the next prompt when the person signs off. Build and Debug also end their turn at sign-off "
+        "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
         "To hand off, send summary and next, using explicit null after the last agent. "
         "Only the user's Start can launch the proposed agent. "
         "A Codex writer opens its Plan ask with agent_step set to its plan step and summary, and omits next. Keep that "

@@ -26,8 +26,6 @@ FACTORY_BUILTIN_ORIGIN = "cowork.builtin"
 FACTORY_PLUGIN_NAME = "cowork-factory"
 #: Claude Code names a plugin's skills "<plugin>:<skill>".
 FACTORY_PLUGIN_SKILL_PREFIX = f"{FACTORY_PLUGIN_NAME}:"
-#: The tool that opens Start work's Approve or Revise ask. The start-work skill and every kind skill name it.
-START_WORK_APPROVAL_TOOL = "ask_user"
 
 
 def starter_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tuple[str, ...]:
@@ -69,11 +67,11 @@ def skills_instruction(work_kind: WorkKind | None, flow_agent: FlowAgent, *, har
 
 
 def approval_instruction(flow_agent: FlowAgent, *, harness: "Harness") -> str:
-    """The start line's last sentences for Start work: the tool of its approval, then the tool of its hand-off.
-    An agent that loads only the tools its line names would otherwise end its turn at Approve. Other agents get none.
-    A harness that the start-work skill doesn't reach gets no pointer to it."""
+    """How Start work submits the saved draft on a harness, including those without the role skill."""
     if flow_agent != "start_work":
         return ""
     skill = ", as start-work says" if factory_skills_reach(harness) else ""
-    return (f" Before any hand-off, open your Approve or Revise ask for the draft with {START_WORK_APPROVAL_TOOL}"
-            f"{skill}. After Approve, hand off with step_done.")
+    return (
+        ' Save the draft on the item and open its sign-off with step_done(agent_step="sign_off", summary=<draft>)'
+        f"{skill}. Omit next and end your turn. Cowork opens the next prompt when the person signs off."
+    )

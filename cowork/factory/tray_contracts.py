@@ -507,6 +507,12 @@ class TraySendRowNote(BaseModel):
     line: int
 
 
+class TraySentPassage(TraySendNote):
+    """The original selection plus its position on the version used for the send."""
+
+    anchor: Anchor
+
+
 class TraySendRow(BaseModel):
     """One send in a page's Sent tab."""
 
@@ -550,6 +556,9 @@ class TraySendRow(BaseModel):
     #: The send's notes, in its note order, only while it is ``queued``;
     #: empty otherwise.
     notes: list[TraySendRowNote] = Field(default_factory=list)
+    #: The Sent tab gets the carried passages in send order. Returned notes are back
+    #: in the tray. Delivery, resolve and desktop main's watch omit this field.
+    passages: list[TraySentPassage] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TraySendList(BaseModel):

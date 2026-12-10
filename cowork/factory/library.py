@@ -747,6 +747,22 @@ def _keep_outside_edit_before_save(*, session: Session, db_uri: str, page: Libra
         raise LibraryError("page_file_not_text")
 
 
+def save_start_draft(*, session: Session, db_uri: str, page_id: str, owner: str, project_id: str,
+                     work_item_id: str, session_id: str, draft: str) -> None:
+    """Append the submitted draft to the current description in the sign-off's transaction."""
+    page = session.get(LibraryPageRow, page_id)
+    if page is None or (page.owner_user_id, page.project_id, page.work_item_id, page.kind) != (
+        owner, project_id, work_item_id, "note",
+    ):
+        raise LibraryError("not_found")
+    now = datetime.now(UTC)
+    _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=now)
+    description = _markdown(body=_head_body(session=session, page=page))
+    body = _body_bytes(markdown=description + "\n\n## Start work draft\n\n" + draft)
+    _save_version(session=session, page=page, body=body, actor=PageActor(kind="session", id=session_id),
+                  base_version=page.head_version, at=now, summary="Start work draft")
+
+
 def answer_page_question_in_transaction(*, session: Session, db_uri: str, ask: AskRow, settle: Callable[[], None]) -> None:
     """Write the user's Inbox answer under its item, in the answer's own write.
 

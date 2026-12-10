@@ -212,6 +212,8 @@ def test_a_turn_without_the_send_id_or_with_an_empty_reply_answers_nothing(*, fa
     hook(capability=capability, kind="UserPromptSubmit", prompt="And now?", prompt_id="p-3")
     hook(capability=capability, kind="Stop", last_assistant_message="A later answer.")
     assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "read"
+    listed, = sends(client=library_api, page_id=page_id, open=False)
+    assert (listed["send_id"], listed["reply"]) == (answer["send_id"], None)
 
 
 def test_a_coordinators_page_takes_a_send_that_its_prompt_reads_and_its_reply_answers(
@@ -252,6 +254,8 @@ def test_another_sessions_prompt_and_stop_change_nothing(*, factory_home, librar
     hook(capability=other, kind="Stop", last_assistant_message="I read someone else's notes.")
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
     assert (stored.state, stored.read_at, stored.reply) == ("typed", None, None)
+    listed, = sends(client=library_api, page_id=page_id, open=False)
+    assert (listed["send_id"], listed["reply"]) == (answer["send_id"], None)
     assert _turn_started(factory_home=factory_home, prompt_id="o-1").data["spans"] == []
     assert [event[1] for event in tray_events(db_uri=factory_home.db_uri)] == ["sending", "typed"]
 
@@ -268,6 +272,10 @@ def test_a_save_in_the_reading_turn_answers_the_send_with_its_version(*, factory
     hook(capability=capability, kind="Stop", last_assistant_message="Rewrote the paragraph.")
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
     assert (stored.state, stored.answered_version, stored.reply) == ("answered", saved.version, "Rewrote the paragraph.")
+    listed, = sends(client=library_api, page_id=page_id, open=False)
+    assert (listed["send_id"], listed["reply"], listed["answered_version"]) == (
+        answer["send_id"], "Rewrote the paragraph.", saved.version,
+    )
 
 
 def _page_file(*, factory_home, page_id: str) -> Path:

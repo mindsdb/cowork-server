@@ -1,0 +1,31 @@
+name: Nightly macOS unit tests
+
+on:
+  schedule:
+    # Staggered from the nightly staging integration run at 06:41.
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  macos-unit:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tests-macos.yml
+    with:
+      # A scheduled run starts on the default branch. Without this, the job
+      # would run main's copy of the tests.
+      ref: staging
+
+  notify:
+    needs: [macos-unit]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') }}
+    permissions:
+      contents: read
+      actions: read
+    uses: mindsdb/github-actions/.github/workflows/notify-main-failure.yml@main
+    with:
+      env-name: "cowork-server nightly macOS unit tests"
+      status: ${{ contains(needs.*.result, 'failure') && 'failed' || 'recovered' }}
+    secrets: inherit

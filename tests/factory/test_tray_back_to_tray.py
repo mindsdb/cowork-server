@@ -74,10 +74,12 @@ def test_back_to_tray_returns_an_open_send_s_notes_and_closes_it_for_good(
         assert (row["reply"], row["answered_at"] is not None) == ("Mondays run the poll late.", True)
     assert len(tray_notes(client=library_api, page_id=page_id)) == 1
     # The Sent tab keeps it with its returned line; desktop main's watch drops it.
-    assert [(listed["send_id"], listed["state"], listed["reason"], listed["closed"])
-            for listed in sends(client=library_api, page_id=page_id, open=False)] == [
-        (send_id, "returned", "taken_back_by_user", True),
-    ]
+    listed, = sends(client=library_api, page_id=page_id, open=False)
+    assert (listed["send_id"], listed["state"], listed["reason"], listed["closed"]) == (
+        send_id, "returned", "taken_back_by_user", True,
+    )
+    assert listed["passages"] == []
+    assert listed["reply"] == row["reply"]
     assert sends(client=library_api, page_id=page_id) == []
     assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "returned", "taken_back_by_user", "window")
     events = tray_events(db_uri=factory_home.db_uri)

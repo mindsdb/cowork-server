@@ -180,10 +180,11 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TrayNoteList.model_fields) == ["notes", "returned", "writer"]
     assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id"]
     assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "reason", "returned_at", "send_id"]
+    assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
         "agent_name", "answered_at", "answered_version", "closed", "created_at", "note_count", "notes",
-        "page_id", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "session_id", "state",
-        "updated_at",
+        "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "session_id",
+        "state", "updated_at",
     ]
     assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
     with pytest.raises(ValidationError):

@@ -16,15 +16,23 @@ Anton agents that Factory starts show in Agents, and their questions reach the I
 
 Each Factory work item saves a cost line once its outcome is set, and `uv run python -m cowork.factory.queries cost-per-task --db <store>/cowork.db` reports cost per finished work item by kind of work and model, from one store or from several stores' cost line files. [Cost per finished work item](FACTORY.md#cost-per-finished-work-item)
 
-On the `factory-m0` branch, work-item agents load their kind, role and shared skills from the [built-in catalog](cowork/skills_builtin/README.md). The [Factory launch guide](FACTORY.md#launching-claude-code-from-a-go) describes the hosted plugin and engine launches.
+Start work leaves one draft in the Inbox until the person signs off or sends it back. Signing off opens the next agent’s prompt. Sending it back offers a new Start work attempt with the saved draft and the person’s note. [Agent hand-offs](FACTORY.md#agent-hand-offs)
+
+On the `factory-m0` branch, work-item agents load their kind, role and shared skills from the [built-in catalog](cowork/skills_builtin/README.md). Each agent's launch text opens with a [frame](FACTORY.md#launch-frames) that names its stops and its hand-off, outside any skill. The [Factory launch guide](FACTORY.md#launching-claude-code-from-a-go) describes the hosted plugin and engine launches.
+
+Factory agents report progress and hand off in separate `step_done` calls. If an agent combines them, the MCP error explains the two calls. When the step requires Your sign-off, the hint tells the agent how to open the approval before handing off.
 
 Factory gives the work item’s branch a worktree in every repository it selects, and each Build part’s branch one in the part’s repositories. Build, Debug, and Review on one branch share its folders and hand them to the next agent when idle. The sidecar reserves each writing agent’s named development ports across restarts and records which repository and branch it acquired. [Branch worktrees and ports](FACTORY.md#branch-worktrees-and-ports)
 
 Factory stores each signed-in user’s kind-of-work rows and per-harness preferences locally. The desktop can update, remove, or reset a kind at `/api/v1/factory/kind-of-work/{work_kind}` (reset uses `POST` on the `/reset` suffix). The optional `project_id` selects a project override. Removing an override reveals the user’s all-projects row. Removing that row keeps the kind selectable and leaves it removed across restarts.
 
-The desktop reads personal harness preferences from `GET /api/v1/factory/default-picks` and edits a line with `PUT` or `DELETE` on its harness family. Both Codex paths share one line. Start uses the first usable kind row, then the Code Project default for the MindsHub Codex engine, then the selected harness’s personal preference, and finally the harness default. Each settings write requires the signed-in desktop window’s proof.
+The desktop reads personal harness preferences from `GET /api/v1/factory/default-picks` and edits a line with `PUT` or `DELETE` on its harness family. The MindsHub Codex engine and the user's own Codex tab have separate preferences. Start uses the first usable kind row, then the Code Project default for the MindsHub Codex engine, then the selected harness’s personal preference, and finally the harness default. Each settings write requires the signed-in desktop window’s proof.
+
+When the selected engine model advertises Max or Ultra, you can save that effort in Settings or select it at Start. An approved next-agent proposal carries the selected effort into the first Codex turn. Codex records the turn as Max or Ultra and sends `max` to the model provider for both. [Codex request mapping](https://github.com/openai/codex/blob/rust-v0.147.0/codex-rs/core/src/client.rs#L176-L181)
 
 In Factory, Cmd+K searches the signed-in desktop account’s work items by number or title, agents by name or work item, Library pages by title, and agent messages by subject. The window reads up to 25 matches per group from `GET /api/v1/search/factory` with its window proof. A numeric query such as `12` or `#12` puts the exact work item first. Closed items remain searchable across projects.
+
+The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_item_id}` with the window's proof. A blank title or a `description` field returns 422. The description is a Library note, and edits to it use the Library version route below.
 
 ## Factory Library
 
@@ -100,7 +108,7 @@ Changing a label on an ordinary PR leaves its running tests alone. The label eve
 make test/unit
 ```
 
-`make test/unit`, `make test/unit/coverage` and `make coverage/html` run the unit tests in parallel, one pytest-xdist worker per logical CPU. CI runs the broad selection across fourteen Linux shards, which `scripts/test_shard_plan.json` sets. Every pull request to `staging` also runs the full selection in the `macos-unit-tests` job. Each worker is its own process with its own temporary database and `COWORK_HOME`. Set `PYTEST_WORKERS` to choose the number of workers, or `0` to run serially, for example `make test/unit PYTEST_WORKERS=0`. A plain `uv run --locked pytest` runs serially. A test that passes alone but fails in a parallel run usually depends on state an earlier test left in the process; rerun it serially with the tests that ran before it on the same worker (`-v` names the worker).
+`make test/unit`, `make test/unit/coverage` and `make coverage/html` run the unit tests in parallel, one pytest-xdist worker per logical CPU. CI runs the broad selection across fourteen Linux shards, which `scripts/test_shard_plan.json` sets. Every pull request to `staging` that isn't a draft also runs the `macos-unit-tests` job, which runs only the test files that exercise macOS behavior: `scripts/macos_tests.py` chooses them from the tree, and `--explain` prints why each was chosen. `nightly-macos-unit.yml` runs the whole selection on macOS against `staging` each night and posts a failure to the engineering Slack channel. Each worker is its own process with its own temporary database and `COWORK_HOME`. Set `PYTEST_WORKERS` to choose the number of workers, or `0` to run serially, for example `make test/unit PYTEST_WORKERS=0`. A plain `uv run --locked pytest` runs serially. A test that passes alone but fails in a parallel run usually depends on state an earlier test left in the process; rerun it serially with the tests that ran before it on the same worker (`-v` names the worker).
 
 CI splits the suite by recorded time. `scripts/test_shard_plan.json` holds the shard count and each test module's seconds from an earlier CI run, and `scripts/test_shards.py` gives the slowest module to the shard with the least time so far until every module has a shard. A module with no recorded time, such as a new one, weighs its case count times the median recorded seconds per case. Each test fails on its own name after 180 seconds (`timeout` in `pyproject.toml`), so a hung test cannot hold a shard until the job's limit. When shards drift apart, record the times of a recent passing run on `staging`:
 
@@ -111,7 +119,7 @@ uv run --locked python -m scripts.test_shards record --inputs /tmp/shard-times
 
 The record command keeps the shard count, replaces every module's seconds with its summed setup, call and teardown time from each shard's newest attempt, and refuses artifacts from two runs or a module that two shards ran. To change the shard count, edit `shards` in the plan and list the same shards in the `unit-test-shards` matrix of `.github/workflows/tests-unit.yml` and in the `unit-test-shards-N` groups of `.github/workflows/dev-build-deploy.yml`; `tests/test_pytest_inventory.py` checks that they agree.
 
-The macOS job requires nine cases to pass on their native filesystem and engine. The Windows desktop job requires the open-file replacement case to pass. Both jobs retain the inventory and JUnit results for successful and failed runs. The coding HTTP tests use a real desktop bearer and window proof from a synthetic launch handoff to check approvals, questions, and all three streams.
+The macOS job requires the cases in `scripts/macos_required_cases.txt` to pass on their native filesystem and engine. The Windows desktop job requires the open-file replacement case to pass. Both jobs retain the inventory and JUnit results for successful and failed runs. The coding HTTP tests use a real desktop bearer and window proof from a synthetic launch handoff to check approvals, questions, and all three streams.
 
 Tests use an isolated in-memory database and temporary directories — no side effects on your local `~/.cowork/` data.
 

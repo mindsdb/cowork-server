@@ -685,3 +685,20 @@ def test_the_installed_shim_serves_hooks_with_no_session_folder_or_token(tmp_pat
                            cwd=tmp_path)
     assert usage.returncode != 0
     assert b"usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]" in usage.stderr
+
+
+async def test_a_codex_tabs_go_and_relaunch_carry_no_launch_frame(store):
+    """Nothing reads a Codex tab's memory.md yet, so the frame stays Claude Code's until that reader lands."""
+    recorded_go(store, pick=CODEX_PICK)
+    session_id = str(uuid4())
+    async with _client() as client:
+        go = await codex_check(client, session_id=session_id, trust_step=True)
+        assert go.status_code == 200, go.text
+        seq = go.json()["launch_seq"]
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
+                               json=codex_spawn())
+        assert put.status_code == 204, put.text
+        again = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
+    assert again.status_code == 200, again.text
+    for answer in (go.json(), again.json()):
+        assert "Your job skill is" not in answer["memory_md"]

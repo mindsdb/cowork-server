@@ -91,6 +91,7 @@ from cowork.factory.tray_contracts import (
     TraySendRequest,
     TraySendRow,
     TraySendRowNote,
+    TraySentPassage,
     TrayTakeBackEvidence,
     TrayWriter,
 )
@@ -1558,6 +1559,25 @@ def _sent_tab_returns(*, session: Session, owner_user_id: str, page_id: str) -> 
     return sorted(set(newest.values()))
 
 
+def _page_passages(*, session: Session, owner_user_id: str, page_id: str) -> dict[str, list[TraySentPassage]]:
+    """The ordered notes still carried by each send on the page, including resolved sends."""
+    records = session.exec(select(LibraryTraySendNoteRow, LibraryTrayNoteRow.anchor).join(
+        LibraryTrayNoteRow, col(LibraryTrayNoteRow.note_id) == col(LibraryTraySendNoteRow.note_id),
+    ).join(
+        LibraryTraySendRow, col(LibraryTraySendRow.send_id) == col(LibraryTraySendNoteRow.send_id),
+    ).where(
+        LibraryTraySendRow.owner_user_id == owner_user_id, LibraryTraySendRow.page_id == page_id,
+        LibraryTraySendRow.state != "returned",
+    ).order_by(col(LibraryTraySendNoteRow.send_id), col(LibraryTraySendNoteRow.position)))
+    passages: dict[str, list[TraySentPassage]] = {}
+    for link, anchor in records:
+        passages.setdefault(link.send_id, []).append(TraySentPassage(
+            note_id=link.note_id, anchor=Anchor.model_validate(anchor),
+            resolved_version=link.resolved_version, line=link.line,
+        ))
+    return passages
+
+
 def list_sends(*, db_uri: str, owner_user_id: str, page_id: str, open_only: bool) -> list[TraySendRow]:
     """The page's sends, newest first. With ``open_only``, the sends that may
     still change: the open sends, and each returned send the sidecar has not
@@ -1595,7 +1615,12 @@ def list_sends(*, db_uri: str, owner_user_id: str, page_id: str, open_only: bool
         rows = [(send, closed(send)) for send in sends]
         if open_only:
             rows = [(send, is_closed) for send, is_closed in rows if not is_closed]
-        return [_send_row(session=session, send=send, closed=is_closed) for send, is_closed in rows]
+        result = [_send_row(session=session, send=send, closed=is_closed) for send, is_closed in rows]
+        if not open_only:
+            passages = _page_passages(session=session, owner_user_id=owner_user_id, page_id=page_id)
+            for row in result:
+                row.passages = passages.get(row.send_id, [])
+        return result
 
 
 def _cursor_position(*, cursor: str | None) -> int:

@@ -26,7 +26,7 @@ from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryWorkItemRow
 from cowork.factory.records import LibraryUpdateSessionRecord, StartBoxSessionRecord, read_session_record
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.work_items import get_work_item, get_work_item_in_transaction, report_agent_step
+from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import write_transaction
 from cowork.server import create_app
 from tests.factory.test_launch_go import BEARER, DESKTOP, HANDOFF, OWNER, WINDOW, check
@@ -68,8 +68,8 @@ SKILLS_LINE = {
 }
 # Start work's line ends with its approval and its hand-off, after what it saves; PR review's has none.
 APPROVAL_LINE = {
-    "small_fix": (" Before any hand-off, open your Approve or Revise ask for the draft with ask_user, as start-work says. "
-                  "After Approve, hand off with step_done."),
+    "small_fix": (" Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
+                  "Omit next and end your turn. Cowork opens the next prompt when the person signs off."),
     "pr_review": "",
 }
 
@@ -298,25 +298,21 @@ async def test_failed_later_spawn_preserves_previous_agent_and_reopens_exact_app
         created = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "work_kind": "general"})
         assert created.status_code == 201, created.text
         receipt = created.json()
-        work = FACTORY_WORK_ITEMS_PATH + "/" + receipt["id"]
         assert (await check(client, session_id=first, ask_id=receipt["proposal_ask_id"])).status_code == 200
-        with write_transaction(db_uri=factory_home.db_uri) as db:
-            item = get_work_item_in_transaction(session=db, owner_user_id=OWNER, work_item_id=receipt["id"])
-            report_agent_step(session=db, item=item, agent_step="draft")
-        gate = await client.post(work + "/gate", headers=START, json={})
-        assert gate.status_code == 201, gate.text
-        ask = gate.json()["gate_ask_id"]
+        from tests.factory.test_handoff_answers import _gate
+
+        ask = await _gate(client, receipt["id"])
         (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
         answer = {"decision": "start", "opened_seq": card.opened_seq, "pick": PICK, "start_line": "Answer the question."}
         path = f"/api/v1/factory/asks/{ask}/answer"
         assert (await client.post(path, headers=START, json=answer)).status_code == 200
         assert (await check(client, session_id=failed, ask_id=ask, expected_opened_seq=card.opened_seq)).status_code == 200
         item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
-        assert (item.flow_step, item.agent_step, item.session_ids) == ("start_work", "draft", [first])
+        assert (item.flow_step, item.agent_step, item.session_ids) == ("start_work", "sign_off", [first])
         failure = await client.post(LAUNCH_FAILED_PATH.format(session_id=failed), headers=DESKTOP, json={"reason": "spawn_failed"})
         assert failure.status_code == 204, failure.text
         item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
-        assert (item.flow_step, item.agent_step) == ("start_work", "draft")
+        assert (item.flow_step, item.agent_step) == ("start_work", "sign_off")
         (reopened,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
         assert reopened.ask_id == ask and reopened.opened_seq > card.opened_seq
         assert reopened.proposal.start_line == answer["start_line"]
