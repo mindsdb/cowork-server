@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from tests.support.coding.service_fakes import (
@@ -1006,6 +1006,29 @@ def remote_task(tmp_path: Path, service, prompt: str = "Build remotely"):
     return created, remote
 
 
+def test_a_runtime_cannot_lease_a_remote_task_before_its_session_is_saved(tmp_path: Path, monkeypatch) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    factory = service.session_factory
+    build_settings = factory.remote_settings
+    polls: list[concurrent.futures.Future] = []
+
+    def poll_while_creating(*args, **kwargs):
+        # The run is queued by now and its session is not saved yet.
+        computer_id = service.control.store.list_runs()[0].computer_id
+        poll = executor.submit(service.remote.acquire_lease, computer_id)
+        with pytest.raises(concurrent.futures.TimeoutError):
+            poll.result(timeout=0.2)
+        polls.append(poll)
+        return build_settings(*args, **kwargs)
+
+    monkeypatch.setattr(factory, "remote_settings", poll_while_creating)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        created, _ = remote_task(tmp_path, service)
+        lease = polls[0].result(timeout=5)
+
+    assert lease.task.id == created.task_id
+
+
 def runtime_event(service, run: TaskRun, lease_id: str, seq: int, kind: str, payload: dict[str, object]) -> TaskRun:
     return service.accept_runtime_event(RuntimeEvent(
         run_id=run.id,
@@ -1692,7 +1715,7 @@ def test_factory_cancel_only_interrupts_its_original_engine_turn(tmp_path: Path,
 
     monkeypatch.setattr(coding, "_service", lambda: service)
     with pytest.raises(HTTPException) as refused:
-        coding.cancel(created.id, CancelTurnRequest(expected_turn_id="turn-1"))
+        coding.cancel(created.id, BackgroundTasks(), CancelTurnRequest(expected_turn_id="turn-1"))
     assert refused.value.status_code == 409
     assert engine.cancels == []
     assert not service._running[created.id].cancel_requested
@@ -1705,11 +1728,12 @@ def test_factory_cancel_only_interrupts_its_original_engine_turn(tmp_path: Path,
             raise RuntimeError("engine reply lost")
 
         monkeypatch.setattr(FakeSession, "cancel", interrupt_then_lose_reply)
-        with pytest.raises(HTTPException) as uncertain:
-            coding.cancel(created.id, request)
-        assert uncertain.value.status_code == 502
+        # The route answers its 502 as a response, so a background task it adds still runs.
+        uncertain = coding.cancel(created.id, BackgroundTasks(), request)
+        assert (uncertain.status_code, uncertain.body) == (
+            502, b'{"detail":"The engine cancellation could not be confirmed"}')
     else:
-        coding.cancel(created.id, request)
+        coding.cancel(created.id, BackgroundTasks(), request)
     wait_for_status(service, created.id, SessionStatus.cancelled)
     assert engine.cancels == ["turn-2"]
     assert created.id not in service._maintenance

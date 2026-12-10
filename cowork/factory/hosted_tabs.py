@@ -9,7 +9,8 @@ from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.contract import HostedTabExit, HostedTabSpawned
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
-    Failed, FailedData, Interrupted, InterruptedData, ReasonData, SessionEnded, SessionLaunchingData, SessionStarted,
+    AdapterDegraded, AdapterDegradedData, Failed, FailedData, Interrupted, InterruptedData, ReasonData, SessionEnded,
+    SessionLaunchingData, SessionStarted,
 )
 from cowork.factory.models import (
     AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation,
@@ -53,7 +54,14 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
     A launch the user ended raises ``LaunchEnded``, even for a repeat of a
     spawn already registered, so desktop main learns that it must not run
     or show the agent.
+
+    A spawn whose launch gave the agent none of Cowork's tools
+    (``cowork_tools`` ``none``) appends the launcher's ``adapter.degraded``
+    with reason ``sideload_flags`` once per launch, which names the cause on
+    the agent's row (``session_state.ToolsCause``). The tab row keeps no
+    ``cowork_tools``.
     """
+    tab_fields = spawned.model_dump(exclude={"cowork_tools"})
     published_start = False
     with write_transaction(db_uri=db_uri) as db:
         launch = _launch(db=db, session_id=session_id, expected_seq=expected_seq)
@@ -116,7 +124,7 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 return
             # An open row from a build before exit receipts has no PID after quit.
             # A restore may fill that row while preserving its persisted visibility.
-            for field, value in spawned.model_dump().items():
+            for field, value in tab_fields.items():
                 setattr(row, field, value)
             row.exit_code = None
         else:
@@ -134,7 +142,7 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 tab_open=row.tab_open if row else True,
                 # A relaunch's new process keeps the mode the last hook reported until its own hooks report one.
                 closed_at=None, exit_code=None, permission_mode=row.permission_mode if row else None,
-                **spawned.model_dump(),
+                **tab_fields,
             ))
             if receipt is not None and not legacy_restore:
                 _apply_exit(row, receipt)
@@ -146,6 +154,12 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 proposed = db.get(AskRow, go.go_proposal_ask_id) if go is not None and go.go_proposal_ask_id else go
                 if proposed is not None:
                     notify_proposer_in_transaction(session=db, row=proposed, started=picks.name)
+        if spawned.cowork_tools == "none":
+            published_start = append_in_transaction(session=db, event=AdapterDegraded(
+                user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
+                work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",
+                source_event_id=f"sideload_flags:{launch.seq}", data=AdapterDegradedData(reason="sideload_flags"),
+            )).stored or published_start
         # A hook can reach the socket before the desktop confirms the spawn, even after a /clear.
         hook_state = db.get(FactoryClaudeHookState, session_id)
         if legacy_restore:

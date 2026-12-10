@@ -82,7 +82,9 @@ def test_undo_mark_read_after_user_restores_a_version(write_report, library_api)
     path = f"{PAGES}/{page.page_id}"
     action = _request(action="mark_read", pages=[page])
     _apply(client=library_api, body=action)
-    response = library_api.post(f"{path}/versions/1/restore", headers=WINDOW, json={"base_version": 1})
+    response = library_api.post(
+        f"{path}/versions/1/restore", headers=WINDOW, json={"base_version": 1, "restore_id": str(uuid4())}
+    )
     assert response.status_code == 201, response.text
     assert library_api.get(path).json()["read_at"] is not None
     assert _undo(client=library_api, body=action)["changed_page_ids"] == [page.page_id]

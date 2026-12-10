@@ -27,9 +27,9 @@ send refused before it is made, a ``TrayReason``.
 
 import json
 import logging
+import os
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import PurePosixPath
 from typing import Literal, NamedTuple
 from uuid import uuid4
 
@@ -584,12 +584,16 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
     note_ids = [note.note_id for note in request.notes]
     if len(set(note_ids)) != len(note_ids):
         raise TrayError(code="invalid_argument")
+    # A page id is one bare name. Snyk counts a returned path leaf as a sanitizer.
+    page_id = os.path.basename(request.page_id)
+    if page_id != request.page_id:
+        raise TrayError(code="not_found")
     with read_transaction(db_uri=db_uri) as session:
-        _owned_page(session=session, owner_user_id=owner_user_id, page_id=request.page_id)
-    _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=request.page_id)
-    _check_page_for_a_send(db_uri=db_uri, page_id=request.page_id)
+        _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+    _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=page_id)
+    _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
     with write_transaction(db_uri=db_uri) as session:
-        page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=request.page_id)
+        page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         rows = _tray_notes(session=session, page=page, note_ids=note_ids)
         if any(note.resolved_version > page.head_version for note in request.notes):
             raise TrayError(code="invalid_argument")
@@ -600,7 +604,7 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
         send_id = f"snd_{uuid4().hex}"
         to_type = recipient.answer in ("idle", "working")
         message = build_message(
-            send_id=send_id, page_id=page.page_id, file_name=PurePosixPath(page.path).name,
+            send_id=send_id, page_id=page.page_id, file_name=os.path.basename(page.path),
             harness="claude_code", notes=[
                 TrayMessageNote(anchor=Anchor.model_validate(rows[note.note_id].anchor), note=rows[note.note_id].note,
                                 line=note.line)

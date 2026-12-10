@@ -14,7 +14,7 @@ import time
 from typing import Annotated, NamedTuple
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints
 from redis.exceptions import RedisError
@@ -47,7 +47,7 @@ from cowork.principal import Principal, caller_bearer, get_principal
 from cowork.schemas.responses import ResponsesRequest
 from cowork.streaming import RunHandle, TurnInProgress, registry
 from cowork.streaming.addons import MAX_ADDON_CHARS, addons
-from cowork.streaming.answers import SubmitResult, broker
+from cowork.streaming.answers import AnswerPayload, SubmitResult, broker
 from cowork.streaming.backend import get_backend
 from cowork.streaming.cancellation import cancel_disconnected_run, cancel_run, request_cancel
 from cowork.streaming.disconnect import DisconnectStreamingResponse, DisconnectWatch
@@ -56,6 +56,7 @@ from cowork.streaming.registry import claim_held_refusal
 from cowork.streaming.sse import sse_from_buffer
 from cowork.streaming.turn_claim import REDIS_CALL_SECONDS, TurnClaimUnavailable, live_holder
 from cowork.streaming.turn_index import TurnIndexEntry, TurnOwner, get_turn, list_turns
+from cowork.streaming.turn_observers import ANSWER_SOURCE_HEADER, ANSWER_SOURCE_INBOX, AnswerNote, note_answer
 from cowork.turnqueue.addons import RemoteWithdrawResult, remote_addons_ready, withdraw_remote_addon
 from cowork.turnqueue.answers import RemoteAnswerResult, submit_remote_answer
 from cowork.turnqueue.host_cards import submit_card_answer
@@ -551,13 +552,23 @@ async def _extend_turn_key_window(correlation_id: str) -> bool:
 
 
 @router.post("/answer", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
-async def answer_question(req: AnswerRequest, scope: TenantScopeDep):
+async def answer_question(
+    req: AnswerRequest,
+    scope: TenantScopeDep,
+    answer_source: str | None = Header(default=None, alias=ANSWER_SOURCE_HEADER),
+):
     """Deliver the user's answer to a question a turn is blocked on.
 
     404 mirrors /cancel: no run the caller may touch, or no such pending
-    question. 409 means somebody already answered — a second tab, or a
-    double click. The client's source of truth for what was chosen is the
+    question. 409 means the question takes no answer any more: somebody
+    already answered (a second tab, a double click), its wait timed out, or
+    anton closed it. The client's source of truth for what was chosen is the
     response.ask_user_answered event, not its own click.
+
+    ``X-Cowork-Answer-Source: inbox`` says the person answered from the
+    Inbox or the work item's page; anything else records the agent's tab.
+    An accepted in-process answer goes to the answer hooks
+    (turn_observers.note_answer) with the typed text's length, never the text.
 
     On the remote backend the question lives in a pod: the answer is queued
     in Redis for the turn's controller and the status is the pod's own
@@ -595,23 +606,19 @@ async def answer_question(req: AnswerRequest, scope: TenantScopeDep):
     if not (values or text or skipped):
         return JSONResponse(status_code=400, content={"status": "empty_answer"})
 
-    payload: dict = {}
-    if values:
-        payload["values"] = values
-    if text:
-        payload["text"] = text
-    if skipped:
-        payload["skipped"] = True
+    payload = AnswerPayload(values=tuple(values), text=text, skipped=skipped)
 
     if remote:
         if _keeps_going_past_a_limit(req.question_id, values) and not await _extend_turn_key_window(correlation_id):
             # Keep going on a key that won't last ends the turn on a model
             # 401 later; Stop here ends it now, with the time-limit summary.
-            payload = {**payload, "values": [_STOP_HERE]}
+            payload = payload.model_copy(update={"values": (_STOP_HERE,)})
+        # The pod's wire shape names only what the person gave.
+        wire = payload.model_dump(mode="json", exclude_defaults=True)
         # A card this server asked for one of its own tools is answered here;
         # the pod never heard of the question.
         card_result = await submit_card_answer(
-            correlation_id=correlation_id, question_id=req.question_id, payload=payload,
+            correlation_id=correlation_id, question_id=req.question_id, payload=wire,
         )
         if card_result is not None:
             return _answer_response(card_result)
@@ -619,11 +626,22 @@ async def answer_question(req: AnswerRequest, scope: TenantScopeDep):
             conversation_id=req.conversation_id,
             correlation_id=correlation_id,
             question_id=req.question_id,
-            payload=payload,
+            payload=wire,
         )
         return _answer_response(remote_result)
 
-    return _answer_response(broker.submit(req.conversation_id, req.question_id, payload))
+    result = broker.submit(req.conversation_id, req.question_id, payload)
+    if result is SubmitResult.ACCEPTED:
+        # No await since the submit: the elicitor resumes on a later loop
+        # pass, so the note lands before its response.ask_user_answered frame.
+        note_answer(note=AnswerNote(
+            conversation_id=req.conversation_id,
+            question_id=req.question_id,
+            answered_in="inbox" if answer_source == ANSWER_SOURCE_INBOX else "tab",
+            answer_chars=len(text) if text else None,
+            values=values,
+        ))
+    return _answer_response(result)
 
 
 # The request bound (422 past it). A message over MAX_ADDON_CHARS but under

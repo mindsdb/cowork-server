@@ -24,6 +24,9 @@ from cowork.dev_setup import run_dev_setup
 from cowork.factory.foreign_keys import ForeignKeyCheckFailed
 from cowork.factory.lineage import run_factory_migrations
 
+# These tests run the app's chain from a first start.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
+
 BEFORE_REBUILD = "a7f4c2e9d1b8"
 REBUILD = "c3a91f7e5d20"
 

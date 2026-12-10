@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,10 +16,10 @@ import pytest
 from coverage import CoverageData
 from coverage.exceptions import CoverageException
 
-from scripts.blocking_guard_evidence import sidecar
+from scripts.blocking_guard_evidence import BROAD_COHORT, sidecar
 from scripts.pytest_inventory import source_identity
 from scripts.test_inventory import Report, compare, main, preserve, read_report, summary, validate, validate_junit
-from scripts.test_shards import aggregate, latest_artifact, partition
+from scripts.test_shards import aggregate, latest_artifact, partition, read_plan, record
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -533,13 +534,14 @@ def shard_evidence(inventory_suite, monkeypatch):
     return _shard_evidence(inventory_suite, monkeypatch)
 
 
-def _shard_evidence(inventory_suite, monkeypatch, *, prepare=None):
-    """Build the shared shard probe, optionally installing a real runtime guard before collection."""
+def _shard_checkout(inventory_suite, monkeypatch, *, prepare=None):
+    """Build the shard probe's checkout and its full collection, optionally installing a real runtime guard."""
     root, run = inventory_suite
     scripts = root / "scripts"
     scripts.mkdir()
     for name in ("test_shards.py", "test_inventory.py", "pytest_inventory.py", "blocking_guard_evidence.py"):
         shutil.copyfile(_ROOT / "scripts" / name, scripts / name)
+    (scripts / "test_shard_plan.json").write_text(json.dumps({"schema_version": 1, "shards": 4, "seconds": {}}))
     package = root / "cowork"
     package.mkdir()
     (package / "__init__.py").write_text("")
@@ -592,6 +594,12 @@ def test_{name}():
     shutil.copyfile(path, collected / "inventory.json")
     if (root / "tests/_blocking_guard.py").is_file():
         shutil.copyfile(sidecar(path), sidecar(collected / "inventory.json"))
+    return root, run, inputs, Report.model_validate(collection)
+
+
+def _shard_evidence(inventory_suite, monkeypatch, *, prepare=None):
+    """Build the shared shard probe and run every shard of its plan."""
+    root, run, inputs, collection = _shard_checkout(inventory_suite, monkeypatch, prepare=prepare)
 
     def execute(index: int, attempt: int = 1, *, fail: bool = False):
         """Run the actual shard CLI with explicit producer context and optional test failure."""
@@ -615,7 +623,7 @@ def test_{name}():
         assert result.returncode == 0, result.stdout + result.stderr
     monkeypatch.setenv("GITHUB_JOB", "unit-tests")
     monkeypatch.chdir(root)
-    return root, run, inputs, Report.model_validate(collection), execute
+    return root, run, inputs, collection, execute
 
 
 def test_shards_preserve_cases_skips_and_covered_lines(inventory_suite, monkeypatch):
@@ -908,3 +916,88 @@ def test_shards_reject_unsafe_modules_and_indices(shard_evidence):
         completed, output = execute(index)
         assert completed.returncode != 0
         assert not output.exists()
+
+
+def test_partition_balances_recorded_seconds_and_estimates_unrecorded_modules(inventory_suite, monkeypatch):
+    """Recorded time decides the split; a module without a record weighs its cases at the median rate."""
+    root, _, _, collection = _shard_checkout(inventory_suite, monkeypatch)
+    monkeypatch.chdir(root)
+    plan = root / "scripts/test_shard_plan.json"
+    left, right, third, fourth, skip = (f"tests/test_{name}.py" for name in ("left é", "right", "third", "fourth", "skip"))
+    plan.write_text(json.dumps({"schema_version": 1, "shards": 2, "seconds": {}}))
+    assert partition(collection) == [[fourth, left, skip], [right, third]]
+    # Rates per case: left 50, right 5, third 60, so the unrecorded fourth weighs 1 case x 50 s.
+    # A recorded module that is no longer collected changes nothing and never runs.
+    plan.write_text(json.dumps({"schema_version": 1, "shards": 2, "seconds": {
+        left: 100, right: 10, third: 60.0, "tests/test_gone.py": 999}}))
+    # The case-free skip module ties on time and joins the shard with fewer cases.
+    assert partition(collection) == [[left, right], [fourth, skip, third]]
+    plan.write_text(json.dumps({"schema_version": 1, "shards": 5, "seconds": {}}))
+    with pytest.raises(ValueError, match="Every shard requires executable cases"):
+        partition(collection)
+    for invalid in ({"schema_version": 1, "shards": 0, "seconds": {}},
+                    {"schema_version": 1, "shards": 2, "seconds": {left: -1}},
+                    {"schema_version": 1, "shards": 2, "seconds": {left: "1"}},
+                    {"schema_version": 2, "shards": 2, "seconds": {}},
+                    {"schema_version": 1, "shards": 2}):
+        plan.write_text(json.dumps(invalid))
+        with pytest.raises(ValueError, match="Invalid shard plan"):
+            partition(collection)
+    plan.write_text("NaN")
+    with pytest.raises(ValueError, match="Invalid shard plan"):
+        partition(collection)
+    plan.unlink()
+    with pytest.raises(ValueError, match="Missing shard plan"):
+        partition(collection)
+
+
+def test_record_keeps_the_shard_count_and_sums_each_modules_newest_phase_time(shard_evidence, monkeypatch):
+    """Recording reads every shard's newest attempt, refuses mixed partitions, and leaves the split rule intact."""
+    root, _, inputs, collection, execute = shard_evidence
+    completed, _ = execute(1, 2)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    expected = {}
+    for index in range(4):
+        attempt = 2 if index == 1 else 1
+        report = read_report(inputs / f"test-inventory-broad-shard-{index}-1234-{attempt}/inventory.json")
+        modules = {case.nodeid: case.module for case in report.collection.items}
+        for phase in report.phases:
+            expected[modules[phase.nodeid]] = expected.get(modules[phase.nodeid], 0.0) + phase.duration
+    plan = record(inputs)
+    assert plan == read_plan()
+    assert plan.shards == 4
+    assert plan.seconds == {name: round(seconds, 2) for name, seconds in sorted(expected.items())}
+    assert set(plan.seconds) == {case.module for case in collection.collection.items}
+    assert sorted(name for group in partition(collection) for name in group) == sorted(
+        {case.module for case in collection.collection.items} | {"tests/test_skip.py"})
+    shutil.copytree(inputs / "test-inventory-broad-shard-0-1234-1", inputs / "test-inventory-broad-shard-0-5678-1")
+    with pytest.raises(ValueError, match="more than one workflow run"):
+        record(inputs)
+    shutil.rmtree(inputs / "test-inventory-broad-shard-0-5678-1")
+    duplicate = inputs / "test-inventory-broad-shard-2-1234-1/inventory.json"
+    raw = json.loads(duplicate.read_bytes())
+    raw["cohort"] = "broad-shard-3"
+    shutil.copytree(duplicate.parent, inputs / "test-inventory-broad-shard-3-1234-2")
+    (inputs / "test-inventory-broad-shard-3-1234-2/inventory.json").write_text(json.dumps(raw))
+    shutil.copytree(inputs / "test-inventory-broad-shard-3-1234-2", inputs / "test-inventory-broad-shard-2-1234-2")
+    raw["cohort"] = "broad-shard-2"
+    (inputs / "test-inventory-broad-shard-2-1234-2/inventory.json").write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="recorded by two shards"):
+        record(inputs)
+    with pytest.raises(ValueError, match="Missing required artifact"):
+        record(root.parent / "plugins")
+
+
+def test_ci_runs_and_requires_every_planned_shard():
+    """The workflow matrix and the release PR's reused groups list exactly the plan's shards."""
+    import yaml
+
+    plan = json.loads((_ROOT / "scripts/test_shard_plan.json").read_text())
+    workflow = yaml.safe_load((_ROOT / ".github/workflows/tests-unit.yml").read_text())
+    matrix = workflow["jobs"]["unit-test-shards"]["strategy"]["matrix"]["include"]
+    assert matrix == [{"shard": index, "number": index + 1} for index in range(plan["shards"])]
+    deploy = (_ROOT / ".github/workflows/dev-build-deploy.yml").read_text()
+    groups = sorted(int(number) for number in re.findall(r"'unit-tests / unit-test-shards-(\d+)'", deploy))
+    assert groups == list(range(1, plan["shards"] + 1))
+    assert all(BROAD_COHORT.fullmatch(f"broad-shard-{index}") for index in range(plan["shards"]))
+    assert not any(BROAD_COHORT.fullmatch(name) for name in ("broad-shard-", "broad-shard-01", "broad-shard-1x", "guard"))

@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Iterable
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
+from typing import NamedTuple
 
 from cowork.coding.commands import CommandIntent
 from cowork.coding.connector_capabilities import ConnectorCapability
@@ -50,6 +51,17 @@ FOLDER_BEING_UPDATED = "Another task is changing files in this folder. Try again
 
 class FolderBusy(RuntimeError):
     """Another task holds a folder this task would work in; the message says which kind of hold."""
+
+
+class StoppedTurn(NamedTuple):
+    """What a Stop left: the task as it read after the Stop, and whether the turn ended under the Stop's reservation."""
+
+    session: CodingSession
+    #: Only a Stop that names its engine turn holds the task until the engine confirms the interrupt. True when the
+    #: turn ended under that reservation and no app shutdown ended it. The reservation refused the mode change a
+    #: Factory writer's turn end makes, so the cancel route reconciles the writer after its response
+    #: (``cowork.api.v1.endpoints.coding.cancel``).
+    turn_ended_under_stop: bool
 
 
 def _overlaps(left: Iterable[Path], right: Iterable[Path]) -> bool:
@@ -385,7 +397,8 @@ class CodingTurnOperations:
         a new task's first turn.
         """
         self._refuse_deleted_engine_thread(session_id)
-        intent = self._validated_command_intent(self.get_session(session_id), prompt, attachments)
+        requested = self.get_session(session_id)
+        intent = self._validated_command_intent(requested, prompt, attachments)
         # Reject invalid commands before rebuilding a released workspace.
         self.ensure_workspace(session_id, reserved=maintenance_reserved)
         if intent.runs_immediately:
@@ -396,6 +409,10 @@ class CodingTurnOperations:
                 "Wait for the active turn to finish before running this command",
             ):
                 return self.commands.run_immediate(session_id, intent, prompt, credentials, announced=announced)
+        if not announced:
+            # A new task's first turn has no plan to hold yet, and its starter can hold self._lock, under which the
+            # hold must not take the session lock.
+            self._hold_factory_plan_at_start(session=requested, maintenance_reserved=maintenance_reserved)
         with self._lock:
             session = self.get_session(session_id)
             if session_id in self._maintenance and not maintenance_reserved:
@@ -464,6 +481,38 @@ class CodingTurnOperations:
                 )
                 raise RuntimeError(message) from exc
         return response
+
+    def _hold_factory_plan_at_start(self, *, session: CodingSession, maintenance_reserved: bool) -> None:
+        """Move a Factory writer's task back to plan before its turn starts while its newest Plan ask holds the build
+        (cowork.factory.engine_plan_go.plan_holds_build), so the turn runs read-only.
+
+        The end of each turn holds a plan the writer revised after its go (TurnExecutor.execute), but another
+        reservation or a shared-folder conflict refuses that hold, and its refusal is only logged. This start holds
+        it instead. The go's own mode turn passes: its send claims the go before it submits, so the plan no longer
+        holds. Closing the runtime ends the task's terminals, as the turn end's hold does
+        (CodingPlanningOperations.return_to_plan). Only the Factory read below runs for a Code task that no Factory
+        writer owns, and Code writes no Factory row while it holds its locks (cowork.factory.engine_branch_use).
+        """
+        if self.factory_db_uri is None or session.task_mode != "build":
+            return
+        from cowork.factory.engine_plan_go import plan_holds_build
+
+        if not plan_holds_build(db_uri=self.factory_db_uri, session_id=session.id):
+            return
+        with self.runtimes.session_lock(session.id):
+            # Read again under the lock the go's mode turn holds while it moves the task to build, so a build turn
+            # the go started since keeps its mode.
+            if not plan_holds_build(db_uri=self.factory_db_uri, session_id=session.id):
+                return
+            with self._lock:
+                if (session.id in self._running or (session.id in self._maintenance and not maintenance_reserved)
+                        or self.get_session(session.id).task_mode != "build"):
+                    # The start refuses a task that runs a turn or another operation holds, and a task already in
+                    # plan keeps its runtime.
+                    return
+                self.store.update_session(session.id, lambda current: setattr(current, "task_mode", "plan"))
+            # A turn that starts now opens its runtime under this lock, after the close, so it opens in plan.
+            self.runtimes.close_locked(session.id)
 
     def _validated_command_intent(
         self,
@@ -831,7 +880,9 @@ class CodingTurnOperations:
         if head != instruction_id:
             raise StateConflict("That queued instruction is no longer next in the queue")
 
-    def cancel(self, session_id: str, *, expected_turn_id: str | None = None) -> CodingSession:
+    def cancel(self, session_id: str, *, expected_turn_id: str | None = None) -> StoppedTurn:
+        """Stop the task's running turn. With ``expected_turn_id``, the engine turn the caller shows, the Stop holds
+        the task until the engine confirms the interrupt, and reports whether the turn ended under that hold."""
         session = self.get_session(session_id)
         if self._is_remote(session):
             if expected_turn_id is not None:
@@ -847,7 +898,7 @@ class CodingTurnOperations:
                 {},
                 f"cancel-{run.epoch}-{run.last_event_seq}",
             )
-            return session
+            return StoppedTurn(session=session, turn_ended_under_stop=False)
         engine: EngineSession | None = None
         turn_id = ""
         with self._lock:
@@ -856,7 +907,7 @@ class CodingTurnOperations:
                 if running is None or running.turn_id != expected_turn_id or running.engine is None:
                     raise StateConflict("The expected engine turn is no longer active")
                 if running.cancel_requested:
-                    return session
+                    return StoppedTurn(session=session, turn_ended_under_stop=False)
                 if session_id in self._maintenance:
                     raise StateConflict("This coding task is being updated")
                 # The brokers release input by session. Keep a successor out until
@@ -869,17 +920,28 @@ class CodingTurnOperations:
                 engine = running.engine
                 turn_id = running.turn_id
             preparing = running.preparing
+        turn_ended_under_stop = False
+        unconfirmed: Exception | None = None
         try:
             self._cancel_local_turn(session_id, preparing, engine, turn_id)
-            return self.get_session(session_id)
+            stopped = self.get_session(session_id)
         except Exception as exc:
-            if expected_turn_id is not None:
-                raise UnconfirmedCancellation("The engine cancellation could not be confirmed") from exc
-            raise
+            if expected_turn_id is None:
+                raise
+            # Raised once the reservation is released below, so the error carries what the turn did under it.
+            unconfirmed = exc
         finally:
             if expected_turn_id is not None:
                 with self._lock:
                     self._maintenance.discard(session_id)
+                    # An app shutdown closes Code under the turn, so a turn it ended leaves a Factory writer's plan as
+                    # it is, as the turn's own end does (TurnExecutor.execute). prepare_shutdown marks this reservation,
+                    # and the sweep after the desktop's next MindsHub credential push holds or sends the plan.
+                    turn_ended_under_stop = session_id not in self._running and not running.interruption_requested
+        if unconfirmed is not None:
+            raise UnconfirmedCancellation("The engine cancellation could not be confirmed",
+                                          turn_ended_under_stop=turn_ended_under_stop) from unconfirmed
+        return StoppedTurn(session=stopped, turn_ended_under_stop=turn_ended_under_stop)
 
     def _cancel_local_turn(self, session_id: str, preparing: bool, engine: EngineSession | None, turn_id: str) -> None:
         # Release questions and approvals before asking the engine to stop.

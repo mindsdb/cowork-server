@@ -32,7 +32,7 @@ HandoffDecision = Literal["start", "not_now", "sign_off", "send_back", "rerun"]
 
 
 class FactoryPlanAnswer(BaseModel):
-    """Approve the parts displayed on this Factory Build plan opening."""
+    """Approve the plan, and any parts, displayed on this Factory Plan ask's opening."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -222,7 +222,12 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
     _check_subject(session=session, row=row, handoff=handoff, item=item)
 
     if handoff.kind == "plan":
-        if row.source != "sidecar" or handoff.flow_agent != "build" or not row.parts:
+        # The sidecar opens a Plan ask for a Build plan with parts, and for any Codex · MindsHub writer's plan
+        # (cowork.factory.handoffs._engine_plan).
+        if row.source != "sidecar" or not (
+            handoff.flow_agent == "build" and row.parts
+            or row.harness == "codex_engine" and handoff.flow_agent in handoffs.PLAN_STEPS
+        ):
             raise _invalid_answer()
         approval = FactoryPlanAnswer.model_validate(body)
         if row.opened_seq != approval.opened_seq:

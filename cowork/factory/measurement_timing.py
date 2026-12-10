@@ -22,7 +22,8 @@ Background = Callable[[Session, str, float], None]
 
 SETTLE_DELAY = timedelta(seconds=30)
 _TURN_SOURCES = {"hook": "hook", "engine": "engine", "anton_stream": "anton", "agent_view": "agent_view"}
-_ASK_EVENTS = {"ask.opened", "ask.answered", "ask.expired", "ask.withdrawn"}
+# A delivered answer ends the agent's wait before the ask itself closes, unless its Terminal still asks.
+_ASK_EVENTS = {"ask.opened", "ask.sent", "ask.returned", "ask.answered", "ask.expired", "ask.withdrawn"}
 
 def _record_ask(session: Session, session_id: str, kind: str, ask_id: str, ask_kind: str | None, at: datetime) -> bool:
     if kind == "ask.opened" and ask_kind in NONBLOCKING_ASK_KINDS:
@@ -33,6 +34,8 @@ def _record_ask(session: Session, session_id: str, kind: str, ask_id: str, ask_k
         session.add(window)
     if kind == "ask.opened":
         window.began_at = min(at, window.began_at or at)
+    elif kind == "ask.returned":
+        window.resolved_at = None
     else:
         window.resolved_at = min(at, window.resolved_at or at)
     return True

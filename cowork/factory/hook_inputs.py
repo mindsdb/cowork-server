@@ -19,6 +19,8 @@ class HookInput(BaseModel):
     # This is the harness conversation ID. The hooks token supplies Cowork's
     # session identity even when /clear or /resume changes this field.
     session_id: str
+    #: Where Claude Code keeps this conversation (cowork.factory.claude_transcript).
+    transcript_path: str | None = None
     cwd: str | None = None
     permission_mode: str | None = None
     prompt_id: str | None = None

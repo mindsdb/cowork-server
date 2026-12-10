@@ -335,7 +335,7 @@ async def test_not_now_closes_the_proposal_with_no_go(api, factory_home, factory
 def _spawned(session_id: str) -> dict:
     return {
         "harness_session_id": session_id, "pid": 4242, "cwd": "/work/wt", "worktree": None, "extra_dirs": [],
-        "resume_effort": None, "permission_pick": None,
+        "resume_effort": None, "permission_pick": None, "cowork_tools": "flags",
     }
 
 

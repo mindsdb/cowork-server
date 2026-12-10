@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 from datetime import UTC, datetime
+import os
 from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID, uuid4
@@ -14,7 +15,7 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.attachment_files import (
     directory_identity, entry_stat, project_directory, publish_attachment, remove_stage, stage_upload, valid_attachment_name,
 )
-from cowork.factory.library import LibraryError, _new_page, _save_version, publish_pending_page
+from cowork.factory.library import LibraryError, _new_page, _save_version, page_key, publish_pending_page
 from cowork.factory.library_contracts import (
     LibraryAttachment, PageActor, PageWriteResult, SourcePageCreate, SourceProjectFile, SourceText, SourceThread,
 )
@@ -81,8 +82,16 @@ def attachment_available(*, db_uri: str, project_id: UUID, name: str) -> bool:
     name = valid_attachment_name(name=name)
     with read_transaction(db_uri=db_uri) as session:
         project = _selected_project(session=session, project_id=project_id)
+        # valid_attachment_name already holds the name to one bare child. CodeQL
+        # counts only a normalized prefix check as a path guard, and Snyk only a
+        # returned ``basename``. ``normpath`` keeps a trailing dot, which
+        # Windows' ``abspath`` would strip.
+        folder = os.path.normpath(project.path)
+        entry = os.path.normpath(os.path.join(folder, name))
+        if not entry.startswith(folder + os.sep):
+            raise LibraryError("invalid_attachment_name")
         with project_directory(path=Path(project.path)) as root:
-            return entry_stat(root=root, name=name) is None
+            return entry_stat(root=root, name=os.path.basename(entry)) is None
 
 
 def _project(*, session: Session, intent: LibrarySourceRequestRow) -> Project:
@@ -108,7 +117,7 @@ def _save(*, session: Session, intent: LibrarySourceRequestRow, body: bytes) -> 
 
 
 def _result(*, db_uri: str, page_id: str, created: bool) -> PageWriteResult:
-    publish_pending_page(db_uri=db_uri, page_id=page_id)
+    publish_pending_page(db_uri=db_uri, page_id=page_key(page_id))
     if created:
         notifier_for(db_uri=db_uri).publish_state_change()
     return PageWriteResult(page_id=page_id, version=1, concurrent_with=None)

@@ -299,7 +299,7 @@ async def test_a_users_exporter_leaves_the_agent_on_generic_fallback(sidecar, fa
     seq = last_launch_state(db_uri=factory_home.db_uri, session_id=other)[0].seq
     record_spawned(db_uri=factory_home.db_uri, session_id=other, expected_seq=seq, spawned=HostedTabSpawned(
         harness_session_id=CONVERSATION, pid=PID, cwd="/test/project", worktree=None, extra_dirs=[],
-        resume_effort=None, permission_pick=None,
+        resume_effort=None, permission_pick=None, cowork_tools="flags",
     ))
     async with sidecar() as server:
         await _register(server=server, session=other)

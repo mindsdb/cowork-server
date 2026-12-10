@@ -4,7 +4,7 @@ import uuid
 from enum import Enum
 from uuid import UUID
 
-from pydantic import BaseModel, Field, StrictBool, StringConstraints, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_serializer, model_validator
 
 from cowork.schemas.connectors import DisabledConnection
 from cowork.schemas.figure_sources import FigureSources
@@ -34,6 +34,34 @@ class Role(str, Enum):
     thought_tool_call_message = "thought.tool_call.message"
     # A tool's result the UI renders itself: generate_image's, shown inline.
     thought_tool_call_result = "thought.tool_call.result"
+
+
+class AskUserOption(BaseModel):
+    """One option of a ``response.ask_user`` question."""
+
+    model_config = ConfigDict(frozen=True)
+
+    value: str
+    label: str
+    detail: str | None = None
+
+
+class AskUserQuestion(BaseModel):
+    """The question a ``response.ask_user`` event carries, which the turn waits
+    on. The Anton stream formatter writes the event from it, and Factory's
+    capture reads the event through it (``cowork.factory.anton_capture.AntonAskUser``)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    question_id: str
+    prompt: str
+    #: An approval card's change in one line, which a scheduled run's record
+    #: names when nobody approved it. Left out when empty.
+    summary: str = Field(default="", exclude_if=lambda value: not value)
+    select: str = "one"
+    allow_custom: bool = True
+    timeout_s: int | None = None
+    options: list[AskUserOption] = Field(default_factory=list)
 
 
 class ContentType(str, Enum):
