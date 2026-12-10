@@ -7,6 +7,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlmodel import select
 
 from cowork.factory.contract import (
     ERROR_CODE_HEADER,
@@ -19,7 +20,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.hosted_tabs import record_exit
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactoryHostedTab, LibraryTrayNoteRow, LibraryTraySendRow
+from cowork.factory.models import FactoryEventRow, FactoryHostedTab, LibraryTrayNoteRow, LibraryTraySendRow
 from cowork.factory.records import read_interventions
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.tray_setup import (
@@ -176,12 +177,14 @@ def test_a_release_while_the_writer_still_takes_no_text_keeps_the_send_queued(
 
 @pytest.mark.parametrize(("state", "delivered", "writer_state"), [
     ("starting", "to_type", "working"),
-    ("interrupted", "to_type", "working"),
     ("idle", "to_type", "idle"),
     # Cowork never answers a dialog for the user, so Send now stays off.
     ("needs_you", "queued", None),
+    # Nor does it type into a writer that waits for Resume.
+    ("interrupted", "queued", None),
+    ("failed", "queued", None),
 ])
-def test_send_now_types_through_any_hold_but_a_dialog(
+def test_send_now_types_through_no_input_state_but_not_a_dialog_or_a_resume_wait(
     *, factory_home, library_api, page, writer, state, delivered, writer_state,
 ):
     send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page)["send_id"]
@@ -291,6 +294,44 @@ def test_a_queued_report_of_stopped_holds_a_sending_send_and_changes_a_queued_se
     assert (changed.status_code, changed.json()["state"], changed.json()["reason"]) == (200, "queued", "stopped")
     assert tray_events(db_uri=factory_home.db_uri)[-1] == (queued_id, "queued", "stopped", "window")
     assert tray_notes(client=library_api, page_id=page) == []
+
+
+@pytest.mark.parametrize("reason", ["input_not_clear", "unsent_text", "not_delivered"])
+def test_a_queued_report_after_keys_returns_a_sending_send_with_its_reason(
+    *, factory_home, library_api, page, writer, reason,
+):
+    """Cowork's typing stopped after its first key, so the writer's input may
+    hold part of the message: the send comes back rather than wait."""
+    answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    assert answer["delivered"] == "to_type"
+    body = {"result": "queued", "reason": reason, "after_keys": True}
+    report = _report(client=library_api, send_id=answer["send_id"], body=body)
+    assert (report.status_code, report.json()["state"], report.json()["reason"]) == (200, "returned", reason)
+    assert len(tray_notes(client=library_api, page_id=page)) == 1
+    stored = _stored(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.delivery_result, stored.delivery_reason) == ("queued", reason)
+    # The same report again answers the send as it stands.
+    again = _report(client=library_api, send_id=answer["send_id"], body=body)
+    assert (again.status_code, again.json()["state"], again.json()["reason"]) == (200, "returned", reason)
+
+
+def test_a_queued_report_after_keys_returns_a_queued_send(*, factory_home, library_api, page, writer):
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page)["send_id"]
+    body = {"result": "queued", "reason": "input_not_clear", "after_keys": True}
+    report = _report(client=library_api, send_id=send_id, body=body)
+    assert (report.json()["state"], report.json()["reason"], report.json()["closed"]) == (
+        "returned", "input_not_clear", True,
+    )
+    assert len(tray_notes(client=library_api, page_id=page)) == 1
+
+
+def test_after_keys_comes_only_with_a_queued_report(*, factory_home, library_api, page, writer):
+    answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    for body in ({**written(), "after_keys": True}, {"result": "tab_gone", "after_keys": True}):
+        refused = _report(client=library_api, send_id=answer["send_id"], body=body)
+        assert (refused.status_code, refused.json()) == (422, {"detail": "invalid_argument"}), body
+        assert refused.headers[ERROR_CODE_HEADER] == "invalid_argument"
+    assert _stored(factory_home=factory_home, send_id=answer["send_id"]).state == "sending"
 
 
 def test_a_send_desktop_main_held_waits_until_a_release_moves_it_to_typing(
@@ -475,14 +516,23 @@ def _stop_tab(*, factory_home) -> None:
         session.add(tab)
 
 
+@pytest.mark.parametrize("send_state", ["queued", "sending"])
 @pytest.mark.parametrize("writer_at_quit", ["idle", "in_a_turn", "stopped"])
-def test_every_quit_returns_each_queued_send_with_restarted(*, factory_home, library_api, page, writer_at_quit):
+def test_every_quit_returns_each_unwritten_send_with_restarted(
+    *, factory_home, library_api, page, writer_at_quit, send_state,
+):
+    """A queued send, and one a release moved to ``sending`` when the quit
+    came before desktop main reported its typing, both come back at once."""
     seq = ready_writer(db_uri=factory_home.db_uri)
     if writer_at_quit == "in_a_turn":
         capability = hook_capability(db_uri=factory_home.db_uri, seq=seq)
         hook(capability=capability, kind="SessionStart", source="startup")
         hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1")
     held = _queued(factory_home=factory_home, library_api=library_api, page_id=page)
+    if send_state == "sending":
+        set_state(db_uri=factory_home.db_uri, state="working" if writer_at_quit == "in_a_turn" else "idle")
+        assert release(client=library_api, send_id=held["send_id"]).json()["delivered"] == "to_type"
+        assert _stored(factory_home=factory_home, send_id=held["send_id"]).state == "sending"
     if writer_at_quit == "stopped":
         _stop_tab(factory_home=factory_home)
     record_exit(db_uri=factory_home.db_uri, session_id=WRITER, exited=HostedTabExit(quitting=True, pid=4242))
@@ -530,13 +580,61 @@ def test_send_now_counts_one_redirect_on_the_sends_first_written_report(
     assert _redirects(factory_home=factory_home) == ([("redirect", "window")] if send_now else [])
 
 
+def _turn_index(*, factory_home, prompt_id: str) -> int:
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        started = session.exec(select(FactoryEventRow).where(
+            FactoryEventRow.kind == "turn.started", FactoryEventRow.prompt_id == prompt_id,
+        )).one()
+    return started.data["turn_index"]
+
+
+def _redirect_turns(*, factory_home) -> list[int | None]:
+    return [
+        intervention.turn_index for intervention in read_interventions(db_uri=factory_home.db_uri, session_id=WRITER)
+        if intervention.kind == "redirect"
+    ]
+
+
+def test_send_now_counts_one_redirect_on_a_writer_whose_last_turn_ended(*, factory_home, library_api, page):
+    """WaitingOutside: the writer's turn ended and it waits for the user.
+    A Send now still counts, on that ended turn."""
+    seq = recorded_writer(db_uri=factory_home.db_uri)
+    capability = hook_capability(db_uri=factory_home.db_uri, seq=seq)
+    start = datetime.now(UTC) - timedelta(seconds=30)
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1", received_at=start)
+    hook(capability=capability, kind="Stop", last_assistant_message="Done.", prompt_id="p-1",
+         received_at=start + timedelta(seconds=5))
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page, state="starting")["send_id"]
+    assert release(client=library_api, send_id=send_id, send_now=True).json()["delivered"] == "to_type"
+    body = {**written(entered_at=start + timedelta(seconds=10)), "send_now": True}
+    assert _report(client=library_api, send_id=send_id, body=body).status_code == 200
+    # The same report again counts nothing more.
+    assert _report(client=library_api, send_id=send_id, body=body).status_code == 200
+    assert _redirect_turns(factory_home=factory_home) == [_turn_index(factory_home=factory_home, prompt_id="p-1")]
+    assert _redirects(factory_home=factory_home) == [("redirect", "window")]
+
+
+def test_send_now_before_the_writers_first_turn_counts_on_no_turn(*, factory_home, library_api, page):
+    recorded_writer(db_uri=factory_home.db_uri)
+    answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    body = {**written(), "send_now": True}
+    assert _report(client=library_api, send_id=answer["send_id"], body=body).status_code == 200
+    assert _redirect_turns(factory_home=factory_home) == [None]
+
+
+def test_without_a_session_record_a_send_now_counts_nothing(*, factory_home, library_api, page, writer):
+    answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    assert _report(client=library_api, send_id=answer["send_id"], body={**written(), "send_now": True}).status_code == 200
+    assert _redirects(factory_home=factory_home) == []
+
+
 def test_a_send_now_count_that_fails_leaves_the_written_report(*, factory_home, library_api, page, monkeypatch, caplog):
     from cowork.factory import tray
 
     def failing(**_kwargs):
         raise RuntimeError("store busy")
 
-    monkeypatch.setattr(tray, "record_redirect", failing)
+    monkeypatch.setattr(tray, "record_send_now", failing)
     seq = recorded_writer(db_uri=factory_home.db_uri)
     capability = hook_capability(db_uri=factory_home.db_uri, seq=seq)
     hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1")

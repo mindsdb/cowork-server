@@ -145,7 +145,7 @@ def test_the_tray_literals_and_bodies():
     ]
     assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
     assert sorted(tray_contracts.TrayDelivery.model_fields) == [
-        "at", "entered_at", "evidence", "reason", "result", "send_now",
+        "after_keys", "at", "entered_at", "evidence", "reason", "result", "send_now",
     ]
     assert sorted(tray_contracts.TrayRelease.model_fields) == ["screen", "send_now"]
     assert sorted(tray_contracts.TrayNotesEdit.model_fields) == ["notes"]
@@ -231,12 +231,15 @@ def test_the_tray_literals_and_bodies():
 
 def test_the_queue_s_tray_bodies():
     """A removed report names why desktop main took the send out of its
-    queue, a queued one keeps desktop main's queued reasons, and Send now
-    rides only a written report."""
+    queue, a queued one keeps desktop main's queued reasons, Send now rides
+    only a written report, and ``after_keys`` only a queued one."""
     for reason in get_args(tray_contracts.TrayRemovedReason):
         assert tray_contracts.TrayDelivery.model_validate({"result": "removed", "reason": reason}).reason == reason
     for reason in get_args(tray_contracts.TrayQueuedReason):
         assert tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": reason}).reason == reason
+    after_keys = {"result": "queued", "reason": "input_not_clear", "after_keys": True}
+    assert tray_contracts.TrayDelivery.model_validate(after_keys).after_keys is True
+    assert tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": "unsent_text"}).after_keys is False
     for refused in (
         {"result": "removed"},
         {"result": "removed", "reason": "unsent_text"},
@@ -244,6 +247,9 @@ def test_the_queue_s_tray_bodies():
         {"result": "tab_gone", "reason": "restarted"},
         {"result": "queued", "reason": "unsent_text", "send_now": True},
         {"result": "removed", "reason": "restarted", "send_now": True},
+        {"result": "written", "entered_at": "2026-12-06T09:00:04.900Z", "after_keys": True},
+        {"result": "removed", "reason": "restarted", "after_keys": True},
+        {"result": "tab_gone", "after_keys": True},
     ):
         with pytest.raises(ValidationError):
             tray_contracts.TrayDelivery.model_validate(refused)

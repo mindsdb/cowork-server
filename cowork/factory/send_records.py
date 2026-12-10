@@ -87,13 +87,13 @@ def write_send_record(
     ``to_type`` with the typing reads and keeps that ``writer_state`` on the
     record; ``needs_you``, ``no_input_state`` or ``stopped`` answers
     ``queued`` with that reason on the record. With ``send_now``,
-    ``no_input_state`` and ``stopped`` answer ``to_type`` as a working
-    writer's. A writer whose terminal is gone moves the record to
+    ``no_input_state`` answers ``to_type`` as a working writer's, and
+    ``needs_you`` and ``stopped`` still hold. A writer whose terminal is gone moves the record to
     ``tab_gone``, with no ``delivered``. ``written`` keeps the text's SHA-256
     and length, the ``writer_state`` of the last answer and Cowork's Enter as
     ``written_at``, a time from the future read as now; with ``send_now`` it
-    counts one ``redirect`` after the write commits
-    (``tray.count_send_now``). ``tab_gone`` and ``removed`` close the record.
+    counts one ``redirect`` on the writer's latest turn, running or ended,
+    after the write commits (``tray.count_send_now``). ``tab_gone`` and ``removed`` close the record.
     Each of these drops the text.
 
     A record no longer ``queued`` answers as it stands to a write that

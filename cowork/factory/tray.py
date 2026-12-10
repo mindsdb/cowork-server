@@ -62,7 +62,7 @@ from cowork.factory.models import (
     LibraryTraySendRow,
 )
 from cowork.factory.notifier import notifier_for
-from cowork.factory.records import record_redirect
+from cowork.factory.records import record_send_now
 from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection, SessionState
 from cowork.factory.tray_contracts import (
@@ -126,8 +126,10 @@ WriterAnswer = Literal["idle", "working", "needs_you", "no_input_state", "stoppe
 
 #: The answers that hold a send in desktop main's queue.
 _HOLD_ANSWERS: frozenset[WriterAnswer] = frozenset({"needs_you", "no_input_state", "stopped"})
-#: The answers a Send now types through anyway, as a working writer's.
-_SEND_NOW_ANSWERS: frozenset[WriterAnswer] = frozenset({"no_input_state", "stopped"})
+#: The answers a Send now types through anyway, as a working writer's. A
+#: writer that waits for Resume (``stopped``) or on the user (``needs_you``)
+#: keeps the send queued.
+_SEND_NOW_ANSWERS: frozenset[WriterAnswer] = frozenset({"no_input_state"})
 #: The reasons of a ``queued`` delivery report that hold the send in desktop
 #: main's queue; the report's other reasons return it.
 _HOLD_REASONS: frozenset[str] = frozenset(get_args(TrayHoldReason))
@@ -797,14 +799,15 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
     the send's own or its latest release's, makes it ``typed`` or
     ``next_step``. A queued report whose reason is a ``TrayHoldReason`` holds
     a ``sending`` send that desktop main typed nothing of in its queue, as
-    ``queued``. A queued report of any other reason, and tab_gone, return
-    the send, and its notes go back to the tray.
+    ``queued``. A queued report of any other reason, one with ``after_keys``
+    (Cowork's typing stopped after its first key) whatever its reason, and
+    tab_gone, return the send, and its notes go back to the tray.
     A ``written`` send carries its notes to the writer, so it closes for good
     each returned send of the same writer that may still read and carries
     one of them (``close_carried_returns``). A ``written`` report with
     ``send_now`` counts the user's Send now as one ``redirect`` the first
     time a written report is taken for the send, after the report commits
-    (``_count_send_now``).
+    (``count_send_now``), whatever the writer's turn.
 
     A ``queued`` send typed nothing and has no delivery result while it
     waits (``_deliver_queued``): a queued report with a hold reason changes
@@ -887,7 +890,8 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
         held_by_prompt = send.reading_turn_index is not None
         if not held_by_prompt and not taken_back and send.state != "sending":
             raise TrayError(code="delivery_conflict")
-        if delivery.result == "queued" and reason in _HOLD_REASONS and send.state == "sending" and not held_by_prompt:
+        if (delivery.result == "queued" and reason in _HOLD_REASONS and not delivery.after_keys
+                and send.state == "sending" and not held_by_prompt):
             # Desktop main's own check held the send before its first key,
             # so the send waits in its queue for the next release.
             send.state = "queued"
@@ -934,15 +938,16 @@ def _deliver_queued(*, send: LibraryTraySendRow, delivery: TrayDelivery, reason:
     """A report on a send that waits in desktop main's queue, which typed
     nothing and has no delivery result yet. A queued report whose reason is
     a ``TrayHoldReason`` changes the send's reason, and is a change only when
-    the reason changed. ``tab_gone``, ``removed`` and a queued report of any
-    other reason return the send with that reason, which closes it for good,
+    the reason changed. ``tab_gone``, ``removed``, a queued report of any
+    other reason and one with ``after_keys`` return the send with that
+    reason, which closes it for good,
     and its notes come back to the tray. ``written`` comes only after a
     release moved the send to ``sending``, so it is refused here. Whether the
     send changed."""
     if delivery.result == "written":
         raise TrayError(code="delivery_conflict")
     assert reason is not None
-    if delivery.result == "queued" and reason in _HOLD_REASONS:
+    if delivery.result == "queued" and reason in _HOLD_REASONS and not delivery.after_keys:
         if send.reason == reason:
             return False
         send.reason = reason
@@ -955,12 +960,12 @@ def _deliver_queued(*, send: LibraryTraySendRow, delivery: TrayDelivery, reason:
 
 def count_send_now(*, db_uri: str, session_id: str, at: datetime) -> None:
     """Count the user's Send now that typed into ``session_id``'s tab at
-    ``at`` as one ``redirect`` (``records.record_redirect``), after the
-    report it rides on committed. It counts only while the session has a
-    record and was Working at ``at``. A count that fails is logged, and the
-    report stands."""
+    ``at`` as one ``redirect`` (``records.record_send_now``), after the
+    report it rides on committed. It counts on the session's latest turn,
+    running or ended, while the session has a record. A count that fails
+    is logged, and the report stands."""
     try:
-        record_redirect(db_uri=db_uri, session_id=session_id, at=at, source="window")
+        record_send_now(db_uri=db_uri, session_id=session_id, at=at)
     except Exception:
         logger.exception(
             "Could not count a Send now as a redirect",
@@ -980,8 +985,9 @@ def release_send(*, db_uri: str, owner_user_id: str, send_id: str, release: Tray
     (``_return_lost_sends``). ``needs_you``, ``no_input_state`` or ``stopped``
     keeps it ``queued`` with that reason, a change only when the reason
     changed, and answers ``queued`` with its parts. With ``send_now``,
-    ``no_input_state`` and ``stopped`` move it to ``sending`` as a working
-    writer's, so a dialog's ``needs_you`` alone still holds it. A writer
+    ``no_input_state`` moves it to ``sending`` as a working writer's, while
+    a dialog's ``needs_you`` and a writer that waits for Resume
+    (``stopped``) still hold it. A writer
     whose terminal is gone, or whose session has no launch left in the
     send's account and project, returns the send with ``tab_gone``, which
     closes it for good, and answers ``held``. A send that isn't ``queued``

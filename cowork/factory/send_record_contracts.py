@@ -81,7 +81,7 @@ class SendRecordWrite(BaseModel):
     screen: TrayScreenRead | None = None
     #: With ``queued``, the user's Send now asks for a send-now answer; with
     #: ``written``, it counts one ``redirect`` on the record's first move to
-    #: ``written``. Refused with any other state.
+    #: ``written``, whatever the writer's turn. Refused with any other state.
     send_now: bool = False
     #: When desktop main pressed Cowork's Enter on the text: required with
     #: ``written``, and refused otherwise.

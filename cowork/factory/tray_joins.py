@@ -904,32 +904,39 @@ def return_undrainable_sends(*, session: Session, end: FactoryEvent, row: Factor
 
 def return_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datetime) -> None:
     """At a quit of Cowork that stores no end of the writer's launch, as
-    when the writer is idle, return the writer's queued sends with
-    ``restarted`` (``return_queued_sends_at_quit``), and the sends no prompt
-    can read anymore, as ``return_undrainable_sends`` does: Claude Code's
-    input and queue go with its process."""
+    when the writer is idle, return the writer's queued and sending sends
+    with ``restarted`` (``return_unwritten_sends_at_quit``), and the sends no
+    prompt can read anymore, as ``return_undrainable_sends`` does: Claude
+    Code's input and queue go with its process."""
     assert launch.session_id is not None
-    return_queued_sends_at_quit(session=session, launch=launch, at=at)
+    return_unwritten_sends_at_quit(session=session, launch=launch, at=at)
     _return_undrainable(
         session=session, session_id=launch.session_id, user_id=launch.user_id, project_id=launch.project_id,
         before=UNSTORED_SEQ, at=at,
     )
 
 
-def return_queued_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datetime) -> None:
-    """At any quit of Cowork, return each of the writer's ``queued`` sends
-    with ``restarted``, which closes it for good, and its notes come back to
-    the tray. Desktop main types nothing more after a quit and reports
-    nothing, so this is the backstop its read of the queued sends at the
-    next app run's start would otherwise be (``FACTORY_QUEUED_SENDS_PATH``).
-    Every quit runs it: one that stores no end of the launch
-    (``return_sends_at_quit``), one that stores the writer's ``interrupted``,
-    and one at a Stopped writer, which stores nothing."""
+def return_unwritten_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datetime) -> None:
+    """At any quit of Cowork, return with ``restarted`` each of the writer's
+    sends that has no ``written`` report: a ``queued`` one, and a
+    ``sending`` one no prompt holds, which a release moved to ``sending``
+    when the quit came before desktop main reported its typing. Each closes
+    for good, and its notes come back to the tray. Desktop main types
+    nothing more after a quit and reports nothing, so this is the backstop
+    its read of the queued sends at the next app run's start would
+    otherwise be (``FACTORY_QUEUED_SENDS_PATH``), and a sending send doesn't
+    wait for the sending clock to return it as lost. Every quit runs it:
+    one that stores no end of the launch (``return_sends_at_quit``), one
+    that stores the writer's ``interrupted``, and one at a Stopped writer,
+    which stores nothing."""
     assert launch.session_id is not None
     with _join(session=session, join="quit"):
         sends = _writer_sends(
             session=session, session_id=launch.session_id, user_id=launch.user_id, project_id=launch.project_id,
-            matching=LibraryTraySendRow.state == "queued",
+            matching=or_(
+                LibraryTraySendRow.state == "queued",
+                and_(LibraryTraySendRow.state == "sending", col(LibraryTraySendRow.reading_turn_index).is_(None)),
+            ),
         )
         for send in sends:
             return_send(send=send, reason="restarted", at=at)

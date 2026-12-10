@@ -137,10 +137,12 @@ def test_a_queued_write_to_a_writer_that_takes_no_text_yet_holds_it_with_the_rea
 
 @pytest.mark.parametrize(("state", "delivered", "writer_state"), [
     ("starting", "to_type", "working"),
-    ("failed", "to_type", "working"),
+    # Desktop main never types a Send now into a dialog, nor into a writer that waits for Resume.
     ("needs_you", "queued", None),
+    ("failed", "queued", None),
+    ("interrupted", "queued", None),
 ])
-def test_send_now_types_a_text_send_through_any_hold_but_a_dialog(
+def test_send_now_types_a_text_send_through_no_input_state_but_not_a_dialog_or_a_resume_wait(
     *, store, library_api, writer, state, delivered, writer_state,
 ):
     set_state(db_uri=store.db_uri, state=state)
@@ -322,12 +324,13 @@ def _spans(*, store, prompt_id: str) -> list[tuple[str, int, int]]:
     return [(span["origin"], span["start"], span["end"]) for span in started.data["spans"]]
 
 
+@pytest.mark.parametrize("box", ["chat_view", "dock"])
 @pytest.mark.parametrize("draft", ["", "Also check the CI logs. "], ids=["alone", "after-a-draft"])
-def test_the_prompt_that_carries_a_written_text_marks_it_typed(*, store, library_api, draft):
+def test_the_prompt_that_carries_a_written_text_marks_it_typed(*, store, library_api, draft, box):
     capability = _typed_writer(store=store)
-    _put(client=library_api, body=_queued())
+    _put(client=library_api, body=_queued(box=box))
     entered = datetime.now(UTC)
-    _put(client=library_api, body=_written(entered_at=entered))
+    _put(client=library_api, body=_written(entered_at=entered, box=box))
     hook(capability=capability, kind="UserPromptSubmit", prompt=draft + TEXT, prompt_id="p-1",
          received_at=entered + timedelta(seconds=1))
     assert _spans(store=store, prompt_id="p-1") == [("typed", len(draft), len(draft) + len(TEXT))]
@@ -400,18 +403,54 @@ def _redirects(*, store) -> list[str]:
     ]
 
 
+def _redirect_turns(*, store) -> list[int | None]:
+    return [
+        intervention.turn_index for intervention in read_interventions(db_uri=store.db_uri, session_id=WRITER)
+        if intervention.kind == "redirect"
+    ]
+
+
+def _turn_index(*, store, prompt_id: str) -> int:
+    with read_transaction(db_uri=store.db_uri) as session:
+        started = session.exec(select(FactoryEventRow).where(
+            FactoryEventRow.kind == "turn.started", FactoryEventRow.prompt_id == prompt_id,
+        )).one()
+    return started.data["turn_index"]
+
+
+@pytest.mark.parametrize("box", ["chat_view", "dock"])
 @pytest.mark.parametrize("send_now", [True, False])
-def test_send_now_counts_one_redirect_on_the_records_first_written_write(*, store, library_api, send_now):
+def test_send_now_counts_one_redirect_on_the_records_first_written_write(*, store, library_api, send_now, box):
     seq = recorded_writer(db_uri=store.db_uri)
     capability = hook_capability(db_uri=store.db_uri, seq=seq)
     start = datetime.now(UTC) - timedelta(seconds=30)
     hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1", received_at=start)
     set_state(db_uri=store.db_uri, state="working")
-    assert _put(client=library_api, body=_queued(send_now=send_now)).json()["writer_state"] == "working"
-    body = _written(entered_at=start + timedelta(seconds=10), send_now=send_now)
+    assert _put(client=library_api, body=_queued(send_now=send_now, box=box)).json()["writer_state"] == "working"
+    body = _written(entered_at=start + timedelta(seconds=10), send_now=send_now, box=box)
     assert _put(client=library_api, body=body).status_code == 200
     assert _put(client=library_api, body=body).status_code == 200
     assert _redirects(store=store) == (["window"] if send_now else [])
+
+
+@pytest.mark.parametrize("box", ["chat_view", "dock"])
+def test_send_now_counts_one_redirect_on_a_writer_whose_last_turn_ended(*, store, library_api, box):
+    """WaitingOutside: the writer's turn ended and it waits for the user.
+    A Send now still counts, on that ended turn."""
+    seq = recorded_writer(db_uri=store.db_uri)
+    capability = hook_capability(db_uri=store.db_uri, seq=seq)
+    start = datetime.now(UTC) - timedelta(seconds=30)
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1", received_at=start)
+    hook(capability=capability, kind="Stop", last_assistant_message="Done.", prompt_id="p-1",
+         received_at=start + timedelta(seconds=5))
+    set_state(db_uri=store.db_uri, state="idle")
+    assert _put(client=library_api, body=_queued(send_now=True, box=box)).json()["delivered"] == "to_type"
+    body = _written(entered_at=start + timedelta(seconds=10), send_now=True, box=box)
+    assert _put(client=library_api, body=body).status_code == 200
+    # The same final write again counts nothing more.
+    assert _put(client=library_api, body=body).status_code == 200
+    assert _redirect_turns(store=store) == [_turn_index(store=store, prompt_id="p-1")]
+    assert _redirects(store=store) == ["window"]
 
 
 def test_the_start_read_lists_the_owners_queued_tray_sends_and_records(*, store, library_api, writer):

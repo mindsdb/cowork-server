@@ -461,9 +461,14 @@ class TrayDelivery(BaseModel):
     #: message when the evidence says Claude Code runs nothing of it.
     evidence: TrayTakeBackEvidence | None = None
     #: The user's Send now typed the send, which counts one ``redirect`` on
-    #: the send's first move to ``typed`` or ``next_step``. Allowed only when
-    #: ``result`` is ``written``.
+    #: the send's first move to ``typed`` or ``next_step``, whatever the
+    #: writer's turn. Allowed only when ``result`` is ``written``.
     send_now: bool = False
+    #: Cowork's typing stopped after its first key, so the writer's input may
+    #: hold part of the message: the send returns with ``reason`` and its
+    #: notes go back to the tray, whatever the reason, rather than wait in
+    #: desktop main's queue. Allowed only when ``result`` is ``queued``.
+    after_keys: bool = False
 
     @model_validator(mode="after")
     def _fields_match_the_result(self) -> Self:
@@ -475,6 +480,8 @@ class TrayDelivery(BaseModel):
             raise ValueError("a removed report gives the reason desktop main took the send out of its queue")
         if self.send_now and self.result != "written":
             raise ValueError("send_now comes only with a written report")
+        if self.after_keys and self.result != "queued":
+            raise ValueError("after_keys comes only with a queued report")
         if (self.result in _TIMED_RESULTS) != (self.at is not None):
             raise ValueError("a time comes with a take-back or hooks report, and only with it")
         if self.evidence is not None and self.result != "taken_back":
@@ -552,7 +559,8 @@ class TrayRelease(BaseModel):
     #: The sidecar ignores a read of any session other than the send's own.
     screen: TrayScreenRead | None = None
     #: The user's Send now: type whatever the writer's state, except while
-    #: it waits on the user (``needs_you``) or its terminal is gone.
+    #: it waits on the user (``needs_you``), waits for Resume (``stopped``)
+    #: or its terminal is gone.
     send_now: bool = False
 
 
