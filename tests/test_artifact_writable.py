@@ -1,6 +1,7 @@
 """Which existing artifacts a cloud turn's pod may write."""
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -82,6 +83,20 @@ def test_a_link_in_place_of_the_artifacts_root_is_refused(tmp_path):
 
     with pytest.raises(OSError):
         artifact_folder_times(tmp_path)
+
+
+async def test_a_folder_name_that_is_not_utf8_is_left_out_and_the_rest_stays_writable(tmp_path, org_id, users):
+    mine, theirs = users
+    project = _project(tmp_path, org_id, mine, theirs)
+    try:
+        os.mkdir(os.fsencode(shared_root(Path(project.path))) + b"/bad\xff")
+    except OSError as exc:
+        if exc.errno != errno.EILSEQ:
+            raise
+        pytest.skip("this file system refuses file names that are not UTF-8")
+
+    assert "bad\udcff" not in [slug for slug, _ in artifact_folder_times(Path(project.path))]
+    assert await _for_turn(project, TenantScope(org_mode=True, org_id=org_id, user_id=mine)) == ["new-mine", "old-mine"]
 
 
 def test_only_the_users_own_artifacts_are_writable_in_the_order_given(tmp_path, org_id, users):

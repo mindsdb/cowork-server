@@ -12,17 +12,19 @@ from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
 
-from cowork.common.paths import dir_lstat, dir_scandir, is_child_name, opened_subdir_nofollow
+from cowork.common.paths import dir_lstat, dir_scandir, opened_subdir_nofollow
 from cowork.db.scoped import TenantScope
 from cowork.db.units import run_db, run_efs
+from cowork.services.artifact_identity import is_listable_folder_name
 from cowork.services.artifact_ownership import artifact_root_for_base, resolve_artifact_owners
 from cowork.services.artifact_roots import _ARTIFACTS_SUBPATH
 
 
 def artifact_folder_times(project_path: Path) -> list[tuple[str, int]]:
     """(slug, mtime in ns) of each real folder directly in the project's
-    shared root, newest first. Links, files, dot names and entries that
-    can't be stat'ed are left out. Raises OSError when the root itself can't
+    shared root, newest first. Links, files, dot names, names a row can't
+    store (a lone surrogate would fail the owner query for every slug) and
+    entries that can't be stat'ed are left out. Raises OSError when the root itself can't
     be opened, a link in its place included."""
     try:
         with opened_subdir_nofollow(project_path, *_ARTIFACTS_SUBPATH) as root:
@@ -30,7 +32,7 @@ def artifact_folder_times(project_path: Path) -> list[tuple[str, int]]:
                 names = [entry.name for entry in entries]
             folders: list[tuple[str, int]] = []
             for name in names:
-                if name.startswith(".") or not is_child_name(name):
+                if not is_listable_folder_name(name):
                     continue
                 try:
                     found = dir_lstat(root, name)
