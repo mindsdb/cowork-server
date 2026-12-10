@@ -44,6 +44,7 @@ from cowork.factory.project_connections import (
 from cowork.factory.prompt_origins import router as prompt_router
 from cowork.factory.records_delete_routes import router as records_delete_router
 from cowork.factory.redirects import router as redirect_router
+from cowork.factory.repository_memory_routes import router as repository_memory_router
 from cowork.factory.schemas import FactoryState, FactoryVersion, StreamRefusal
 from cowork.factory.session_end_routes import router as session_end_router
 from cowork.factory.snapshot import read_factory_state
@@ -77,6 +78,7 @@ router.include_router(branch_router)
 router.include_router(session_end_router)
 router.include_router(agent_view_router)
 router.include_router(records_delete_router)
+router.include_router(repository_memory_router)
 
 def _db_uri() -> str:
     return get_app_settings().database.uri

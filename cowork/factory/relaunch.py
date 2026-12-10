@@ -78,6 +78,7 @@ from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.go_records import GoPick
 from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
+from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.launches import plugin_skills, reinstall_mcp_shim_if_missing, unique_launch_name
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
@@ -526,13 +527,16 @@ def relaunch(
             session=db, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
         )
         project_path = memory_project_path(session=db, project_id=launch.project_id)
+        tiers = work_item_repository_tiers(
+            session=db, owner_user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
+        )
     try:
         reinstall_mcp_shim_if_missing()
     except OSError:
         # A failed repair, as on a full disk, is the sidecar's own failure, as
         # ``launch_routes.repair_mcp_shim`` answers it.
         raise RelaunchRefused(status_code=503, detail="mcp_shim_unavailable") from None
-    memory_md = FactoryLaunchMemory().compose(project_path=project_path)
+    memory_md = FactoryLaunchMemory().compose(project_path=project_path, repositories=tiers)
     with writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
             answer, withdrawn = _relaunch_in_transaction(

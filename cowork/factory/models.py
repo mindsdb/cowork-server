@@ -1313,6 +1313,32 @@ class MemoryRuleQuote(FactoryModel, table=True):
     updated_at: datetime = Field(sa_type=UTCDateTime)
 
 
+class MemoryRepositoryFact(FactoryModel, table=True):
+    """Where a saved repository fact came from, keyed by its tier and the hash of its normalized text.
+
+    It copies the command and its ``tool.used`` event's data, so a delete of
+    the agent's events leaves the source intact.
+    """
+
+    __tablename__ = "factory_memory_repository_facts"
+
+    project_key: str = Field(primary_key=True)
+    text_hash: str = Field(primary_key=True)
+    #: ``card``: the user saved it from a rule card.
+    saved_by: str
+    #: The agent's launch name, when its session row has one.
+    agent: str | None = None
+    work_item_id: str | None = None
+    session_id: str | None = None
+    #: When it was saved; a duplicate proposal moves it forward.
+    at: datetime = Field(sa_type=UTCDateTime)
+    command: str | None = None
+    tool_use_id: str | None = None
+    #: The evidence event's source: ``hook`` for Claude Code, ``engine`` for Codex.
+    source: str | None = None
+    evidence: dict | None = Field(default=None, sa_type=sa.JSON)
+
+
 class FactoryRequestRecordRow(FactoryModel, table=True):
     __tablename__ = "factory_request_records"
     __table_args__ = (

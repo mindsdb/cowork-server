@@ -43,6 +43,10 @@ PROJECT_SLOTS = (MemorySlot.RULES, MemorySlot.LESSONS)
 # folder per project that tier has memory for (NestedProjectMemoryStore).
 PROJECT_TIERS_DIRNAME = "projects"
 
+# Inside the desktop's global tier: one folder per repository host, holding a
+# folder per repository path (RepositoryMemoryStore).
+REPOSITORY_TIERS_DIRNAME = "repositories"
+
 # The filesystem store name for memory, shared so every reference keys it the
 # same (scoped_user_storage_root here and remove_project_memory_tiers).
 MEMORY_STORE = "memory"
@@ -459,6 +463,38 @@ class NestedProjectMemoryStore(ProjectMemoryStore):
     @contextmanager
     def _root_fd(self, *, create: bool) -> Iterator[PinnedDir]:
         # The global tier is created on first use, like the store above it.
+        if create:
+            self._global_root.mkdir(parents=True, exist_ok=True)
+        with super()._root_fd(create=create) as d:
+            yield d
+
+
+class RepositoryMemoryStore(MemoryStore):
+    """A repository tier inside a global tier: ``<global tier>/repositories/<host>/<path>/``.
+
+    It holds one slot, ``lessons``: the facts agents learned about the
+    repository, which every Cowork project that names the repository shares.
+    The walk from the global tier down is O_NOFOLLOW, as for
+    NestedProjectMemoryStore. The caller checks each name in ``parts``
+    (cowork.factory.repository_memory.repository_parts).
+    """
+
+    def __init__(self, *, global_root: Path, parts: tuple[str, ...]) -> None:
+        self._global_root = Path(global_root)
+        tail = (REPOSITORY_TIERS_DIRNAME, *parts)
+        MemoryStore.__init__(
+            self,
+            self._global_root.joinpath(*tail),
+            nofollow_base=self._global_root,
+            nofollow_tail=tail,
+        )
+
+    def _validate_slot(self, slot_id: MemorySlot) -> None:
+        if slot_id is not MemorySlot.LESSONS:
+            raise ValueError(f"{slot_id.value} is not supported for repository memory.")
+
+    @contextmanager
+    def _root_fd(self, *, create: bool) -> Iterator[PinnedDir]:
         if create:
             self._global_root.mkdir(parents=True, exist_ok=True)
         with super()._root_fd(create=create) as d:

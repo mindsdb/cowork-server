@@ -1,0 +1,238 @@
+"""Check the command a repository fact cites, and keep where each saved fact came from."""
+
+import json
+import logging
+from datetime import UTC, datetime
+from hashlib import sha256
+from typing import Literal, NamedTuple
+from uuid import uuid4
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from sqlmodel import Session, col, select
+from sqlmodel.sql.expression import Select
+
+from cowork.factory.ask_answers import AskError
+from cowork.factory.ask_records import RuleItem
+from cowork.factory.claude_permission_grants import displayable_command
+from cowork.factory.memory_versions import _head, entry_texts, publish_rule_slots, read_slot, stage_removal
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactorySessionRow, FactoryWorkItemRow, MemoryRepositoryFact,
+)
+from cowork.factory.notifier import notifier_for
+from cowork.factory.repository_memory import repository_tier_keys, tier_of
+from cowork.factory.shell_commands import unwrapped_command
+from cowork.factory.watched_files import REPOSITORY_KEY_PREFIX
+from cowork.factory.work_item_contracts import work_item_row_id
+from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
+
+logger = logging.getLogger(__name__)
+
+#: The hint an agent gets when its cited call can't stand as evidence but a rerun can.
+FOREGROUND_HINT = "rerun the command in the foreground and cite that call"
+REDACTED_HINT = (
+    "Cowork hides that command because it carries a credential; rerun the command in the foreground without the "
+    "credential and cite that call"
+)
+_LATE_FLAGS = ("after_process_exit", "after_conversation_end", "after_turn_end")
+_SOURCES = {"claude_code": "hook", "codex_engine": "engine"}
+
+
+def normalized_fact(text: str) -> str:
+    """A fact's text with its runs of white space as single spaces, as duplicates and fact ids compare it."""
+    return " ".join(text.split())
+
+
+def fact_id(text: str) -> str:
+    """The SHA-256 of a fact's normalized text, in hex: its id in the Memories list and its source's key."""
+    return sha256(normalized_fact(text).encode("utf-8")).hexdigest()
+
+
+class Evidence(NamedTuple):
+    event: FactoryEventRow
+    #: The command as Cowork shows it.
+    command: str
+
+
+class EvidenceMissing(NamedTuple):
+    #: What the agent can do instead, when a rerun can supply the evidence.
+    hint: str | None = None
+
+
+def _ran_in_background(*, data: dict) -> bool:
+    tool_input = data.get("input")
+    if data.get("background") is True or (isinstance(tool_input, dict) and tool_input.get("run_in_background") is True):
+        return True
+    output = data.get("output")
+    try:
+        response = json.loads(output) if isinstance(output, str) else None
+    except ValueError:
+        # A long output is cut at 8 KiB; the hook marked a background call before the cut.
+        return False
+    return isinstance(response, dict) and bool(response.get("backgroundTaskId"))
+
+
+def find_evidence(*, db: Session, harness: str, session_events: Select, evidence: str) -> Evidence | EvidenceMissing:
+    """The caller's own successful foreground command among ``session_events``, its launch's events, that
+    ``evidence`` names.
+
+    Claude Code cites the Bash call's tool use id. Codex cites the exact
+    command, and the newest matching command that exited 0 is taken.
+    """
+    calls = session_events.where(FactoryEventRow.kind == "tool.used", FactoryEventRow.source == _SOURCES.get(harness))
+    if harness == "codex_engine":
+        wanted = unwrapped_command(evidence)
+        if displayable_command(wanted) is None:
+            return EvidenceMissing(REDACTED_HINT)
+        row = db.exec(calls.where(
+            col(FactoryEventRow.data)["tool_name"].as_string() == "command",
+            col(FactoryEventRow.data)["success"].as_boolean().is_(True),
+            col(FactoryEventRow.data)["exit_code"].as_integer() == 0,
+            col(FactoryEventRow.data)[("input", "command")].as_string() == wanted,
+        ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+        return EvidenceMissing() if row is None else Evidence(event=row, command=wanted)
+    row = db.exec(calls.where(FactoryEventRow.source_event_id == evidence).limit(1)).first()
+    if row is None:
+        return EvidenceMissing()
+    data = row.data
+    if data.get("tool_name") != "Bash" or data.get("success") is not True:
+        return EvidenceMissing()
+    if any(data.get(flag) for flag in _LATE_FLAGS):
+        return EvidenceMissing()
+    if _ran_in_background(data=data):
+        return EvidenceMissing(FOREGROUND_HINT)
+    tool_input = data.get("input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if displayable_command(command) is None:
+        return EvidenceMissing(REDACTED_HINT)
+    return Evidence(event=row, command=command)
+
+
+def refresh_fact_date(*, session: Session, key: str, text: str, at: datetime) -> None:
+    """A duplicate proposal moves the saved fact's date forward. A fact added outside Cowork has no source to move."""
+    source = session.get(MemoryRepositoryFact, (key, fact_id(text)))
+    if source is not None:
+        source.at = at
+        session.add(source)
+
+
+def save_fact_source(*, session: Session, ask: AskRow, key: str, item: RuleItem, at: datetime) -> None:
+    """Keep where a fact the user saved came from, with a copy of its evidence event when that event remains."""
+    event = session.get(FactoryEventRow, item.evidence_seq) if item.evidence_seq is not None else None
+    if event is not None and (event.session_id != ask.session_id or event.kind != "tool.used"):
+        event = None
+    agent = session.get(FactorySessionRow, ask.session_id) if ask.session_id else None
+    session.merge(MemoryRepositoryFact(
+        project_key=key, text_hash=fact_id(item.text), saved_by="card",
+        agent=agent.projection.get("name") if agent is not None else None,
+        work_item_id=ask.work_item_id, session_id=ask.session_id, at=at, command=item.command,
+        tool_use_id=event.data.get("tool_use_id") if event is not None else None,
+        source=event.source if event is not None else _SOURCES.get(ask.harness or ""),
+        evidence=dict(event.data) if event is not None else None,
+    ))
+
+
+class RepositoryFactSource(BaseModel):
+    """Where a fact came from. A fact added outside Cowork has only ``saved_by`` ``outside``."""
+
+    agent: str | None = None
+    work_item_id: str | None = None
+    work_item_title: str | None = None
+    session_id: str | None = None
+    at: AwareDatetime | None = None
+    command: str | None = None
+    saved_by: Literal["card", "automatically", "outside"]
+
+
+class RepositoryFact(BaseModel):
+    #: ``fact_id`` of the fact's text.
+    id: str
+    text: str
+    source: RepositoryFactSource
+
+
+class RepositoryFacts(BaseModel):
+    #: The tier's host and repository path, such as ``github.com/mindsdb/cowork-server``.
+    key: str
+    name: str
+    #: The newest version Cowork recorded of the tier's ``lessons.md``, or null when it recorded none.
+    version: int | None
+    facts: list[RepositoryFact]
+
+
+class RepositoryFactList(BaseModel):
+    repositories: list[RepositoryFacts]
+
+
+class RepositoryFactRemoval(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    key: str = Field(min_length=1, max_length=512)
+    fact_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class RepositoryFactRemoved(BaseModel):
+    #: The version of the tier's ``lessons.md`` without the fact.
+    version: int
+
+
+def _source(*, session: Session, owner: str, row: MemoryRepositoryFact | None) -> RepositoryFactSource:
+    if row is None:
+        return RepositoryFactSource(saved_by="outside")
+    title = None
+    if row.work_item_id and (row_id := work_item_row_id(work_item_id=row.work_item_id)) is not None:
+        item = session.get(FactoryWorkItemRow, row_id)
+        title = item.title if item is not None and item.owner_user_id == owner else None
+    return RepositoryFactSource(
+        agent=row.agent, work_item_id=row.work_item_id, work_item_title=title, session_id=row.session_id, at=row.at,
+        command=row.command, saved_by="automatically" if row.saved_by == "automatically" else "card",
+    )
+
+
+def list_repository_facts(*, db_uri: str, owner: str) -> RepositoryFactList:
+    """Every repository tier under the memory root with a ``lessons.md``, and each fact it holds once."""
+    repositories = []
+    with read_transaction(db_uri=db_uri) as db:
+        for key in repository_tier_keys():
+            tier = tier_of(key=key)
+            assert tier is not None
+            try:
+                markdown, version = read_slot(session=db, key=key, slot="lessons")
+            except AskError as error:
+                logger.warning("Could not read a repository's facts", extra={"reason": error.body["detail"]})
+                continue
+            sources = {row.text_hash: row for row in db.exec(
+                select(MemoryRepositoryFact).where(MemoryRepositoryFact.project_key == key))}
+            facts = {}
+            for text in entry_texts(markdown=markdown, slot="lessons"):
+                identity = fact_id(text)
+                facts.setdefault(identity, RepositoryFact(
+                    id=identity, text=text, source=_source(session=db, owner=owner, row=sources.get(identity)),
+                ))
+            repositories.append(RepositoryFacts(key=tier.path, name=tier.name, version=version, facts=list(facts.values())))
+    return RepositoryFactList(repositories=repositories)
+
+
+def remove_repository_fact(*, db_uri: str, owner: str, removal: RepositoryFactRemoval) -> RepositoryFactRemoved:
+    """Write a version of the tier's ``lessons.md`` without the fact. Raises ``AskError``: 404 for an unknown
+    repository or fact, 409 when the file changed before the new version reached it."""
+    tier = tier_of(key=REPOSITORY_KEY_PREFIX + removal.key)
+    if tier is None or tier.path != removal.key:
+        raise AskError(status_code=404, body={"detail": "repository_not_found"})
+    change_id = f"memory-remove-{uuid4().hex}"
+    with writer_lock(db_uri=db_uri):
+        with write_transaction(db_uri=db_uri) as db:
+            staged = stage_removal(session=db, key=tier.key, slot="lessons", user_id=owner, change_id=change_id,
+                                   at=datetime.now(UTC), removed=lambda text: fact_id(text) == removal.fact_id)
+            if staged is None:
+                raise AskError(status_code=404, body={"detail": "fact_not_found"})
+            version = staged.version
+        publish_rule_slots(db_uri=db_uri, ask_id=change_id)
+        with write_transaction(db_uri=db_uri) as db:
+            # An outside edit that landed first becomes the head instead, and keeps its bytes.
+            head = _head(session=db, key=tier.key, slot="lessons")
+            if head is None or head.version != version or head.publish_from is not None:
+                raise AskError(status_code=409, body={"detail": "memory_slot_changed"})
+            if (source := db.get(MemoryRepositoryFact, (tier.key, removal.fact_id))) is not None:
+                db.delete(source)
+    notifier_for(db_uri=db_uri).publish()
+    return RepositoryFactRemoved(version=version)

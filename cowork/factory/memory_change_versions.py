@@ -12,6 +12,7 @@ from sqlmodel import Session, col, select
 
 from cowork.factory.ask_answers import AskError
 from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.memory_change_asks import change_slot_key
 from cowork.factory.memory_versions import (
     _conflict, _disk_hash, _head, _publish, _slot_differs, _slot_disk, _slot_text, _store, _version, unversionable,
 )
@@ -113,13 +114,6 @@ def recover_memory_change_asks(*, db_uri: str, include_legacy: bool = False) -> 
                     open_external_version(session=writer, external=head)
 
 
-def _slot_key(row: AskRow) -> str:
-    scope = row.memory_change["scope"]
-    if scope == "managed":
-        return MANAGED_PROJECT_KEY
-    return row.project_id if scope == "project" else ""
-
-
 def _capture_intervening(*, session: Session, head: MemorySlotVersion, body: bytes | None, at: datetime) -> None:
     _slot_text(body=body)
     _version(session=session, key=head.project_key, slot=head.slot, prior=head, body=body, at=at, outside_edit=True)
@@ -134,7 +128,7 @@ def stage_memory_change(
     )
 
     change = row.memory_change
-    key, slot = _slot_key(row), change["slot"]
+    key, slot = change_slot_key(row=row), change["slot"]
     if key == MANAGED_PROJECT_KEY and decision == "revert":
         raise _conflict("read_only_scope")
     pending = bool(change.get(_REVERT_PENDING))
@@ -181,7 +175,7 @@ def finish_pending_revert(*, session: Session, row: AskRow) -> bool:
     change = row.memory_change
     if not (stamp := change.get(_REVERT_PENDING)):
         return row.state != "open" and row.decision == "revert"
-    key, slot = _slot_key(row), change["slot"]
+    key, slot = change_slot_key(row=row), change["slot"]
     head = _head(session=session, key=key, slot=slot)
     if head is None or head.publish_from is not None:
         raise _conflict("memory_publication_pending")

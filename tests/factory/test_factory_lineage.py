@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "275d68f0a48c"
+FACTORY_HEAD = "9137e8a10e7d"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -722,7 +722,7 @@ def test_legacy_restore_migration_preserves_existing_hook_and_exit_receipts(fact
 def test_factory_tables_stay_out_of_the_apps_metadata():
     assert set(FACTORY_METADATA.tables) == {
         "factory_prompt_submissions", "factory_rule_turns", "factory_dropped_rules",
-        "factory_memory_slot_versions", "factory_memory_rule_quotes",
+        "factory_memory_slot_versions", "factory_memory_rule_quotes", "factory_memory_repository_facts",
         "factory_kind_of_work_picks", "factory_kind_of_work_seeds", "factory_user_default_picks",
         "factory_lineage_commits", "factory_stream", "factory_events", "factory_notifier_cursor", "factory_code_project_aliases",
         "factory_code_project_import_files", "factory_code_project_import_state",
@@ -1165,7 +1165,8 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
     ``3f6c2a9d8e14@-1`` leaves ``825d18dd80a9`` as the one head, drops
     ``factory_mindshub_reads`` and keeps every other table. The Library tray's revision
     ``e3005ebe55c5`` comes after ``3f6c2a9d8e14`` in the chain, so the first downgrade also
-    drops the tray's three tables. The next upgrade creates each of them again with no row."""
+    drops the tray's three tables, and the repository facts' table above them. The next upgrade creates
+    each of them again with no row."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -1188,7 +1189,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
 
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
             assert set(inspect(connection).get_table_names()) == head_tables - {
-                "factory_mindshub_reads", "factory_project_worktree_folders",
+                "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_repository_facts",
             } - tray_tables
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1206,7 +1207,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
     """FACTORY.md's rollback of the cost lines: downgrading the lineage to ``91ce472d89ce``, the
     revision below them, leaves it as the one head and drops ``factory_work_item_rollups.cost_line``.
     The Library tray's revisions sit above the cost lines, so the same downgrade drops the tray's three
-    tables. The next upgrade adds the column and creates each table again with no row."""
+    tables and the repository facts' table. The next upgrade adds the column and creates each table again with no row."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -1231,7 +1232,8 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
 
             assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
             assert "cost_line" not in rollup_columns(connection)
-            assert set(inspect(connection).get_table_names()) == head_tables - {"factory_project_worktree_folders"} - tray_tables
+            assert set(inspect(connection).get_table_names()) == (
+                head_tables - {"factory_project_worktree_folders", "factory_memory_repository_facts"} - tray_tables)
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
@@ -1296,7 +1298,8 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             assert "note_count" not in {column["name"] for column in inspect(connection).get_columns(
                 "library_tray_sends",
             )}
-            assert set(inspect(connection).get_table_names()) == tables - {"factory_project_worktree_folders"}
+            assert set(inspect(connection).get_table_names()) == tables - {
+                "factory_project_worktree_folders", "factory_memory_repository_facts"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:
         engine.dispose()

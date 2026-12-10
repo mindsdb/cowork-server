@@ -41,6 +41,7 @@ from cowork.factory.mail import (
     wait_for_mail,
 )
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+from cowork.factory.memory_reads import REPOSITORY_READ_BYTES, REPOSITORY_READ_LINES, MemoryReadInput, read_memory
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
 from cowork.factory.project_connections import connector_read_scope
@@ -508,9 +509,9 @@ class Tool[Args: BaseModel]:
                 payload = await self.handler(caller, args)
             else:
                 payload = await asyncio.to_thread(self._run, capability, arguments)
-        except HandoffError as refusal:
+        except (HandoffError, RuleRefusal) as refusal:
             return {"content": [{"type": "text", "text": refusal.agent_text()}], "isError": True}
-        except (ToolRefusal, QuestionError, RuleRefusal) as refusal:
+        except (ToolRefusal, QuestionError) as refusal:
             return {"content": [{"type": "text", "text": str(refusal)}], "isError": True}
         except (LibraryError, MailError) as error:
             text = json.dumps({"error": error.code, **error.details}) if error.details else error.code
@@ -740,10 +741,23 @@ MEMORY_PROPOSE = Tool(
     annotations={"destructiveHint": False, "openWorldHint": False},
     handler=lambda caller, args: propose(scope=caller.scope, session_id=caller.session_id, args=args),
 )
+MEMORY_READ = Tool(
+    name="memory_read",
+    description=(
+        "Read one memory slot as its file holds it, with its version, or null when Cowork recorded none."
+        " global, project and managed take slot; project is your Cowork project's."
+        " repository takes repo, one of your work item's repositories, and reads the facts agents learned about it."
+        f" A repository read stops after {REPOSITORY_READ_LINES} lines or {REPOSITORY_READ_BYTES // 1024} KB and"
+        " then returns truncated true."
+    ),
+    input_model=MemoryReadInput, allowed_agents=_EVERY_AGENT, allowed_harnesses=frozenset({"claude_code", "codex_engine"}),
+    needs_factory_context=True, annotations={"readOnlyHint": True},
+    handler=lambda caller, args: read_memory(scope=caller.scope, args=args),
+)
 TOOLS = {
     tool.name: tool
     for tool in (
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, STEP_DONE, LIBRARY_READ,
-        LIBRARY_WRITE, TRAY_READ, MEMORY_PROPOSE, *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER,
+        LIBRARY_WRITE, TRAY_READ, MEMORY_PROPOSE, MEMORY_READ, *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER,
     )
 }

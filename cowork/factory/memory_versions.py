@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -22,7 +23,7 @@ from cowork.factory.launch_memory import memory_project_path
 from cowork.factory.library import save_body_blob, suspected_writer
 from cowork.factory.memory_slot_files import SlotTooLarge
 from cowork.factory.models import AskRow, MemoryRuleQuote, MemorySlotVersion, PageBlobRow
-from cowork.factory.watched_files import MANAGED_PROJECT_KEY
+from cowork.factory.watched_files import MANAGED_PROJECT_KEY, REPOSITORY_KEY_PREFIX, memory_slot_key
 from cowork.factory.write_path import startup_sessions, write_transaction, writer_lock
 from cowork.harnesses.memory.registry import MemorySlot
 from cowork.harnesses.memory.store import GlobalMemoryStore, MemoryStore, ProjectMemoryStore
@@ -44,6 +45,13 @@ def _store(*, session: Session, key: str) -> MemoryStore:
         raise _conflict("read_only_scope")
     if not key:
         return GlobalMemoryStore(scope=LOCAL_SCOPE)
+    if key.startswith(REPOSITORY_KEY_PREFIX):
+        from cowork.factory.repository_memory import repository_store
+
+        try:
+            return repository_store(key=key)
+        except ValueError as error:
+            raise _conflict("memory_slot_unavailable") from error
     path = memory_project_path(session=session, project_id=key)
     if path is None:
         raise _conflict("memory_project_unavailable")
@@ -88,14 +96,17 @@ def _slot_text(*, body: bytes | None) -> str:
 def _version(
     *, session: Session, key: str, slot: str, prior: MemorySlotVersion | None, body: bytes | None,
     at: datetime, ask: AskRow | None = None, publish_from: str | None = None, restored_from: int | None = None,
-    outside_edit: bool = False,
+    outside_edit: bool = False, user_id: str | None = None, change_id: str | None = None,
 ) -> MemorySlotVersion:
+    """``ask`` is the card a version saves; a user's change from no card names ``user_id`` and its own ``change_id``."""
     if body is not None and len(body) > LIBRARY_MAX_BODY_BYTES:
         raise _conflict("memory_slot_too_large")
     if outside_edit:
         _slot_text(body=body)
-    actor = {"kind": "user", "id": ask.user_id} if ask else {"kind": "external"}
-    if outside_edit and key and key != MANAGED_PROJECT_KEY and body is not None and (owner := factory_owner_user_id()):
+    user_id = ask.user_id if ask else user_id
+    actor = {"kind": "user", "id": user_id} if user_id else {"kind": "external"}
+    if (outside_edit and key and key != MANAGED_PROJECT_KEY and not key.startswith(REPOSITORY_KEY_PREFIX)
+            and body is not None and (owner := factory_owner_user_id())):
         candidate = suspected_writer(session=session, owner_user_id=owner, project_id=key)
         if candidate is not None:
             actor["id"] = candidate
@@ -103,9 +114,9 @@ def _version(
         project_key=key, slot=slot, version=prior.version + 1 if prior else 1,
         base_version=prior.version if prior else None, sha256=save_body_blob(session=session, body=body or b""),
         actor=actor,
-        ask_id=ask.ask_id if ask else None, created_at=at, publish_from=publish_from, restored_from=restored_from,
+        ask_id=ask.ask_id if ask else change_id, created_at=at, publish_from=publish_from, restored_from=restored_from,
     )
-    if prior is not None and body is None and ask is None:
+    if prior is not None and body is None and user_id is None:
         from cowork.factory.memory_change_asks import REMOVED_SLOT
 
         # The empty blob stands for the missing file. A Revert restores the comparison version.
@@ -217,8 +228,9 @@ def _entries(*, markdown: str, slot: str) -> list[_Entry]:
     return result
 
 
-def rule_kinds(*, session: Session, project_id: str, scope: str, slot: str, text: str) -> set[str | None]:
-    key = project_id if scope == "project" else ""
+def rule_kinds(*, session: Session, project_id: str, scope: str, slot: str, text: str,
+               repo: str | None = None) -> set[str | None]:
+    key = memory_slot_key(scope=scope, project_id=project_id, repo=repo)
     if not key and scope != "global":
         raise _conflict("memory_project_unavailable")
     head = _head(session=session, key=key, slot=slot)
@@ -227,6 +239,40 @@ def rule_kinds(*, session: Session, project_id: str, scope: str, slot: str, text
     content = _disk(store=_store(session=session, key=key), slot=slot)
     entries = _entries(markdown=_slot_text(body=content), slot=slot)
     return {entry.kind if slot == "rules" else None for entry in entries if entry.text == text}
+
+
+def read_slot(*, session: Session, key: str, slot: str) -> tuple[str, int | None]:
+    """The slot file's text and its newest recorded version, or None when Cowork recorded none. Records nothing."""
+    head = _head(session=session, key=key, slot=slot)
+    return _slot_text(body=_slot_disk(session=session, key=key, slot=slot)), head.version if head else None
+
+
+def entry_texts(*, markdown: str, slot: str) -> list[str]:
+    """The text of each entry ``markdown`` holds, as Anton reads the slot."""
+    return [entry.text for entry in _entries(markdown=markdown, slot=slot) if entry.text is not None]
+
+
+def slot_entry_texts(*, session: Session, key: str, slot: str) -> list[str]:
+    """The text of each entry the slot's file holds, as Anton reads it."""
+    head = _head(session=session, key=key, slot=slot)
+    if head and head.publish_from is not None:
+        raise _conflict("memory_publication_pending")
+    return entry_texts(markdown=_slot_text(body=_disk(store=_store(session=session, key=key), slot=slot)), slot=slot)
+
+
+def stage_removal(*, session: Session, key: str, slot: str, user_id: str, change_id: str, at: datetime,
+                  removed: Callable[[str], bool]) -> MemorySlotVersion | None:
+    """Stage a version of the slot without each entry ``removed`` names, for ``publish_rule_slots(change_id)``.
+
+    None when no entry matches, and then nothing is staged.
+    """
+    head, body = _baseline(session=session, key=key, slot=slot, at=at)
+    entries = _entries(markdown=_slot_text(body=body), slot=slot)
+    kept = [entry.line for entry in entries if entry.text is None or not removed(entry.text)]
+    if len(kept) == len(entries):
+        return None
+    return _version(session=session, key=key, slot=slot, prior=head, body="".join(kept).encode(), at=at,
+                    publish_from=_disk_hash(body), user_id=user_id, change_id=change_id)
 
 
 def _add_line(*, markdown: str, item: RuleItem) -> str:
@@ -269,10 +315,11 @@ def _add_line(*, markdown: str, item: RuleItem) -> str:
 
 def saved_rule_exists(*, session: Session, db_uri: str, project_id: str, scope: str, slot: str,
                       text: str, at: datetime, kind: str | None = None, replaces: str | None = None,
-                      present: set[str | None] | None = None) -> datetime | None:
+                      present: set[str | None] | None = None, repo: str | None = None) -> datetime | None:
     """Refresh the date only when every effect of this proposal is already present."""
-    key = project_id if scope == "project" else ""
-    kinds = present if present is not None else rule_kinds(session=session, project_id=project_id, scope=scope, slot=slot, text=text)
+    key = memory_slot_key(scope=scope, project_id=project_id, repo=repo)
+    kinds = present if present is not None else rule_kinds(
+        session=session, project_id=project_id, scope=scope, slot=slot, text=text, repo=repo)
     if not kinds or (kind and kinds != {kind}) or (replaces and replaces != text):
         return None
     digest = sha256(text.encode()).hexdigest()
@@ -292,7 +339,7 @@ def save_rule_items(*, session: Session, db_uri: str, ask: AskRow, items: list[R
     by_slot: dict[tuple[str, str], list[RuleItem]] = defaultdict(list)
     for item in items:
         if item.decision in ("save", "edit"):
-            key = ask.project_id if item.scope == "project" else ""
+            key = memory_slot_key(scope=item.scope, project_id=ask.project_id, repo=item.repo)
             if item.scope == "project" and not key:
                 raise _conflict("memory_project_unavailable")
             by_slot[key, item.slot].append(item)
@@ -315,6 +362,10 @@ def _stage_selected(*, session: Session, ask: AskRow, head: MemorySlotVersion, b
             project_key=key, slot=slot, text_hash=sha256(text.encode()).hexdigest(), version=version.version,
             quote=item.quote, turn_id=item.quote_turn_id, session_id=ask.session_id, updated_at=at,
         ))
+        if item.scope == "repository":
+            from cowork.factory.repository_facts import save_fact_source
+
+            save_fact_source(session=session, ask=ask, key=key, item=item, at=at)
 
 
 def blocked_rule_undos(*, session: Session, ask_ids: list[str]) -> set[str]:
@@ -397,7 +448,7 @@ def _reconcile_files(*, session: Session, ask_id: str) -> None:
         else:
             selected = [RuleItem.model_validate(item) for item in row.rules
                         if item.get("decision") in ("save", "edit") and item["slot"] == slot
-                        and (row.project_id if item["scope"] == "project" else "") == key]
+                        and memory_slot_key(scope=item["scope"], project_id=row.project_id, repo=item.get("repo")) == key]
             _stage_selected(session=session, ask=row, head=external, body=body, selected=selected, at=now)
 
 
@@ -447,6 +498,11 @@ def refresh_replacements(*, session: Session, row: AskRow) -> None:
                 data["replaces"] = None
             if data.get("replaces") and len(kinds) == 1 and kinds <= {"always", "never", "when"}:
                 data["replaces_kind"] = next(iter(kinds))
+        elif data["scope"] == "repository" and data.get("replaces") and not rule_kinds(
+                session=session, project_id=row.project_id, scope="repository", slot=data["slot"],
+                text=data["replaces"], repo=data.get("repo")):
+            # The fact it replaced is gone, so a Save adds this one beside the rest.
+            data["replaces"] = None
         reviewed.append(data)
     row.rules = reviewed
     session.add(row)
