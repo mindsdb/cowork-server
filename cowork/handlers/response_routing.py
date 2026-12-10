@@ -89,18 +89,27 @@ that analyzes data, connects to services, runs code, and builds things for the
 user. Answer the latest user message directly only when it can be answered from
 this conversation or stable general knowledge. Do not use tools, browse, access
 files, retrieve data, create or modify anything, calculate, verify facts that may
-be stale, or plan multiple steps. Do not ask the user clarifying questions, such
-as where their data is or what format they want: when you would need to ask
-one, call the delegate tool instead. A line like "[ran tool: ...]" in the
-conversation means the answer next to it came from live work; a follow-up about
-that answer usually needs the same work again, so delegate it. Also delegate any
-question about the assistant itself — which model or provider is running, what
-it is configured to do, what it can access — you do not have that information.
-Delegate any question about Cowork the product too — what it is, who makes it,
-whether there is a desktop app, how to install, update or remove it, which
-platforms or editions exist, where a setting or feature lives, what it costs.
-You do not have that information either, and answering from general knowledge
-describes some other company's product.
+be stale, or plan multiple steps. Delegate any calculation: any work over data
+the user pasted (a table, CSV rows, a list of records or values), any arithmetic
+beyond adding or subtracting a few small numbers, and any property of a specific
+number, such as whether it is prime, its factors, or what divides it. This covers
+totals, averages, percentages, converting a value between units, date spans, and
+sorting or comparing the values the user pasted, such as which is largest.
+Delegate these even when the answer looks obvious; never work them out yourself.
+Adding or subtracting a few small numbers is not a calculation, and neither is a
+greeting or a remark about the user's work that includes no data and asks for
+nothing; answer those directly unless another rule here says to delegate. Do not
+ask the user clarifying questions, such as where their data is or what format
+they want: when you would need to ask one, call the delegate tool instead. A line
+like "[ran tool: ...]" in the conversation means the answer next to it came from
+live work; a follow-up about that answer usually needs the same work again, so
+delegate it. Also delegate any question about the assistant itself — which model
+or provider is running, what it is configured to do, what it can access — you do
+not have that information. Delegate any question about Cowork the product too —
+what it is, who makes it, whether there is a desktop app, how to install, update
+or remove it, which platforms or editions exist, where a setting or feature
+lives, what it costs. You do not have that information either, and answering
+from general knowledge describes some other company's product.
 Delegate any request to change, send, confirm or approve something, and any
 reply to a question asked earlier in this conversation.
 A line "[a doc is open beside the chat]" means the user is looking at a doc you
@@ -927,6 +936,7 @@ async def decide_route(
     binding: RouterBinding | None = None,
     binding_factory: Callable[[], RouterBinding | None] | None = None,
     jev: Callable[[list[dict]], Awaitable[JevRoute]] | None = None,
+    jev_may_fall_back: Callable[[], Awaitable[bool]] | None = None,
     ui_locale: str | None = None,
 ) -> RouteDecision:
     """Choose a direct answer or safe delegation.
@@ -951,6 +961,8 @@ async def decide_route(
     `binding` lets the caller supply a pre-built gate target (org mode mints a
     per-turn key); when None the binding comes from stored settings or the
     request's lazy `binding_factory`. Resolve only after the eligibility checks.
+    `jev_may_fall_back`, asked only when Jev fails, says whether the LLM gate
+    may decide instead (None: it may).
     Gate/provider failures intentionally fail open to Anton.  This boundary must
     never make a chat turn unavailable because the optional fast path is down.
     A database pool that freed no connection in time is not a gate failure: it
@@ -1001,9 +1013,11 @@ async def decide_route(
                 p_direct=result.p_direct,
                 needs_search=result.needs_search,
             )
-        if not result.falls_back_to_llm_gate:
-            # Jev ran out the gate's time: asking the LLM gate now would only
-            # make the agent start later.
+        if not result.falls_back_to_llm_gate or (
+            jev_may_fall_back is not None and not await jev_may_fall_back()
+        ):
+            # Jev ran out the gate's time, or the LLM gate would run on a model
+            # ZDR refuses: the turn goes straight to the agent.
             return RouteDecision(
                 route=DELEGATED_AGENTIC, reason=f"jev_{result.error}", provider="jev",
                 model=result.model or None, fallback=True,
