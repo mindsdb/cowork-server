@@ -42,6 +42,28 @@ def _line(payload) -> str:
     return json.dumps(payload) + "\n"
 
 
+def test_private_connector_handoff_is_used_only_by_settings(nothing_held, monkeypatch):
+    from cowork.common.settings.app_settings import OAuthSettings
+
+    monkeypatch.delenv("GITHUB_CLIENT_SECRET", raising=False)
+    value = "synthetic-oauth-credential"
+    payload = {**GOOD, "connector_secrets": {"GITHUB_CLIENT_SECRET": value}}
+    handoff = app_secret.read_handoff_from_stdin(stream=io.StringIO(_line(payload)))
+    assert OAuthSettings(_env_file=None).github_client_secret == value
+    assert "GITHUB_CLIENT_SECRET" not in os.environ
+    assert value not in repr(handoff)
+    assert value not in handoff.model_dump_json()
+    monkeypatch.setenv("GITHUB_CLIENT_SECRET", "lower-priority")
+    assert OAuthSettings(_env_file=None).github_client_secret == value
+
+
+def test_unknown_connector_settings_are_refused_without_echoing_input(nothing_held):
+    payload = {**GOOD, "connector_secrets": {"synthetic-private-name": "synthetic-private-value"}}
+    with pytest.raises(app_secret.LaunchHandoffError) as refused:
+        app_secret.read_handoff_from_stdin(stream=io.StringIO(_line(payload)))
+    assert "synthetic-private" not in str(refused.value)
+
+
 class TestContract:
     def test_the_names_the_desktop_mirrors(self):
         assert app_secret.STDIN_FLAG == "COWORK_APP_SECRET_STDIN"
@@ -59,7 +81,7 @@ class TestContract:
         desktop launch with "has no <key>", or, for stdin_held_open, leaves
         the server running after the desktop is gone."""
         assert set(app_secret.LaunchHandoff.model_fields) == {
-            "app_secret", "auth_token", "window_proof", "stdin_held_open", "minds_api_origin",
+            "app_secret", "auth_token", "window_proof", "stdin_held_open", "minds_api_origin", "connector_secrets",
         }
 
 
