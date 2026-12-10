@@ -21,6 +21,7 @@ from redis.exceptions import RedisError
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response as HTTPResponse
 
+from cowork.agent_warmup import wait_for_request_agent_runtime
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, OpenByDesign, WindowProof, require
 from cowork.common.logger import setup_logging
 from cowork.common.settings.app_settings import TurnQueueSettings
@@ -42,7 +43,6 @@ from cowork.handlers.addon_route import (
     turn_response_ids,
     valid_text,
 )
-from cowork.handlers.responses import ResponsesHandler, sse_from_buffer
 from cowork.principal import Principal, caller_bearer, get_principal
 from cowork.schemas.responses import ResponsesRequest
 from cowork.streaming import RunHandle, TurnInProgress, registry
@@ -53,6 +53,7 @@ from cowork.streaming.cancellation import cancel_disconnected_run, cancel_run, r
 from cowork.streaming.disconnect import DisconnectStreamingResponse, DisconnectWatch
 from cowork.streaming.buffer import RedisStreamBuffer
 from cowork.streaming.registry import claim_held_refusal
+from cowork.streaming.sse import sse_from_buffer
 from cowork.streaming.turn_claim import REDIS_CALL_SECONDS, TurnClaimUnavailable, live_holder
 from cowork.streaming.turn_index import TurnIndexEntry, TurnOwner, get_turn, list_turns
 from cowork.streaming.turn_observers import ANSWER_SOURCE_HEADER, ANSWER_SOURCE_INBOX, AnswerNote, note_answer
@@ -280,6 +281,9 @@ async def responses(
     await _refuse_while_answering(
         conversation=responses_request.conversation, scope=scope_from_principal(principal)
     )
+    await wait_for_request_agent_runtime(request)
+    from cowork.handlers.responses import ResponsesHandler
+
     handler = ResponsesHandler(
         principal=principal,
         mindshub_bearer=caller_bearer(request),

@@ -30,10 +30,11 @@ from starlette.datastructures import MutableHeaders
 
 from cowork.api.body_limits import BodyLimitMiddleware
 from cowork.api.v1.route_walker import contradictory_routes, route_key, undeclared_routes
-from cowork.api.v1.router import api_router as v1_router
+from cowork.api.v1.route_groups import V1_DEPENDENCIES, V1_PREFIX, V1_ROUTERS
 from starlette.responses import JSONResponse
 
 from cowork import app_secret
+from cowork.agent_warmup import own_agent_warmup, wait_for_agent_runtime
 from cowork.launch_switches import dropped_env_names, ignored_env_lines
 from cowork.auth_middleware import (
     BearerTokenMiddleware,
@@ -583,11 +584,24 @@ def _warm_agent_runtime() -> None:
     """Import the agent runtime at startup. A module that fails is left for the turn."""
     import importlib
 
+    # These implementations are required for turns. Keep imports ahead of
+    # turn admission and let failures reach the caller waiting for the runtime.
+    from cowork.handlers import responses  # noqa: F401
+    from cowork.turnqueue import remote_turn  # noqa: F401
+
     for name in AGENT_RUNTIME_MODULES:
         try:
             importlib.import_module(name)
         except Exception:
             logger.debug("agent runtime warm-up skipped %s", name, exc_info=True)
+
+
+async def _warm_desktop_agent_runtime() -> None:
+    try:
+        await asyncio.to_thread(_warm_agent_runtime)
+    except Exception:
+        logger.exception("Factory desktop agent runtime could not start")
+        raise
 
 
 async def _revoke_turn_keys() -> None:
@@ -623,6 +637,7 @@ async def _run_sealing_start_check(*, check: Callable[[], None]) -> None:
         raise
 
 
+@own_agent_warmup
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     clock = _StartupClock()
@@ -685,7 +700,7 @@ async def lifespan(app: FastAPI):
             "Published page ownership backfill did not finish; publishing answers 503 and retries it",
             extra={"event": "published_page_backfill_unavailable", "reason": str(exc)},
         )
-    clock.begin("warm_agent_runtime")
+    clock.begin("launch_settings")
     # A .env line for a security switch the desktop app set in the launch
     # environment has no effect, and agent code can write that file
     # (cowork.launch_switches): name each file and switch.
@@ -709,8 +724,17 @@ async def lifespan(app: FastAPI):
             logger.warning(memory_warning)
     except Exception:
         logger.exception("memory start warning failed (non-fatal)")
-    # Before the server reports ready, so the first turn does not pay for imports.
-    await asyncio.to_thread(_warm_agent_runtime)
+    from cowork.factory.environment import factory_desktop_owner
+
+    # The Factory desktop can display recovered work while the optional agent SDKs import.
+    # Agent turns wait on this lifespan's one worker. Other deployments retain whole-server readiness.
+    if (factory_store is not None and app_settings.tenancy_mode == "local"
+            and app_settings.deployment_kind != "self-hosted" and not TurnQueueSettings().is_remote
+            and app_secret.held_handoff() is not None and factory_desktop_owner() is not None):
+        app.state.agent_warmup = asyncio.create_task(_warm_desktop_agent_runtime(), name="factory-agent-warmup")
+    else:
+        clock.begin("warm_agent_runtime")
+        await asyncio.to_thread(_warm_agent_runtime)
     clock.begin("turn_history_recovery")
     # History recovery also retries buffers sealed by an earlier failed sweep.
     try:
@@ -792,7 +816,10 @@ async def lifespan(app: FastAPI):
     if await _warm_model_map_on_boot():
         logger.info("warmed MindsHub model-availability map on boot")
     clock.begin("scheduler_and_channels")
-    start_scheduler()
+    if app.state.agent_warmup is None:
+        start_scheduler()
+    else:
+        start_scheduler(agent_warmup=app.state.agent_warmup)
     await _start_channels(app)
     # Shared docs catch up on what was still waiting when the app quit (see
     # cowork.docs.sync; on a background thread, so boot never waits).
@@ -1596,8 +1623,8 @@ def create_app() -> FastAPI:
             exempt_paths=channel_webhook_paths,
         )
 
-    # Include v1 API routes
-    app.include_router(v1_router)
+    for router, prefix, tags in V1_ROUTERS:
+        app.include_router(router, prefix=V1_PREFIX + prefix, tags=tags, dependencies=V1_DEPENDENCIES)
 
     _install_channels(app, channel_webhook_paths)
 
@@ -1693,7 +1720,10 @@ def _install_channels(app: FastAPI, webhook_paths: set[str]) -> None:
 
     load_first_party_plugins()
     adapters = LiveAdapterRegistry()
-    runtime = AntonChannelRuntime(adapters)
+    async def wait_for_agent():
+        await wait_for_agent_runtime(getattr(app.state, "agent_warmup", None))
+
+    runtime = AntonChannelRuntime(adapters, wait_for_agent=wait_for_agent)
 
     for plugin in get_registry().all():
         if not plugin.webhooks:

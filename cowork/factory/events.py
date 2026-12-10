@@ -46,7 +46,7 @@ from cowork.factory.work_item_contracts import FlowAgent, PullRequestCI, PullReq
 #: The kinds whose event may have no session: a work item's own changes, and
 #: asks no session raised, and an attempted approval with no session credential.
 SESSIONLESS_KINDS = frozenset(
-    {"work_item.created", "work_item.changed", "ask.opened", "ask.answered", "ask.withdrawn", "security.denied",
+    {"work_item.created", "work_item.changed", "ask.opened", "ask.updated", "ask.answered", "ask.withdrawn", "security.denied",
      "library.watcher_stopped"}
 )
 
@@ -322,6 +322,13 @@ class ToolUsedData(EventData):
     answer_chars: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
 
 
+class AskUpdatedData(EventData):
+    """A newer slot revision on the same open card. The window reloads its own snapshot."""
+    ask_id: str
+    opened_seq: int = Field(gt=0)
+    external_version_id: str
+
+
 class AskClosedData(EventData):
     ask_id: str
     opened_seq: int | None = Field(default=None, gt=0)
@@ -354,6 +361,23 @@ class AskWithdrawnData(AskClosedData):
 
 class AskExpiredData(AskClosedData):
     pass
+
+
+class AskSentData(EventData):
+    """An Inbox answer that reached the harness. The ask stays open until the harness's own record shows which
+    answer won, but the agent no longer waits on it."""
+
+    ask_id: str
+    opened_seq: int | None = Field(default=None, gt=0)
+    decision: str | None
+
+
+class AskReturnedData(EventData):
+    """A sent allow that Claude Code never applied: its Terminal still shows the prompt, so the agent waits again."""
+
+    ask_id: str
+    opened_seq: int | None = Field(default=None, gt=0)
+    tool_name: str | None = None
 
 
 class LimitReachedData(EventData):
@@ -696,6 +720,21 @@ class AskOpened(_Envelope):
     data: AskOpenedData
 
 
+class AskSent(_Envelope):
+    kind: Literal["ask.sent"] = "ask.sent"
+    data: AskSentData
+
+
+class AskReturned(_Envelope):
+    kind: Literal["ask.returned"] = "ask.returned"
+    data: AskReturnedData
+
+
+class AskUpdated(_Envelope):
+    kind: Literal["ask.updated"] = "ask.updated"
+    data: AskUpdatedData
+
+
 class AskAnswered(_Envelope):
     kind: Literal["ask.answered"] = "ask.answered"
     data: AskAnsweredData
@@ -878,6 +917,9 @@ FactoryEvent = Annotated[
     | ToolUsed
     | ToolBatch
     | AskOpened
+    | AskSent
+    | AskReturned
+    | AskUpdated
     | AskAnswered
     | AskWithdrawn
     | AskExpired

@@ -31,18 +31,18 @@ import os
 import struct
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import BinaryIO, NamedTuple, NoReturn
 
 import markdown
 from pydantic import BaseModel, TypeAdapter
 
 from cowork.common.structured_logging import safe_exception_traceback
-from cowork.schemas.artifact_export import ExportFormat, InlineMode, OmittedReason
+from cowork.schemas.artifact_export import HTML_SOURCES, MARKDOWN_SOURCES, ExportFormat, InlineMode, OmittedReason
 from cowork.schemas.export_child import (
     AssetReply,
     AssetRequest,
     ChildMessage,
+    Conversion,
     ConversionFailed,
     Converted,
     ConvertRequest,
@@ -60,8 +60,6 @@ from cowork.services.docx_writer import write_docx
 from cowork.services.file_page import FilePageRefused, file_page_body
 from cowork.services.markdown_render import MarkdownRefused, render_markdown
 
-MARKDOWN_SOURCES = frozenset({".md", ".markdown"})
-HTML_SOURCES = frozenset({".html", ".htm"})
 INLINE_MODES: dict[ExportFormat, InlineMode] = {
     "html": InlineMode.HTML,
     "docx": InlineMode.WORD,
@@ -106,15 +104,6 @@ _DENIED_EVENTS = (
     # Windows starts a multiprocessing worker through this, not subprocess.
     "_winapi.CreateProcess",
 )
-
-
-@dataclass(frozen=True)
-class Conversion:
-    """A finished conversion: the output, and what the export reports about it."""
-
-    data: bytes
-    omitted_count: int
-    scripts_dropped: bool
 
 
 class FrameError(Exception):

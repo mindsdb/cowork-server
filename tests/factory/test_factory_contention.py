@@ -23,6 +23,9 @@ from cowork.dev_setup import run_dev_setup
 from cowork.factory.connection_rules import BUSY_TIMEOUT_MS
 from cowork.factory.write_path import write_transaction
 
+# These tests run the whole start, the app's chain first.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
+
 FACTORY_WRITES = 1000
 FACTORY_WRITERS = 4
 SETTINGS_WRITES = 100

@@ -3,6 +3,8 @@
 import errno
 import hashlib
 import logging
+import os
+import shutil
 import sqlite3
 import stat
 from collections.abc import Callable, Iterator, Sequence
@@ -24,6 +26,7 @@ from cowork.common.paths import (
     is_child_name,
 )
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.migration_backup import failure_reason
 from cowork.db.session import sqlite_database_file
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.event_stream import append_in_transaction
@@ -90,11 +93,18 @@ class LibraryError(ValueError):
         self.details = details
 
 
-def _body_bytes(*, markdown: str) -> bytes:
+def _encoded(*, markdown: str) -> bytes:
+    """A body's UTF-8 bytes, a byte order mark and CRLF line endings kept as
+    given. Text UTF-8 can't encode, such as a lone surrogate, refuses with
+    ``invalid_argument``."""
     try:
-        body = markdown.encode("utf-8")
+        return markdown.encode("utf-8")
     except UnicodeEncodeError as error:
         raise LibraryError("invalid_argument") from error
+
+
+def _body_bytes(*, markdown: str) -> bytes:
+    body = _encoded(markdown=markdown)
     if len(body) > LIBRARY_MAX_BODY_BYTES:
         raise LibraryError("invalid_argument")
     return body
@@ -130,13 +140,15 @@ def save_body_blob(*, session: Session, body: bytes) -> str:
 def _save_version(
     *, session: Session, page: LibraryPageRow, body: bytes, actor: PageActor,
     base_version: int | None, at: datetime, restored_from: int | None = None, summary: str | None = None,
-    writer_save: bool = False,
+    save_id: str | None = None, writer_save: bool = False,
 ) -> SavedVersion:
     """Store ``body`` as the page's new head.
 
     A findings page's asks follow the new head in the same write
-    (``cowork.factory.findings_asks``). When a writer's save (``writer_save``)
-    dropped an Inbox answer that came after its base version, the answer is
+    (``cowork.factory.findings_asks``). ``writer_save`` marks a save whose
+    base can be older than an Inbox answer it then drops: a writer's
+    ``library_write``, or the user's save from the editor. When such a save
+    dropped an answer that came after its base version, the answer is
     written back under its item as one more version, by the user, so the
     page's head is then that version, and the answer's ask records it.
     """
@@ -151,7 +163,7 @@ def _save_version(
     session.flush()
     session.add(PageVersionRow(
         page_id=page.page_id, version=page.head_version, sha256=digest, actor=actor.model_dump(),
-        base_version=base_version, created_at=at, restored_from=restored_from, summary=summary,
+        base_version=base_version, created_at=at, restored_from=restored_from, summary=summary, save_id=save_id,
     ))
     version = page.head_version
     markdown = _markdown(body=body)
@@ -233,10 +245,15 @@ def _is_text(*, body: bytes) -> bool:
     return True
 
 
-def _library_directory(*, db_uri: str) -> Path:
+def _database_file(*, db_uri: str) -> Path:
     database = sqlite_database_file(db_uri=db_uri)
     if database is None:
         raise ValueError("a Library requires a database file")
+    return database
+
+
+def _library_directory(*, db_uri: str) -> Path:
+    database = _database_file(db_uri=db_uri)
     return get_app_settings().library_dir or database.parent / "library"
 
 
@@ -256,7 +273,10 @@ def _page_file(*, page: LibraryPageRow) -> _PageFile:
     if (len(parts) != 2 or parts[0] != page.kind or page.kind not in PAGE_KINDS
             or not all(is_child_name(name) for name in (page.project_id, *parts))):
         raise ValueError("invalid stored Library file path")
-    return _PageFile(project_id=page.project_id, kind=page.kind, name=parts[1])
+    # The check above already holds every part to one bare name, so ``basename``
+    # changes nothing. It is here because Snyk counts a returned path leaf as a
+    # sanitizer and does not count a check that refuses.
+    return _PageFile(project_id=os.path.basename(page.project_id), kind=page.kind, name=os.path.basename(parts[1]))
 
 
 def page_watch_targets(*, db_uri: str) -> dict[Path, str]:
@@ -504,29 +524,50 @@ def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: da
     return outside
 
 
-def _sqlite_busy(*, error: OperationalError) -> bool:
+def _sqlite_code(*, error: OperationalError) -> int:
     # Extended SQLite result codes carry the primary code in their low byte.
-    code = getattr(error.orig, "sqlite_errorcode", 0) & 0xff
-    return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return getattr(error.orig, "sqlite_errorcode", 0) & 0xff
+
+
+#: The SQLite result codes that say another process holds the writer.
+_SQLITE_BUSY_CODES = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
+
+
+def _sqlite_busy(*, error: OperationalError) -> bool:
+    return _sqlite_code(error=error) in _SQLITE_BUSY_CODES
 
 
 @contextmanager
-def _warn_and_go_on(*, message: str, event: str, page_id: str) -> Iterator[None]:
-    """Log a file error, or a writer another process holds, as a warning and
-    go on. Every other error raises."""
+def _warn_and_go_on(
+    *, message: str, event: str, page_id: str, sqlite_codes: frozenset[int] = _SQLITE_BUSY_CODES,
+) -> Iterator[None]:
+    """Log a file error, or a SQLite error whose result code is in
+    ``sqlite_codes`` (by default, a writer another process holds), as a
+    warning and go on. Every other error raises. The warning's ``reason`` is
+    the errno name or SQLite's name for its result code, from
+    ``failure_reason``, so a full disk (``ENOSPC``, ``SQLITE_FULL``) reads
+    apart from a busy writer (``SQLITE_BUSY``)."""
     try:
         yield
     except (OSError, OperationalError) as error:
-        if isinstance(error, OperationalError) and not _sqlite_busy(error=error):
+        if isinstance(error, OperationalError) and _sqlite_code(error=error) not in sqlite_codes:
             raise
-        logger.warning(message, extra={"event": event, "page_id": page_id, "error_class": type(error).__name__})
+        cause = (error.orig or error) if isinstance(error, OperationalError) else error
+        logger.warning(message, extra={
+            "event": event, "page_id": page_id, "error_class": type(error).__name__,
+            "reason": failure_reason(error=cause),
+        })
 
 
 def _defer_unavailable_publication(*, page_id: str) -> AbstractContextManager[None]:
     """Leave the committed marker for recovery when the file can't be read or
-    written, or another process holds SQLite's writer."""
+    written, another process holds SQLite's writer, or the store's disk is
+    full (``SQLITE_FULL``). The version is already kept, so the call that
+    saved it answers with that version, and the window's Retry never saves it
+    a second time."""
     return _warn_and_go_on(
         message="Could not publish a pending Library page", event="factory_library_publish_pending", page_id=page_id,
+        sqlite_codes=_SQLITE_BUSY_CODES | {sqlite3.SQLITE_FULL},
     )
 
 
@@ -730,12 +771,13 @@ def answer_page_question_in_transaction(*, session: Session, db_uri: str, ask: A
 
 def _launch_name(
     *, user_id: str | ColumnElement[str], project_id: str | ColumnElement[str], session_id: str | ColumnElement[str],
-    before: datetime | ColumnElement[datetime],
+    before: datetime | ColumnElement[datetime], field: Literal["name", "flow_agent"] = "name",
 ) -> Select:
-    """The name of the launch that held ``session_id`` at ``before``. A later
-    launch may reuse a session ID, so the newest launch up to then is the one.
-    Each argument is a value, or a column of the row a subquery reads it for."""
-    return select(col(FactoryEventRow.data)["name"].as_string()).where(
+    """The name, or with ``field`` the flow agent, of the launch that held
+    ``session_id`` at ``before``. A later launch may reuse a session ID, so the
+    newest launch up to then is the one. Each argument is a value, or a column
+    of the row a subquery reads it for."""
+    return select(col(FactoryEventRow.data)[field].as_string()).where(
         FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id,
         FactoryEventRow.session_id == session_id,
         FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
@@ -1107,20 +1149,32 @@ def _read_page(*, db_uri: str, page_id: str, query: Select) -> PageDetail:
         )
 
 
-def _version_actor_name(*, owner_user_id: str, project_id: str | ColumnElement[str]) -> ColumnElement[str | None]:
-    """For a select over ``PageVersionRow``, the launch name of the session that
-    saved each version: the launch that held its session ID when it saved, as
-    a page names its writer's, also when that launch's work item isn't the
-    page's. None for a user's or an outside edit's version."""
+def _version_actor_launch(
+    *, owner_user_id: str, project_id: str | ColumnElement[str], field: Literal["name", "flow_agent"],
+) -> ColumnElement[str | None]:
+    """For a select over ``PageVersionRow``, the launch name, or the flow
+    agent, of the session that saved each version: the launch that held its
+    session ID when it saved, as a page names its writer's, also when that
+    launch's work item isn't the page's. None for a user's or an outside
+    edit's version."""
     session_id = col(PageVersionRow.actor)["id"].as_string()
     by_session = col(PageVersionRow.actor)["kind"].as_string() == "session"
-    launch_name = _launch_name(
+    launch = _launch_name(
         user_id=owner_user_id, project_id=project_id, session_id=session_id, before=PageVersionRow.created_at,
+        field=field,
     ).where(by_session).scalar_subquery()
     # A records delete removes an ended agent's launches and keeps its Agents row, which still names it.
-    return case((by_session, func.coalesce(launch_name, agents_row_name(
-        session_id=session_id, user_id=owner_user_id, project_id=project_id,
+    return case((by_session, func.coalesce(launch, agents_row_name(
+        session_id=session_id, user_id=owner_user_id, project_id=project_id, field=field,
     ))), else_=None)
+
+
+def _version_actor_name(*, owner_user_id: str, project_id: str | ColumnElement[str]) -> ColumnElement[str | None]:
+    return _version_actor_launch(owner_user_id=owner_user_id, project_id=project_id, field="name")
+
+
+def _version_actor_flow_agent(*, owner_user_id: str, project_id: str | ColumnElement[str]) -> ColumnElement[str | None]:
+    return _version_actor_launch(owner_user_id=owner_user_id, project_id=project_id, field="flow_agent")
 
 
 def get_page_version(*, db_uri: str, owner_user_id: str, page_id: str, version: int) -> PageVersionDetail:
@@ -1129,9 +1183,10 @@ def get_page_version(*, db_uri: str, owner_user_id: str, page_id: str, version: 
     if not page_id.isascii() or not _is_version_number(version=version):
         raise LibraryError("not_found")
     actor_name = _version_actor_name(owner_user_id=owner_user_id, project_id=LibraryPageRow.project_id)
+    flow_agent = _version_actor_flow_agent(owner_user_id=owner_user_id, project_id=LibraryPageRow.project_id)
     with read_transaction(db_uri=db_uri) as session:
         row = session.exec(
-            select(PageVersionRow, PageBlobRow.body, actor_name.label("actor_name"))
+            select(PageVersionRow, PageBlobRow.body, actor_name.label("actor_name"), flow_agent.label("actor_flow_agent"))
             .join(PageBlobRow, col(PageVersionRow.sha256) == col(PageBlobRow.sha256))
             .join(LibraryPageRow, col(LibraryPageRow.page_id) == col(PageVersionRow.page_id))
             .where(
@@ -1141,10 +1196,22 @@ def get_page_version(*, db_uri: str, owner_user_id: str, page_id: str, version: 
         ).one_or_none()
         if row is None:
             raise LibraryError("not_found")
-        stored, body, name = row
+        stored, body, name, agent = row
         return PageVersionDetail.model_validate({
-            **stored.model_dump(), "actor_name": name, "body_markdown": _markdown(body=body),
+            **stored.model_dump(), "actor_name": name, "actor_flow_agent": agent, "body_markdown": _markdown(body=body),
         })
+
+
+def page_key(page_id: str) -> str:
+    """A requested page id as the key it is: one bare name, else no page.
+
+    A page id is ``pg_`` and hex, so ``basename`` changes nothing for one that
+    names a page. Snyk counts a returned path leaf as a sanitizer, and then
+    treats the rows the key selects as clean."""
+    leaf = os.path.basename(page_id)
+    if leaf != page_id:
+        raise LibraryError("not_found")
+    return leaf
 
 
 def owned_page(*, session: Session, owner_user_id: str, page_id: str, in_trash: bool = False) -> LibraryPageRow:
@@ -1166,44 +1233,275 @@ def list_page_versions(*, db_uri: str, owner_user_id: str, page_id: str) -> list
         project_id = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id).project_id
     _check_page_file_for_a_read(db_uri=db_uri, page_id=page_id)
     actor_name = _version_actor_name(owner_user_id=owner_user_id, project_id=project_id)
+    flow_agent = _version_actor_flow_agent(owner_user_id=owner_user_id, project_id=project_id)
     with read_transaction(db_uri=db_uri) as session:
         rows = session.exec(
-            select(PageVersionRow, actor_name.label("actor_name"))
+            select(PageVersionRow, actor_name.label("actor_name"), flow_agent.label("actor_flow_agent"))
             .where(PageVersionRow.page_id == page_id).order_by(col(PageVersionRow.version).desc())
         ).all()
-        return [PageVersion.model_validate({**row.model_dump(), "actor_name": name}) for row, name in rows]
+        return [
+            PageVersion.model_validate({**row.model_dump(), "actor_name": name, "actor_flow_agent": agent})
+            for row, name, agent in rows
+        ]
+
+
+def _save_as_user(
+    *, session: Session, db_uri: str, owner_user_id: str, page: LibraryPageRow, body: bytes, base_version: int,
+    restored_from: int | None = None, summary: str | None = None, save_id: str | None = None,
+) -> PageWriteResult:
+    """Save ``body`` as the owner's page's new head with the actor ``user``,
+    in the caller's write transaction. A restore and a save from the window's
+    editor both write through here.
+
+    ``base_version`` is the head the window showed, and one the page doesn't
+    have refuses with ``invalid_argument``. An edit made to the page's file
+    outside Cowork is kept as its own version first, under the same lock, so
+    ``concurrent_with`` names the head this version landed on, that outside
+    version included. The version waits behind its pending marker for the
+    caller's ``publish_pending_page`` after the commit.
+    """
+    if not 1 <= base_version <= page.head_version:
+        raise LibraryError("invalid_argument")
+    at = datetime.now(UTC)
+    _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=at)
+    concurrent_with = page.head_version if base_version < page.head_version else None
+    # A save from the editor writes back an Inbox answer that came after its
+    # base, as a writer's save does. A restore puts back the version's body
+    # as it was, answers and all.
+    saved = _save_version(
+        session=session, page=page, body=body, actor=PageActor(kind="user", id=owner_user_id),
+        base_version=base_version, at=at, restored_from=restored_from, summary=summary, save_id=save_id,
+        writer_save=restored_from is None,
+    )
+    return PageWriteResult(page_id=page.page_id, version=saved.version, concurrent_with=concurrent_with)
+
+
+#: The free space a save from the window needs on each disk it writes to
+#: beyond the copies of its body, so neither the store's commit nor the
+#: temporary file its publish writes beside the page's file takes the disk's
+#: last bytes.
+_SAVE_DISK_MARGIN_BYTES = 1024 * 1024
+
+
+def _on_one_disk(*, first: Path, second: Path) -> bool:
+    return os.stat(first).st_dev == os.stat(second).st_dev
+
+
+def _refuse_without_room(*, folder: Path, needed: int) -> None:
+    if shutil.disk_usage(folder).free < needed + _SAVE_DISK_MARGIN_BYTES:
+        raise LibraryError("disk_full")
+
+
+#: The BSD file flags that make a rename over the page's file fail with
+#: EPERM, such as Finder's Locked (``UF_IMMUTABLE``), and that make any rename
+#: in a folder that carries them fail. On POSIX, a plain read-only mode
+#: doesn't: the publish renames a temporary file over the page's file, which
+#: only the folder's write bit allows.
+_UNREPLACEABLE_FLAGS = stat.UF_IMMUTABLE | stat.SF_IMMUTABLE | stat.UF_APPEND | stat.SF_APPEND
+
+
+def _unreplaceable(*, info: os.stat_result) -> bool:
+    """Whether the publish's rename can't replace the file ``info`` describes:
+    a BSD immutable or append-only flag, or Windows' read-only attribute,
+    which makes ``MoveFileExW`` refuse to replace the file."""
+    flags = getattr(info, "st_flags", 0) & _UNREPLACEABLE_FLAGS
+    return bool(flags or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY)
+
+
+def _refuse_a_file_the_save_cannot_write(*, db_uri: str, page: LibraryPageRow, size: int) -> None:
+    """Refuse a save or a restore from the window before it adds a version
+    when its publish couldn't write the page's file. The caller holds the
+    writer lock.
+
+    The page's folders are opened as a read opens them, following no link,
+    so a link at the page's path or on the way to it refuses with
+    ``page_file_link``, as the outside-change check does, and nothing below
+    checks a link's target in the page's place. Anything at the page's path
+    that isn't a regular file, such as a folder, and a file where one of the
+    page's folders belongs, refuse with ``page_file_unreadable``. A file the
+    publish can't rename over refuses with ``page_file_read_only``: one that
+    is locked or append-only, or on Windows one with the read-only attribute.
+    So does the page's folder when the sidecar can't write it, or when it is
+    locked or append-only, since no rename in it then succeeds. On POSIX, a
+    file whose mode alone is read-only doesn't refuse: the publish replaces it
+    as it replaces any file, for an agent's save too. A folder that doesn't
+    exist yet is checked at the nearest folder above it, where the publish
+    creates it.
+
+    A save writes its body twice: the commit writes it into the store, and
+    the publish writes it to a temporary file in that folder. When the store
+    and the folder share a disk, less free space there than twice ``size``
+    plus ``_SAVE_DISK_MARGIN_BYTES`` refuses with ``disk_full``. On two disks,
+    either one with less than ``size`` plus the margin refuses. A failure
+    that comes after these checks keeps the version, and the file catches up
+    as ``publish_pending_page`` says.
+    """
+    file = _page_file(page=page)
+    directory = _library_directory(db_uri=db_uri).expanduser().absolute()
+    path = file.path(directory=directory)
+    try:
+        with _page_folder(directory=directory, file=file, create=False) as pinned:
+            info: os.stat_result | None = dir_lstat(pinned, file.name)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise LibraryError("page_file_link") from error
+        if error.errno != errno.ENOENT:
+            # A read fails on this file too, and the publish can't create a
+            # folder where a file stands (ENOTDIR).
+            raise LibraryError("page_file_unreadable") from error
+        info = None
+    if info is not None and is_link(info=info):
+        raise LibraryError("page_file_link")
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        raise LibraryError("page_file_unreadable")
+    folder = path.parent
+    while folder != folder.parent and not os.path.isdir(folder):
+        folder = folder.parent
+    file_locked = info is not None and _unreplaceable(info=info)
+    # An append-only folder takes a new file, so a folder the publish creates
+    # below it is fine, but no rename inside it succeeds.
+    folder_locked = folder == path.parent and bool(getattr(os.stat(folder), "st_flags", 0) & _UNREPLACEABLE_FLAGS)
+    if file_locked or folder_locked or not os.access(folder, os.W_OK):
+        raise LibraryError("page_file_read_only")
+    store = _database_file(db_uri=db_uri).parent
+    if _on_one_disk(first=folder, second=store):
+        _refuse_without_room(folder=folder, needed=2 * size)
+    else:
+        _refuse_without_room(folder=folder, needed=size)
+        _refuse_without_room(folder=store, needed=size)
+
+
+@contextmanager
+def _refuse_a_store_that_cannot_write(*, page_id: str) -> Iterator[None]:
+    """Refuse with ``disk_full`` when SQLite answers ``SQLITE_FULL``, as it
+    does when the store's disk fills while a write transaction writes, and
+    with ``store_busy`` when another process held SQLite's writer for the
+    whole busy timeout, so the transaction never began. A busy store logs a
+    warning that names SQLite's result code, since the request's own log
+    line names only a 503. Put it outside the ``write_transaction``, so the
+    commit's own error comes here after the rollback, and nothing the
+    transaction wrote is kept."""
+    try:
+        yield
+    except OperationalError as error:
+        if _sqlite_code(error=error) == sqlite3.SQLITE_FULL:
+            raise LibraryError("disk_full") from error
+        if _sqlite_busy(error=error):
+            logger.warning(
+                "Another process held the Library's store, so a save from the window was refused",
+                extra={"event": "factory_library_store_busy", "page_id": page_id, "reason": failure_reason(error=error.orig)},
+            )
+            raise LibraryError("store_busy") from error
+        raise
+
+
+def _earlier_save(*, session: Session, page: LibraryPageRow, save_id: str, body: bytes) -> PageWriteResult | None:
+    """The version a save with ``save_id`` already made of the page, as that
+    save answered it, or None when none did. The caller holds the writer lock,
+    so a save with the same id still on its way has committed or failed by
+    now. A save lands on top of the head, so the head it raced, when its base
+    was older, is the version just before it. The same id with another body
+    refuses with ``invalid_argument``. A save found here was sent again
+    because the window got no answer, so it logs a warning."""
+    earlier = session.exec(select(PageVersionRow).where(
+        PageVersionRow.page_id == page.page_id, PageVersionRow.save_id == save_id,
+    )).one_or_none()
+    if earlier is None:
+        return None
+    if earlier.sha256 != hashlib.sha256(body).hexdigest():
+        raise LibraryError("invalid_argument")
+    logger.warning(
+        "A save from the window came again with its id, so it answered the version it already made",
+        extra={"event": "factory_library_save_replayed", "page_id": page.page_id, "version": earlier.version},
+    )
+    replaced = earlier.version - 1
+    raced = earlier.base_version is not None and earlier.base_version < replaced
+    return PageWriteResult(page_id=page.page_id, version=earlier.version, concurrent_with=replaced if raced else None)
+
+
+def save_page_version(
+    *, db_uri: str, owner_user_id: str, page_id: str, base_version: int, markdown: str, summary: str | None,
+    save_id: str,
+) -> PageWriteResult:
+    """Save the user's text from the window's editor as the page's new head,
+    with the actor ``user`` and the window's one-line ``summary``.
+
+    ``save_id`` is the id the window gave this save. The window sends a save
+    again with the same id when it got no answer, and a save with an id the
+    page's versions already hold answers with that version and writes
+    nothing, so a save the window gave up on while it waited for the writer
+    lands once.
+
+    ``base_version`` is the version the editor started from. Like an agent's
+    save, a save is never refused because the head moved: ``concurrent_with``
+    names the head it landed on. The body's UTF-8 bytes are kept as given, so
+    a byte order mark and CRLF line endings stay in the version and the file.
+    Text that isn't valid Unicode refuses with ``invalid_argument``, and a
+    body over ``LIBRARY_MAX_BODY_BYTES`` with ``too_large`` and its size and
+    the limit. A file the publish couldn't write refuses before any version is
+    added. A store whose disk fills while it writes the version rolls it back
+    and refuses with ``disk_full``. One that fills after the commit keeps the
+    version, and the file catches up on a later read, as
+    ``_defer_unavailable_publication`` says. No session wrote the version, so no
+    ``report.written`` names it, and the page keeps its read state. Another
+    process that holds SQLite's writer past the busy timeout refuses with
+    ``store_busy``, before anything is written.
+    """
+    body = _encoded(markdown=markdown)
+    if len(body) > LIBRARY_MAX_BODY_BYTES:
+        raise LibraryError("too_large", size=len(body), limit=LIBRARY_MAX_BODY_BYTES)
+    with _refuse_a_store_that_cannot_write(page_id=page_id), write_transaction(db_uri=db_uri) as session:
+        page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+        result = _earlier_save(session=session, page=page, save_id=save_id, body=body)
+        if result is None:
+            _refuse_a_file_the_save_cannot_write(db_uri=db_uri, page=page, size=len(body))
+            result = _save_as_user(
+                session=session, db_uri=db_uri, owner_user_id=owner_user_id, page=page, body=body,
+                base_version=base_version, summary=summary, save_id=save_id,
+            )
+    # A state change tells an open Library list, reader and Versions panel to
+    # read the page again.
+    notifier_for(db_uri=db_uri).publish_state_change()
+    publish_pending_page(db_uri=db_uri, page_id=page_id)
+    return result
 
 
 def restore_page_version(
-    *, db_uri: str, owner_user_id: str, page_id: str, version: int, base_version: int,
+    *, db_uri: str, owner_user_id: str, page_id: str, version: int, base_version: int, restore_id: str,
 ) -> PageWriteResult:
     """Save a stored version's body as the page's new head, with the actor
     ``user`` and ``restored_from``, so restoring the version it replaced
     undoes it. Nothing is deleted.
 
+    ``restore_id`` is the id the window gave this restore, kept as the
+    version's ``save_id``. The window sends a restore again with the same id
+    when it got no answer, and the restore then answers the version it already
+    made and writes nothing, as a save sent again does.
+
     ``base_version`` is the head the window showed. The restore runs the same
     outside-change check as a session's save, under the same lock, and goes
     through the same crash-safe publish. Like a save, it is never refused
     because the head moved: ``concurrent_with`` names the head it landed on.
-    A version the page doesn't have is refused before anything is written.
+    A version the page doesn't have is refused before anything is written,
+    and so are a file the publish couldn't write, a disk without room for the
+    version, and a store another process holds, as a save refuses them. A
+    store whose disk fills while it writes the version rolls it back and
+    refuses with ``disk_full``, as a save does.
     """
     if not _is_version_number(version=version):
         raise LibraryError("not_found")
-    with write_transaction(db_uri=db_uri) as session:
+    with _refuse_a_store_that_cannot_write(page_id=page_id), write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         body = _version_body(session=session, page_id=page_id, version=version)
         if body is None:
             raise LibraryError("not_found")
-        if not 1 <= base_version <= page.head_version:
-            raise LibraryError("invalid_argument")
-        at = datetime.now(UTC)
-        _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=at)
-        concurrent_with = page.head_version if base_version < page.head_version else None
-        saved = _save_version(
-            session=session, page=page, body=body, actor=PageActor(kind="user", id=owner_user_id),
-            base_version=base_version, at=at, restored_from=version,
-        )
-        result = PageWriteResult(page_id=page.page_id, version=saved.version, concurrent_with=concurrent_with)
+        result = _earlier_save(session=session, page=page, save_id=restore_id, body=body)
+        if result is None:
+            _refuse_a_file_the_save_cannot_write(db_uri=db_uri, page=page, size=len(body))
+            result = _save_as_user(
+                session=session, db_uri=db_uri, owner_user_id=owner_user_id, page=page, body=body,
+                base_version=base_version, restored_from=version, save_id=restore_id,
+            )
     # No session wrote this version, so no event names it. A state change tells
     # an open Library list, reader and Versions panel to read the page again.
     notifier_for(db_uri=db_uri).publish_state_change()

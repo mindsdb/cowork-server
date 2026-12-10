@@ -37,7 +37,7 @@ def _capability(*, store, session_id: str, launch_seq: int) -> CapabilityRecord:
 
 def _spawned(*, conversation: str, resume_effort: str | None) -> HostedTabSpawned:
     return HostedTabSpawned(harness_session_id=conversation, pid=42, cwd="/repo", worktree=None, extra_dirs=[],
-                            resume_effort=resume_effort, permission_pick=None)
+                            resume_effort=resume_effort, permission_pick=None, cowork_tools="flags")
 
 
 def _launched(*, store, resume_effort: str | None) -> tuple[CapabilityRecord, str]:

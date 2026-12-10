@@ -285,7 +285,10 @@ def _open_asks(
     rows = [
         (row, name, proposal_of(row=row), None if row.handoff is None else Handoff.model_validate(row.handoff))
         for row, name in session.exec(
-            _asks_with_agent_name().where(AskRow.state == "open", or_(AskRow.kind != "rule_proposal", AskRow.user_id == owner)).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
+            _asks_with_agent_name().where(
+                AskRow.state == "open",
+                or_(col(AskRow.kind).not_in(("rule_proposal", "memory_change")), AskRow.user_id == owner),
+            ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
         )
     ]
     page_ids = {row.page_id for row, *_ in rows if row.page_id is not None}

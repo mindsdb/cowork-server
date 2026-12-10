@@ -22,6 +22,7 @@ from cowork.db.migration_backup import (
     failure_reason,
     remove_leftover_backup,
 )
+from cowork.db.migration_scripts import migration_script
 from cowork.db.session import sqlite_database_file
 from cowork.services.shared_resources import advisory_lock_key
 
@@ -301,7 +302,7 @@ def _migrate_sqlite_file(
     connection = sqlite3.connect(database_file, autocommit=True)
     try:
         state = _read_sqlite_file_state(connection=connection)
-        script = ScriptDirectory.from_config(config)
+        script = migration_script(config)
         _refuse_unknown_heads(script=script, current_heads=state.heads)
         target_heads = frozenset(script.get_heads())
         # An unstamped database has no heads, so a pre-Alembic one is pending too.

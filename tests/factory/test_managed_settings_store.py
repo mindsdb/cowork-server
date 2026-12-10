@@ -8,7 +8,7 @@ from alembic import command
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.lineage import factory_alembic_config, factory_script, run_factory_migrations
 from cowork.factory.otlp_observations import Observation
-from cowork.factory.otlp_store import ingest_logs, last_received_managed_settings
+from cowork.factory.otlp_store import ingest_logs, last_received_managed_settings, sideload_locked
 from cowork.factory.write_path import read_transaction
 from tests.factory.test_measurement_timing import when
 from tests.factory.test_otlp_store import launch, tab as claude_tab
@@ -29,6 +29,54 @@ def last(*, store, user_id="owner"):
         if row is None:
             return None
         return row.session_id, row.settings, row.settings_truncated
+
+
+def locked(*, store, user_id="owner"):
+    with read_transaction(db_uri=store.db_uri) as db:
+        return sideload_locked(session=db, user_id=user_id)
+
+
+@pytest.mark.parametrize(("switches", "truncated", "expected"), [
+    ({"disableSideloadFlags": True}, False, True),
+    ({"disableSideloadFlags": True, "disableAllHooks": False}, False, True),
+    ({"disableSideloadFlags": False}, False, False),
+    ({"allowManagedHooksOnly": True}, False, False),
+    # A truncated update leaves every switch unknown, even one it still names.
+    ({"disableSideloadFlags": True}, True, False),
+])
+def test_the_sideload_lock_is_the_last_snapshots_explicit_switch(tab, switches, truncated, expected):
+    store, capability = tab
+    assert locked(store=store) is False
+    report(capability=capability, second=1, sequence=1, switches=switches, truncated=truncated)
+    assert locked(store=store) is expected
+    # Another user's store rows say nothing about this user.
+    assert locked(store=store, user_id="other-owner") is False
+
+
+def test_the_sideload_lock_follows_the_last_received_snapshot_across_launches(tab):
+    store, first = tab
+    other = launch(store, first.scope.project_id, session_id="other-tab")
+    report(capability=first, second=30, sequence=1, switches={"disableSideloadFlags": True})
+    assert locked(store=store) is True
+    # A later launch's snapshot wins even when its Claude clock runs behind.
+    report(capability=other, second=1, sequence=1, switches={"disableSideloadFlags": False})
+    assert locked(store=store) is False
+    report(capability=first, second=31, sequence=2, switches={"disableSideloadFlags": True})
+    assert locked(store=store) is True
+
+
+def test_a_later_launchs_truncated_snapshot_keeps_the_lock(tab):
+    store, first = tab
+    other = launch(store, first.scope.project_id, session_id="other-tab")
+    third = launch(store, first.scope.project_id, session_id="third-tab")
+    report(capability=first, second=1, sequence=1, switches={"disableSideloadFlags": True})
+    # Settings over Claude Code's size cap arrive truncated, so they say nothing about the switch.
+    report(capability=other, second=2, sequence=1, switches={}, truncated=True)
+    assert last(store=store) == (other.session_id, {}, True)
+    assert locked(store=store) is True
+    # The next snapshot that arrives whole decides again.
+    report(capability=third, second=3, sequence=1, switches={"disableSideloadFlags": False})
+    assert locked(store=store) is False
 
 
 def test_last_received_follows_admission_order_across_launches_but_ignores_replays(tab):

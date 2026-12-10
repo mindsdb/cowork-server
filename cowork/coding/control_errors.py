@@ -10,7 +10,10 @@ class EngineRecordsDeleted(StateConflict):
     #: The ``X-MindsHub-Error-Code`` the coding routes answer with, so the window words it in its own language.
     code = "records_deleted"
 
-    def __init__(self, message: str = "This agent's records were deleted, so it can't continue. Start a new agent.") -> None:
+    #: Its only message, a fixed text that a route can answer without reading the exception.
+    message = "This agent's records were deleted, so it can't continue. Start a new agent."
+
+    def __init__(self, message: str = message) -> None:
         super().__init__(message)
 
 

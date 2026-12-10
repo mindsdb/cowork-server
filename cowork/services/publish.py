@@ -89,8 +89,6 @@ from cowork.services.providers import (
 )
 from cowork.common.settings.user_settings import Provider, get_user_settings, provider_api_key
 from anton.core.artifacts.internal_files import REVISIONS_DIRNAME
-from anton.minds_client import describe_minds_connection_error
-from anton.publisher import PUBLISH_JOB_BUDGET_S, PublishJobFailed, PublishJobTimeout
 from anton.publish_access import access_from_owner_side
 from anton.publish_access import resolve_access as _resolve_access
 from anton.publish_access import resolve_publish_target as _anton_resolve_publish_target
@@ -544,6 +542,7 @@ def classify_upload_error(
     itself, and a 403 share_org_required or permission_denied comes back as an
     UploadError.
     """
+    from anton.publisher import PublishJobFailed
     from cowork.services.product_permissions import ProductPermissionDenied, ProductPermissionUnavailable
 
     if isinstance(
@@ -1968,7 +1967,7 @@ def publish_artifact(
     stored: ArtifactRule | None = None,
     owner_save: bool = False,
     notices: list[ShareNotice] | None = None,
-    job_budget_s: float = PUBLISH_JOB_BUDGET_S,
+    job_budget_s: float | None = None,
     on_job_accepted: Callable[[dict], None] | None = None,
     approved_datasources: frozenset[DatasourceKey] | None = None,
 ) -> dict:
@@ -2111,7 +2110,10 @@ def publish_artifact(
     refuse_website(access)
 
     try:
-        from anton.publisher import ArtifactOwnedByOtherUserError, StatePublishBlocked, publish
+        from anton.publisher import (
+            PUBLISH_JOB_BUDGET_S, ArtifactOwnedByOtherUserError, PublishJobFailed, PublishJobTimeout,
+            StatePublishBlocked, publish,
+        )
     except Exception as exc:
         raise PublisherUnavailable("Anton publisher is unavailable") from exc
 
@@ -2145,6 +2147,9 @@ def publish_artifact(
         # The link this publish replaces with a new one, when no owner record
         # names its page: that page stays live with the old content.
         replaced_link: str | None = None
+        # Whether MindsHub took the request to email the people this save
+        # added: None when it asked nobody.
+        notified: bool | None = None
         if ownership is not None:
             previous_url = previous.get("url", "") if isinstance(previous, dict) else ""
             claim = ownership.claim(report_id, url=previous_url)
@@ -2311,7 +2316,7 @@ def publish_artifact(
                 # While the password is unchanged anton re-sends the hash stored
                 # here, so a content-only re-publish keeps viewers' password grants.
                 previous_access=previous if isinstance(previous, dict) else None,
-                job_budget_s=job_budget_s,
+                job_budget_s=PUBLISH_JOB_BUDGET_S if job_budget_s is None else job_budget_s,
                 on_job_accepted=on_job_accepted,
             )
         except ArtifactOwnedByOtherUserError as exc:
@@ -2361,6 +2366,8 @@ def publish_artifact(
             # before any request went out. urllib.error HTTPError is a URLError
             # subclass, so this covers both.
             if isinstance(exc, urllib.error.URLError):
+                from anton.minds_client import describe_minds_connection_error
+
                 headline, advice = describe_minds_connection_error(exc)
                 raise PublishRejected(f"Publishing failed. {headline} {advice}") from exc
             # These texts come from the upload service or anton, never local paths.
@@ -2468,6 +2475,7 @@ def publish_artifact(
                 if recipients
                 else None
             )
+            notified = None if notice is None else True
             if plan.changes:
                 # Only a restricted publish in MindsHub mode plans changes.
                 assert org_scope is not None and audience is not None
@@ -2489,11 +2497,13 @@ def publish_artifact(
                     )
                     audience = audience.model_copy(update=echoed.model_dump())
                 except Exception:
+                    notified = False
                     logger.warning(
                         "Could not ask MindsHub to notify the people an artifact was shared with",
                         exc_info=True,
                     )
-            if notice is not None and notices is not None:
+            # Only a request MindsHub took: the access route pushes the same people.
+            if notified and notices is not None:
                 notices.append(notice)
             state = _load_state(scope=scope)
             state["publish_history"] = [history_item, *state.get("publish_history", [])][:100]
@@ -2518,6 +2528,7 @@ def publish_artifact(
             artifact_key=response_key or "",
             unapproved_datasources=unapproved,
             replaced_link=replaced_link,
+            notified=notified,
             result={k: v for k, v in result.items() if k != "file_payload"},
             **ArtifactAudienceView.of(audience).model_dump(),
         ).model_dump(by_alias=True, mode="json")

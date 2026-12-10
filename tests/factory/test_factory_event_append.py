@@ -286,6 +286,8 @@ def test_a_lone_surrogate_is_stored_as_well_formed_text(db_uri, factory_home):
 
 #: One event of each kind this union types, every field filled.
 EVERY_KIND: list[ev.FactoryEvent] = [
+    ev.AskUpdated(user_id="user-1", project_id="proj-1", source="sidecar",
+                  data=ev.AskUpdatedData(ask_id="outside-edit", opened_seq=1, external_version_id="3")),
     ev.PRState(**SESSION, work_item_id="wi_1", data=ev.PRStateData(
         repo="sample/app", number=1, branch="work", linked_by="branch", state="draft", ci="pending")),
     ev.CIState(**SESSION, work_item_id="wi_1", data=ev.CIStateData(
@@ -320,6 +322,8 @@ EVERY_KIND: list[ev.FactoryEvent] = [
     ev.AskOpened(**SESSION, source="hook", data=ev.AskOpenedData(
         ask_id="ask-1", kind="permission", session_id="s-1", harness="claude_code", summary="Run ls",
         answerable_in=["inbox", "tab"], tool_name="Bash")),
+    ev.AskSent(**SESSION, source="window", data=ev.AskSentData(ask_id="ask-1", opened_seq=4, decision="allow_once")),
+    ev.AskReturned(**SESSION, source="agent_view", data=ev.AskReturnedData(ask_id="ask-1", opened_seq=4, tool_name="Bash")),
     ev.AskAnswered(**SESSION, source="window", data=ev.AskAnsweredData(
         ask_id="ask-1", decision="allow_once", answered_in="inbox", waited_seconds=3.5, memory_level="normal")),
     ev.AskWithdrawn(**SESSION, source="hook", data=ev.AskWithdrawnData(ask_id="ask-1", reason="session_ended")),
@@ -439,7 +443,7 @@ def test_a_permission_mode_change_refuses_a_mode_the_agents_row_would_ignore(mod
         })
 
 
-def test_a_fresh_database_seeds_the_epoch_from_the_clock(factory_home):
+def test_a_fresh_database_seeds_the_epoch_from_the_clock(empty_factory_database, factory_home):
     before = time.time_ns() // 1_000_000
     run_factory_migrations(db_uri=factory_home.db_uri)
 

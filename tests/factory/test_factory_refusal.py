@@ -24,6 +24,9 @@ from cowork.factory.contract import FACTORY_NEWER_REFUSAL
 from cowork.factory.lineage import UNKNOWN_COMMIT
 from cowork.factory.start import FactoryDataIsNewer, refuse_newer_data_at_start
 
+# These tests run the lineages from a first start.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
+
 ROOT = Path(__file__).resolve().parents[2]
 NEWER = "5f6a7b8c9d0e"
 NEWER_COMMIT = "c0ffee" + "0" * 34

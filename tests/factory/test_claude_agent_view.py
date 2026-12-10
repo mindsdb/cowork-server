@@ -81,7 +81,7 @@ def launch(home, *, session_id: str = SESSION, launched_at: datetime = START, ha
     )).row.seq
     record_spawned(db_uri=home.db_uri, session_id=session_id, expected_seq=seq, spawned=HostedTabSpawned(
         harness_session_id=CONVERSATION, pid=PID, cwd="/test/project", worktree=None, extra_dirs=[],
-        resume_effort=None, permission_pick=None,
+        resume_effort=None, permission_pick=None, cowork_tools="flags",
     ))
     return seq
 

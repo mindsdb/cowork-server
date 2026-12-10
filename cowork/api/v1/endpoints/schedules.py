@@ -7,10 +7,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 
+from cowork.agent_warmup import wait_for_request_agent_runtime
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.settings.app_settings import OAuthSettings
 from cowork.db.scoped import ScopedSession, ScopedSessionDep, TenantScope, TenantScopeDep
 from cowork.db.units import run_db, run_efs_unit
+from cowork.schedule_lifecycle import ACCOUNT_MISSING, account_missing
 from cowork.schemas.connectors import DisabledConnection
 from cowork.schemas.schedules import (
     DEFAULT_MODEL_SENTINEL,
@@ -214,7 +216,8 @@ def resume_schedule(schedule_id: UUID, scoped: ScopedSessionDep):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
 
-@router.post("/{schedule_id}/run-now", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require(WindowProof))])
+@router.post("/{schedule_id}/run-now", status_code=status.HTTP_202_ACCEPTED,
+             dependencies=[Depends(require(WindowProof)), Depends(wait_for_request_agent_runtime)])
 def run_schedule_now(
     schedule_id: UUID, scoped: ScopedSessionDep, background_tasks: BackgroundTasks, trial: bool = False,
 ):
@@ -247,6 +250,8 @@ def run_schedule_now(
     # press Run again.
     if ScheduleRunService(scoped).has_active_run(schedule_id):
         raise already_running
+    if account_missing(schedule):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=ACCOUNT_MISSING)
     if org_runs_full(scoped, schedule):
         raise org_full
     if not reserve_run_place():

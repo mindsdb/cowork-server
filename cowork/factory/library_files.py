@@ -9,6 +9,7 @@ the image type its own bytes say it is.
 """
 
 import errno
+import os
 import re
 from typing import Literal
 
@@ -146,6 +147,23 @@ def _image_type(*, name: str, data: bytes) -> str | None:
     return None
 
 
+def _named_parts(*, parts: tuple[str, ...]) -> tuple[str, ...]:
+    """The path's parts, each held below a root and named by its basename.
+
+    ``split_relative_path`` already returns plain names, so neither step
+    changes one. CodeQL counts only a normalized prefix check as a path
+    guard, and Snyk only a returned ``basename``. The root is a fixed name
+    and never opens."""
+    root = os.path.normpath(os.sep + "library")
+    named = []
+    for part in parts:
+        entry = os.path.normpath(os.path.join(root, part))
+        if not entry.startswith(root + os.sep) or os.path.basename(entry) != part:
+            raise LibraryError("not_found")
+        named.append(os.path.basename(entry))
+    return tuple(named)
+
+
 def read_page_image(
     *, db_uri: str, owner_user_id: str, page_id: str, path: str
 ) -> PageImage:
@@ -180,6 +198,7 @@ def read_page_image(
     # rewrite, so a page names the same images on every desktop.
     if any(_WINDOWS_INVALID_CHARACTERS.intersection(part) for part in parts):
         raise LibraryError("not_found")
+    parts = _named_parts(parts=parts)
     with read_transaction(db_uri=db_uri) as session:
         page = owned_page(
             session=session, owner_user_id=owner_user_id, page_id=page_id

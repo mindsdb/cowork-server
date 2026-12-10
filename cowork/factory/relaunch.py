@@ -65,6 +65,7 @@ from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
 )
 from cowork.factory.notifier import notifier_for
+from cowork.factory.otlp_store import sideload_locked
 from cowork.factory.records import (
     latest_conversation_empty_in_transaction, latest_conversation_reseeded_in_transaction,
 )
@@ -423,6 +424,7 @@ def _relaunch_in_transaction(
         plugin_skills=plugin_skills(
             work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
         ),
+        sideload_locked=sideload_locked(session=session, user_id=launch.user_id),
     )
     return answer, withdrawn
 

@@ -722,7 +722,7 @@ async def test_library_window_reads_each_version_and_404s_the_rest(
             row = found.json()
             assert set(row) == {
                 "page_id", "version", "sha256", "base_version", "actor", "summary", "restored_from", "created_at",
-                "body_markdown", "actor_name",
+                "body_markdown", "actor_name", "actor_flow_agent",
             }
             assert (row["page_id"], row["version"], row["actor"], row["actor_name"]) == (
                 page_id, version, {"kind": "session", "id": "writer"}, "writer",

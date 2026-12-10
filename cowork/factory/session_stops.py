@@ -278,8 +278,12 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
         if attempt.phase in _DELIVERED and _queued_prompt(current, attempt, event):
             return reduced
         return forget_stop(reduced, attempt)
+    if event.kind == "ask.returned" and attempt.allowed_tool:
+        # Claude Code never applied the sent allow, so no allowed tool runs.
+        attempt = attempt.model_copy(update={"allowed_tool": False, "tool_name": None, "tool_use_id": None})
+        reduced = reduced.model_copy(update={"stop_attempt": attempt})
     # An Anton approval card names its option as the decision, so its answer says whether it approved.
-    allowed = (event.kind == "ask.answered"
+    allowed = (event.kind in {"ask.sent", "ask.answered"}
                and (event.data.get("decision") in {"allow", "allow_once", "allow_rule"} or event.data.get("approved") is True)
                and current.blocking_asks.keys() != reduced.blocking_asks.keys())
     if attempt.phase in _DELIVERED or attempt.phase == "authorized":

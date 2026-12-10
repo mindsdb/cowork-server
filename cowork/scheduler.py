@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from cowork.agent_warmup import wait_for_agent_runtime
 from cowork.common.datetime_utils import ensure_utc
 from cowork.common.logger import get_logger, log_context
 from cowork.db.scoped import (
@@ -27,7 +28,7 @@ from cowork.db.scoped import (
 from cowork.db.units import FilesystemBusy, run_db
 from cowork.handlers.turn_errors import MODEL_UNAVAILABLE_CODES
 from cowork.models.schedule import Schedule, ScheduleRun
-from cowork.schedule_lifecycle import ScheduleEvent, apply
+from cowork.schedule_lifecycle import ACCOUNT_MISSING, ScheduleConflict, ScheduleEvent, account_missing, apply
 from cowork.schedule_timing import missed_slots, next_future_occurrence
 from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus, RunTrigger, resolve_schedule_model
 from cowork.services.schedules import (
@@ -336,10 +337,11 @@ _active_run_ids: set[UUID] = set()
 _active_run_lock = threading.Lock()
 
 
-async def run_admitted(schedule_id: UUID, **kwargs) -> None:
+async def run_admitted(schedule_id: UUID, *, agent_warmup: asyncio.Task | None = None, **kwargs) -> None:
     """execute_schedule for a run that already reserved its place, giving the
     place back when the run ends."""
     try:
+        await wait_for_agent_runtime(agent_warmup)
         await execute_schedule(schedule_id, **kwargs)
     finally:
         _admission.release()
@@ -595,21 +597,18 @@ async def _renew_lease(run_id: UUID, *, schedule_id: UUID, lost: asyncio.Event |
 
 def _read_schedule(session: ScopedSession, *, schedule_id: UUID) -> _ScheduledTurn:
     schedule = ScheduleService(session).get_schedule(schedule_id)
-    # A scheduled run has no request, so it derives its tenant identity from
-    # the schedule row (see _principal_for_schedule). None in local mode.
-    try:
-        principal = _principal_for_schedule(schedule)
-    except MissingTenantScopeError:
-        # A corrupt row (NULL org in org mode) can never resolve an
-        # identity, so it can never run. Disable it, else the unadvanced
-        # next_run_at keeps the slot due and every poll re-fires the same
-        # failure. The re-raise records the run as failed.
+    if account_missing(schedule):
+        # It can never run. Switch it off, else the unadvanced next_run_at
+        # keeps the slot due and every poll re-fires the same failure. The
+        # raise records the run as failed, with the reason.
         schedule.enabled = False
         session.add(schedule)
         session.commit()
-        raise
+        raise ScheduleConflict(ACCOUNT_MISSING)
     return _ScheduledTurn(
-        principal=principal,
+        # A scheduled run has no request, so it derives its tenant identity
+        # from the schedule row. None in local mode.
+        principal=_principal_for_schedule(schedule),
         title=schedule.title,
         prompt=schedule.prompt,
         model=schedule.model,
@@ -1178,6 +1177,8 @@ async def _execute_schedule(
         }.get(outcome, _UNCERTAIN_ERROR)
         if end is not None and end.error:
             error = end.error
+        elif isinstance(exc, ScheduleConflict):
+            error = str(exc)
         # A run that raised consumes its cron slot like one that failed inside
         # its turn. Left due, the next poll starts it again, and a failure that
         # repeats (a timeout, a revoked permission) re-fires every poll. A busy
@@ -2010,7 +2011,7 @@ def _poll(
     return due
 
 
-async def _scheduler_loop() -> None:
+async def _scheduler_loop(*, agent_warmup: asyncio.Task | None = None) -> None:
     from cowork.services.artifact_autopublish import start_due_self_heals
     from cowork.services.artifact_heal_sweep import start_heal_sweep
 
@@ -2047,7 +2048,8 @@ async def _scheduler_loop() -> None:
                     extra={"event": "schedule_admission_full", "count": len(due) - index},
                 )
                 break
-            run = asyncio.create_task(run_admitted(slot.schedule_id, is_manual=False, slot_at=slot.slot_at))
+            run = asyncio.create_task(run_admitted(slot.schedule_id, is_manual=False, slot_at=slot.slot_at,
+                                                  agent_warmup=agent_warmup))
             _scheduled_runs.add(run)
             run.add_done_callback(_scheduled_runs.discard)
         # The artifact self-heals remote turn ends asked for, each project at
@@ -2059,11 +2061,11 @@ async def _scheduler_loop() -> None:
         start_heal_sweep()
 
 
-def start_scheduler() -> None:
+def start_scheduler(*, agent_warmup: asyncio.Task | None = None) -> None:
     global _scheduler_task
     if _scheduler_task is not None and not _scheduler_task.done():
         return
-    _scheduler_task = asyncio.create_task(_scheduler_loop())
+    _scheduler_task = asyncio.create_task(_scheduler_loop(agent_warmup=agent_warmup))
     logger.info("Scheduler background task created")
 
 
