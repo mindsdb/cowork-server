@@ -475,6 +475,46 @@ def test_each_refusal_names_itself_and_leaves_the_setting_as_it_was(
     assert {page.file_origin for page in _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project).values()} == {"cowork"}
 
 
+@pytest.mark.parametrize("case", ["beside-project-folder", "beside-library-folder", "repository-docs"])
+def test_a_folder_beside_each_refused_one_is_saved_and_listed(
+    folder_api, factory_home, factory_work_item_project, other_project, tmp_path, case,
+):
+    """The accepted half of the refusal table: a sibling of another project's
+    folder, a sibling of another project's Library folder, and the ``docs``
+    folder of a git repository no project uses."""
+    if case == "beside-project-folder":
+        picked = tmp_path / "work notes"
+    elif case == "beside-library-folder":
+        picked = tmp_path / "team notes 2"
+    else:
+        (tmp_path / "repo" / ".git").mkdir(parents=True)
+        _put(folder=tmp_path / "repo" / ".git", path="HEAD.md", body=b"# Not a note\n")
+        picked = tmp_path / "repo" / "docs"
+    _put(folder=picked, path="plan.md", body=b"# Plan\n")
+
+    response = _save(folder_api, project_id=factory_work_item_project, folder=picked)
+
+    assert (response.status_code, response.json()["folder"], response.json()["listed"]) == (200, _real(picked), 1)
+    pages = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+    assert {path: page.file_origin for path, page in pages.items()} == {"plan.md": "folder"}
+
+
+@POSIX_ONLY
+def test_a_saved_folder_now_a_link_refuses_a_listing_and_lists_nothing_from_its_target(
+    folder_api, factory_home, factory_work_item_project, notes, tmp_path,
+):
+    assert _save(folder_api, project_id=factory_work_item_project, folder=notes).status_code == 200
+    elsewhere = tmp_path / "elsewhere"
+    _put(folder=elsewhere, path="planted.md", body=b"# Planted\n")
+    notes.rename(tmp_path / "moved")
+    notes.symlink_to(elsewhere)
+
+    response = _look(folder_api, project_id=factory_work_item_project)
+
+    assert (response.status_code, response.json()) == (409, {"detail": {"error": "library_folder_link"}})
+    assert _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project) == {}
+
+
 def test_a_project_with_a_folder_refuses_another(folder_api, factory_home, factory_work_item_project, notes, tmp_path):
     assert _save(folder_api, project_id=factory_work_item_project, folder=notes).status_code == 200
     elsewhere = tmp_path / "elsewhere"
