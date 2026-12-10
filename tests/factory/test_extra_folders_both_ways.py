@@ -1,6 +1,6 @@
 """Both ways for a Project's extra folders on a Codex · MindsHub agent: Start work, Build and Review in each Code
 Project mode, through the routes desktop calls (both_ways_extra_folders.py). The base launches come from the fixture
-below, which the same module captured in an export of b4dc839d8, the commit before extra folders.
+below, which the same module captured in an export of feb8f440b, the factory-m0 commit this branch merged in last.
 
 A Project that lists no extra folders launches every agent as the base did, and its configs name no extra folders. A
 Project that lists two adds only the folders: to each config's additional folders and extra folders, to its developer
@@ -27,7 +27,7 @@ body = test_engine_launch.body
 local_engine = test_engine_launch.local_engine
 
 BASE = ExtraFolderRuns.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "extra_folders_engine_b4dc839d8.json").read_text(encoding="utf-8"),
+    (Path(__file__).parent / "fixtures" / "extra_folders_engine_feb8f440b.json").read_text(encoding="utf-8"),
 )
 
 
