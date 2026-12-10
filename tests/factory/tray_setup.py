@@ -68,7 +68,7 @@ def spawn(*, db_uri: str, session_id: str = WRITER, expected_seq: int | None = N
     """The writer's tab spawned for its launch; a relaunch names its launch's seq, as desktop main does."""
     record_spawned(db_uri=db_uri, session_id=session_id, expected_seq=expected_seq, spawned=HostedTabSpawned(
         harness_session_id=str(uuid4()), pid=4242, cwd="/work", worktree=None, extra_dirs=[], resume_effort=None,
-        permission_pick=None,
+        permission_pick=None, cowork_tools="flags",
     ))
 
 

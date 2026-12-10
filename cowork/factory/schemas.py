@@ -69,6 +69,22 @@ class SnapshotWorkItem(WorkItem):
     changed_seq: NonNegativeInt
 
 
+class SnapshotSessionRow(SessionRow):
+    """An Agents row as the snapshot carries it, with whether its newest launch still owes the agent its go's
+    start line."""
+
+    #: The newest launch, the one ``launch_seq`` names, owes the agent its go's
+    #: start line (``session_launches.owes_start_line``): it opened a Codex
+    #: tab's trust step, as ``trust_step`` says, or it is a Start again that no
+    #: process registered on. The trust step's own exit leaves such a row
+    #: Stopped, and a Start again whose start failed leaves it Failed; in both
+    #: the group is ``stopped``, and the relaunch accepts Start again on
+    #: ``launch_seq``. End agent leaves the flag as it was and moves the row to
+    #: Done (group ``ended``), and the relaunch then refuses Start again.
+    #: False on every other row.
+    owes_start_line: bool
+
+
 class SessionCost(BaseModel):
     """One recorded agent's cost and working time over all its conversations.
     The money, in micro-USD, and the time come from its run rollup
@@ -125,9 +141,15 @@ class FactoryState(BaseModel):
     #: Today’s saved rule cards whose effective slot versions can still be undone.
     recent_rule_saves: list[OpenAsk] = Field(default_factory=list)
     #: The signed-in owner's last 50 expired asks whose card closes to one row,
-    #: newest first: MCP questions, and a Codex engine's approvals and questions.
+    #: newest first: MCP questions, a Codex engine's approvals and questions,
+    #: and an Anton agent's questions and approval cards.
     recent_expired_asks: list[OpenAsk] = Field(default_factory=list)
-    sessions: list[SessionRow] = Field(default_factory=list)
+    #: The signed-in owner's last 50 Anton and Codex engine asks that a quit or restart withdrew
+    #: as "Cowork restarted", newest close first, each with its ``closed_at``
+    #: and ``withdrawal_reason``. A window that loads after the relaunch never
+    #: saw the close's event, so this list is how it shows the card closed.
+    recent_restarted_asks: list[OpenAsk] = Field(default_factory=list)
+    sessions: list[SnapshotSessionRow] = Field(default_factory=list)
     #: The signed-in owner's work items, open and closed, in number order;
     #: empty when no owner is signed in.
     work_items: list[SnapshotWorkItem] = Field(default_factory=list)

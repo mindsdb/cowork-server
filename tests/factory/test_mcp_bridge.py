@@ -384,6 +384,33 @@ def test_pending_calls_each_get_a_connection_deadline_and_excess_work_is_refused
     assert sorted(deadlines) == [100.0 + mcp_bridge.CONNECT_SECONDS, 101.0 + mcp_bridge.CONNECT_SECONDS]
 
 
+def test_both_stdio_loops_refuse_an_oversized_line_and_read_the_next_message(tmp_path, monkeypatch):
+    """The session bridge and ``cowork-mcp hooks`` share one framing: a line past MAX_MESSAGE_BYTES is read to its
+    end and refused, and the next line is a message of its own. Each loop keeps its own blank-line answer."""
+    monkeypatch.setattr(mcp_bridge, "MAX_MESSAGE_BYTES", 64)
+
+    def offline(*, factory, deadline):
+        raise TimeoutError()
+
+    monkeypatch.setattr(mcp_bridge, "_connect", offline)
+    oversized = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping", "pad": "x" * 300}).encode()
+    ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+    source = oversized + b"\n\n" + ping + b"\n"
+
+    output = io.BytesIO()
+    mcp_bridge.main(folder=session_folder(home=tmp_path), source=io.BytesIO(source), output=output)
+    replies = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [(reply["id"], reply["error"]["code"]) for reply in replies] == [(None, -32600), (None, -32700), (1, -32000)]
+
+    output = io.BytesIO()
+    mcp_bridge.hooks_main(source=io.BytesIO(source), output=output)
+    replies = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert replies == [
+        {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "MCP message is too large"}},
+        {"jsonrpc": "2.0", "id": 1, "result": {}},
+    ]
+
+
 @pytest.mark.parametrize("size", [103, 104])
 def test_socket_discovery_uses_launch_path_bytes_and_ignores_stale_short_home_pointer(tmp_path, size):
     with tempfile.TemporaryDirectory(dir="/tmp") as short:
@@ -419,3 +446,171 @@ def test_the_bridge_reads_the_token_file_the_contract_names(tmp_path):
     token_file.write_text(json.dumps({contract.MCP_TOKEN_KEY: "contract-token"}))
     token_file.chmod(0o600)
     assert mcp_bridge._token(folder=folder, expected_digest=None) == "contract-token"
+
+
+def test_the_bridge_names_the_server_and_the_variable_the_contract_names():
+    """The bridge keeps literals so it starts on the standard library alone; they must match the contract."""
+    assert mcp_bridge.SERVER_NAME == contract.COWORK_MCP_SERVER
+    assert mcp_bridge.SESSION_FOLDER_ENV == contract.SESSION_FOLDER_ENV
+    assert mcp_bridge.USAGE == "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
+
+
+def _no_credential(monkeypatch) -> None:
+    """Fail the test on any token read or sidecar connection."""
+    def refuse(**kwargs):
+        pytest.fail("the bridge reached for a credential")
+
+    monkeypatch.setattr(mcp_bridge, "read_token_bytes", lambda folder: pytest.fail("the bridge read a token"))
+    monkeypatch.setattr(mcp_bridge, "_connect", refuse)
+    monkeypatch.setattr(mcp_bridge, "_relay", refuse)
+
+
+NO_SESSION_EXCHANGE = [
+    (b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}',
+     {"jsonrpc": "2.0", "id": 1, "result": {
+         "protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": False}},
+         "serverInfo": {"name": "cowork", "version": "1"},
+     }}),
+    (b'{"jsonrpc":"2.0","method":"notifications/initialized"}', None),
+    (b'{"jsonrpc":"2.0","id":"list","method":"tools/list","params":{}}',
+     {"jsonrpc": "2.0", "id": "list", "result": {"tools": []}}),
+    (b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"library_write","arguments":{}}}',
+     {"jsonrpc": "2.0", "id": 3, "error": {
+         "code": -32601, "message": "Cowork's tools are available only to an agent Cowork starts",
+     }}),
+    (b'{"jsonrpc":"2.0","id":4,"method":"ping"}', {"jsonrpc": "2.0", "id": 4, "result": {}}),
+    # A client that asks for a version Cowork doesn't speak gets the newest.
+    (b'{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}',
+     {"jsonrpc": "2.0", "id": 5, "result": {
+         "protocolVersion": "2025-11-25", "capabilities": {"tools": {"listChanged": False}},
+         "serverInfo": {"name": "cowork", "version": "1"},
+     }}),
+    (b"{not json", {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON"}}),
+    # This server sends no requests, so a response from the client gets no reply.
+    (b'{"jsonrpc":"2.0","id":6,"result":{}}', None),
+    (b'{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found"}}', None),
+    (b'{"jsonrpc":"2.0","id":8,"method":"ping"}', {"jsonrpc": "2.0", "id": 8, "result": {}}),
+]
+
+
+def test_both_bridges_read_stdio_through_one_framing_reader(monkeypatch):
+    """A message over the cap is read to its end and refused, a body that isn't JSON is refused, and reading
+    goes on with the next line."""
+    monkeypatch.setattr(mcp_bridge, "MAX_MESSAGE_BYTES", 16)
+    written = []
+    source = io.BytesIO(b'{"id":1}\r\n' + b"x" * 50 + b"\n" + b"{not json\n" + b'{"id":2}')
+    messages = list(mcp_bridge._stdio_messages(source=source, write=written.append, parse=json.loads))
+    assert messages == [{"id": 1}, {"id": 2}]
+    assert [json.loads(answer)["error"] for answer in written] == [
+        {"code": -32600, "message": "MCP message is too large"}, {"code": -32700, "message": "Invalid JSON"},
+    ]
+
+
+@pytest.mark.parametrize("named", [None, ""])
+def test_with_no_session_the_bridge_serves_no_tools_and_reads_no_token(tmp_path, monkeypatch, named):
+    session_folder(home=tmp_path)
+    _no_credential(monkeypatch)
+    output = io.BytesIO()
+    source = io.BytesIO(b"".join(body + b"\n" for body, _ in NO_SESSION_EXCHANGE))
+    mcp_bridge.run(argv=["cowork-mcp"], named=named, source=source, output=output)
+    assert [json.loads(line) for line in output.getvalue().splitlines()] == [
+        answer for _, answer in NO_SESSION_EXCHANGE if answer is not None
+    ]
+
+
+async def test_the_installed_shim_with_no_argument_and_no_session_answers_a_users_own_claude(tmp_path):
+    """The shared local-scope entry starts the shim with no argument. A ``claude`` Cowork didn't start has no
+    session folder in its environment, so the bridge answers it alone, never reaches the sidecar, and ends with
+    its stdin."""
+    session_folder(home=tmp_path)
+    hook_listener.install_mcp_shim(home=tmp_path)
+    app = FastAPI()
+    requests = []
+
+    @app.post("/mcp")
+    async def mcp(request: Request):
+        requests.append(await request.body())
+        return Response(status_code=500)
+
+    listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+    environment = {name: value for name, value in os.environ.items() if name != contract.SESSION_FOLDER_ENV}
+    try:
+        process = await asyncio.create_subprocess_exec(
+            tmp_path / "bin" / "cowork-mcp", env=environment,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(
+            process.communicate(b"".join(body + b"\n" for body, _ in NO_SESSION_EXCHANGE)), timeout=10,
+        )
+        assert process.returncode == 0 and stderr == b""
+        assert [json.loads(line) for line in stdout.splitlines()] == [
+            answer for _, answer in NO_SESSION_EXCHANGE if answer is not None
+        ]
+        assert requests == []
+    finally:
+        await listener.stop()
+
+
+async def test_the_session_folder_variable_relays_as_the_folder_argument_does(tmp_path):
+    folder = session_folder(home=tmp_path)
+    hook_listener.install_mcp_shim(home=tmp_path)
+    app = FastAPI()
+    tokens = []
+
+    @app.post("/mcp")
+    async def mcp(request: Request):
+        tokens.append(request.headers["X-Cowork-MCP-Token"])
+        message = json.loads(await request.body())
+        return JSONResponse({"jsonrpc": "2.0", "id": message["id"], "result": {"tools": [{"name": "library_read"}]}})
+
+    listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+    try:
+        process = await asyncio.create_subprocess_exec(
+            tmp_path / "bin" / "cowork-mcp", env={**os.environ, contract.SESSION_FOLDER_ENV: str(folder)},
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(
+            process.communicate(b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'), timeout=10,
+        )
+        assert process.returncode == 0 and stderr == b""
+        assert json.loads(stdout) == {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "library_read"}]}}
+        assert tokens == ["fixture-mcp"]
+    finally:
+        await listener.stop()
+
+
+@pytest.mark.parametrize("spelling", ["relative", "trailing slash", "dot", "dot dot"])
+def test_a_session_folder_variable_that_is_not_absolute_and_normalized_is_refused(tmp_path, monkeypatch, spelling):
+    folder = session_folder(home=tmp_path)
+    value = {
+        "relative": os.path.relpath(folder),
+        "trailing slash": f"{folder}/",
+        "dot": f"{folder.parent}/./{folder.name}",
+        "dot dot": f"{folder}/../{folder.name}",
+    }[spelling]
+    _no_credential(monkeypatch)
+    monkeypatch.setattr(mcp_bridge, "main", lambda **kwargs: pytest.fail("the bridge relayed"))
+    with pytest.raises(SystemExit) as refused:
+        mcp_bridge.run(argv=["cowork-mcp"], named=value,
+                       source=io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'), output=io.BytesIO())
+    assert refused.value.code == f"cowork-mcp: {contract.SESSION_FOLDER_ENV} must be an absolute, normalized path"
+    assert str(folder.name) not in str(refused.value.code)
+
+
+def test_the_session_folder_variable_gets_the_folder_arguments_token_checks(tmp_path, monkeypatch):
+    folder = session_folder(home=tmp_path)
+    (folder / "tokens.json").chmod(0o644)
+    monkeypatch.setattr(mcp_bridge, "_connect", lambda **kwargs: pytest.fail("a shared token reached a socket"))
+    request = b'{"jsonrpc":"2.0","id":10,"method":"ping"}\n'
+    for argv, named in ((["cowork-mcp", str(folder)], None), (["cowork-mcp"], str(folder))):
+        output = io.BytesIO()
+        mcp_bridge.run(argv=argv, named=named, source=io.BytesIO(request), output=output)
+        assert json.loads(output.getvalue()) == {
+            "jsonrpc": "2.0", "id": 10, "error": {"code": -32000, "message": "Cowork MCP transport unavailable"},
+        }
+
+
+def test_more_than_two_arguments_print_the_usage():
+    with pytest.raises(SystemExit) as refused:
+        mcp_bridge.run(argv=["cowork-mcp", "a", "b", "c"], named=None, source=io.BytesIO(), output=io.BytesIO())
+    assert refused.value.code == mcp_bridge.USAGE

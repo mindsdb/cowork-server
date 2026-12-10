@@ -278,7 +278,11 @@ class CodexEngineSession:
         )
         self._skill_roots = None if config.skill_roots is None else tuple(config.skill_roots)
         self._model = config.model
-        self._task_mode = config.task_mode
+        # A Factory agent's plan step saves its page and asks for the go through
+        # Cowork's tools, which Plan mode's instructions keep the model from
+        # calling. prepare_launch's read-only sandbox and approval "never"
+        # still keep it from writing until its build turn.
+        self._collaboration_mode = "plan" if config.task_mode == "plan" and config.factory_mcp is None else "default"
         self._reasoning_effort = config.reasoning_effort
         self._service_tier = config.service_tier
         self._personality = config.personality
@@ -390,7 +394,7 @@ class CodexEngineSession:
                 **self._sandbox_params(self._sandbox_policy),
                 "summary": "concise",
                 "collaborationMode": {
-                    "mode": "plan" if self._task_mode == "plan" else "default",
+                    "mode": self._collaboration_mode,
                     "settings": {
                         "model": self._model,
                         "reasoning_effort": self._reasoning_effort,

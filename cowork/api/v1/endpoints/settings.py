@@ -162,6 +162,71 @@ def _reject_malformed_role_defaults(updates: dict[str, Any]) -> None:
         )
 
 
+_ROLE_PROVIDER_KEYS = ("planning_provider", "coding_provider", "router_provider")
+_OWN_MODEL_CREDENTIAL_KEYS = (
+    "anthropic_api_key",
+    "openai_api_key",
+    "gemini_api_key",
+    "openai_compatible_api_key",
+    "openai_base_url",
+)
+
+
+def _is_mindshub(provider: object) -> bool:
+    """Whether a provider value names MindsHub, in any spelling a client sends.
+
+    The one place that decides this: the role fields arrive as ``minds_cloud``,
+    but the renderer's ``providers_json`` and ``model_overrides`` entries say
+    ``minds-cloud``, so dashes, capitals and surrounding spaces all count.
+    """
+    return str(provider or "").strip().lower().replace("-", "_") == Provider.MINDS_CLOUD.value
+
+
+def _reject_own_model_in_org(scope: TenantScope, updates: dict[str, Any]) -> None:
+    """400 on a write that would run an organization on its own model provider.
+
+    Org mode runs every turn on MindsHub with a key minted for the turn
+    (``turnqueue/producer.py``), so another provider, its endpoint or its key
+    is never used there. Accepting one only left Settings showing a provider
+    that cannot run. Clearing a value (an empty string or a DELETE) is still
+    allowed, so an organization holding such rows can remove them. Local mode,
+    which runs the person's own provider, is unaffected.
+    """
+    if not scope.org_mode:
+        return
+    refused: list[str] = []
+    for key, value in (updates or {}).items():
+        if value is None or value == "***":
+            continue
+        if key in _ROLE_PROVIDER_KEYS:
+            if str(value).strip() and not _is_mindshub(value):
+                refused.append(key)
+        elif key in _OWN_MODEL_CREDENTIAL_KEYS:
+            if str(value).strip():
+                refused.append(key)
+        elif key in ("providers_json", "model_overrides"):
+            try:
+                parsed = json.loads(value) if isinstance(value, str) and value.strip() else None
+            except ValueError:
+                continue  # malformed JSON is the field validation's to refuse
+            if key == "providers_json" and isinstance(parsed, list):
+                named = [c.get("type") for c in parsed if isinstance(c, dict)]
+            elif key == "model_overrides" and isinstance(parsed, dict):
+                named = [o.get("providerType") for o in parsed.values() if isinstance(o, dict)]
+            else:
+                named = []
+            if any(p and not _is_mindshub(p) for p in named):
+                refused.append(key)
+    if refused:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "This organization's agent runs on MindsHub, so it can't use another "
+                f"model provider, endpoint or key ({', '.join(sorted(refused))})."
+            ),
+        )
+
+
 async def _reject_unservable_models(
     scope: TenantScope,
     updates: dict[str, Any],
@@ -315,6 +380,7 @@ async def bulk_upsert_settings(
     # Skipped values (None/"***") are never written — don't let them trip the gate.
     live_keys = [k for k, v in (body.values or {}).items() if v is not None and v != "***"]
     _require_org_admin_for(live_keys, scope, principal)
+    _reject_own_model_in_org(scope, body.values or {})
     # Before anything is staged, so a bad model id 400s with nothing written —
     # same all-or-nothing contract as the field validation below.
     _reject_approvals_off_stamp(keys=live_keys)
@@ -346,6 +412,7 @@ async def upsert_setting(
     request: Request = None,
 ) -> SettingResponse:
     _require_org_admin_for([key], scope, principal)
+    _reject_own_model_in_org(scope, {key: body.value})
     _reject_approvals_off_stamp(keys=[key])
     _reject_malformed_role_defaults({key: body.value})
     _reject_decision_model_url_without_host(updates={key: body.value})

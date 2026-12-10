@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from cowork.factory.input_contracts import EngineSubmission
@@ -169,6 +170,8 @@ class TurnExecutor:
         run_next_queued: Callable[[str, EngineCredentials], CodingSession],
         deliver_pending_steer: Callable[[CodingSession, EngineSession, str, str, tuple[EngineInputReference, ...], EngineSubmission | None], None],
         factory_db_uri: str | None = None,
+        hold_factory_plan: Callable[[str], None] | None = None,
+        send_factory_build: Callable[[str, EngineCredentials], None] | None = None,
     ) -> None:
         self._runtimes = runtimes
         self._store = store
@@ -179,6 +182,8 @@ class TurnExecutor:
         self._run_next_queued = run_next_queued
         self._deliver_pending_steer = deliver_pending_steer
         self._factory_db_uri = factory_db_uri
+        self._hold_factory_plan = hold_factory_plan
+        self._send_factory_build = send_factory_build
 
     def execute(
         self,
@@ -198,6 +203,9 @@ class TurnExecutor:
         reservation_released = False
         model = ""
         branch_use = ExitStack()
+        with self._state_lock:
+            # The turn's own reservation keeps the app shutdown's mark after the turn releases it.
+            reservation = self._running.get(session_id)
         try:
             session = self._get_session(session_id)
             branch_use.enter_context(engine_workspace_use(db_uri=self._factory_db_uri, task=session))
@@ -284,6 +292,19 @@ class TurnExecutor:
             with branch_use:
                 if engine_session is not None:
                     self._runtimes.discard_if_closed(session_id, engine_session)
+            with self._state_lock:
+                # An app shutdown closes Code under this turn, so it leaves a Factory writer's plan as it is. The sweep
+                # after the desktop's next MindsHub credential push holds or sends it
+                # (cowork.factory.engine_plan_go.send_due_build_turns).
+                shutdown = reservation is not None and reservation.interruption_requested
+            if not shutdown and self._hold_factory_plan is not None:
+                # A plan the writer revised during this turn moves its task back to plan before a queued instruction
+                # runs, so that instruction runs read-only.
+                self._continue_factory_plan(session_id, partial(self._hold_factory_plan, session_id))
+            if not shutdown and self._send_factory_build is not None:
+                # A go that came while this turn ran starts the writer's build turn, however the turn ended. It goes
+                # before the queue, so an instruction queued after the go runs in build, at that turn's end.
+                self._continue_factory_plan(session_id, partial(self._send_factory_build, session_id, credentials))
             if finished_status == SessionStatus.completed:
                 self._continue_queue(session_id, credentials)
 
@@ -420,11 +441,27 @@ class TurnExecutor:
             running = self._running.get(session_id)
             return bool(running and running.interruption_requested)
 
+    @staticmethod
+    def _continue_factory_plan(session_id: str, step: Callable[[], None]) -> None:
+        """Run one step that lets a Factory writer's plan take effect after its turn ended. The step skips a task
+        that already runs another turn (cowork.factory.engine_plan_go)."""
+        try:
+            step()
+        except Exception as error:  # noqa: BLE001 - the worker thread outlives a failed step, and the go stays recorded.
+            from cowork.factory.engine_plan_go import log_build_turn_failure
+
+            log_build_turn_failure(session_id=session_id, error=error)
+
     def _continue_queue(self, session_id: str, credentials: EngineCredentials) -> None:
         try:
             # An approval answered during a fork can finish the parent turn
             # before the fork releases its maintenance reservation.
             with self._runtimes.session_lock(session_id):
+                with self._state_lock:
+                    if session_id in self._running:
+                        # Another turn took the task after this one ended, such as a Factory writer's build turn.
+                        # That turn's own end continues the queue.
+                        return
                 self._run_next_queued(session_id, credentials)
         except Exception as exc:  # noqa: BLE001 - queued work must fail visibly without killing the worker.
             self._emit(

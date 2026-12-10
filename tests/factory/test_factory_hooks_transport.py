@@ -224,37 +224,122 @@ def _opened_earlier(*, factory_home, seconds: float) -> None:
         connection.close()
 
 
-@pytest.mark.parametrize(("first", "report", "expected"), [
-    ("allow_once", "PostToolUse", None),
-    ("allow_once", "PostToolUseFailure", None),
-    ("allow_rule", "PostToolUse", None),
-    ("deny", "Stop", None),
-    ("deny", "PreCompact", None),
-    ("deny", "PostToolUse", "tab"),
-    ("tab", "PostToolUse", "tab"),
-    ("tab", "Stop", "tab"),
-    ("allow_once", "UserPromptSubmit", None),
-    ("tab", "UserPromptSubmit", "tab"),
+def _stamp(at):
+    return at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _transcript_lines(*, decision, source, at, attachment_at=None, prompt="prompt", denial=None, sidechain=False,
+                      tool_id="tool-use", command="make test", used_at=None):
+    """Claude Code 2.1.337's lines for one Bash call, as a session transcript records them.
+
+    The model's call is written before its dialog opens: by default a minute before ``at``, the result's time."""
+    common = {"isSidechain": sidechain, "session_id": "harness-id", "sessionId": "harness-id", "version": "2.1.337"}
+    stamp = _stamp(at)
+    used = _stamp(used_at or at - timedelta(minutes=1))
+    lines = [{**common, "type": "assistant", "timestamp": used, "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": command}},
+    ]}}]
+    if attachment_at is not None:
+        lines.append({**common, "type": "attachment", "timestamp": attachment_at.isoformat(timespec="milliseconds"),
+                      "attachment": {"type": "hook_permission_decision", "decision": decision,
+                                     "toolUseID": tool_id, "hookEvent": "PermissionRequest"}})
+    result = {**common, "type": "user", "timestamp": stamp, "promptId": prompt, "message": {"role": "user", "content": [
+        {"tool_use_id": tool_id, "type": "tool_result", "content": "done", "is_error": decision == "deny"},
+    ]}}
+    if source is not None:
+        result["permissionDecision"] = {"decision": "reject" if decision == "deny" else "accept", "source": source}
+    if denial is not None:
+        result["toolDenialKind"] = denial
+    return [*lines, result]
+
+
+# What Claude Code's transcript holds once the tool's result is written. "hook" and "terminal" are
+# the two winners; the rest are transcripts that must never credit the Inbox.
+TRANSCRIPTS = {
+    "hook": lambda decision, sent: _transcript_lines(decision=decision, source="hook", at=sent,
+                                                    attachment_at=sent + timedelta(milliseconds=40)),
+    "terminal": lambda decision, sent: _transcript_lines(decision=decision, source="user_temporary", at=sent),
+    "terminal_no": lambda decision, sent: _transcript_lines(decision="deny", source=None, at=sent, denial="user-rejected"),
+    "earlier_hook": lambda decision, sent: _transcript_lines(decision=decision, source="hook", at=sent,
+                                                            attachment_at=sent - timedelta(seconds=1)),
+    "other_decision": lambda decision, sent: _transcript_lines(
+        decision="allow" if decision == "deny" else "deny", source="hook", at=sent, attachment_at=sent + timedelta(milliseconds=40)),
+    "other_prompt": lambda decision, sent: _transcript_lines(decision=decision, source="hook", at=sent, prompt="later",
+                                                            attachment_at=sent + timedelta(milliseconds=40)),
+    "sidechain": lambda decision, sent: _transcript_lines(decision=decision, source="hook", at=sent, sidechain=True,
+                                                         attachment_at=sent + timedelta(milliseconds=40)),
+    "empty": lambda decision, sent: [],
+}
+
+
+@pytest.mark.parametrize(("first", "transcript", "report", "expected"), [
+    # Claude Code applied the Inbox answer: the card ends as the user's answer.
+    ("allow_once", "hook", "PostToolUse", ("answered", "inbox", "allow_once")),
+    ("allow_once", "hook", "PostToolUseFailure", ("answered", "inbox", "allow_once")),
+    ("allow_rule", "hook", "PostToolUse", ("answered", "inbox", "allow_rule")),
+    ("deny", "hook", "Stop", ("answered", "inbox", "deny")),
+    ("deny", "hook", "PreCompact", ("answered", "inbox", "deny")),
+    # The person answered the terminal's dialog first, and Claude Code dropped the hook's late answer.
+    ("allow_once", "terminal", "PostToolUse", ("answered_in_tab", "tab", None)),
+    ("allow_once", "hook", "Stop", ("answered", "inbox", "allow_once")),
+    ("allow_once", "hook", "SessionEnd", ("answered", "inbox", "allow_once")),
+    ("deny", "hook", "SessionEnd", ("answered", "inbox", "deny")),
+    ("deny", "terminal", "PostToolUse", ("answered_in_tab", "tab", None)),
+    ("allow_once", "terminal", "Stop", ("answered_in_tab", "tab", None)),
+    ("deny", "terminal_no", "Stop", ("answered_in_tab", "tab", None)),
+    ("tab", None, "PostToolUse", ("answered_in_tab", "tab", None)),
+    ("tab", None, "Stop", ("answered_in_tab", "tab", None)),
+    # The user's next prompt closes the dialog: its transcript settles a sent answer, and an unsent one was the tab's.
+    ("allow_once", "hook", "UserPromptSubmit", ("answered", "inbox", "allow_once")),
+    ("allow_once", None, "UserPromptSubmit", ("withdrawn", None, None)),
+    ("tab", None, "UserPromptSubmit", ("answered_in_tab", "tab", None)),
+    # With no transcript, a report of the denied command is the only witness: the terminal answered.
+    ("deny", None, "PostToolUse", ("answered_in_tab", "tab", None)),
+    ("deny", None, "PostToolUseFailure", ("answered_in_tab", "tab", None)),
+    # No transcript says which answer won.
+    ("allow_once", None, "PostToolUse", ("withdrawn", None, None)),
+    ("allow_once", None, "PostToolUseFailure", ("withdrawn", None, None)),
+    ("allow_rule", None, "PostToolUse", ("withdrawn", None, None)),
+    ("deny", None, "Stop", ("withdrawn", None, None)),
+    ("deny", None, "PreCompact", ("withdrawn", None, None)),
+    ("allow_once", "empty", "PostToolUse", ("withdrawn", None, None)),
+    ("deny", "empty", "Stop", ("withdrawn", None, None)),
+    ("allow_once", "earlier_hook", "PostToolUse", ("withdrawn", None, None)),
+    ("deny", "earlier_hook", "Stop", ("withdrawn", None, None)),
+    ("allow_once", "other_decision", "PostToolUse", ("withdrawn", None, None)),
+    ("deny", "other_decision", "Stop", ("withdrawn", None, None)),
+    ("deny", "other_prompt", "Stop", ("withdrawn", None, None)),
+    ("allow_once", "sidechain", "PostToolUse", ("withdrawn", None, None)),
+    # The session ends before the file shows which answer won.
+    ("allow_once", None, "SessionEnd", ("withdrawn", None, None)),
+    ("deny", "empty", "SessionEnd", ("withdrawn", None, None)),
 ])
-async def test_permission_hook_through_window_and_native_dialog(sidecar, factory_home, monkeypatch, first, report, expected):
+async def test_permission_hook_through_window_and_native_dialog(
+    sidecar, factory_home, tmp_path, monkeypatch, first, transcript, report, expected,
+):
     from cowork.factory import claude_permission_asks
 
     # Models a release with independently verified native command-hook behavior.
     monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
+    path = tmp_path / "claude" / "projects" / "-work" / "harness-id.jsonl"
+    path.parent.mkdir(parents=True)
+    located = {"transcript_path": str(path)} if transcript is not None else {}
     async with sidecar() as server, asyncio.timeout(10):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
-            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest")))
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
             ask, = await _open_asks(server, 1)
             assert ask["answerable_in"] == ["inbox", "tab"]
             assert ask["grant"]["command"] == "make test"
             answer_url = f"/api/v1/factory/asks/{ask['ask_id']}/answer"
+            sent = datetime.now(UTC)
             if first != "tab":
                 body = {"decision": first}
                 if first == "allow_rule":
                     body["rule"] = ask["grant"]["remember"]
                 answer = await server.api.post(answer_url, headers=WINDOW, json=body)
                 assert answer.status_code == 200 and answer.json()["sent_at"]
+                sent = datetime.fromisoformat(answer.json()["sent_at"])
                 response = (await request).json()["hookSpecificOutput"]
                 assert response["hookEventName"] == "PermissionRequest"
                 assert response["decision"]["behavior"] == ("deny" if first == "deny" else "allow")
@@ -262,27 +347,465 @@ async def test_permission_hook_through_window_and_native_dialog(sidecar, factory
                     rule, = response["decision"]["updatedPermissions"]
                     assert (rule["destination"], rule["rules"]) == ("session", [{"toolName": "Bash", "ruleContent": "make test"}])
             if report == "PreCompact":
-                completion = {**STOP, "hook_event_name": report, "trigger": "auto"}
+                completion = {**STOP, **located, "hook_event_name": report, "trigger": "auto"}
+            elif report == "SessionEnd":
+                completion = {**STOP, **located, "hook_event_name": report, "reason": "other"}
             elif report == "Stop":
-                completion = {**STOP, "prompt_id": "prompt"}
+                completion = {**STOP, **located, "prompt_id": "prompt"}
             elif report == "UserPromptSubmit":
                 # The user's prompt closes only a dialog that was on screen before the prompt's grace.
                 _opened_earlier(factory_home=factory_home, seconds=DIALOG_PROMPT_GRACE_SECONDS)
-                completion = {**STOP, "hook_event_name": report, "prompt": "Next step.", "prompt_id": "next"}
+                completion = {**STOP, **located, "hook_event_name": report, "prompt": "Next step.", "prompt_id": "next"}
             else:
-                completion = _tool_hook(report, tool_use_id="tool-use", error="failed")
+                completion = _tool_hook(report, tool_use_id="tool-use", error="failed", **located)
+            if transcript is not None and report in ("PostToolUse", "PostToolUseFailure") and first != "tab":
+                # Claude Code writes the tool's result only after this hook returns, so the card waits.
+                path.write_text("")
+                assert (await server.hooks.post(HOOKS_PATH, json=completion)).json() == {}
+                waiting, = await _open_asks(server, 1)
+                assert waiting["sent_at"]
+                completion = {**STOP, **located, "prompt_id": "prompt"}
+            if transcript is not None:
+                path.write_text("".join(json.dumps(line) + "\n" for line in TRANSCRIPTS[transcript](
+                    "deny" if first == "deny" else "allow", sent)))
             assert (await server.hooks.post(HOOKS_PATH, json=completion)).json() == {}
             if first == "tab":
                 assert (await request).json() == {}
             assert await _open_asks(server, 0) == []
             late = await server.api.post(answer_url, headers=WINDOW, json={"decision": "allow_once"})
             assert late.status_code == 409
-    assert factory_home.rows(sql="SELECT answered_in, decision FROM asks") == [(expected, None)]
-    if expected is None:
-        assert factory_home.rows(sql="SELECT state FROM asks") == [("withdrawn",)]
-        assert factory_home.rows(sql="""SELECT json_extract(data, '$.reason') FROM factory_events
-                                      WHERE kind='ask.withdrawn'""") == [("Answer source unconfirmed",)]
-        assert factory_home.rows(sql="SELECT count(*) FROM factory_intervention_records WHERE ask_id IS NOT NULL") == [(0,)]
+    state, answered_in, decision = expected
+    assert factory_home.rows(sql="SELECT state, answered_in, decision FROM asks") == [expected]
+    reasons = factory_home.rows(sql="SELECT json_extract(data, '$.reason') FROM factory_events WHERE kind='ask.withdrawn'")
+    assert reasons == ([("Answer source unconfirmed",)] if state == "withdrawn" else [])
+    if state == "answered":
+        assert factory_home.rows(sql="""SELECT json_extract(data, '$.decision'), json_extract(data, '$.answered_in'), source
+                                      FROM factory_events WHERE kind='ask.answered'""") == [(decision, answered_in, "hook")]
+    assert factory_home.rows(sql="SELECT count(*) FROM factory_intervention_records WHERE ask_id IS NOT NULL") == [
+        (1 if state == "answered" else 0,),
+    ]
+
+
+def _write_transcript(path, *calls):
+    path.write_text("".join(json.dumps(line) + "\n" for call in calls for line in call))
+
+
+def _asks(factory_home):
+    return factory_home.rows(sql="SELECT json_extract(asks.grant, '$.command'), state, decision FROM asks ORDER BY opened_seq")
+
+
+async def _answer(server, ask, decision="allow_once"):
+    response = await server.api.post(f"/api/v1/factory/asks/{ask['ask_id']}/answer", headers=WINDOW, json={"decision": decision})
+    assert response.status_code == 200, response.text
+    return datetime.fromisoformat(response.json()["sent_at"])
+
+
+@pytest.fixture
+def transcript_path(tmp_path, monkeypatch):
+    from cowork.factory import claude_permission_asks
+
+    # Models a release with independently verified native command-hook behavior.
+    monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
+    path = tmp_path / "claude" / "projects" / "-work" / "harness-id.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text("")
+    return path
+
+
+async def test_a_sent_answer_waiting_for_its_transcript_holds_no_queue_and_settles_at_the_next_hook(
+    sidecar, factory_home, transcript_path,
+):
+    """A delivered answer no longer holds its agent, and the next hook of any kind reads the transcript again."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            first_request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            first, = await _open_asks(server, 1)
+            first_sent = await _answer(server, first)
+            await first_request
+            report = _tool_hook("PostToolUse", tool_use_id="tool-use", **located)
+            assert (await server.hooks.post(HOOKS_PATH, json=report)).json() == {}
+            second_request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
+                "PermissionRequest", tool_input={"command": "make lint"}, **located)))
+            asks = await _open_asks(server, 2)
+            second = next(ask for ask in asks if ask["ask_id"] != first["ask_id"])
+            assert not second.get("queue_blocked")
+            second_sent = await _answer(server, second, "deny")
+            await second_request
+            # The first call's result is written now. The second's denial is not yet.
+            _write_transcript(transcript_path, _transcript_lines(
+                decision="allow", source="hook", at=first_sent, attachment_at=first_sent + timedelta(milliseconds=40)))
+            notice = {**STOP, **located, "hook_event_name": "Notification", "notification_type": "idle_prompt",
+                      "message": "Waiting", "prompt_id": "prompt"}
+            assert (await server.hooks.post(HOOKS_PATH, json=notice)).json() == {}
+            await _open_asks(server, 1)
+            assert _asks(factory_home) == [("make test", "answered", "allow_once"), ("make lint", "open", "deny")]
+            _write_transcript(transcript_path, _transcript_lines(
+                decision="allow", source="hook", at=first_sent, attachment_at=first_sent + timedelta(milliseconds=40),
+            ), _transcript_lines(decision="deny", source="hook", at=second_sent, tool_id="tool-lint", command="make lint",
+                                 attachment_at=second_sent + timedelta(milliseconds=40)))
+            assert (await server.hooks.post(HOOKS_PATH, json={**STOP, **located, "prompt_id": "prompt"})).json() == {}
+            assert await _open_asks(server, 0) == []
+    assert _asks(factory_home) == [("make test", "answered", "allow_once"), ("make lint", "answered", "deny")]
+
+
+async def test_a_later_run_allowed_by_the_saved_rule_cannot_take_over_the_answered_call(
+    sidecar, factory_home, transcript_path,
+):
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            response = await server.api.post(f"/api/v1/factory/asks/{ask['ask_id']}/answer", headers=WINDOW,
+                                             json={"decision": "allow_rule", "rule": ask["grant"]["remember"]})
+            assert response.status_code == 200
+            sent = datetime.fromisoformat(response.json()["sent_at"])
+            await request
+        assert (await server.hooks.post(HOOKS_PATH, json=_tool_hook("PostToolUse", tool_use_id="tool-use", **located))).json() == {}
+        await _open_asks(server, 1)
+        # The session rule runs the same command again with no dialog. Its result names the rule.
+        _write_transcript(transcript_path, _transcript_lines(
+            decision="allow", source="hook", at=sent, attachment_at=sent + timedelta(milliseconds=40),
+        ), _transcript_lines(decision="allow", source="config", at=sent, tool_id="tool-rerun"))
+        rerun = _tool_hook("PostToolUse", tool_use_id="tool-rerun", **located)
+        assert (await server.hooks.post(HOOKS_PATH, json=rerun)).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert _asks(factory_home) == [("make test", "answered", "allow_rule")]
+
+
+@pytest.mark.parametrize(("written", "expected"), [
+    (False, ("make test", "withdrawn", None)),
+    (True, ("make test", "answered", "allow_once")),
+])
+async def test_the_next_prompt_settles_an_answer_its_turn_left_waiting(
+    sidecar, factory_home, transcript_path, written, expected,
+):
+    """Escape ends a turn with no Stop. The next prompt means every result of the last one is written."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            sent = await _answer(server, ask)
+            await request
+        assert (await server.hooks.post(HOOKS_PATH, json=_tool_hook("PostToolUse", tool_use_id="tool-use", **located))).json() == {}
+        # A subagent's hook from the old prompt proves nothing about the main thread's results.
+        helper = {**STOP, **located, "hook_event_name": "PreCompact", "trigger": "auto", "prompt_id": "next", "agent_id": "helper"}
+        assert (await server.hooks.post(HOOKS_PATH, json=helper)).json() == {}
+        await _open_asks(server, 1)
+        if written:
+            _write_transcript(transcript_path, _transcript_lines(
+                decision="allow", source="hook", at=sent, attachment_at=sent + timedelta(milliseconds=40)))
+        prompt = {**STOP, **located, "hook_event_name": "UserPromptSubmit", "prompt": "go on", "prompt_id": "next"}
+        assert (await server.hooks.post(HOOKS_PATH, json=prompt)).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert _asks(factory_home) == [expected]
+
+
+async def test_a_subagents_report_cannot_take_a_main_thread_answer(sidecar, factory_home, transcript_path):
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            sent = await _answer(server, ask)
+            await request
+        helper = _tool_hook("PostToolUse", tool_use_id="tool-helper", agent_id="helper", **located)
+        assert (await server.hooks.post(HOOKS_PATH, json=helper)).json() == {}
+        await _open_asks(server, 1)
+        assert (await server.hooks.post(HOOKS_PATH, json=_tool_hook("PostToolUse", tool_use_id="tool-use", **located))).json() == {}
+        _write_transcript(transcript_path, _transcript_lines(
+            decision="allow", source="hook", at=sent, attachment_at=sent + timedelta(milliseconds=40)))
+        assert (await server.hooks.post(HOOKS_PATH, json={**STOP, **located, "prompt_id": "prompt"})).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert _asks(factory_home) == [("make test", "answered", "allow_once")]
+
+
+async def test_a_subagents_inbox_answer_stays_unconfirmed(sidecar, factory_home, tmp_path, monkeypatch):
+    """A subagent's decision lands in its own transcript, so the conversation's file can't confirm it."""
+    from cowork.factory import claude_permission_asks
+
+    monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
+    path = tmp_path / "claude" / "projects" / "-work" / "harness-id.jsonl"
+    path.parent.mkdir(parents=True)
+    located = {"transcript_path": str(path), "agent_id": "helper"}
+    async with sidecar() as server, asyncio.timeout(10):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            answer = await server.api.post(f"/api/v1/factory/asks/{ask['ask_id']}/answer", headers=WINDOW,
+                                           json={"decision": "allow_once"})
+            assert answer.status_code == 200
+            await request
+        lines = TRANSCRIPTS["hook"]("allow", datetime.fromisoformat(answer.json()["sent_at"]))
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        completion = _tool_hook("PostToolUse", tool_use_id="tool-use", **located)
+        assert (await server.hooks.post(HOOKS_PATH, json=completion)).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert factory_home.rows(sql="SELECT state, decision FROM asks") == [("withdrawn", None)]
+
+
+async def test_a_teammates_sent_answer_outlives_the_leads_next_prompt(sidecar, factory_home, transcript_path):
+    """An in-process teammate's dialog outlives the lead's turns, so only the teammate's own hooks settle its answer."""
+    located = {"transcript_path": str(transcript_path)}
+    teammate = {"agent_id": "aworker-1", "agent_type": "worker"}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located, **teammate)))
+            ask, = await _open_asks(server, 1)
+            await _answer(server, ask)
+            await request
+        prompt = {**STOP, **located, "hook_event_name": "UserPromptSubmit", "prompt": "go on", "prompt_id": "next"}
+        assert (await server.hooks.post(HOOKS_PATH, json=prompt)).json() == {}
+        await _open_asks(server, 1)
+        done = {**STOP, **located, **teammate, "hook_event_name": "SubagentStop", "prompt_id": "next"}
+        assert (await server.hooks.post(HOOKS_PATH, json=done)).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert factory_home.rows(sql="SELECT state, decision FROM asks") == [("withdrawn", None)]
+
+
+def _opened(ask):
+    return datetime.fromisoformat(ask["opened_at"])
+
+
+async def test_an_earlier_run_of_a_denied_command_cannot_settle_its_card(sidecar, factory_home, transcript_path):
+    """The terminal answered the command's first dialog, and the Inbox denies its second. Another tool reports while
+    Claude Code still holds the denial's lines, so the card waits for them and then ends as the user's denial."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            first_request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            first, = await _open_asks(server, 1)
+            ran = _tool_hook("PostToolUse", tool_use_id="tool-first", **located)
+            assert (await server.hooks.post(HOOKS_PATH, json=ran)).json() == {}
+            assert (await first_request).json() == {}
+            await _open_asks(server, 0)
+            between = datetime.now(UTC)
+            second_request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            second, = await _open_asks(server, 1)
+            sent = await _answer(server, second, "deny")
+            await second_request
+        earlier = _transcript_lines(decision="allow", source="user_temporary", tool_id="tool-first",
+                                    used_at=_opened(first) - timedelta(milliseconds=300), at=between - timedelta(milliseconds=1))
+        denied = _transcript_lines(decision="deny", source="hook", at=sent, attachment_at=sent + timedelta(milliseconds=40),
+                                   used_at=between)
+        _write_transcript(transcript_path, earlier, denied[:1])
+        other = _tool_hook("PostToolUse", tool_use_id="tool-lint", tool_input={"command": "make lint"}, **located)
+        assert (await server.hooks.post(HOOKS_PATH, json=other)).json() == {}
+        waiting, = await _open_asks(server, 1)
+        assert waiting["ask_id"] == second["ask_id"]
+        _write_transcript(transcript_path, earlier, denied)
+        assert (await server.hooks.post(HOOKS_PATH, json={**STOP, **located, "prompt_id": "prompt"})).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert _asks(factory_home) == [("make test", "answered_in_tab", None), ("make test", "answered", "deny")]
+
+
+async def test_a_later_run_of_a_denied_command_cannot_take_its_card(sidecar, factory_home, transcript_path):
+    """After the Inbox denial applied, the agent runs the same command again with no dialog, because a rule or
+    the mode now allows it. That run's report isn't the denied call's."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            sent = await _answer(server, ask, "deny")
+            await request
+        rerun_at = sent + timedelta(milliseconds=500)
+        _write_transcript(transcript_path, _transcript_lines(
+            decision="deny", source="hook", at=sent, attachment_at=sent + timedelta(milliseconds=40),
+        ), _transcript_lines(decision="allow", source="config", tool_id="tool-rerun", used_at=rerun_at,
+                             at=rerun_at + timedelta(seconds=1)))
+        rerun = _tool_hook("PostToolUse", tool_use_id="tool-rerun", **located)
+        assert (await server.hooks.post(HOOKS_PATH, json=rerun)).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert _asks(factory_home) == [("make test", "answered", "deny")]
+
+
+async def test_a_subagents_answer_closing_first_leaves_the_main_threads_answer_watched(
+    sidecar, factory_home, transcript_path,
+):
+    """Two answers wait in one conversation. The subagent's closes first, and the main thread's still settles
+    at a later hook that changes no ask, which comes in only while the conversation has an answer to watch."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            main_request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            main, = await _open_asks(server, 1)
+            sent = await _answer(server, main)
+            await main_request
+        assert (await server.hooks.post(HOOKS_PATH, json=_tool_hook("PostToolUse", tool_use_id="tool-use", **located))).json() == {}
+        await _open_asks(server, 1)
+        helper_fields = {**located, "tool_input": {"command": "make lint"}, "agent_id": "helper"}
+        async with asyncio.TaskGroup() as group:
+            helper_request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **helper_fields)))
+            asks = await _open_asks(server, 2)
+            helper = next(ask for ask in asks if ask["ask_id"] != main["ask_id"])
+            await _answer(server, helper)
+            await helper_request
+        helper_ran = _tool_hook("PostToolUse", tool_use_id="tool-helper", **helper_fields)
+        assert (await server.hooks.post(HOOKS_PATH, json=helper_ran)).json() == {}
+        await _open_asks(server, 1)
+        _write_transcript(transcript_path, _transcript_lines(
+            decision="allow", source="hook", at=sent, attachment_at=sent + timedelta(milliseconds=40)))
+        compact = {**STOP, **located, "hook_event_name": "PreCompact", "trigger": "auto", "prompt_id": "prompt"}
+        assert (await server.hooks.post(HOOKS_PATH, json=compact)).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert _asks(factory_home) == [("make test", "answered", "allow_once"), ("make lint", "withdrawn", None)]
+
+
+@pytest.mark.parametrize(("decision", "lines"), [("allow_once", "allow"), ("deny", "deny")])
+async def test_a_prompt_typed_while_the_turn_runs_leaves_a_sent_answer_waiting(
+    sidecar, factory_home, transcript_path, decision, lines,
+):
+    """A prompt typed while the turn runs carries the turn's prompt ID, and Claude Code hasn't written the
+    tool's result yet, so the card waits for the transcript."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            sent = await _answer(server, ask, decision)
+            await request
+        _opened_earlier(factory_home=factory_home, seconds=DIALOG_PROMPT_GRACE_SECONDS)
+        typed = {**STOP, **located, "hook_event_name": "UserPromptSubmit", "prompt": "also run lint", "prompt_id": "prompt"}
+        assert (await server.hooks.post(HOOKS_PATH, json=typed)).json() == {}
+        waiting, = await _open_asks(server, 1)
+        assert waiting["sent_at"]
+        if decision != "deny":
+            ran = _tool_hook("PostToolUse", tool_use_id="tool-use", **located)
+            assert (await server.hooks.post(HOOKS_PATH, json=ran)).json() == {}
+        _write_transcript(transcript_path, _transcript_lines(
+            decision=lines, source="hook", at=sent, attachment_at=sent + timedelta(milliseconds=40)))
+        assert (await server.hooks.post(HOOKS_PATH, json={**STOP, **located, "prompt_id": "prompt"})).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert _asks(factory_home) == [("make test", "answered", decision)]
+
+
+async def test_an_esc_on_a_sent_denials_dialog_marks_it_interrupted(sidecar, factory_home, transcript_path):
+    """The user's Esc rejects the dialog beside a sent deny. The card is the tab's, and no key in the tab answered it."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            sent = await _answer(server, ask, "deny")
+            await request
+        _write_transcript(transcript_path, _transcript_lines(decision="deny", source=None, at=sent, denial="user-rejected"))
+        interrupt = {**STOP, **located, "hook_event_name": "Interrupt", "reason": "permission_denied", "source": "user",
+                     "via": "terminal", "prompt_id": "prompt"}
+        assert (await server.hooks.post(HOOKS_PATH, json=interrupt)).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert factory_home.rows(sql="SELECT state, json_extract(hook_match, '$.interrupted') FROM asks") == [
+        ("answered_in_tab", 1),
+    ]
+
+
+async def test_a_delivered_answer_ends_the_agents_wait_before_its_card_settles(sidecar, factory_home, transcript_path):
+    """The agent works again once Claude Code has the answer, while its card waits for the transcript (Agents §2.2)."""
+    located = {"transcript_path": str(transcript_path)}
+    redirects = f"/api/v1/factory/sessions/{SESSION}/redirects"
+
+    def state():
+        (projected,), = factory_home.rows(sql="SELECT json_extract(projection, '$.state') FROM factory_session_rows")
+        return projected
+
+    async def counts(at):
+        response = await server.api.post(redirects, headers=WINDOW, json={"at": _stamp(at)})
+        assert response.status_code == 200, response.text
+        return response.json()["recorded"]
+
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        prompt = {**STOP, **located, "hook_event_name": "UserPromptSubmit", "prompt": "run it", "prompt_id": "prompt"}
+        assert (await server.hooks.post(HOOKS_PATH, json=prompt)).json() == {}
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            assert state() == "needs_you"
+            assert not await counts(datetime.now(UTC))
+            sent = await _answer(server, ask)
+            await request
+        assert state() == "working"
+        assert (await server.hooks.post(HOOKS_PATH, json=_tool_hook("PostToolUse", tool_use_id="tool-use", **located))).json() == {}
+        await _open_asks(server, 1)
+        assert state() == "working"
+        assert await counts(sent + timedelta(milliseconds=1))
+    assert factory_home.rows(sql="""SELECT json_extract(data, '$.decision') FROM factory_events
+                                    WHERE kind = 'ask.sent'""") == [("allow_once",)]
+    # The turn's timing stops counting the wait at the send, too.
+    (resolved,), = factory_home.rows(sql="SELECT resolved_at FROM factory_measurement_ask_windows")
+    assert datetime.fromisoformat(resolved).replace(tzinfo=UTC) == sent
+
+
+@pytest.mark.parametrize("settle", ["Stop", "UserPromptSubmit"])
+async def test_an_answer_settled_at_a_later_hook_counts_in_the_turn_it_was_sent(
+    sidecar, factory_home, transcript_path, settle,
+):
+    """Stop stores the turn's end, and the next prompt the next turn's start, before either settles the answer."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        prompt = {**STOP, **located, "hook_event_name": "UserPromptSubmit", "prompt": "run it", "prompt_id": "prompt"}
+        assert (await server.hooks.post(HOOKS_PATH, json=prompt)).json() == {}
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            sent = await _answer(server, ask)
+            await request
+        assert (await server.hooks.post(HOOKS_PATH, json=_tool_hook("PostToolUse", tool_use_id="tool-use", **located))).json() == {}
+        await _open_asks(server, 1)
+        _write_transcript(transcript_path, _transcript_lines(
+            decision="allow", source="hook", at=sent, attachment_at=sent + timedelta(milliseconds=40)))
+        if settle == "Stop":
+            last = {**STOP, **located, "prompt_id": "prompt"}
+        else:
+            last = {**STOP, **located, "hook_event_name": "UserPromptSubmit", "prompt": "go on", "prompt_id": "next"}
+        assert (await server.hooks.post(HOOKS_PATH, json=last)).json() == {}
+        assert await _open_asks(server, 0) == []
+    turn, = factory_home.rows(sql="SELECT json_extract(data, '$.turn_index') FROM factory_events WHERE kind = 'turn.started' LIMIT 1")
+    (answered_at,), = factory_home.rows(sql="SELECT answered_at FROM asks")
+    assert datetime.fromisoformat(answered_at).replace(tzinfo=UTC) == sent
+    assert factory_home.rows(sql="SELECT kind, turn_index FROM factory_intervention_records") == [("approval", turn[0])]
+    assert factory_home.rows(sql="""SELECT count(*) FROM factory_intervention_records
+                                    WHERE at = (SELECT answered_at FROM asks)""") == [(1,)]
+
+
+@pytest.mark.parametrize(("decision", "report"), [("deny", "Stop"), ("allow_once", "PostToolUse")])
+async def test_a_restart_leaves_a_sent_answer_for_its_transcript(sidecar, factory_home, transcript_path, decision, report):
+    """Cowork restarts after Claude Code took the Inbox answer and before the conversation's next hook."""
+    from cowork.factory.ask_broker import get_ask_broker
+
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            sent = await _answer(server, ask, decision)
+            await request
+        await asyncio.to_thread(get_ask_broker(db_uri=factory_home.db_uri).recover)
+        waiting, = await _open_asks(server, 1)
+        assert waiting["sent_at"]
+        _write_transcript(transcript_path, _transcript_lines(
+            decision="deny" if decision == "deny" else "allow", source="hook", at=sent,
+            attachment_at=sent + timedelta(milliseconds=40)))
+        completion = ({**STOP, **located, "prompt_id": "prompt"} if report == "Stop"
+                      else _tool_hook(report, tool_use_id="tool-use", **located))
+        assert (await server.hooks.post(HOOKS_PATH, json=completion)).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert _asks(factory_home) == [("make test", "answered", decision)]
 
 
 @pytest.mark.parametrize(("payload", "kind"), [

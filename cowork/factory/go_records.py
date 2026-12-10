@@ -16,7 +16,7 @@ from sqlmodel import Session
 
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.ask_broker import settle_in_transaction
-from cowork.factory.ask_records import Ask, Harness, ask_from_row
+from cowork.factory.ask_records import Ask, Harness, ask_from_row, harness_offers
 from cowork.factory.contract import ModelId, PermissionModeFlag
 from cowork.factory.events import Effort, HarnessPick, MemoryLevel
 from cowork.factory.models import AskRow
@@ -67,6 +67,12 @@ class GoPick(BaseModel):
             raise ValueError("the engine permission mode is a Codex engine setting")
         if self.ask_first and self.harness == "claude_code" and self.permission_mode != "default":
             raise ValueError("Ask in the Inbox starts Claude Code in its default permission mode")
+        # A Codex tab passes Codex's own flags: Ask in the Inbox picks its Codex recommendation in desktop main.
+        if self.harness == "codex_tab" and (
+            self.launch_mode is not None or self.permission_mode is not None or self.ultracode
+            or not harness_offers(harness="codex_tab", effort=self.effort)
+        ):
+            raise ValueError("a Codex tab takes a Codex effort and no launch mode, Claude permission flag or Ultracode")
         return self
 
 
@@ -88,6 +94,10 @@ class GoAskClosed(GoNotRecorded, ValueError):
 
 class GoPickInvalid(GoNotRecorded, ValueError):
     """The pick or the start line fails its checks. The message never repeats the input."""
+
+
+class CodexStartLineShell(GoPickInvalid):
+    """A Codex tab's start line opens with ``!`` (``codex_shell_line``), which Codex runs as a shell command."""
 
 
 class GoPermissionChanged(GoNotRecorded, ValueError):
@@ -158,7 +168,7 @@ _CLAUDE_RESERVED_LINES = frozenset("""
     self-hosted-agent-proxy --ignore-persisted-trust --hard-fail --agent-teams
 """.split())
 # ECMAScript String.trim() includes the byte-order mark.
-_CLAUDE_WHITESPACE = (
+_ECMASCRIPT_WHITESPACE = (
     "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
     "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
@@ -166,8 +176,20 @@ _CLAUDE_WHITESPACE = (
 
 def claude_command_line(*, start_line: str) -> bool:
     """Whether Claude Code reads the start line as a command or flag of its own rather than as a prompt."""
-    trimmed = start_line.strip(_CLAUDE_WHITESPACE)
+    trimmed = start_line.strip(_ECMASCRIPT_WHITESPACE)
     return not trimmed or trimmed in _CLAUDE_RESERVED_LINES
+
+
+#: The 422 ``detail`` of a Codex tab's start line that ``codex_shell_line`` refuses, at the go and at a hand-off's
+#: Start. Desktop main refuses the same line before it sends the go, in cowork's src/shared/factory-start-line.ts.
+CODEX_START_LINE_SHELL = "codex_start_line_shell"
+
+
+def codex_shell_line(*, start_line: str) -> bool:
+    """Whether Codex runs ``start_line`` as a shell command rather than sending it to the model: Codex 0.175.0's
+    composer runs a first prompt that opens with ``!`` that way. Leading whitespace is skipped as ECMAScript's
+    ``trimStart()`` skips it, so the line desktop main refuses is the line refused here."""
+    return start_line.lstrip(_ECMASCRIPT_WHITESPACE).startswith("!")
 
 
 def valid_start_line(*, start_line: str) -> str:
@@ -207,6 +229,8 @@ def record_go_in_transaction(
     """Record and settle the go inside the caller's write, which notifies on commit."""
     pick = _valid_pick(pick=pick)
     start_line = valid_start_line(start_line=start_line)
+    if pick.harness == "codex_tab" and codex_shell_line(start_line=start_line):
+        raise CodexStartLineShell("Codex would run the start line as a shell command")
     if go_by not in ("click", "auto"):
         raise GoPickInvalid("unknown go origin")
     if go_by == "auto" and not auto_may_start(pick=pick):

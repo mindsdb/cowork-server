@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal, Self, get_args
 from uuid import UUID, uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, model_validator
 
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.source_text import strip_hidden_characters
@@ -126,6 +126,11 @@ class PageVersion(BaseModel):
     #: ``library.py``). None for a user's or an outside edit's version, and left
     #: out of the answer then.
     actor_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The flow agent of that session's launch, such as ``start_work``, filled
+    #: beside ``actor_name`` (``_version_actor_flow_agent``), so the window
+    #: names the version by its agent's label, as it names a page's writer.
+    #: None, and left out, where ``actor_name`` is.
+    actor_flow_agent: FlowAgent | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 #: The most code points in the one-line summary a session gives a version.
@@ -139,6 +144,16 @@ def one_line_summary(*, text: str | None) -> str | None:
     if text is None:
         return None
     return " ".join(strip_hidden_characters(text=text).split()) or None
+
+
+def _folded_summary(value: object) -> object:
+    return one_line_summary(text=value) if isinstance(value, str) else value
+
+
+#: A version's summary, as a save from the editor and ``library_write`` take
+#: it. It is folded to one line before the length check, so the limit counts
+#: the line the Versions panel shows.
+PageSummary = Annotated[Annotated[str, Field(max_length=PAGE_SUMMARY_MAX_CHARS)] | None, BeforeValidator(_folded_summary)]
 
 
 class PageBlob(BaseModel):

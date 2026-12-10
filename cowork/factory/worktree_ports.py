@@ -37,6 +37,7 @@ def _occupied(*, ports: dict[str, int]) -> bool:
 #: refuses the name. Mirrored as RESERVED_PORT_NAMES in cowork's src/shared/factory-worktree.ts.
 RESERVED_PORT_NAMES = frozenset(name.casefold() for name in (
     INFERENCE_KEY_ENV, "CODEX_HOME", "CLAUDE_CONFIG_DIR", "PATH", "HOME", "TERM", "SHELL", "USER",
+    "COWORK_HOOK_TOKEN", "COWORK_SESSION_TOKEN", "COWORK_TELEMETRY_TOKEN",
 ))
 
 

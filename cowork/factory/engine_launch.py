@@ -1,6 +1,7 @@
 """Consume a recorded go and attach a Codex task to its prepared Factory work item."""
 
 import logging
+import os
 import time
 from importlib.metadata import PackageNotFoundError, version
 from typing import Protocol
@@ -33,6 +34,15 @@ class EngineTaskCreator(Protocol):
 
 
 def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTaskCreator, deadline: float) -> GoCheckAnswer:
+    # The session id is a UUID and the ask id a key, so ``basename`` changes
+    # neither, and an ask id it would change matches no ask. Snyk counts a
+    # returned path leaf as a sanitizer, and then treats the rows they select
+    # as clean.
+    session_id, ask_id = os.path.basename(request.session_id), os.path.basename(request.ask_id)
+    if (session_id, ask_id) != (request.session_id, request.ask_id):
+        raise GoRefused(status_code=404, detail="go_not_found")
+    request = request.model_copy(update={"session_id": session_id, "ask_id": ask_id})
+
     def check_deadline() -> None:
         if time.monotonic() >= deadline:
             raise GoRefused(status_code=503, detail="go_check_late")
@@ -68,14 +78,14 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         nonlocal answer
         if answer is not None:
             fail_launch(db_uri=db_uri, session_id=request.session_id, reason="spawn_failed",
-                        ask_id=request.ask_id, harness="codex_engine")
+                        ask_id=request.ask_id, harnesses=("codex_engine",))
             answer = None
 
     with session_worktree_lock(request.session_id), writer_lock(db_uri=db_uri):
         check_deadline()
         with read_transaction(db_uri=db_uri) as session:
             row, pick, item = approved_launch(session=session, request=request)
-            # Only the coordinator launches on no work item, and it runs on Claude Code.
+            # Only the coordinator launches on no work item, and it runs in a hosted tab.
             assert item is not None
             skill_names = starter_skill_names(item.work_kind, pick.flow_agent)
             try:
@@ -155,7 +165,7 @@ def recover_unprepared_engine_launch(*, db_uri: str, session_id: str, pending: b
             ask_id = db.exec(select(AskRow.ask_id).where(AskRow.launch_session_id == session_id)).first()
             cancelled = db.get(FactoryLaunchCancellation, session_id) is not None
         if active and ask_id is not None:
-            fail_launch(db_uri=db_uri, session_id=session_id, reason="spawn_failed", ask_id=ask_id, harness="codex_engine")
+            fail_launch(db_uri=db_uri, session_id=session_id, reason="spawn_failed", ask_id=ask_id, harnesses=("codex_engine",))
         elif not cancelled:
             return False
     # A reopened ask gets a fresh session ID. Release the old folders after

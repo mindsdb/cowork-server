@@ -62,7 +62,8 @@ class KindOfWorkRow(FactoryModel, table=True):
 
 
 class UserDefaultPickRow(FactoryModel, table=True):
-    """One default across all projects and either path of the same harness."""
+    """One default per ``DefaultFamily`` across all projects. The Codex engine and the user's own Codex keep
+    separate rows, since they share neither model ids nor efforts."""
 
     __tablename__ = "factory_user_default_picks"
 
@@ -324,7 +325,10 @@ class AskRow(FactoryModel, table=True):
     #: ``click`` or ``auto``.
     go_by: str | None = None
     go_recorded_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
-    #: Set by the go check's yes; cleared when that launch fails, so the go can launch once more.
+    #: Set by the go check's yes; cleared when that launch fails, so the go can launch once more. On a Codex writer's
+    #: Plan ask, set when the go's build-turn send claims it (``cowork.factory.engine_plan_go.send_build_turn``), and
+    #: cleared only when that send's mode turn raises. A plan revised after it opens a new ask without it, which keeps
+    #: the writer in plan until that go.
     go_used_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     #: Cowork's session id of the launch that uses the go; set and cleared with ``go_used_at``.
     launch_session_id: str | None = None
@@ -1131,7 +1135,12 @@ class PageBlobRow(FactoryModel, table=True):
 
 class PageVersionRow(FactoryModel, table=True):
     __tablename__ = "page_versions"
-    __table_args__ = (sa.CheckConstraint("version >= 1", name="ck_page_version_positive"),)
+    __table_args__ = (
+        sa.CheckConstraint("version >= 1", name="ck_page_version_positive"),
+        sa.Index(
+            "ux_page_versions_save_id", "page_id", "save_id", unique=True, sqlite_where=sa.text("save_id IS NOT NULL"),
+        ),
+    )
 
     page_id: str = Field(foreign_key="library_pages.page_id", primary_key=True)
     version: int = Field(primary_key=True)
@@ -1141,6 +1150,11 @@ class PageVersionRow(FactoryModel, table=True):
     summary: str | None = None
     restored_from: int | None = None
     created_at: datetime = Field(sa_type=UTCDateTime)
+    #: The id the window gave a save from its editor or a restore, so the
+    #: same save or restore sent again answers with this version
+    #: (``save_page_version``, ``restore_page_version``). None for every other
+    #: version.
+    save_id: str | None = None
 
 
 class LibraryTrayNoteRow(FactoryModel, table=True):

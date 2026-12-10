@@ -20,6 +20,9 @@ from cowork.factory.backup import backup_path
 from cowork.factory.lineage import FactoryMigrationFailed
 from cowork.factory.models import FACTORY_METADATA, FactoryModel
 
+# These tests run the lineages from a first start.
+pytestmark = pytest.mark.usefixtures("empty_factory_database")
+
 #: The factory lineage's head. Each new factory revision moves it.
 FACTORY_HEAD = "b4e7d2a91c06"
 NEW_APP_REVISION = "9e8d7c6b5a40"
@@ -121,6 +124,9 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("91ce472d89ce", set()),
     ("a8a2d513503f", {"2e27ac377fca"}),
     ("e3005ebe55c5", set()),
+    ("9a05bc126d3a", set()),
+    ("9983229dba77", set()),
+    ("b4e7d2a91c06", set()),
 ]
 
 

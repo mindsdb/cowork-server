@@ -17,6 +17,7 @@ from cowork.coding.engines import codex_config, codex_events, codex_skills
 from cowork.coding.engines.base import (
     EngineCredentials,
     EngineInputReference,
+    EngineMcpServer,
     EngineSessionConfig,
 )
 from cowork.coding import shells
@@ -61,9 +62,13 @@ def test_child_connection_forks_source_and_discards_only_its_new_thread(tmp_path
         child.close()
 
 
-@pytest.mark.parametrize(("task_mode", "collaboration"), [("build", "default"), ("plan", "plan")])
-def test_only_a_plan_task_sends_codex_plan_mode(tmp_path, monkeypatch, task_mode, collaboration) -> None:
-    """Plan mode's instructions tell the model not to act, so a build task must not carry them."""
+@pytest.mark.parametrize(("task_mode", "factory", "collaboration"), [
+    ("build", False, "default"), ("plan", False, "plan"), ("build", True, "default"), ("plan", True, "default"),
+])
+def test_only_codes_own_plan_task_sends_codex_plan_mode(tmp_path, monkeypatch, task_mode, factory, collaboration) -> None:
+    """Plan mode's instructions tell the model not to act, so a build task must not carry them. Nor may a Factory
+    agent's plan task, whose plan step saves its page and asks for the go through Cowork's tools: its sandbox stays
+    read-only and its approval "never" until the go's build turn."""
     from openai_codex.client import CodexClient
 
     client = Mock(spec=CodexClient)
@@ -73,18 +78,23 @@ def test_only_a_plan_task_sends_codex_plan_mode(tmp_path, monkeypatch, task_mode
     client.next_notification.side_effect = OSError("end of test stream")
     monkeypatch.setattr("openai_codex.client.CodexClient", lambda **_: client)
     monkeypatch.setattr(codex_module, "model_catalog", lambda *_: contextlib.nullcontext(None))
+    # The Mock client resolves no config layers for the Factory server check to read.
+    monkeypatch.setattr(codex_module.CodexEngineSession, "_check_factory_mcp", lambda *_: None)
     session = codex_module.CodexEngineSession(
         cowork_root=tmp_path, workspace=tmp_path,
         config=EngineSessionConfig(
-            model="test-model", permission_mode=PermissionMode.read_only, task_mode=task_mode, session_id="task",
+            model="test-model", permission_mode=PermissionMode.supervised, task_mode=task_mode, session_id="task",
             skill_roots=(), inference_api_key="capability", inference_base_url="http://127.0.0.1:1",
+            factory_mcp=EngineMcpServer(name="cowork", command="/usr/bin/true", args=()) if factory else None,
         ),
         credentials=EngineCredentials(minds_url="", minds_api_key="test-key"),
         existing_session_id=None, approval_handler=lambda *_: {"decision": "decline"},
     )
     try:
         session.start_turn("Read the work item")
-        assert client.turn_start.call_args.kwargs["params"]["collaborationMode"]["mode"] == collaboration
+        params = client.turn_start.call_args.kwargs["params"]
+        assert params["collaborationMode"]["mode"] == collaboration
+        assert params["approvalPolicy"] == ("never" if task_mode == "plan" else "on-request")
     finally:
         session.close()
 

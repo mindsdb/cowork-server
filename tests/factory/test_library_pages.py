@@ -170,7 +170,7 @@ def test_page_byline_keeps_each_original_launch_name_after_exit_and_relaunch(fac
 
 
 def test_committed_changes_and_reads_succeed_while_publication_waits_for_a_writer(
-    factory_home, factory_work_item_project, store, monkeypatch,
+    factory_home, factory_work_item_project, store, monkeypatch, caplog,
 ):
     created = write_page(**store)
     file = _file(home=factory_home, page=_detail(home=factory_home, page_id=created.page_id))
@@ -184,7 +184,7 @@ def test_committed_changes_and_reads_succeed_while_publication_waits_for_a_write
             other.execute("BEGIN IMMEDIATE")
             publish(**kwargs)
 
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, caplog.at_level(logging.WARNING, logger=library.__name__):
         patch.setattr(library, "publish_pending_page", publish_with_competing_writer)
         patch.setattr(work_items, "publish_pending_page", publish_with_competing_writer)
         saved = write_page(**{**store, "markdown": "second"}, base_version=1)
@@ -192,6 +192,11 @@ def test_committed_changes_and_reads_succeed_while_publication_waits_for_a_write
             db_uri=store["db_uri"], owner_user_id=OWNER, project_id=factory_work_item_project,
             item=WorkItemCreate(title="Required change", text="Full description"),
         )
+        # A busy writer clears by itself, so its warning names it apart from a full disk.
+        assert [(record.event, record.page_id, record.reason) for record in _library_warnings(caplog=caplog)] == [
+            ("factory_library_publish_pending", saved.page_id, "SQLITE_BUSY"),
+            ("factory_library_publish_pending", item.notes_page_id, "SQLITE_BUSY"),
+        ]
         assert saved.version == 2
         assert _detail(home=factory_home, page_id=saved.page_id).body_markdown == "second"
         assert list_pages(db_uri=store["db_uri"], owner_user_id=OWNER)[0].head_version == 2
@@ -784,7 +789,7 @@ def _seed_old_store(*, db_uri: str, title: str):
         engine.dispose()
 
 
-def test_migration_backfills_the_note_in_the_database_and_recovers_its_file(factory_home):
+def test_migration_backfills_the_note_in_the_database_and_recovers_its_file(factory_home, empty_factory_database):
     _seed_old_store(db_uri=factory_home.db_uri, title="Café")
     run_factory_migrations(db_uri=factory_home.db_uri)
     page_id, = factory_home.rows(sql="SELECT notes_page_id FROM factory_work_items")[0]
@@ -800,7 +805,7 @@ def test_migration_backfills_the_note_in_the_database_and_recovers_its_file(fact
     assert factory_home.rows(sql="SELECT count(*) FROM factory_events") == [(0,)]
 
 
-def test_replaying_a_restored_store_reuses_its_published_note(factory_home):
+def test_replaying_a_restored_store_reuses_its_published_note(factory_home, empty_factory_database):
     _seed_old_store(db_uri=factory_home.db_uri, title="Café")
     with closing(sqlite3.connect(":memory:")) as backup:
         with closing(factory_home.connect()) as database:
@@ -818,7 +823,7 @@ def test_replaying_a_restored_store_reuses_its_published_note(factory_home):
     assert (folder / relative_path).read_bytes() == "Café\n\nhttps://example.test/path".encode()
 
 
-def test_oversized_historical_note_names_the_work_item_and_rolls_back(factory_home):
+def test_oversized_historical_note_names_the_work_item_and_rolls_back(factory_home, empty_factory_database):
     _seed_old_store(db_uri=factory_home.db_uri, title="é" * (LIBRARY_MAX_BODY_BYTES // 2))
     with pytest.raises(FactoryMigrationFailed) as error:
         run_factory_migrations(db_uri=factory_home.db_uri)

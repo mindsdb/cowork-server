@@ -1,15 +1,17 @@
 """Persist the lifecycle of the desktop process separately from its terminal's visibility."""
 
+import re
 from datetime import UTC, datetime
 
 from sqlmodel import Session, col, select
 
 from cowork.factory import branch_worktrees
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
-from cowork.factory.contract import HostedTabExit, HostedTabSpawned
+from cowork.factory.contract import HOSTED_HARNESSES, SESSION_ID_PATTERN, HostedTabExit, HostedTabSpawned
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
-    Failed, FailedData, Interrupted, InterruptedData, ReasonData, SessionEnded, SessionLaunchingData, SessionStarted,
+    AdapterDegraded, AdapterDegradedData, Failed, FailedData, Interrupted, InterruptedData, ReasonData, SessionEnded,
+    SessionLaunchingData, SessionStarted,
 )
 from cowork.factory.models import (
     AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation,
@@ -17,7 +19,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
-    after_launch, ended_by_user_in_transaction, launch_for_sequence, session_boundary,
+    after_launch, ended_by_user_in_transaction, launch_for_sequence, opened_the_trust_step, session_boundary,
 )
 from cowork.factory.session_rows import finish_managed_hook_gap
 from cowork.factory.session_state import SessionProjection
@@ -35,9 +37,14 @@ class LaunchEnded(HostedTabNotFound):
     """The user's End agent already ended this launch, so no process may register for it."""
 
 
+class SessionIdMissing(ValueError):
+    """A Claude Code spawn named no v4 session id: a restore resumes it with ``--resume``, so its row needs one.
+    Only a Codex tab registers with no id, before its first one reaches Cowork, or with a Codex conversation id."""
+
+
 def _launch(*, db: Session, session_id: str, expected_seq: int | None) -> FactoryEventRow:
     launch = launch_for_sequence(session=db, session_id=session_id, expected_seq=expected_seq)
-    if launch is None or launch.harness not in ("claude_code", "codex_tab") or db.get(FactoryLaunchCancellation, session_id):
+    if launch is None or launch.harness not in HOSTED_HARNESSES or db.get(FactoryLaunchCancellation, session_id):
         raise HostedTabNotFound(session_id)
     return launch
 
@@ -53,10 +60,21 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
     A launch the user ended raises ``LaunchEnded``, even for a repeat of a
     spawn already registered, so desktop main learns that it must not run
     or show the agent.
+
+    A spawn whose launch gave the agent none of Cowork's tools
+    (``cowork_tools`` ``none``) appends the launcher's ``adapter.degraded``
+    with reason ``sideload_flags`` once per launch, which names the cause on
+    the agent's row (``session_state.ToolsCause``). The tab row keeps no
+    ``cowork_tools``.
     """
+    tab_fields = spawned.model_dump(exclude={"cowork_tools"})
     published_start = False
     with write_transaction(db_uri=db_uri) as db:
         launch = _launch(db=db, session_id=session_id, expected_seq=expected_seq)
+        if launch.harness == "claude_code" and (
+            spawned.harness_session_id is None or not re.fullmatch(SESSION_ID_PATTERN, spawned.harness_session_id)
+        ):
+            raise SessionIdMissing(session_id)
         if ended_by_user_in_transaction(session=db, launch=launch):
             raise LaunchEnded(session_id)
         receipt = db.get(FactoryHostedExit, session_id)
@@ -116,7 +134,7 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 return
             # An open row from a build before exit receipts has no PID after quit.
             # A restore may fill that row while preserving its persisted visibility.
-            for field, value in spawned.model_dump().items():
+            for field, value in tab_fields.items():
                 setattr(row, field, value)
             row.exit_code = None
         else:
@@ -134,7 +152,7 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 tab_open=row.tab_open if row else True,
                 # A relaunch's new process keeps the mode the last hook reported until its own hooks report one.
                 closed_at=None, exit_code=None, permission_mode=row.permission_mode if row else None,
-                **spawned.model_dump(),
+                **tab_fields,
             ))
             if receipt is not None and not legacy_restore:
                 _apply_exit(row, receipt)
@@ -146,6 +164,12 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 proposed = db.get(AskRow, go.go_proposal_ask_id) if go is not None and go.go_proposal_ask_id else go
                 if proposed is not None:
                     notify_proposer_in_transaction(session=db, row=proposed, started=picks.name)
+        if spawned.cowork_tools == "none":
+            published_start = append_in_transaction(session=db, event=AdapterDegraded(
+                user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
+                work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",
+                source_event_id=f"sideload_flags:{launch.seq}", data=AdapterDegradedData(reason="sideload_flags"),
+            )).stored or published_start
         # A hook can reach the socket before the desktop confirms the spawn, even after a /clear.
         hook_state = db.get(FactoryClaudeHookState, session_id)
         if legacy_restore:
@@ -178,16 +202,20 @@ def _releases(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExi
     """Whether this exit ends the session's hold on its branch folders and its ports.
 
     End agent is the agent's end, even when its exit posts while Cowork
-    quits. Otherwise a quit keeps them for the restore. A Claude Code process
-    that ends alone with a code other than 0, or with none, keeps them for
-    Resume, as the desktop's page offers it; exit 0 is the agent's end.
+    quits. Otherwise a quit keeps them for the restore. A hosted process,
+    Claude Code's or Codex's, that ends alone with a code other than 0, or
+    with none, keeps them for Resume, as the desktop's page offers it; exit 0
+    is the agent's end.
     """
     if ended_by_user_in_transaction(session=db, launch=launch):
         return True
     if receipt.quitting:
         return False
-    if launch.harness != "claude_code":
+    if launch.harness not in HOSTED_HARNESSES:
         return True
+    if opened_the_trust_step(launch=launch):
+        # The user's Start again after Codex's trust step runs the agent on them.
+        return False
     return receipt.exit_code == 0
 
 
@@ -263,11 +291,15 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
         event = Interrupted(**scope, data=InterruptedData(exit_code=receipt.exit_code))
     else:
         # A process that never reached the harness (for example a declined
-        # trust prompt) also failed to start even if its CLI returned zero.
-        observed = reseeded or db.exec(events.where(
+        # trust prompt) also failed to start even if its CLI returned zero. A
+        # Codex tab reports no event to Cowork yet, so only its exit code says
+        # whether it failed.
+        observed = reseeded or launch.harness == "codex_tab" or db.exec(events.where(
             col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
         ).limit(1)).first() is not None
-        if receipt.exit_code != 0 or (last_end is None and hook_end is None and not observed):
+        # The trust step's exit, whatever its code, leaves the agent Stopped for Start again.
+        failed = receipt.exit_code != 0 or (last_end is None and hook_end is None and not observed)
+        if failed and not opened_the_trust_step(launch=launch):
             append_in_transaction(session=db, event=Failed(**scope, data=FailedData(
                 reason="process_exit", exit_code=receipt.exit_code,
             )))
