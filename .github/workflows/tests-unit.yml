@@ -272,10 +272,11 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
-      - name: Run export, migration backup, and skill upload boundary tests
+      - name: Run export, migration backup, skill upload boundary, and Claude transcript tests
         # -rs names every skipped test and its reason in the log. The export
         # service tests and the migration backup tests place files through
-        # Windows' rename, which runs only here.
+        # Windows' rename, which runs only here. The transcript reader opens
+        # and reads Claude Code's session file through Windows' own calls.
         run: >-
           uv run python -m pytest -rs
           tests/test_artifact_files.py
@@ -292,6 +293,7 @@ jobs:
           tests/test_skill_upload_limits.py::test_an_md_upload_past_the_skill_md_bound_answers_413_and_one_at_it_imports
           tests/test_skill_upload_limits.py::test_a_zip_whose_skill_md_is_at_the_bound_imports
           tests/test_skill_upload_limits.py::test_plain_upload_stages_the_original_bytes_at_the_limit
+          tests/factory/test_claude_transcript.py
           ${NATIVE_CASE:+"$NATIVE_CASE"}
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"

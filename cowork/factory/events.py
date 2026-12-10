@@ -343,6 +343,23 @@ class AskExpiredData(AskClosedData):
     pass
 
 
+class AskSentData(EventData):
+    """An Inbox answer that reached the harness. The ask stays open until the harness's own record shows which
+    answer won, but the agent no longer waits on it."""
+
+    ask_id: str
+    opened_seq: int | None = Field(default=None, gt=0)
+    decision: str | None
+
+
+class AskReturnedData(EventData):
+    """A sent allow that Claude Code never applied: its Terminal still shows the prompt, so the agent waits again."""
+
+    ask_id: str
+    opened_seq: int | None = Field(default=None, gt=0)
+    tool_name: str | None = None
+
+
 class LimitReachedData(EventData):
     #: The time the limit resets, from the harness's own rate-limit report;
     #: None when it gives none.
@@ -682,6 +699,16 @@ class AskOpened(_Envelope):
     data: AskOpenedData
 
 
+class AskSent(_Envelope):
+    kind: Literal["ask.sent"] = "ask.sent"
+    data: AskSentData
+
+
+class AskReturned(_Envelope):
+    kind: Literal["ask.returned"] = "ask.returned"
+    data: AskReturnedData
+
+
 class AskUpdated(_Envelope):
     kind: Literal["ask.updated"] = "ask.updated"
     data: AskUpdatedData
@@ -869,6 +896,8 @@ FactoryEvent = Annotated[
     | ToolUsed
     | ToolBatch
     | AskOpened
+    | AskSent
+    | AskReturned
     | AskUpdated
     | AskAnswered
     | AskWithdrawn
