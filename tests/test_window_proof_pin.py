@@ -645,6 +645,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/connectors/datasources/{connection_id}", ("PATCH",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/datasources/{connection_id}", ("DELETE",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/datasources/{connection_id}/validation-retry", ("POST",)): ORG_TENANCY_ONLY,
+    ("/api/v1/connectors/google_drive/search", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/connectors/notion/search", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/connectors/notion/fetch", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/connectors/oauth/{engine}/picker/session", ("POST",)): CHANGES_NOTHING,
