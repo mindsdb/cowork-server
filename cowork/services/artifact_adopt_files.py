@@ -33,10 +33,12 @@ from cowork.common.paths import (
     dir_mkdir,
     dir_open,
     dir_rename,
+    dir_rmdir,
     dir_rmtree,
     dir_scandir,
     dir_unlink,
     open_pinned_child,
+    opened_subdir_nofollow,
     read_bounded,
 )
 from cowork.services.artifact_lock import held_lock_file, release_lock_file, take_lock_file
@@ -53,6 +55,7 @@ from cowork.services.artifact_staging_read import (
     opened_artifacts_root,
     opened_staging,
     read_json_object,
+    staging_names,
     walk_staged,
 )
 
@@ -63,6 +66,10 @@ LOCK_BUSY = "busy"
 _NAME_MAX_CHARS = 120
 _CANONICAL_ID = re.compile(rf"^[0-9a-f]{{{ARTIFACT_ID_LEN}}}$")
 InspectionReason = Literal["invalid_id", "too_large"]
+
+#: A refused staged folder is moved to `<conversation workspace>/<KEPT_DIRNAME>/<slug>`.
+KEPT_DIRNAME = "not-saved-artifacts"
+_KEPT_MAX_SUFFIX = 100
 
 #: A new artifact is built under this hidden name in the shared root, then renamed into place.
 NEW_PREFIX = ".commit-new-"
@@ -189,6 +196,38 @@ def remove_staged(project_path: Path, conversation_id: UUID, slug: str) -> bool:
         held = _holds_entries(staging, slug)
         _remove_child(staging, slug)
         return held
+
+
+def keep_refused(project_path: Path, conversation_id: UUID, slug: str) -> str | None:
+    """Move the refused staged ``slug`` into the conversation workspace's
+    KEPT_DIRNAME folder, under ``slug`` or, when taken, ``slug-<n>``. Returns
+    the name it got there; None when the staged folder is gone. Raises
+    OSError or StagingRefused when it can't be moved; it then stays staged."""
+    with opened_staging(project_path, conversation_id) as staging:
+        if staging is None or not _is_slug_folder(staging, slug):
+            return None
+        # The pod writes the workspace too: every component is opened without following a link.
+        with opened_subdir_nofollow(
+            project_path, *staging_names(conversation_id)[:2], KEPT_DIRNAME, create=True,
+        ) as kept:
+            for n in range(_KEPT_MAX_SUFFIX):
+                name = slug if n == 0 else f"{slug}-{n}"
+                try:
+                    # Claims the name: rename replaces an empty folder silently,
+                    # so it may land only on the one made here.
+                    dir_mkdir(kept, name, 0o755)
+                except FileExistsError:
+                    continue
+                try:
+                    dir_rename(staging, slug, kept, name)
+                except OSError:
+                    try:
+                        dir_rmdir(kept, name)
+                    except OSError:
+                        pass
+                    raise
+                return name
+    raise FileExistsError(f"no free name for {slug} in {KEPT_DIRNAME}")
 
 
 def _holds_entries(staging: PinnedDir, slug: str) -> bool:

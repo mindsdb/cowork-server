@@ -60,6 +60,8 @@ class AdoptResult:
     dropped_writes: bool = False
     #: Staged paths left out of an adopted artifact: links, special and unreadable files.
     skipped: tuple[str, ...] = ()
+    #: A refused folder's name in the conversation's not-saved-artifacts folder; None when it stayed staged.
+    kept_as: str | None = None
 
 
 @dataclass(frozen=True)
@@ -76,7 +78,10 @@ class AdoptOutcome:
         for result in self.results:
             name = _printable(result.name)
             if result.status == "refused" and result.reason:
-                lines.append(f"Not saved: {name} — {REFUSAL_TEXT[result.reason]}")
+                line = f"Not saved: {name} — {REFUSAL_TEXT[result.reason]}"
+                if result.kept_as is not None:
+                    line += f". It is kept in {files.KEPT_DIRNAME}/{_printable(result.kept_as)} in this conversation's files."
+                lines.append(line)
             elif result.status == "exists" and result.dropped_writes:
                 lines.append(f"Not saved: {name} — {_EXISTS_TEXT}")
             elif result.status in ("deferred", "failed"):
@@ -278,16 +283,22 @@ async def _drop_existing(run: _Pass, slug: str, name: str) -> AdoptResult:
 
 
 async def _refuse(run: _Pass, slug: str, name: str, reason: str, *, forget: bool) -> AdoptResult:
-    """A final refusal: the staged copy goes, and so does the owner row this
-    pass wrote for it."""
+    """A final refusal: the owner row this pass wrote for it goes, and the
+    staged folder moves to the conversation's files (files.keep_refused),
+    the user's work. One that can't be moved stays staged, never removed."""
     if forget:
         await _forget_row(run, slug)
-    await _remove(run, slug)
+    try:
+        kept_as = await run.efs(files.keep_refused, slug)
+    except Exception:
+        kept_as = None
+        _log("artifact_adopt_failed", "a refused staged folder could not be moved to the conversation's files; "
+             "it stays staged", conversation_id=run.conversation_id, slug=slug, exc_info=True)
     logger.warning(
         "a staged new artifact was refused: %s", reason,
         extra={"event": "artifact_adopt_refused", **log_context(conversation_id=run.conversation_id, artifact_slug=slug)},
     )
-    return AdoptResult(slug, "refused", name, reason=reason)
+    return AdoptResult(slug, "refused", name, reason=reason, kept_as=kept_as)
 
 
 def _failed(run: _Pass, slug: str, name: str, *, why: str = "it stays staged", exc_info: bool = False) -> AdoptResult:

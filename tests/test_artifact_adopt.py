@@ -18,12 +18,13 @@ from cowork.services import artifact_adopt
 from cowork.services import artifact_adopt_files as files
 from cowork.services import artifact_ownership as ownership
 from cowork.services.artifact_adopt import AdoptOutcome, AdoptResult, adopt_before_turn, adopt_staged_artifacts
-from tests._staging import metadata, shared_artifact, shared_root, stage, staging_root
+from tests._staging import kept_root, metadata, shared_artifact, shared_root, stage, staging_root
 from tests.test_artifact_ownership import make_project, scoped
 
 pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
 
 SLUG = "fresh-1a2b3c4d"
+KEPT = ". It is kept in not-saved-artifacts/" + SLUG + " in this conversation's files."
 
 
 @pytest.fixture
@@ -194,7 +195,7 @@ async def test_an_empty_folder_at_the_slug_is_replaced(tmp_path, org_id, creator
     assert (shared_root(path) / SLUG / "index.html").read_bytes() == b"new"
 
 
-async def test_a_slug_another_member_owns_is_refused_and_dropped(tmp_path, org_id, creator, other, caplog):
+async def test_a_slug_another_member_owns_is_refused_and_kept_in_the_conversations_files(tmp_path, org_id, creator, other, caplog):
     project, path, conversation = _setup(tmp_path, org_id)
     _record(project, org_id, SLUG, other)
     stage(path, conversation, SLUG, {"index.html": b"new"})
@@ -202,12 +203,56 @@ async def test_a_slug_another_member_owns_is_refused_and_dropped(tmp_path, org_i
     with caplog.at_level(logging.WARNING):
         outcome = await _adopt(project, org_id, creator, conversation)
 
-    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="owner_conflict"),)
-    assert outcome.lines() == ["Not saved: Report — another member owns an artifact with this name"]
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="owner_conflict", kept_as=SLUG),)
+    assert outcome.lines() == [
+        "Not saved: Report — another member owns an artifact with this name" + KEPT,
+    ]
     assert _owner(project, org_id, SLUG) == ownership.OwnerResolution(other, "recorded")
     assert not (staging_root(path, conversation) / SLUG).exists()
+    assert (kept_root(path, conversation) / SLUG / "index.html").read_bytes() == b"new"
     assert not (shared_root(path) / SLUG).exists()
     assert _events(caplog, "artifact_adopt_refused") == [SLUG]
+
+
+async def test_a_refused_folder_gets_a_numbered_name_when_its_slug_is_taken_in_the_kept_folder(
+    tmp_path, org_id, creator, other,
+):
+    project, path, conversation = _setup(tmp_path, org_id)
+    _record(project, org_id, SLUG, other)
+    (kept_root(path, conversation) / SLUG).mkdir(parents=True)
+    (kept_root(path, conversation) / SLUG / "old.txt").write_bytes(b"old")
+    (kept_root(path, conversation) / f"{SLUG}-1").mkdir()
+    stage(path, conversation, SLUG, {"index.html": b"new"})
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results[0].kept_as == f"{SLUG}-2"
+    assert outcome.lines() == [
+        "Not saved: Report — another member owns an artifact with this name. It is kept in "
+        f"not-saved-artifacts/{SLUG}-2 in this conversation's files.",
+    ]
+    assert (kept_root(path, conversation) / f"{SLUG}-2" / "index.html").read_bytes() == b"new"
+    assert (kept_root(path, conversation) / SLUG / "old.txt").read_bytes() == b"old"
+
+
+async def test_a_refused_folder_that_cant_be_moved_stays_staged(tmp_path, org_id, creator, other, caplog):
+    """The pod writes the conversation's files: a link in place of the kept
+    folder is never followed, and the staged folder is never removed."""
+    project, path, conversation = _setup(tmp_path, org_id)
+    _record(project, org_id, SLUG, other)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    staged = stage(path, conversation, SLUG, {"index.html": b"new"})
+    kept_root(path, conversation).symlink_to(elsewhere)
+
+    with caplog.at_level(logging.WARNING):
+        outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="owner_conflict"),)
+    assert outcome.lines() == ["Not saved: Report — another member owns an artifact with this name"]
+    assert (staged / "index.html").read_bytes() == b"new"
+    assert list(elsewhere.iterdir()) == []
+    assert _events(caplog, "artifact_adopt_failed") == [SLUG]
 
 
 async def test_an_interrupted_adoption_continues_with_its_owner_row(tmp_path, org_id, creator, other):
@@ -231,8 +276,8 @@ async def test_an_invalid_id_is_refused_before_any_owner_row(tmp_path, org_id, c
 
     outcome = await _adopt(project, org_id, creator, conversation)
 
-    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="invalid_id"),)
-    assert outcome.lines() == ["Not saved: Report — the artifact id is not valid"]
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="invalid_id", kept_as=SLUG),)
+    assert outcome.lines() == ["Not saved: Report — the artifact id is not valid" + KEPT]
     assert _owner(project, org_id, SLUG).state == "unknown"
     assert not (staging_root(path, conversation) / SLUG).exists()
 
@@ -244,9 +289,12 @@ async def test_a_staged_folder_past_the_limits_is_refused_before_any_owner_row(t
 
     outcome = await _adopt(project, org_id, creator, conversation)
 
-    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="too_large"),)
-    assert outcome.lines() == ["Not saved: Report — the artifact is too large"]
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="too_large", kept_as=SLUG),)
+    assert outcome.lines() == ["Not saved: Report — the artifact is too large" + KEPT]
     assert _owner(project, org_id, SLUG).state == "unknown"
+    assert sorted(p.name for p in (kept_root(path, conversation) / SLUG).iterdir()) == [
+        "a.txt", "b.txt", "metadata.json",
+    ]
 
 
 async def test_a_refusal_after_the_owner_row_removes_the_row(tmp_path, org_id, creator, monkeypatch):
@@ -263,10 +311,11 @@ async def test_a_refusal_after_the_owner_row_removes_the_row(tmp_path, org_id, c
 
     outcome = await _adopt(project, org_id, creator, conversation)
 
-    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="invalid_id"),)
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="invalid_id", kept_as=SLUG),)
     assert _owner(project, org_id, SLUG).state == "unknown"
     assert not (shared_root(path) / SLUG).exists()
     assert not (staging_root(path, conversation) / SLUG).exists()
+    assert (kept_root(path, conversation) / SLUG / "index.html").read_bytes() == b"new"
 
 
 async def test_a_refusal_after_the_owner_row_keeps_an_owner_row_this_pass_did_not_write(
@@ -286,7 +335,7 @@ async def test_a_refusal_after_the_owner_row_keeps_an_owner_row_this_pass_did_no
 
     outcome = await _adopt(project, org_id, creator, conversation)
 
-    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="invalid_id"),)
+    assert outcome.results == (AdoptResult(SLUG, "refused", "Report", reason="invalid_id", kept_as=SLUG),)
     assert _owner(project, org_id, SLUG) == ownership.OwnerResolution(creator, "recorded")
 
 
@@ -418,7 +467,8 @@ async def test_undecodable_names_reach_the_answer_escaped(tmp_path, org_id, crea
 
     assert outcome.lines() == [
         "Not saved in Alpha: bad\\udcff.txt — links and special files are not saved",
-        "Not saved: Beta\\udc80 — the artifact id is not valid",
+        "Not saved: Beta\\udc80 — the artifact id is not valid. It is kept in "
+        "not-saved-artifacts/beta-2b3c4d5e in this conversation's files.",
     ]
     assert "\n".join(outcome.lines()).encode("utf-8")
 

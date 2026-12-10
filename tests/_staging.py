@@ -13,6 +13,11 @@ def staging_root(project: Path, conversation_id: UUID) -> Path:
     return Path(project).joinpath(*staging_names(conversation_id))
 
 
+def kept_root(project: Path, conversation_id: UUID) -> Path:
+    """Where a refused staged folder is moved: the conversation's files."""
+    return Path(project).joinpath(*staging_names(conversation_id)[:2], "not-saved-artifacts")
+
+
 def shared_root(project: Path) -> Path:
     root = Path(project) / ".anton" / "artifacts"
     root.mkdir(parents=True, exist_ok=True)
