@@ -1,0 +1,112 @@
+"""Both ways for a Project's extra folders on a Codex · MindsHub agent: Start work, Build and Review in each Code
+Project mode, through the routes desktop calls (both_ways_extra_folders.py). The base launches come from the fixture
+below, which the same module captured in an export of b4dc839d8, the commit before extra folders.
+
+A Project that lists no extra folders launches every agent as the base did, and its configs name no extra folders. A
+Project that lists two adds only the folders: to each config's additional folders and extra folders, to its developer
+instructions as one paragraph before the memory proposal instruction, to the macOS profile as each folder's .claude
+and .git read-only entries, and, on a turn that writes, as a writable folder in the profile and on Linux.
+"""
+
+from pathlib import Path
+
+import pytest
+
+from cowork.coding.contracts import PermissionMode
+from cowork.factory.contract import FACTORY_PROJECT_EXTRA_FOLDERS_PATH
+from cowork.factory.launch_memory import extra_folders_instruction
+from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+from tests.factory import test_engine_launch
+from tests.factory.both_ways_extra_folders import (
+    EXTRA_FOLDERS, EngineLaunch, EngineLaunches, ExtraFolderRuns, run_extra_folder_agents, use_test_home,
+)
+from tests.factory.test_start_box import START
+
+api = test_engine_launch.api
+body = test_engine_launch.body
+local_engine = test_engine_launch.local_engine
+
+BASE = ExtraFolderRuns.model_validate_json(
+    (Path(__file__).parent / "fixtures" / "extra_folders_engine_b4dc839d8.json").read_text(encoding="utf-8"),
+)
+
+
+def _base(mode: PermissionMode) -> EngineLaunches:
+    run, = (run for run in BASE.runs if run.project_mode == mode)
+    return run
+
+
+async def _run(
+    *, api, body, local_engine, factory_home, tmp_path, add_resources, monkeypatch, mode: PermissionMode,
+    folders: bool,
+) -> EngineLaunches:
+    listed = use_test_home(tmp_path=tmp_path, monkeypatch=monkeypatch)
+    async with api as client:
+        if folders:
+            path = FACTORY_PROJECT_EXTRA_FOLDERS_PATH.format(project_id=body["project_id"])
+            saved = await client.put(path, headers=START, json={"folders": list(map(str, listed))})
+            assert saved.status_code == 200, saved.text
+        return await run_extra_folder_agents(
+            client=client, body=body, local_engine=local_engine, factory_home=factory_home, tmp_path=tmp_path,
+            add_resources=add_resources, monkeypatch=monkeypatch, mode=mode,
+        )
+
+
+def _with_folders(launch: EngineLaunch) -> EngineLaunch:
+    """``launch`` with the two folders added where a Project that lists them adds them, and its filesystem table's
+    name left to the caller, which compares the tables."""
+    folders = list(EXTRA_FOLDERS)
+    assert launch.developer_instructions.endswith(MEMORY_PROPOSAL_INSTRUCTION)
+    instructions = "\n\n".join((
+        launch.developer_instructions.removesuffix(MEMORY_PROPOSAL_INSTRUCTION).removesuffix("\n\n"),
+        extra_folders_instruction(folders=folders), MEMORY_PROPOSAL_INSTRUCTION,
+    ))
+    # The thread gets the config's instructions and, after them, the Factory's line about the cowork MCP server.
+    thread = launch.thread_params["developerInstructions"]
+    assert thread.startswith(launch.developer_instructions)
+    thread = instructions + thread.removeprefix(launch.developer_instructions)
+    linux = launch.linux_sandbox_policy
+    if linux is not None and linux["type"] == "workspaceWrite":
+        linux = {**linux, "writableRoots": [*linux["writableRoots"], *folders]}
+    return launch.model_copy(update={
+        "additional_dirs": [*launch.additional_dirs, *folders], "extra_folders": folders,
+        "developer_instructions": instructions,
+        "thread_params": {**launch.thread_params, "developerInstructions": thread},
+        "linux_sandbox_policy": linux, "filesystem": None,
+    })
+
+
+def _table_with_folders(table: dict[str, str]) -> dict[str, str]:
+    """``table`` with each folder's .claude and .git read-only, and each folder writable where the profile writes."""
+    added = {f"{folder}/{name}": "read" for folder in EXTRA_FOLDERS for name in (".claude", ".git")}
+    if table.get(":workspace_roots") == "write":
+        added |= {folder: "write" for folder in EXTRA_FOLDERS}
+    assert not added.keys() & table.keys()
+    return dict(sorted({**table, **added}.items()))
+
+
+@pytest.mark.parametrize("mode", list(PermissionMode), ids=lambda mode: mode.value)
+async def test_no_extra_folders_launch_as_the_base(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch, mode,
+):
+    head = await _run(api=api, body=body, local_engine=local_engine, factory_home=factory_home, tmp_path=tmp_path,
+                      add_resources=add_work_item_project_resources, monkeypatch=monkeypatch, mode=mode, folders=False)
+    assert [launch.extra_folders for launch in head.launches] == [[]] * len(head.launches)
+    # The base's configs have no extra folders field, which the capture records as None.
+    assert [launch.model_copy(update={"extra_folders": None}) for launch in head.launches] == _base(mode).launches
+    assert head.filesystems == {name: BASE.filesystems[name] for name in head.filesystems}
+
+
+@pytest.mark.parametrize("mode", list(PermissionMode), ids=lambda mode: mode.value)
+async def test_two_extra_folders_add_only_the_folders(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch, mode,
+):
+    head = await _run(api=api, body=body, local_engine=local_engine, factory_home=factory_home, tmp_path=tmp_path,
+                      add_resources=add_work_item_project_resources, monkeypatch=monkeypatch, mode=mode, folders=True)
+    base = _base(mode)
+    assert len(head.launches) == len(base.launches)
+    for launch, before in zip(head.launches, base.launches, strict=True):
+        assert launch.model_copy(update={"filesystem": None}) == _with_folders(before)
+        assert (launch.filesystem is None) is (before.filesystem is None)
+        if before.filesystem is not None:
+            assert head.filesystems[launch.filesystem] == _table_with_folders(BASE.filesystems[before.filesystem])
