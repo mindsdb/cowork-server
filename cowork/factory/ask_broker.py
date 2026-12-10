@@ -48,6 +48,8 @@ COWORK_RESTARTED: EngineWithdrawal = "Cowork restarted"
 HOLD_LOST: EngineWithdrawal = "Hold lost"
 #: Why an open ask closed when its agent's turn or session failed.
 AGENT_FAILED: EngineWithdrawal = "Agent failed"
+#: Why an open question closed when its agent's turn ended on its own without an answer.
+QUESTION_WITHDRAWN: EngineWithdrawal = "Agent withdrew the question"
 #: The reason a launcher relaunch's withdrawals give, both here and for the
 #: recovery ask ``cowork.factory.relaunch`` withdraws.
 RELAUNCH_WITHDRAW_REASON: EngineWithdrawal = "Agent relaunched"
@@ -155,6 +157,32 @@ def _require_row(*, session: Session, ask_id: str) -> AskRow:
     return row
 
 
+#: Why the Factory answer route refuses an Anton agent's question.
+ANSWERS_IN_CHAT = "anton_answers_in_chat"
+
+
+def answers_in_chat(*, row: AskRow) -> bool:
+    """Whether the ask is an Anton agent's question, which only its chat's answer route answers.
+
+    Anton waits in its own answer broker (``cowork.streaming.answers``), so
+    the window answers it through ``POST /api/v1/responses/answer``, and the
+    Factory answer route refuses it before writing anything.
+    """
+    return row.harness == "anton" and row.source == "anton_stream"
+
+
+def _in_chat() -> AskError:
+    return AskError(status_code=422, body={"detail": ANSWERS_IN_CHAT, "reason": ANSWERS_IN_CHAT})
+
+
+def refuse_chat_answers(*, db_uri: str, ask_id: str) -> None:
+    """Raise the Factory answer route's refusal for an Anton question, before any branch of the route writes."""
+    with read_transaction(db_uri=db_uri) as session:
+        row = session.get(AskRow, ask_id)
+    if row is not None and answers_in_chat(row=row):
+        raise _in_chat()
+
+
 TerminalState = Literal["answered", "answered_in_tab", "withdrawn", "expired"]
 
 
@@ -165,9 +193,16 @@ def _discard_unconfirmed_answer(*, row: AskRow) -> None:
 
 
 def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState, reason: str = "", source: EventSource,
-            at: datetime | None = None, answered_in: Literal["inbox", "auto"] = "inbox", pick: HarnessPick | None = None) -> None:
+            at: datetime | None = None, answered_in: Literal["inbox", "auto"] = "inbox", pick: HarnessPick | None = None,
+            answer_chars_in_tab: int | None = None, decision_in_tab: str | None = None,
+            approved: bool | None = None) -> None:
     """Store the final state with its one event, in the caller's transaction.
-    ``answered_in`` names who answered an ``answered`` ask: the user, or Auto."""
+    ``answered_in`` names who answered an ``answered`` ask: the user, or Auto.
+    ``answer_chars_in_tab`` is the length of a typed answer the harness itself
+    reports for an ``answered_in_tab`` close; a window's unsent answer never counts.
+    ``decision_in_tab`` is the decision the harness itself reports for that
+    close, such as an Anton option's label. ``approved`` is an Anton approval
+    card's outcome (``AskAnsweredData.approved``)."""
     at = at or datetime.now(UTC)
     row.state = state
     if row.kind == "next_agent" and (state != "answered" or row.decision != "start"):
@@ -181,6 +216,9 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
         receipt.update(display_kind=row.kind, display_summary=row.summary)
     if state != "answered":
         _discard_unconfirmed_answer(row=row)
+    if state == "answered_in_tab":
+        row.answer_chars = answer_chars_in_tab
+        row.decision = decision_in_tab
     if state in ("answered", "answered_in_tab"):
         row.answered_at = at
         answered_by_user_at = row.sent_at if state == "answered" and row.sent_at is not None else at
@@ -191,7 +229,7 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
             **scope, source=source, at=at, data=AskAnsweredData(
                 **receipt, decision=row.decision, answered_in=row.answered_in,
                 waited_seconds=row.waited_seconds, answer_chars=row.answer_chars, pick=pick, memory_level=row.memory_level,
-                work_kind=row.proposal["work_kind"] if opening else None, **(opening or {}),
+                work_kind=row.proposal["work_kind"] if opening else None, approved=approved, **(opening or {}),
             ),
         )
     elif state == "withdrawn":
@@ -261,10 +299,10 @@ def _can_expire(*, row: AskRow | OpenAsk) -> bool:
 
     A Codex engine counts its own deadline and writes its own record when it
     ends, which closes the engine's ask, so its asks are left to the engine.
+    Anton counts its own deadline too, which More time moves, and its
+    stream's ``timeout`` closes the ask.
     """
-    if row.source == "mcp" and row.kind == "question" and row.expiry_effect == "no_answer":
-        return True
-    return row.harness == "anton" and row.kind in ("permission", "question") and not _from_page(row=row)
+    return row.source == "mcp" and row.kind == "question" and row.expiry_effect == "no_answer"
 
 
 def deadline_action(
@@ -615,6 +653,8 @@ class AskBroker:
 
     def _reserve(self, *, session: Session, ask_id: str, body: object, owner_for_mcp: Callable[[], str] | None) -> _Reservation:
         row = _require_row(session=session, ask_id=ask_id)
+        if answers_in_chat(row=row):
+            raise _in_chat()
         mcp_question = row.source == "mcp" and row.kind == "question"
         if mcp_question or row.kind in {"rule_proposal", "memory_change"}:
             if owner_for_mcp is None:
@@ -880,7 +920,9 @@ class AskBroker:
         A Codex engine's records close its asks first: the replay reads an
         answer the agent's Chat or the Inbox gave before the quit, and the
         quit's own marker. Only an engine ask the replay leaves open closes
-        here as "Cowork restarted", as after a crash.
+        here as "Cowork restarted", as after a crash. An Anton agent's
+        question waited in the previous process's memory, so it closes here
+        the same way.
         """
         from cowork.factory.engine_events import drain_engine_events
 
@@ -914,7 +956,7 @@ class AskBroker:
                         tab_only = True
                     elif (row.source == "mcp" and row.kind == "question") or (
                         row.harness == "codex_engine" and withdrawable(row=row)
-                    ):
+                    ) or (answers_in_chat(row=row) and withdrawable(row=row)):
                         finish_in_transaction(session=db, row=row, state="withdrawn", reason=COWORK_RESTARTED, source="sidecar")
                     else:
                         continue

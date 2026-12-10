@@ -131,7 +131,7 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
     # projection ignores it. Historical receipts have no decision field.
     if row.kind in {"failed", "interrupted", "session.ended", "turn.ended", "limit.reached"}:
         row.data = {**row.data, "session_state_transition": None}
-    if row.session_id is None or row.harness not in ("claude_code", "codex_engine", "codex_tab"):
+    if row.session_id is None or row.harness not in ("claude_code", "codex_engine", "codex_tab", "anton"):
         return _ignored(row=row)
     launch = row.kind == "session.launching" and row.source == "launcher"
     stored = session.get(FactorySessionRow, row.session_id)

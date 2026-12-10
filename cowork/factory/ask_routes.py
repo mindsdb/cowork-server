@@ -1,6 +1,7 @@
 """Accept the desktop window's decision for a Factory ask."""
 
 import asyncio
+import logging
 from functools import partial
 from typing import Literal
 
@@ -9,19 +10,28 @@ from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel
 
 from cowork.api.v1.permissions import WindowProof, require
+from cowork.common.logger import log_context
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.anton_asks import MORE_TIME_SECONDS, more_time_target, record_more_time, seconds_left
 from cowork.factory.ask_answers import AnswerItem, AskError, PermissionAnswer, QuestionAnswer
-from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_broker import AnswerConflict, get_ask_broker, refuse_chat_answers
 from cowork.factory.ask_hunks import QuestionHunks, read_question_hunks
 from cowork.factory.ask_ids import decode_ask_id
+from cowork.factory.contract import ASK_MORE_TIME_PATH
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.handoff_answers import (
     HANDOFF_DECISIONS, CoordinatorProposalLink, FactoryPlanAnswer, HandoffAnswer, HandoffStart, answer_gate,
 )
+from cowork.factory.launch_routes import factory_route
 from cowork.factory.memory_change_asks import MemoryChangeAnswer, MemoryChangeDiff, read_diff
+from cowork.factory.notifier import notifier_for
 from cowork.factory.rule_decisions import RuleAnswer, RuleChoice, RuleSource, source, undo
 from cowork.factory.start_box import FactoryProposalNotNow, FactoryProposalStart
 from cowork.factory.start_routes import start_owner
+from cowork.streaming.answers import broker as anton_answers
+from cowork.streaming.turn_observers import extend_live_frame
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -30,6 +40,12 @@ class AnswerReceipt(BaseModel):
     ask_id: str
     state: Literal["open", "answered"]
     sent_at: AwareDatetime | None = None
+
+
+class MoreTimeReceipt(BaseModel):
+    ask_id: str
+    #: The question's new deadline, the one Anton now waits until.
+    expires_at: AwareDatetime
 
 
 @router.get("/asks/{ask_id}/hunks", dependencies=[Depends(require(WindowProof))], response_model=QuestionHunks)
@@ -131,6 +147,8 @@ async def answer_ask(
         raise HTTPException(status_code=422, detail="Invalid answer for this ask") from None
     db_uri = get_app_settings().database.uri
     try:
+        # An Anton question takes its answer in the chat's own route, so neither branch below may write for it.
+        await asyncio.to_thread(refuse_chat_answers, db_uri=db_uri, ask_id=target)
         if isinstance(body, dict) and body.get("decision") in HANDOFF_DECISIONS:
             owner = start_owner(request=request)
             ask = await asyncio.to_thread(answer_gate, db_uri=db_uri, owner=owner, ask_id=target, body=body)
@@ -140,6 +158,52 @@ async def answer_ask(
     except AskError as error:
         return JSONResponse(error.body, status_code=error.status_code)
     return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at)
+
+
+@router.post(factory_route(ASK_MORE_TIME_PATH), dependencies=[Depends(require(WindowProof))],
+             response_model=MoreTimeReceipt)
+async def more_time(
+    *, ask_id: str, request: Request, id_encoding: Literal["base64url"] | None = None,
+) -> MoreTimeReceipt | JSONResponse:
+    """Give an Anton question five more minutes: Anton's wait first, then the ask's ``expires_at``."""
+    owner = start_owner(request=request)
+    target = decode_ask_id(ask_id, id_encoding)
+    if target is None:
+        raise HTTPException(status_code=422, detail="Invalid encoded ask ID")
+    db_uri = get_app_settings().database.uri
+    try:
+        question = await asyncio.to_thread(more_time_target, db_uri=db_uri, owner=owner, ask_id=target)
+    except AskError as error:
+        return JSONResponse(error.body, status_code=error.status_code)
+    # Anton's broker lives on the event loop, so the extension runs here. It refuses a question Anton no
+    # longer waits on: one it never opened or already closed, one answered, and one whose deadline passed.
+    extended = anton_answers.extend(
+        conversation_id=question.conversation_id, question_id=question.question_id, seconds=MORE_TIME_SECONDS,
+    )
+    if extended.status != "accepted" or extended.deadline_wall is None:
+        return JSONResponse(AnswerConflict(reason="moved_on").model_dump(), status_code=409)
+    try:
+        # The stored deadline, which a concurrent More time that committed first may have moved further.
+        deadline = await asyncio.to_thread(
+            record_more_time, db_uri=db_uri, ask_id=question.ask_id, expires_at=extended.deadline_wall,
+        )
+    except AskError as error:
+        return JSONResponse(error.body, status_code=error.status_code)
+    except Exception:
+        # Anton already waits until the broker's deadline, and the chat counts down to it, so the
+        # receipt names it. The ask keeps its old expires_at until the question closes.
+        logger.exception("Could not store an Anton question's new deadline", extra={
+            "event": "operation_failed", "operation": "record_more_time", "ask_id": question.ask_id,
+            **log_context(conversation_id=question.conversation_id),
+        })
+        deadline = extended.deadline_wall
+    else:
+        notifier_for(db_uri=db_uri).publish_state_change()
+    await extend_live_frame(
+        conversation_id=question.conversation_id, question_id=question.question_id,
+        seconds_left=seconds_left(expires_at=deadline), expires_at=deadline,
+    )
+    return MoreTimeReceipt(ask_id=question.ask_id, expires_at=deadline)
 
 
 @router.post("/asks/{ask_id}/undo", dependencies=[Depends(require(WindowProof))], response_model=AnswerReceipt,

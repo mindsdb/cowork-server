@@ -23,15 +23,17 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Optional
 from weakref import WeakValueDictionary
 from uuid import UUID, uuid4
 
 from cowork.common.launch_environment import launch_value
 from cowork.common.logger import log_context
-from cowork.streaming import turn_claim
+from cowork.streaming import answers, turn_claim
 from cowork.streaming.buffer import RedisStreamBuffer, StreamBuffer
 from cowork.streaming.turn_claim import TurnClaim, TurnClaimUnavailable
+from cowork.streaming.turn_observers import TurnContext, TurnObservation, TurnPicks, observe_turn
 from cowork.turnqueue.redis_client import DISCARDED_CANCEL_REASON, SYNC_CALL_BUDGET_S, redis_deadline
 
 logger = logging.getLogger(__name__)
@@ -43,9 +45,11 @@ logger = logging.getLogger(__name__)
 # at runtime.
 #
 # IDLE, not total duration: `buffer.latest_seq` advances on every frame, so an
-# actively-streaming turn — or one blocked on an `ask_user` card (up to 300s,
-# within this window) — resets the window and is never reaped. A total-duration
-# cap would kill a long deliberate turn mid-conversation.
+# actively-streaming turn resets the window and is never reaped. A total-duration
+# cap would kill a long deliberate turn mid-conversation. A turn blocked on an
+# `ask_user` card writes nothing, and More time can keep the card open past this
+# window, so the wait counts as progress until the question's deadline
+# (AnswerBroker.awaits_answer).
 #
 # COWORK_MAX_TURN_IDLE_SECONDS widens the window for deployments with long silent
 # tool calls; a non-positive or unparseable value falls back to the default.
@@ -176,6 +180,14 @@ class TurnLifecycle:
     ``interactive`` is False for a turn no person started in the app (a
     scheduled run). Such a turn gets no "task finished" push from the
     registry; the scheduler sends its own.
+
+    ``harness`` is the harness the request picked for the turn
+    (``ResponsesHandler.harness_name``), which the turn's observers read
+    before its ``response.created`` names one. None when no request picked one.
+
+    ``picks`` is the model and effort the request picked for the turn, which
+    the turn's observers read too. None when the code that started the turn
+    read none.
     """
 
     discarded: bool = False
@@ -189,6 +201,8 @@ class TurnLifecycle:
     stalled: bool = False
     cancel_requested: bool = False
     interactive: bool = True
+    harness: str | None = None
+    picks: TurnPicks | None = None
     identity: RunIdentity = field(default_factory=RunIdentity)
 
     def note_discarded_elsewhere(self) -> None:
@@ -556,6 +570,50 @@ async def _seal_interrupted(handle: RunHandle) -> None:
         logger.exception("Could not seal the stream of a turn ended at shutdown", extra=context)
 
 
+def _observe_appends(*, buffer: StreamBuffer, observation: TurnObservation) -> None:
+    """Hand ``observation`` every record ``buffer`` writes, its terminal
+    record included.
+
+    Set on this one buffer object, as an attribute over its class's
+    ``append``, never as a wrapper object: code checks the buffer's concrete
+    type (``isinstance(buffer, RedisStreamBuffer)`` above,
+    addon_route.turn_response_ids) and calls its own methods (``refresh``).
+    Every writer of a turn's records calls ``buffer.append`` on this object:
+    the producers, the first take, the model-wait ticker, the preview
+    checker, ``close()`` and the shutdown seal. A record the buffer refused
+    (a closed file buffer, a failed write) returns the next seq rather than
+    its own, which is not below ``latest_seq``, and is not handed on. A
+    failure to hand one on is logged and never reaches the writer.
+    """
+    append = buffer.append
+
+    async def observed_append(type_: str, data: dict) -> int:
+        seq = await append(type_, data)
+        if seq < buffer.latest_seq:
+            try:
+                observation.record(type_=type_, data=data)
+            except Exception:
+                logger.exception(
+                    "Could not hand a turn's record to its observers.",
+                    extra={"event": "turn_observer_failed", **log_context(conversation_id=observation.context.conversation_id)},
+                )
+        return seq
+
+    buffer.append = observed_append  # type: ignore[method-assign]
+
+
+def _end_observation(*, observation: TurnObservation, lifecycle: TurnLifecycle) -> None:
+    """Done callback of an observed turn's task: tell its observers how it
+    ended. Never raises, as ``_turn_ended``."""
+    try:
+        observation.end(lifecycle=lifecycle)
+    except Exception:
+        logger.exception(
+            "Could not tell a turn's observers how it ended.",
+            extra={"event": "turn_observer_failed", **log_context(conversation_id=observation.context.conversation_id)},
+        )
+
+
 def _turn_ended(handle: RunHandle) -> None:
     """Hand a finished turn to the push hook, which decides on its own task
     whether the turn's owner gets a "task finished" push, and to the
@@ -708,6 +766,7 @@ class RunRegistry:
                     )
                 if claimed.outcome is turn_claim.AcquireOutcome.HELD:
                     raise claim_held_refusal(conversation_id=conversation_id, holder=claimed.holder)
+            observation: TurnObservation | None = None
             try:
                 buffer = await open_buffer()
                 if published:
@@ -715,6 +774,14 @@ class RunRegistry:
                         conversation_id=conversation_id, turn_id=turn_id, lifecycle=lifecycle,
                         org_id=org_id, user_id=user_id,
                     )
+                # Before the producer starts, so its observers miss no frame.
+                # A start refused below drops them unfed (TurnObservation.drop):
+                # that turn never ran.
+                observation = await observe_turn(context=TurnContext(
+                    conversation_id=conversation_id, turn_id=turn_id, run_id=lifecycle.identity.run_id,
+                    interactive=lifecycle.interactive, harness=lifecycle.harness, user_id=user_id, org_id=org_id,
+                    picks=lifecycle.picks,
+                ))
                 # close() may have run during any await above. No await from this
                 # check to the registration below, so a shutdown that closed the
                 # registry either refuses this turn here or finds it in _by_cid.
@@ -723,6 +790,8 @@ class RunRegistry:
                         await _forget_unstarted_run(conversation_id, lifecycle.identity.run_id)
                     raise self._shutdown_refusal(conversation_id)
             except BaseException as exc:
+                if observation is not None:
+                    observation.drop()
                 if claim is None:
                     raise
                 await turn_claim.release_quietly(conversation_id=conversation_id, run_id=claim.run_id)
@@ -731,6 +800,8 @@ class RunRegistry:
                 if isinstance(exc, (RedisError, TimeoutError)):
                     raise TurnClaimUnavailable(conversation_id=conversation_id) from exc
                 raise
+            if observation is not None:
+                _observe_appends(buffer=buffer, observation=observation)
             task = asyncio.create_task(
                 self._run_bounded(produce(buffer), buffer, conversation_id, turn_id, lifecycle, claim=claim),
                 name=f"turn[{conversation_id}/{turn_id}]",
@@ -751,6 +822,8 @@ class RunRegistry:
             task.add_done_callback(handle.note_ended)
             self._by_cid[conversation_id] = handle
             task.add_done_callback(lambda _task: _turn_ended(handle))
+            if observation is not None:
+                task.add_done_callback(lambda _task: _end_observation(observation=observation, lifecycle=lifecycle))
             return handle
 
     async def _run_bounded(
@@ -789,9 +862,15 @@ class RunRegistry:
                 while True:
                     await asyncio.sleep(_IDLE_POLL_SECONDS)
                     seq = buffer.latest_seq
+                    now = loop.time()
                     if seq != last_seq:
-                        last_seq, last_progress = seq, loop.time()
-                    elif loop.time() - last_progress >= _MAX_TURN_IDLE_SECONDS:
+                        last_seq, last_progress = seq, now
+                    elif answers.broker.awaits_answer(conversation_id=conversation_id):
+                        # A question waiting on the person writes nothing, and
+                        # More time can hold it past the bound: the wait counts
+                        # as progress until its deadline passes.
+                        last_progress = now
+                    elif now - last_progress >= _MAX_TURN_IDLE_SECONDS:
                         reaped = True
                         lifecycle.timed_out = True
                         logger.warning(
@@ -881,11 +960,12 @@ class RunRegistry:
         lock is skipped because a delete never races a *start* for the same id.
 
         A delete CAN race a running turn, though — since ask_user a turn may
-        sit blocked on a question for up to 300 s, looking idle, which is
-        exactly when a user edits or deletes an earlier message. Popping alone
-        left that producer running against truncated history: its answer
-        endpoint 404s (it gates on a registered handle) with no retry that can
-        ever succeed, and it blocks to the full timeout before resuming. So
+        sit blocked on a question until its deadline, which More time can push
+        out without limit, looking idle, which is exactly when a user edits or
+        deletes an earlier message. Popping alone left that producer running
+        against truncated history: its answer endpoint 404s (it gates on a
+        registered handle) with no retry that can ever succeed, and it blocks
+        to the deadline before resuming. So
         flag the turn as discarded and cancel it.
 
         Order matters: ``discarded`` is set BEFORE the cancel is scheduled, so
@@ -897,15 +977,25 @@ class RunRegistry:
         sync ``def``, so there is no running loop here) — hence
         ``call_soon_threadsafe`` on the task's own loop rather than a bare
         ``cancel()``, which is not thread-safe.
+
+        The turn's questions go with it, on the same loop, where every
+        answer broker call runs (AnswerBroker.discard): an open one closes
+        unanswered, and the closed ones' tombstones go. That runs before the
+        cancel reaches the producer, so the question's own close in anton's
+        ``elicit()`` finds nothing left to tombstone.
         """
         handle = self._by_cid.pop(conversation_id, None)
         if handle is None:
             return
         handle.lifecycle.discarded = True
-        if handle.task.done():
+        loop = handle.task.get_loop()
+        if handle.task.done() and loop.is_closed():
+            # Nothing runs on that loop again, the broker's calls included.
             return
         try:
-            handle.task.get_loop().call_soon_threadsafe(handle.task.cancel)
+            loop.call_soon_threadsafe(partial(answers.broker.discard, conversation_id=conversation_id))
+            if not handle.task.done():
+                loop.call_soon_threadsafe(handle.task.cancel)
         except RuntimeError:
             # Loop already closed (shutdown, or a test loop that outlived its
             # task): nothing is going to run this producer again anyway.
@@ -1047,8 +1137,8 @@ def discard_conversation(conversation_id: str) -> None:
     This used to justify itself with "a delete never races an in-flight stream
     for the same conversation". That held only while a turn was always
     streaming: a user does not delete a message while the agent is visibly
-    typing. Since `ask_user` a turn can be alive but idle for up to 300 s,
-    which is precisely when a delete looks safe to the user — so the race is
+    typing. Since `ask_user` a turn can be alive but idle until its question's
+    deadline, which is precisely when a delete looks safe to the user, so the race is
     now normal, and `registry.discard` handles it by cancelling the producer
     and marking it discarded (see its docstring) before these files go away.
 

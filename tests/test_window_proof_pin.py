@@ -177,6 +177,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/records", ("DELETE",)): "deletes the person's records, which only the person decides",
     ("/api/v1/factory/asks/{ask_id}/undo", ("POST",)): "restore the saved memory from a Factory rule card",
+    ("/api/v1/factory/asks/{ask_id}/more-time", ("POST",)): (
+        "keep an Anton agent waiting on the person's question longer, so the agent holds its turn open"
+    ),
     ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
     ("/api/v1/factory/asks/{ask_id}/memory-change/diff", ("GET",)): "read the owner's complete memory difference",
     ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
@@ -966,7 +969,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # stopping a clone ends one the window started.
     # Deleting one agent's records and deleting all of them add two, and a Library save from the editor,
     # which writes a version as the person, adds one.
-    assert len(proof_routes) <= 212, (
+    # More time on an Anton agent's question moves the deadline Anton waits until.
+    assert len(proof_routes) <= 213, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

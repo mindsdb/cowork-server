@@ -12,7 +12,9 @@ from cowork.factory.event_stream import append_event
 from cowork.factory.events import AskOpened, SessionLaunching, SessionLaunchingData
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import AskRow, FactoryEventRow
-from cowork.factory.snapshot import _open_asks, read_factory_state
+from cowork.factory.snapshot import (
+    _newest_restart_withdrawals, _open_asks, _recent_restarted_asks, read_factory_state,
+)
 from cowork.factory.write_path import read_transaction, write_transaction
 
 
@@ -168,6 +170,113 @@ def test_snapshot_recovers_an_expired_engine_ask_with_the_time_the_engine_expire
         add("other", harness="claude_code")
     expired = read_factory_state(db_uri=db_uri, owner_user_id="owner").recent_expired_asks
     assert sorted((ask.ask_id, ask.closed_at) for ask in expired) == [("approval", late), ("question", late)]
+
+
+def test_snapshot_recovers_the_owners_latest_50_anton_and_engine_asks_a_restart_withdrew(factory_home):
+    """A window that loads after Cowork quit and started again never saw the close's event, so the
+    snapshot names each Anton and Codex engine ask the restart withdrew, when, and why."""
+    db_uri = factory_home.db_uri
+    run_factory_migrations(db_uri=db_uri)
+    now = datetime.now(UTC)
+    with write_transaction(db_uri=db_uri) as db:
+        def add(ask_id, *, owner="owner", harness="anton", source="anton_stream", state="withdrawn",
+                reason="Cowork restarted", closed=now):
+            ask = Ask(
+                ask_id=ask_id, kind="question", session_id="answer", harness=harness, summary="Which database?",
+                questions=[AskQuestion(text="Which database?")], answerable_in=["inbox", "tab"],
+                opened_at=now - timedelta(hours=1), expires_at=now + timedelta(minutes=5), expiry_effect="model_told",
+                conversation_id="answer", question_id=f"ask:{ask_id}",
+            )
+            row = ask_row(ask=ask, user_id=owner, project_id="project", source=source)
+            db.add(row)
+            finish_in_transaction(session=db, row=row, state=state, source=source, at=closed,
+                                  reason=reason if state == "withdrawn" else "")
+
+        for number in range(51):
+            add(f"restarted-{number}", closed=now - timedelta(seconds=number))
+        add("theirs", owner="other")
+        # Another close of an Anton ask keeps the card the window saw close.
+        add("ended", reason="Agent ended")
+        add("expired", state="expired")
+        # A Codex engine's ask the restart closed keeps its card too; another harness's has a full card.
+        add("engine", harness="codex_engine", source="engine", closed=now + timedelta(seconds=1))
+        add("hook", harness="claude_code", source="hook")
+    snapshot = read_factory_state(db_uri=db_uri, owner_user_id="owner")
+    restarted = snapshot.recent_restarted_asks
+    assert [ask.ask_id for ask in restarted] == ["engine", *(f"restarted-{number}" for number in range(49))]
+    assert [ask.closed_at for ask in restarted] == [
+        now + timedelta(seconds=1), *(now - timedelta(seconds=number) for number in range(49)),
+    ]
+    assert {(ask.state, ask.withdrawal_reason, ask.harness) for ask in restarted} == {
+        ("withdrawn", "Cowork restarted", "anton"), ("withdrawn", "Cowork restarted", "codex_engine"),
+    }
+    assert [ask.ask_id for ask in snapshot.recent_expired_asks] == ["expired"]
+    # The window reads both fields from the snapshot's JSON, and no other ask sends a withdrawal reason.
+    newest = snapshot.model_dump(mode="json")["recent_restarted_asks"][1]
+    assert (newest["withdrawal_reason"], datetime.fromisoformat(newest["closed_at"])) == ("Cowork restarted", now)
+    assert "withdrawal_reason" not in snapshot.model_dump(mode="json")["recent_expired_asks"][0]
+    theirs = read_factory_state(db_uri=db_uri, owner_user_id="other").recent_restarted_asks
+    assert [ask.ask_id for ask in theirs] == ["theirs"]
+    assert read_factory_state(db_uri=db_uri).recent_restarted_asks == []
+
+
+def _vm_steps(*, db, read):
+    """What ``read`` returns, and how many SQLite VM steps, in tens, it took on ``db``'s connection."""
+    steps = 0
+
+    def count() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    connection = db.connection().connection.dbapi_connection
+    connection.set_progress_handler(count, 10)
+    try:
+        return read(), steps
+    finally:
+        connection.set_progress_handler(None, 10)
+
+
+def _restarted_asks_naming_steps(*, db_uri: str, asks: int) -> int:
+    """The SQLite VM steps, in tens, the restarted asks' read spends past
+    picking its 50 withdrawals, on joining each to its ask and naming its
+    agent, when one agent's restarts withdrew ``asks`` asks. Every withdrawal
+    is an event of that agent's session, newer than its launch, so a name
+    read that walks the session's events back to the launch walks all of them."""
+    run_factory_migrations(db_uri=db_uri)
+    append_event(db_uri=db_uri, event=SessionLaunching(
+        user_id="owner", project_id="project", session_id="agent", harness="anton", source="launcher",
+        data=SessionLaunchingData(name="Answer agent", flow_agent="build", mode="manual"),
+    ))
+    start = datetime.now(UTC) - timedelta(days=1)
+    with write_transaction(db_uri=db_uri) as db:
+        for number in range(asks):
+            ask = Ask(
+                ask_id=f"restarted-{number}", kind="question", session_id="agent", harness="anton",
+                summary="Which database?", questions=[AskQuestion(text="Which database?")],
+                answerable_in=["inbox", "tab"], opened_at=start,
+            )
+            row = ask_row(ask=ask, user_id="owner", project_id="project", source="anton_stream")
+            db.add(row)
+            finish_in_transaction(session=db, row=row, state="withdrawn", source="anton_stream",
+                                  at=start + timedelta(seconds=number), reason="Cowork restarted")
+    with read_transaction(db_uri=db_uri) as db:
+        picked, picking = _vm_steps(db=db, read=lambda: db.exec(_newest_restart_withdrawals(owner="owner")).all())
+        restarted, reading = _vm_steps(db=db, read=lambda: _recent_restarted_asks(session=db, owner="owner"))
+    newest = [f"restarted-{number}" for number in reversed(range(asks - 50, asks))]
+    assert [row.ask_id for row in picked] == [ask.ask_id for ask in restarted] == newest
+    assert {ask.agent_name for ask in restarted} == {"Answer agent"}
+    return reading - picking
+
+
+def test_the_restarted_asks_read_names_only_the_50_asks_it_returns_and_each_from_its_launches(tmp_path):
+    """Naming the agents costs the same whether one agent's restarts withdrew
+    60 asks or 240. A read that named every withdrawn ask before its limit,
+    or that found an agent's launch by walking its session's events
+    backwards, costs about three times as much at 240, far past the bound."""
+    few = _restarted_asks_naming_steps(db_uri=f"sqlite:///{tmp_path / 'few.db'}", asks=60)
+    many = _restarted_asks_naming_steps(db_uri=f"sqlite:///{tmp_path / 'many.db'}", asks=240)
+    assert many < 1.25 * few, (few, many)
 
 
 def test_snapshot_takes_the_agent_name_and_queue_from_the_same_project(factory_home):

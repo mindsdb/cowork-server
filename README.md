@@ -12,6 +12,8 @@ When the organization's managed settings turn on `disableSideloadFlags`, Claude 
 
 When a Codex engine agent reconnects, its chat shows the notice. Factory keeps the agent in its current state and leaves its open asks available. If you quit Cowork mid-turn, the agent shows Interrupted when you reopen Cowork. Send a follow-up to resume it.
 
+Anton agents that Factory starts show in Agents, and their questions reach the Inbox. Factory records each turn of the agent's chat from its stream, so the row shows Starting, Working, Needs you, Idle, Stopped, Interrupted, Failed or Ended, and the model and effort each turn runs on. An answer in the Inbox reaches Anton through the chat's own answer route, and Factory stores only the typed answer's length. More time (`POST /api/v1/factory/asks/{ask_id}/more-time`) gives a waiting question five more minutes. Deleting the agent's chat ends the agent.
+
 Each Factory work item saves a cost line once its outcome is set, and `uv run python -m cowork.factory.queries cost-per-task --db <store>/cowork.db` reports cost per finished work item by kind of work and model, from one store or from several stores' cost line files. [Cost per finished work item](FACTORY.md#cost-per-finished-work-item)
 
 On the `factory-m0` branch, work-item agents load their kind, role and shared skills from the [built-in catalog](cowork/skills_builtin/README.md). The [Factory launch guide](FACTORY.md#launching-claude-code-from-a-go) describes the hosted plugin and engine launches.

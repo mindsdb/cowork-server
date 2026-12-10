@@ -46,6 +46,8 @@ from cowork.harnesses.anton_harness.figure_sources import (
 )
 from cowork.schemas.figure_sources import EarlierAnswer, FigureOrigin
 from cowork.schemas.responses import (
+    AskUserOption,
+    AskUserQuestion,
     IncompleteDetails,
     Response,
     ResponseOutput,
@@ -1225,6 +1227,13 @@ async def format_responses_stream(
             is_draft_notice = phase_str in ("skill_draft_dropped", "connector_draft_dropped")
             is_tool_progress = phase_str == "tool_progress"
             is_tool_done = phase_str == "tool_done" and event.id in progress_tool_ids
+            # The tool_done of a call that streamed no progress. It keeps the
+            # plain progress role, which the chat reads only to close a
+            # browser step it drew (responseStreamAdapter.js) and otherwise
+            # ignores. It carries the tool's ok, from which Factory counts
+            # the call (cowork.factory.anton_capture), and is never throttled,
+            # so neither the chat nor Factory loses a call's end.
+            is_plain_tool_done = phase_str == "tool_done" and bool(event.id) and not is_tool_done
 
             if is_tool_progress and not event.id:
                 # Can't correlate to a step at all — drop it before it
@@ -1256,6 +1265,7 @@ async def format_responses_stream(
                 never_throttle = (
                     is_scratchpad_phase
                     or is_tool_done
+                    or is_plain_tool_done
                     or is_tool_progress
                     or is_rate_limited_notice
                     or is_draft_notice
@@ -1303,7 +1313,7 @@ async def format_responses_stream(
                     else:
                         label = PHASE_LABELS.get(event.phase, event.phase)
                         msg = f"{label}: {event.message}" if event.message else label
-                        yield _event("response.in_progress", {
+                        payload = {
                             "type": "response.in_progress",
                             "sequence_number": seq,
                             "thought_role": Role.thought_progress.value,
@@ -1312,7 +1322,10 @@ async def format_responses_stream(
                             "message": event.message,
                             "eta_seconds": getattr(event, "eta_seconds", None),
                             "tool_use_id": getattr(event, "id", None) or "",
-                        })
+                        }
+                        if is_plain_tool_done:
+                            payload["ok"] = getattr(event, "ok", None)
+                        yield _event("response.in_progress", payload)
 
         elif isinstance(event, StreamReasoningDelta):
             # The model's own reasoning text — NOT part of the final answer.
@@ -1361,21 +1374,15 @@ async def format_responses_stream(
         elif isinstance(event, StreamAskUser):
             seq += 1
             request = event.request
+            question = AskUserQuestion(
+                question_id=event.id, prompt=request.prompt, summary=getattr(request, "summary", "") or "",
+                select=request.select, allow_custom=request.allow_custom, timeout_s=request.timeout_s,
+                options=[AskUserOption(value=o.value, label=o.label, detail=o.detail) for o in request.options],
+            )
             yield _event("response.ask_user", {
                 "type": "response.ask_user",
                 "sequence_number": seq,
-                "question_id": event.id,
-                "prompt": request.prompt,
-                # An approval card's change in one line, which a scheduled
-                # run's record names when nobody approved it.
-                **({"summary": request.summary} if getattr(request, "summary", "") else {}),
-                "select": request.select,
-                "allow_custom": request.allow_custom,
-                "timeout_s": request.timeout_s,
-                "options": [
-                    {"value": o.value, "label": o.label, "detail": o.detail}
-                    for o in request.options
-                ],
+                **question.model_dump(),
             })
 
         elif isinstance(event, StreamAskUserAnswered):
