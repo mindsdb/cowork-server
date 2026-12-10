@@ -82,6 +82,10 @@ from cowork.factory.work_item_repositories import (
     runs_as_folder,
 )
 from cowork.factory.work_items import WorkItemNotFound, get_work_item
+from cowork.factory.worktree_cleanup import WorktreeRemovals, prune_workspace_parent
+from cowork.factory.worktree_roots import (
+    WorktreeFolderError, legacy_root, prepare_managed_root, private_folders, verified_managed_root,
+)
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.project_repositories import ProjectRepositoryService
 
@@ -118,7 +122,7 @@ _SCRUBBED_FOLDED = tuple(prefix.lower() for prefix in SCRUBBED_PREFIXES)
 
 RefusalCode = Literal[
     "base_branch_missing", "checkout_failed", "branch_taken", "agent_writes_code", "no_repository_selected",
-    "no_remote_repository",
+    "no_remote_repository", "worktrees_folder_project_unavailable", "worktrees_folder_default_unavailable",
 ]
 
 
@@ -345,31 +349,37 @@ _managers_lock = threading.Lock()
 _session_locks: dict[str, threading.Lock] = {}
 
 
-def _root() -> Path:
-    return cowork_home() / "factory" / "worktrees"
+def _row_root(row: FactoryWorktree) -> Path:
+    return Path(row.root_path) if row.root_path is not None else legacy_root()
 
 
-def _private_folders(*names: str) -> None:
-    """Create ``<cowork home>/<names...>`` level by level, each mode 0700 and owned by this user."""
-    home = cowork_home()
-    for depth in range(1, len(names) + 1):
-        with opened_subdir_nofollow(home, *names[:depth], create=True) as directory:
-            if directory.fd is None:
-                directory.path.chmod(0o700)
-                continue
-            if os.fstat(directory.fd).st_uid != os.geteuid():
-                raise PermissionError("expected an owned Factory folder")
-            os.fchmod(directory.fd, 0o700)
+def _manager(root: Path | None = None) -> WorkspaceManager:
+    root = legacy_root() if root is None else root
+    try:
+        with _managers_lock:
+            manager = _managers.get(root)
+            # Recreate missing owned directories even on a cache hit. A valid
+            # user pick can outlive a deleted manager directory or a remounted drive.
+            prepare_managed_root(root)
+            if manager is None:
+                queue = WorktreeRemovals(root) if os.name == "posix" else None
+                manager = _managers[root] = WorkspaceManager(root, git=_FactoryGit(), pending_removals=queue)
+            return manager
+    except WorktreeFolderError as error:
+        raise WorktreeRefused("checkout_failed", "The recorded worktrees folder is unavailable") from error
 
 
-def _manager() -> WorkspaceManager:
-    root = _root()
-    with _managers_lock:
-        manager = _managers.get(root)
-        if manager is None:
-            _private_folders("factory", "worktrees", "workspaces")
-            manager = _managers[root] = WorkspaceManager(root, git=_FactoryGit())
-        return manager
+def _private_folders(root: Path, *parts: str) -> None:
+    try:
+        private_folders(root, *parts)
+    except WorktreeFolderError as error:
+        raise OSError("The Factory working folder is unavailable") from error
+
+
+def _new_root(*, db_uri: str, owner: str, project_id: str) -> Path:
+    from cowork.factory.worktree_folder_settings import effective_root
+
+    return effective_root(db_uri=db_uri, owner=owner, project_id=project_id)
 
 
 @contextmanager
@@ -465,11 +475,13 @@ def _managed_path(manager: WorkspaceManager, *, session_id: str, name: str) -> P
     return manager.worktrees_root / managed_key(f"{session_id}/{name}")
 
 
-def _workspaces_root(manager: WorkspaceManager) -> Path:
+def _workspaces_root(root: Path) -> Path:
     """The manager's worktrees root, with links resolved only in the Cowork
     home's own path. A path below it that passes through a link resolves
     elsewhere, so the removal guard refuses it."""
-    return cowork_home().resolve() / manager.worktrees_root.relative_to(cowork_home())
+    if root == legacy_root():
+        return cowork_home().resolve() / "factory" / "worktrees" / "workspaces"
+    return root / "workspaces"
 
 
 def _discard(manager: WorkspaceManager, *, session_id: str, name: str, source_path: str | None, path: str) -> None:
@@ -484,9 +496,13 @@ def _discard(manager: WorkspaceManager, *, session_id: str, name: str, source_pa
     ``WorkspaceManager.cleanup``, whose lock another session's prepare holds
     for ``git status`` and ``git worktree add``."""
     target = Path(path)
-    managed = _workspaces_root(manager) / managed_key(f"{session_id}/{name}")
+    managed = _workspaces_root(manager.root) / managed_key(f"{session_id}/{name}")
     if target.parent.resolve() / target.name != managed:
         raise WorkspaceError("Refusing to remove an unmanaged worktree path")
+    try:
+        verified_managed_root(manager.root)
+    except WorktreeFolderError as error:
+        raise WorkspaceError("Refusing to remove an unmanaged worktree path") from error
     manager.discard_folder(managed)
     if os.path.lexists(managed):
         # An open handle can prevent both the rename and its deletion fallback.
@@ -570,7 +586,7 @@ def _make(
     # prepare resolves the base branch it checks out, so this is the worktree's HEAD.
     assert prepared.base_revision is not None
     # Git makes the worktree's own folder with the umask's mode.
-    os.chmod(prepared.workspace_path, 0o700)
+    _private_folders(manager.root, "workspaces", session_id, resource.id)
     return _Made(
         position=position, resource=resource, source_path=str(prepared.source_path),
         path=str(prepared.workspace_path), commit=prepared.base_revision, base_branch=base_branch, source_dirty=prepared.source_dirty,
@@ -730,13 +746,13 @@ def _run_setup(
 
 
 def _prepare(
-    *, db_uri: str, manager: WorkspaceManager, code: CodeProject, targets: list[_Target], environment: dict[str, str],
+    *, db_uri: str, code: CodeProject, targets: list[_Target], environment: dict[str, str],
     deadline: float, ports: dict[str, int] | None = None,
 ) -> SetupResult | None:
     """Copy the include files into each target and run its setup, then mark the rows prepared."""
     notes = [
         note for target in targets for note in _copy_included(
-            manager.git, repository=target.resource.name, source_path=str(target.row.source_path), path=target.row.path,
+            _manager(_row_root(target.row)).git, repository=target.resource.name, source_path=str(target.row.source_path), path=target.row.path,
         )
     ]
     setup = _run_setup(code=code, targets=targets, environment=environment, notes=notes, deadline=deadline, ports=ports)
@@ -750,31 +766,53 @@ def _row_number(item: WorkItem) -> int:
 
 def managed_engine_workspace_paths(session_id: str, folders: Sequence[TaskWorkspace], *, db_uri: str | None = None) -> tuple[str, ...]:
     """Read grants for the Factory-owned directories in the saved task preparation."""
-    if not folders:
+    if not folders or is_factory_branch_key(session_id):
         return ()
-    root = _workspaces_root(_manager())
-    branch_paths = {}
-    if db_uri and any(is_factory_branch_key(Path(folder.workspace_path).parent.name) for folder in folders):
+    recorded: dict[str, FactoryWorktree] = {}
+    if db_uri:
         from cowork.factory.branch_worktrees import branch_leases, has_branch_authority
+
         with read_transaction(db_uri=db_uri) as session:
-            if not has_branch_authority(session=session, session_id=session_id):
-                return ()
-            branch_paths = {entry.folder.resource_id: (entry.folder.session_id, entry.folder.path)
-                            for entry in branch_leases(session=session, session_id=session_id)}
+            leases = branch_leases(session=session, session_id=session_id)
+            if leases:
+                if not has_branch_authority(session=session, session_id=session_id):
+                    return ()
+                rows = [entry.folder for entry in leases]
+            else:
+                rows = session.exec(select(FactoryWorktree).where(FactoryWorktree.session_id == session_id)).all()
+            recorded = {_folder_name(row): row for row in rows if row.kind != "project_folder" and row.removed_at is None}
+            session.expunge_all()
     paths = []
     for folder in folders:
         path = Path(folder.workspace_path)
-        identity = session_id
-        if folder.folder_id in branch_paths and branch_paths[folder.folder_id][1] == str(path):
-            identity = branch_paths[folder.folder_id][0]
-        if path.parent != root / identity or path != Path(folder.source_path):
-            continue
         name = folder.folder_id if folder.base_revision else PRIVATE_FOLDER_NAME
-        expected = root / managed_key(f"{identity}/{name}")
-        # A Project's ordinary folder also uses direct_folder. It gets no
-        # special access to private storage, even when it is on this task.
-        if path == expected and path.resolve(strict=True) == expected:
-            paths.append(str(expected))
+        identity = session_id
+        root = legacy_root()
+        row = recorded.get(name)
+        if db_uri:
+            if row is None:
+                continue
+            root = _row_root(row)
+            identity = row.session_id
+        # Only paths recorded for this task can acquire an external root. A
+        # caller without a Factory store can recognize the built-in layout only.
+        key = managed_key(f"{identity}/{name}")
+        expected = _workspaces_root(root) / key
+        # Detached rows can keep the configured spelling of a linked Cowork
+        # home while the engine's task always records the canonical path.
+        allowed = (expected, root / "workspaces" / key)
+        if row is not None and Path(row.path) not in allowed:
+            continue
+        if path not in allowed or path != Path(folder.source_path):
+            continue
+        if path.resolve() != expected or not path.is_dir():
+            continue
+        if root != legacy_root():
+            try:
+                verified_managed_root(root)
+            except (WorktreeFolderError, OSError):
+                continue
+        paths.append(str(expected))
     return tuple(paths)
 
 
@@ -786,7 +824,7 @@ def engine_workspaces(
 
     branch_rows = session_folders(session=session, session_id=session_id, owner=owner)
     for entry in branch_rows:
-        verify_folder(manager=_manager(), row=entry.folder, branch=entry.tree.branch)
+        verify_folder(manager=_manager(_row_root(entry.folder)), row=entry.folder, branch=entry.tree.branch)
     if bool(branch_rows) != (flow_agent in WRITERS):
         raise WorktreeRefused("checkout_failed", "The prepared Factory workspace does not match the agent's role")
     rows = [entry.folder for entry in branch_rows] if branch_rows else _session_rows(session, owner_user_id=owner, session_id=session_id)
@@ -806,7 +844,7 @@ def engine_workspaces(
             name = row.resource_id if row.kind == "worktree" else PRIVATE_FOLDER_NAME
             if name is None:
                 raise WorktreeRefused("checkout_failed", "The Factory workspace has no repository")
-            expected_path = _workspaces_root(_manager()) / managed_key(f"{row.session_id}/{name}")
+            expected_path = _workspaces_root(_manager(_row_root(row)).root) / managed_key(f"{row.session_id}/{name}")
         if not path.is_dir() or path.resolve() != expected_path:
             raise WorktreeRefused("checkout_failed", "The prepared Factory folder has moved")
         # Factory owns removal of its detached worktrees. Code runs in place
@@ -918,6 +956,7 @@ def prepare_worktrees(
                 raise WorktreeRefused("checkout_failed", "The session already prepared a branch workspace")
             existing = _session_rows(session, owner_user_id=owner_user_id, session_id=session_id)
             project = _project(session, project_id=item.project_id)
+        root = _new_root(db_uri=db_uri, owner=owner_user_id, project_id=item.project_id)
         if existing:
             if any(row.work_item_id != _row_number(item) for row in existing):
                 raise WorktreeRefused("checkout_failed", _OTHER_OWNER)
@@ -938,7 +977,7 @@ def prepare_worktrees(
                 selected.append((resource, reader_revision(item=item, repository=repository)))
             return _make_worktrees(
                 db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=_RowOwner.of_work_item(item),
-                code=project.code, selected=selected, environment=environment, deadline=deadline,
+                root=root, code=project.code, selected=selected, environment=environment, deadline=deadline,
             )
         if folders := project.no_repository_folders():
             return _project_folders(
@@ -951,7 +990,7 @@ def prepare_worktrees(
                 message="Select a repository for this work item: its kind changes code, so its agent needs one",
             )
         return _private_folder(
-            db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=_RowOwner.of_work_item(item),
+            db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=_RowOwner.of_work_item(item), root=root,
         )
 
 
@@ -1045,6 +1084,7 @@ def _prepare_coordinator(
         with read_transaction(db_uri=db_uri) as session:
             existing = _session_rows(session, owner_user_id=owner_user_id, session_id=session_id)
             project = _project(session, project_id=project_id)
+        root = _new_root(db_uri=db_uri, owner=owner_user_id, project_id=project_id)
         if existing:
             if any(row.work_item_id is not None or row.project_id != project_id for row in existing):
                 raise WorktreeRefused("checkout_failed", _OTHER_OWNER)
@@ -1059,23 +1099,23 @@ def _prepare_coordinator(
                 return _project_folders(
                     db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner, folders=folders,
                 )
-            return _private_folder(db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner)
+            return _private_folder(db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner, root=root)
         return _make_worktrees(
-            db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner, code=project.code,
+            db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner, root=root, code=project.code,
             selected=[(resource, resource.default_branch or "") for resource in repositories],
             environment=environment, deadline=deadline,
         )
 
 
 def _make_worktrees(
-    *, db_uri: str, owner_user_id: str, session_id: str, owner: _RowOwner, code: CodeProject,
+    *, db_uri: str, owner_user_id: str, session_id: str, owner: _RowOwner, root: Path, code: CodeProject,
     selected: list[tuple[RepositoryResource, str]], environment: dict[str, str], deadline: float,
 ) -> PreparedFolders:
     """Make a worktree of each selected repository at its base branch. A work
     item's worktrees then get their include copy and setup; the coordinator's
     get neither."""
-    manager = _manager()
-    _private_folders("factory", "worktrees", "workspaces", session_id)
+    manager = _manager(root)
+    _private_folders(root, "workspaces", session_id)
     _clear_leftovers(
         manager, session_id=session_id, checkouts={resource.id: resource.local_path for resource, _ in selected},
     )
@@ -1085,17 +1125,17 @@ def _make_worktrees(
             made.append(_make(
                 manager, session_id=session_id, position=position, resource=resource, base_branch=base_branch,
             ))
-        rows = _record(db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner, made=made)
+        rows = _record(db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner, made=made, root=root)
     except BaseException:
         _undo(manager, session_id=session_id, made=[
             _MadeFolder(name=entry.resource.id, checkout=entry.source_path, path=entry.path) for entry in made
         ])
-        manager.prune_task_root(session_id)
+        prune_workspace_parent(manager.root, session_id)
         raise
     setup = None
     if owner.work_item_id is not None:
         setup = _prepare(
-            db_uri=db_uri, manager=manager, code=code,
+            db_uri=db_uri, code=code,
             targets=[_Target(row=row, resource=entry.resource) for row, entry in zip(rows, made, strict=True)],
             environment=environment, deadline=deadline,
         )
@@ -1108,7 +1148,7 @@ def _make_worktrees(
 
 
 def _record(
-    *, db_uri: str, owner_user_id: str, session_id: str, owner: _RowOwner, made: list[_Made],
+    *, db_uri: str, owner_user_id: str, session_id: str, owner: _RowOwner, made: list[_Made], root: Path,
 ) -> list[FactoryWorktree]:
     """Record the made worktrees. A coordinator's need no copy or setup, so each is prepared once it exists."""
     now = datetime.now(UTC)
@@ -1117,7 +1157,7 @@ def _record(
             FactoryWorktree(
                 public_id=_new_public_id(), owner_user_id=owner_user_id, session_id=session_id,
                 work_item_id=owner.work_item_id, project_id=owner.project_id, position=entry.position,
-                kind="worktree", resource_id=entry.resource.id, source_path=entry.source_path, path=entry.path,
+                kind="worktree", root_path=str(root), resource_id=entry.resource.id, source_path=entry.source_path, path=entry.path,
                 commit=entry.commit, base_branch=entry.base_branch, created_at=now,
                 prepared_at=now if owner.work_item_id is None else None,
             )
@@ -1141,7 +1181,7 @@ class _Folder(NamedTuple):
 
 def _record_folders(
     *, db_uri: str, owner_user_id: str, session_id: str, owner: _RowOwner, kind: WorktreeKind,
-    folders: list[_Folder],
+    folders: list[_Folder], root: Path | None = None,
 ) -> list[FactoryWorktree]:
     """Record folders that need no copy or setup, so each is prepared once it exists."""
     now = datetime.now(UTC)
@@ -1150,7 +1190,7 @@ def _record_folders(
             FactoryWorktree(
                 public_id=folder.public_id, owner_user_id=owner_user_id, session_id=session_id,
                 work_item_id=owner.work_item_id, project_id=owner.project_id, position=position, kind=kind, resource_id=folder.resource_id,
-                source_path=None, path=folder.path, commit=None, created_at=now, prepared_at=now,
+                source_path=None, path=folder.path, root_path=str(root) if root is not None else None, commit=None, created_at=now, prepared_at=now,
             )
             for position, folder in enumerate(folders)
         ]
@@ -1181,23 +1221,23 @@ def _project_folders(
 
 def _make_private_folder(manager: WorkspaceManager, *, session_id: str) -> str:
     """Make the session's empty private folder, mode 0700."""
-    _private_folders("factory", "worktrees", "workspaces", session_id, PRIVATE_FOLDER_NAME)
+    _private_folders(manager.root, "workspaces", session_id, PRIVATE_FOLDER_NAME)
     return str(_managed_path(manager, session_id=session_id, name=PRIVATE_FOLDER_NAME))
 
 
-def _private_folder(*, db_uri: str, owner_user_id: str, session_id: str, owner: _RowOwner) -> PreparedFolders:
-    manager = _manager()
-    _private_folders("factory", "worktrees", "workspaces", session_id)
+def _private_folder(*, db_uri: str, owner_user_id: str, session_id: str, owner: _RowOwner, root: Path) -> PreparedFolders:
+    manager = _manager(root)
+    _private_folders(root, "workspaces", session_id)
     _clear_leftovers(manager, session_id=session_id, checkouts={})
     path = _make_private_folder(manager, session_id=session_id)
     try:
         [row] = _record_folders(
             db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner, kind="private_folder",
-            folders=[_Folder(None, path, _new_public_id())],
+            folders=[_Folder(None, path, _new_public_id())], root=root,
         )
     except BaseException:
         _undo(manager, session_id=session_id, made=[_MadeFolder(name=PRIVATE_FOLDER_NAME, checkout=None, path=path)])
-        manager.prune_task_root(session_id)
+        prune_workspace_parent(manager.root, session_id)
         raise
     return PreparedFolders(worktrees=[_entry(row, source_dirty=False, reused=False)], setup=None)
 
@@ -1251,7 +1291,7 @@ def _readd(manager: WorkspaceManager, *, row: FactoryWorktree, resource: Reposit
             _MadeFolder(name=resource.id, checkout=checkout.root, path=row.path),
         ])
         raise WorktreeRefused("checkout_failed", str(error)) from error
-    os.chmod(row.path, 0o700)
+    _private_folders(manager.root, "workspaces", row.session_id, resource.id)
     return checkout
 
 
@@ -1290,16 +1330,10 @@ def _restore_locked(
     sets_up = rows[0].work_item_id is not None
     previous_setup = _last_setup(rows) if retry_setup else None
     retry_failed = previous_setup is not None and not previous_setup.ok
-    manager = _manager()
     repositories = _repositories(project.code)
-    if any(row.kind != "project_folder" for row in rows):
-        # Each folder from the Cowork home down to the session's is opened
-        # without following a link, so a link above a folder's path is
-        # refused before anything reads or writes through it.
-        _private_folders("factory", "worktrees", "workspaces", session_id)
     entries: list[WorktreeEntry] = []
     targets: list[_Target] = []
-    readded: list[FactoryWorktree] = []
+    readded: list[tuple[WorkspaceManager, FactoryWorktree]] = []
     present: list[FactoryWorktree] = []
     try:
         for row in rows:
@@ -1308,6 +1342,10 @@ def _restore_locked(
                 present.append(row)
                 entries.append(_entry(row, source_dirty=False, reused=True))
                 continue
+            manager = _manager(_row_root(row))
+            _private_folders(manager.root, "workspaces", session_id)
+            if Path(row.path) != _managed_path(manager, session_id=session_id, name=_folder_name(row)):
+                raise WorktreeRefused("checkout_failed", "The recorded working folder has moved")
             # A folder is there only when its path is a folder itself: a link
             # there, even one to a folder, is moved aside and the folder made
             # again. A removed folder is made again even when something is at
@@ -1328,7 +1366,7 @@ def _restore_locked(
                 _clear_left_folder(manager, session_id=session_id, name=PRIVATE_FOLDER_NAME, source_path=None)
                 row.path = _make_private_folder(manager, session_id=session_id)
                 row.prepared_at = datetime.now(UTC)
-                readded.append(row)
+                readded.append((manager, row))
                 entries.append(_entry(row, source_dirty=False, reused=False))
                 continue
             resource = _resource(repositories, row)
@@ -1336,19 +1374,20 @@ def _restore_locked(
             checkout = _readd(manager, row=row, resource=resource)
             row.source_path = checkout.root
             row.prepared_at = None if sets_up else datetime.now(UTC)
-            readded.append(row)
+            readded.append((manager, row))
             if sets_up:
                 targets.append(_Target(row=row, resource=resource))
             entries.append(_entry(row, source_dirty=checkout.dirty, reused=False))
-        _mark_present(db_uri=db_uri, rows=present + readded)
+        _mark_present(db_uri=db_uri, rows=present + [row for _, row in readded])
     except BaseException:
-        _undo(manager, session_id=session_id, made=[
-            _MadeFolder(name=_folder_name(row), checkout=row.source_path, path=row.path) for row in readded
-        ])
+        for manager, row in readded:
+            _undo(manager, session_id=session_id, made=[
+                _MadeFolder(name=_folder_name(row), checkout=row.source_path, path=row.path),
+            ])
         raise
     if targets:
         setup = _prepare(
-            db_uri=db_uri, manager=manager, code=project.code, targets=targets, environment=environment,
+            db_uri=db_uri, code=project.code, targets=targets, environment=environment,
             deadline=deadline,
         )
     else:
@@ -1446,11 +1485,12 @@ def remove_worktree(*, db_uri: str, owner_user_id: str, worktree_id: str) -> boo
             if row is None:
                 raise WorktreeNotFound
             session.expunge(row)
+        manager = _manager(_row_root(row))
         if row.removed_at is None:
-            _remove(_manager(), row)
+            _remove(manager, row)
             _mark_removed(db_uri=db_uri, row=row)
         else:
-            _clear_removed(_manager(), row)
+            _clear_removed(manager, row)
     return True
 
 
@@ -1485,18 +1525,20 @@ def release_worktrees(*, db_uri: str, owner_user_id: str, session_id: str, expec
             if not rows:
                 raise SessionNotFound
             session.expunge_all()
-        manager = _manager()
+        managers_to_prune: set[WorkspaceManager] = set()
         removed: list[str] = []
-        cleared = False
         for row in rows:
             if row.kind == "project_folder":
                 continue
+            manager = _manager(_row_root(row))
             if row.removed_at is not None:
-                cleared = _clear_removed(manager, row) or cleared
+                if _clear_removed(manager, row):
+                    managers_to_prune.add(manager)
                 continue
             _remove(manager, row)
             _mark_removed(db_uri=db_uri, row=row)
             removed.append(str(row.public_id))
-        if removed or cleared:
-            manager.prune_task_root(session_id)
+            managers_to_prune.add(manager)
+        for manager in managers_to_prune:
+            prune_workspace_parent(manager.root, session_id)
     return removed

@@ -99,6 +99,7 @@ class Authority(Holder):
 
 @dataclass
 class Checkout:
+    manager: WorkspaceManager
     resource: RepositoryResource
     repository: WorkItemRepository
     row: FactoryWorktree
@@ -277,7 +278,7 @@ def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None)
         if prior.holder_busy or (not prior.authorized and prior.holder_session_id != expected):
             raise _held(prior, "holder_changed")
         for entry in leases:
-            verify_folder(manager=wt._manager(), row=entry.folder, branch=entry.tree.branch)
+            verify_folder(manager=wt._manager(wt._row_root(entry.folder)), row=entry.folder, branch=entry.tree.branch)
         with _handover(db_uri=db_uri, holder=prior, expected=expected):
             with write_transaction(db_uri=db_uri) as session:
                 _reacquire_in_transaction(session=session, db_uri=db_uri, session_id=session_id, owner=owner,
@@ -451,7 +452,7 @@ def _registered_paths(*, manager: WorkspaceManager, source: Path, branch: str) -
 def verify_folder(*, manager: WorkspaceManager, row: FactoryWorktree, branch: str) -> Path:
     if not row.resource_id or not row.source_path:
         raise wt.WorktreeRefused("checkout_failed", "Incomplete branch worktree")
-    expected = wt._workspaces_root(manager) / row.session_id / row.resource_id
+    expected = wt._workspaces_root(manager.root) / row.session_id / row.resource_id
     actual = Path(row.path)
     if actual.resolve() != expected or not actual.is_dir() or row.removed_at:
         raise wt.WorktreeRefused("checkout_failed", "The branch's working folder is unavailable")
@@ -506,7 +507,7 @@ def preview(*, db_uri: str, owner: str, work_item_id: str, ask_id: str, opened_s
             ports = preview_ports(session=session, code=code, ask_id=ask_id, opened_seq=opened_seq, part_label=part_label)
     uncommitted = []
     for repo, folder in folders:
-        if paths := _paths(manager=wt._manager(), row=folder, branch=branch):
+        if paths := _paths(manager=wt._manager(wt._row_root(folder)), row=folder, branch=branch):
             uncommitted.append(UncommittedFiles(repo=repo, paths=paths[:UNCOMMITTED_LIMIT],
                                                 more=max(0, len(paths) - UNCOMMITTED_LIMIT)))
     return WorktreePreview(**holder.model_dump(), uncommitted=uncommitted, ports=ports)
@@ -526,8 +527,8 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
     # This private identity is stable even if the sidecar exits after git worktree add
     # but before its row commits. A retry verifies and adopts only that exact checkout.
     key = "bw_" + hashlib.sha256("\0".join((db_uri, item.owner_user_id, item.id, resource.id, branch)).encode()).hexdigest()
-    root = wt._workspaces_root(manager)
-    wt._private_folders("factory", "worktrees", "workspaces", key)
+    root = wt._workspaces_root(manager.root)
+    wt._private_folders(manager.root, "workspaces", key)
     folder = root / key / resource.id
     if not wt.is_child_name(resource.id) or folder.parent.resolve() != root / key:
         raise wt.WorktreeRefused("checkout_failed", "The branch's working folder is unavailable")
@@ -536,13 +537,13 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
         raise wt.WorktreeRefused("base_branch_missing", wt.git_failure(revision))
     row = FactoryWorktree(public_id=wt._new_public_id(), owner_user_id=item.owner_user_id, session_id=key,
                           work_item_id=wt._row_number(item), position=position, kind="worktree", resource_id=resource.id,
-                          source_path=str(source), path=str(folder), commit=revision.stdout.strip(),
+                          source_path=str(source), path=str(folder), root_path=str(manager.root), commit=revision.stdout.strip(),
                           base_branch=repository.base_branch, created_at=datetime.now(UTC))
     if removed is not None:
         if row.path != removed.path or removed.session_id != key or row.source_path != removed.source_path:
             raise wt.WorktreeRefused("checkout_failed", "The branch's recorded checkout has moved")
         row.public_id, row.id = removed.public_id, removed.id
-    result = Checkout(resource=resource, repository=repository, row=row, branch=branch, source_dirty=info.dirty)
+    result = Checkout(manager=manager, resource=resource, repository=repository, row=row, branch=branch, source_dirty=info.dirty)
     if os.path.lexists(folder):
         _paths(manager=manager, row=row, branch=branch)
         row.commit = manager.git.run(folder, "rev-parse", "--verify", "HEAD").stdout.strip()
@@ -567,19 +568,20 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
     result.new_folder = True
     result.new_branch_commit = row.commit if create_part else None
     try:
-        folder.chmod(0o700)
+        wt._private_folders(manager.root, "workspaces", key, resource.id)
         row.commit = manager.git.run(folder, "rev-parse", "--verify", "HEAD").stdout.strip()
     except Exception:
-        _compensate(manager=manager, made=[result])
+        _compensate(made=[result])
         raise
     return result
 
 
-def _compensate(*, manager: WorkspaceManager, made: list[Checkout]) -> None:
+def _compensate(*, made: list[Checkout]) -> None:
     for checkout in reversed(made):
         if not checkout.new_folder:
             continue
         row = checkout.row
+        manager = checkout.manager
         wt._undo(manager, session_id=row.session_id, made=[
             wt._MadeFolder(name=checkout.resource.id, checkout=row.source_path, path=row.path),
         ])
@@ -594,7 +596,6 @@ def _compensate(*, manager: WorkspaceManager, made: list[Checkout]) -> None:
 
 def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow_agent: FlowAgent, part_label: str | None,
             ask_id: str, opened_seq: int, expected: str | None, environment: dict[str, str], retry_setup: bool) -> wt.PreparedFolders:
-    manager = wt._manager()
     deadline = wt._setup_deadline()
     with wt.session_worktree_lock(session_id):
         with branch_operation_lock(db_uri=db_uri, work_item_id=work_item_id):
@@ -627,6 +628,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                 if held.holder_busy or (held.holder_session_id != expected and not leases):
                     raise _held(held, "holder_changed")
                 session.expunge_all()
+            root = wt._new_root(db_uri=db_uri, owner=owner, project_id=item.project_id)
             resources = wt._repositories(code)
             made: list[Checkout] = []
             ordered: list[Checkout] = []
@@ -637,10 +639,11 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                     if resource is None:
                         raise wt.WorktreeRefused("checkout_failed", "The work item's repository is no longer in the Project")
                     pair = pairs.get(repo.resource_id)
+                    manager = wt._manager(wt._row_root(pair[1]) if pair else root)
                     if pair and pair[1].removed_at is None:
                         _, row = pair
                         dirty[repo.resource_id] = _paths(manager=manager, row=row, branch=branch)
-                        checkout = Checkout(resource=resource, repository=repo, row=row, branch=branch,
+                        checkout = Checkout(manager=manager, resource=resource, repository=repo, row=row, branch=branch,
                                             source_dirty=wt._source_dirty(manager, row.source_path))
                     else:
                         checkout = _checkout(manager=manager, db_uri=db_uri, item=item, repository=repo, resource=resource,
@@ -680,14 +683,14 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                                                           ask_id=ask_id, opened_seq=opened_seq, acquired_at=now))
             except BaseException:
                 # The opening keeps its previewed ports, so Retry offers the numbers the user saw.
-                _compensate(manager=manager, made=made)
+                _compensate(made=made)
                 raise
         notifier_for(db_uri=db_uri).publish()
         targets = [wt._Target(row=c.row, resource=c.resource) for c in ordered
                    if c.row.prepared_at is None or (retry_setup and c.row.setup and not wt.SetupResult.model_validate_json(c.row.setup).ok)]
         if targets:
             try:
-                setup = wt._prepare(db_uri=db_uri, manager=manager, code=code, targets=targets, environment=environment,
+                setup = wt._prepare(db_uri=db_uri, code=code, targets=targets, environment=environment,
                                     deadline=deadline, ports=ports)
             except Exception:
                 with write_transaction(db_uri=db_uri) as session:
@@ -733,13 +736,16 @@ def restored_folders(*, db_uri: str, owner: str, session_id: str) -> wt.Prepared
             return None
         ports = session_ports(session=session, session_id=session_id)
         session.expunge_all()
-    return wt.PreparedFolders(ports=ports, setup=None, worktrees=[
-        wt.WorktreeEntry(worktree_id=entry.folder.public_id, path=entry.folder.path, resource_id=entry.folder.resource_id,
-                         commit=entry.folder.commit, reused=True,
-                         source_dirty=wt._source_dirty(wt._manager(), entry.folder.source_path),
-                         uncommitted=_paths(manager=wt._manager(), row=entry.folder, branch=entry.tree.branch))
-        for entry in folders
-    ])
+    entries = []
+    for entry in folders:
+        row = entry.folder
+        manager = wt._manager(wt._row_root(row))
+        entries.append(wt.WorktreeEntry(
+            worktree_id=row.public_id, path=row.path, resource_id=row.resource_id,
+            commit=row.commit, reused=True, source_dirty=wt._source_dirty(manager, row.source_path),
+            uncommitted=_paths(manager=manager, row=row, branch=entry.tree.branch),
+        ))
+    return wt.PreparedFolders(ports=ports, setup=None, worktrees=entries)
 
 
 def remove_branch_folder(*, db_uri: str, owner: str, worktree_id: str, item_id: int) -> bool:
@@ -756,6 +762,6 @@ def remove_branch_folder(*, db_uri: str, owner: str, worktree_id: str, item_id: 
             if row.removed_at:
                 return True
             session.expunge(row)
-        wt._remove(wt._manager(), row)
+        wt._remove(wt._manager(wt._row_root(row)), row)
         wt._mark_removed(db_uri=db_uri, row=row)
         return True
