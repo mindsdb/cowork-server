@@ -27,6 +27,7 @@ from cowork.services import browser
 from cowork.services import comparison_usage
 from cowork.services import mindshub_org_icons, mindshub_teams, mindshub_usage, mindshub_workspaces, org_branding
 from cowork.services.mindshub_client import MindsHubAnswer, MindsHubReply
+from cowork.services.mindshub_zdr import ZdrState
 from _self_hosted import enable_self_hosted
 
 
@@ -110,8 +111,15 @@ def test_voice_status(self_hosted, monkeypatch):
         sent.append(request.headers["Authorization"].removeprefix("Bearer "))
         return httpx.Response(404)
 
+    async def zdr_read(*, bearer_token, org_id, user_id):
+        # The real read reaches MindsHub only with a bearer; OFF lets the status check run.
+        if bearer_token:
+            sent.append(bearer_token)
+        return ZdrState.OFF
+
     monkeypatch.setattr(voice, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    asyncio.run(voice_ep.voice_status(_request()))
+    monkeypatch.setattr(voice_ep, "zdr_state", zdr_read)
+    asyncio.run(voice_ep.voice_status(_request(), LOCAL_SCOPE))
     _expect(sent, self_hosted)
 
 
