@@ -59,6 +59,7 @@ from cowork.factory.contract import (
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
+from cowork.factory.launch_frame import agent_frame, part_label_of, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.launches import plugin_skills, reinstall_mcp_shim_if_missing, unique_launch_name
 from cowork.factory.models import (
@@ -418,7 +419,11 @@ def _relaunch_in_transaction(
         permission_pick=_known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
         permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
         conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
-        memory_md=memory_md, tab_open=tab.tab_open,
+        memory_md=with_frame(agent_frame(
+            item=item, flow_agent=started.flow_agent, harness=RELAUNCHED_HARNESS,
+            part_label=part_label_of(item=item, session_id=session_id),
+        ), memory_md),
+        tab_open=tab.tab_open,
         ports=session_ports(session=session, session_id=session_id),
         plugin_skills=plugin_skills(
             work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
