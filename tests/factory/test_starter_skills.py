@@ -131,10 +131,11 @@ def test_start_work_retains_an_uncreated_draft():
     in_order(general, "skip ticket creation", "ask_user", "approve and revise", "wait for approve", "after approval",
              "hand off to answer")
     in_order(body, "sources", "provider linear", "pasted ticket link", "reuse its ref and url", "never request a second ticket")
-    in_order(body, "manual and auto", "skips ticket creation", "already has a linear source",
-             "linear_issue_create is absent from your tools or refused", "the ticket waits", "hold the hand-off",
-             "after approval", "without calling linear_issue_create", "existing issue", "fresh item",
-             "while linear_issue_create is in your tools", "submit the draft through it")
+    # Approve or Revise comes first on every kind, and a new ticket only after Approve, as the launch frame says.
+    in_order(body, "manual and auto", "before any ticket is created", "skips ticket creation",
+             "already has a linear source", "linear_issue_create is absent from your tools", "the ticket waits",
+             "hold the hand-off", "after approve", "without calling linear_issue_create", "existing issue", "fresh item",
+             "while linear_issue_create is in your tools", "submit the approved draft through it after approve")
 
 
 START_WORK_KINDS = tuple(kind for kind, roles in KINDS.items() if "start-work" in roles)

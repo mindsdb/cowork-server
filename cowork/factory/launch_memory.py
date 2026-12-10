@@ -7,7 +7,7 @@ from sqlmodel import Session
 
 from cowork.common.settings.user_settings import get_user_settings
 from cowork.factory.events import SessionLaunchingData
-from cowork.factory.launch_frame import agent_frame, part_label_of, with_frame
+from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -53,7 +53,8 @@ def _engine_frame(*, session: Session, session_id: str) -> str:
         return ""
     flow_agent = SessionLaunchingData.model_validate(row.data).flow_agent
     return agent_frame(
-        item=item, flow_agent=flow_agent, harness="codex_engine", part_label=part_label_of(item=item, session_id=session_id),
+        item=item, flow_agent=flow_agent, harness="codex_engine",
+        part_label=launch_part_label(session=session, session_id=session_id),
     )
 
 

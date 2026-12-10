@@ -2,28 +2,28 @@
 names, against the tools the sidecar serves."""
 
 import re
-from datetime import UTC, datetime
 from typing import get_args
 
 import pytest
 from anton.core.tools.skill_format import parse_skill_dir
 
-from cowork.factory.handoffs import _STEPS, PLAN_STEPS, flow_agents
-from cowork.factory.launch_frame import (
-    AGENT_FRAMES, TOOL_NAME, FrameHarness, agent_frame, frame_step_ids, served_tools,
-)
+from cowork.factory.handoffs import AGENT_STEPS, PLAN_STEPS, flow_agents, step_allowed
+from cowork.factory.launch_frame import AGENT_FRAMES, agent_frame, frame_step_ids, served_tools
 from cowork.factory.starter_skills import AGENT_SKILLS
-from cowork.factory.work_item_contracts import FlowAgent, WorkItem, WorkKind
+from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.services.skills import BUILTIN_SKILLS_DIR
+from tests.factory.test_launch_frame import HARNESSES, TOOL_NAME, work_item
 
-
-HARNESSES: tuple[FrameHarness, ...] = get_args(FrameHarness)
+#: Tools the sidecar does not serve to a work-item agent, so no frame names them.
+UNSERVED_TOOLS = (
+    "resume_card_write", "work_item_note_append", "linear_issue_create", "pr_create_draft", "part_set", "estimate_set",
+)
 WORK_AGENTS: tuple[FlowAgent, ...] = tuple(agent for agent in AGENT_SKILLS if agent != "coordinator")
 #: A numbered step in a job skill, such as "1. **Picks.** `picks`." or "2. **Verify** on a Debug work item. `verify`."
 NUMBERED_STEP = re.compile(r"^\d+\. \*\*.*$", re.MULTILINE)
 STEP_ID = re.compile(r"^\d+\. \*\*[^*\n]+\*\*[^`\n]* `([a-z_]+)`\.")
-#: Every agent on every kind whose flow holds it.
-FLOW_CASES = tuple((kind, agent) for kind in get_args(WorkKind) for agent in flow_agents(kind))
+#: Every agent on every kind whose flow holds it, the item with no kind included.
+FLOW_CASES = tuple((kind, agent) for kind in (*get_args(WorkKind), None) for agent in flow_agents(kind))
 
 
 def skill_text(flow_agent: FlowAgent) -> str:
@@ -32,9 +32,9 @@ def skill_text(flow_agent: FlowAgent) -> str:
     return skill.instructions
 
 
-def accepted_steps(flow_agent: FlowAgent) -> frozenset[str]:
-    """The ids the sidecar takes from this agent. It takes Review's verify on a Debug work item only."""
-    return frozenset(_STEPS[flow_agent] | ({"verify"} if flow_agent == "review" else set()))
+def accepted_on_some_kind(*, flow_agent: FlowAgent, step: str) -> bool:
+    """Whether the sidecar takes this id from this agent on any kind of work, as Review's verify on Debug."""
+    return any(step_allowed(work_kind=kind, flow_agent=flow_agent, step=step) for kind in (*get_args(WorkKind), None))
 
 
 def step_ids(text: str) -> list[str | None]:
@@ -50,16 +50,9 @@ def step_id_mismatches(*, flow_agent: FlowAgent, text: str) -> list[str]:
     """Each numbered step with no id, and each id the sidecar's step table refuses for this agent."""
     ids = step_ids(text)
     problems = [f"step {number} has no id" for number, step in enumerate(ids, start=1) if step is None]
-    problems += [f"{step} is not a {flow_agent} step" for step in ids if step and step not in accepted_steps(flow_agent)]
+    problems += [f"{step} is not a {flow_agent} step" for step in ids
+                 if step and not accepted_on_some_kind(flow_agent=flow_agent, step=step)]
     return problems
-
-
-def work_item(*, kind: WorkKind | None, agent: FlowAgent) -> WorkItem:
-    made = datetime.now(UTC)
-    return WorkItem(
-        id="wi_7", number=7, title="Fix the login redirect", project_id="project", owner_user_id="owner",
-        work_kind=kind, flow_step=agent, state="in_progress", created_at=made, updated_at=made,
-    )
 
 
 @pytest.mark.parametrize("agent", WORK_AGENTS)
@@ -69,7 +62,7 @@ def test_every_numbered_step_prints_an_id_the_sidecar_takes(agent):
     assert ids, agent
     assert step_id_mismatches(flow_agent=agent, text=text) == []
     # Every id in the step table is one the skill names, so no step is unreachable.
-    assert _STEPS[agent] <= set(ids)
+    assert AGENT_STEPS[agent] <= set(ids)
 
 
 def test_a_renamed_step_id_fails_the_check():
@@ -87,7 +80,7 @@ def test_a_step_with_no_id_fails_the_check():
 
 
 def test_verify_is_a_review_step_only():
-    assert "verify" not in _STEPS["review"]
+    assert "verify" not in AGENT_STEPS["review"]
     assert step_id_mismatches(flow_agent="review", text="2. **Verify** on a Debug work item. `verify`. Repeat.") == []
     assert step_id_mismatches(flow_agent="debug", text="2. **Verify.** `verify`. Repeat.") == [
         "verify is not a debug step"]
@@ -97,7 +90,18 @@ def test_every_frame_stop_is_a_step_the_sidecar_takes():
     frames = frame_step_ids()
     assert set(frames) == set(WORK_AGENTS)
     for agent, steps in frames.items():
-        assert steps <= _STEPS[agent], agent
+        assert steps <= AGENT_STEPS[agent], agent
+
+
+@pytest.mark.parametrize(("kind", "agent"), FLOW_CASES)
+def test_a_frame_names_only_stops_the_sidecar_takes_on_its_kind(kind, agent):
+    """Start work on General names no create_ticket, since the sidecar refuses it there."""
+    for harness in HARNESSES:
+        frame = agent_frame(item=work_item(kind=kind), flow_agent=agent, harness=harness)
+        named = set(re.findall(r"^- .+? \(([a-z_]+)\): ", frame, re.MULTILINE))
+        assert named == {stop.step for stop in AGENT_FRAMES[agent].stops
+                         if step_allowed(work_kind=kind, flow_agent=agent, step=stop.step)}, (kind, agent)
+    assert ("create_ticket" in frame) == (agent == "start_work" and kind != "general")
 
 
 def test_each_writers_plan_stop_is_its_plan_step():
@@ -109,18 +113,21 @@ def test_each_writers_plan_stop_is_its_plan_step():
 @pytest.mark.parametrize("harness", HARNESSES)
 @pytest.mark.parametrize(("kind", "agent"), FLOW_CASES)
 def test_a_frame_names_only_tools_the_sidecar_serves(kind, agent, harness):
-    served = served_tools(flow_agent=agent, harness=harness, work_item_id="wi_7")
-    frame = agent_frame(item=work_item(kind=kind, agent=agent), flow_agent=agent, harness=harness)
+    served = served_tools(flow_agent=agent, harness=harness, work_item_id="wi_12")
+    frame = agent_frame(item=work_item(kind=kind), flow_agent=agent, harness=harness)
     named = set(TOOL_NAME.findall(frame))
     assert named, (agent, harness)
     assert named <= served, (agent, harness, named - served)
+    for tool in UNSERVED_TOOLS:
+        assert tool not in served
+        assert tool not in frame
+    assert "a status line is a `step_done` progress report" in frame
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_a_build_parts_frame_names_only_tools_the_sidecar_serves(harness):
-    served = served_tools(flow_agent="build", harness=harness, work_item_id="wi_7")
-    frame = agent_frame(item=work_item(kind="feature", agent="build"), flow_agent="build", harness=harness,
-                        part_label="api")
+    served = served_tools(flow_agent="build", harness=harness, work_item_id="wi_12")
+    frame = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
     named = set(TOOL_NAME.findall(frame))
     assert named, harness
     assert named <= served, (harness, named - served)

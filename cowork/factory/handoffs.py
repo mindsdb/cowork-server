@@ -99,13 +99,15 @@ def following_agent(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> Flo
     return flow[index] if index < len(flow) else None
 
 
-_STEPS = {
-    "start_work": {"picks", "draft", "ticket_draft", "sign_off", "create_ticket"},
-    "build": {"picks", "plan", "code", "sign_off"},
-    "review": {"picks", "fix_plan", "push_fixes", "sign_off", "ask_for_reviews"},
-    "debug": {"picks", "reproduce", "find_cause", "plan_fix", "fix", "sign_off"},
-    "pr_review": {"picks", "read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"},
-    "answer": {"picks", "answer"},
+#: Each work-item agent's step ids. Review's ``verify`` and Start work's ``create_ticket`` depend on the kind of
+#: work, so callers check a step with ``step_allowed``.
+AGENT_STEPS: dict[FlowAgent, frozenset[str]] = {
+    "start_work": frozenset({"picks", "draft", "ticket_draft", "sign_off", "create_ticket"}),
+    "build": frozenset({"picks", "plan", "code", "sign_off"}),
+    "review": frozenset({"picks", "fix_plan", "push_fixes", "sign_off", "ask_for_reviews"}),
+    "debug": frozenset({"picks", "reproduce", "find_cause", "plan_fix", "fix", "sign_off"}),
+    "pr_review": frozenset({"picks", "read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"}),
+    "answer": frozenset({"picks", "answer"}),
 }
 
 
@@ -127,14 +129,19 @@ WRITER_PLANS: dict[FlowAgent, WriterPlan] = {
 PLAN_STEPS: dict[FlowAgent, str] = {writer: plan.plan_step for writer, plan in WRITER_PLANS.items()}
 
 
+def step_allowed(*, work_kind: WorkKind | None, flow_agent: FlowAgent, step: str) -> bool:
+    """Whether the sidecar takes this step id from this agent on this kind of work."""
+    if flow_agent == "review" and step == "verify":
+        return work_kind == "debug"
+    if flow_agent == "start_work" and work_kind == "general" and step == "create_ticket":
+        return False
+    return step in AGENT_STEPS.get(flow_agent, frozenset())
+
+
 def _valid_step(*, item: WorkItem, step: str) -> bool:
     if item.flow_step not in flow_agents(item.work_kind):
         return False
-    if item.flow_step == "review" and step == "verify":
-        return item.work_kind == "debug"
-    if item.flow_step == "start_work" and item.work_kind == "general" and step == "create_ticket":
-        return False
-    return step in _STEPS[item.flow_step]
+    return step_allowed(work_kind=item.work_kind, flow_agent=item.flow_step, step=step)
 
 
 def current_flow_session(*, session: Session, item: WorkItem) -> str | None:

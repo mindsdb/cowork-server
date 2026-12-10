@@ -5,12 +5,16 @@ frame opens ``memory.md`` on Claude Code at the go and at every relaunch, and th
 Codex engine, in every Memory mode. The coordinator has no stops and gets no frame.
 """
 
-import re
 from dataclasses import dataclass
 from typing import Literal
 
+from sqlmodel import Session, select
+
 from cowork.capability_tokens import SessionScope
-from cowork.factory.handoffs import PLAN_STEPS, following_agent
+from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
+from cowork.factory.ask_records import proposal_of
+from cowork.factory.handoffs import PLAN_STEPS, following_agent, step_allowed
+from cowork.factory.models import AskRow
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, START_WORK_APPROVAL_TOOL
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem
 
@@ -21,11 +25,6 @@ FrameHarness = Literal["claude_code", "codex_engine"]
 FRAME_MAX_CHARS = 4000
 #: A longer title is cut here, so the frame keeps its bound.
 FRAME_TITLE_MAX_CHARS = 200
-#: The longest summary Cowork shows in full on a Codex writer's plan ask.
-ENGINE_PLAN_SUMMARY_MAX_CHARS = 8192
-
-#: A frame names a tool in backticks, and names it only when the sidecar serves it to the agent on its harness.
-TOOL_NAME = re.compile(r"`([a-z_]+)`")
 
 
 @dataclass(frozen=True)
@@ -95,18 +94,16 @@ def served_tools(*, flow_agent: FlowAgent, harness: FrameHarness, work_item_id: 
 
 
 def frame_stops(*, item: WorkItem, flow_agent: FlowAgent) -> tuple[Stop, ...]:
-    """The agent's stops on this work item. General creates no ticket."""
-    stops = AGENT_FRAMES[flow_agent].stops
-    if item.work_kind == "general":
-        stops = tuple(stop for stop in stops if stop.step != "create_ticket")
-    return stops
+    """The agent's stops that the sidecar takes on this work item's kind: General creates no ticket."""
+    return tuple(stop for stop in AGENT_FRAMES[flow_agent].stops
+                 if step_allowed(work_kind=item.work_kind, flow_agent=flow_agent, step=stop.step))
 
 
 def _plan_text(*, flow_agent: FlowAgent, harness: FrameHarness, step: str) -> str:
     if harness == "codex_engine":
         parts = ", and its parts for a split," if flow_agent == "build" else ""
         return (f"Before you edit a file, call `step_done` with agent_step \"{step}\" and the plan summary{parts} "
-                f"and no next. Keep the summary under {ENGINE_PLAN_SUMMARY_MAX_CHARS:,} characters, with no "
+                f"and no next. Keep the summary under {MAX_SANITIZED_STRING_CHARS:,} characters, with no "
                 "credential-shaped name: value or name=value text. Then end your turn: Cowork starts your next turn "
                 "at the go. If a turn ends before the go, report the plan again the same way.")
     split = ""
@@ -134,15 +131,18 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> s
         how = "Create a ticket only through a ticket tool's own ask. With none in your tools, the ticket waits."
     elif stop.step == "ask_for_reviews":
         how = "Present the message to reviewers as a Reaches other people ask, and respect Not now."
-    else:
+    elif stop.step == "post":
         how = "After Sign off, post only the approved comments, each through its tool's own ask."
+    else:
+        raise ValueError(f"No frame text for the stop {stop.step!r}")
     return f"{stop.name} ({stop.step}): {how}"
 
 
 def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, served: frozenset[str]) -> str:
     following = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
     target = f"next set to \"{following}\"" if following else "next set to null"
-    card = "write your resume card with `resume_card_write`, then " if "resume_card_write" in served else ""
+    card = ("write your resume card with `resume_card_write`, naming what you checked, the latest page or commit and "
+            "what remains, then " if "resume_card_write" in served else "")
     return (f"To hand off: {card}call `step_done` with a summary and {target}. The summary carries "
             f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
 
@@ -166,7 +166,9 @@ def agent_frame(
     served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id=item.id)
     skill = job_skill_name(flow_agent=flow_agent, harness=harness)
     kind = item.work_kind.replace("_", " ") if item.work_kind else "no kind"
-    title = item.title if len(item.title) <= FRAME_TITLE_MAX_CHARS else item.title[:FRAME_TITLE_MAX_CHARS - 1] + "…"
+    # The start box keeps the whole typed text as the title, so its line breaks stay out of the frame's lines.
+    flat = " ".join(item.title.split())
+    title = flat if len(flat) <= FRAME_TITLE_MAX_CHARS else flat[:FRAME_TITLE_MAX_CHARS - 1] + "…"
     note = (" Append your conclusions and evidence with `work_item_note_append`."
             if "work_item_note_append" in served else "")
     if flow_agent == "build" and part_label is not None:
@@ -174,9 +176,9 @@ def agent_frame(
     else:
         lines = [
             f"You are {FLOW_AGENT_LABELS[flow_agent]} on work item {item.number} ({kind}), \"{title}\". "
-            f"Read it with `work_item_get` for {item.id}. Your job skill is {skill}.",
-            "Read the work item, its description and its gates with `work_item_get` first. Follow your kind's "
-            f"skill and your job skill, and honor the picks and gates Cowork records. Choose the files, checks and order "
+            f"Your job skill is {skill}.",
+            f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. Follow your "
+            f"kind's skill and your job skill, and honor the picks and gates Cowork records. Choose the files, checks and order "
             f"of investigation within each approved step.{note} Report each step you "
             "reach with `step_done` and only its agent_step id, unless a stop below says more; a progress report "
             "opens no ask.",
@@ -205,11 +207,11 @@ def with_frame(frame: str, *rest: str | None) -> str:
     return "\n\n".join(filter(None, (frame, *rest)))
 
 
-def part_label_of(*, item: WorkItem | None, session_id: str) -> str | None:
-    """The part this session builds, from the item's parts, which record each part's session."""
-    if item is None:
-        return None
-    return next((part.label for part in item.parts if part.session_id == session_id), None)
+def launch_part_label(*, session: Session, session_id: str) -> str | None:
+    """The part this session builds, from the proposal of the go that launched it, as the go itself reads it."""
+    go = session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first()
+    proposal = proposal_of(row=go) if go is not None else None
+    return proposal.part_label if proposal is not None else None
 
 
 def frame_step_ids() -> dict[FlowAgent, frozenset[str]]:
